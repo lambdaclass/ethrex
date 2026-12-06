@@ -57,6 +57,26 @@ impl RpcTransaction {
         from: Address,
     ) -> Self {
         let hash = tx.hash(&NativeCrypto);
+        Self::build_with_sender_and_hash(
+            tx,
+            block_number,
+            block_hash,
+            transaction_index,
+            from,
+            hash,
+        )
+    }
+
+    /// Like [`RpcTransaction::build_with_sender`], for a caller that already knows the
+    /// transaction's hash, such as the mempool.
+    pub fn build_with_sender_and_hash(
+        tx: Transaction,
+        block_number: Option<BlockNumber>,
+        block_hash: Option<BlockHash>,
+        transaction_index: Option<usize>,
+        from: Address,
+        hash: H256,
+    ) -> Self {
         RpcTransaction {
             tx,
             block_number,

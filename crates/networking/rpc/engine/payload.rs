@@ -25,11 +25,13 @@ use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
 use crate::engine::in_flight::{self, Role};
-use crate::rpc::{RpcApiContext, RpcHandler};
+use crate::response::RpcOutput;
+use crate::rpc::{AuthRpcClassifierGate, RpcApiContext, RpcHandler};
 use crate::types::payload::{
-    BorrowedExecutionPayload, ExecutionPayload, ExecutionPayloadBody, ExecutionPayloadBodyV2,
-    ExecutionPayloadResponse, MIN_TRANSACTIONS_FOR_PAYLOAD_POOL, PayloadStatus,
-    PayloadValidationStatus, TxDecodeError, decode_hex_transactions_with_root,
+    BorrowedExecutionPayload, BorrowedExecutionPayloadV5, ExecutionPayload, ExecutionPayloadBody,
+    ExecutionPayloadBodyV2, ExecutionPayloadResponse, MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
+    PayloadStatus, PayloadStatusSortedKeys, PayloadValidationStatus, TxDecodeError,
+    decode_hex_transactions_with_root,
 };
 use crate::utils::RpcErr;
 use crate::utils::{RpcRequest, RpcRequestId, parse_json_hex};
@@ -549,38 +551,8 @@ impl NewPayloadV5Request {
             }
         };
 
-        let chain_config = context.storage.get_chain_config();
-
-        // Pre-Amsterdam timestamps must use V4, not V5. Per engine-API spec
-        // (amsterdam.md): "Client software MUST return -38005: Unsupported fork
-        // if the timestamp of the payload does not fall within the time frame of
-        // the Amsterdam activation." Symmetric with the V4+Amsterdam case above.
-        if !chain_config.is_amsterdam_activated(block.header.timestamp) {
-            return Err(RpcErr::UnsupportedFork(format!(
-                "{:?}",
-                chain_config.get_fork(block.header.timestamp)
-            )));
-        }
-
-        // EIP-7928 fork-boundary detector: V5 requires block_access_list_hash in
-        // the header. If the payload's block_hash matches what a V4-style header
-        // (without the field) would produce, the sender used the wrong API
-        // version; reject with -32602 (InvalidParams) to match the EELS fixture
-        // test_invalid_post_fork_block_without_bal_hash_field
-        // [fork_BPO2ToAmsterdamAtTime15k-blockchain_test_engine]. Real
-        // value-mismatch tests don't match this alternate and fall through to
-        // PayloadStatus.INVALID.
-        if block.hash() != self.payload.block_hash {
-            let mut alt_header = block.header.clone();
-            alt_header.block_access_list_hash = None;
-            let alt_hash = alt_header.compute_block_hash(&ethrex_crypto::NativeCrypto);
-            if alt_hash == self.payload.block_hash {
-                return Err(RpcErr::WrongParam(
-                    "engine_newPayloadV5 received header missing block_access_list_hash field"
-                        .to_string(),
-                ));
-            }
-        }
+        check_new_payload_v5_fork(&block, &context)?;
+        reject_header_without_block_access_list_hash(&block, self.payload.block_hash)?;
 
         let bal = self.payload.block_access_list.clone();
         let payload_status = handle_new_payload_v4(
@@ -596,6 +568,232 @@ impl NewPayloadV5Request {
         .await?;
         serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
     }
+}
+
+/// `engine_newPayloadV5` serves Amsterdam blocks only.
+fn check_new_payload_v5_fork(block: &Block, context: &RpcApiContext) -> Result<(), RpcErr> {
+    let chain_config = context.storage.get_chain_config();
+
+    // Pre-Amsterdam timestamps must use V4, not V5. Per engine-API spec
+    // (amsterdam.md): "Client software MUST return -38005: Unsupported fork
+    // if the timestamp of the payload does not fall within the time frame of
+    // the Amsterdam activation." Symmetric with the V4+Amsterdam case.
+    if !chain_config.is_amsterdam_activated(block.header.timestamp) {
+        return Err(RpcErr::UnsupportedFork(format!(
+            "{:?}",
+            chain_config.get_fork(block.header.timestamp)
+        )));
+    }
+    Ok(())
+}
+
+/// EIP-7928 fork-boundary detector: V5 requires block_access_list_hash in
+/// the header. If the payload's block_hash matches what a V4-style header
+/// (without the field) would produce, the sender used the wrong API
+/// version; reject with -32602 (InvalidParams) to match the EELS fixture
+/// test_invalid_post_fork_block_without_bal_hash_field
+/// [fork_BPO2ToAmsterdamAtTime15k-blockchain_test_engine]. Real
+/// value-mismatch tests don't match this alternate and fall through to
+/// PayloadStatus.INVALID.
+fn reject_header_without_block_access_list_hash(
+    block: &Block,
+    claimed_block_hash: H256,
+) -> Result<(), RpcErr> {
+    if block.hash() != claimed_block_hash {
+        let mut alt_header = block.header.clone();
+        alt_header.block_access_list_hash = None;
+        let alt_hash = alt_header.compute_block_hash(&ethrex_crypto::NativeCrypto);
+        if alt_hash == claimed_block_hash {
+            return Err(RpcErr::WrongParam(
+                "engine_newPayloadV5 received header missing block_access_list_hash field"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What [`handle_new_payload_v5_raw_json`] runs on, read from a well-formed request.
+struct NewPayloadV5Parts<'a> {
+    payload: BorrowedExecutionPayload<'a>,
+    block_access_list: BlockAccessList,
+    /// Keccak of the block access list bytes exactly as received.
+    block_access_list_hash: H256,
+    expected_blob_versioned_hashes: Vec<H256>,
+    parent_beacon_block_root: H256,
+    execution_requests: Vec<EncodedRequests>,
+}
+
+/// The parts of the `engine_newPayloadV5` parameters at `ranges` of `body`, when the
+/// request is one the fast path answers exactly as [`NewPayloadV5Request`] would: four
+/// parameters that all parse, a block access list given as non-empty `0x`-prefixed hex
+/// text whose bytes decode, the payload fields Amsterdam requires, and well-ordered
+/// execution requests. `None` for anything else, all of which the standard handler
+/// answers.
+fn well_formed_new_payload_v5<'a>(
+    body: &'a str,
+    ranges: &[Range<usize>],
+) -> Option<NewPayloadV5Parts<'a>> {
+    let [payload, blob_hashes, beacon_root, requests] = ranges else {
+        return None;
+    };
+    let payload: BorrowedExecutionPayloadV5<'a> =
+        serde_json::from_str(body.get(payload.clone())?).ok()?;
+    let (payload, block_access_list_text) = payload.split_block_access_list();
+    // The header commits to the bytes `hex::decode` reads after exactly one `0x`.
+    // `decode_hex_into` would strip any further `0x` that decoder rejects, so such a
+    // text, like an empty or odd-length one, is left to the standard handler.
+    let hex_body = block_access_list_text?.strip_prefix("0x")?;
+    if hex_body.is_empty() || hex_body.len() % 2 != 0 || hex_body.starts_with("0x") {
+        return None;
+    }
+    let mut block_access_list_bytes = Vec::with_capacity(hex_body.len() / 2);
+    ethrex_common::serde_utils::decode_hex_into(hex_body, &mut block_access_list_bytes).ok()?;
+    let block_access_list = BlockAccessList::decode(&block_access_list_bytes).ok()?;
+    let block_access_list_hash = ethrex_common::utils::keccak(&block_access_list_bytes);
+    let expected_blob_versioned_hashes =
+        serde_json::from_str(body.get(blob_hashes.clone())?).ok()?;
+    let parent_beacon_block_root = serde_json::from_str(body.get(beacon_root.clone())?).ok()?;
+    let execution_requests: Vec<EncodedRequests> =
+        serde_json::from_str(body.get(requests.clone())?).ok()?;
+    // What `validate_execution_payload_v5` requires of the payload besides the list.
+    if payload.withdrawals.is_none()
+        || payload.blob_gas_used.is_none()
+        || payload.excess_blob_gas.is_none()
+        || payload.slot_number.is_none()
+    {
+        return None;
+    }
+    validate_execution_requests(&execution_requests).ok()?;
+    Some(NewPayloadV5Parts {
+        payload,
+        block_access_list,
+        block_access_list_hash,
+        expected_blob_versioned_hashes,
+        parent_beacon_block_root,
+        execution_requests,
+    })
+}
+
+/// Answers an `engine_newPayloadV5` request the fast path leaves alone with
+/// [`NewPayloadV5Request`], from the text of the parameters at `ranges` of `body`.
+async fn new_payload_v5_from_body(
+    body: &str,
+    ranges: Option<&[Range<usize>]>,
+    context: RpcApiContext,
+) -> Result<Value, RpcErr> {
+    let params = ranges
+        .map(|ranges| {
+            ranges
+                .iter()
+                .map(|range| {
+                    let text = body.get(range.clone()).ok_or_else(|| {
+                        RpcErr::Internal("parameter slice out of bounds".to_string())
+                    })?;
+                    RawValue::from_string(text.to_owned())
+                        .map_err(|error| RpcErr::Internal(error.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
+    NewPayloadV5Request::parse(&params)?.handle(context).await
+}
+
+/// Fast path for single `engine_newPayloadV5` HTTP requests on Auth-RPC.
+///
+/// Parses the payload once, borrowing transaction strings from the raw HTTP body, and
+/// hex-decodes the block access list once: the header's `block_access_list_hash` is the
+/// keccak of those exact bytes, and the list decoded from them moves into execution
+/// without a copy. Transactions are decoded and their root hashed as in
+/// [`handle_new_payload_v3_v4_raw_json`], overlapped with the claimed-header lookup,
+/// and `body` stays as the cold-path backup.
+///
+/// Only well-formed requests take it (see [`well_formed_new_payload_v5`]); any other
+/// request, and one with a transaction that does not decode, is answered by
+/// [`NewPayloadV5Request`] from the same text, so every answer is the standard handler's.
+pub(crate) async fn handle_new_payload_v5_raw_json(
+    body: String,
+    param_ranges: Option<Vec<Range<usize>>>,
+    body_permit: tokio::sync::OwnedSemaphorePermit,
+    context: RpcApiContext,
+) -> Result<RpcOutput, RpcErr> {
+    let Some(ranges) = param_ranges else {
+        return Box::pin(new_payload_v5_from_body(&body, None, context))
+            .await
+            .map(RpcOutput::Value);
+    };
+    let (block, claimed_header, block_access_list, expected_blob_versioned_hashes) = {
+        let Some(parts) = well_formed_new_payload_v5(&body, &ranges) else {
+            return Box::pin(new_payload_v5_from_body(&body, Some(&ranges), context))
+                .await
+                .map(RpcOutput::Value);
+        };
+        let claimed_hash = parts.payload.block_hash;
+        let block_number = parts.payload.block_number;
+        let lookup =
+            (parts.payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
+                let storage = context.storage.clone();
+                tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+            });
+        let Ok((transactions, transactions_root)) =
+            decode_hex_transactions_with_root(&parts.payload.transactions)
+        else {
+            return Box::pin(new_payload_v5_from_body(&body, Some(&ranges), context))
+                .await
+                .map(RpcOutput::Value);
+        };
+
+        debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
+
+        let requests_hash = compute_requests_hash(&parts.execution_requests);
+        let block = parts.payload.into_block_with_transactions(
+            transactions,
+            transactions_root,
+            Some(parts.parent_beacon_block_root),
+            Some(requests_hash),
+            Some(parts.block_access_list_hash),
+        );
+        let lookup = match lookup {
+            Some(lookup) => Some(lookup.await.unwrap_or_else(|error| {
+                Err(StoreError::Custom(format!(
+                    "Failed to look up the header of block {claimed_hash:#x}: {error}"
+                )))
+            })),
+            None => None,
+        };
+        (
+            block,
+            ClaimedBlockHeader {
+                claimed_hash,
+                lookup,
+            },
+            parts.block_access_list,
+            parts.expected_blob_versioned_hashes,
+        )
+    };
+    let claimed_hash = claimed_header.claimed_hash;
+
+    check_new_payload_v5_fork(&block, &context)?;
+    reject_header_without_block_access_list_hash(&block, claimed_hash)?;
+
+    let payload_status = handle_new_payload_v4(
+        claimed_hash,
+        PayloadBackup::RawJsonSlice {
+            body,
+            range: ranges[0].clone(),
+            _body_permit: body_permit,
+        },
+        context,
+        block,
+        claimed_header,
+        &expected_blob_versioned_hashes,
+        Some(block_access_list),
+        false,
+    )
+    .await?;
+    // Written with the keys in the order a JSON tree writes them, as the standard handler
+    // answers, without building the tree.
+    RpcOutput::serialize(&PayloadStatusSortedKeys(&payload_status))
 }
 
 pub struct NewPayloadWithWitnessV5Request(pub NewPayloadV5Request);
@@ -1868,7 +2066,12 @@ async fn try_execute_payload(
                 parent_hash = %block.header.parent_hash,
                 "Parent state not materialized; stashing payload as ACCEPTED"
             );
-            storage.add_block(block).await?;
+            stash_accepted_block(
+                context.block_worker_channel.classifier_gate(),
+                storage,
+                block,
+            )
+            .await?;
             return Ok(PayloadStatus::accepted());
         }
     }
@@ -1884,13 +2087,25 @@ async fn try_execute_payload(
     let in_flight_payloads = context.block_worker_channel.in_flight();
     let mut payload_backup = Some(payload_backup);
     let outcome = match in_flight_payloads.join_or_start(block_hash, || {
-        enqueue_block(context, block, bal, make_witness, parent_header)
+        // Reserve a classifier slot *before* sending the block to `block_executor` so once
+        // Auth-RPC closes its classifier gate on shutdown, no late connection task can
+        // enqueue a new block whose classifier would be dropped during runtime teardown.
+        let (classifier_token, force_cancel) = context
+            .block_worker_channel
+            .try_reserve_classifier()
+            .ok_or_else(|| {
+                ChainError::Custom(
+                    "Auth-RPC server is shutting down; refusing new payload execution".to_string(),
+                )
+            })?;
+        let execution_result = enqueue_block(context, block, bal, make_witness, parent_header)?;
+        Ok::<_, ChainError>((classifier_token, force_cancel, execution_result))
     }) {
         Ok(Role::Follower { outcome }) => outcome,
         Ok(Role::Leader {
             outcome,
             completion,
-            enqueued: execution_result,
+            enqueued: (classifier_token, force_cancel, execution_result),
         }) => {
             debug!(%block_hash, %block_number, "Executing payload");
             let Some(payload) = payload_backup.take() else {
@@ -1910,15 +2125,27 @@ async fn try_execute_payload(
                 requests_hash,
                 block_access_list_hash,
             };
-            // A task of its own, so the block's status, and its bad-block record, is
-            // completed even if every request for it has gone away.
+            // A tracked task of its own, so the block's status and bad-block/sync side
+            // effects are completed even if every request for it has gone away, and
+            // Auth-RPC shutdown drains it before `store.shutdown()`. Only abort while
+            // still waiting on `execution_result`; once `classify_execution` begins, let
+            // it run to completion so `_classifier_token` is held until any DB write
+            // finishes.
             tokio::spawn(async move {
-                let result = match execution_result.await {
-                    Ok(result) => result,
-                    Err(e) => Err(ChainError::Custom(format!(
-                        "failed to receive block execution result: {e}"
-                    ))),
+                let _classifier_token = classifier_token;
+                let result = tokio::select! {
+                    biased;
+                    () = force_cancel.cancelled() => return,
+                    res = execution_result => match res {
+                        Ok(result) => result,
+                        Err(e) => Err(ChainError::Custom(format!(
+                            "failed to receive block execution result: {e}"
+                        ))),
+                    },
                 };
+                if force_cancel.is_cancelled() {
+                    return;
+                }
                 completion.publish(classify_execution(execution, result).await);
             });
             outcome
@@ -1947,6 +2174,29 @@ async fn try_execute_payload(
                 .await?;
     }
     Ok(status)
+}
+
+/// Stores `block` without executing it, for the ACCEPTED path.
+///
+/// The write runs in its own task holding a classifier gate token and ignores
+/// cancellation, so it completes even if the request is cancelled on shutdown, and
+/// Auth-RPC shutdown waits for it before the node's final `store.shutdown()` flush.
+pub(crate) async fn stash_accepted_block(
+    gate: &AuthRpcClassifierGate,
+    storage: &Store,
+    block: Block,
+) -> Result<(), RpcErr> {
+    let (write_token, _force_cancel) = gate.try_reserve().ok_or_else(|| {
+        RpcErr::Internal("Auth-RPC server is shutting down; refusing payload stash".to_string())
+    })?;
+    let stash_storage = storage.clone();
+    tokio::spawn(async move {
+        let _write_token = write_token;
+        stash_storage.add_block(block).await
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("payload stash task failed: {e}")))??;
+    Ok(())
 }
 
 /// What classifying a block's execution needs, owned so it can outlive the requests for
@@ -2843,5 +3093,342 @@ mod tests {
         let claimed = build(payload).await;
         assert_eq!(claimed.claimed_hash, genesis.hash());
         assert_eq!(claimed.lookup.unwrap().unwrap(), Some(genesis));
+    }
+
+    /// The key of the account [`amsterdam_store`] funds.
+    fn funded_key() -> secp256k1::SecretKey {
+        secp256k1::SecretKey::from_byte_array(&[0x11; 32]).unwrap()
+    }
+
+    /// A store on the Amsterdam `l1-bal.json` genesis with [`funded_key`]'s account funded,
+    /// or, with `amsterdam` false, on the same genesis with Amsterdam never activated.
+    async fn amsterdam_store(amsterdam: bool) -> Store {
+        use ethrex_common::types::{Genesis, GenesisAccount};
+
+        let public = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &funded_key())
+            .serialize_uncompressed();
+        let funded = ethrex_common::Address::from_slice(
+            &ethrex_common::utils::keccak(&public[1..]).as_bytes()[12..],
+        );
+        let mut genesis: Genesis =
+            serde_json::from_str(include_str!("../../../../fixtures/genesis/l1-bal.json")).unwrap();
+        genesis.alloc.insert(
+            funded,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(10u128.pow(24)),
+                nonce: 0,
+            },
+        );
+        if !amsterdam {
+            genesis.config.amsterdam_time = None;
+        }
+        let mut store = Store::new("new-payload-v5", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        store
+    }
+
+    /// `count` signed value transfers from [`funded_key`]'s account, nonces from zero.
+    fn signed_transfers(count: u64, chain_id: u64) -> Vec<ethrex_common::types::Transaction> {
+        use ethrex_common::types::{EIP1559Transaction, Transaction, TxKind};
+
+        (0..count)
+            .map(|nonce| {
+                let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                    chain_id,
+                    nonce,
+                    max_priority_fee_per_gas: 1_000_000_000,
+                    max_fee_per_gas: 100_000_000_000,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(ethrex_common::Address::repeat_byte(0x42)),
+                    // No value, so the recipient is never created.
+                    value: U256::zero(),
+                    ..Default::default()
+                });
+                let (payload, _) = tx.signing_payload().unwrap().unwrap();
+                let message =
+                    secp256k1::Message::from_digest(ethrex_common::utils::keccak(&payload).0);
+                let (recovery_id, signature) = secp256k1::SECP256K1
+                    .sign_ecdsa_recoverable(&message, &funded_key())
+                    .serialize_compact();
+                if let Transaction::EIP1559Transaction(inner) = &mut tx {
+                    inner.signature_r = U256::from_big_endian(&signature[..32]);
+                    inner.signature_s = U256::from_big_endian(&signature[32..]);
+                    inner.signature_y_parity = U256::from(u8::from(i32::from(recovery_id) != 0));
+                }
+                tx
+            })
+            .collect()
+    }
+
+    /// An Amsterdam block holding `tx_count` transfers, built (not stored) on
+    /// [`amsterdam_store`], with its `engine_newPayloadV5` parameters other than the payload.
+    async fn amsterdam_block(tx_count: u64) -> (Block, BlockAccessList, Vec<EncodedRequests>) {
+        use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+        use ethrex_common::types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER};
+
+        let store = amsterdam_store(true).await;
+        let blockchain = Blockchain::for_test_harness(store.clone());
+        let chain_id = store.get_chain_config().chain_id;
+        for tx in signed_transfers(tx_count, chain_id) {
+            blockchain.add_transaction_to_pool(tx).await.unwrap();
+        }
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: Default::default(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: Some(1),
+            version: 5,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let template = create_payload(&args, &store, Bytes::new()).unwrap();
+        let built = blockchain.build_payload(template).unwrap();
+        assert_eq!(built.payload.body.transactions.len() as u64, tx_count);
+        // The engine API leaves out requests with no data, as `engine_getPayload` does.
+        let requests = built
+            .requests
+            .into_iter()
+            .filter(|requests| !requests.is_empty())
+            .collect();
+        (
+            built.payload,
+            built
+                .block_access_list
+                .expect("an Amsterdam build records its access list"),
+            requests,
+        )
+    }
+
+    /// An `engine_newPayloadV5` request body with `payload` and the other parameters of
+    /// `block`, written compactly, and the byte range of each parameter in it.
+    fn new_payload_v5_body(
+        payload: &Value,
+        requests: &[EncodedRequests],
+    ) -> (String, Vec<Range<usize>>) {
+        let params = [
+            serde_json::to_string(payload).unwrap(),
+            serde_json::to_string(&Vec::<H256>::new()).unwrap(),
+            serde_json::to_string(&H256::zero()).unwrap(),
+            serde_json::to_string(requests).unwrap(),
+        ];
+        let mut body =
+            String::from(r#"{"jsonrpc":"2.0","id":7,"method":"engine_newPayloadV5","params":["#);
+        let mut ranges = Vec::new();
+        for (index, param) in params.iter().enumerate() {
+            if index > 0 {
+                body.push(',');
+            }
+            let start = body.len();
+            body.push_str(param);
+            ranges.push(start..body.len());
+        }
+        body.push_str("]}");
+        (body, ranges)
+    }
+
+    /// The Auth-RPC response to `body` on a fresh store, through the fast path when
+    /// `fast` (the request body's budget permit is there to keep) or the standard handler,
+    /// and the hashes of the bad blocks it recorded, rebuilt from the payload it kept.
+    async fn auth_response(body: &str, amsterdam: bool, fast: bool) -> (Vec<u8>, Vec<H256>) {
+        let ctx = default_context_with_storage(amsterdam_store(amsterdam).await).await;
+        let permit = fast.then(|| {
+            let budget = Arc::new(tokio::sync::Semaphore::new(1));
+            crate::rpc::BodyBudgetPermit::holding(budget.try_acquire_owned().unwrap())
+        });
+        let response = crate::rpc::handle_authrpc_request(
+            axum::extract::State(RpcApiContext::clone(&ctx)),
+            body.to_string(),
+            permit,
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        let bad_blocks = ctx.storage.get_bad_blocks().await.unwrap();
+        (bytes, bad_blocks.iter().map(Block::hash).collect())
+    }
+
+    /// The response to `payload` from the standard handler, after checking the fast path
+    /// answers with exactly the same bytes, records the same bad blocks, and takes the
+    /// request when `well_formed`.
+    async fn v5_parity(
+        payload: &Value,
+        requests: &[EncodedRequests],
+        amsterdam: bool,
+        well_formed: bool,
+    ) -> Value {
+        let (body, ranges) = new_payload_v5_body(payload, requests);
+        assert_eq!(
+            well_formed_new_payload_v5(&body, &ranges).is_some(),
+            well_formed,
+            "{payload}"
+        );
+        let (standard, standard_bad_blocks) = auth_response(&body, amsterdam, false).await;
+        let (fast, fast_bad_blocks) = auth_response(&body, amsterdam, true).await;
+        assert_eq!(
+            String::from_utf8_lossy(&standard),
+            String::from_utf8_lossy(&fast)
+        );
+        assert_eq!(standard_bad_blocks, fast_bad_blocks);
+        serde_json::from_slice(&standard).unwrap()
+    }
+
+    /// `block` passed every check made before execution, its hash among them, so its
+    /// transactions root, requests hash and block access list hash were all rebuilt right,
+    /// and was executed. Whether it then executes VALID depends on the build: the access
+    /// list executor needs the `rayon` feature, which a test build of this crate alone
+    /// leaves off, and without it execution fails the same way on both paths.
+    fn assert_executed(response: &Value, block: &Block) {
+        let result = &response["result"];
+        if result["status"] == "VALID" {
+            assert_eq!(
+                result["latestValidHash"],
+                serde_json::json!(block.hash()),
+                "{response}"
+            );
+        } else {
+            assert_eq!(result["status"], "INVALID", "{response}");
+            assert_eq!(
+                result["latestValidHash"],
+                serde_json::json!(block.header.parent_hash),
+                "{response}"
+            );
+        }
+    }
+
+    /// The `engine_newPayloadV5` fast path answers every request with the standard
+    /// handler's exact bytes: a valid block it executes, a block access list missing,
+    /// null, not hex, empty or not RLP, a list other than the one the header commits to,
+    /// a pre-Amsterdam timestamp, a header without the list hash, and transactions that
+    /// are not hex or not RLP.
+    #[tokio::test]
+    async fn new_payload_v5_fast_path_matches_the_standard_handler() {
+        let tx_count = MIN_TRANSACTIONS_FOR_PAYLOAD_POOL as u64 + 8;
+        let (block, bal, requests) = amsterdam_block(tx_count).await;
+        let valid = serde_json::json!(ExecutionPayload::from_block(block.clone(), Some(bal)));
+        let with = |field: &str, value: Value| {
+            let mut payload = valid.clone();
+            payload[field] = value;
+            payload
+        };
+        let error_message = |response: &Value| response["error"]["message"].clone();
+
+        let response = v5_parity(&valid, &requests, true, true).await;
+        assert_executed(&response, &block);
+
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("blockAccessList");
+        let response = v5_parity(&missing, &requests, true, false).await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+
+        let response = v5_parity(
+            &with("blockAccessList", Value::Null),
+            &requests,
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+
+        let response = v5_parity(
+            &with("blockAccessList", "0xzz".into()),
+            &requests,
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+
+        for undecodable in ["0x", "0x01", "0x0x01"] {
+            let response = v5_parity(
+                &with("blockAccessList", undecodable.into()),
+                &requests,
+                true,
+                false,
+            )
+            .await;
+            if undecodable == "0x0x01" {
+                assert_eq!(response["error"]["code"], -32602, "{response}");
+            } else {
+                assert_eq!(response["result"]["status"], "INVALID", "{response}");
+                assert!(
+                    response["result"]["validationError"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Failed to RLP decode BAL"),
+                    "{response}"
+                );
+            }
+        }
+
+        let other_list = format!(
+            "0x{}",
+            hex::encode(BlockAccessList::default().encode_to_vec())
+        );
+        let response = v5_parity(
+            &with("blockAccessList", other_list.into()),
+            &requests,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(response["result"]["status"], "INVALID", "{response}");
+        assert!(
+            response["result"]["validationError"]
+                .as_str()
+                .unwrap()
+                .starts_with("Invalid block hash"),
+            "{response}"
+        );
+
+        let response = v5_parity(&valid, &requests, false, true).await;
+        assert_eq!(response["error"]["code"], -38005, "{response}");
+
+        let mut header = block.header.clone();
+        header.block_access_list_hash = None;
+        let without_hash = header.compute_block_hash(&NativeCrypto);
+        let response = v5_parity(
+            &with("blockHash", serde_json::json!(without_hash)),
+            &requests,
+            true,
+            true,
+        )
+        .await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+        assert!(
+            error_message(&response)
+                .as_str()
+                .unwrap()
+                .contains("missing block_access_list_hash field"),
+            "{response}"
+        );
+
+        let mut transactions = valid["transactions"].clone();
+        transactions[0] = "0xzz".into();
+        let response = v5_parity(&with("transactions", transactions), &requests, true, true).await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+
+        let mut transactions = valid["transactions"].clone();
+        transactions[0] = "0x01ff".into();
+        let response = v5_parity(&with("transactions", transactions), &requests, true, true).await;
+        assert_eq!(response["result"]["status"], "INVALID", "{response}");
+    }
+
+    /// A small valid block, decoded on the calling thread with no header lookup ahead,
+    /// gets the same answer from both paths too.
+    #[tokio::test]
+    async fn new_payload_v5_fast_path_matches_for_a_block_decoded_inline() {
+        let (block, bal, requests) = amsterdam_block(2).await;
+        let valid = serde_json::json!(ExecutionPayload::from_block(block.clone(), Some(bal)));
+        let response = v5_parity(&valid, &requests, true, true).await;
+        assert_executed(&response, &block);
     }
 }

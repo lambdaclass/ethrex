@@ -2,7 +2,7 @@ use bytes::Bytes;
 use ethereum_types::{Address, Bloom, BloomInput, H256};
 use ethrex_crypto::Crypto;
 use ethrex_rlp::{
-    decode::{RLPDecode, get_rlp_bytes_item_payload, is_encoded_as_bytes},
+    decode::{RLPDecode, decode_bytes, decode_rlp_item, is_encoded_as_bytes},
     encode::RLPEncode,
     error::RLPDecodeError,
     structs::{Decoder, Encoder},
@@ -172,6 +172,100 @@ impl Receipt {
         })
     }
 
+    /// Calls `on_log(index, address, topics, data)` for each log of a receipt encoded with
+    /// [`Self::encode_storage`], in order, `index` counting from 0 within the receipt, and
+    /// returns how many logs it has, without building the [`Receipt`] or any [`Log`]: the
+    /// topics are read into a buffer on the stack, or on the heap past four, and the data
+    /// is borrowed from `rlp`.
+    ///
+    /// The logs of a failed transaction count for no log query, so for a failed receipt
+    /// this returns `Ok(0)` without calling `on_log` or reading past its status. Any other
+    /// receipt is checked as [`Self::decode_storage`] checks it, and fails where it fails,
+    /// except that the per-frame receipts of a frame transaction are only checked to be a
+    /// list. On an error, `on_log` may already have been called for the logs before the
+    /// malformed one.
+    pub fn scan_storage_logs<F>(rlp: &[u8], mut on_log: F) -> Result<u64, RLPDecodeError>
+    where
+        F: FnMut(u64, Address, &[H256], &[u8]),
+    {
+        let (is_list, fields, after) = decode_rlp_item(rlp)?;
+        if !is_list {
+            return Err(RLPDecodeError::UnexpectedString);
+        }
+        let (tx_type, fields) = u8::decode_unfinished(fields)?;
+        let Some(tx_type) = TxType::from_u8(tx_type) else {
+            return Err(RLPDecodeError::Custom(
+                "Invalid transaction type".to_string(),
+            ));
+        };
+        // Only the frame layout tolerates bytes after the receipt, as `decode_storage` does.
+        if tx_type != TxType::Frame && !after.is_empty() {
+            return Err(RLPDecodeError::InvalidLength);
+        }
+        let (succeeded, fields) = bool::decode_unfinished(fields)?;
+        if !succeeded {
+            return Ok(0);
+        }
+        let (_cumulative_gas_used, fields) = u64::decode_unfinished(fields)?;
+        let (is_list, mut logs, mut fields) = decode_rlp_item(fields)?;
+        if !is_list {
+            return Err(RLPDecodeError::MalformedData);
+        }
+        if tx_type == TxType::Frame {
+            let (_payer, rest) = Address::decode_unfinished(fields)?;
+            let (is_list, _frame_receipts, rest) = decode_rlp_item(rest)?;
+            if !is_list {
+                return Err(RLPDecodeError::MalformedData);
+            }
+            fields = rest;
+        }
+        if !fields.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
+
+        let mut count = 0;
+        let mut stack_topics = [H256::zero(); 4];
+        let mut heap_topics = Vec::new();
+        while !logs.is_empty() {
+            let (is_list, log, rest) = decode_rlp_item(logs)?;
+            if !is_list {
+                return Err(RLPDecodeError::UnexpectedString);
+            }
+            logs = rest;
+            let (address, log) = Address::decode_unfinished(log)?;
+            let (is_list, mut topic_items, log) = decode_rlp_item(log)?;
+            if !is_list {
+                return Err(RLPDecodeError::MalformedData);
+            }
+            let mut topic_count = 0;
+            heap_topics.clear();
+            while !topic_items.is_empty() {
+                let (topic, rest) = H256::decode_unfinished(topic_items)?;
+                topic_items = rest;
+                match stack_topics.get_mut(topic_count) {
+                    Some(slot) => *slot = topic,
+                    None => {
+                        if heap_topics.is_empty() {
+                            heap_topics.extend_from_slice(&stack_topics);
+                        }
+                        heap_topics.push(topic);
+                    }
+                }
+                topic_count += 1;
+            }
+            let (data, log) = decode_bytes(log)?;
+            if !log.is_empty() {
+                return Err(RLPDecodeError::MalformedData);
+            }
+            let topics = stack_topics
+                .get(..topic_count)
+                .unwrap_or(heap_topics.as_slice());
+            on_log(count, address, topics, data);
+            count += 1;
+        }
+        Ok(count)
+    }
+
     pub fn encode_inner_with_bloom(&self, crypto: &dyn Crypto) -> Vec<u8> {
         self.encode_inner_with_precomputed_bloom(bloom_from_logs(&self.logs, crypto))
     }
@@ -229,6 +323,13 @@ impl Receipt {
         // byte < 0x7f denotes the EIP-2718 type; otherwise it is a legacy
         // receipt (whose payload starts directly with an RLP list header).
         let (tx_type, payload) = match rlp.first() {
+            // A legacy receipt has no type prefix (EIP-2718), and the encoder never
+            // writes one: `0x00 || rlp(payload)` would be a second encoding of it.
+            Some(0x00) => {
+                return Err(RLPDecodeError::Custom(
+                    "legacy receipt with a type prefix".to_string(),
+                ));
+            }
             Some(byte) if *byte < 0x7f => {
                 let Some(tx_type) = TxType::from_u8(*byte) else {
                     return Err(RLPDecodeError::Custom(format!(
@@ -246,7 +347,8 @@ impl Receipt {
             let (payer, decoder): (Address, _) = decoder.decode_field("payer")?;
             let (frame_receipts, decoder): (Vec<FrameReceipt>, _) =
                 decoder.decode_field("frame_receipts")?;
-            let remaining = decoder.finish_unchecked();
+            // `finish`: extra fields after the known ones are a malformed receipt.
+            let remaining = decoder.finish()?;
             let payer = if payer == Address::zero() {
                 None
             } else {
@@ -276,7 +378,7 @@ impl Receipt {
             // not stored on `Receipt`.
             let (_bloom, decoder): (Bloom, _) = decoder.decode_field("bloom")?;
             let (logs, decoder) = decoder.decode_field("logs")?;
-            let remaining = decoder.finish_unchecked();
+            let remaining = decoder.finish()?;
             Ok((
                 Receipt {
                     tx_type,
@@ -525,10 +627,13 @@ impl RLPDecode for ReceiptWithBloom {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
         // The minimum size for a ReceiptWithBloom is > 256 bytes (due to the Bloom type field) meaning that it is safe
         // to check for bytes prefix to diferenticate between legacy receipts and non-legacy receipt payloads
-        let (tx_type, rlp) = if is_encoded_as_bytes(rlp)? {
-            let payload = get_rlp_bytes_item_payload(rlp)?;
+        let (tx_type, rlp, envelope_rest) = if is_encoded_as_bytes(rlp)? {
+            // `decode_bytes` checks the envelope's declared length against the input and
+            // splits off what follows it, so a wrong length is rejected rather than ignored.
+            let (payload, envelope_rest) = decode_bytes(rlp)?;
+            // No `0x0`: a legacy receipt is a bare list, never a typed envelope (EIP-2718),
+            // and the encoder never wraps one.
             let tx_type = match payload.first().ok_or(RLPDecodeError::InvalidLength)? {
-                0x0 => TxType::Legacy,
                 0x1 => TxType::EIP2930,
                 0x2 => TxType::EIP1559,
                 0x3 => TxType::EIP4844,
@@ -542,9 +647,9 @@ impl RLPDecode for ReceiptWithBloom {
                     )));
                 }
             };
-            (tx_type, &payload[1..])
+            (tx_type, &payload[1..], Some(envelope_rest))
         } else {
-            (TxType::Legacy, rlp)
+            (TxType::Legacy, rlp, None)
         };
 
         let decoder = Decoder::new(rlp)?;
@@ -561,7 +666,12 @@ impl RLPDecode for ReceiptWithBloom {
                 bloom,
                 logs,
             },
-            decoder.finish()?,
+            match (decoder.finish()?, envelope_rest) {
+                // The receipt list must fill the typed envelope exactly.
+                ([], Some(rest)) => rest,
+                (_, Some(_)) => return Err(RLPDecodeError::InvalidLength),
+                (rest, None) => rest,
+            },
         ))
     }
 }
@@ -1017,6 +1127,42 @@ mod test {
     }
 
     #[test]
+    fn decode_inner_with_bloom_is_canonical() {
+        // The eth/68 receipt path (`ReceiptItem68`). Found by the `p2p_message` fuzz
+        // target: a type-0 prefix and fields past the known ones were accepted.
+        let crypto = &ethrex_crypto::NativeCrypto;
+        let legacy = Receipt::new(TxType::Legacy, true, 21_000, vec![]);
+        let encoded = legacy.encode_inner_with_bloom(crypto);
+        assert!(Receipt::decode_inner_with_bloom(&encoded).is_ok());
+
+        let mut typed_zero = vec![0x00];
+        typed_zero.extend(&encoded);
+        assert!(Receipt::decode_inner_with_bloom(&typed_zero).is_err());
+
+        for receipt in [legacy, Receipt::new(TxType::EIP1559, true, 21_000, vec![])] {
+            let encoded = receipt.encode_inner_with_bloom(crypto);
+            let (prefix, list) = match receipt.tx_type {
+                TxType::Legacy => (&[][..], &encoded[..]),
+                _ => encoded.split_at(1),
+            };
+            // Append one extra field (`0x80`) inside the receipt's list.
+            let mut fields = ethrex_rlp::decode::decode_rlp_item(list)
+                .unwrap()
+                .1
+                .to_vec();
+            fields.push(0x80);
+            let mut extended = prefix.to_vec();
+            ethrex_rlp::encode::encode_length(fields.len(), &mut extended);
+            extended.extend(fields);
+            assert!(
+                Receipt::decode_inner_with_bloom(&extended).is_err(),
+                "{:?} receipt with an extra field must be rejected",
+                receipt.tx_type
+            );
+        }
+    }
+
+    #[test]
     fn decode_inner_with_bloom_roundtrips_legacy() {
         let receipt = Receipt {
             tx_type: TxType::Legacy,
@@ -1090,5 +1236,276 @@ mod test {
         let (decoded, _) = Receipt::decode_inner_with_bloom(&encoded).unwrap();
         assert_eq!(decoded.payer, None);
         assert_eq!(decoded, receipt);
+    }
+
+    /// What scanning a stored receipt reports: the count it returns, and each log with its
+    /// index.
+    type ScannedLogs = (u64, Vec<(u64, Log)>);
+
+    fn scan_logs(rlp: &[u8]) -> Result<ScannedLogs, RLPDecodeError> {
+        let mut logs = Vec::new();
+        let count = Receipt::scan_storage_logs(rlp, |index, address, topics, data| {
+            let log = Log {
+                address,
+                topics: topics.to_vec(),
+                data: Bytes::copy_from_slice(data),
+            };
+            logs.push((index, log));
+        })?;
+        Ok((count, logs))
+    }
+
+    /// What scanning `receipt` stored must report: no log of a failed one, and every log of
+    /// any other, in order.
+    fn logs_to_scan(receipt: &Receipt) -> ScannedLogs {
+        if !receipt.succeeded {
+            return (0, Vec::new());
+        }
+        let logs: Vec<(u64, Log)> = (0..).zip(receipt.logs.iter().cloned()).collect();
+        (logs.len() as u64, logs)
+    }
+
+    fn log_with(topics: u64, data_len: usize, seed: u64) -> Log {
+        Log {
+            address: Address::from_low_u64_be(seed),
+            topics: (0..topics)
+                .map(|topic| H256::from_low_u64_be(seed * 10 + topic))
+                .collect(),
+            data: Bytes::from(vec![seed as u8; data_len]),
+        }
+    }
+
+    fn storage_receipt(tx_type: TxType, succeeded: bool, logs: Vec<Log>) -> Receipt {
+        let mut receipt = Receipt::new(tx_type, succeeded, 21_000, logs.clone());
+        if tx_type == TxType::Frame {
+            receipt.payer = Some(Address::from_low_u64_be(7));
+            receipt.frame_receipts = Some(vec![FrameReceipt {
+                status: FRAME_RECEIPT_STATUS_SUCCESS,
+                gas_used: 21_000,
+                logs,
+            }]);
+        }
+        receipt
+    }
+
+    /// Scanning a stored receipt SHALL report the logs decoding it gives, in order and with
+    /// their indices, for every transaction type, no log, one, or many, with 0 to 5 topics,
+    /// with and without data, and none for a failed receipt, whose count is 0.
+    #[test]
+    fn scanned_storage_logs_match_the_decoded_receipt() {
+        let log_sets: Vec<Vec<Log>> = vec![
+            vec![],
+            vec![log_with(0, 0, 1)],
+            (0..=5)
+                .map(|topics| log_with(topics, 0, topics + 2))
+                .collect(),
+            (0..=5)
+                .map(|topics| log_with(topics, 3 * topics as usize + 1, topics + 20))
+                .collect(),
+            vec![
+                log_with(3, 100, 40),
+                log_with(4, 0, 41),
+                log_with(5, 56, 42),
+                log_with(2, 1, 43),
+            ],
+            (0..40)
+                .map(|n| log_with(n % 6, (n * 7 % 90) as usize, n + 50))
+                .collect(),
+        ];
+        for tx_type in [
+            TxType::Legacy,
+            TxType::EIP2930,
+            TxType::EIP1559,
+            TxType::EIP4844,
+            TxType::EIP7702,
+            TxType::Frame,
+            TxType::FeeToken,
+            TxType::Privileged,
+        ] {
+            for succeeded in [true, false] {
+                for logs in &log_sets {
+                    let receipt = storage_receipt(tx_type, succeeded, logs.clone());
+                    let rlp = receipt.encode_storage();
+                    let decoded = Receipt::decode_storage(&rlp).unwrap();
+                    let scanned = scan_logs(&rlp).unwrap();
+                    let what = format!("{tx_type:?} {succeeded} {} logs", logs.len());
+                    assert_eq!(scanned, logs_to_scan(&decoded), "{what}");
+                    assert_eq!(scanned, logs_to_scan(&receipt), "{what}");
+                }
+            }
+        }
+    }
+
+    /// Scanning a stored successful receipt SHALL fail where decoding it fails, and
+    /// otherwise report the logs decoding gives: for every truncation of it, a byte appended
+    /// to it, and each of its bytes replaced by values that break or reshape RLP items.
+    #[test]
+    fn scanning_corrupt_storage_receipts_fails_as_decoding_them() {
+        let agree = |rlp: &[u8], what: &str| match (Receipt::decode_storage(rlp), scan_logs(rlp)) {
+            (Ok(decoded), Ok(scanned)) => assert_eq!(scanned, logs_to_scan(&decoded), "{what}"),
+            (Err(_), Err(_)) => {}
+            (decoded, scanned) => panic!("{what}: decoded {decoded:?}, scanned {scanned:?}"),
+        };
+        let logs = vec![log_with(2, 3, 1), log_with(5, 60, 2), log_with(0, 0, 3)];
+        for tx_type in [TxType::Legacy, TxType::EIP1559, TxType::Frame] {
+            let rlp = storage_receipt(tx_type, true, logs.clone()).encode_storage();
+            for len in 0..rlp.len() {
+                assert!(
+                    scan_logs(&rlp[..len]).is_err(),
+                    "{tx_type:?} cut to {len} bytes"
+                );
+                agree(&rlp[..len], &format!("{tx_type:?} cut to {len} bytes"));
+            }
+            let mut extended = rlp.clone();
+            extended.push(0x01);
+            agree(&extended, &format!("{tx_type:?} with a byte appended"));
+            // A frame receipt's per-frame receipts are only checked to be a list, so a byte
+            // replaced in them is not caught.
+            if tx_type == TxType::Frame {
+                continue;
+            }
+            for position in 0..rlp.len() {
+                let original = rlp[position];
+                for value in [
+                    0x00,
+                    0x01,
+                    0x05,
+                    0x7f,
+                    0x80,
+                    0x81,
+                    0x94,
+                    0xa0,
+                    0xb7,
+                    0xb8,
+                    0xc0,
+                    0xf7,
+                    0xf8,
+                    0xff,
+                    original ^ 1,
+                ] {
+                    let mut corrupt = rlp.clone();
+                    corrupt[position] = value;
+                    agree(
+                        &corrupt,
+                        &format!("{tx_type:?} byte {position} {original:#x} -> {value:#x}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// A stored successful receipt SHALL NOT scan when its fields or its logs have the
+    /// wrong shape, as it does not decode.
+    #[test]
+    fn scanning_malformed_storage_receipts_fails() {
+        let list_of = |items: &[&[u8]]| {
+            let mut list = Vec::new();
+            items
+                .iter()
+                .fold(Encoder::new(&mut list), |list, item| list.encode_raw(item))
+                .finish();
+            list
+        };
+        let address = Address::from_low_u64_be(1).encode_to_vec();
+        let topic = H256::from_low_u64_be(2).encode_to_vec();
+        let topics = list_of(&[&topic]);
+        let data = Bytes::from_static(b"data").encode_to_vec();
+        let stored = |tx_type: u8, logs: &[u8], extra_field: bool| {
+            let mut fields = vec![
+                tx_type.encode_to_vec(),
+                true.encode_to_vec(),
+                21_000u64.encode_to_vec(),
+                logs.to_vec(),
+            ];
+            if extra_field {
+                fields.push(0u8.encode_to_vec());
+            }
+            let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+            list_of(&fields)
+        };
+        let one_log = |log_fields: &[&[u8]]| stored(2, &list_of(&[&list_of(log_fields)]), false);
+        let well_formed_logs = list_of(&[&list_of(&[&address, &topics, &data])]);
+        assert_eq!(
+            scan_logs(&stored(2, &well_formed_logs, false)).unwrap().0,
+            1
+        );
+
+        let short_address = Bytes::from(vec![1u8; 19]).encode_to_vec();
+        let short_topic = list_of(&[&Bytes::from(vec![2u8; 31]).encode_to_vec()]);
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("unknown tx type", stored(5, &well_formed_logs, false)),
+            ("field after logs", stored(2, &well_formed_logs, true)),
+            ("frame without payer", stored(6, &well_formed_logs, false)),
+            ("logs not a list", stored(2, &data, false)),
+            ("log not a list", stored(2, &list_of(&[&data]), false)),
+            (
+                "19-byte address",
+                one_log(&[&short_address, &topics, &data]),
+            ),
+            ("31-byte topic", one_log(&[&address, &short_topic, &data])),
+            ("topics not a list", one_log(&[&address, &topic, &data])),
+            ("data a list", one_log(&[&address, &topics, &topics])),
+            (
+                "field after data",
+                one_log(&[&address, &topics, &data, &data]),
+            ),
+            ("log without data", one_log(&[&address, &topics])),
+        ];
+        for (what, rlp) in cases {
+            assert!(Receipt::decode_storage(&rlp).is_err(), "{what} decoded");
+            assert!(scan_logs(&rlp).is_err(), "{what} scanned");
+        }
+    }
+
+    /// A failed receipt's logs SHALL NOT be read: scanning it reports none, even where they
+    /// are malformed and decoding the receipt fails.
+    #[test]
+    fn scanning_a_failed_storage_receipt_reads_no_logs() {
+        let stored = |succeeded: bool| {
+            let mut rlp = Vec::new();
+            Encoder::new(&mut rlp)
+                .encode_field(&(TxType::EIP1559 as u8))
+                .encode_field(&succeeded)
+                .encode_field(&21_000u64)
+                .encode_field(&Bytes::from_static(b"not a list of logs"))
+                .finish();
+            rlp
+        };
+        assert!(Receipt::decode_storage(&stored(false)).is_err());
+        assert_eq!(scan_logs(&stored(false)).unwrap(), (0, Vec::new()));
+        assert!(scan_logs(&stored(true)).is_err());
+    }
+
+    /// Found by the `rlp_roundtrip` fuzz target: a typed `ReceiptWithBloom` skipped its
+    /// envelope's length bytes without checking them, so any declared length was accepted,
+    /// and it returned the bytes left inside the envelope instead of after it, so a list
+    /// of typed receipts silently lost every receipt after the first.
+    #[test]
+    fn typed_receipt_with_bloom_checks_its_envelope_length() {
+        let receipt = ReceiptWithBloom::new(TxType::EIP1559, true, 21_000, vec![]);
+        let encoded = receipt.encode_to_vec();
+        assert_eq!(encoded[0], 0xb9, "a typed receipt is a long byte string");
+        assert_eq!(ReceiptWithBloom::decode(&encoded), Ok(receipt.clone()));
+
+        let mut wrong_length = encoded;
+        wrong_length[1] ^= 0x10;
+        assert!(ReceiptWithBloom::decode(&wrong_length).is_err());
+
+        let two = vec![receipt.clone(), receipt];
+        assert_eq!(
+            Vec::<ReceiptWithBloom>::decode(&two.encode_to_vec()),
+            Ok(two)
+        );
+
+        // Found by the same target: a legacy receipt wrapped in an envelope with type 0 is
+        // a second encoding of it, and was accepted.
+        let legacy = ReceiptWithBloom::new(TxType::Legacy, false, 42_000, vec![]);
+        let mut wrapped = vec![0x00];
+        wrapped.extend(legacy.encode_to_vec());
+        assert!(ReceiptWithBloom::decode(&Bytes::from(wrapped).encode_to_vec()).is_err());
+        assert_eq!(
+            ReceiptWithBloom::decode(&legacy.encode_to_vec()),
+            Ok(legacy)
+        );
     }
 }

@@ -178,6 +178,134 @@ pub const DEFAULT_GAP_ADMIT_OCCUPANCY_THRESHOLD: u8 = 90;
 #[cfg(feature = "rayon")]
 type TriePrefetchInput = (Vec<(Address, H256)>, Vec<Address>);
 
+/// Maximum number of active + queued synchronous C-KZG verification jobs allowed
+/// node-wide across P2P (`PooledTransactions` / `Cells`) and public RPC
+/// (`eth_sendRawTransaction`). Bounding queued waiters prevents unverified ~1 MiB blob
+/// sidecars from accumulating without limit in memory during a flood.
+#[cfg(feature = "c-kzg")]
+const KZG_VERIFY_MAX_PENDING: usize = 16;
+
+/// Error returned when acquiring a slot on [`KzgVerifyLimiter`].
+#[cfg(feature = "c-kzg")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum KzgVerifyAcquireError {
+    #[error("KZG verification queue is full; try again later")]
+    Overloaded,
+    #[error("KZG verification limiter closed")]
+    Closed,
+}
+
+/// RAII permit representing one active C-KZG verification job and its queue reservation.
+/// `_active` is declared first so it drops first and wakes the next queued waiter before
+/// opening a new queue slot.
+#[cfg(feature = "c-kzg")]
+pub struct KzgVerifyPermit {
+    _active: tokio::sync::OwnedSemaphorePermit,
+    _queued: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Two-level limiter for offloaded synchronous C-KZG verification:
+/// - `queued` bounds total in-flight + waiting jobs non-blockingly (preventing OOM from
+///   retained blob sidecars under flood);
+/// - `active` bounds concurrent CPU threads running C-KZG FFI so blob bursts cannot
+///   saturate all cores and starve `engine_newPayload`.
+#[cfg(feature = "c-kzg")]
+pub struct KzgVerifyLimiter {
+    active: Arc<tokio::sync::Semaphore>,
+    queued: Arc<tokio::sync::Semaphore>,
+}
+
+/// Error returned when running a blocking C-KZG verification job on [`KzgVerifyLimiter`].
+#[cfg(feature = "c-kzg")]
+#[derive(Debug, thiserror::Error)]
+pub enum KzgVerifyRunError {
+    #[error(transparent)]
+    Acquire(#[from] KzgVerifyAcquireError),
+    #[error("failed to spawn blocking worker thread for KZG verification")]
+    SpawnFailed,
+    #[error("KZG verification task failed: {0}")]
+    Join(#[from] tokio::task::JoinError),
+}
+
+#[cfg(feature = "c-kzg")]
+impl KzgVerifyLimiter {
+    pub(crate) fn new(active_permits: usize, max_pending: usize) -> Self {
+        let active_permits = active_permits.max(1);
+        let max_pending = max_pending.max(active_permits);
+        Self {
+            active: Arc::new(tokio::sync::Semaphore::new(active_permits)),
+            queued: Arc::new(tokio::sync::Semaphore::new(max_pending)),
+        }
+    }
+
+    /// Acquires a bounded KZG verification permit. Fails immediately with
+    /// [`KzgVerifyAcquireError::Overloaded`] if `max_pending` jobs are already active or
+    /// waiting; otherwise awaits an active CPU verification slot.
+    pub async fn acquire(&self) -> Result<KzgVerifyPermit, KzgVerifyAcquireError> {
+        let queued = match Arc::clone(&self.queued).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                return Err(KzgVerifyAcquireError::Overloaded);
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(KzgVerifyAcquireError::Closed);
+            }
+        };
+        let active = Arc::clone(&self.active)
+            .acquire_owned()
+            .await
+            .map_err(|_| KzgVerifyAcquireError::Closed)?;
+        Ok(KzgVerifyPermit {
+            _active: active,
+            _queued: queued,
+        })
+    }
+
+    /// Acquires a bounded KZG verification permit and executes `f` on Tokio's blocking
+    /// thread pool.
+    ///
+    /// Catches Tokio worker-spawn panics and drops both the permit and `f` immediately
+    /// via a shared slot so an orphaned queued closure neither retains sidecar buffers nor
+    /// runs `f` without a permit if a worker starts later. Once scheduled normally, the
+    /// permit stays held until `f` completes even if the awaiting future is cancelled.
+    pub async fn run_blocking<F, T>(&self, f: F) -> Result<T, KzgVerifyRunError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.acquire().await?;
+        let job_slot = Arc::new(std::sync::Mutex::new(Some((permit, f))));
+        let task_job = Arc::clone(&job_slot);
+        let handle = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tokio::task::spawn_blocking(move || {
+                let (_permit, f) = task_job.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+                Some(f())
+            })
+        })) {
+            Ok(handle) => handle,
+            Err(_) => {
+                drop(job_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+                return Err(KzgVerifyRunError::SpawnFailed);
+            }
+        };
+        match handle.await.map_err(KzgVerifyRunError::Join)? {
+            Some(res) => Ok(res),
+            None => Err(KzgVerifyRunError::SpawnFailed),
+        }
+    }
+}
+
+/// Node-wide bounded limiter for offloaded synchronous C-KZG verification tasks
+/// (`blobs_bundle.verify_kzg_proofs` and eth/72 cell-proof batch verification).
+#[cfg(feature = "c-kzg")]
+pub fn kzg_verify_limiter() -> &'static KzgVerifyLimiter {
+    static LIMITER: OnceLock<KzgVerifyLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        let active_permits = (ethrex_common::utils::effective_fast_cpus() / 2).clamp(1, 4);
+        KzgVerifyLimiter::new(active_permits, KZG_VERIFY_MAX_PENDING)
+    })
+}
+
 /// Maximum pending values queued for off-thread drop before falling back to synchronous drop,
 /// preventing unbounded memory growth under sustained burst load.
 const DROP_QUEUE_CAP: usize = 64;
@@ -4037,53 +4165,85 @@ impl Blockchain {
         }
 
         // Validate blobs bundle after checking if it's already added.
-        if let Transaction::EIP4844Transaction(transaction) = &transaction {
+        // Run cheap structural checks inline, then offload synchronous C-KZG proof verification
+        // (which can take 30–130 ms on Fulu/Osaka 128-cell proofs) to `spawn_blocking` under a
+        // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
+        // burst of blob txs cannot saturate all CPU cores.
+        let blobs_bundle = if let Transaction::EIP4844Transaction(transaction) = &transaction {
             // eth/72 elided bundles carry commitments + cell proofs but no blobs;
             // full KZG verification is deferred until cells are fetched via GetCells.
             if blobs_bundle.blobs.is_empty() && !blobs_bundle.commitments.is_empty() {
                 blobs_bundle.validate_elided(transaction, fork)?;
+                blobs_bundle
             } else {
-                blobs_bundle.validate(transaction, fork)?;
+                blobs_bundle.validate_cheap(transaction, fork)?;
+                kzg_verify_limiter()
+                    .run_blocking(move || {
+                        blobs_bundle.verify_kzg_proofs()?;
+                        Ok::<_, ethrex_common::types::BlobsBundleError>(blobs_bundle)
+                    })
+                    .await
+                    .map_err(|err| match err {
+                        KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
+                        | KzgVerifyRunError::SpawnFailed => MempoolError::KzgVerificationOverloaded,
+                        other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
+                    })??
             }
-        }
+        } else {
+            blobs_bundle
+        };
 
         let sender = transaction.sender(&NativeCrypto)?;
 
-        // Validate transaction. The returned `sender_admission` carries the
-        // per-sender gate inputs, re-checked atomically inside `add_transaction`,
-        // which also removes any same-nonce tx being replaced under the same lock
-        // (#6938) — so no separate pre-removal here.
-        let (frame_reservation, sender_admission) =
-            self.validate_transaction(&transaction, sender).await?;
+        // Re-check for a concurrent duplicate that landed while KZG verification was
+        // running off-thread, before `validate_transaction` counts the pooled copy
+        // against the sender's cumulative balance.
+        if self.mempool.contains_tx(hash)? {
+            if !broadcast {
+                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
+            }
+            return Ok(hash);
+        }
 
-        // Add blobs bundle before the transaction so that when add_transaction
-        // notifies payload builders the blob data is already available.
-        self.mempool.add_blobs_bundle(hash, blobs_bundle)?;
-        // If the tx insert fails after the bundle was stored, roll back the
-        // orphaned bundle so it isn't leaked in the pool. Best-effort: keep the
-        // original error (a failing insert means the write lock is poisoned or
-        // eviction failed, in which case the cleanup can't do better anyway).
-        let mempool_tx = MempoolTransaction::new(transaction, sender);
-        let inserted = if broadcast {
-            self.mempool.add_transaction(
-                hash,
-                sender,
-                mempool_tx,
-                frame_reservation,
-                sender_admission,
-            )
-        } else {
-            self.mempool.add_transaction_no_broadcast(
-                hash,
-                sender,
-                mempool_tx,
-                frame_reservation,
-                sender_admission,
-            )
+        // Validate transaction. The returned `sender_admission` carries the
+        // per-sender gate inputs, re-checked atomically inside `add_blob_transaction`,
+        // which also re-checks duplicate hashes and inserts the blobs bundle + tx
+        // under a single write lock so concurrent submissions cannot strip the sidecar.
+        let (frame_reservation, sender_admission) = match self
+            .validate_transaction(&transaction, sender)
+            .await
+        {
+            Ok(validated) => validated,
+            Err(err) => {
+                if self.mempool.contains_tx(hash)? {
+                    if !broadcast {
+                        warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
+                    }
+                    return Ok(hash);
+                }
+                return Err(err);
+            }
         };
-        if let Err(e) = inserted {
-            let _ = self.mempool.remove_blobs_bundle(&hash);
-            return Err(e);
+
+        let mempool_tx = MempoolTransaction::new(transaction, sender);
+        if broadcast {
+            self.mempool.add_blob_transaction(
+                hash,
+                sender,
+                mempool_tx,
+                blobs_bundle,
+                frame_reservation,
+                sender_admission,
+            )?;
+        } else {
+            self.mempool.add_blob_transaction_no_broadcast(
+                hash,
+                sender,
+                mempool_tx,
+                blobs_bundle,
+                frame_reservation,
+                sender_admission,
+            )?;
         }
         Ok(hash)
     }
@@ -6492,5 +6652,136 @@ mod reorg_guard_tests {
             !blockchain.is_reorg_in_progress(),
             "flag must be cleared after a panicking guard scope"
         );
+    }
+
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn kzg_verify_limiter_caps_pending_and_releases_on_cancel() {
+        let limiter = Arc::new(KzgVerifyLimiter::new(1, 2));
+
+        // 1st permit takes the only active slot and 1/2 pending slots.
+        let first = limiter.acquire().await.expect("first permit");
+
+        // 2nd caller takes the 2/2 pending slot and waits for the active slot.
+        let limiter_wait = Arc::clone(&limiter);
+        let waiter = tokio::spawn(async move { limiter_wait.acquire().await });
+        for _ in 0..32 {
+            if limiter.queued.available_permits() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(limiter.queued.available_permits(), 0);
+
+        // 3rd caller must fail fast with Overloaded instead of queueing unboundedly.
+        assert_eq!(
+            limiter.acquire().await.err(),
+            Some(KzgVerifyAcquireError::Overloaded)
+        );
+
+        // Cancelling the waiter must release its queued slot immediately.
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(limiter.queued.available_permits(), 1);
+
+        // Now a new waiter can occupy the freed pending slot and acquire once `first` drops.
+        let limiter_next = Arc::clone(&limiter);
+        let next_waiter = tokio::spawn(async move { limiter_next.acquire().await });
+        for _ in 0..32 {
+            if limiter.queued.available_permits() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(first);
+        let second = next_waiter
+            .await
+            .expect("task join")
+            .expect("second permit after first drops");
+        drop(second);
+    }
+
+    /// Cancelling a caller after its verification job has started on the blocking pool
+    /// must not free the CPU slot: the permit belongs to the job, so a second
+    /// verification starts only once the first has actually returned. Otherwise request
+    /// lifetimes shorter than verification jobs would let more than `active` jobs run.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kzg_verify_limiter_holds_permit_until_cancelled_job_exits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::oneshot;
+
+        const MAX_PENDING: usize = 4;
+        let limiter = Arc::new(KzgVerifyLimiter::new(1, MAX_PENDING));
+        let first_exited = Arc::new(AtomicBool::new(false));
+
+        // The first job reports that it is running, then blocks until released.
+        let (first_started_tx, first_started_rx) = oneshot::channel::<()>();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel::<()>();
+        let first_caller = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            let exited = Arc::clone(&first_exited);
+            async move {
+                limiter
+                    .run_blocking(move || {
+                        let _ = first_started_tx.send(());
+                        let _ = release_first_rx.recv();
+                        exited.store(true, Ordering::Release);
+                    })
+                    .await
+            }
+        });
+        first_started_rx.await.expect("first job never started");
+
+        // Cancel the caller while its job is still running.
+        first_caller.abort();
+        let cancelled = first_caller
+            .await
+            .expect_err("first caller was not cancelled");
+        assert!(cancelled.is_cancelled());
+        assert_eq!(
+            limiter.active.available_permits(),
+            0,
+            "cancelling the caller released the CPU slot while its job is still running"
+        );
+
+        // The second job records whether the first had exited when it started.
+        let queued_before_second = limiter.queued.available_permits();
+        let (second_started_tx, mut second_started_rx) = oneshot::channel::<bool>();
+        let second_caller = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            let exited = Arc::clone(&first_exited);
+            async move {
+                limiter
+                    .run_blocking(move || {
+                        let _ = second_started_tx.send(exited.load(Ordering::Acquire));
+                    })
+                    .await
+            }
+        });
+        // Once the second caller holds its queued slot it is waiting for the CPU slot,
+        // which the running first job still owns.
+        while limiter.queued.available_permits() == queued_before_second {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            matches!(
+                second_started_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "second verification started while the first was still running"
+        );
+
+        release_first_tx.send(()).expect("first job gone");
+        let first_had_exited = second_started_rx.await.expect("second job never started");
+        assert!(
+            first_had_exited,
+            "second verification started before the first exited"
+        );
+        second_caller
+            .await
+            .expect("second caller panicked")
+            .expect("second verification failed");
+        assert_eq!(limiter.active.available_permits(), 1);
     }
 }

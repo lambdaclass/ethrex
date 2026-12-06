@@ -3,7 +3,7 @@ use ethrex_common::{
     types::{BlockHash, BlockHeader, BlockNumber},
 };
 use ethrex_metrics::metrics;
-use ethrex_storage::{Store, error::StoreError};
+use ethrex_storage::{Store, error::StoreError, reorg_marker::DeepReorgMarker};
 use std::collections::HashMap;
 use tracing::{error, info, warn};
 
@@ -177,7 +177,9 @@ async fn apply_fork_choice_with_hook(
         }
 
         // Find blocks that will be part of the new canonical chain.
-        let Some(new_canonical_blocks) = find_link_with_canonical_chain(store, &head).await? else {
+        let Some(new_canonical_blocks) =
+            find_link_with_canonical_chain(store, &head, head_is_canonical).await?
+        else {
             return Err(InvalidForkChoice::UnlinkedHead);
         };
         (head_is_canonical, new_canonical_blocks)
@@ -248,10 +250,19 @@ async fn apply_fork_choice_with_hook(
         ));
     }
 
-    let Some(link_header) = store.get_block_header_by_hash(link_block_hash)? else {
-        // Probably unreachable, but we return this error just in case.
-        error!("Link block not found although it was just retrieved from the DB");
-        return Err(InvalidForkChoice::UnlinkedHead);
+    // The link block is the head itself on the common paths (a head extending the
+    // canonical chain, or an already canonical head), whose header is in hand.
+    let read_link_header;
+    let link_header = if link_block_hash == head_hash {
+        &head
+    } else {
+        let Some(header) = store.get_block_header_by_hash(link_block_hash)? else {
+            // Probably unreachable, but we return this error just in case.
+            error!("Link block not found although it was just retrieved from the DB");
+            return Err(InvalidForkChoice::UnlinkedHead);
+        };
+        read_link_header = header;
+        &read_link_header
     };
 
     // If the state can't be constructed from the DB, the caller starts a sync
@@ -340,7 +351,8 @@ fn check_order(
 
 // Find branch of the blockchain connecting a block with the canonical chain. Returns the
 // number-hash pairs representing all blocks in that brunch. If genesis is reached and the link
-// hasn't been found, an error is returned.
+// hasn't been found, an error is returned. `block_is_canonical` says whether the canonical
+// chain holds the block, which every caller has already read.
 //
 // Return values:
 // - Err(StoreError): a db-related error happened.
@@ -351,12 +363,12 @@ fn check_order(
 async fn find_link_with_canonical_chain(
     store: &Store,
     block_header: &BlockHeader,
+    block_is_canonical: bool,
 ) -> Result<Option<Vec<(BlockNumber, BlockHash)>>, StoreError> {
     let mut block_number = block_header.number;
-    let block_hash = block_header.hash();
     let mut branch = Vec::new();
 
-    if is_canonical(store, block_number, block_hash).await? {
+    if block_is_canonical {
         return Ok(Some(branch));
     }
 
@@ -538,7 +550,7 @@ async fn reorg_apply_deep(
     // Branch is head's non-canonical ancestors, in descending order. The
     // deepest entry's `(number-1)` is the pivot. Head itself is NOT in the
     // branch and must be appended to the replay list below.
-    let new_canonical_blocks = find_link_with_canonical_chain(store, &head)
+    let new_canonical_blocks = find_link_with_canonical_chain(store, &head, head_is_canonical)
         .await?
         .ok_or(InvalidForkChoice::UnlinkedHead)?;
 
@@ -667,18 +679,42 @@ async fn reorg_apply_deep(
         None
     };
 
+    // The new chain becomes canonical while the state on disk is still the old
+    // chain's block `edge`, until the first new-chain layer commits (the
+    // reconciliation). The marker, written with the forkchoice update, lets a restart
+    // in between rebuild the pivot's state (see `ethrex_storage::reorg_marker`).
+    let reorg_marker = match (
+        store.get_state_history_block_hash(edge)?,
+        store.get_canonical_block_hash_sync(pivot_number)?,
+    ) {
+        (Some(old_tip_hash), Some(pivot_hash)) => DeepReorgMarker {
+            old_tip_number: edge,
+            old_tip_hash,
+            pivot_number,
+            pivot_hash,
+        },
+        _ => {
+            error!(
+                edge,
+                pivot_number, "deep-reorg: old tip or pivot hash missing"
+            );
+            return Err(InvalidForkChoice::StateNotReachable);
+        }
+    };
+
     // Invalidate any in-flight mempool maintenance right before committing the reorged head,
     // restoring any pending sweep if the DB commit fails.
     let (saved_gen, saved_pending) = blockchain.invalidate_fcu_pool_maintenance_returning_pending();
 
     if let Err(err) = store
-        .forkchoice_update_locked(
+        .forkchoice_update_locked_with_marker(
             &fcu_guard,
             new_canonical_blocks,
             head.number,
             head_hash,
             safe_res.map(|h| h.number),
             finalized_res.map(|h| h.number),
+            Some(reorg_marker),
         )
         .await
     {

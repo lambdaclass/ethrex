@@ -1,0 +1,98 @@
+# Inventory of `unsafe` code under crates/, checked by
+# .github/scripts/check_unsafe_inventory.py (run in .github/workflows/pr_lint_unsafe.yaml).
+#
+# Format: <count> <path> <status> <reason>
+#   count   `unsafe` keyword tokens, not counting comments, strings or char literals
+#           (blocks, fn, impl, extern, trait); print the current counts with
+#           `check_unsafe_inventory.py --counts`
+#   status  miri:   run under Miri: .github/scripts/miri.sh tests the file's crate
+#                   (unfiltered, or with a filter naming the file's module; the check
+#                   verifies this), the crate denies clippy::undocumented_unsafe_blocks,
+#                   and a test reaches the code
+#           exempt: not run under Miri, for the reason given
+#
+# Adding `unsafe` to a file, or a new file with `unsafe`, fails CI until the count
+# here is updated. For a `miri` file that means a SAFETY comment and a test Miri
+# runs; otherwise list it as `exempt` with the reason Miri cannot cover it.
+
+# --- Covered by Miri ---
+3 crates/common/rlp/encode.rs miri ByteCounter: unsafe impl BufMut (plus advance_mut in its test)
+22 crates/common/types/account.rs miri SSE2/SSSE3 (x86_64) and NEON (aarch64) lanes for jumpdest analysis; Miri runs the x86_64 side
+3 crates/common/types/unsync_cell.rs miri ZisK-guest OnceCell (UnsafeCell); compiled for host tests so Miri checks it
+39 crates/common/trie/nibbles.rs miri SIMD nibble expand/pack/prefix kernels and their Vec/array writers
+2 crates/common/trie/node.rs miri no_std OnceLock (UnsafeCell)
+
+# --- ethrex-crypto: assembly and C libraries ---
+14 crates/common/crypto/benches/bls_single_op.rs exempt FFI: blst (C), benchmark only
+2 crates/common/crypto/blake2f/aarch64.rs exempt NEON intrinsics, aarch64 only; Miri CI runs x86_64
+3 crates/common/crypto/blake2f/x86_64.rs exempt FFI: assembly _blake2b_f
+29 crates/common/crypto/bls_blst.rs exempt FFI: blst (C)
+8 crates/common/crypto/bn254/fields.rs exempt inline asm (x86_64 field arithmetic)
+8 crates/common/crypto/keccak/avx512vl.rs exempt AVX-512 kernel, compiled out under cfg(miri); not yet covered
+17 crates/common/crypto/keccak/mod.rs exempt FFI: global_asm SHA3_absorb/SHA3_squeeze; Miri builds use the tiny-keccak path instead
+7 crates/common/crypto/keccak/simd_batch.rs exempt AVX2 4/8-way keccak, compiled out under cfg(miri); pure Rust, candidate for coverage
+1 crates/common/crypto/u256_div.rs exempt inline asm (x86_64 div)
+
+# --- ethrex-common: OS calls ---
+2 crates/common/fd_limit.rs exempt FFI: libc getrlimit/setrlimit
+4 crates/common/utils.rs exempt FFI: libc sched_getaffinity/sched_setaffinity/CPU_SET
+
+# --- zkVM guests: precompile syscalls and guest-only code ---
+18 crates/guest-program/src/crypto/zisk.rs exempt FFI: ZisK zkvm_* precompile syscalls, guest only
+4 crates/guest-program/stateless-validator/src/crypto/openvm.rs exempt OpenVM unchecked curve constructors, openvm feature only
+24 crates/guest-program/stateless-validator/src/crypto/zkvm_interface.rs exempt FFI: zkvm_* precompile syscalls, guest only
+73 crates/guest-program-v2/bin/zisk/src/main.rs exempt ZisK guest entry point: heap and input syscalls
+4 crates/guest-program-v2/crates/crypto/src/blake2b_round.rs exempt FFI: ZisK syscalls
+29 crates/guest-program-v2/crates/crypto/src/bls12_381_tower.rs exempt FFI: ZisK syscalls
+10 crates/guest-program-v2/crates/crypto/src/bls12_g1.rs exempt FFI: ZisK syscalls
+3 crates/guest-program-v2/crates/crypto/src/bls12_g2_msm.rs exempt FFI: blst (C) on the host side
+40 crates/guest-program-v2/crates/crypto/src/bls12_pairing.rs exempt FFI: ZisK syscalls
+12 crates/guest-program-v2/crates/crypto/src/bls12_twist.rs exempt FFI: ZisK syscalls
+14 crates/guest-program-v2/crates/crypto/src/bn254_final_exp.rs exempt FFI: ZisK syscalls
+13 crates/guest-program-v2/crates/crypto/src/bn254_g1.rs exempt FFI: ZisK syscalls
+4 crates/guest-program-v2/crates/crypto/src/bn254_pairing.rs exempt FFI: ZisK syscalls
+18 crates/guest-program-v2/crates/crypto/src/host/bls12_381.rs exempt FFI: blst (C)
+5 crates/guest-program-v2/crates/crypto/src/kzg_lines.rs exempt FFI: blst (C)
+29 crates/guest-program-v2/crates/crypto/src/kzg.rs exempt FFI: ZisK syscalls
+16 crates/guest-program-v2/crates/crypto/src/modexp384.rs exempt FFI: ZisK arith_mod syscall over raw pointers
+36 crates/guest-program-v2/crates/crypto/src/modexp_long.rs exempt ZisK syscalls plus MaybeUninit tables; pure-Rust parts not yet covered
+14 crates/guest-program-v2/crates/crypto/src/parts.rs exempt pure Rust (slice reinterpretation); guest-program-v2 not yet in the Miri job
+19 crates/guest-program-v2/crates/crypto/src/profile.rs exempt pure Rust (profiling registry); guest-program-v2 not yet in the Miri job
+34 crates/guest-program-v2/crates/crypto/src/secp256k1.rs exempt FFI: ZisK syscalls
+25 crates/guest-program-v2/crates/crypto/src/zisk.rs exempt ZisK guest memory-mapped addresses and syscalls
+32 crates/guest-program-v2/crates/crypto/tests/support/mod.rs exempt FFI: blst (C), test support
+36 crates/guest-program-v2/crates/crypto/tests/zisk_vector_coverage.rs exempt FFI: blst (C), test only
+176 crates/guest-program-v2/crates/evm/src/arith.rs exempt pure Rust (raw-pointer word ops); guest-program-v2 not yet in the Miri job
+18 crates/guest-program-v2/crates/evm/src/bitwise.rs exempt pure Rust (raw-pointer word ops); guest-program-v2 not yet in the Miri job
+7 crates/guest-program-v2/crates/evm/src/code.rs exempt pure Rust (slice reinterpretation); guest-program-v2 not yet in the Miri job
+2 crates/guest-program-v2/crates/evm/src/frames.rs exempt pure Rust; guest-program-v2 not yet in the Miri job
+28 crates/guest-program-v2/crates/evm/src/interpreter.rs exempt pure Rust (raw calldata/code views); guest-program-v2 not yet in the Miri job
+5 crates/guest-program-v2/crates/evm/src/interpreter/threaded.rs exempt pure Rust (threaded dispatch); guest-program-v2 not yet in the Miri job
+10 crates/guest-program-v2/crates/evm/src/memory.rs exempt pure Rust; guest-program-v2 not yet in the Miri job
+9 crates/guest-program-v2/crates/evm/tests/memory_bound.rs exempt test-only GlobalAlloc counter delegating to System
+4 crates/guest-program-v2/crates/primitives/src/chunks.rs exempt pure Rust (MaybeUninit storage); guest-program-v2 not yet in the Miri job
+3 crates/guest-program-v2/crates/primitives/src/hash_table.rs exempt pure Rust (MaybeUninit slots); guest-program-v2 not yet in the Miri job
+9 crates/guest-program-v2/crates/primitives/src/testing.rs exempt test-only GlobalAlloc counter delegating to System
+3 crates/guest-program-v2/crates/ssz/src/merkle.rs exempt pure Rust (MaybeUninit nodes); guest-program-v2 not yet in the Miri job
+9 crates/guest-program-v2/crates/stateless/tests/memory_bound.rs exempt test-only GlobalAlloc counter delegating to System
+5 crates/guest-program-v2/crates/trie/src/witness.rs exempt pure Rust (unsafe marker trait); guest-program-v2 not yet in the Miri job
+9 crates/guest-program-v2/crates/trie/tests/memory_bound.rs exempt test-only GlobalAlloc counter delegating to System
+19 crates/guest-program-v2/fuzz-diff/src/precompile_inputs.rs exempt FFI: blst (C), fuzzing only
+
+# --- Storage ---
+11 crates/storage/backend/rocksdb.rs exempt FFI: RocksDB (C++)
+
+# --- LEVM: pure Rust, not yet in the Miri job ---
+47 crates/vm/levm/src/basic_block.rs exempt pure Rust (unchecked bytecode/stack access); levm not yet in the Miri job
+12 crates/vm/levm/src/call_frame.rs exempt pure Rust (unchecked stack); levm not yet in the Miri job
+2 crates/vm/levm/src/db/gen_db.rs exempt pure Rust (raw &mut account reborrow); levm not yet in the Miri job
+15 crates/vm/levm/src/memory.rs exempt pure Rust (shared buffer); levm not yet in the Miri job
+1 crates/vm/levm/src/opcode_handlers/bitwise_comparison.rs exempt pure Rust; levm not yet in the Miri job
+3 crates/vm/levm/src/opcode_handlers/block.rs exempt pure Rust; levm not yet in the Miri job
+1 crates/vm/levm/src/opcode_handlers/dup.rs exempt pure Rust; levm not yet in the Miri job
+4 crates/vm/levm/src/opcode_handlers/environment.rs exempt pure Rust; levm not yet in the Miri job
+2 crates/vm/levm/src/opcode_handlers/exchange.rs exempt pure Rust; levm not yet in the Miri job
+1 crates/vm/levm/src/opcode_handlers/logging.rs exempt pure Rust; levm not yet in the Miri job
+1 crates/vm/levm/src/opcode_handlers/push.rs exempt pure Rust (get_unchecked); levm not yet in the Miri job
+5 crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs exempt pure Rust; levm not yet in the Miri job
+41 crates/vm/levm/src/vm.rs exempt pure Rust (raw call-frame pointers); levm not yet in the Miri job

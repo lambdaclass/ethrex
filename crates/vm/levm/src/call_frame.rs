@@ -365,14 +365,11 @@ pub struct CallFrame {
     ///
     /// Additionally, gas limit won't be a problem since https://eips.ethereum.org/EIPS/eip-7825 limits it to 2^24, which is lower than i64::MAX.
     pub gas_remaining: i64,
-    /// Pointer to the padded dispatch buffer (`quickened` when `basic_blocks` is attached,
-    /// otherwise `bytecode.dispatch_buf()`). Always valid for `0..bytecode.len() + BYTECODE_PADDING`.
-    pub(crate) dispatch_ptr: *const u8,
     pub stack: Stack,
     /// Bytecode to execute.
     /// Its hash field will be bogus for initcodes, as it is inaccessible to the VM
     /// unless associated to an account, which doesn't happen for its initcode.
-    /// Kept `pub(crate)` so external callers cannot overwrite it without refreshing `dispatch_ptr`.
+    /// Kept `pub(crate)` so external callers cannot overwrite it without invalidating `basic_blocks`.
     pub(crate) bytecode: Code,
     /// Thread-local handle to the compiled basic-block table for `bytecode`.
     pub(crate) basic_blocks: Option<crate::basic_block::BasicBlockHandle>,
@@ -824,7 +821,6 @@ impl CallFrame {
         memory: Memory,
     ) -> Self {
         // Note: Do not use ..Default::default() because it has runtime cost.
-        let dispatch_ptr = bytecode.dispatch_buf().as_ptr();
 
         #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
         Self {
@@ -834,7 +830,6 @@ impl CallFrame {
             to,
             code_address,
             bytecode,
-            dispatch_ptr,
             basic_blocks: None,
             msg_value,
             calldata,
@@ -869,19 +864,6 @@ impl CallFrame {
         }
     }
 
-    /// Reads the next opcode from the quickened dispatch buffer (with `0xEE` sentinels at
-    /// fused basic-block starts) in a single pointer load with zero branch overhead.
-    #[inline(always)]
-    pub(crate) fn next_quickened_opcode(&self) -> u8 {
-        // SAFETY: `dispatch_ptr` points to either `bytecode.dispatch_buf()` or
-        // `basic_blocks`'s `quickened` slice (same length `bytecode_len + BYTECODE_PADDING`),
-        // both kept alive by `self`.
-        #[expect(unsafe_code, reason = "pc bounded by padded bytecode len")]
-        unsafe {
-            *self.dispatch_ptr.add(self.pc)
-        }
-    }
-
     pub fn pc(&self) -> usize {
         self.pc
     }
@@ -913,7 +895,6 @@ impl CallFrame {
     pub fn set_code(&mut self, code: Code) -> Result<(), VMError> {
         self.bytecode = code;
         self.basic_blocks = None;
-        self.dispatch_ptr = self.bytecode.dispatch_buf().as_ptr();
         Ok(())
     }
 }
@@ -954,7 +935,6 @@ impl<'a> VM<'a> {
             && let Some(handle) =
                 crate::basic_block::get_or_compile(&self.current_call_frame.bytecode)
         {
-            self.current_call_frame.dispatch_ptr = handle.as_table().quickened_ptr();
             self.current_call_frame.basic_blocks = Some(handle);
         }
     }

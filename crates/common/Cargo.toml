@@ -74,3 +74,8 @@ path = "./common.rs"
 [lints.clippy]
 unwrap_used = "deny"
 redundant_clone = "warn"
+
+[lints.rust]
+# The ZisK guest target (`riscv64ima-zisk-zkvm-elf`) is not a built-in rustc target,
+# so its vendor is unknown to the check-cfg list.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_vendor, values("zisk"))'] }

@@ -36,6 +36,7 @@ spawned-rt.workspace = true
 spawned-concurrency.workspace = true
 sha2.workspace = true
 futures.workspace = true
+arc-swap.workspace = true
 indexmap.workspace = true
 rustc-hash.workspace = true
 rocksdb = { workspace = true, optional = true }
@@ -72,6 +73,9 @@ c-kzg = ["ethrex-blockchain/c-kzg", "ethrex-common/c-kzg"]
 sync-test = []
 l2 = ["dep:ethrex-storage-rollup", "dep:ethrex-l2-common"]
 test-utils = []
+# Deterministic RLPx session and handshake entry points for the cargo-fuzz targets in
+# `fuzz/`. Never enable it in a node build: it hard-codes the session keys.
+fuzzing = []
 metrics = ["dep:ethrex-metrics"]
 
 [lints.clippy]

@@ -149,5 +149,10 @@ ethrex-common = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
+[dev-dependencies]
+ethrex-storage = { workspace = true, features = ["testing"] }
+ethrex-trie.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

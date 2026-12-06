@@ -21,17 +21,19 @@ use crate::{
         Overlay, OverlayCf, TrieLayerCache, TrieWrapper, account_leaf_key,
         prefixed_storage_leaf_key,
     },
+    reorg_marker::{DEEP_REORG_MARKER_KEY, DeepReorgMarker},
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, BackendTrieDBLocked, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
 };
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use ethrex_common::{
-    Address, H256, U256,
-    seeded_hash::{SeededHashSet, SeededState},
+    Address, Bytes, H256, U256,
+    seeded_hash::{SeededHashMap, SeededHashSet, SeededState},
     types::{
         AccountInfo, AccountState, AccountUpdate, Block, BlockBody, BlockHash, BlockHeader,
-        BlockNumber, ChainConfig, Code, CodeMetadata, ForkId, Genesis, GenesisAccount, Index,
+        BlockNumber, ChainConfig, Code, CodeMetadata, ForkId, Genesis, GenesisAccount, Index, Log,
         Receipt, Transaction,
         block_access_list::BlockAccessList,
         block_execution_witness::{ExecutionWitness, RpcExecutionWitness},
@@ -40,6 +42,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
 use ethrex_rlp::{
+    constants::RLP_NULL,
     decode::{RLPDecode, decode_bytes, decode_rlp_item},
     encode::RLPEncode,
     error::RLPDecodeError,
@@ -58,8 +61,8 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TryRecvError, sync_channel},
     },
     thread::JoinHandle,
@@ -91,9 +94,460 @@ pub const BATCH_COMMIT_THRESHOLD: usize = 4;
 const KEYS_PER_SHARD: usize = 256;
 const MAX_SHARDS: usize = 64;
 
+#[cfg(test)]
+thread_local! {
+    /// Runs on this thread once a batched flat-table read has bound its view, before any
+    /// shard reads through it.
+    static FLAT_READ_VIEW_BOUND: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn flat_read_view_bound() {
+    if let Some(bound) = FLAT_READ_VIEW_BOUND.take() {
+        bound();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on this thread once a batched flat-table read has cloned the layer cache, before
+    /// it takes its disk snapshot.
+    static FLAT_READ_CACHE_CLONED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Makes batched flat-table reads on this thread skip the checks that the view they bind
+    /// describes the state they read.
+    static FLAT_READ_CHECKS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs on this thread once a commit to disk has made its first write.
+    static COMMIT_WROTE_A_KEY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn commit_wrote_a_key() {
+    if let Some(wrote) = COMMIT_WROTE_A_KEY.take() {
+        wrote();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the flat-to-trie fallback chunks of this thread's batches fail to spawn their
+    /// threads, so they are walked on this thread.
+    static TRIE_WALK_SPAWN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes the account walks of those chunks panic.
+    static TRIE_WALK_PANICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The state root whose flat-to-trie fallback walks fail on purpose: the chunk holding index
+/// 0 returns an error, the chunk holding index 1 panics.
+#[cfg(test)]
+static TRIE_WALK_FAULT_ROOT: Mutex<Option<H256>> = Mutex::new(None);
+
+#[cfg(test)]
+fn trie_walk_fault(state_root: H256, chunk: &[usize]) -> Result<(), StoreError> {
+    let faulty = *TRIE_WALK_FAULT_ROOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if faulty != Some(state_root) {
+        return Ok(());
+    }
+    assert!(!chunk.contains(&1), "trie walk failed");
+    if chunk.contains(&0) {
+        return Err(StoreError::Custom("trie walk failed".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn flat_read_cache_cloned() {
+    if let Some(cloned) = FLAT_READ_CACHE_CLONED.take() {
+        cloned();
+    }
+}
+
+/// What a batched flat-table read reads through: the flat key-value frontier, the layer cache
+/// and a disk snapshot, describing one state.
+struct FlatReadView {
+    last_written: Vec<u8>,
+    trie_cache: Arc<TrieLayerCache>,
+    disk: Arc<dyn StorageReadView>,
+}
+
+/// Most threads that warm trie nodes.
+const TRIE_WARM_THREADS: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// Makes this test thread find no trie-warming pool, as if it could not be started.
+    static TRIE_WARM_POOL_UNAVAILABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// A rayon pool started on first use. After a start that failed, the next is tried at most a
+/// second later.
+struct LazyThreadPool {
+    pool: std::sync::OnceLock<rayon::ThreadPool>,
+    last_start: Mutex<Option<std::time::Instant>>,
+}
+
+impl LazyThreadPool {
+    const fn new() -> Self {
+        Self {
+            pool: std::sync::OnceLock::new(),
+            last_start: Mutex::new(None),
+        }
+    }
+
+    /// The pool, built with `build` if it has not started yet. Building only spawns the pool's
+    /// threads, so the lock held meanwhile is never held while rayon waits for a job.
+    fn get(&self, build: impl FnOnce() -> Option<rayon::ThreadPool>) -> Option<&rayon::ThreadPool> {
+        if let Some(pool) = self.pool.get() {
+            return Some(pool);
+        }
+        let mut last_start = self
+            .last_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pool) = self.pool.get() {
+            return Some(pool);
+        }
+        if last_start.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+            return None;
+        }
+        *last_start = Some(std::time::Instant::now());
+        let pool = build()?;
+        Some(self.pool.get_or_init(|| pool))
+    }
+}
+
+fn build_trie_warm_pool() -> Option<rayon::ThreadPool> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(ethrex_common::utils::effective_fast_cpus().clamp(2, TRIE_WARM_THREADS))
+        .thread_name(|i| format!("trie-warm-{i}"))
+        .build()
+        .ok()
+}
+
+/// The trie-warming threads, started on first use. `None` while the pool could not be started.
+fn trie_warm_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: LazyThreadPool = LazyThreadPool::new();
+    #[cfg(test)]
+    if TRIE_WARM_POOL_UNAVAILABLE.get() {
+        return None;
+    }
+    POOL.get(build_trie_warm_pool)
+}
+
+/// Lets a trie-warming thread run its RocksDB batched reads itself: the threads live as long as
+/// the process. Each one registers from its own first warming job, so no lock is held while
+/// rayon waits for them, and a pool that failed to start holds no slot.
+fn register_trie_warming_thread() {
+    #[cfg(feature = "rocksdb")]
+    crate::backend::rocksdb::read_batches_on_this_thread();
+}
+
+/// Decodes a stored bytecode entry for `hash`. This is the bulk prefetch warm path; a legacy
+/// row is recomputed here and self-healed later when `get_account_code` reads it on the hot
+/// path.
+pub(crate) fn decode_code_slice(hash: &H256, bytes: &[u8]) -> Result<Code, StoreError> {
+    let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
+    let (jumpdests, _was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
+    Ok(Code::from_parts_unchecked(*hash, bytecode_slice, jumpdests))
+}
+
+/// Decodes a stored bytecode entry for `hash`, if there is one.
+fn decode_code(hash: &H256, value: Option<Vec<u8>>) -> Result<Option<Code>, StoreError> {
+    let Some(bytes) = value else { return Ok(None) };
+    decode_code_slice(hash, &bytes).map(Some)
+}
+
 /// Shard count for a sorted, sharded `multi_get` over `n` keys.
 fn shard_count(n: usize) -> usize {
     n.div_ceil(KEYS_PER_SHARD).clamp(1, MAX_SHARDS)
+}
+
+/// Keys per shard of a batched flat-table read (accounts and storage slots). Every shard of a
+/// batch is read at once on the shard-read threads, so smaller shards put more reads in flight:
+/// on a cold NVMe disk, 64 to 1 000 scattered keys read 1.3x to 3x faster in 16-key shards than
+/// in 256-key ones, and no slower once the disk is saturated.
+const FLAT_KEYS_PER_SHARD: usize = 16;
+
+/// Threads that read the shards of batched reads, kept for the life of the process.
+const SHARD_READ_THREADS: usize = MAX_SHARDS;
+
+/// Shards waiting for a shard-read thread, across all batches. A batch that finds no room
+/// waits for it before it copies the keys of its next shard, so at most
+/// `SHARD_READ_THREADS + QUEUED_SHARDS` shards are waiting or being read at any time, however
+/// many callers there are.
+const QUEUED_SHARDS: usize = MAX_SHARDS;
+
+/// Shards of one batch waiting or being read at a time. The batch hands over its next shard
+/// each time one of its shards comes back, so the shard-read threads are shared among the
+/// batches in flight and no batch can hold all of them.
+const SHARDS_IN_FLIGHT_PER_BATCH: usize = 16;
+
+/// A shard of a batched read, run on a shard-read thread.
+type ShardRead = Box<dyn FnOnce() + Send>;
+
+/// What a `multi_get` returns for each of its keys.
+type MultiGetResults = Vec<Result<Option<Vec<u8>>, StoreError>>;
+
+/// Read counts of a batched read, scored per shard.
+type ReadCounts = ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+/// A shard of a batched read and its own read counts.
+type ShardOutput<T> = (Vec<Result<T, StoreError>>, ReadCounts);
+
+/// A shard of a batched read, to be run on a shard-read thread.
+type Shard<T> = Box<dyn FnOnce() -> ShardOutput<T> + Send>;
+
+thread_local! {
+    static ON_SHARD_READ_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes this test thread run its shards itself, as if no shard-read thread could start.
+    static SHARD_READ_THREADS_UNAVAILABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The shards waiting for a shard-read thread, and the room held for shards being built.
+struct ShardQueue {
+    slots: Mutex<ShardSlots>,
+    /// Signalled when a shard is queued.
+    queued: Condvar,
+    /// Signalled when a shard-read thread takes a shard, or a held room is given back.
+    room: Condvar,
+}
+
+struct ShardSlots {
+    reads: std::collections::VecDeque<ShardRead>,
+    /// Room held by batches building their next shard.
+    held: usize,
+}
+
+static SHARD_QUEUE: ShardQueue = ShardQueue {
+    slots: Mutex::new(ShardSlots {
+        reads: std::collections::VecDeque::new(),
+        held: 0,
+    }),
+    queued: Condvar::new(),
+    room: Condvar::new(),
+};
+
+/// Room for one shard in the queue, held until the shard is queued or the room given back.
+struct ShardRoom(&'static ShardQueue);
+
+impl ShardQueue {
+    fn slots(&self) -> std::sync::MutexGuard<'_, ShardSlots> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits until the queue has room for one more shard, and holds it.
+    fn hold_room(&'static self) -> ShardRoom {
+        let mut slots = self.slots();
+        while slots.reads.len() + slots.held >= QUEUED_SHARDS {
+            slots = self
+                .room
+                .wait(slots)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        slots.held += 1;
+        ShardRoom(self)
+    }
+}
+
+impl ShardRoom {
+    /// Queues `read` in the held room.
+    fn queue(self, read: ShardRead) {
+        let queue = self.0;
+        std::mem::forget(self);
+        let mut slots = queue.slots();
+        slots.held -= 1;
+        slots.reads.push_back(read);
+        drop(slots);
+        queue.queued.notify_one();
+    }
+}
+
+impl Drop for ShardRoom {
+    fn drop(&mut self) {
+        self.0.slots().held -= 1;
+        self.0.room.notify_one();
+    }
+}
+
+/// The shard-read threads' queue, once at least one of them runs. They are started on first
+/// use; after a start that got none, the next is tried at most a second later.
+fn shard_queue() -> Option<&'static ShardQueue> {
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    static LAST_START: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if STARTED.load(Ordering::Acquire) > 0 {
+        return Some(&SHARD_QUEUE);
+    }
+    let mut last_start = LAST_START
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if STARTED.load(Ordering::Acquire) > 0 {
+        return Some(&SHARD_QUEUE);
+    }
+    if last_start.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
+        return None;
+    }
+    *last_start = Some(std::time::Instant::now());
+    for i in 0..SHARD_READ_THREADS {
+        let spawned = std::thread::Builder::new()
+            .name(format!("shard-read-{i}"))
+            .spawn(|| serve_shard_reads(&SHARD_QUEUE));
+        if spawned.is_err() {
+            break;
+        }
+        STARTED.fetch_add(1, Ordering::Release);
+    }
+    (STARTED.load(Ordering::Acquire) > 0).then_some(&SHARD_QUEUE)
+}
+
+/// A shard-read thread. It lives as long as the process, so it runs its RocksDB batched reads
+/// itself.
+fn serve_shard_reads(queue: &'static ShardQueue) {
+    ON_SHARD_READ_THREAD.set(true);
+    #[cfg(feature = "rocksdb")]
+    crate::backend::rocksdb::read_batches_on_this_thread();
+    let mut slots = queue.slots();
+    loop {
+        let Some(read) = slots.reads.pop_front() else {
+            slots = queue
+                .queued
+                .wait(slots)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
+        };
+        drop(slots);
+        queue.room.notify_one();
+        // A shard catches its own panic; this keeps the thread serving even if one escaped.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+        slots = queue.slots();
+    }
+}
+
+/// Runs `count` shards on the shard-read threads, building shard `i` with `shard(i)` only once
+/// there is room to queue it, and returns their outputs in order, `None` for a shard that
+/// panicked. At most `SHARDS_IN_FLIGHT_PER_BATCH` of them wait or run at a time. The shards run
+/// on this thread instead when it is a shard-read thread itself, so a batch nested in a shard
+/// never waits on the threads it occupies, or when no shard-read thread can be started.
+fn run_shards<T: Send + 'static>(
+    count: usize,
+    mut shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
+) -> Vec<Option<T>> {
+    let mut run_here = || -> Vec<Option<T>> {
+        (0..count)
+            .map(|i| std::panic::catch_unwind(std::panic::AssertUnwindSafe(shard(i))).ok())
+            .collect()
+    };
+    #[cfg(test)]
+    if SHARD_READ_THREADS_UNAVAILABLE.get() {
+        return run_here();
+    }
+    if count <= 1 || ON_SHARD_READ_THREAD.get() {
+        return run_here();
+    }
+    let Some(queue) = shard_queue() else {
+        return run_here();
+    };
+    let (done, outputs) = std::sync::mpsc::channel();
+    let mut ordered: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    let mut next = 0;
+    let mut in_flight = 0;
+    while next < count || in_flight > 0 {
+        while next < count && in_flight < SHARDS_IN_FLIGHT_PER_BATCH {
+            let room = queue.hold_room();
+            let read = shard(next);
+            let (done, index) = (done.clone(), next);
+            room.queue(Box::new(move || {
+                let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok();
+                let _ = done.send((index, output));
+            }));
+            next += 1;
+            in_flight += 1;
+        }
+        // Every queued shard sends its output, and `done` lives until this loop ends.
+        let Ok((index, output)) = outputs.recv() else {
+            break;
+        };
+        if let Some(slot) = ordered.get_mut(index) {
+            *slot = output;
+        }
+        in_flight -= 1;
+    }
+    ordered
+}
+
+/// Puts the outputs of the shards `keys` was split into back in key order; each key of a
+/// shard that panicked gets an error naming `what`.
+fn ordered_shard_outputs<T>(
+    shard_keys: impl Iterator<Item = usize>,
+    outputs: Vec<Option<ShardOutput<T>>>,
+    what: &'static str,
+) -> ShardOutput<T> {
+    let mut all = Vec::new();
+    let mut counts = ReadCounts::ZERO;
+    for (keys, output) in shard_keys.zip(outputs) {
+        match output {
+            Some((part, shard_counts)) => {
+                counts = counts.merge(shard_counts);
+                all.extend(part);
+            }
+            None => all.extend(
+                (0..keys).map(|_| Err(StoreError::Custom(format!("{what} shard panicked")))),
+            ),
+        }
+    }
+    (all, counts)
+}
+
+/// `multi_get` of the sorted `keys` in `table`, with its read counts when `measure_io` is set.
+fn timed_multi_get(
+    read_view: &dyn StorageReadView,
+    table: &'static str,
+    keys: &[&[u8]],
+    measure_io: bool,
+) -> (MultiGetResults, ReadCounts) {
+    let start = measure_io.then(std::time::Instant::now);
+    let values = read_view.multi_get(table, keys);
+    let counts = start.map_or(ReadCounts::ZERO, |start| {
+        ReadCounts::from_batch(start.elapsed(), keys.len())
+    });
+    (values, counts)
+}
+
+/// `multi_get` of the sorted `keys` in `table`, in contiguous `FLAT_KEYS_PER_SHARD`-key shards
+/// read at once on the shard-read threads. Adjacent keys stay in one shard and share RocksDB
+/// blocks. The results are in key order, and each shard's read counts are scored on their own.
+/// Callers treat a failed batch read as best-effort.
+fn sharded_flat_multi_get(
+    read_view: &Arc<dyn StorageReadView>,
+    table: &'static str,
+    keys: &[&[u8]],
+    measure_io: bool,
+    what: &'static str,
+) -> (MultiGetResults, ReadCounts) {
+    if keys.len() <= FLAT_KEYS_PER_SHARD {
+        return timed_multi_get(read_view.as_ref(), table, keys, measure_io);
+    }
+    let shards: Vec<&[&[u8]]> = keys.chunks(FLAT_KEYS_PER_SHARD).collect();
+    let outputs = run_shards(shards.len(), |i| {
+        let shard: Vec<Vec<u8>> = shards[i].iter().map(|key| key.to_vec()).collect();
+        let read_view = Arc::clone(read_view);
+        Box::new(move || {
+            let keys: Vec<&[u8]> = shard.iter().map(Vec::as_slice).collect();
+            timed_multi_get(read_view.as_ref(), table, &keys, measure_io)
+        }) as Shard<Option<Vec<u8>>>
+    });
+    ordered_shard_outputs(shards.iter().map(|shard| shard.len()), outputs, what)
 }
 
 /// Ceiling on the RocksDB shared block cache: 12 GiB.
@@ -318,8 +772,34 @@ const CODE_CACHE_MAX_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 /// `EXTCODESIZE` sweep over unique contracts can pin.
 const CODE_METADATA_CACHE_MAX_ENTRIES: usize = (16 * 1024 * 1024) / 64;
 
+/// Reaches a crash point of the storage write path (see [`crate::failpoint`]). Compiles to
+/// nothing outside tests and the `testing` feature.
+/// `$block` is the block the write is about, if any, and `$detail` a closure returning
+/// what it writes, as `key=value` pairs, for the crash report.
+macro_rules! crash_point {
+    ($point:ident) => {
+        crash_point!($point, None, String::new)
+    };
+    ($point:ident, $block:expr, $detail:expr) => {
+        #[cfg(any(test, feature = "testing"))]
+        crate::failpoint::hit(crate::failpoint::CrashPoint::$point, $block, $detail);
+    };
+}
+
+/// Lowercase hex, for crash reports.
+#[cfg(any(test, feature = "testing"))]
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A block number or `-`, for crash reports.
+#[cfg(any(test, feature = "testing"))]
+fn number_or_dash(number: Option<BlockNumber>) -> String {
+    number.map_or_else(|| "-".to_string(), |n| n.to_string())
+}
+
 /// Key used to persist the `flushed_upto` block number in `MISC_VALUES`.
-const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
+pub(crate) const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
 
 /// Single key under which the bounded list of bad blocks is stored in `BAD_BLOCKS`.
 const BAD_BLOCKS_KEY: &[u8] = b"bad_blocks";
@@ -430,6 +910,168 @@ impl CodeCache {
     }
 }
 
+/// Most shards a [`ShardedCodeCache`] or [`ShardedCodeMetadataCache`] is split into.
+const CODE_CACHE_MAX_SHARDS: usize = 64;
+
+/// Smallest budget a [`ShardedCodeCache`] shard gets. A shard holds whole contracts only, so
+/// splitting a small budget finely would leave shards too small for the largest contracts
+/// (~72 KiB accounted each); below twice this budget the cache stays a single shard.
+const CODE_CACHE_MIN_SHARD_SIZE: u64 = 8 * 1024 * 1024;
+
+/// [`CodeCache`] split into shards, each with its own lock and an equal part of the budget, so
+/// block execution, the warmers and RPC readers looking up different codes do not wait on one
+/// another.
+///
+/// A code's shard comes from a seeded hash of its code hash: with a fixed rule (such as the
+/// hash's first byte) a deployer could grind its code into one shard and crowd out every other
+/// contract cached there.
+struct ShardedCodeCache {
+    shards: Box<[Mutex<CodeCache>]>,
+    shard_hasher: SeededState,
+    /// The budget the shards share.
+    max_size: u64,
+}
+
+impl std::fmt::Debug for ShardedCodeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardedCodeCache")
+            .field("shards", &self.shards.len())
+            .field("max_size", &self.max_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShardedCodeCache {
+    fn new(max_size: u64) -> Self {
+        let wanted = usize::try_from(max_size / CODE_CACHE_MIN_SHARD_SIZE).unwrap_or(usize::MAX);
+        let shard_count = if wanted < 2 {
+            1
+        } else {
+            (1usize << wanted.ilog2()).min(CODE_CACHE_MAX_SHARDS)
+        };
+        let shard_size = max_size / shard_count as u64;
+        let shards = (0..shard_count)
+            .map(|_| {
+                Mutex::new(CodeCache {
+                    max_size: shard_size,
+                    ..CodeCache::default()
+                })
+            })
+            .collect();
+        Self {
+            shards,
+            shard_hasher: SeededState::default(),
+            max_size,
+        }
+    }
+
+    fn shard_index(&self, code_hash: &H256) -> usize {
+        shard_of(self.shard_hasher.hash_one(code_hash), self.shards.len())
+    }
+
+    fn shard(&self, code_hash: &H256) -> Result<MutexGuard<'_, CodeCache>, StoreError> {
+        self.shards[self.shard_index(code_hash)]
+            .lock()
+            .map_err(|_| StoreError::LockError)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.shards.iter().any(|shard| shard.is_poisoned())
+    }
+}
+
+/// The code-metadata LRU split into [`CODE_CACHE_MAX_SHARDS`] shards that share
+/// [`CODE_METADATA_CACHE_MAX_ENTRIES`] evenly, picked like [`ShardedCodeCache`]'s.
+struct ShardedCodeMetadataCache {
+    shards: Box<[Mutex<LruCache<H256, CodeMetadata, SeededState>>]>,
+    shard_hasher: SeededState,
+}
+
+impl std::fmt::Debug for ShardedCodeMetadataCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShardedCodeMetadataCache")
+            .field("shards", &self.shards.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ShardedCodeMetadataCache {
+    fn default() -> Self {
+        let per_shard = NonZeroUsize::new(CODE_METADATA_CACHE_MAX_ENTRIES / CODE_CACHE_MAX_SHARDS)
+            .unwrap_or(NonZeroUsize::MIN);
+        Self {
+            shards: (0..CODE_CACHE_MAX_SHARDS)
+                .map(|_| Mutex::new(LruCache::with_hasher(per_shard, SeededState::default())))
+                .collect(),
+            shard_hasher: SeededState::default(),
+        }
+    }
+}
+
+impl ShardedCodeMetadataCache {
+    fn shard(
+        &self,
+        code_hash: &H256,
+    ) -> Result<MutexGuard<'_, LruCache<H256, CodeMetadata, SeededState>>, StoreError> {
+        let index = shard_of(self.shard_hasher.hash_one(code_hash), self.shards.len());
+        self.shards[index].lock().map_err(|_| StoreError::LockError)
+    }
+}
+
+/// Commits of trie layers to disk, so a reader can tell whether the layer cache it cloned and
+/// the disk it reads describe the same state.
+#[derive(Debug, Default)]
+struct TrieCommits(Mutex<TrieCommitMarker>);
+
+/// Where commits of trie layers stand, read and changed as one value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TrieCommitMarker {
+    /// Even while no commit is in progress. Made odd just before a commit's first write to disk
+    /// and even again once its layers are gone from the layer cache.
+    generation: u64,
+    /// The root the commit in progress writes up to; meaningful only while `generation` is odd.
+    committing: H256,
+}
+
+/// A commit of trie layers in progress; ends when dropped.
+struct TrieCommitInProgress<'a>(&'a TrieCommits);
+
+impl TrieCommits {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TrieCommitMarker> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks a commit of the layers up to `root` as in progress until the returned guard drops.
+    fn begin(&self, root: H256) -> TrieCommitInProgress<'_> {
+        let mut marker = self.lock();
+        marker.generation += 1;
+        marker.committing = root;
+        TrieCommitInProgress(self)
+    }
+
+    fn marker(&self) -> TrieCommitMarker {
+        *self.lock()
+    }
+}
+
+impl Drop for TrieCommitInProgress<'_> {
+    fn drop(&mut self) {
+        self.0.lock().generation += 1;
+    }
+}
+
+impl TrieCommitMarker {
+    /// Whether a layer cache and a disk snapshot taken while the marker went from `self` to
+    /// `end` describe one state for a read at a root whose layer chain passes through a root
+    /// when `passes_through` says so: no commit started or ended in between, and either none
+    /// was in progress or the root's chain passes through the root that commit writes up to.
+    fn binds_one_state(self, end: Self, passes_through: impl FnOnce(H256) -> bool) -> bool {
+        self == end && (self.generation.is_multiple_of(2) || passes_through(self.committing))
+    }
+}
+
 /// Main storage interface for the ethrex client.
 ///
 /// `Store` is `Clone` and thread-safe; all clones share the same backend and
@@ -445,6 +1087,8 @@ pub struct Store {
     chain_config: ChainConfig,
     /// Cache for trie nodes from recent blocks.
     trie_cache: Arc<RwLock<Arc<TrieLayerCache>>>,
+    /// Commits of `trie_cache` layers to disk.
+    trie_commits: Arc<TrieCommits>,
     /// Channel for controlling the FlatKeyValue generator background task.
     flatkeyvalue_control_tx: std::sync::mpsc::SyncSender<FKVGeneratorControlMessage>,
     /// In-memory overlay of block data not yet flushed to disk.
@@ -479,7 +1123,7 @@ pub struct Store {
     /// Note that we don't remove entries on account code changes, since
     /// those changes already affect the code hash stored in the account, and only
     /// may result in this cache having useless data.
-    account_code_cache: Arc<Mutex<CodeCache>>,
+    account_code_cache: Arc<ShardedCodeCache>,
 
     /// Cache for code metadata (code length), keyed by the bytecode hash.
     ///
@@ -487,7 +1131,7 @@ pub struct Store {
     /// would grow by one entry per distinct contract ever asked for a length and never
     /// give the memory back. See [`CODE_METADATA_CACHE_MAX_ENTRIES`]. Seeded, like
     /// [`CodeCache`].
-    code_metadata_cache: Arc<Mutex<LruCache<H256, CodeMetadata, SeededState>>>,
+    code_metadata_cache: Arc<ShardedCodeMetadataCache>,
 
     /// Serializes concurrent `forkchoice_update` callers so that the cache
     /// update and the DB write transaction remain mutually ordered.
@@ -753,6 +1397,8 @@ impl Store {
     /// used for further writes. Idempotent only in the sense that a second call
     /// errors on the closed channel — call it exactly once, on shutdown.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
+        // A pinned state holds a database snapshot.
+        self.latest_block_header.release_pinned_states(|_| true);
         let persist_tx = self.persist_tx.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
@@ -858,6 +1504,71 @@ impl Store {
             return Ok(None);
         };
         self.get_block_header_by_hash(block_hash)
+    }
+
+    /// The headers [`Self::get_block_header`] gives for blocks `first..=last` that `keep`
+    /// accepts, in block order, and the first of those blocks found without a header, where
+    /// the read stops. Every header is read through one read view of the database, with
+    /// no copy of the stored canonical hash or header. Read on the calling thread.
+    pub fn get_block_headers_sync<F>(
+        &self,
+        first: BlockNumber,
+        last: BlockNumber,
+        mut keep: F,
+    ) -> Result<(Vec<BlockHeader>, Option<BlockNumber>), StoreError>
+    where
+        F: FnMut(&BlockHeader) -> bool,
+    {
+        let txn = self.backend.begin_read()?;
+        let mut kept = Vec::new();
+        for block_number in first..=last {
+            let Some(header) = self.block_header_in(txn.as_ref(), block_number)? else {
+                return Ok((kept, Some(block_number)));
+            };
+            if keep(&header) {
+                kept.push(header);
+            }
+        }
+        Ok((kept, None))
+    }
+
+    /// [`Self::get_block_header`], reading the database through `txn`.
+    fn block_header_in(
+        &self,
+        txn: &dyn StorageReadView,
+        block_number: BlockNumber,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        let latest = self.latest_block_header.get();
+        if block_number == latest.number {
+            return Ok(Some((*latest).clone()));
+        }
+        let mut canonical_hash = None;
+        txn.get_pinned_with(
+            CANONICAL_BLOCK_HASHES,
+            block_number.to_le_bytes().as_slice(),
+            &mut |bytes| canonical_hash = Some(H256::decode(bytes)),
+        )?;
+        let Some(block_hash) = canonical_hash.transpose()? else {
+            return Ok(None);
+        };
+        if block_hash == latest.hash() {
+            return Ok(Some((*latest).clone()));
+        }
+        // Bound on its own so the buffer's read guard is released before the read below.
+        let buffered = self.buffer()?.get_header(&block_hash);
+        if buffered.is_some() {
+            return Ok(buffered);
+        }
+        let mut header = None;
+        txn.get_pinned_with(HEADERS, &block_hash.encode_to_vec(), &mut |bytes| {
+            header = Some(BlockHeader::decode(bytes))
+        })?;
+        let Some(header) = header.transpose()? else {
+            return Ok(None);
+        };
+        // Set the hash so it is not computed again.
+        let _ = header.hash.set(block_hash);
+        Ok(Some(header))
     }
 
     /// Add block body
@@ -1136,6 +1847,21 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
+    /// [`Self::get_block_body_by_hash`] on the calling thread, for callers already off the
+    /// async executor.
+    pub fn get_block_body_by_hash_sync(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockBody>, StoreError> {
+        if let Some(b) = self.buffer()?.get_buffered_block(&block_hash) {
+            return Ok(Some(b.body.clone()));
+        }
+        self.read(BODIES, block_hash.encode_to_vec())?
+            .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
+            .transpose()
+            .map_err(StoreError::from)
+    }
+
     /// Obtain any block body using the hash
     pub async fn get_block_body_by_hash(
         &self,
@@ -1275,29 +2001,60 @@ impl Store {
         transaction_hash: H256,
     ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
         let buffered = self.buffer()?.get_tx_locations(&transaction_hash);
+        if let Some(location) = self.location_on_buffered_head_chain(&buffered)? {
+            return Ok(Some(location));
+        }
         let db = self.backend.clone();
         tokio::task::spawn_blocking(move || {
-            let tx = db.begin_read()?;
-            let mut locations = buffered;
-            if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
-                locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
-            }
-            for (block_number, block_hash, index) in locations {
-                let canonical_hash = tx
-                    .get(
-                        CANONICAL_BLOCK_HASHES,
-                        block_number.to_le_bytes().as_slice(),
-                    )?
-                    .map(|bytes| H256::decode(bytes.as_slice()))
-                    .transpose()?;
-                if canonical_hash == Some(block_hash) {
-                    return Ok(Some((block_number, block_hash, index)));
-                }
-            }
-            Ok(None)
+            canonical_transaction_location(db.as_ref(), transaction_hash, buffered)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// [`Self::get_transaction_location`] on the calling thread, for callers that read the
+    /// store in place: a transaction of a buffered head-chain block is found in memory,
+    /// any other with a read of the transaction index and of the canonical table.
+    pub fn get_transaction_location_sync(
+        &self,
+        transaction_hash: H256,
+    ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+        let buffered = self.buffer()?.get_tx_locations(&transaction_hash);
+        if let Some(location) = self.location_on_buffered_head_chain(&buffered)? {
+            return Ok(Some(location));
+        }
+        canonical_transaction_location(self.backend.as_ref(), transaction_hash, buffered)
+    }
+
+    /// The one of `locations` in the head block or in an ancestor of it still buffered,
+    /// found by following parent hashes from the head through the buffer. Such a block is
+    /// canonical, so its location needs no read of the canonical table. A buffered sibling
+    /// of a canonical block is not on that chain and is left to the table.
+    fn location_on_buffered_head_chain(
+        &self,
+        locations: &[(BlockNumber, BlockHash, Index)],
+    ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+        let Some(lowest) = locations.iter().map(|(number, _, _)| *number).min() else {
+            return Ok(None);
+        };
+        let head = self.latest_block_header.get();
+        let (mut number, mut hash, mut parent) = (head.number, head.hash(), head.parent_hash);
+        let buffer = self.buffer()?;
+        loop {
+            if let Some(location) = locations
+                .iter()
+                .find(|(at, block, _)| *at == number && *block == hash)
+            {
+                return Ok(Some(*location));
+            }
+            if number <= lowest {
+                return Ok(None);
+            }
+            let Some(block) = buffer.get_buffered_block(&parent) else {
+                return Ok(None);
+            };
+            (number, hash, parent) = (number - 1, parent, block.header.parent_hash);
+        }
     }
 
     /// Add receipt
@@ -1370,10 +2127,10 @@ impl Store {
     /// A poisoned cache reports zero, which stops warming rather than warming into a
     /// cache no reader can reach.
     pub fn code_cache_budget_bytes(&self) -> u64 {
-        self.account_code_cache
-            .lock()
-            .map(|cache| cache.max_size)
-            .unwrap_or(0)
+        if self.account_code_cache.is_poisoned() {
+            return 0;
+        }
+        self.account_code_cache.max_size
     }
 
     /// Get account code by its hash.
@@ -1387,12 +2144,7 @@ impl Store {
             return Ok(Some(code));
         }
         // check cache first
-        if let Some(code) = self
-            .account_code_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
-            .get(&code_hash)?
-        {
+        if let Some(code) = self.account_code_cache.shard(&code_hash)?.get(&code_hash)? {
             return Ok(Some(code));
         }
 
@@ -1450,10 +2202,7 @@ impl Store {
         }
 
         // insert into cache and evict if needed
-        self.account_code_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
-            .insert(&code)?;
+        self.account_code_cache.shard(&code_hash)?.insert(&code)?;
 
         Ok(Some(code))
     }
@@ -1513,16 +2262,30 @@ impl Store {
         // Positions to fill per distinct hash, so a repeated hash costs one read.
         let mut pending: HashMap<H256, Vec<usize>> = HashMap::new();
 
+        // Positions the buffer does not hold, by cache shard, so each shard is locked once
+        // for the whole batch.
+        let cache = &self.account_code_cache;
+        let mut by_shard: Vec<Vec<usize>> = vec![Vec::new(); cache.shards.len()];
         {
             let buffer = self.buffer()?;
-            let cache = self
-                .account_code_cache
-                .lock()
-                .map_err(|_| StoreError::LockError)?;
             for (i, hash) in code_hashes.iter().enumerate() {
                 if let Some(code) = buffer.get_code(hash) {
                     out[i] = Some(code);
-                } else if let Some(code) = cache.get(hash)? {
+                } else {
+                    by_shard[cache.shard_index(hash)].push(i);
+                }
+            }
+        }
+        for (shard, positions) in by_shard.iter().enumerate() {
+            if positions.is_empty() {
+                continue;
+            }
+            let shard = cache.shards[shard]
+                .lock()
+                .map_err(|_| StoreError::LockError)?;
+            for &i in positions {
+                let hash = &code_hashes[i];
+                if let Some(code) = shard.get(hash)? {
                     out[i] = Some(code);
                 } else {
                     pending.entry(*hash).or_default().push(i);
@@ -1542,11 +2305,11 @@ impl Store {
         //
         // * A parallel fan-out of point gets reaches queue depth ~= core count. Cheap
         //   for any batch: rayon's pool is already warm.
-        // * Contiguous shards of the SORTED keys, one blocking thread each, reach queue
-        //   depth ~= shard count and share RocksDB blocks within a shard. This is the
-        //   only way past core count (async_io is OFF in this build, so a single
-        //   `multi_get` runs the whole batch at queue depth 1), but it pays a thread
-        //   spawn per shard.
+        // * Contiguous shards of the SORTED keys, read on the shard-read threads, share
+        //   RocksDB blocks within a shard and reach queue depth ~= the shards a batch may
+        //   have in flight (`SHARDS_IN_FLIGHT_PER_BATCH`), whatever the core count
+        //   (async_io is OFF in this build, so a single `multi_get` runs the whole batch
+        //   at queue depth 1), but they pay a hand-off per shard.
         //
         // So shard only once sharding can actually beat the fan-out, i.e. once the batch
         // is wide enough to form more shards than there are cores. Below that the
@@ -1566,62 +2329,32 @@ impl Store {
         let read_view = self.backend.begin_read()?;
         // Both paths decode in whatever thread did the read, so rebuilding the jumpdest
         // bitmap for a legacy entry stays off the caller's thread and stays parallel.
-        let decode_slice = |hash: &H256, bytes: &[u8]| -> Result<Code, StoreError> {
-            let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
-            // This is the bulk prefetch warm path; a legacy row is recomputed here
-            // and self-healed later when `get_account_code` reads it on the hot path.
-            let (jumpdests, _was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
-            Ok(Code::from_parts_unchecked(*hash, bytecode_slice, jumpdests))
-        };
-        let decode = |hash: &H256, value: Option<Vec<u8>>| -> Result<Option<Code>, StoreError> {
-            let Some(bytes) = value else { return Ok(None) };
-            decode_slice(hash, &bytes).map(Some)
-        };
+        let decode_slice = decode_code_slice;
         let (decoded, read_counts) = if shards > parallelism {
             let chunk = missing.len().div_ceil(shards);
-            let rv = read_view.as_ref();
-            let read_shard = |hashes: &[H256]| {
-                let keys: Vec<&[u8]> = hashes.iter().map(|h| h.as_bytes()).collect();
-                let t = measure_io.then(std::time::Instant::now);
-                let raw = rv.multi_get(ACCOUNT_CODES, &keys);
-                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
-                    BatchReadCounts::from_batch(t.elapsed(), keys.len())
-                });
-                let decoded: Vec<Result<Option<Code>, StoreError>> = raw
-                    .into_iter()
-                    .zip(hashes.iter())
-                    .map(|(value, hash)| decode(hash, value?))
-                    .collect();
-                (decoded, counts)
-            };
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = missing
-                    .chunks(chunk)
-                    .map(|ck| (ck, scope.spawn(move || read_shard(ck))))
-                    .collect();
-                let mut all = Vec::with_capacity(missing.len());
-                let mut counts = BatchReadCounts::ZERO;
-                for (shard, handle) in handles {
-                    // A panicked shard becomes an `Err` per key it covered, keeping
-                    // the results aligned with `missing` and leaving the caller's
-                    // best-effort handling to decide. Re-panicking here would
-                    // escalate a warm into taking down whatever runs it.
-                    match handle.join() {
-                        Ok((part, shard_counts)) => {
-                            counts = counts.merge(shard_counts);
-                            all.extend(part);
-                        }
-                        Err(_) => {
-                            all.extend(shard.iter().map(|_| {
-                                Err(StoreError::Custom(
-                                    "account code shard panicked".to_string(),
-                                ))
-                            }));
-                        }
-                    }
-                }
-                (all, counts)
-            })
+            // A panicked shard becomes an `Err` per key it covered, keeping the results
+            // aligned with `missing` and leaving the caller's best-effort handling to decide.
+            let shards: Vec<&[H256]> = missing.chunks(chunk).collect();
+            let outputs = run_shards(shards.len(), |i| {
+                let hashes = shards[i].to_vec();
+                let read_view = Arc::clone(&read_view);
+                Box::new(move || {
+                    let keys: Vec<&[u8]> = hashes.iter().map(|h| h.as_bytes()).collect();
+                    let (raw, counts) =
+                        timed_multi_get(read_view.as_ref(), ACCOUNT_CODES, &keys, measure_io);
+                    let decoded = raw
+                        .into_iter()
+                        .zip(hashes.iter())
+                        .map(|(value, hash)| decode_code(hash, value?))
+                        .collect();
+                    (decoded, counts)
+                }) as Shard<Option<Code>>
+            });
+            ordered_shard_outputs(
+                shards.iter().map(|shard| shard.len()),
+                outputs,
+                "account code",
+            )
         } else if missing.len() <= 1 {
             let rv = read_view.as_ref();
             let mut counts = BatchReadCounts::ZERO;
@@ -1696,14 +2429,8 @@ impl Store {
             fetched.push(code);
         }
 
-        if !fetched.is_empty() {
-            let mut cache = self
-                .account_code_cache
-                .lock()
-                .map_err(|_| StoreError::LockError)?;
-            for code in &fetched {
-                cache.insert(code)?;
-            }
+        for code in &fetched {
+            self.account_code_cache.shard(&code.hash)?.insert(code)?;
         }
 
         Ok((out, read_counts))
@@ -1723,8 +2450,7 @@ impl Store {
         // Check cache first
         if self
             .account_code_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
+            .shard(&code_hash)?
             .contains(&code_hash)
         {
             return Ok(true);
@@ -1752,8 +2478,7 @@ impl Store {
         // Check cache first
         if let Some(metadata) = self
             .code_metadata_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
+            .shard(&code_hash)?
             .get(&code_hash)
             .copied()
         {
@@ -1809,8 +2534,7 @@ impl Store {
 
         // Update cache
         self.code_metadata_cache
-            .lock()
-            .map_err(|_| StoreError::LockError)?
+            .shard(&code_hash)?
             .put(code_hash, metadata);
 
         Ok(Some(metadata))
@@ -1867,6 +2591,80 @@ impl Store {
             return Ok(None);
         };
         Ok(decode_body_transaction(&body, index)?)
+    }
+
+    /// [`Self::get_transaction_by_location`] on the calling thread, for callers already off
+    /// the async executor.
+    pub fn get_transaction_by_location_sync(
+        &self,
+        block_hash: H256,
+        index: u64,
+    ) -> Result<Option<Transaction>, StoreError> {
+        let index: usize = index.try_into()?;
+        if let Some(transaction) = self.buffer()?.get_transaction(&block_hash, index) {
+            return Ok(transaction);
+        }
+        let Some(body) = self.read(BODIES, block_hash.encode_to_vec())? else {
+            return Ok(None);
+        };
+        Ok(decode_body_transaction(&body, index)?)
+    }
+
+    /// The number of transactions in the body of block `block_hash`, and its transactions
+    /// at `indices`, which must be ascending, each `None` past the last transaction. The
+    /// body is read once and only those transactions are decoded: the others are skipped
+    /// over by their RLP length prefix. `None` when the body is not stored.
+    pub async fn get_block_transactions_at(
+        &self,
+        block_hash: H256,
+        indices: Vec<usize>,
+    ) -> Result<Option<(usize, Vec<Option<Transaction>>)>, StoreError> {
+        if let Some(selected) = self.buffered_transactions_at(&block_hash, &indices)? {
+            return Ok(Some(selected));
+        }
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let txn = backend.begin_read()?;
+            let Some(body) = txn.get(BODIES, &block_hash.encode_to_vec())? else {
+                return Ok(None);
+            };
+            Ok(Some(decode_body_transactions_at(&body, &indices)?))
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// [`Self::get_block_transactions_at`] on the calling thread, for callers already off
+    /// the async executor.
+    pub fn get_block_transactions_at_sync(
+        &self,
+        block_hash: H256,
+        indices: &[usize],
+    ) -> Result<Option<BlockTransactionsAt>, StoreError> {
+        if let Some(selected) = self.buffered_transactions_at(&block_hash, indices)? {
+            return Ok(Some(selected));
+        }
+        let Some(body) = self.read(BODIES, block_hash.encode_to_vec())? else {
+            return Ok(None);
+        };
+        Ok(Some(decode_body_transactions_at(&body, indices)?))
+    }
+
+    /// [`Self::get_block_transactions_at`] of a block still buffered, `None` for any other.
+    fn buffered_transactions_at(
+        &self,
+        block_hash: &H256,
+        indices: &[usize],
+    ) -> Result<Option<BlockTransactionsAt>, StoreError> {
+        let Some(block) = self.buffer()?.get_buffered_block(block_hash) else {
+            return Ok(None);
+        };
+        let transactions = &block.body.transactions;
+        let selected = indices
+            .iter()
+            .map(|&index| transactions.get(index).cloned())
+            .collect();
+        Ok(Some((transactions.len(), selected)))
     }
 
     pub async fn get_block_by_hash(
@@ -2017,7 +2815,30 @@ impl Store {
 
     /// Obtain latest block number
     pub fn get_latest_block_number(&self) -> Result<BlockNumber, StoreError> {
-        Ok(self.latest_block_header.get().number)
+        Ok(self.latest_block_header.number())
+    }
+
+    /// The latest canonical block header, from memory.
+    pub fn get_latest_block_header(&self) -> Arc<BlockHeader> {
+        self.latest_block_header.get()
+    }
+
+    /// [`Self::has_state_root`], answered from memory for a root already found on disk
+    /// since the canonical head last changed. Meant for the head's own state root, which
+    /// pollers such as `eth_syncing` ask about over and over.
+    pub fn has_state_root_memoized(&self, state_root: H256) -> Result<bool, StoreError> {
+        if self
+            .latest_block_header
+            .state_root_known_on_disk(state_root)
+        {
+            return Ok(true);
+        }
+        let on_disk = self.has_state_root(state_root)?;
+        if on_disk {
+            self.latest_block_header
+                .remember_state_root_on_disk(state_root);
+        }
+        Ok(on_disk)
     }
 
     /// Wakes the receivers of [`Self::sync_status_changes`].
@@ -2047,6 +2868,27 @@ impl Store {
             .await
     }
 
+    /// [`Self::forkchoice_update_inner_with`] without a deep-reorg marker.
+    #[cfg(test)]
+    async fn forkchoice_update_inner(
+        &self,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_inner_with(
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            None,
+        )
+        .await
+    }
+
     /// DB mutation step of `forkchoice_update`.
     ///
     /// Callers MUST hold `fcu_lock` (only `forkchoice_update` should invoke this).
@@ -2061,13 +2903,17 @@ impl Store {
     /// transaction; without serialization, two concurrent callers could race on
     /// `prev_finalized` and double-prune. Tests that call this directly must not
     /// run concurrently with another FCU.
-    async fn forkchoice_update_inner(
+    ///
+    /// Also writes `reorg_marker` (see [`crate::reorg_marker`]) in the same batch when
+    /// it is given.
+    async fn forkchoice_update_inner_with(
         &self,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
         let latest = self.load_latest_block_number().await?.unwrap_or(0);
         let db = self.backend.clone();
@@ -2095,6 +2941,12 @@ impl Store {
             let head_key = head_number.to_le_bytes();
             let head_value = head_hash.encode_to_vec();
             txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
+
+            // A deep reorg becomes canonical before the state on disk follows it: record
+            // how to get the state back, until the reconciliation commit moves it.
+            if let Some(marker) = &reorg_marker {
+                txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
+            }
 
             // Update chain data
             let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
@@ -2162,24 +3014,44 @@ impl Store {
                 // with a spurious `MissingEntry`. The finalized-number update above
                 // still lands; pruning catches up on the next advance after the
                 // pass ends, because the range starts at whatever entry is lowest.
+                //
+                // While a deep reorg awaits its reconciliation commit, the entries above its
+                // pivot are what a restart unwinds the disk state with (see
+                // `crate::reorg_marker`): pruning stops at the pivot until the marker is gone.
+                let pinned_from = match &reorg_marker {
+                    Some(marker) => Some(marker.pivot_number),
+                    None => DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number),
+                };
+                let prune_upto = pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
                 if finalized > prev_finalized
                     && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
                     && let Some(lowest) = read.first_key(STATE_HISTORY)?
                 {
                     let lowest = state_history_key_number(&lowest)?;
-                    if lowest <= finalized {
+                    if lowest <= prune_upto {
                         // `first_key` returned an entry, so `last_key` returns one too.
                         let highest = match read.last_key(STATE_HISTORY)? {
                             Some(key) => state_history_key_number(&key)?,
-                            None => finalized,
+                            None => prune_upto,
                         };
-                        let end = finalized.min(highest).saturating_add(1);
+                        let end = prune_upto.min(highest).saturating_add(1);
                         txn.delete_range(STATE_HISTORY, &lowest.to_be_bytes(), &end.to_be_bytes())?;
                     }
                 }
             }
 
-            txn.commit()
+            #[cfg(any(test, feature = "testing"))]
+            let detail = || {
+                format!(
+                    "hash={head_hash:#x} safe={} finalized={} prev_latest={latest}",
+                    number_or_dash(safe),
+                    number_or_dash(finalized)
+                )
+            };
+            crash_point!(ForkchoiceBeforeWrite, Some(head_number), detail);
+            txn.commit()?;
+            crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
+            Ok(())
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -2207,49 +3079,130 @@ impl Store {
         start_index: u64,
         max_count: Option<usize>,
     ) -> Result<Vec<Receipt>, StoreError> {
-        let buffered = self.buffer()?.get_buffered_block(block_hash);
-        if let Some(b) = buffered {
-            let start = usize::try_from(start_index).unwrap_or(usize::MAX);
-            if start >= b.receipts.len() {
-                return Ok(Vec::new());
-            }
-            let end = match max_count {
-                Some(max) => start.saturating_add(max).min(b.receipts.len()),
-                None => b.receipts.len(),
-            };
-            return Ok(b.receipts[start..end].to_vec());
+        if let Some(receipts) = self.buffered_receipts(block_hash, start_index, max_count)? {
+            return Ok(receipts);
         }
         let backend = self.backend.clone();
         let block_hash = *block_hash;
 
         tokio::task::spawn_blocking(move || {
-            let txn = backend.begin_read()?;
-            let prefix = block_hash.as_bytes().to_vec();
-            // Seek directly to block_hash || start_index to avoid O(start_index) scan.
-            // Keys are big-endian u64, so lexicographic order matches numeric order.
-            let mut seek_key = prefix.clone();
-            seek_key.extend_from_slice(&start_index.to_be_bytes());
-            let iter = txn.prefix_iterator(RECEIPTS_V2, &seek_key)?;
-            let mut receipts = Vec::new();
-            for result in iter {
-                let (k, v) = result?;
-                if !k.starts_with(&prefix) {
-                    break;
-                }
-                if k.len() != 40 {
-                    continue;
-                }
-                receipts.push(Receipt::decode_storage(v.as_ref())?);
-                if let Some(max) = max_count
-                    && receipts.len() >= max
-                {
-                    break;
-                }
-            }
-            Ok(receipts)
+            read_receipts_from_index(backend.as_ref(), &block_hash, start_index, max_count)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+    }
+
+    /// [`Self::get_receipts_for_block`] on the calling thread, for callers already off the
+    /// async executor.
+    pub fn get_receipts_for_block_sync(
+        &self,
+        block_hash: &BlockHash,
+    ) -> Result<Vec<Receipt>, StoreError> {
+        self.get_receipts_for_block_from_index_sync(block_hash, 0, None)
+    }
+
+    /// [`Self::get_receipts_for_block_from_index`] on the calling thread, for callers
+    /// already off the async executor.
+    pub fn get_receipts_for_block_from_index_sync(
+        &self,
+        block_hash: &BlockHash,
+        start_index: u64,
+        max_count: Option<usize>,
+    ) -> Result<Vec<Receipt>, StoreError> {
+        if let Some(receipts) = self.buffered_receipts(block_hash, start_index, max_count)? {
+            return Ok(receipts);
+        }
+        read_receipts_from_index(self.backend.as_ref(), block_hash, start_index, max_count)
+    }
+
+    /// [`Self::get_receipts_for_block_from_index`] of a block still buffered, `None` for
+    /// any other.
+    fn buffered_receipts(
+        &self,
+        block_hash: &BlockHash,
+        start_index: u64,
+        max_count: Option<usize>,
+    ) -> Result<Option<Vec<Receipt>>, StoreError> {
+        let Some(b) = self.buffer()?.get_buffered_block(block_hash) else {
+            return Ok(None);
+        };
+        let start = usize::try_from(start_index).unwrap_or(usize::MAX);
+        if start >= b.receipts.len() {
+            return Ok(Some(Vec::new()));
+        }
+        let end = match max_count {
+            Some(max) => start.saturating_add(max).min(b.receipts.len()),
+            None => b.receipts.len(),
+        };
+        Ok(Some(b.receipts[start..end].to_vec()))
+    }
+
+    /// The number of receipts [`Self::get_receipts_for_block_sync`] reads for block
+    /// `block_hash`, and the logs of its successful ones that `matches` accepts by address
+    /// and topics, in order, each with its receipt's index and its index among the logs of
+    /// the block's successful receipts. Read on the calling thread.
+    ///
+    /// No receipt is built: a stored receipt's logs are read in place, and only the
+    /// matching ones are copied out, so a block none of whose logs match costs no
+    /// allocation per log.
+    pub fn scan_block_logs_sync<F>(
+        &self,
+        block_hash: &BlockHash,
+        mut matches: F,
+    ) -> Result<(usize, Vec<MatchedBlockLog>), StoreError>
+    where
+        F: FnMut(Address, &[H256]) -> bool,
+    {
+        let mut matched = Vec::new();
+        let mut block_log_index = 0_u64;
+        // Bound on its own so the buffer's read guard is released before the scan.
+        let buffered = self.buffer()?.get_buffered_block(block_hash);
+        if let Some(block) = buffered {
+            for (tx_index, receipt) in block.receipts.iter().enumerate() {
+                if !receipt.succeeded {
+                    continue;
+                }
+                for log in &receipt.logs {
+                    if matches(log.address, &log.topics) {
+                        matched.push((tx_index, block_log_index, log.clone()));
+                    }
+                    block_log_index += 1;
+                }
+            }
+            return Ok((block.receipts.len(), matched));
+        }
+        // The key of the block's first receipt, as `read_receipts_from_index` seeks it.
+        let mut seek_key = [0_u8; 40];
+        let (hash_part, index_part) = seek_key.split_at_mut(32);
+        hash_part.copy_from_slice(block_hash.as_bytes());
+        index_part.copy_from_slice(&0_u64.to_be_bytes());
+        let txn = self.backend.begin_read()?;
+        let mut receipt_count = 0;
+        for result in txn.prefix_iterator(RECEIPTS_V2, &seek_key)? {
+            let (key, value) = result?;
+            if !key.starts_with(block_hash.as_bytes()) {
+                break;
+            }
+            if key.len() != 40 {
+                continue;
+            }
+            let tx_index = receipt_count;
+            let first_log_index = block_log_index;
+            let log_count =
+                Receipt::scan_storage_logs(&value, |log_index, address, topics, data| {
+                    if matches(address, topics) {
+                        let log = Log {
+                            address,
+                            topics: topics.to_vec(),
+                            data: Bytes::copy_from_slice(data),
+                        };
+                        matched.push((tx_index, first_log_index + log_index, log));
+                    }
+                })?;
+            block_log_index += log_count;
+            receipt_count += 1;
+        }
+        Ok((receipt_count, matched))
     }
 
     // Snap State methods
@@ -2811,10 +3764,9 @@ impl Store {
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
         let code_cache_size = config.code_cache_size.unwrap_or(CODE_CACHE_MAX_SIZE);
-        let store = Self::open_with_config(path, engine_type, config)?;
-        if let Ok(mut cache) = store.account_code_cache.lock() {
-            cache.max_size = code_cache_size;
-        }
+        let mut store = Self::open_with_config(path, engine_type, config)?;
+        // Nothing has read through the store yet, so the cache is still empty.
+        store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
         info!(cache_bytes = code_cache_size, "sized bytecode cache");
         Ok(store)
     }
@@ -2914,6 +3866,21 @@ impl Store {
         }
     }
 
+    /// Builds a store over a caller-supplied backend, so a test in another crate can wrap
+    /// a backend to observe or stall its writes and flushes. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn from_backend_for_test(
+        backend: Arc<dyn StorageBackend>,
+        db_path: impl AsRef<Path>,
+    ) -> Result<Self, StoreError> {
+        Self::from_backend(
+            backend,
+            db_path.as_ref().to_path_buf(),
+            IN_MEMORY_COMMIT_THRESHOLD,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+    }
+
     fn from_backend(
         backend: Arc<dyn StorageBackend>,
         db_path: PathBuf,
@@ -2962,6 +3929,7 @@ impl Store {
                 commit_threshold,
                 safe_commit_root.clone(),
             )))),
+            trie_commits: Arc::default(),
             flatkeyvalue_control_tx: fkv_tx,
             block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
             persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
@@ -2972,11 +3940,8 @@ impl Store {
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
                 initial_has_invalid_chains,
             )),
-            account_code_cache: Arc::new(Mutex::new(CodeCache::default())),
-            code_metadata_cache: Arc::new(Mutex::new(LruCache::with_hasher(
-                NonZeroUsize::new(CODE_METADATA_CACHE_MAX_ENTRIES).unwrap_or(NonZeroUsize::MIN),
-                SeededState::default(),
-            ))),
+            account_code_cache: Arc::new(ShardedCodeCache::new(CODE_CACHE_MAX_SIZE)),
+            code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
             fcu_lock: Arc::new(tokio::sync::Mutex::new(())),
             safe_commit_root,
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3013,6 +3978,7 @@ impl Store {
         let persist_backend = store.backend.clone();
         let persist_buffer = store.block_data_buffer.clone();
         let persist_trie_cache = store.trie_cache.clone();
+        let persist_trie_commits = store.trie_commits.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
@@ -3065,6 +4031,7 @@ impl Store {
                                 commit_trie_if_due(
                                     persist_backend.as_ref(),
                                     &persist_trie_cache,
+                                    &persist_trie_commits,
                                     &persist_fkv_ctl,
                                     bp.parent_state_root,
                                     bp.commit_depth,
@@ -3090,6 +4057,7 @@ impl Store {
                                 persist_backend.as_ref(),
                                 &persist_fkv_ctl,
                                 &persist_trie_cache,
+                                &persist_trie_commits,
                                 &trie,
                                 root,
                                 false,
@@ -3489,8 +4457,7 @@ impl Store {
                 )?;
             }
         }
-        let (state_trie_hash, state_updates) =
-            state_trie.collect_changes_since_last_hash(&NativeCrypto);
+        let (state_trie_hash, state_updates) = collect_state_trie_changes(state_trie);
 
         Ok(AccountUpdatesList {
             state_trie_hash,
@@ -3590,8 +4557,7 @@ impl Store {
             state_trie.insert(hashed_address, account_state.encode_to_vec())?;
         }
 
-        let (state_trie_hash, state_updates) =
-            state_trie.collect_changes_since_last_hash(&NativeCrypto);
+        let (state_trie_hash, state_updates) = collect_state_trie_changes(&mut state_trie);
 
         let account_updates_list = AccountUpdatesList {
             state_trie_hash,
@@ -4041,6 +5007,11 @@ impl Store {
         storage_root: H256,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
+        // The empty state holds no slot, and neither does a storage trie with the empty root,
+        // whatever the flat tables still hold for accounts from before their storage was removed.
+        if state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
         // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
         // and no deep-reorg overlay serves `state_root`.
         if self.fkv_complete.load(Ordering::Acquire) {
@@ -4148,12 +5119,38 @@ impl Store {
     /// All operations are performed in a single database transaction.
     pub async fn forkchoice_update_locked(
         &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
+        self.forkchoice_update_locked_with_marker(
+            guard,
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::forkchoice_update_locked`] for a deep reorg: writes `reorg_marker` in
+    /// the same batch, so a restart before the reconciliation commit can rebuild the
+    /// pivot's state (see [`crate::reorg_marker`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forkchoice_update_locked_with_marker(
+        &self,
         _guard: &tokio::sync::MutexGuard<'_, ()>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
         // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
         // Snapshot the previous header so we can roll the cache back if the DB
@@ -4165,12 +5162,13 @@ impl Store {
             .ok_or_else(|| StoreError::MissingLatestBlockNumber)?;
         self.latest_block_header.update(new_head);
         if let Err(err) = self
-            .forkchoice_update_inner(
+            .forkchoice_update_inner_with(
                 new_canonical_blocks,
                 head_number,
                 head_hash,
                 safe,
                 finalized,
+                reorg_marker,
             )
             .await
         {
@@ -4449,12 +5447,11 @@ impl Store {
             return Ok((Vec::new(), BatchReadCounts::ZERO));
         }
 
-        let last_written = self.last_written()?;
-        let trie_cache = self
-            .trie_cache
-            .read()
-            .map_err(|_| StoreError::LockError)?
-            .clone();
+        let FlatReadView {
+            last_written,
+            trie_cache,
+            disk: read_view,
+        } = self.bind_flat_reads(state_root)?;
 
         let mut results: Vec<Option<AccountState>> = vec![None; addresses.len()];
         // Per-address leaf paths (nibbles + leaf flag). Fixed 65 bytes on the stack/Vec
@@ -4514,59 +5511,17 @@ impl Store {
             // heavy block serializes thousands of random reads (coldbench: ~13x
             // slower than this sharded path). Mirrors the storage FKV batch.
             fkv_indices.sort_unstable_by(|&a, &b| leaf_paths[a].cmp(&leaf_paths[b]));
-            let read_view = self.backend.begin_read()?;
             let keys: Vec<&[u8]> = fkv_indices
                 .iter()
                 .map(|&i| leaf_paths[i].as_slice())
                 .collect();
-            let shards = shard_count(keys.len());
-            let (raw, fkv_counts) = if shards <= 1 {
-                let t = measure_io.then(std::time::Instant::now);
-                let raw = read_view.multi_get(ACCOUNT_FLATKEYVALUE, &keys);
-                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
-                    BatchReadCounts::from_batch(t.elapsed(), keys.len())
-                });
-                (raw, counts)
-            } else {
-                let chunk = keys.len().div_ceil(shards);
-                let rv = read_view.as_ref();
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = keys
-                        .chunks(chunk)
-                        .map(|ck| {
-                            scope.spawn(move || {
-                                let t = measure_io.then(std::time::Instant::now);
-                                let part = rv.multi_get(ACCOUNT_FLATKEYVALUE, ck);
-                                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
-                                    BatchReadCounts::from_batch(t.elapsed(), ck.len())
-                                });
-                                (part, counts)
-                            })
-                        })
-                        .collect();
-                    let mut all = Vec::with_capacity(keys.len());
-                    let mut shard_counts = BatchReadCounts::ZERO;
-                    for h in handles {
-                        // A panicked shard yields one Err element rather than
-                        // re-panicking the whole node; the consumer's `?` below
-                        // surfaces it to the caller. Every caller of this batch
-                        // treats a failed warm as best-effort, so the keys are
-                        // simply left uncached and read normally later.
-                        match h.join() {
-                            Ok((part, counts)) => {
-                                shard_counts = shard_counts.merge(counts);
-                                all.extend(part);
-                            }
-                            Err(_) => {
-                                all.push(Err(StoreError::Custom(
-                                    "account prefetch shard panicked".into(),
-                                )));
-                            }
-                        }
-                    }
-                    (all, shard_counts)
-                })
-            };
+            let (raw, fkv_counts) = sharded_flat_multi_get(
+                &read_view,
+                ACCOUNT_FLATKEYVALUE,
+                &keys,
+                measure_io,
+                "account prefetch",
+            );
             read_counts = read_counts.merge(fkv_counts);
             for (slot, res) in fkv_indices.iter().zip(raw) {
                 let Some(encoded) = res? else { continue };
@@ -4580,13 +5535,19 @@ impl Store {
         if !trie_indices.is_empty() {
             // Fall back to the regular trie path for any addresses whose path
             // hasn't been swept by the FKV generator yet. Uses `std::thread::scope`
-            // (matching the FKV branch above) rather than the global Rayon pool so
-            // callers on dedicated I/O pools cannot form a Rayon wait cycle.
+            // rather than the global Rayon pool so callers on dedicated I/O pools
+            // cannot form a Rayon wait cycle. The walks use point reads, which leave
+            // no `io_uring` ring behind on these short-lived threads.
             // Score each individual `BackendTrieDB::get` inside its worker so cache-only
             // trie walks record 0 and parallel workers never dilute cold reads.
             let open_scope =
                 measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
-            let state_trie = self.open_state_trie(state_root)?;
+            let state_trie = self.open_state_trie_shared(
+                state_root,
+                Arc::clone(&read_view),
+                Arc::clone(&trie_cache),
+                last_written.clone(),
+            )?;
             if let Some(scope) = open_scope.as_ref() {
                 let (open_disk, open_total) = scope.take();
                 read_counts =
@@ -4609,7 +5570,11 @@ impl Store {
                         .chunks(chunk)
                         .map(|ck| {
                             let trie_ref = &state_trie;
-                            scope.spawn(move || {
+                            let walk = move || {
+                                #[cfg(test)]
+                                assert!(!TRIE_WALK_PANICS.get(), "trie walk failed");
+                                #[cfg(test)]
+                                trie_walk_fault(state_root, ck)?;
                                 let worker_scope = measure_io
                                     .then(ethrex_common::utils::backend_read_metrics::Scope::enter);
                                 let mut local = Vec::with_capacity(ck.len());
@@ -4624,13 +5589,33 @@ impl Store {
                                     BatchReadCounts::from_point_reads(disk, total)
                                 });
                                 Ok::<_, StoreError>((local, counts))
-                            })
+                            };
+                            // A chunk whose thread cannot spawn is walked on this thread.
+                            #[cfg(test)]
+                            if TRIE_WALK_SPAWN_FAILS.get() {
+                                return Err(walk);
+                            }
+                            std::thread::Builder::new()
+                                .spawn_scoped(scope, walk)
+                                .map_err(|_| walk)
+                        })
+                        .collect();
+                    // Every chunk is joined before any result is looked at, so an error in
+                    // one cannot leave another's panic to unwind out of the scope. Either way
+                    // a panic in a walk becomes this batch's error.
+                    let walked: Vec<_> = handles
+                        .into_iter()
+                        .map(|handle| match handle {
+                            Ok(handle) => handle.join(),
+                            Err(walk) => {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk))
+                            }
                         })
                         .collect();
                     let mut all = Vec::with_capacity(trie_indices.len());
                     let mut counts = BatchReadCounts::ZERO;
-                    for h in handles {
-                        let (part, worker_counts) = h.join().map_err(|_| {
+                    for walked in walked {
+                        let (part, worker_counts) = walked.map_err(|_| {
                             StoreError::Custom("account trie prefetch worker panicked".into())
                         })??;
                         counts = counts.merge(worker_counts);
@@ -4706,16 +5691,17 @@ impl Store {
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
 
-        if slots.is_empty() {
-            return Ok((Vec::new(), BatchReadCounts::ZERO));
+        // The empty state holds no slot. The flat tables may still hold slots of the accounts
+        // it removed, so they are not read for it.
+        if slots.is_empty() || state_root == EMPTY_TRIE_HASH {
+            return Ok((vec![None; slots.len()], BatchReadCounts::ZERO));
         }
 
-        let last_written = self.last_written()?;
-        let trie_cache = self
-            .trie_cache
-            .read()
-            .map_err(|_| StoreError::LockError)?
-            .clone();
+        let FlatReadView {
+            last_written,
+            trie_cache,
+            disk: read_view,
+        } = self.bind_flat_reads(state_root)?;
 
         let mut results: Vec<Option<U256>> = vec![None; slots.len()];
         // Per-slot prefixed FKV leaf paths, fixed 131 bytes: 64 account-hash
@@ -4748,6 +5734,11 @@ impl Store {
         let overlay_active = trie_cache.overlay_serves(state_root);
         let fkv_cursor: &[u8] = last_written.as_slice();
         for (i, path) in leaf_paths.iter().enumerate() {
+            // A storage trie with the empty root holds no slot, whatever the flat tables still
+            // hold for the account from before its storage was removed.
+            if slots[i].1 == EMPTY_TRIE_HASH {
+                continue;
+            }
             // Diff-layer cache holds the authoritative latest value for this
             // key at this state root, overriding both FKV and trie. Mirror the
             // cache-first semantics of `TrieWrapper::get` / the account batch:
@@ -4764,7 +5755,7 @@ impl Store {
             }
             if !overlay_active && fkv_cursor >= path.as_slice() {
                 fkv_indices.push(i);
-            } else if slots[i].1 != EMPTY_TRIE_HASH {
+            } else {
                 trie_indices.push(i);
             }
         }
@@ -4776,7 +5767,6 @@ impl Store {
             // point of the batch: it removes the random-order amplification of
             // issuing one point lookup per slot in execution order.
             fkv_indices.sort_unstable_by(|&a, &b| leaf_paths[a].cmp(&leaf_paths[b]));
-            let read_view = self.backend.begin_read()?;
             let keys: Vec<&[u8]> = fkv_indices
                 .iter()
                 .map(|&i| leaf_paths[i].as_slice())
@@ -4786,61 +5776,17 @@ impl Store {
             // no io_uring => queue depth ~= 1), which on a cold NVMe is purely
             // read-latency-bound: it touches few blocks (sorted) but serializes
             // them. Splitting the SORTED keys into contiguous shards read by
-            // separate blocking threads keeps the per-shard block sharing while
+            // the shard-read threads keeps the per-shard block sharing while
             // issuing the shards concurrently, so effective queue depth ~= shard
-            // count. On a bloated-account cold read this is ~4.7x a single
-            // multi_get and ~4.6x the per-slot `par_iter` baseline (coldbench).
-            // Shard count scales with batch size and is capped; small batches
-            // run a single in-line multi_get (no thread spawn). All shards share
-            // one read view (one snapshot) so the reads stay consistent.
-            let shards = shard_count(keys.len());
-            let (raw, fkv_counts) = if shards <= 1 {
-                let t = measure_io.then(std::time::Instant::now);
-                let raw = read_view.multi_get(STORAGE_FLATKEYVALUE, &keys);
-                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
-                    BatchReadCounts::from_batch(t.elapsed(), keys.len())
-                });
-                (raw, counts)
-            } else {
-                let chunk = keys.len().div_ceil(shards);
-                let rv = read_view.as_ref();
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = keys
-                        .chunks(chunk)
-                        .map(|ck| {
-                            scope.spawn(move || {
-                                let t = measure_io.then(std::time::Instant::now);
-                                let part = rv.multi_get(STORAGE_FLATKEYVALUE, ck);
-                                let counts = t.map_or(BatchReadCounts::ZERO, |t| {
-                                    BatchReadCounts::from_batch(t.elapsed(), ck.len())
-                                });
-                                (part, counts)
-                            })
-                        })
-                        .collect();
-                    let mut all = Vec::with_capacity(keys.len());
-                    let mut shard_counts = BatchReadCounts::ZERO;
-                    for h in handles {
-                        // A panicked shard yields one Err element rather than
-                        // re-panicking the whole node; the consumer's `?` below
-                        // surfaces it to the caller. Every caller of this batch
-                        // treats a failed warm as best-effort, so the keys are
-                        // simply left uncached and read normally later.
-                        match h.join() {
-                            Ok((part, counts)) => {
-                                shard_counts = shard_counts.merge(counts);
-                                all.extend(part);
-                            }
-                            Err(_) => {
-                                all.push(Err(StoreError::Custom(
-                                    "storage prefetch shard panicked".into(),
-                                )));
-                            }
-                        }
-                    }
-                    (all, shard_counts)
-                })
-            };
+            // count. A batch of one shard is read on this thread. All shards
+            // share one read view (one snapshot) so the reads stay consistent.
+            let (raw, fkv_counts) = sharded_flat_multi_get(
+                &read_view,
+                STORAGE_FLATKEYVALUE,
+                &keys,
+                measure_io,
+                "storage prefetch",
+            );
             read_counts = read_counts.merge(fkv_counts);
             for (slot_idx, res) in fkv_indices.iter().zip(raw) {
                 let Some(encoded) = res? else { continue };
@@ -4854,8 +5800,9 @@ impl Store {
         if !trie_indices.is_empty() {
             // Fall back to the regular single-slot path for any slot whose path
             // hasn't been swept by the FKV generator yet. Uses `std::thread::scope`
-            // (matching the FKV branch above) rather than the global Rayon pool so
-            // callers on dedicated I/O pools cannot form a Rayon wait cycle.
+            // rather than the global Rayon pool so callers on dedicated I/O pools
+            // cannot form a Rayon wait cycle. The walks use point reads, which leave
+            // no `io_uring` ring behind on these short-lived threads.
             // Score each individual backend read inside its worker so cache-only trie
             // walks record 0 and parallel workers never dilute cold reads.
             let trie_counts = if trie_indices.len() <= 1 {
@@ -4863,7 +5810,8 @@ impl Store {
                     measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
                 let i = trie_indices[0];
                 let (account_hash, storage_root, slot) = slots[i];
-                results[i] = self.get_storage_at_root_with_known_storage_root(
+                results[i] = self.storage_from_trie_in_view(
+                    (&read_view, &trie_cache, &last_written),
                     state_root,
                     account_hash,
                     storage_root,
@@ -4876,11 +5824,14 @@ impl Store {
             } else {
                 let workers = trie_indices.len().min(8);
                 let chunk = trie_indices.len().div_ceil(workers);
+                let view = (&read_view, &trie_cache, &last_written);
                 let (entries, worker_counts) = std::thread::scope(|scope| {
                     let handles: Vec<_> = trie_indices
                         .chunks(chunk)
                         .map(|ck| {
-                            scope.spawn(move || {
+                            let walk = move || {
+                                #[cfg(test)]
+                                trie_walk_fault(state_root, ck)?;
                                 let worker_scope = measure_io
                                     .then(ethrex_common::utils::backend_read_metrics::Scope::enter);
                                 let mut local = Vec::with_capacity(ck.len());
@@ -4888,7 +5839,8 @@ impl Store {
                                     let (account_hash, storage_root, slot) = slots[i];
                                     local.push((
                                         i,
-                                        self.get_storage_at_root_with_known_storage_root(
+                                        self.storage_from_trie_in_view(
+                                            view,
                                             state_root,
                                             account_hash,
                                             storage_root,
@@ -4901,13 +5853,33 @@ impl Store {
                                     BatchReadCounts::from_point_reads(disk, total)
                                 });
                                 Ok::<_, StoreError>((local, counts))
-                            })
+                            };
+                            // A chunk whose thread cannot spawn is walked on this thread.
+                            #[cfg(test)]
+                            if TRIE_WALK_SPAWN_FAILS.get() {
+                                return Err(walk);
+                            }
+                            std::thread::Builder::new()
+                                .spawn_scoped(scope, walk)
+                                .map_err(|_| walk)
+                        })
+                        .collect();
+                    // Every chunk is joined before any result is looked at, so an error in
+                    // one cannot leave another's panic to unwind out of the scope. Either way
+                    // a panic in a walk becomes this batch's error.
+                    let walked: Vec<_> = handles
+                        .into_iter()
+                        .map(|handle| match handle {
+                            Ok(handle) => handle.join(),
+                            Err(walk) => {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(walk))
+                            }
                         })
                         .collect();
                     let mut all = Vec::with_capacity(trie_indices.len());
                     let mut counts = BatchReadCounts::ZERO;
-                    for h in handles {
-                        let (part, worker_counts) = h.join().map_err(|_| {
+                    for walked in walked {
+                        let (part, worker_counts) = walked.map_err(|_| {
                             StoreError::Custom("storage trie prefetch worker panicked".into())
                         })??;
                         counts = counts.merge(worker_counts);
@@ -5005,18 +5977,24 @@ impl Store {
     /// count (async_io is off, so a single multi_get runs at QD1). Mirrors the
     /// storage flat-KV batch path. Dedups first so shared shallow prefixes are
     /// read once.
-    /// Runs a sorted, sharded `warm_multi_get` over `keys` on a globally bounded
-    /// persistent worker pool so `io_uring` ring allocation stays strictly bounded
-    /// (never spawning ephemeral per-call shard threads). Dedups first so shared
-    /// shallow prefixes are read once.
+    ///
+    /// The batched reads run on the trie-warming threads (see [`trie_warm_pool`]); when none
+    /// can be started, the keys are warmed with point reads on this thread.
     fn warm_trie_node_keys(
         &self,
+        table: &'static str,
+        keys: Vec<Vec<u8>>,
+    ) -> Result<usize, StoreError> {
+        self.warm_trie_node_keys_on(trie_warm_pool(), table, keys)
+    }
+
+    fn warm_trie_node_keys_on(
+        &self,
+        pool: Option<&rayon::ThreadPool>,
         table: &'static str,
         mut keys: Vec<Vec<u8>>,
     ) -> Result<usize, StoreError> {
         use rayon::prelude::*;
-        static TRIE_WARM_POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> =
-            std::sync::OnceLock::new();
 
         if keys.is_empty() {
             return Ok(0);
@@ -5026,34 +6004,25 @@ impl Store {
 
         let read_view = self.backend.begin_read()?;
         let rv = read_view.as_ref();
-        let pool = TRIE_WARM_POOL.get_or_init(|| {
-            let threads = ethrex_common::utils::effective_fast_cpus().clamp(2, 16);
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|i| format!("trie-warm-{i}"))
-                .build()
-                .ok()
-        });
-        let Some(pool) = pool.as_ref() else {
-            // Fallback when the dedicated pool could not be created: avoid `warm_multi_get`
-            // (and its per-thread `io_uring` ring) on arbitrary caller threads.
-            let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
-            let hits = rv
-                .multi_get(table, &refs)
-                .into_iter()
-                .filter(|r| matches!(r, Ok(Some(_))))
+        let Some(pool) = pool else {
+            // Point reads create no `io_uring` ring on whatever thread runs this.
+            let hits = keys
+                .iter()
+                .filter(|key| matches!(rv.get(table, key), Ok(Some(_))))
                 .count();
             return Ok(hits);
         };
         let shards = shard_count(keys.len()).min(pool.current_num_threads());
         let chunk = keys.len().div_ceil(shards.max(1));
         let hits: usize = pool.install(|| {
+            register_trie_warming_thread();
             if shards <= 1 {
                 let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
                 rv.warm_multi_get(table, &refs)
             } else {
                 keys.par_chunks(chunk)
                     .map(|ck| {
+                        register_trie_warming_thread();
                         let refs: Vec<&[u8]> = ck.iter().map(|k| k.as_slice()).collect();
                         // Warm-only: keep cache population without copying pinned slices.
                         rv.warm_multi_get(table, &refs)
@@ -5069,6 +6038,17 @@ impl Store {
     ///
     /// Returns `None` if the state trie is missing, otherwise returns the proof.
     pub async fn get_account_proof(
+        &self,
+        state_root: H256,
+        address: Address,
+        storage_keys: &[H256],
+    ) -> Result<Option<AccountProof>, StoreError> {
+        self.get_account_proof_sync(state_root, address, storage_keys)
+    }
+
+    /// [`Self::get_account_proof`] on the calling thread. Every trie node it walks may be
+    /// a database read, so call it off the async executor.
+    pub fn get_account_proof_sync(
         &self,
         state_root: H256,
         address: Address,
@@ -5457,7 +6437,80 @@ impl Store {
 
     /// Opens a [`StateView`] of `state_root`, or `None` when the node does not
     /// hold that state.
+    ///
+    /// The states of the head and of the heads just before it are pinned once each and
+    /// shared: a view of one of those state roots reuses the database snapshot taken for
+    /// it, and the accounts and slots read through it, for [`HEAD_STATE_MAX_AGE`] at most,
+    /// and while it stays among the last [`RECENT_PINNED_STATES`] heads' states. A view of
+    /// any other root is opened for the caller alone.
     pub fn state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
+        self.open_state_view(state_root, true)
+    }
+
+    /// [`Self::state_view`] when the view it would open is shared: `None` for a root that
+    /// is not one of the recent heads', or whose state another caller is pinning at this
+    /// moment, as well as for a state the node does not hold. Never opens a view for the
+    /// caller alone.
+    pub fn shared_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
+        self.open_state_view(state_root, false)
+    }
+
+    fn open_state_view(
+        &self,
+        state_root: H256,
+        or_unshared: bool,
+    ) -> Result<Option<StateView>, StoreError> {
+        let head = &self.latest_block_header;
+        if let Some(pinned) = head.pinned_state(state_root) {
+            return Ok(Some(StateView {
+                store: self.clone(),
+                pinned,
+            }));
+        }
+        // One caller at a time pins a recent head's state, and only where a runtime can
+        // expire the pin; the others meanwhile read through a view of their own, as every
+        // caller did before.
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let refresh = match &runtime {
+            Some(_) if head.is_recent_state_root(state_root) => head.try_begin_refresh(),
+            _ => None,
+        };
+        if refresh.is_some()
+            && let Some(pinned) = head.pinned_state(state_root)
+        {
+            return Ok(Some(StateView {
+                store: self.clone(),
+                pinned,
+            }));
+        }
+        if refresh.is_none() && !or_unshared {
+            return Ok(None);
+        }
+        let Some(mut pinned) = self.pin_state(state_root)? else {
+            return Ok(None);
+        };
+        let pinned = match (refresh, runtime) {
+            (Some(_refresh), Some(runtime)) => {
+                pinned.reads = Some(if head.state_root() == state_root {
+                    HeadStateReads::default()
+                } else {
+                    HeadStateReads::recent()
+                });
+                let pinned = Arc::new(pinned);
+                head.install_pinned_state(&pinned, &runtime);
+                pinned
+            }
+            _ => Arc::new(pinned),
+        };
+        Ok(Some(StateView {
+            store: self.clone(),
+            pinned,
+        }))
+    }
+
+    /// The database snapshot and trie layers that read `state_root`, or `None` when the
+    /// node does not hold that state.
+    fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
         // The order matters. The flat-key-value frontier only moves forward while
         // it is generated, so reading it before the snapshot never has reads skip
         // the trie for keys the snapshot has no flat value for yet. A commit
@@ -5477,13 +6530,14 @@ impl Store {
         if state_root != EMPTY_TRIE_HASH && !trie_holds_root(&state_trie, state_root)? {
             return Ok(None);
         }
-        Ok(Some(StateView {
-            store: self.clone(),
+        Ok(Some(PinnedState {
+            id: NEXT_PINNED_STATE_ID.fetch_add(1, Ordering::Relaxed),
             state_root,
             read_view,
             cache,
             last_written,
             state_trie,
+            reads: None,
         }))
     }
 
@@ -5634,6 +6688,35 @@ impl Store {
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         *guard = Arc::new(fresh);
         Ok(())
+    }
+
+    /// Rebuilds the overlay of a deep reorg that became canonical before the node
+    /// stopped but whose reconciliation commit did not happen (see
+    /// [`crate::reorg_marker`]), so the state at its pivot is readable again and the
+    /// canonical blocks above it can be re-executed. Returns the marker, or `None`
+    /// when there was no interrupted deep reorg. Call it on start, before looking for
+    /// the state to re-execute from.
+    pub fn recover_interrupted_deep_reorg(&self) -> Result<Option<DeepReorgMarker>, StoreError> {
+        let read = self.backend.begin_read()?;
+        let Some(marker) = DeepReorgMarker::read(read.as_ref())? else {
+            return Ok(None);
+        };
+        let hashes = crate::reorg_marker::verify(read.as_ref(), &marker)?.map_err(|why| {
+            StoreError::Custom(format!(
+                "interrupted deep reorg to pivot {} cannot be recovered: {why}",
+                marker.pivot_number
+            ))
+        })?;
+        drop(read);
+        self.install_overlay_for_reorg(marker.old_tip_number, marker.pivot_number + 1, |n| {
+            hashes.get(&n).copied()
+        })?;
+        info!(
+            pivot = marker.pivot_number,
+            old_tip = marker.old_tip_number,
+            "Rebuilt the state of an interrupted deep reorg at its pivot"
+        );
+        Ok(Some(marker))
     }
 
     /// Waits for the persist worker to be idle before a layer-cache swap. That
@@ -5807,6 +6890,129 @@ impl Store {
         Ok(header)
     }
 
+    /// Reads `slot` of the account at `account_hash` from the trie at `state_root` through a
+    /// bound view (`read_view`, `trie_cache`, `last_written`), as the trie path of
+    /// [`Self::get_storage_at_root_with_known_storage_root`] does through the live store.
+    fn storage_from_trie_in_view(
+        &self,
+        (read_view, trie_cache, last_written): (
+            &Arc<dyn StorageReadView>,
+            &Arc<TrieLayerCache>,
+            &Vec<u8>,
+        ),
+        state_root: H256,
+        account_hash: H256,
+        storage_root: H256,
+        slot: H256,
+    ) -> Result<Option<U256>, StoreError> {
+        let use_fkv = Self::flatkeyvalue_computed_with_last_written(account_hash, last_written)
+            && !trie_cache.overlay_serves(state_root);
+        if !use_fkv && storage_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let storage_root = if use_fkv {
+            EMPTY_TRIE_HASH
+        } else {
+            storage_root
+        };
+        let storage_trie = self.open_storage_trie_shared(
+            account_hash,
+            state_root,
+            storage_root,
+            Arc::clone(read_view),
+            Arc::clone(trie_cache),
+            last_written.clone(),
+        )?;
+        storage_trie
+            .get(&hash_key_fixed(&slot))?
+            .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
+            .transpose()
+    }
+
+    /// Binds the flat key-value frontier, the layer cache and a disk snapshot that a batched
+    /// flat-table read at `state_root` reads through, so that together they describe the state
+    /// at `state_root`, or fails when they cannot.
+    ///
+    /// They are taken in that order. The flat key-value generator writes keys before it
+    /// advances the frontier, so every key up to the frontier is on disk when the snapshot is
+    /// taken. A read through them answers a key from the newest layer of the chain of
+    /// `state_root` that holds it, and from disk otherwise. That is the state at `state_root`
+    /// exactly when the state on disk is on that chain: the layers above it answer every key
+    /// they wrote, and every other key is the same in both states. The state on disk is the one
+    /// whose root node the snapshot holds, and the binding fails when it is not on the chain:
+    /// a commit has moved disk past `state_root`, or `state_root` is on a fork the committed
+    /// layers do not lead to. While a deep-reorg overlay serves `state_root`, the chain
+    /// reaches disk through the overlay instead, which bridges it to the overlay's root.
+    ///
+    /// `commit_to_disk` writes layers to disk and only then drops them from the cache, so the
+    /// snapshot may already hold layers the cloned cache still has, which the check above
+    /// accepts. A backend may also show a commit's writes one by one instead of all at once.
+    /// Each commit is marked in `trie_commits` from before its first write until its layers
+    /// leave the cache, and a binding that overlapped one is taken again, after the commit,
+    /// unless the chain of `state_root` passes through the committed root: the cloned layers
+    /// then answer every key the commit writes, whichever of its writes the snapshot holds.
+    ///
+    /// Keys the flat tables cannot answer are read from the trie through the same view, so
+    /// both kinds of key in one batch come from the same state.
+    fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
+        // A root whose layer is still being built is read once the layer is in the cache.
+        self.pending_trie_roots.wait_until_ready(state_root)?;
+        let mut attempts = 0u32;
+        loop {
+            let start = self.trie_commits.marker();
+            let last_written = self.last_written()?;
+            let trie_cache = self
+                .trie_cache
+                .read()
+                .map_err(|_| StoreError::LockError)?
+                .clone();
+            #[cfg(test)]
+            flat_read_cache_cloned();
+            let disk = self.backend.begin_snapshot_read()?;
+            let consistent = start.binds_one_state(self.trie_commits.marker(), |committing| {
+                trie_cache.chain_passes_through(state_root, committing)
+            });
+            #[cfg(test)]
+            let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
+            if !consistent {
+                // A commit overlapped the binding; the next attempt waits for one still writing.
+                attempts += 1;
+                if attempts <= 3 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
+                continue;
+            }
+            let disk_root = disk_state_root(disk.as_ref())?;
+            let reaches_disk = trie_cache.chain_passes_through(state_root, disk_root)
+                || trie_cache.overlay().is_some_and(|overlay| {
+                    trie_cache.overlay_serves(state_root)
+                        && trie_cache.chain_passes_through(state_root, overlay.serves_root())
+                });
+            #[cfg(test)]
+            let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
+            if !reaches_disk {
+                return Err(StoreError::Custom(format!(
+                    "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
+                     which its layers do not lead to"
+                )));
+            }
+            #[cfg(test)]
+            flat_read_view_bound();
+            return Ok(FlatReadView {
+                last_written,
+                trie_cache,
+                disk,
+            });
+        }
+    }
+
+    /// The storage backend, for the offline integrity checker.
+    pub(crate) fn backend_for_integrity(&self) -> &Arc<dyn StorageBackend> {
+        &self.backend
+    }
+
     pub fn last_written(&self) -> Result<Vec<u8>, StoreError> {
         let last_computed_flatkeyvalue = self
             .last_computed_flatkeyvalue
@@ -5834,7 +7040,7 @@ impl Store {
     /// Pure completeness test for the durable `last_written` marker: complete iff it is the
     /// exact 1-byte `[0xff]` sentinel. Any in-progress frontier is a nibble path (bytes
     /// `0x00..=0x0f`) and an unset marker is absent, so neither matches.
-    fn flatkeyvalue_generation_complete(marker: Option<&[u8]>) -> bool {
+    pub(crate) fn flatkeyvalue_generation_complete(marker: Option<&[u8]>) -> bool {
         marker == Some([0xff].as_slice())
     }
 
@@ -5864,7 +7070,9 @@ impl Store {
         }
         let mut tx = self.backend.begin_write()?;
         write_flushed_upto(tx.as_mut(), block_number)?;
+        crash_point!(FlushedUptoBeforeWrite, Some(block_number), String::new);
         tx.commit()?;
+        crash_point!(FlushedUptoAfterWrite, Some(block_number), String::new);
         mutate_block_buffer(&self.block_data_buffer, |b| {
             b.set_flushed_upto(block_number)
         })
@@ -6010,7 +7218,11 @@ impl Store {
             if rewrite_marker {
                 write_flushed_upto(tx.as_mut(), head)?;
             }
+            #[cfg(any(test, feature = "testing"))]
+            let detail = || format!("reanchor={reanchor} prev_latest={latest}");
+            crash_point!(AnchorBeforeWrite, Some(head), detail);
             tx.commit()?;
+            crash_point!(AnchorAfterWrite, Some(head), detail);
         }
         Ok(())
     }
@@ -6033,7 +7245,7 @@ pub fn write_flushed_upto(
 /// source of truth for both `from_backend` and [`Store::read_flushed_upto`].
 /// Decodes a `STATE_HISTORY` key (`block_number.to_be_bytes()`). A length mismatch is
 /// an error rather than a silent default, which could prune the wrong range.
-fn state_history_key_number(key: &[u8]) -> Result<BlockNumber, StoreError> {
+pub(crate) fn state_history_key_number(key: &[u8]) -> Result<BlockNumber, StoreError> {
     let arr = <[u8; 8]>::try_from(key).map_err(|_| {
         StoreError::Custom(format!(
             "STATE_HISTORY key has unexpected length: {}",
@@ -6188,6 +7400,8 @@ fn flush_block_data(
         (to_flush, hashes, codes, max_number)
     };
     let flushed_code_hashes: Vec<H256> = codes.iter().map(|(h, _)| *h).collect();
+    #[cfg(any(test, feature = "testing"))]
+    let prev_flushed = max_number;
 
     let mut tx = backend.begin_write()?;
     for b in &to_flush {
@@ -6212,7 +7426,17 @@ fn flush_block_data(
         )?;
     }
     write_flushed_upto(tx.as_mut(), max_number)?;
+    #[cfg(any(test, feature = "testing"))]
+    let detail = || {
+        let blocks: Vec<String> = to_flush
+            .iter()
+            .map(|b| format!("{}:{:#x}", b.number, b.header.hash()))
+            .collect();
+        format!("prev_flushed={prev_flushed} blocks={}", blocks.join(","))
+    };
+    crash_point!(BlockDataBeforeWrite, Some(max_number), detail);
     tx.commit()?;
+    crash_point!(BlockDataAfterWrite, Some(max_number), detail);
 
     // Phase 3: evict only the exact committed hashes after the commit succeeded.
     mutate_block_buffer(buffer, |b| {
@@ -6275,16 +7499,40 @@ impl PendingTrieRoots {
     }
 }
 
+/// The new root of `state_trie` and the nodes to write for it. A trie emptied by removals
+/// commits no node at its root path, which would leave the root it replaces there on disk, so the
+/// empty root's `RLP_NULL` is written there instead, as the parallel state writer does.
+fn collect_state_trie_changes(state_trie: &mut Trie) -> (H256, Vec<TrieNode>) {
+    let (root, mut nodes) = state_trie.collect_changes_since_last_hash(&NativeCrypto);
+    if root == EMPTY_TRIE_HASH {
+        nodes.push((Nibbles::default(), vec![RLP_NULL]));
+    }
+    (root, nodes)
+}
+
+/// The root of the state trie whose root row is `row`, the value kept at the empty path: the
+/// empty-trie root when there is no row or an empty state wrote its `RLP_NULL` there, and
+/// otherwise the hash of the root node the row holds.
+pub(crate) fn root_of_row(row: Option<&[u8]>) -> Result<H256, StoreError> {
+    match row {
+        None => Ok(EMPTY_TRIE_HASH),
+        Some(row) if row == [RLP_NULL] => Ok(EMPTY_TRIE_HASH),
+        Some(row) => Ok(ethrex_trie::Node::decode(row)?
+            .compute_hash(&NativeCrypto)
+            .finalize(&NativeCrypto)),
+    }
+}
+
 /// Whether `trie`, opened at `state_root`, actually holds that root: opening a
 /// trie does not check it, and the path-keyed disk answers for any root.
 fn trie_holds_root(trie: &Trie, state_root: H256) -> Result<bool, StoreError> {
-    let Some(root) = trie.db().get(Nibbles::default())? else {
-        return Ok(false);
-    };
-    let root_hash = ethrex_trie::Node::decode(&root)?
-        .compute_hash(&NativeCrypto)
-        .finalize(&NativeCrypto);
-    Ok(state_root == root_hash)
+    let row = trie.db().get(Nibbles::default())?;
+    Ok(root_of_row(row.as_deref())? == state_root)
+}
+
+/// The root of the state trie the disk holds, as read through `view`.
+fn disk_state_root(view: &dyn StorageReadView) -> Result<H256, StoreError> {
+    root_of_row(view.get(ACCOUNT_TRIE_NODES, &[])?.as_deref())
 }
 
 /// One block's state, read from a database snapshot and trie layer cache taken
@@ -6292,23 +7540,117 @@ fn trie_holds_root(trie: &Trie, state_root: H256) -> Result<bool, StoreError> {
 /// read can neither prune it nor show newer state through it.
 pub struct StateView {
     store: Store,
+    pinned: Arc<PinnedState>,
+}
+
+/// What a [`StateView`] reads through. Holds no [`Store`], so the store can keep the
+/// recent heads' own (see [`LatestBlockHeader::recent_states`]) without holding itself.
+struct PinnedState {
+    /// Unique to this pin for the life of the process, unlike its address, which a later
+    /// pin may reuse once this one is freed.
+    id: u64,
     state_root: H256,
     read_view: Arc<dyn StorageReadView>,
     cache: Arc<TrieLayerCache>,
     last_written: Vec<u8>,
     state_trie: Trie,
+    /// The reads made through a recent head's pinned state, kept for the views that share
+    /// it. `None` on a view opened for one caller.
+    reads: Option<HeadStateReads>,
 }
 
 impl StateView {
     /// The state root this view reads.
     pub fn state_root(&self) -> H256 {
-        self.state_root
+        self.pinned.state_root
+    }
+
+    /// Identifies the pinned state this view shares, the head's or a recent head's: views
+    /// with the same id read through one database snapshot and one set of cached reads.
+    /// `None` for a view opened for its caller alone.
+    pub fn shared_state_id(&self) -> Option<u64> {
+        self.pinned.reads.as_ref().map(|_| self.pinned.id)
     }
 
     /// The account at `address`, or `None` if it does not exist in this state.
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
-        self.store
-            .get_account_state_from_trie(&self.state_trie, address)
+        let reads = self.pinned.reads.as_ref();
+        if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
+            return Ok(account);
+        }
+        let account = self
+            .store
+            .get_account_state_from_trie(&self.pinned.state_trie, address)?;
+        if let Some(reads) = reads {
+            reads.remember_account(address, account);
+        }
+        Ok(account)
+    }
+
+    /// The state trie of this view's state, for a caller that changes it in memory to
+    /// compute the roots of states built on this one. It reads through this view's
+    /// snapshot, and nothing it holds is ever written to the database.
+    pub fn open_working_state_trie(&self) -> Result<Trie, StoreError> {
+        let pinned = &self.pinned;
+        self.store.open_state_trie_shared(
+            pinned.state_root,
+            pinned.read_view.clone(),
+            pinned.cache.clone(),
+            pinned.last_written.clone(),
+        )
+    }
+
+    /// The storage trie with root `storage_root` of the account at `hashed_address` in this
+    /// view's state, for a caller that changes it in memory like
+    /// [`Self::open_working_state_trie`]'s.
+    pub fn open_working_storage_trie(
+        &self,
+        hashed_address: H256,
+        storage_root: H256,
+    ) -> Result<Trie, StoreError> {
+        let pinned = &self.pinned;
+        self.store.open_storage_trie_shared(
+            hashed_address,
+            pinned.state_root,
+            storage_root,
+            pinned.read_view.clone(),
+            pinned.cache.clone(),
+            pinned.last_written.clone(),
+        )
+    }
+
+    /// The value of `address`'s storage slot `storage_key`, for a caller that already
+    /// read the account: `hashed_address` is its hashed address and `storage_root` its
+    /// storage root in this view's state. Skips the account read
+    /// [`Self::storage_at`] makes.
+    pub fn storage_at_with_root(
+        &self,
+        address: Address,
+        hashed_address: H256,
+        storage_root: H256,
+        storage_key: H256,
+    ) -> Result<Option<U256>, StoreError> {
+        let reads = self.pinned.reads.as_ref();
+        if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
+            return Ok(value);
+        }
+        let pinned = &self.pinned;
+        let storage_trie = self.store.open_storage_trie_shared(
+            hashed_address,
+            pinned.state_root,
+            storage_root,
+            pinned.read_view.clone(),
+            pinned.cache.clone(),
+            pinned.last_written.clone(),
+        )?;
+        let value = storage_trie
+            .get(&hash_key_fixed(&storage_key))?
+            .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
+            .transpose()?;
+        if let Some(reads) = reads {
+            reads.remember_slot((address, storage_key), value);
+        }
+        Ok(value)
     }
 
     /// The value of `address`'s storage slot `storage_key`, or `None` if unset.
@@ -6317,14 +7659,252 @@ impl StateView {
         address: Address,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        self.store.storage_at_with(
-            self.state_root,
+        let reads = self.pinned.reads.as_ref();
+        if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
+            return Ok(value);
+        }
+        let pinned = &self.pinned;
+        let value = self.store.storage_at_with(
+            pinned.state_root,
             address,
             storage_key,
-            self.read_view.clone(),
-            self.cache.clone(),
-            self.last_written.clone(),
-        )
+            pinned.read_view.clone(),
+            pinned.cache.clone(),
+            pinned.last_written.clone(),
+        )?;
+        if let Some(reads) = reads {
+            reads.remember_slot((address, storage_key), value);
+        }
+        Ok(value)
+    }
+}
+
+/// How many shards [`HeadStateReads`] splits each of its maps into.
+const HEAD_STATE_SHARDS: usize = 64;
+/// Most accounts [`HeadStateReads`] keeps, absent ones included.
+const HEAD_STATE_MAX_ACCOUNTS: usize = 65_536;
+/// Most storage slots [`HeadStateReads`] keeps, unset ones included.
+const HEAD_STATE_MAX_SLOTS: usize = 131_072;
+
+/// Most accounts kept by the [`HeadStateReads`] of a pinned state other than the head's.
+const RECENT_STATE_MAX_ACCOUNTS: usize = 8_192;
+/// Most storage slots kept by the [`HeadStateReads`] of a pinned state other than the
+/// head's.
+const RECENT_STATE_MAX_SLOTS: usize = 32_768;
+
+/// Most states pinned at once: the head's and those of the heads just before it, which
+/// the parent of a block traced at the head and calls on the last few blocks read.
+const RECENT_PINNED_STATES: usize = 4;
+
+/// Longest a state is kept pinned: a head that stops changing must not hold its
+/// database snapshot, and with it every value written over since, for longer than this.
+const HEAD_STATE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The id the next [`PinnedState`] gets.
+static NEXT_PINNED_STATE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// One shard of [`HeadStateReads`]: a map that takes entries until it holds its cap.
+struct HeadStateShard<K, V> {
+    map: RwLock<SeededHashMap<K, V>>,
+    /// Set once the map holds its cap, so later misses skip the write lock.
+    full: AtomicBool,
+}
+
+impl<K, V> Default for HeadStateShard<K, V> {
+    fn default() -> Self {
+        Self {
+            map: RwLock::new(SeededHashMap::default()),
+            full: AtomicBool::new(false),
+        }
+    }
+}
+
+type HeadStateShards<K, V> = Box<[HeadStateShard<K, V>]>;
+
+/// Accounts and storage slots read through a recent head's pinned state, absent ones
+/// included.
+///
+/// The state they come from never changes, so an entry is never stale and nothing is
+/// evicted: each shard takes entries until it is full and the whole cache goes with its
+/// pinned state. A state other than the head's keeps fewer entries, and the head's keeps
+/// only that many once a new head replaces it. Shards and maps are seeded, since requests
+/// choose the keys.
+struct HeadStateReads {
+    accounts: HeadStateShards<Address, Option<AccountState>>,
+    slots: HeadStateShards<(Address, H256), Option<U256>>,
+    shard_hasher: SeededState,
+    /// Set once these are the reads of a state other than the head's, held to
+    /// [`RECENT_STATE_MAX_ACCOUNTS`] and [`RECENT_STATE_MAX_SLOTS`].
+    recent: AtomicBool,
+}
+
+impl Default for HeadStateReads {
+    fn default() -> Self {
+        fn shards<K, V>() -> HeadStateShards<K, V> {
+            (0..HEAD_STATE_SHARDS)
+                .map(|_| HeadStateShard::default())
+                .collect()
+        }
+        Self {
+            accounts: shards(),
+            slots: shards(),
+            shard_hasher: SeededState::default(),
+            recent: AtomicBool::new(false),
+        }
+    }
+}
+
+impl HeadStateReads {
+    /// Reads for a state other than the head's.
+    fn recent() -> Self {
+        let reads = Self::default();
+        reads.recent.store(true, Ordering::Relaxed);
+        reads
+    }
+
+    fn is_recent(&self) -> bool {
+        self.recent.load(Ordering::Relaxed)
+    }
+
+    /// Holds these reads to a recent state's caps from now on, dropping what each shard
+    /// holds past its part of them.
+    fn limit_to_recent(&self) {
+        self.recent.store(true, Ordering::Relaxed);
+        trim_shards(
+            &self.accounts,
+            RECENT_STATE_MAX_ACCOUNTS / HEAD_STATE_SHARDS,
+        );
+        trim_shards(&self.slots, RECENT_STATE_MAX_SLOTS / HEAD_STATE_SHARDS);
+    }
+
+    fn shard<'a, K: std::hash::Hash, V>(
+        &self,
+        shards: &'a [HeadStateShard<K, V>],
+        key: &K,
+    ) -> &'a HeadStateShard<K, V> {
+        &shards[shard_of(self.shard_hasher.hash_one(key), shards.len())]
+    }
+
+    fn account(&self, address: &Address) -> Option<Option<AccountState>> {
+        read_shard(self.shard(&self.accounts, address), address)
+    }
+
+    fn remember_account(&self, address: Address, account: Option<AccountState>) {
+        let max = if self.is_recent() {
+            RECENT_STATE_MAX_ACCOUNTS
+        } else {
+            HEAD_STATE_MAX_ACCOUNTS
+        };
+        let cap = max / HEAD_STATE_SHARDS;
+        fill_shard(self.shard(&self.accounts, &address), address, account, cap);
+    }
+
+    fn slot(&self, key: &(Address, H256)) -> Option<Option<U256>> {
+        read_shard(self.shard(&self.slots, key), key)
+    }
+
+    fn remember_slot(&self, key: (Address, H256), value: Option<U256>) {
+        let max = if self.is_recent() {
+            RECENT_STATE_MAX_SLOTS
+        } else {
+            HEAD_STATE_MAX_SLOTS
+        };
+        let cap = max / HEAD_STATE_SHARDS;
+        fill_shard(self.shard(&self.slots, &key), key, value, cap);
+    }
+}
+
+/// A poisoned shard is skipped rather than failing the read: it only caches.
+fn read_shard<K: std::hash::Hash + Eq, V: Copy>(
+    shard: &HeadStateShard<K, V>,
+    key: &K,
+) -> Option<V> {
+    shard.map.read().ok()?.get(key).copied()
+}
+
+/// Keeps `key` unless the shard is full. A full shard is never locked for writing again:
+/// it stays full until the whole cache goes with the head.
+fn fill_shard<K: std::hash::Hash + Eq, V>(
+    shard: &HeadStateShard<K, V>,
+    key: K,
+    value: V,
+    cap: usize,
+) {
+    if shard.full.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut map) = shard.map.write() {
+        if map.len() < cap {
+            map.insert(key, value);
+        }
+        if map.len() >= cap {
+            shard.full.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Drops what each of `shards` holds past `cap` entries, and marks the ones left holding
+/// `cap` full. Any entries may go: they only cache.
+fn trim_shards<K: std::hash::Hash + Eq, V>(shards: &[HeadStateShard<K, V>], cap: usize) {
+    for shard in shards {
+        let Ok(mut map) = shard.map.write() else {
+            continue;
+        };
+        if map.len() > cap {
+            let mut kept = 0;
+            map.retain(|_, _| {
+                kept += 1;
+                kept <= cap
+            });
+            map.shrink_to_fit();
+        }
+        if map.len() >= cap {
+            shard.full.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Picks one of `shards` from the high bits of `hash`, which a map in the shard does not
+/// index its buckets by.
+fn shard_of(hash: u64, shards: usize) -> usize {
+    ((u128::from(hash) * shards as u128) >> 64) as usize
+}
+
+/// Holds the reads of a state that stopped being the head's to a recent state's caps, off
+/// the calling thread: dropping what they hold past them can take a millisecond, which a
+/// forkchoice update must not wait on.
+fn limit_to_recent_off_thread(pinned: Arc<PinnedState>) {
+    let Some(reads) = &pinned.reads else {
+        return;
+    };
+    if reads.is_recent() {
+        return;
+    }
+    // Takes no more entries from now on, whenever the trimming runs.
+    reads.recent.store(true, Ordering::Relaxed);
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(move || {
+                if let Some(reads) = &pinned.reads {
+                    reads.limit_to_recent();
+                }
+            });
+        }
+        Err(_) => reads.limit_to_recent(),
+    }
+}
+
+/// Drops a pinned state off the calling thread when it was the last holder. Its trie
+/// layers may be all that keeps layers committed since alive, and freeing those can take
+/// milliseconds, which a forkchoice update must not wait on.
+fn release_off_thread(pinned: Option<Arc<PinnedState>>) {
+    let Some(pinned) = pinned else {
+        return;
+    };
+    if Arc::strong_count(&pinned) == 1
+        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+    {
+        runtime.spawn_blocking(move || drop(pinned));
     }
 }
 
@@ -6343,15 +7923,24 @@ fn apply_trie_phase1(
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
 ) -> Result<(), StoreError> {
     let build: Result<(), StoreError> = (|| {
-        let new_layer = storage_updates
-            .into_iter()
-            .flat_map(|(account_hash, nodes)| {
-                nodes
-                    .into_iter()
-                    .map(move |(path, node)| (apply_prefix(Some(account_hash), path), node))
-            })
-            .chain(account_updates)
-            .collect();
+        let total_nodes = account_updates.len().saturating_add(
+            storage_updates
+                .iter()
+                .map(|(_, nodes)| nodes.len())
+                .sum::<usize>(),
+        );
+        let mut new_layer: Vec<(Nibbles, Vec<u8>)> = Vec::with_capacity(total_nodes);
+        for (account_hash, nodes) in storage_updates {
+            let head = crate::layering::account_leaf_key(&account_hash);
+            for (path, node) in nodes {
+                let mut buf = Vec::with_capacity(66usize.saturating_add(path.len()));
+                buf.extend_from_slice(&head);
+                buf.push(17);
+                buf.extend_from_slice(path.as_ref());
+                new_layer.push((Nibbles::from_hex(buf), node));
+            }
+        }
+        new_layer.extend(account_updates);
         let trie = trie_cache
             .read()
             .map_err(|_| StoreError::LockError)?
@@ -6402,6 +7991,7 @@ fn apply_trie_phase1(
 fn commit_trie_if_due(
     backend: &dyn StorageBackend,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    commits: &TrieCommits,
     fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
     parent_state_root: H256,
     commit_depth: Option<usize>,
@@ -6420,7 +8010,7 @@ fn commit_trie_if_due(
         // Nothing to commit to disk, move on.
         return Ok(());
     };
-    commit_to_disk(backend, fkv_ctl, trie_cache, &trie, root, is_batch)
+    commit_to_disk(backend, fkv_ctl, trie_cache, commits, &trie, root, is_batch)
 }
 
 /// Flush the layer at `root` and all older ancestors to disk, then prune them from the
@@ -6436,6 +8026,7 @@ fn commit_to_disk(
     backend: &dyn StorageBackend,
     fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    commits: &TrieCommits,
     trie: &Arc<TrieLayerCache>,
     root: H256,
     is_batch: bool,
@@ -6600,6 +8191,10 @@ fn commit_to_disk(
     // A follow-up could batch these via `multi_get_cf` if profiling shows it's significant.
     let mut overlay: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
 
+    // From before the first write, which some backends show at once, until the swap below
+    // drops the committed layers from the cache, a reader may see either side of each write;
+    // see `Store::bind_flat_reads`.
+    let _committing = commits.begin(root);
     let mut result = Ok(());
     'layers: for layer in &committed_layers {
         // Reverse-diff accumulators for this block's journal entry, one per CF. Each entry
@@ -6754,6 +8349,8 @@ fn commit_to_disk(
             if result.is_err() {
                 break 'layers;
             }
+            #[cfg(test)]
+            commit_wrote_a_key();
 
             // Record the reverse-diff entry after the put/delete is staged, so a write
             // error doesn't accumulate state we won't persist.
@@ -6795,6 +8392,12 @@ fn commit_to_disk(
                 if result.is_err() {
                     break 'layers;
                 }
+                // The disk state leaves the old chain in this write: a restart no longer
+                // needs to unwind it.
+                result = write_tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY);
+                if result.is_err() {
+                    break 'layers;
+                }
             } else {
                 error!(
                     block_number = layer.block_number,
@@ -6831,7 +8434,25 @@ fn commit_to_disk(
     }
 
     if result.is_ok() {
+        #[cfg(any(test, feature = "testing"))]
+        let (top, detail) = {
+            let prev_root = disk_state_root(read_view.as_ref()).unwrap_or_default();
+            let top = committed_layers.last().map(|layer| layer.block_number);
+            let journaled = top.is_some_and(&journals_layer);
+            let first = committed_layers.first().map(|layer| layer.block_number);
+            let detail = move || {
+                format!(
+                    "root={root:#x} prev_root={prev_root:#x} journaled={journaled} first={}",
+                    number_or_dash(first)
+                )
+            };
+            (top, detail)
+        };
+        crash_point!(TrieBeforeWrite, top, detail);
         result = write_tx.commit();
+        if result.is_ok() {
+            crash_point!(TrieAfterWrite, top, detail);
+        }
     }
     // We want to send this message even if there was an error during the batch write
     let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
@@ -6908,7 +8529,9 @@ fn flatkeyvalue_generator(
     if initial_last_written.is_empty() {
         // First time generating the FKV. Remove all FKV entries just in case
         backend.clear_table(ACCOUNT_FLATKEYVALUE)?;
+        crash_point!(FlatKeyValueAccountsCleared);
         backend.clear_table(STORAGE_FLATKEYVALUE)?;
+        crash_point!(FlatKeyValueStorageCleared);
     } else if initial_last_written == [0xff] {
         // FKV was already generated
         info!("FlatKeyValue already generated. Skipping.");
@@ -6919,11 +8542,11 @@ fn flatkeyvalue_generator(
         // Acquire a fresh read view per iteration so updates performed while the
         // generator is paused are visible after a Continue signal.
         let read_tx = backend.begin_read()?;
+        // A missing root row means there is no state to generate from yet, not an empty one.
         let root = read_tx
             .get(ACCOUNT_TRIE_NODES, &[])?
             .ok_or(StoreError::MissingLatestBlockNumber)?;
-        let root: Node = ethrex_trie::Node::decode(&root)?;
-        let state_root = root.compute_hash(&NativeCrypto).finalize(&NativeCrypto);
+        let state_root = root_of_row(Some(&root))?;
 
         let last_written = read_tx
             .get(MISC_VALUES, "last_written".as_bytes())?
@@ -6963,7 +8586,11 @@ fn flatkeyvalue_generator(
             write_txn.put(ACCOUNT_FLATKEYVALUE, path.as_ref(), &node.value)?;
             ctr += 1;
             if ctr > 10_000 {
+                #[cfg(any(test, feature = "testing"))]
+                let detail = || format!("frontier={}", hex_bytes(path.as_ref()));
+                crash_point!(FlatKeyValueBeforeWrite, None, detail);
                 write_txn.commit()?;
+                crash_point!(FlatKeyValueAfterWrite, None, detail);
                 write_txn = backend.begin_write()?;
                 *last_computed_fkv
                     .write()
@@ -6994,7 +8621,11 @@ fn flatkeyvalue_generator(
                 write_txn.put(STORAGE_FLATKEYVALUE, key.as_ref(), &node.value)?;
                 ctr += 1;
                 if ctr > 10_000 {
+                    #[cfg(any(test, feature = "testing"))]
+                    let detail = || format!("frontier={}", hex_bytes(key.as_ref()));
+                    crash_point!(FlatKeyValueBeforeWrite, None, detail);
                     write_txn.commit()?;
+                    crash_point!(FlatKeyValueAfterWrite, None, detail);
                     write_txn = backend.begin_write()?;
                     *last_computed_fkv
                         .write()
@@ -7024,7 +8655,11 @@ fn flatkeyvalue_generator(
             Err(err) => return Err(err),
             Ok(()) => {
                 write_txn.put(MISC_VALUES, "last_written".as_bytes(), &[0xff])?;
+                #[cfg(any(test, feature = "testing"))]
+                let detail = || "frontier=ff".to_string();
+                crash_point!(FlatKeyValueBeforeWrite, None, detail);
                 write_txn.commit()?;
+                crash_point!(FlatKeyValueAfterWrite, None, detail);
                 *last_computed_fkv
                     .write()
                     .map_err(|_| StoreError::LockError)? = vec![0xff; 131];
@@ -7115,12 +8750,12 @@ pub fn hash_key_fixed(key: &H256) -> [u8; 32] {
     keccak_hash(key.to_fixed_bytes())
 }
 
-fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
+pub(crate) fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
     (index as u8).encode_to_vec()
 }
 
 /// Decodes a block number stored as little-endian bytes.
-fn decode_block_number(bytes: Vec<u8>) -> Result<BlockNumber, StoreError> {
+pub(crate) fn decode_block_number(bytes: Vec<u8>) -> Result<BlockNumber, StoreError> {
     let array: [u8; 8] = bytes
         .try_into()
         .map_err(|_| StoreError::Custom("Invalid BlockNumber bytes".to_string()))?;
@@ -7165,19 +8800,256 @@ fn decode_jumpdests(code: &[u8], encoded: &[u8]) -> Result<(Arc<[u8]>, bool), St
     Ok((Arc::from(payload), false))
 }
 
+/// The latest canonical header, read on every RPC poll and EVM setup, so readers take no
+/// lock: the header sits behind an [`ArcSwap`] and its number in an atomic of its own.
 #[derive(Debug, Default, Clone)]
 struct LatestBlockHeaderCache {
-    current: Arc<Mutex<Arc<BlockHeader>>>,
+    current: Arc<LatestBlockHeader>,
+}
+
+#[derive(Default)]
+struct LatestBlockHeader {
+    header: ArcSwap<BlockHeader>,
+    number: AtomicU64,
+    /// A state root found on disk since the head last changed. Cleared on every update, so
+    /// it never outlives the head it was checked for: a head's state is not pruned while
+    /// it is the head.
+    state_root_on_disk: ArcSwapOption<H256>,
+    /// The state roots of the last heads and the states pinned for them (see
+    /// [`Store::state_view`]). Changed only under `head_state_lock`, so a state is pinned
+    /// only while its root is among those heads'.
+    recent_states: ArcSwap<RecentStates>,
+    /// Held to change `recent_states`, never while pinning a state.
+    head_state_lock: Mutex<()>,
+    /// Held by the one caller pinning a recent head's state.
+    head_state_refresh: Mutex<()>,
+}
+
+/// The state roots of the last [`RECENT_PINNED_STATES`] heads and the states pinned for
+/// some of them.
+#[derive(Default)]
+struct RecentStates {
+    /// The heads' state roots, the current head's first, each once.
+    roots: Vec<H256>,
+    /// The states pinned for those roots, one per root at most, the latest pinned first.
+    pinned: Vec<Arc<PinnedState>>,
+}
+
+impl std::fmt::Debug for LatestBlockHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LatestBlockHeader")
+            .field("header", &self.header)
+            .field("number", &self.number)
+            .field("state_root_on_disk", &self.state_root_on_disk)
+            .field("pinned_states", &self.recent_states.load().pinned.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl LatestBlockHeaderCache {
     pub fn get(&self) -> Arc<BlockHeader> {
-        self.current.lock().expect("poisoned mutex").clone()
+        self.current.header.load_full()
+    }
+
+    pub fn number(&self) -> BlockNumber {
+        self.current.number.load(Ordering::Acquire)
     }
 
     pub fn update(&self, header: BlockHeader) {
-        let new = Arc::new(header);
-        *self.current.lock().expect("poisoned mutex") = new;
+        let number = header.number;
+        let state_root = header.state_root;
+        self.current.header.store(Arc::new(header));
+        self.current.number.store(number, Ordering::Release);
+        self.current.state_root_on_disk.store(None);
+        self.head_state_changed(state_root);
+    }
+
+    /// Puts `state_root` first among the recent heads' state roots. The states pinned for
+    /// the heads before it stay pinned, held to a recent state's caps, while their roots
+    /// stay among the last [`RECENT_PINNED_STATES`]; the others are let go.
+    fn head_state_changed(&self, state_root: H256) {
+        let (released, demoted) = {
+            let _guard = self
+                .current
+                .head_state_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.current.recent_states.load_full();
+            let mut roots = Vec::with_capacity(RECENT_PINNED_STATES);
+            roots.push(state_root);
+            roots.extend(
+                current
+                    .roots
+                    .iter()
+                    .filter(|root| **root != state_root)
+                    .take(RECENT_PINNED_STATES - 1),
+            );
+            let (pinned, released): (Vec<_>, Vec<_>) = current
+                .pinned
+                .iter()
+                .cloned()
+                .partition(|pinned| roots.contains(&pinned.state_root));
+            let demoted: Vec<_> = pinned
+                .iter()
+                .filter(|pinned| pinned.state_root != state_root)
+                .cloned()
+                .collect();
+            self.current
+                .recent_states
+                .store(Arc::new(RecentStates { roots, pinned }));
+            (released, demoted)
+        };
+        for pinned in demoted {
+            limit_to_recent_off_thread(pinned);
+        }
+        for pinned in released {
+            release_off_thread(Some(pinned));
+        }
+    }
+
+    /// The head's state root.
+    fn state_root(&self) -> H256 {
+        self.current.header.load().state_root
+    }
+
+    /// Whether `state_root` is the state root of the head or of one of the heads just
+    /// before it.
+    fn is_recent_state_root(&self, state_root: H256) -> bool {
+        self.current
+            .recent_states
+            .load()
+            .roots
+            .contains(&state_root)
+    }
+
+    /// The pinned state that reads `state_root`, if any.
+    fn pinned_state(&self, state_root: H256) -> Option<Arc<PinnedState>> {
+        self.current
+            .recent_states
+            .load()
+            .pinned
+            .iter()
+            .find(|pinned| pinned.state_root == state_root)
+            .cloned()
+    }
+
+    /// The right to pin the head's state, unless another caller is pinning it.
+    fn try_begin_refresh(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.current.head_state_refresh.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Keeps `pinned` for the views that follow while it reads a recent head's state, and
+    /// lets it go after [`HEAD_STATE_MAX_AGE`] at the latest.
+    fn install_pinned_state(&self, pinned: &Arc<PinnedState>, runtime: &tokio::runtime::Handle) {
+        self.install_pinned_state_for(pinned, runtime, HEAD_STATE_MAX_AGE);
+    }
+
+    /// [`Self::install_pinned_state`] kept for `max_age` at most. A state pinned before
+    /// for the same root, and the oldest pinned state past [`RECENT_PINNED_STATES`], are
+    /// let go.
+    fn install_pinned_state_for(
+        &self,
+        pinned: &Arc<PinnedState>,
+        runtime: &tokio::runtime::Handle,
+        max_age: std::time::Duration,
+    ) {
+        let replaced = {
+            let _guard = self
+                .current
+                .head_state_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.current.recent_states.load_full();
+            // A root that left the recent heads' since the caller looked must not be pinned.
+            if !current.roots.contains(&pinned.state_root) {
+                return;
+            }
+            if current.roots.first() != Some(&pinned.state_root)
+                && let Some(reads) = &pinned.reads
+            {
+                // Pinned for the head, which changed before it was installed; it holds
+                // nothing yet.
+                reads.recent.store(true, Ordering::Relaxed);
+            }
+            let mut kept = Vec::with_capacity(RECENT_PINNED_STATES);
+            kept.push(pinned.clone());
+            let mut replaced = Vec::new();
+            for other in &current.pinned {
+                if other.state_root == pinned.state_root || kept.len() >= RECENT_PINNED_STATES {
+                    replaced.push(other.clone());
+                } else {
+                    kept.push(other.clone());
+                }
+            }
+            self.current.recent_states.store(Arc::new(RecentStates {
+                roots: current.roots.clone(),
+                pinned: kept,
+            }));
+            replaced
+        };
+        for pinned in replaced {
+            release_off_thread(Some(pinned));
+        }
+        let current = Arc::downgrade(&self.current);
+        let expiring = pinned.id;
+        runtime.spawn(async move {
+            tokio::time::sleep(max_age).await;
+            if let Some(current) = current.upgrade() {
+                LatestBlockHeaderCache { current }
+                    .release_pinned_states(|pinned| pinned.id == expiring);
+            }
+        });
+    }
+
+    /// Lets go of the pinned states `release` picks.
+    fn release_pinned_states(&self, release: impl Fn(&Arc<PinnedState>) -> bool) {
+        let released = {
+            let _guard = self
+                .current
+                .head_state_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = self.current.recent_states.load_full();
+            if !current.pinned.iter().any(&release) {
+                return;
+            }
+            let (released, kept): (Vec<_>, Vec<_>) = current
+                .pinned
+                .iter()
+                .cloned()
+                .partition(|pinned| release(pinned));
+            self.current.recent_states.store(Arc::new(RecentStates {
+                roots: current.roots.clone(),
+                pinned: kept,
+            }));
+            released
+        };
+        for pinned in released {
+            release_off_thread(Some(pinned));
+        }
+    }
+
+    fn state_root_known_on_disk(&self, state_root: H256) -> bool {
+        self.current
+            .state_root_on_disk
+            .load()
+            .as_deref()
+            .is_some_and(|known| *known == state_root)
+    }
+
+    /// Remembers `state_root` only while it is still the head's: a root checked for a head
+    /// that has since been replaced may be pruned, so it must not be remembered as on disk.
+    fn remember_state_root_on_disk(&self, state_root: H256) {
+        if self.current.header.load().state_root != state_root {
+            return;
+        }
+        self.current
+            .state_root_on_disk
+            .store(Some(Arc::new(state_root)));
     }
 }
 
@@ -7196,7 +9068,7 @@ impl StoreMetadata {
 ///
 /// Returns `Some(version)` when metadata.json is present and valid,
 /// or `None` when the file does not exist.
-fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError> {
+pub fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError> {
     let metadata_path = path.join(STORE_METADATA_FILENAME);
     if !metadata_path.exists() {
         return Ok(None);
@@ -7338,6 +9210,74 @@ pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
     }
 }
 
+/// The number of transactions in a block's body, and those of its transactions asked for by
+/// index, each `None` past the last.
+type BlockTransactionsAt = (usize, Vec<Option<Transaction>>);
+
+/// A log [`Store::scan_block_logs_sync`] matched: its receipt's index in the block, its index
+/// among the logs of the block's successful receipts, and the log.
+type MatchedBlockLog = (usize, u64, Log);
+
+/// The receipts stored for block `block_hash` from `start_index` on, at most `max_count` of
+/// them, read with one prefix iteration that seeks straight to the first.
+fn read_receipts_from_index(
+    backend: &dyn StorageBackend,
+    block_hash: &BlockHash,
+    start_index: u64,
+    max_count: Option<usize>,
+) -> Result<Vec<Receipt>, StoreError> {
+    let txn = backend.begin_read()?;
+    let prefix = block_hash.as_bytes().to_vec();
+    // Seek directly to block_hash || start_index to avoid O(start_index) scan.
+    // Keys are big-endian u64, so lexicographic order matches numeric order.
+    let mut seek_key = prefix.clone();
+    seek_key.extend_from_slice(&start_index.to_be_bytes());
+    let iter = txn.prefix_iterator(RECEIPTS_V2, &seek_key)?;
+    let mut receipts = Vec::new();
+    for result in iter {
+        let (k, v) = result?;
+        if !k.starts_with(&prefix) {
+            break;
+        }
+        if k.len() != 40 {
+            continue;
+        }
+        receipts.push(Receipt::decode_storage(v.as_ref())?);
+        if let Some(max) = max_count
+            && receipts.len() >= max
+        {
+            break;
+        }
+    }
+    Ok(receipts)
+}
+
+/// The first of `locations`, followed by the ones the transaction index holds for
+/// `transaction_hash`, whose block is the canonical one at its height.
+fn canonical_transaction_location(
+    backend: &dyn StorageBackend,
+    transaction_hash: H256,
+    mut locations: Vec<(BlockNumber, BlockHash, Index)>,
+) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
+    let tx = backend.begin_read()?;
+    if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
+        locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
+    }
+    for (block_number, block_hash, index) in locations {
+        let canonical_hash = tx
+            .get(
+                CANONICAL_BLOCK_HASHES,
+                block_number.to_le_bytes().as_slice(),
+            )?
+            .map(|bytes| H256::decode(bytes.as_slice()))
+            .transpose()?;
+        if canonical_hash == Some(block_hash) {
+            return Ok(Some((block_number, block_hash, index)));
+        }
+    }
+    Ok(None)
+}
+
 /// Decodes only the transaction at `index` of an RLP-encoded block body, or
 /// `None` if the body has fewer transactions. The transactions before it are
 /// skipped over by their RLP length prefix rather than decoded, so reading one
@@ -7365,6 +9305,43 @@ fn decode_body_transaction(
     }
     let (transaction, _) = Transaction::decode_unfinished(transactions)?;
     Ok(Some(transaction))
+}
+
+/// The number of transactions in an RLP-encoded block body, and its transactions at
+/// `indices` (ascending), each `None` past the last one. Only those transactions are
+/// decoded; the others are skipped over as [`decode_body_transaction`] skips them.
+fn decode_body_transactions_at(
+    body_rlp: &[u8],
+    indices: &[usize],
+) -> Result<(usize, Vec<Option<Transaction>>), RLPDecodeError> {
+    debug_assert!(indices.is_sorted(), "indices must be ascending");
+    let (is_list, body, _) = decode_rlp_item(body_rlp)?;
+    if !is_list {
+        return Err(RLPDecodeError::UnexpectedString);
+    }
+    let (is_list, mut transactions, _) = decode_rlp_item(body)?;
+    if !is_list {
+        return Err(RLPDecodeError::UnexpectedString);
+    }
+    let mut selected = Vec::with_capacity(indices.len());
+    let mut wanted = indices.iter().copied().peekable();
+    let mut count = 0;
+    while !transactions.is_empty() {
+        if wanted.next_if_eq(&count).is_some() {
+            let (transaction, rest) = Transaction::decode_unfinished(transactions)?;
+            // An index asked for more than once gets the same transaction each time.
+            while wanted.next_if_eq(&count).is_some() {
+                selected.push(Some(transaction.clone()));
+            }
+            selected.push(Some(transaction));
+            transactions = rest;
+        } else {
+            (_, _, transactions) = decode_rlp_item(transactions)?;
+        }
+        count += 1;
+    }
+    selected.resize(indices.len(), None);
+    Ok((count, selected))
 }
 
 #[cfg(test)]
@@ -7441,6 +9418,105 @@ mod body_transaction_tests {
         let rlp = BlockBody::default().encode_to_vec();
         assert!(decode_body_transaction(&rlp, 0).unwrap().is_none());
         assert!(decode_body_transaction(&rlp, 3).unwrap().is_none());
+    }
+
+    /// Every subset of a body's indices, repeats and indices past the end included, SHALL
+    /// decode to the whole body's transactions at those indices, with the body's count.
+    #[test]
+    fn selected_transactions_match_the_whole_body() {
+        let body = BlockBody {
+            transactions: transactions(),
+            ommers: vec![],
+            withdrawals: None,
+        };
+        let rlp = body.encode_to_vec();
+        let count = body.transactions.len();
+        let encoded = |transaction: &Option<Transaction>| {
+            transaction
+                .as_ref()
+                .map(|transaction| transaction.encode_to_vec())
+        };
+        for indices in [
+            vec![],
+            vec![0],
+            vec![count - 1],
+            vec![1, 3, 4],
+            vec![2, 2, 5],
+            vec![0, 1, 2, 3, 4, 5],
+            vec![4, count, count + 7],
+        ] {
+            let (decoded_count, selected) = decode_body_transactions_at(&rlp, &indices).unwrap();
+            assert_eq!(decoded_count, count, "{indices:?}");
+            let expected: Vec<_> = indices
+                .iter()
+                .map(|&index| body.transactions.get(index).cloned())
+                .collect();
+            assert_eq!(
+                selected.iter().map(encoded).collect::<Vec<_>>(),
+                expected.iter().map(encoded).collect::<Vec<_>>(),
+                "{indices:?}"
+            );
+        }
+        let (empty_count, none) =
+            decode_body_transactions_at(&BlockBody::default().encode_to_vec(), &[0, 2]).unwrap();
+        assert_eq!(empty_count, 0);
+        assert!(none.iter().all(Option::is_none));
+    }
+
+    #[tokio::test]
+    async fn reads_selected_transactions_of_a_stored_body() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: transactions(),
+                ommers: vec![],
+                withdrawals: None,
+            },
+        );
+        let hash = block.hash();
+        let expected = block.body.transactions.clone();
+        store.add_block(block).await.unwrap();
+        let (count, selected) = store
+            .get_block_transactions_at(hash, vec![1, 4, expected.len()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(count, expected.len());
+        assert_eq!(
+            selected[0].as_ref().unwrap().encode_to_vec(),
+            expected[1].encode_to_vec()
+        );
+        assert_eq!(
+            selected[1].as_ref().unwrap().encode_to_vec(),
+            expected[4].encode_to_vec()
+        );
+        assert!(selected[2].is_none());
+        assert_eq!(
+            store
+                .get_block_body_by_hash_sync(hash)
+                .unwrap()
+                .unwrap()
+                .transactions
+                .len(),
+            expected.len()
+        );
+        assert!(
+            store
+                .get_block_transactions_at(H256::repeat_byte(9), vec![0])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_block_body_by_hash_sync(H256::repeat_byte(9))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -7795,6 +9871,110 @@ mod account_code_tests {
         let config = StoreConfig::with_rocksdb_block_cache_size(MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES);
         let store = Store::new_with_config("", EngineType::InMemory, config).unwrap();
         assert_eq!(store.code_cache_budget_bytes(), CODE_CACHE_MAX_SIZE);
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// The default budget SHALL be split into the most shards, a budget too small to give
+    /// each shard room for the largest contracts SHALL stay one shard, and the shards SHALL
+    /// share the whole budget, which the cache still reports.
+    #[test]
+    fn sharded_code_cache_splits_its_budget_by_size() {
+        for (budget, shards) in [
+            (CODE_CACHE_MAX_SIZE, CODE_CACHE_MAX_SHARDS),
+            (300 * MIB, 32),
+            (16 * MIB, 2),
+            (16 * MIB - 1, 1),
+            (MIB, 1),
+            (0, 1),
+        ] {
+            let cache = ShardedCodeCache::new(budget);
+            assert_eq!(cache.shards.len(), shards, "budget {budget}");
+            let shared: u64 = cache
+                .shards
+                .iter()
+                .map(|shard| shard.lock().unwrap().max_size)
+                .sum();
+            assert!(shared <= budget, "budget {budget}");
+            assert!(budget - shared < shards as u64, "budget {budget}");
+            assert_eq!(cache.max_size, budget);
+        }
+    }
+
+    /// Codes inserted from many threads at once SHALL all be found until evicted, and the
+    /// shards SHALL never hold more than the budget between them.
+    #[test]
+    fn sharded_code_cache_holds_its_budget_under_concurrent_use() {
+        let cache = Arc::new(ShardedCodeCache::new(16 * MIB));
+        let threads: Vec<_> = (0..8u64)
+            .map(|thread| {
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    for i in 0..64 {
+                        let code = numbered_code(thread * 1000 + i, 32 * 1024);
+                        cache.shard(&code.hash).unwrap().insert(&code).unwrap();
+                        let cached = cache.shard(&code.hash).unwrap().get(&code.hash).unwrap();
+                        assert_eq!(cached.map(|cached| cached.hash), Some(code.hash));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let held: u64 = cache
+            .shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().cache_size)
+            .sum();
+        // 512 codes of 32 KiB do not fit in 16 MiB, so eviction ran.
+        assert!(held <= 16 * MIB, "{held}");
+        assert!(held > 8 * MIB, "{held}");
+    }
+
+    /// The store SHALL find a code through its shard after reading it once, and its
+    /// metadata likewise.
+    #[test]
+    fn store_reads_codes_and_lengths_through_the_shards() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let code = numbered_code(7, 100);
+        store
+            .account_code_cache
+            .shard(&code.hash)
+            .unwrap()
+            .insert(&code)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_account_code(code.hash)
+                .unwrap()
+                .map(|code| code.hash),
+            Some(code.hash)
+        );
+        assert!(store.code_exists(code.hash).unwrap());
+        assert_eq!(
+            store
+                .get_account_codes_batch(&[code.hash, H256::repeat_byte(9), code.hash])
+                .unwrap()
+                .iter()
+                .map(|code| code.as_ref().map(|code| code.hash))
+                .collect::<Vec<_>>(),
+            vec![Some(code.hash), None, Some(code.hash)]
+        );
+        assert_eq!(
+            store
+                .get_code_metadata(code.hash)
+                .unwrap()
+                .map(|meta| meta.length),
+            Some(100)
+        );
+        assert!(
+            store
+                .code_metadata_cache
+                .shard(&code.hash)
+                .unwrap()
+                .contains(&code.hash)
+        );
     }
 }
 
@@ -8599,9 +10779,13 @@ mod state_history_tests {
         // Simulate a finished FKV generation BEFORE the Store boots, so its
         // in-memory frontier starts at [0xff; 64] and every path counts as
         // "computed" (the Store expands the durable [0xff] sentinel at open).
+        // The disk holds the old chain's edge, the state whose root node it keeps.
+        let (old_chain_root, old_chain_root_node) = super::trie_commit_tests::state_root_node(0x99);
         {
             let mut tx = backend.begin_write().unwrap();
             tx.put(MISC_VALUES, "last_written".as_bytes(), &[0xff])
+                .unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, &[], &old_chain_root_node)
                 .unwrap();
             tx.commit().unwrap();
         }
@@ -8711,9 +10895,10 @@ mod state_history_tests {
             "trie read must not serve the generator's stale flat-KV value"
         );
 
-        // Outside the overlay window the fast paths are untouched: a root the
-        // overlay does not serve still reads flat-KV straight from disk.
-        let unserved_root = H256::repeat_byte(0x99);
+        // Outside the overlay window the fast paths are untouched: the root the
+        // disk holds, which the overlay does not serve, still reads flat-KV
+        // straight from disk.
+        let unserved_root = old_chain_root;
         let accounts = store
             .get_account_states_batch_by_root(unserved_root, &[address])
             .unwrap();
@@ -8734,7 +10919,11 @@ mod state_history_tests {
         let batched_slots = store
             .get_storage_values_batch_by_root(
                 unserved_root,
-                &[(hash_address_fixed(&address), EMPTY_TRIE_HASH, slot)],
+                &[(
+                    hash_address_fixed(&address),
+                    generator_account.storage_root,
+                    slot,
+                )],
             )
             .unwrap();
         assert_eq!(
@@ -8811,6 +11000,7 @@ mod state_history_tests {
             store.backend.as_ref(),
             &store.flatkeyvalue_control_tx,
             &store.trie_cache,
+            &store.trie_commits,
             &trie,
             roots[2],
             false,
@@ -8863,6 +11053,7 @@ mod state_history_tests {
             store.backend.as_ref(),
             &store.flatkeyvalue_control_tx,
             &store.trie_cache,
+            &store.trie_commits,
             &trie,
             roots[2],
             false,
@@ -10302,6 +12493,9 @@ mod state_view_tests {
             "on-disk trie walk must record backing-store reads"
         );
 
+        // Batches read a layer chain through to the state on disk, so the cached layer below is
+        // built on a store whose disk holds its parent, the empty state.
+        let store = Store::new("", EngineType::InMemory).unwrap();
         let addr_cached = Address::from_low_u64_be(0x2222);
         let slot = H256::from_low_u64_be(0x3333);
         let mut added_storage = ethrex_common::seeded_hash::SeededHashMap::default();
@@ -10404,6 +12598,2191 @@ mod state_view_tests {
             slot_counts,
             ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
             "cache-only storage batch trie fallback must record 0 backend reads"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod trie_commit_tests {
+    use super::*;
+    use crate::layering::prefixed_storage_leaf_key;
+
+    /// A state root and its root node, as the state trie keeps it at the empty path: a leaf
+    /// that `tag` picks.
+    pub(super) fn state_root_node(tag: u8) -> (H256, Vec<u8>) {
+        let node = Node::from(ethrex_trie::node::LeafNode {
+            partial: Nibbles::from_bytes(&[tag; 32]),
+            value: vec![tag; 8],
+        });
+        (
+            node.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
+            node.encode_to_vec(),
+        )
+    }
+
+    /// A state of one account with one slot, on disk, and the empty state that removed it.
+    struct EmptiedState {
+        store: Store,
+        _dir: tempfile::TempDir,
+        replaced: H256,
+        address: Address,
+        slot: H256,
+        storage_root: H256,
+    }
+
+    /// Commits the empty state that removes the only account of the state on disk, from a layer
+    /// that carries the empty root's `RLP_NULL` at the empty path. With `serial_writer` the
+    /// serial state writer builds that layer; otherwise it is built here by hand as the parallel
+    /// state writer emits it: the account's leaf deleted and `RLP_NULL` at the empty path. Neither
+    /// deletes the account's flat storage rows, so its slot stays in the flat tables.
+    fn commit_empty_state(serial_writer: bool) -> EmptiedState {
+        let address = Address::from_low_u64_be(0x1111);
+        let hashed = hash_address_fixed(&address);
+        let slot = H256::from_low_u64_be(1);
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+        tx.commit().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        let mut storage = store
+            .open_direct_storage_trie(hashed, EMPTY_TRIE_HASH)
+            .unwrap();
+        storage
+            .insert(
+                hash_key_fixed(&slot).to_vec(),
+                U256::from(7).encode_to_vec(),
+            )
+            .unwrap();
+        storage.commit(&NativeCrypto).unwrap();
+        let storage_root = storage.hash_no_commit(&NativeCrypto);
+        let mut trie = store.open_direct_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let account = AccountState {
+            nonce: 1,
+            storage_root,
+            ..Default::default()
+        };
+        trie.insert(hashed.as_bytes().to_vec(), account.encode_to_vec())
+            .unwrap();
+        trie.commit(&NativeCrypto).unwrap();
+        let replaced = trie.hash_no_commit(&NativeCrypto);
+        assert_eq!(
+            store
+                .get_storage_values_batch_by_root(replaced, &[(hashed, storage_root, slot)])
+                .unwrap(),
+            vec![Some(U256::from(7))]
+        );
+
+        let nodes = if serial_writer {
+            let removal = AccountUpdate::removed(address);
+            let mut trie = store.open_state_trie(replaced).unwrap();
+            let list = store
+                .apply_account_updates_from_trie_batch(&mut trie, std::iter::once(&removal))
+                .unwrap();
+            assert_eq!(list.state_trie_hash, EMPTY_TRIE_HASH);
+            list.state_updates
+        } else {
+            vec![
+                (Nibbles::from_bytes(hashed.as_bytes()), Vec::new()),
+                (Nibbles::default(), vec![RLP_NULL]),
+            ]
+        };
+        {
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            cache.put_batch(replaced, EMPTY_TRIE_HASH, 1, H256::repeat_byte(1), nodes);
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+        }
+        let trie = store.trie_cache.read().unwrap().clone();
+        commit_to_disk(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            &trie,
+            EMPTY_TRIE_HASH,
+            false,
+        )
+        .unwrap();
+        let read = store.backend.begin_read().unwrap();
+        assert_eq!(
+            read.get(ACCOUNT_TRIE_NODES, &[]).unwrap(),
+            Some(vec![RLP_NULL]),
+            "serial writer: {serial_writer}"
+        );
+        assert!(
+            read.get(
+                STORAGE_FLATKEYVALUE,
+                &prefixed_storage_leaf_key(&hashed, &hash_key_fixed(&slot))
+            )
+            .unwrap()
+            .is_some(),
+            "the removed account's slot is no longer in the flat tables"
+        );
+        EmptiedState {
+            store,
+            _dir: dir,
+            replaced,
+            address,
+            slot,
+            storage_root,
+        }
+    }
+
+    /// A committed empty state SHALL read as empty through both batch reads and the single-key
+    /// storage read, though the flat tables still hold the slot of the account it removed, and
+    /// the state it replaced SHALL be rejected.
+    #[test]
+    fn batches_read_a_committed_empty_state_and_reject_the_state_it_replaced() {
+        for serial_writer in [false, true] {
+            let emptied = commit_empty_state(serial_writer);
+            let (store, address, slot) = (&emptied.store, emptied.address, emptied.slot);
+            let hashed = hash_address_fixed(&address);
+            assert_eq!(
+                store
+                    .get_account_states_batch_by_root(EMPTY_TRIE_HASH, &[address])
+                    .unwrap(),
+                vec![None]
+            );
+            assert_eq!(
+                store
+                    .get_storage_values_batch_by_root(
+                        EMPTY_TRIE_HASH,
+                        &[
+                            (hashed, emptied.storage_root, slot),
+                            (hashed, EMPTY_TRIE_HASH, slot)
+                        ]
+                    )
+                    .unwrap(),
+                vec![None, None],
+                "serial writer: {serial_writer}"
+            );
+            assert_eq!(
+                store
+                    .get_storage_at_root_with_known_storage_root(
+                        EMPTY_TRIE_HASH,
+                        hashed,
+                        emptied.storage_root,
+                        slot
+                    )
+                    .unwrap(),
+                None,
+                "serial writer: {serial_writer}"
+            );
+            assert!(
+                store
+                    .get_account_states_batch_by_root(emptied.replaced, &[address])
+                    .is_err()
+            );
+            assert!(
+                store
+                    .get_storage_values_batch_by_root(
+                        emptied.replaced,
+                        &[(hashed, emptied.storage_root, slot)]
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    /// Once an empty state is committed, the root checks SHALL find it and SHALL NOT find the
+    /// state it replaced, instead of failing on the `RLP_NULL` the disk keeps for it.
+    #[test]
+    fn root_checks_find_a_committed_empty_state_and_not_the_state_it_replaced() {
+        for serial_writer in [false, true] {
+            let emptied = commit_empty_state(serial_writer);
+            let store = &emptied.store;
+            assert!(store.has_state_root(EMPTY_TRIE_HASH).unwrap());
+            assert!(!store.has_state_root(emptied.replaced).unwrap());
+            assert!(store.state_view(EMPTY_TRIE_HASH).unwrap().is_some());
+            assert!(store.state_view(emptied.replaced).unwrap().is_none());
+        }
+    }
+
+    /// An account created again on top of a committed empty state SHALL read none of the slots
+    /// its removal left in the flat tables, through the batch and the single-key read that both
+    /// take its storage root, which is empty.
+    #[test]
+    fn a_recreated_account_reads_no_slot_its_removal_left_behind() {
+        let emptied = commit_empty_state(true);
+        let (store, address, slot) = (&emptied.store, emptied.address, emptied.slot);
+        let hashed = hash_address_fixed(&address);
+        let creation = AccountUpdate {
+            address,
+            info: Some(AccountInfo {
+                nonce: 1,
+                balance: U256::from(5),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            ..Default::default()
+        };
+        let mut trie = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let list = store
+            .apply_account_updates_from_trie_batch(&mut trie, std::iter::once(&creation))
+            .unwrap();
+        let recreated = list.state_trie_hash;
+        {
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            cache.put_batch(
+                EMPTY_TRIE_HASH,
+                recreated,
+                2,
+                H256::repeat_byte(2),
+                list.state_updates,
+            );
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+        }
+        let accounts = store
+            .get_account_states_batch_by_root(recreated, &[address])
+            .unwrap();
+        assert_eq!(
+            accounts[0].as_ref().map(|account| account.storage_root),
+            Some(EMPTY_TRIE_HASH)
+        );
+        assert_eq!(
+            store
+                .get_storage_values_batch_by_root(recreated, &[(hashed, EMPTY_TRIE_HASH, slot)])
+                .unwrap(),
+            vec![None]
+        );
+        assert_eq!(
+            store
+                .get_storage_at_root_with_known_storage_root(
+                    recreated,
+                    hashed,
+                    EMPTY_TRIE_HASH,
+                    slot
+                )
+                .unwrap(),
+            None
+        );
+    }
+
+    /// A commit SHALL be marked from before its first write: on a backend that shows each
+    /// write at once, a batch at the state the commit moves disk past waits for the commit
+    /// instead of reading the half-written disk, and then fails, as the disk no longer holds
+    /// that state.
+    #[test]
+    fn a_commit_is_marked_before_its_first_write() {
+        let (base, base_node) = state_root_node(0x0b);
+        let (committed, committed_node) = state_root_node(0x0c);
+        let middle = H256::repeat_byte(0x0d);
+        let account = H256::repeat_byte(0x0a);
+        let slot = H256::from_low_u64_be(1);
+        let flat_key = prefixed_storage_leaf_key(&account, &hash_key_fixed(&slot));
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+        tx.put(ACCOUNT_TRIE_NODES, &[], &base_node).unwrap();
+        tx.put(
+            STORAGE_FLATKEYVALUE,
+            &flat_key,
+            &U256::from(1).encode_to_vec(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        {
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            // The older layer holds only the slot, so the commit writes the slot first.
+            cache.put_batch(
+                base,
+                middle,
+                1,
+                H256::repeat_byte(1),
+                vec![(
+                    Nibbles::from_hex(flat_key.to_vec()),
+                    U256::from(2).encode_to_vec(),
+                )],
+            );
+            cache.put_batch(
+                middle,
+                committed,
+                2,
+                H256::repeat_byte(2),
+                vec![(Nibbles::default(), committed_node)],
+            );
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+        }
+
+        let reader = Arc::new(Mutex::new(None));
+        {
+            let (reader, store) = (Arc::clone(&reader), store.clone());
+            COMMIT_WROTE_A_KEY.set(Some(Box::new(move || {
+                let read = std::thread::spawn(move || {
+                    store.get_storage_values_batch_by_root(base, &[(account, H256::zero(), slot)])
+                });
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                let finished = read.is_finished();
+                *reader.lock().unwrap() = Some(read);
+                assert!(
+                    !finished,
+                    "a batch read the disk while a commit was writing to it"
+                );
+            })));
+        }
+        let trie = store.trie_cache.read().unwrap().clone();
+        commit_to_disk(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            &trie,
+            committed,
+            false,
+        )
+        .unwrap();
+        let read = reader
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the commit wrote nothing");
+        assert!(read.join().unwrap().is_err());
+    }
+
+    /// A binding SHALL hold only while the commit marker stays put: when a commit ends and
+    /// another begins in between, the binding fails even if the read root's chain passes
+    /// through the second commit's root, and the marker reports each commit's root together
+    /// with its own generation.
+    #[test]
+    fn a_commit_handing_over_to_another_invalidates_a_binding() {
+        let commits = TrieCommits::default();
+        let (first, second) = (H256::repeat_byte(0x0a), H256::repeat_byte(0x0b));
+        let idle = commits.marker();
+        assert!(idle.binds_one_state(commits.marker(), |_| false));
+
+        let committing_first = commits.begin(first);
+        let start = commits.marker();
+        assert_eq!(start.committing, first);
+        assert!(!start.generation.is_multiple_of(2));
+        assert!(start.binds_one_state(commits.marker(), |root| root == first));
+        assert!(!start.binds_one_state(commits.marker(), |root| root == second));
+        assert!(!idle.binds_one_state(start, |_| true));
+
+        drop(committing_first);
+        let committing_second = commits.begin(second);
+        let end = commits.marker();
+        assert_eq!(end.committing, second);
+        assert!(!start.binds_one_state(end, |root| root == second));
+        drop(committing_second);
+        assert!(!start.binds_one_state(commits.marker(), |_| true));
+        assert!(commits.marker().generation.is_multiple_of(2));
+    }
+}
+
+#[cfg(test)]
+mod shard_read_tests {
+    use super::*;
+
+    /// Shards SHALL come back in the order they were given, however many more there are than
+    /// the shard-read threads and their queue hold, and a shard that panics SHALL leave only its
+    /// own output missing while the threads keep serving.
+    #[test]
+    fn shards_come_back_in_order_and_a_panic_stays_in_its_shard() {
+        const SHARDS: usize = 4 * (SHARD_READ_THREADS + QUEUED_SHARDS);
+        const PANICS: usize = 7;
+        let shard = |i: usize| -> Box<dyn FnOnce() -> usize + Send> {
+            Box::new(move || {
+                assert_ne!(i, PANICS, "shard failed");
+                i
+            })
+        };
+        for _ in 0..2 {
+            let outputs = run_shards(SHARDS, shard);
+            assert_eq!(outputs.len(), SHARDS);
+            for (i, output) in outputs.into_iter().enumerate() {
+                if i == PANICS {
+                    assert_eq!(output, None);
+                } else {
+                    assert_eq!(output, Some(i));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "rocksdb"))]
+#[allow(clippy::unwrap_used)]
+mod flat_batch_read_tests {
+    use super::trie_commit_tests::state_root_node;
+    use super::*;
+    use crate::backend::rocksdb::RocksDBBackend;
+    use crate::layering::{account_leaf_key, prefixed_storage_leaf_key};
+
+    fn address(n: u64) -> Address {
+        Address::from_low_u64_be(0x1_0000 + n)
+    }
+
+    fn slot(n: u64) -> H256 {
+        H256::from_low_u64_be(n)
+    }
+
+    fn account(n: u64) -> AccountState {
+        AccountState {
+            nonce: n,
+            balance: U256::from(n * 7 + 1),
+            ..Default::default()
+        }
+    }
+
+    fn value(account: u64, slot: u64) -> U256 {
+        U256::from(account * 1_000 + slot + 1)
+    }
+
+    fn slot_path(account: u64, slot_index: u64) -> [u8; 131] {
+        prefixed_storage_leaf_key(
+            &hash_address_fixed(&address(account)),
+            &hash_key_fixed(&slot(slot_index)),
+        )
+    }
+
+    /// Writes `accounts` accounts with `slots` slots each to the flat tables, as `account(a +
+    /// offset)` and `value(a + offset, s)`.
+    fn write_flat_state(backend: &dyn StorageBackend, accounts: u64, slots: u64, offset: u64) {
+        let mut tx = backend.begin_write().unwrap();
+        for a in 0..accounts {
+            let hashed = hash_address_fixed(&address(a));
+            tx.put(
+                ACCOUNT_FLATKEYVALUE,
+                &account_leaf_key(&hashed),
+                &account(a + offset).encode_to_vec(),
+            )
+            .unwrap();
+            for s in 0..slots {
+                tx.put(
+                    STORAGE_FLATKEYVALUE,
+                    &slot_path(a, s),
+                    &value(a + offset, s).encode_to_vec(),
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    /// Keeps the tests that count `io_uring` rings from running alongside this one, whose
+    /// shard reads may give the shard-read threads their rings.
+    fn counting_rings() -> std::sync::MutexGuard<'static, ()> {
+        crate::backend::rocksdb::tests::RING_COUNT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The state the disk of [`store`] holds: it keeps this root's node, and its flat tables
+    /// stand in for the rest of the trie.
+    fn base_root() -> H256 {
+        state_root_node(0x99).0
+    }
+
+    /// A store over RocksDB with a finished flat key-value pass, whose flat tables hold
+    /// `accounts` accounts with `slots` slots each, flushed to SST files.
+    fn store(dir: &Path, accounts: u64, slots: u64) -> Store {
+        store_with_frontier(dir, &[0xff], accounts, slots)
+    }
+
+    /// Like [`store`], with the flat key-value frontier at `frontier`.
+    fn store_with_frontier(dir: &Path, frontier: &[u8], accounts: u64, slots: u64) -> Store {
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            RocksDBBackend::open(dir.join("db"), MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES).unwrap(),
+        );
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(MISC_VALUES, b"last_written", frontier).unwrap();
+        tx.put(ACCOUNT_TRIE_NODES, &[], &state_root_node(0x99).1)
+            .unwrap();
+        tx.commit().unwrap();
+        write_flat_state(backend.as_ref(), accounts, slots, 0);
+        backend.flush().unwrap();
+        Store::from_backend(
+            backend,
+            dir.to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap()
+    }
+
+    /// The keys in a fixed shuffled order.
+    fn shuffled<T>(mut items: Vec<T>) -> Vec<T> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..items.len()).rev() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            items.swap(i, (state >> 33) as usize % (i + 1));
+        }
+        items
+    }
+
+    /// Batched account and storage reads SHALL return, in input order, what the point reads
+    /// return: across many shards, from the flat tables at a root no layer covers, and through
+    /// a layer above it that overrides some keys and deletes others; and for empty and tiny
+    /// batches.
+    #[test]
+    fn batched_flat_reads_match_point_reads_in_input_order() {
+        const ACCOUNTS: u64 = 300;
+        const SLOTS: u64 = 3;
+        let _serial = counting_rings();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), ACCOUNTS, SLOTS);
+        let base = base_root();
+        let layer = H256::repeat_byte(0x77);
+        {
+            let mut changes = Vec::new();
+            for a in (0..ACCOUNTS).step_by(10) {
+                changes.push((
+                    Nibbles::from_hex(slot_path(a, 0).to_vec()),
+                    U256::from(5).encode_to_vec(),
+                ));
+                changes.push((Nibbles::from_hex(slot_path(a, 1).to_vec()), Vec::new()));
+                changes.push((
+                    Nibbles::from_hex(slot_path(a, 50).to_vec()),
+                    U256::from(6).encode_to_vec(),
+                ));
+                let hashed = hash_address_fixed(&address(a + 1));
+                changes.push((
+                    Nibbles::from_hex(account_leaf_key(&hashed).to_vec()),
+                    Vec::new(),
+                ));
+            }
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            cache.put_batch(base, layer, 1, H256::repeat_byte(1), changes);
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+        }
+
+        let slots: Vec<(u64, u64)> = shuffled(
+            (0..ACCOUNTS + 20)
+                .flat_map(|a| (0..SLOTS + 1).chain([50]).map(move |s| (a, s)))
+                .collect(),
+        );
+        let addresses: Vec<u64> = shuffled((0..ACCOUNTS + 50).collect());
+        for root in [base, layer] {
+            for count in [0, 1, 3, slots.len()] {
+                let query: Vec<(H256, H256, H256)> = slots[..count]
+                    .iter()
+                    .map(|&(a, s)| (hash_address_fixed(&address(a)), H256::zero(), slot(s)))
+                    .collect();
+                let batched = store
+                    .get_storage_values_batch_by_root(root, &query)
+                    .unwrap();
+                assert_eq!(batched.len(), count);
+                for (&(a, s), got) in slots[..count].iter().zip(&batched) {
+                    let point = store
+                        .get_storage_at_root(root, address(a), slot(s))
+                        .unwrap();
+                    assert_eq!(*got, point, "root {root:?} account {a} slot {s}");
+                    if root == base && a < ACCOUNTS && s < SLOTS {
+                        // Served by the flat table, not left to a trie that holds nothing.
+                        assert_eq!(*got, Some(value(a, s)));
+                    }
+                }
+            }
+            let query: Vec<Address> = addresses.iter().map(|&a| address(a)).collect();
+            let batched = store
+                .get_account_states_batch_by_root(root, &query)
+                .unwrap();
+            for (&a, got) in addresses.iter().zip(&batched) {
+                let point = store.get_account_state_by_root(root, address(a)).unwrap();
+                assert_eq!(*got, point, "root {root:?} account {a}");
+                if root == base && a < ACCOUNTS {
+                    assert_eq!(*got, Some(account(a)));
+                }
+            }
+        }
+        // The layer's overrides and deletions win over the flat tables.
+        let at_layer = |a: u64, s: u64| {
+            store
+                .get_storage_values_batch_by_root(
+                    layer,
+                    &[(hash_address_fixed(&address(a)), H256::zero(), slot(s))],
+                )
+                .unwrap()[0]
+        };
+        assert_eq!(at_layer(0, 0), Some(U256::from(5)));
+        assert_eq!(at_layer(0, 1), None);
+        assert_eq!(at_layer(0, 50), Some(U256::from(6)));
+        assert_eq!(at_layer(0, 2), Some(value(0, 2)));
+        assert_eq!(
+            store
+                .get_account_states_batch_by_root(layer, &[address(1), address(2)])
+                .unwrap(),
+            vec![None, Some(account(2))]
+        );
+    }
+
+    /// Batched flat-table reads from any number of short-lived threads, one after another and
+    /// many at once, SHALL open no `io_uring` ring beyond the one each shard-read and
+    /// batched-read thread may hold; with their shards read on the calling thread through the
+    /// point-read fallback they SHALL open none.
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    #[test]
+    fn batched_flat_reads_open_no_io_uring_rings_beyond_their_threads() {
+        use crate::backend::rocksdb::batched_reads::{READ_THREADS, force_point_reads};
+        use crate::backend::rocksdb::tests::io_uring_rings;
+
+        const CALLERS: u64 = 1_200;
+        const CONCURRENT: usize = 64;
+        // Three shards per batch.
+        const SLOTS: u64 = 48;
+        const FALLBACK_CALLERS: u64 = 64;
+        const ADDRESSES_PER_FALLBACK: u64 = CALLERS / FALLBACK_CALLERS;
+
+        let _serial = counting_rings();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), CALLERS, SLOTS);
+        let root = base_root();
+        let read_slots = |a: u64| {
+            let query: Vec<(H256, H256, H256)> = (0..SLOTS)
+                .map(|s| (hash_address_fixed(&address(a)), H256::zero(), slot(s)))
+                .collect();
+            let values = store
+                .get_storage_values_batch_by_root(root, &query)
+                .unwrap();
+            for (s, got) in (0..SLOTS).zip(values) {
+                assert_eq!(got, Some(value(a, s)), "account {a} slot {s}");
+            }
+        };
+        let read_slots = &read_slots;
+
+        let before = io_uring_rings();
+        for a in 0..CALLERS / 2 {
+            std::thread::scope(|scope| {
+                scope.spawn(move || read_slots(a));
+            });
+        }
+        let at_once: Vec<u64> = (CALLERS / 2..CALLERS).collect();
+        for callers in at_once.chunks(CONCURRENT) {
+            std::thread::scope(|scope| {
+                for &a in callers {
+                    scope.spawn(move || read_slots(a));
+                }
+            });
+        }
+        let opened = io_uring_rings() - before;
+        assert!(
+            opened <= SHARD_READ_THREADS + READ_THREADS,
+            "{opened} rings opened by {CALLERS} short-lived callers"
+        );
+
+        let rings = io_uring_rings();
+        for caller in 0..FALLBACK_CALLERS {
+            let first = caller * ADDRESSES_PER_FALLBACK;
+            let addresses: Vec<Address> = (first..first + ADDRESSES_PER_FALLBACK)
+                .map(address)
+                .collect();
+            let states = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        SHARD_READ_THREADS_UNAVAILABLE.set(true);
+                        force_point_reads(true);
+                        store
+                            .get_account_states_batch_by_root(root, &addresses)
+                            .unwrap()
+                    })
+                    .join()
+                    .unwrap()
+            });
+            for (a, got) in (first..).zip(states) {
+                assert_eq!(got, Some(account(a)), "account {a}");
+            }
+        }
+        assert_eq!(
+            io_uring_rings(),
+            rings,
+            "shards read on short-lived callers through the point-read fallback opened rings"
+        );
+    }
+
+    /// A flat-to-trie fallback chunk walked on the caller, because its thread could not be
+    /// spawned, SHALL return what a spawned one returns, and a panic in it SHALL come back as
+    /// the batch's error instead of unwinding through the batch read.
+    #[test]
+    fn inline_trie_fallback_chunks_turn_panics_into_errors() {
+        let _serial = counting_rings();
+        let dir = tempfile::tempdir().unwrap();
+        // No flat key-value frontier: every key is read from the trie.
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            RocksDBBackend::open(dir.path().join("db"), MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap(),
+        );
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        let root = EMPTY_TRIE_HASH;
+        let addresses = [address(0), address(1), address(2)];
+        let spawned = store
+            .get_account_states_batch_by_root(root, &addresses)
+            .unwrap();
+        TRIE_WALK_SPAWN_FAILS.set(true);
+        let inline = store
+            .get_account_states_batch_by_root(root, &addresses)
+            .unwrap();
+        TRIE_WALK_PANICS.set(true);
+        let panicked = store.get_account_states_batch_by_root(root, &addresses);
+        TRIE_WALK_PANICS.set(false);
+        TRIE_WALK_SPAWN_FAILS.set(false);
+        assert_eq!(spawned, vec![None; 3]);
+        assert_eq!(inline, spawned);
+        assert!(panicked.is_err());
+    }
+
+    /// Two warms that start the trie-warming pool at once from the same rayon pool SHALL both
+    /// finish: starting the pool holds no lock while rayon may run another warm on the waiting
+    /// thread.
+    #[test]
+    fn concurrent_first_warms_from_rayon_finish() {
+        let _serial = counting_rings();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), 1, 1);
+        let keys: Vec<Vec<u8>> = (0..300u16).map(|k| k.to_be_bytes().to_vec()).collect();
+        let mut tx = store.backend.begin_write().unwrap();
+        for key in keys.iter().step_by(3) {
+            tx.put(ACCOUNT_TRIE_NODES, key, &[1; 40]).unwrap();
+        }
+        tx.commit().unwrap();
+        let fresh: &'static LazyThreadPool = Box::leak(Box::new(LazyThreadPool::new()));
+        let (done, finished) = std::sync::mpsc::channel();
+        // A detached thread, so a deadlock fails the test instead of hanging it.
+        let warmer = store.clone();
+        std::thread::spawn(move || {
+            let build = || rayon::ThreadPoolBuilder::new().num_threads(2).build().ok();
+            let warm = || {
+                warmer
+                    .warm_trie_node_keys_on(fresh.get(build), ACCOUNT_TRIE_NODES, keys.clone())
+                    .unwrap()
+            };
+            let callers = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let _ = done.send(callers.install(|| rayon::join(warm, warm)));
+        });
+        let hits = finished
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("concurrent first warms did not finish");
+        assert_eq!(hits, (100, 100));
+    }
+
+    /// Writes `value` for `slot` into the on-disk storage trie of `account` at `storage_root`,
+    /// in place as a commit does, and returns the new storage root.
+    fn write_storage_value(
+        store: &Store,
+        account: Address,
+        storage_root: H256,
+        slot: H256,
+        value: U256,
+    ) -> H256 {
+        let mut trie = store
+            .open_direct_storage_trie(hash_address_fixed(&account), storage_root)
+            .unwrap();
+        trie.insert(hash_key_fixed(&slot).to_vec(), value.encode_to_vec())
+            .unwrap();
+        trie.commit(&NativeCrypto).unwrap();
+        trie.hash_no_commit(&NativeCrypto)
+    }
+
+    /// Writes `accounts` into the on-disk state trie at `root`, in place as a commit does, and
+    /// returns the new root.
+    fn write_accounts(store: &Store, root: H256, accounts: &[(Address, AccountState)]) -> H256 {
+        let mut trie = store.open_direct_state_trie(root).unwrap();
+        for (account, state) in accounts {
+            trie.insert(
+                hash_address_fixed(account).as_bytes().to_vec(),
+                state.encode_to_vec(),
+            )
+            .unwrap();
+        }
+        trie.commit(&NativeCrypto).unwrap();
+        trie.hash_no_commit(&NativeCrypto)
+    }
+
+    /// A batch whose keys are read partly from the flat tables and partly from the trie SHALL
+    /// read both from the state it bound, even when a commit rewrites the disk under it right
+    /// after it binds.
+    #[test]
+    fn flat_and_trie_reads_in_one_batch_come_from_one_state() {
+        let _serial = counting_rings();
+        let (mut covered, mut uncovered) = (address(0), address(1));
+        let leaf = |a: &Address| account_leaf_key(&hash_address_fixed(a));
+        if leaf(&covered) > leaf(&uncovered) {
+            std::mem::swap(&mut covered, &mut uncovered);
+        }
+        let slot = H256::from_low_u64_be(7);
+        let covered_slot =
+            prefixed_storage_leaf_key(&hash_address_fixed(&covered), &hash_key_fixed(&slot));
+        // A stand-in for the covered account's storage root, whose slot is read from the flat
+        // tables only.
+        let covered_storage = H256::repeat_byte(0xc0);
+        let state = |nonce: u64, storage_root: H256| AccountState {
+            nonce,
+            storage_root,
+            ..Default::default()
+        };
+        let write_flat = move |store: &Store, nonce: u64| {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(
+                ACCOUNT_FLATKEYVALUE,
+                &leaf(&covered),
+                &state(nonce, covered_storage).encode_to_vec(),
+            )
+            .unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &covered_slot,
+                &U256::from(nonce).encode_to_vec(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        };
+        // The flat tables cover `covered` and its slot, not `uncovered`: the frontier sits at
+        // the slot's flat key.
+        let setup = move |dir: &Path| -> (Store, H256, H256) {
+            let backend: Arc<dyn StorageBackend> = Arc::new(
+                RocksDBBackend::open(dir.join("db"), MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES).unwrap(),
+            );
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &covered_slot).unwrap();
+            tx.commit().unwrap();
+            let store = Store::from_backend(
+                backend,
+                dir.to_path_buf(),
+                1,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            let storage_root =
+                write_storage_value(&store, uncovered, EMPTY_TRIE_HASH, slot, U256::from(1));
+            let root = write_accounts(
+                &store,
+                EMPTY_TRIE_HASH,
+                &[
+                    (covered, state(1, covered_storage)),
+                    (uncovered, state(1, storage_root)),
+                ],
+            );
+            write_flat(&store, 1);
+            (store, root, storage_root)
+        };
+        // A commit of a descendant that rewrites the tries and the flat tables in place.
+        let rewrite_after_binding = move |store: &Store, root: H256, storage_root: H256| {
+            let store = store.clone();
+            FLAT_READ_VIEW_BOUND.set(Some(Box::new(move || {
+                let new_storage_root =
+                    write_storage_value(&store, uncovered, storage_root, slot, U256::from(2));
+                write_accounts(
+                    &store,
+                    root,
+                    &[
+                        (covered, state(2, covered_storage)),
+                        (uncovered, state(2, new_storage_root)),
+                    ],
+                );
+                write_flat(&store, 2);
+            })));
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, root, storage_root) = setup(dir.path());
+        rewrite_after_binding(&store, root, storage_root);
+        assert_eq!(
+            store
+                .get_account_states_batch_by_root(root, &[covered, uncovered])
+                .unwrap(),
+            vec![
+                Some(state(1, covered_storage)),
+                Some(state(1, storage_root))
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, root, storage_root) = setup(dir.path());
+        rewrite_after_binding(&store, root, storage_root);
+        let query = [
+            (hash_address_fixed(&covered), covered_storage, slot),
+            (hash_address_fixed(&uncovered), storage_root, slot),
+        ];
+        assert_eq!(
+            store
+                .get_storage_values_batch_by_root(root, &query)
+                .unwrap(),
+            vec![Some(U256::from(1)), Some(U256::from(1))]
+        );
+    }
+
+    /// When one spawned flat-to-trie fallback chunk fails and another panics, the batch SHALL
+    /// return an error, joining every chunk first so the panic does not unwind out of it.
+    #[test]
+    fn a_failed_trie_chunk_still_joins_a_panicking_one() {
+        let _serial = counting_rings();
+        let dir = tempfile::tempdir().unwrap();
+        // No flat key-value frontier: every key is read from the trie.
+        let backend: Arc<dyn StorageBackend> = Arc::new(
+            RocksDBBackend::open(dir.path().join("db"), MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap(),
+        );
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        // A state the disk holds, so the batch binds and walks the trie.
+        let faulty = write_accounts(&store, EMPTY_TRIE_HASH, &[(address(9), account(9))]);
+        *TRIE_WALK_FAULT_ROOT.lock().unwrap() = Some(faulty);
+        let accounts = store.get_account_states_batch_by_root(faulty, &[address(0), address(1)]);
+        let slots = store.get_storage_values_batch_by_root(
+            faulty,
+            &[
+                (
+                    hash_address_fixed(&address(0)),
+                    H256::repeat_byte(1),
+                    slot(0),
+                ),
+                (
+                    hash_address_fixed(&address(1)),
+                    H256::repeat_byte(1),
+                    slot(0),
+                ),
+            ],
+        );
+        *TRIE_WALK_FAULT_ROOT.lock().unwrap() = None;
+        assert!(accounts.is_err());
+        assert!(slots.is_err());
+    }
+
+    /// Warming trie nodes SHALL count the same keys found whether it runs on the trie-warming
+    /// threads or, when they cannot be started, with point reads on the caller.
+    #[test]
+    fn trie_node_warming_falls_back_to_point_reads() {
+        let _serial = counting_rings();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), 1, 1);
+        let keys: Vec<Vec<u8>> = (0..300u16).map(|k| k.to_be_bytes().to_vec()).collect();
+        let mut tx = store.backend.begin_write().unwrap();
+        for key in keys.iter().step_by(3) {
+            tx.put(ACCOUNT_TRIE_NODES, key, &[1; 40]).unwrap();
+        }
+        tx.commit().unwrap();
+        store.backend.flush().unwrap();
+        let pooled = store
+            .warm_trie_node_keys(ACCOUNT_TRIE_NODES, keys.clone())
+            .unwrap();
+        TRIE_WARM_POOL_UNAVAILABLE.set(true);
+        let point_read = store.warm_trie_node_keys(ACCOUNT_TRIE_NODES, keys).unwrap();
+        TRIE_WARM_POOL_UNAVAILABLE.set(false);
+        assert_eq!(pooled, 100);
+        assert_eq!(point_read, 100);
+    }
+
+    /// A batched flat-table read at a root whose layers a commit of a descendant moved to disk
+    /// SHALL fail instead of reading the descendant's state for some keys and its own for
+    /// others, whether the commit lands before the batch or between its clone of the layer
+    /// cache and its disk snapshot. The descendant updates a slot the flat tables cover, adds
+    /// another they cover, and adds the first slot of an account past their frontier, which
+    /// the caller passes with the empty storage root that account has at the read root.
+    #[test]
+    fn a_batch_at_a_root_a_commit_moved_disk_past_fails() {
+        let (mut covered, mut uncovered) = (address(0), address(1));
+        let leaf = |a: &Address| account_leaf_key(&hash_address_fixed(a));
+        if leaf(&covered) > leaf(&uncovered) {
+            std::mem::swap(&mut covered, &mut uncovered);
+        }
+        let flat_key = move |a: Address, s: u64| {
+            prefixed_storage_leaf_key(&hash_address_fixed(&a), &hash_key_fixed(&slot(s)))
+        };
+        let ancestor = H256::repeat_byte(0xa1);
+        let (descendant, descendant_node) = state_root_node(0xd1);
+        let [on_disk, at_ancestor, updated, added, first] =
+            [100, 111, 222, 333, 444].map(U256::from);
+        // `covered` has storage at every root read here, `uncovered` none at the ancestor.
+        let query = |slots: &[(Address, u64)]| -> Vec<(H256, H256, H256)> {
+            slots
+                .iter()
+                .map(|&(a, s)| {
+                    let storage_root = if a == covered {
+                        H256::zero()
+                    } else {
+                        EMPTY_TRIE_HASH
+                    };
+                    (hash_address_fixed(&a), storage_root, slot(s))
+                })
+                .collect()
+        };
+        let read_at_ancestor = |commit_between: bool, checks: bool| {
+            let _serial = counting_rings();
+            let dir = tempfile::tempdir().unwrap();
+            // The flat tables cover every slot of `covered` and nothing of `uncovered`.
+            let frontier = prefixed_storage_leaf_key(&hash_address_fixed(&covered), &[0xff; 32]);
+            let store = store_with_frontier(dir.path(), &frontier, 0, 0);
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &flat_key(covered, 0),
+                &on_disk.encode_to_vec(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            {
+                let entry = |a: Address, s: u64, value: U256| {
+                    (
+                        Nibbles::from_hex(flat_key(a, s).to_vec()),
+                        value.encode_to_vec(),
+                    )
+                };
+                let mut cache = (**store.trie_cache.read().unwrap()).clone();
+                cache.put_batch(
+                    base_root(),
+                    ancestor,
+                    1,
+                    H256::repeat_byte(1),
+                    vec![entry(covered, 0, at_ancestor)],
+                );
+                cache.put_batch(
+                    ancestor,
+                    descendant,
+                    2,
+                    H256::repeat_byte(2),
+                    vec![
+                        entry(covered, 0, updated),
+                        entry(covered, 1, added),
+                        entry(uncovered, 0, first),
+                        (Nibbles::default(), descendant_node.clone()),
+                    ],
+                );
+                *store.trie_cache.write().unwrap() = Arc::new(cache);
+            }
+            let committer = store.clone();
+            let commit = move || {
+                let trie = committer.trie_cache.read().unwrap().clone();
+                commit_to_disk(
+                    committer.backend.as_ref(),
+                    &committer.flatkeyvalue_control_tx,
+                    &committer.trie_cache,
+                    &committer.trie_commits,
+                    &trie,
+                    descendant,
+                    false,
+                )
+                .unwrap();
+            };
+            if commit_between {
+                FLAT_READ_CACHE_CLONED.set(Some(Box::new(commit)));
+            } else {
+                commit();
+            }
+            FLAT_READ_CHECKS_OFF.set(!checks);
+            let values = store.get_storage_values_batch_by_root(
+                ancestor,
+                &query(&[(covered, 0), (covered, 1), (uncovered, 0)]),
+            );
+            FLAT_READ_CHECKS_OFF.set(false);
+            assert!(FLAT_READ_CACHE_CLONED.take().is_none());
+            assert_eq!(
+                store
+                    .get_storage_values_batch_by_root(
+                        descendant,
+                        &query(&[(covered, 0), (covered, 1)])
+                    )
+                    .unwrap(),
+                vec![Some(updated), Some(added)]
+            );
+            values
+        };
+        // The state at the ancestor is `[at_ancestor, None, None]`.
+        assert_eq!(
+            read_at_ancestor(false, false).unwrap(),
+            vec![Some(updated), Some(added), None],
+            "without the checks the batch reads covered slots from the descendant and misses \
+             the slot it added past the frontier"
+        );
+        assert_eq!(
+            read_at_ancestor(true, false).unwrap(),
+            vec![Some(at_ancestor), Some(added), None],
+            "without the checks the batch mixes the cloned layers with the committed disk"
+        );
+        assert!(read_at_ancestor(false, true).is_err());
+        assert!(read_at_ancestor(true, true).is_err());
+    }
+
+    /// A batched flat-table read at a fork whose layer outlived the commit of a sibling SHALL
+    /// fail instead of reading its own layer for some keys and the committed sibling's state
+    /// for others. The fork's layer was added after the sibling's, so the commit keeps it,
+    /// though the fork does not descend from the committed root.
+    #[test]
+    fn a_batch_at_a_fork_a_commit_left_behind_fails() {
+        let _serial = counting_rings();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), 1, 2);
+        let (canonical, canonical_node) = state_root_node(0xc1);
+        let fork = H256::repeat_byte(0xf1);
+        let entry = |s: u64, value: u64| {
+            (
+                Nibbles::from_hex(slot_path(0, s).to_vec()),
+                U256::from(value).encode_to_vec(),
+            )
+        };
+        {
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            cache.put_batch(
+                base_root(),
+                canonical,
+                1,
+                H256::repeat_byte(1),
+                vec![entry(0, 222), (Nibbles::default(), canonical_node)],
+            );
+            cache.put_batch(
+                base_root(),
+                fork,
+                1,
+                H256::repeat_byte(2),
+                vec![entry(1, 333)],
+            );
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+        }
+        let trie = store.trie_cache.read().unwrap().clone();
+        commit_to_disk(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            &trie,
+            canonical,
+            false,
+        )
+        .unwrap();
+        assert!(store.trie_cache.read().unwrap().has_layer(fork));
+
+        let query = [0, 1].map(|s| (hash_address_fixed(&address(0)), H256::zero(), slot(s)));
+        FLAT_READ_CHECKS_OFF.set(true);
+        let unchecked = store.get_storage_values_batch_by_root(fork, &query);
+        FLAT_READ_CHECKS_OFF.set(false);
+        // The state at the fork is `[value(0, 0), 333]`.
+        assert_eq!(
+            unchecked.unwrap(),
+            vec![Some(U256::from(222)), Some(U256::from(333))],
+            "without the checks the batch reads the fork's layer over the sibling's state"
+        );
+        assert!(
+            store
+                .get_storage_values_batch_by_root(fork, &query)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .get_storage_values_batch_by_root(canonical, &query)
+                .unwrap(),
+            vec![Some(U256::from(222)), Some(value(0, 1))]
+        );
+    }
+
+    /// While a commit is writing, a batched flat-table read at a root whose chain passes through
+    /// the committing root SHALL return at once, from the layers it cloned; a read at a root the
+    /// commit moves disk past SHALL wait for the commit to finish and then fail.
+    #[test]
+    fn batched_flat_reads_wait_only_for_commits_they_straddle() {
+        let _serial = counting_rings();
+        let ancestor = H256::repeat_byte(0xa1);
+        let (descendant, descendant_node) = state_root_node(0xd1);
+        let cached = U256::from(111);
+        let overwritten = U256::from(222);
+        let added = U256::from(333);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), 1, 2);
+        let leaf = |s: u64| Nibbles::from_hex(slot_path(0, s).to_vec());
+        {
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            cache.put_batch(
+                base_root(),
+                ancestor,
+                1,
+                H256::repeat_byte(1),
+                vec![(leaf(0), cached.encode_to_vec())],
+            );
+            cache.put_batch(
+                ancestor,
+                descendant,
+                2,
+                H256::repeat_byte(2),
+                vec![
+                    (leaf(0), overwritten.encode_to_vec()),
+                    (leaf(1), added.encode_to_vec()),
+                    (Nibbles::default(), descendant_node.clone()),
+                ],
+            );
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+        }
+        let query = [0, 1].map(|s| (hash_address_fixed(&address(0)), H256::zero(), slot(s)));
+        let committed = vec![Some(overwritten), Some(added)];
+        let read_at = |root: H256| store.get_storage_values_batch_by_root(root, &query);
+        std::thread::scope(|scope| {
+            // A commit of the descendant that has written to disk but not yet dropped its
+            // layers from the cache.
+            let committing = store.trie_commits.begin(descendant);
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &slot_path(0, 0),
+                &overwritten.encode_to_vec(),
+            )
+            .unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &slot_path(0, 1),
+                &added.encode_to_vec(),
+            )
+            .unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, &[], &descendant_node).unwrap();
+            tx.commit().unwrap();
+
+            let at_descendant = scope.spawn(|| read_at(descendant));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !at_descendant.is_finished() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "a read at the committing root waited for the commit"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(at_descendant.join().unwrap().unwrap(), committed);
+
+            let at_ancestor = scope.spawn(|| read_at(ancestor));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                !at_ancestor.is_finished(),
+                "a read at a root the commit moves disk past did not wait for it"
+            );
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            cache.commit(descendant).unwrap();
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+            drop(committing);
+            assert!(at_ancestor.join().unwrap().is_err());
+        });
+    }
+
+    /// A batched flat-table read SHALL read every key from the state it bound before reading
+    /// any of them, even when a commit rewrites all of them while it reads.
+    #[test]
+    fn batched_flat_reads_ignore_a_commit_landing_while_they_read() {
+        const ACCOUNTS: u64 = 40;
+        const SLOTS: u64 = 25;
+        const REWRITTEN: u64 = 1_000_000;
+        let _serial = counting_rings();
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), ACCOUNTS, SLOTS);
+        let root = base_root();
+        let rewrite = |store: &Store| {
+            let backend = Arc::clone(&store.backend);
+            FLAT_READ_VIEW_BOUND.set(Some(Box::new(move || {
+                write_flat_state(backend.as_ref(), ACCOUNTS, SLOTS, REWRITTEN);
+            })));
+        };
+        let slots: Vec<(u64, u64)> = (0..ACCOUNTS)
+            .flat_map(|a| (0..SLOTS).map(move |s| (a, s)))
+            .collect();
+        let query: Vec<(H256, H256, H256)> = slots
+            .iter()
+            .map(|&(a, s)| (hash_address_fixed(&address(a)), H256::zero(), slot(s)))
+            .collect();
+        let addresses: Vec<Address> = (0..ACCOUNTS).map(address).collect();
+
+        rewrite(&store);
+        let bound = store
+            .get_storage_values_batch_by_root(root, &query)
+            .unwrap();
+        let fresh = store
+            .get_storage_values_batch_by_root(root, &query)
+            .unwrap();
+        for (&(a, s), (bound, fresh)) in slots.iter().zip(bound.iter().zip(&fresh)) {
+            assert_eq!(*bound, Some(value(a, s)), "account {a} slot {s}");
+            assert_eq!(
+                *fresh,
+                Some(value(a + REWRITTEN, s)),
+                "account {a} slot {s}"
+            );
+        }
+
+        rewrite(&store);
+        write_flat_state(store.backend.as_ref(), ACCOUNTS, SLOTS, 0);
+        let bound = store
+            .get_account_states_batch_by_root(root, &addresses)
+            .unwrap();
+        let fresh = store
+            .get_account_states_batch_by_root(root, &addresses)
+            .unwrap();
+        for (a, (bound, fresh)) in (0..ACCOUNTS).zip(bound.iter().zip(&fresh)) {
+            assert_eq!(*bound, Some(account(a)), "account {a}");
+            assert_eq!(*fresh, Some(account(a + REWRITTEN)), "account {a}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod latest_block_header_cache_tests {
+    use super::*;
+
+    fn header_with_state_root(number: BlockNumber, state_root: H256) -> BlockHeader {
+        BlockHeader {
+            number,
+            state_root,
+            ..Default::default()
+        }
+    }
+
+    /// Only the current head's state root is remembered as on disk, and a new head
+    /// forgets it.
+    #[test]
+    fn remembers_only_the_current_heads_state_root() {
+        let cache = LatestBlockHeaderCache::default();
+        let (old_root, new_root) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
+        cache.update(header_with_state_root(1, old_root));
+        cache.remember_state_root_on_disk(old_root);
+        assert!(cache.state_root_known_on_disk(old_root));
+
+        cache.update(header_with_state_root(2, new_root));
+        assert!(!cache.state_root_known_on_disk(old_root));
+        // A check that started at the old head and finished after the update.
+        cache.remember_state_root_on_disk(old_root);
+        assert!(!cache.state_root_known_on_disk(old_root));
+
+        cache.remember_state_root_on_disk(new_root);
+        assert!(cache.state_root_known_on_disk(new_root));
+    }
+}
+
+#[cfg(test)]
+mod head_state_tests {
+    use super::*;
+
+    /// Writes `address` with `nonce` into the on-disk state trie at `root` and returns the
+    /// new root, rewriting the path-keyed disk in place as a commit does.
+    fn write_account_nonce(store: &Store, root: H256, address: Address, nonce: u64) -> H256 {
+        let mut trie = store.open_direct_state_trie(root).unwrap();
+        let account = AccountState {
+            nonce,
+            ..Default::default()
+        };
+        trie.insert(
+            hash_address_fixed(&address).as_bytes().to_vec(),
+            account.encode_to_vec(),
+        )
+        .unwrap();
+        trie.commit(&NativeCrypto).unwrap();
+        trie.hash_no_commit(&NativeCrypto)
+    }
+
+    fn set_head(store: &Store, number: BlockNumber, state_root: H256) {
+        store.latest_block_header.update(BlockHeader {
+            number,
+            state_root,
+            ..Default::default()
+        });
+    }
+
+    /// The pinned state of the head's root, if any.
+    fn pinned(store: &Store) -> Option<Arc<PinnedState>> {
+        let head = &store.latest_block_header;
+        head.pinned_state(head.state_root())
+    }
+
+    fn pinned_count(store: &Store) -> usize {
+        store
+            .latest_block_header
+            .current
+            .recent_states
+            .load()
+            .pinned
+            .len()
+    }
+
+    /// Waits for a state let go off the calling thread to be freed.
+    async fn assert_freed(state: std::sync::Weak<PinnedState>) {
+        for _ in 0..1000 {
+            if state.upgrade().is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("the head state was not freed");
+    }
+
+    /// Makes heads of roots no view ever reads, until every earlier head's root has left
+    /// the recent ones.
+    fn push_out_recent_heads(store: &Store, from_number: BlockNumber) {
+        for offset in 0..RECENT_PINNED_STATES as u64 {
+            let number = from_number + offset;
+            set_head(store, number, H256::from_low_u64_be(0xf000 + number));
+        }
+    }
+
+    /// Views of the head's state SHALL share one pinned state, with the accounts and
+    /// slots read through it, absent ones included. A new head SHALL leave it pinned and
+    /// shared as a recent state, holding it to a recent state's caps, and its own state
+    /// SHALL be pinned apart; the two SHALL never answer for one another. It SHALL be let
+    /// go once its root leaves the recent heads', and freed once no view holds it.
+    #[tokio::test]
+    async fn head_state_is_shared_and_stays_shared_as_a_recent_state() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let absent = Address::from_low_u64_be(0xdead);
+        let slot = H256::from_low_u64_be(3);
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        set_head(&store, 1, root);
+
+        let first = store.state_view(root).unwrap().unwrap();
+        let second = store.state_view(root).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first.pinned, &second.pinned));
+        assert_eq!(first.account_state(address).unwrap().unwrap().nonce, 1);
+        assert_eq!(first.account_state(absent).unwrap(), None);
+        assert_eq!(first.storage_at(address, slot).unwrap(), None);
+        let reads = second.pinned.reads.as_ref().unwrap();
+        assert!(!reads.is_recent());
+        assert_eq!(reads.account(&address).unwrap().unwrap().nonce, 1);
+        assert_eq!(reads.account(&absent), Some(None));
+        assert_eq!(reads.slot(&(address, slot)), Some(None));
+        assert_eq!(second.account_state(absent).unwrap(), None);
+
+        let old = Arc::downgrade(&first.pinned);
+        drop(second);
+        let newer_root = write_account_nonce(&store, root, address, 2);
+        set_head(&store, 2, newer_root);
+        assert!(pinned(&store).is_none());
+        let again = store.state_view(root).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&again.pinned, &first.pinned));
+        assert!(again.pinned.reads.as_ref().unwrap().is_recent());
+        assert_eq!(again.account_state(address).unwrap().unwrap().nonce, 1);
+
+        let newer = store.state_view(newer_root).unwrap().unwrap();
+        assert_eq!(newer.account_state(address).unwrap().unwrap().nonce, 2);
+        assert!(Arc::ptr_eq(&newer.pinned, &pinned(&store).unwrap()));
+        assert!(!newer.pinned.reads.as_ref().unwrap().is_recent());
+        assert_ne!(newer.shared_state_id(), again.shared_state_id());
+        assert_eq!(again.account_state(address).unwrap().unwrap().nonce, 1);
+
+        // A request still reading the old state keeps it while it runs.
+        push_out_recent_heads(&store, 3);
+        assert_eq!(pinned_count(&store), 0);
+        assert_eq!(first.account_state(address).unwrap().unwrap().nonce, 1);
+        drop((first, again));
+        assert_freed(old).await;
+    }
+
+    /// A reorg to a sibling head SHALL pin the sibling's state apart from the replaced
+    /// head's, which stays shared as a recent state, and neither SHALL answer for the
+    /// other. A root that was never a recent head's SHALL never be pinned.
+    #[tokio::test]
+    async fn reorg_pins_the_sibling_apart() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let other = Address::from_low_u64_be(7);
+        let parent = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        let fork_a = write_account_nonce(&store, parent, address, 2);
+        set_head(&store, 2, fork_a);
+        let a = store.state_view(fork_a).unwrap().unwrap();
+        assert!(a.pinned.reads.is_some());
+
+        // The sibling's state is also held, so both can be opened.
+        let fork_b = write_account_nonce(&store, parent, other, 1);
+        set_head(&store, 2, fork_b);
+        assert!(pinned(&store).is_none());
+        let b = store.state_view(fork_b).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&b.pinned, &pinned(&store).unwrap()));
+        assert_ne!(a.shared_state_id(), b.shared_state_id());
+        for _ in 0..2 {
+            assert_eq!(b.account_state(other).unwrap().unwrap().nonce, 1);
+            assert_eq!(a.account_state(other).unwrap(), None);
+            assert_eq!(a.account_state(address).unwrap().unwrap().nonce, 2);
+        }
+        let a_again = store.state_view(fork_a).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a_again.pinned, &a.pinned));
+
+        // A root that is not a recent head's is never pinned.
+        if let Some(view) = store.state_view(parent).unwrap() {
+            assert!(view.pinned.reads.is_none());
+            assert_eq!(view.shared_state_id(), None);
+        }
+        assert!(store.shared_state_view(parent).unwrap().is_none());
+        assert_eq!(pinned_count(&store), 2);
+    }
+
+    /// The states of the last heads SHALL each be pinned once and shared, the head's with
+    /// a head's caps and the others with a recent state's; a fifth head SHALL let go of the
+    /// oldest one's, and every view SHALL read its own state.
+    #[tokio::test]
+    async fn the_last_heads_states_are_shared_up_to_the_ring_size() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let mut roots = Vec::new();
+        let mut views = Vec::new();
+        let mut root = EMPTY_TRIE_HASH;
+        // The fixture rewrites the disk in place, so each state is read through a view
+        // opened while it is the newest written.
+        for nonce in 1..=RECENT_PINNED_STATES as u64 {
+            root = write_account_nonce(&store, root, address, nonce);
+            set_head(&store, nonce, root);
+            roots.push(root);
+            views.push(store.state_view(root).unwrap().unwrap());
+        }
+        let ids: Vec<u64> = views
+            .iter()
+            .map(|view| view.shared_state_id().unwrap())
+            .collect();
+        for (index, view) in views.iter().enumerate() {
+            let is_head = index == RECENT_PINNED_STATES - 1;
+            assert_eq!(view.pinned.reads.as_ref().unwrap().is_recent(), !is_head);
+            assert_eq!(
+                view.account_state(address).unwrap().unwrap().nonce,
+                index as u64 + 1
+            );
+            let again = store.shared_state_view(roots[index]).unwrap().unwrap();
+            assert_eq!(again.shared_state_id(), Some(ids[index]));
+            assert_eq!(
+                again.account_state(address).unwrap().unwrap().nonce,
+                index as u64 + 1
+            );
+            assert!(ids[..index].iter().all(|id| *id != ids[index]));
+        }
+        assert_eq!(pinned_count(&store), RECENT_PINNED_STATES);
+
+        let oldest = Arc::downgrade(&views[0].pinned);
+        views.remove(0);
+        let fifth = write_account_nonce(&store, root, address, RECENT_PINNED_STATES as u64 + 1);
+        set_head(&store, RECENT_PINNED_STATES as u64 + 1, fifth);
+        assert_freed(oldest).await;
+        assert!(store.shared_state_view(roots[0]).unwrap().is_none());
+        let head = store.state_view(fifth).unwrap().unwrap();
+        assert_eq!(
+            head.account_state(address).unwrap().unwrap().nonce,
+            RECENT_PINNED_STATES as u64 + 1
+        );
+        assert_eq!(pinned_count(&store), RECENT_PINNED_STATES);
+        for (index, root) in roots.iter().enumerate().skip(1) {
+            let view = store.shared_state_view(*root).unwrap().unwrap();
+            assert_eq!(view.shared_state_id(), Some(ids[index]));
+            assert_eq!(
+                view.account_state(address).unwrap().unwrap().nonce,
+                index as u64 + 1
+            );
+        }
+    }
+
+    /// A recent head's state that nothing pinned while it was the head SHALL be pinned on
+    /// the first view of it, with a recent state's caps, and shared by the views after it.
+    #[tokio::test]
+    async fn a_recent_heads_state_is_pinned_on_request() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        set_head(&store, 1, root);
+        set_head(&store, 2, H256::repeat_byte(0x22));
+        assert_eq!(pinned_count(&store), 0);
+        let first = store.state_view(root).unwrap().unwrap();
+        let second = store.shared_state_view(root).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first.pinned, &second.pinned));
+        assert!(first.pinned.reads.as_ref().unwrap().is_recent());
+        assert_eq!(second.account_state(address).unwrap().unwrap().nonce, 1);
+    }
+
+    /// A pinned state SHALL be let go once its time is up, and a later view SHALL pin the
+    /// state afresh.
+    #[tokio::test]
+    async fn pinned_states_expire() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
+        set_head(&store, 1, root);
+        let mut pin = store.pin_state(root).unwrap().unwrap();
+        pin.reads = Some(HeadStateReads::default());
+        let pin = Arc::new(pin);
+        let expiring = Arc::downgrade(&pin);
+        store.latest_block_header.install_pinned_state_for(
+            &pin,
+            &tokio::runtime::Handle::current(),
+            std::time::Duration::from_millis(20),
+        );
+        assert!(Arc::ptr_eq(&pinned(&store).unwrap(), &pin));
+        drop(pin);
+        assert_freed(expiring).await;
+        assert!(pinned(&store).is_none());
+        let view = store.state_view(root).unwrap().unwrap();
+        assert!(view.shared_state_id().is_some());
+    }
+
+    /// The reads of the head and of three recent states SHALL hold, all told, no more than
+    /// a head's caps and three recent states' once the head has moved on, whatever each
+    /// held while it was the head.
+    #[tokio::test]
+    async fn recent_states_are_held_to_their_caps() {
+        fn count<K, V>(shards: &[HeadStateShard<K, V>]) -> usize {
+            shards
+                .iter()
+                .map(|shard| shard.map.read().unwrap().len())
+                .sum()
+        }
+        fn held(reads: &HeadStateReads) -> (usize, usize) {
+            (count(&reads.accounts), count(&reads.slots))
+        }
+        fn fill(view: &StateView, seed: u64) {
+            let reads = view.pinned.reads.as_ref().unwrap();
+            for i in 0..(HEAD_STATE_MAX_ACCOUNTS as u64 * 2) {
+                reads.remember_account(Address::from_low_u64_be(seed << 32 | i), None);
+            }
+            for i in 0..(HEAD_STATE_MAX_SLOTS as u64 * 2) {
+                reads.remember_slot(
+                    (Address::zero(), H256::from_low_u64_be(seed << 32 | i)),
+                    None,
+                );
+            }
+        }
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let mut root = EMPTY_TRIE_HASH;
+        let mut views = Vec::new();
+        for nonce in 1..=RECENT_PINNED_STATES as u64 {
+            root = write_account_nonce(&store, root, address, nonce);
+            set_head(&store, nonce, root);
+            let view = store.state_view(root).unwrap().unwrap();
+            fill(&view, nonce);
+            views.push(view);
+        }
+        let bound = (
+            HEAD_STATE_MAX_ACCOUNTS + (RECENT_PINNED_STATES - 1) * RECENT_STATE_MAX_ACCOUNTS,
+            HEAD_STATE_MAX_SLOTS + (RECENT_PINNED_STATES - 1) * RECENT_STATE_MAX_SLOTS,
+        );
+        let total = || {
+            views.iter().fold((0, 0), |(accounts, slots), view| {
+                let (a, s) = held(view.pinned.reads.as_ref().unwrap());
+                (accounts + a, slots + s)
+            })
+        };
+        // Trimming runs off the thread that changed the head.
+        for _ in 0..1000 {
+            if total().0 <= bound.0 && total().1 <= bound.1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let (accounts, slots) = total();
+        assert!(
+            accounts <= bound.0 && slots <= bound.1,
+            "{accounts} {slots}"
+        );
+        for view in &views[..RECENT_PINNED_STATES - 1] {
+            let reads = view.pinned.reads.as_ref().unwrap();
+            assert!(reads.is_recent());
+            let (accounts, slots) = held(reads);
+            assert!(accounts <= RECENT_STATE_MAX_ACCOUNTS, "{accounts}");
+            assert!(slots <= RECENT_STATE_MAX_SLOTS, "{slots}");
+            // Full at the recent cap, and takes nothing more.
+            fill(view, 99);
+            assert_eq!(held(reads), (accounts, slots));
+        }
+    }
+
+    /// A state pinned for a root that left the recent heads' before it could be installed
+    /// SHALL be dropped, not installed; and the expiry SHALL take out only the state it was
+    /// set for, told apart by id, never by address.
+    #[tokio::test]
+    async fn only_a_recent_heads_state_is_installed_or_expired() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
+        set_head(&store, 1, root);
+        let late = Arc::new(store.pin_state(root).unwrap().unwrap());
+        let late_id = late.id;
+        push_out_recent_heads(&store, 2);
+        let runtime = tokio::runtime::Handle::current();
+        store
+            .latest_block_header
+            .install_pinned_state(&late, &runtime);
+        assert_eq!(pinned_count(&store), 0);
+        // Freed before the next pin, whose allocation may then take its address.
+        drop(late);
+
+        set_head(&store, 10, root);
+        let view = store.state_view(root).unwrap().unwrap();
+        let current = pinned(&store).unwrap();
+        assert!(Arc::ptr_eq(&view.pinned, &current));
+        assert_ne!(current.id, late_id);
+        assert_eq!(view.shared_state_id(), Some(current.id));
+        store
+            .latest_block_header
+            .release_pinned_states(|pinned| pinned.id == late_id);
+        assert!(Arc::ptr_eq(&pinned(&store).unwrap(), &current));
+        let current_id = current.id;
+        drop(current);
+        store
+            .latest_block_header
+            .release_pinned_states(|pinned| pinned.id == current_id);
+        assert!(pinned(&store).is_none());
+    }
+
+    /// Every pin SHALL get an id of its own, even of the same root, and only views of the
+    /// head's shared state SHALL report one.
+    #[tokio::test]
+    async fn pins_are_told_apart_by_id() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
+        set_head(&store, 1, root);
+        let ids: Vec<u64> = (0..4)
+            .map(|_| store.pin_state(root).unwrap().unwrap().id)
+            .collect();
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+        let shared = store.state_view(root).unwrap().unwrap();
+        assert!(shared.shared_state_id().is_some_and(|id| id > ids[3]));
+        let other = write_account_nonce(&store, root, Address::from_low_u64_be(2), 1);
+        assert_eq!(
+            store.state_view(other).unwrap().unwrap().shared_state_id(),
+            None
+        );
+    }
+
+    /// Without a runtime to expire it, nothing SHALL be pinned.
+    #[test]
+    fn nothing_is_pinned_without_a_runtime() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
+        set_head(&store, 1, root);
+        let view = store.state_view(root).unwrap().unwrap();
+        assert!(view.pinned.reads.is_none());
+        assert!(pinned(&store).is_none());
+    }
+
+    /// Shutting the store down SHALL let every pinned state, and its snapshot, go.
+    #[tokio::test]
+    async fn shutdown_releases_the_pinned_state() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let root = write_account_nonce(&store, EMPTY_TRIE_HASH, Address::from_low_u64_be(1), 1);
+        set_head(&store, 1, root);
+        let state = Arc::downgrade(&store.state_view(root).unwrap().unwrap().pinned);
+        assert!(pinned(&store).is_some());
+        let next = write_account_nonce(&store, root, Address::from_low_u64_be(1), 2);
+        set_head(&store, 2, next);
+        let next_state = Arc::downgrade(&store.state_view(next).unwrap().unwrap().pinned);
+        assert_eq!(pinned_count(&store), 2);
+        store.shutdown().await.unwrap();
+        assert_eq!(pinned_count(&store), 0);
+        assert_freed(state).await;
+        assert_freed(next_state).await;
+    }
+
+    /// Each shard SHALL stop taking entries once full, and keep answering for those it has.
+    #[test]
+    fn head_state_reads_stop_at_their_cap() {
+        let reads = HeadStateReads::default();
+        let per_shard = HEAD_STATE_MAX_ACCOUNTS / HEAD_STATE_SHARDS;
+        let total = HEAD_STATE_MAX_ACCOUNTS + HEAD_STATE_MAX_ACCOUNTS / 2;
+        for i in 0..total as u64 {
+            reads.remember_account(Address::from_low_u64_be(i), None);
+        }
+        let mut held = 0;
+        for shard in reads.accounts.iter() {
+            let len = shard.map.read().unwrap().len();
+            assert!(len <= per_shard);
+            held += len;
+        }
+        assert!(held <= HEAD_STATE_MAX_ACCOUNTS);
+        assert!(held > HEAD_STATE_MAX_ACCOUNTS / 2);
+        // A shard is marked full exactly when it holds its cap, and a full shard takes
+        // nothing more.
+        for shard in reads.accounts.iter() {
+            let len = shard.map.read().unwrap().len();
+            assert_eq!(shard.full.load(Ordering::Relaxed), len == per_shard);
+        }
+        let full = reads
+            .accounts
+            .iter()
+            .position(|shard| shard.full.load(Ordering::Relaxed))
+            .unwrap();
+        fill_shard(
+            &reads.accounts[full],
+            Address::repeat_byte(0xfe),
+            None,
+            per_shard,
+        );
+        assert_eq!(reads.accounts[full].map.read().unwrap().len(), per_shard);
+        assert!(read_shard(&reads.accounts[full], &Address::repeat_byte(0xfe)).is_none());
+        let slots_per_shard = HEAD_STATE_MAX_SLOTS / HEAD_STATE_SHARDS;
+        for i in 0..(HEAD_STATE_MAX_SLOTS + 1000) as u64 {
+            reads.remember_slot(
+                (Address::zero(), H256::from_low_u64_be(i)),
+                Some(U256::one()),
+            );
+        }
+        assert!(
+            reads
+                .slots
+                .iter()
+                .all(|shard| shard.map.read().unwrap().len() <= slots_per_shard)
+        );
+    }
+}
+
+#[cfg(test)]
+mod buffered_location_tests {
+    use super::*;
+    use ethrex_common::types::{BlockBody, LegacyTransaction, Transaction};
+
+    fn block(
+        number: BlockNumber,
+        parent_hash: H256,
+        timestamp: u64,
+        txs: Vec<Transaction>,
+    ) -> Block {
+        let header = BlockHeader {
+            number,
+            parent_hash,
+            timestamp,
+            ..Default::default()
+        };
+        Block::new(
+            header,
+            BlockBody {
+                transactions: txs,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn buffer(store: &Store, block: &Block) {
+        store
+            .block_data_buffer
+            .write()
+            .unwrap()
+            .insert(block.clone(), vec![], vec![]);
+    }
+
+    /// A transaction in a buffered block on the head's chain SHALL be found there without the
+    /// canonical table, and one in a buffered sibling SHALL NOT: the table, empty here,
+    /// decides it.
+    #[tokio::test]
+    async fn buffered_locations_on_the_head_chain_are_canonical() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let tx = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 7,
+            ..Default::default()
+        });
+        let other = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 8,
+            ..Default::default()
+        });
+        let tx_hash = tx.hash(&NativeCrypto);
+        let parent = H256::repeat_byte(1);
+        let a = block(2, parent, 10, vec![tx.clone()]);
+        let sibling = block(2, parent, 11, vec![other, tx]);
+        let b = block(3, a.hash(), 12, vec![]);
+        for block in [&a, &sibling, &b] {
+            buffer(&store, block);
+        }
+
+        store.latest_block_header.update(b.header.clone());
+        assert_eq!(
+            store.get_transaction_location(tx_hash).await.unwrap(),
+            Some((2, a.hash(), 0))
+        );
+        store.latest_block_header.update(sibling.header.clone());
+        assert_eq!(
+            store.get_transaction_location(tx_hash).await.unwrap(),
+            Some((2, sibling.hash(), 1))
+        );
+        // A head off both chains finds neither.
+        store
+            .latest_block_header
+            .update(block(3, H256::repeat_byte(9), 13, vec![]).header);
+        assert_eq!(store.get_transaction_location(tx_hash).await.unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod sync_read_tests {
+    use super::*;
+    use ethrex_common::types::{BlockBody, LegacyTransaction, Transaction, TxType};
+
+    fn block(number: BlockNumber, parent_hash: H256, nonces: std::ops::Range<u64>) -> Block {
+        Block::new(
+            BlockHeader {
+                number,
+                parent_hash,
+                timestamp: number * 12,
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: nonces
+                    .map(|nonce| {
+                        Transaction::LegacyTransaction(LegacyTransaction {
+                            nonce,
+                            ..Default::default()
+                        })
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn receipts(count: u64) -> Vec<Receipt> {
+        (1..=count)
+            .map(|gas| Receipt::new(TxType::Legacy, true, gas * 21_000, vec![]))
+            .collect()
+    }
+
+    /// Each read on the calling thread SHALL answer what its async counterpart answers,
+    /// for a block on disk, a block still buffered on the head's chain and a block the
+    /// store does not hold, and for indices within and past a block's transactions and
+    /// receipts.
+    #[tokio::test]
+    async fn sync_reads_answer_as_their_async_counterparts() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let on_disk = block(1, H256::repeat_byte(1), 0..3);
+        let buffered = block(2, on_disk.hash(), 10..12);
+        store.add_block(on_disk.clone()).await.unwrap();
+        store
+            .add_receipts(on_disk.hash(), receipts(3))
+            .await
+            .unwrap();
+        store
+            .forkchoice_update(vec![], 1, on_disk.hash(), None, None)
+            .await
+            .unwrap();
+        store
+            .block_data_buffer
+            .write()
+            .unwrap()
+            .insert(buffered.clone(), receipts(2), vec![]);
+        store.latest_block_header.update(buffered.header.clone());
+        let unknown = H256::repeat_byte(0x42);
+
+        for hash in [on_disk.hash(), buffered.hash(), unknown] {
+            assert_eq!(
+                store.get_receipts_for_block_sync(&hash).unwrap(),
+                store.get_receipts_for_block(&hash).await.unwrap()
+            );
+            for (start, max) in [(0, None), (1, None), (1, Some(1)), (0, Some(0)), (5, None)] {
+                assert_eq!(
+                    store
+                        .get_receipts_for_block_from_index_sync(&hash, start, max)
+                        .unwrap(),
+                    store
+                        .get_receipts_for_block_from_index(&hash, start, max)
+                        .await
+                        .unwrap(),
+                    "{start} {max:?}"
+                );
+            }
+            for indices in [vec![], vec![0], vec![0, 2], vec![1, 1], vec![1, 7]] {
+                assert_eq!(
+                    store
+                        .get_block_transactions_at_sync(hash, &indices)
+                        .unwrap(),
+                    store
+                        .get_block_transactions_at(hash, indices.clone())
+                        .await
+                        .unwrap(),
+                    "{indices:?}"
+                );
+            }
+            for index in 0..4 {
+                assert_eq!(
+                    store.get_transaction_by_location_sync(hash, index).unwrap(),
+                    store
+                        .get_transaction_by_location(hash, index)
+                        .await
+                        .unwrap(),
+                    "{index}"
+                );
+            }
+        }
+        assert_eq!(
+            store.get_receipts_for_block_sync(&on_disk.hash()).unwrap(),
+            receipts(3)
+        );
+        assert_eq!(
+            store.get_receipts_for_block_sync(&buffered.hash()).unwrap(),
+            receipts(2)
+        );
+
+        let mut found = 0;
+        for transaction in on_disk
+            .body
+            .transactions
+            .iter()
+            .chain(&buffered.body.transactions)
+        {
+            let hash = transaction.hash(&NativeCrypto);
+            let location = store.get_transaction_location_sync(hash).unwrap();
+            assert_eq!(
+                location,
+                store.get_transaction_location(hash).await.unwrap()
+            );
+            found += usize::from(location.is_some());
+        }
+        assert_eq!(found, 5);
+        assert_eq!(store.get_transaction_location_sync(unknown).unwrap(), None);
+    }
+
+    /// Scanning a block's logs SHALL count the receipts reading them counts and report, of
+    /// the successful ones, the logs the filter accepts with their receipt and block log
+    /// indices, as filtering the receipts read whole does: for a block on disk, one still
+    /// buffered, an empty block and a block the store does not hold, with failed receipts
+    /// among them, under filters accepting every log, none, or some.
+    #[tokio::test]
+    async fn scanned_block_logs_match_the_filtered_receipts() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let log = |address: u64, topics: &[u64]| Log {
+            address: Address::from_low_u64_be(address),
+            topics: topics.iter().map(|t| H256::from_low_u64_be(*t)).collect(),
+            data: Bytes::from(vec![address as u8; (address * 29 % 70) as usize]),
+        };
+        let logged_receipts = || {
+            vec![
+                Receipt::new(
+                    TxType::Legacy,
+                    true,
+                    21_000,
+                    vec![log(1, &[1]), log(2, &[1, 2])],
+                ),
+                Receipt::new(TxType::EIP1559, false, 42_000, vec![log(1, &[1])]),
+                Receipt::new(TxType::EIP1559, true, 63_000, vec![]),
+                Receipt::new(
+                    TxType::EIP2930,
+                    true,
+                    84_000,
+                    vec![log(3, &[]), log(1, &[2, 3, 4, 5, 6]), log(2, &[1])],
+                ),
+            ]
+        };
+        let on_disk = block(1, H256::repeat_byte(1), 0..4);
+        let empty = block(2, on_disk.hash(), 0..0);
+        let buffered = block(3, empty.hash(), 10..14);
+        store.add_block(on_disk.clone()).await.unwrap();
+        store
+            .add_receipts(on_disk.hash(), logged_receipts())
+            .await
+            .unwrap();
+        store.add_block(empty.clone()).await.unwrap();
+        store.block_data_buffer.write().unwrap().insert(
+            buffered.clone(),
+            logged_receipts(),
+            vec![],
+        );
+        let unknown = H256::repeat_byte(0x42);
+
+        type LogFilter = dyn Fn(Address, &[H256]) -> bool;
+        let filters: [&LogFilter; 4] = [
+            &|_, _| true,
+            &|_, _| false,
+            &|address, _| address == Address::from_low_u64_be(1),
+            &|_, topics| topics.first() == Some(&H256::from_low_u64_be(1)),
+        ];
+        for hash in [on_disk.hash(), empty.hash(), buffered.hash(), unknown] {
+            let receipts = store.get_receipts_for_block_sync(&hash).unwrap();
+            for (filter_index, filter) in filters.iter().enumerate() {
+                let mut expected = Vec::new();
+                let mut block_log_index = 0;
+                for (tx_index, receipt) in receipts.iter().enumerate() {
+                    if !receipt.succeeded {
+                        continue;
+                    }
+                    for log in &receipt.logs {
+                        if filter(log.address, &log.topics) {
+                            expected.push((tx_index, block_log_index, log.clone()));
+                        }
+                        block_log_index += 1;
+                    }
+                }
+                assert_eq!(
+                    store.scan_block_logs_sync(&hash, filter).unwrap(),
+                    (receipts.len(), expected),
+                    "{hash:#x} filter {filter_index}"
+                );
+            }
+        }
+        for hash in [on_disk.hash(), buffered.hash()] {
+            let (receipt_count, logs) = store.scan_block_logs_sync(&hash, |_, _| true).unwrap();
+            assert_eq!(receipt_count, 4);
+            let positions: Vec<(usize, u64)> = logs
+                .iter()
+                .map(|(tx_index, log_index, _)| (*tx_index, *log_index))
+                .collect();
+            assert_eq!(positions, vec![(0, 0), (0, 1), (3, 2), (3, 3), (3, 4)]);
+        }
+        assert_eq!(
+            store
+                .scan_block_logs_sync(&empty.hash(), |_, _| true)
+                .unwrap(),
+            (0, Vec::new())
+        );
+    }
+
+    /// Reading a range of headers SHALL give each header reading it alone gives, for blocks
+    /// on disk, one still buffered and the head, keep only those the filter accepts, and
+    /// stop at the first block without a header.
+    #[tokio::test]
+    async fn header_ranges_read_as_single_headers() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let mut blocks: Vec<Block> = Vec::new();
+        for number in 1..=5 {
+            let parent_hash = blocks
+                .last()
+                .map_or(H256::repeat_byte(1), |parent| parent.hash());
+            blocks.push(block(number, parent_hash, 0..number));
+        }
+        for on_disk in &blocks[..3] {
+            store.add_block(on_disk.clone()).await.unwrap();
+        }
+        for buffered in &blocks[3..] {
+            store
+                .block_data_buffer
+                .write()
+                .unwrap()
+                .insert(buffered.clone(), vec![], vec![]);
+        }
+        let canonical: Vec<(BlockNumber, BlockHash)> = blocks[..4]
+            .iter()
+            .map(|block| (block.header.number, block.hash()))
+            .collect();
+        store
+            .forkchoice_update(canonical, 4, blocks[3].hash(), None, None)
+            .await
+            .unwrap();
+        // The head is served without a canonical hash on disk.
+        store.latest_block_header.update(blocks[4].header.clone());
+
+        let single = |number: BlockNumber| store.get_block_header(number).unwrap();
+        let (headers, missing) = store.get_block_headers_sync(1, 5, |_| true).unwrap();
+        assert_eq!(missing, None);
+        let expected: Vec<BlockHeader> = (1..=5).map(|n| single(n).unwrap()).collect();
+        assert_eq!(headers, expected);
+        assert_eq!(
+            headers.iter().map(BlockHeader::hash).collect::<Vec<_>>(),
+            blocks.iter().map(Block::hash).collect::<Vec<_>>()
+        );
+
+        let (headers, missing) = store
+            .get_block_headers_sync(2, 8, |header| header.number % 2 == 1)
+            .unwrap();
+        assert_eq!(single(6), None);
+        assert_eq!(missing, Some(6));
+        assert_eq!(headers, vec![single(3).unwrap(), single(5).unwrap()]);
+
+        assert_eq!(
+            store.get_block_headers_sync(0, 3, |_| true).unwrap(),
+            (vec![], Some(0))
         );
     }
 }
