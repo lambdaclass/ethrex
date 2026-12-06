@@ -12,7 +12,7 @@ use crate::api::{
 use crate::error::StoreError;
 use rocksdb::DBWithThreadMode;
 use rocksdb::{
-    BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, MergeOperands,
+    BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, Env, MergeOperands,
     MultiThreaded, Options, ReadOptions, SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
 use std::collections::HashSet;
@@ -1840,6 +1840,24 @@ fn parse_stats_ticker(stats: &str, ticker: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Parses `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY` (default `true`).
+fn parse_low_compaction_priority(raw: Option<&str>) -> bool {
+    match raw {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            value => {
+                warn!(
+                    value,
+                    "Ignoring unparseable ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY; expected 1/0, true/false, yes/no, or on/off"
+                );
+                true
+            }
+        },
+        None => true,
+    }
+}
+
 impl RocksDBBackend {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
         // Rocksdb optimizations options
@@ -1854,6 +1872,31 @@ impl RocksDBBackend {
         // Scale background compaction/flush threads with available fast CPUs so low-core and
         // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
         opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
+
+        // Lower IO (`IOPRIO_CLASS_IDLE`) and CPU (`nice +19`) priority on RocksDB's `LOW`
+        // background compaction thread pool once the DB opens successfully, so multi-second
+        // compactions yield to foreground `newPayload` bursts while still using idle cycles
+        // between bursts. The `HIGH` memtable-flush pool keeps normal priority so flushes stay
+        // responsive. Because automatic L0→L1 compaction also runs on `LOW`, operators on
+        // continuously saturated write-heavy hosts can opt out at process startup via
+        // `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY=0`. `Env::new()` wraps RocksDB's process-wide
+        // default `Env` singleton (`Env::Default()`); deferring the priority setters until after
+        // `open_cf_descriptors` succeeds ensures a failed open never lowers the shared `LOW`
+        // pool's priority settings.
+        let low_compaction_priority = parse_low_compaction_priority(
+            std::env::var("ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY")
+                .ok()
+                .as_deref(),
+        );
+        let low_priority_env = if low_compaction_priority {
+            let env = Env::new().map_err(|e| {
+                StoreError::Custom(format!("Failed to initialize RocksDB Env: {e}"))
+            })?;
+            opts.set_env(&env);
+            Some(env)
+        } else {
+            None
+        };
 
         // Offload obsolete SST file deletion (`unlink`) and memtable teardown from foreground
         // reader/writer threads onto RocksDB's background thread pool to prevent P95/P99 stalls.
@@ -2179,6 +2222,11 @@ impl RocksDBBackend {
 
         #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
         probe_io_uring_runtime();
+
+        if let Some(mut env) = low_priority_env {
+            env.lower_thread_pool_io_priority();
+            env.lower_thread_pool_cpu_priority();
+        }
 
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
@@ -5928,5 +5976,174 @@ pub(crate) mod tests {
             seccomp_disabled_route,
             Some(ObservedRoute::Inline(ReadLane::Foreground))
         );
+    }
+
+    /// `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY` defaults to `true` and parses standard bool forms.
+    #[test]
+    fn low_compaction_priority_env_parser_handles_defaults_and_overrides() {
+        assert!(parse_low_compaction_priority(None));
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(parse_low_compaction_priority(Some(truthy)), "{truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(!parse_low_compaction_priority(Some(falsy)), "{falsy}");
+        }
+        assert!(parse_low_compaction_priority(Some("maybe")));
+    }
+
+    /// Background compaction (`rocksdb:low`) threads run at low CPU priority (`nice +19`) by
+    /// default while background memtable-flush (`rocksdb:high`) threads keep the caller's normal
+    /// CPU priority, and setting `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY=0` keeps both pools at
+    /// normal priority.
+    ///
+    /// Runs both modes in isolated child processes so RocksDB's process-wide default `Env`
+    /// singleton cannot leak state across modes or parallel tests, and so an outer environment
+    /// setting of `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY` cannot break the test.
+    ///
+    /// On glibc Linux, RocksDB names its thread pools `rocksdb:low` and `rocksdb:high` via
+    /// `pthread_setname_np` (`util/threadpool_imp.cc`), letting us inspect CPU `nice` directly
+    /// through `/proc` without raw syscalls (`IOPRIO_CLASS_IDLE` has no `/proc` readback).
+    #[test]
+    fn background_compaction_pool_runs_at_low_priority_while_flush_pool_stays_normal() {
+        const CHILD_MODE_ENV: &str = "ETHREX_TEST_ROCKSDB_LOW_PRIO_CHILD";
+
+        let Some(mode) = std::env::var(CHILD_MODE_ENV).ok() else {
+            let exe = std::env::current_exe().unwrap();
+            for (mode, env_val) in [("enabled", "1"), ("disabled", "0")] {
+                let output = std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "backend::rocksdb::tests::background_compaction_pool_runs_at_low_priority_while_flush_pool_stays_normal",
+                        "--nocapture",
+                    ])
+                    .env(CHILD_MODE_ENV, mode)
+                    .env("ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY", env_val)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "child process ({mode}) failed:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+                let marker = format!("ROCKSDB_LOW_PRIO_CHILD_OK:{mode}");
+                assert!(
+                    stdout.contains(&marker),
+                    "child process ({mode}) did not execute test body (missing {marker}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+            }
+            return;
+        };
+
+        let expect_low_demoted = match mode.as_str() {
+            "enabled" => true,
+            "disabled" => false,
+            other => panic!("unexpected {CHILD_MODE_ENV}={other}"),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend =
+            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                .unwrap();
+
+        let key = [0x5au8; 64];
+        let val = b"compaction-priority-check".to_vec();
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(STORAGE_FLATKEYVALUE, &key, &val).unwrap();
+        tx.commit().unwrap();
+
+        let cf = backend.db.raw_db().cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+        // Flush uses `Env::HIGH` (`rocksdb:high`), compaction uses `Env::LOW` (`rocksdb:low`).
+        backend.db.flush_cf(&cf).unwrap();
+        backend
+            .db
+            .raw_db()
+            .compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
+
+        assert_eq!(
+            backend
+                .begin_read()
+                .unwrap()
+                .get(STORAGE_FLATKEYVALUE, &key)
+                .unwrap(),
+            Some(val)
+        );
+
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let _ = expect_low_demoted;
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            fn parse_proc_stat_nice(stat: &str) -> Option<i32> {
+                // Fields after `") "` start at field 3 (`state`); field 19 (`nice`) is index 16.
+                stat.rsplit_once(") ")?
+                    .1
+                    .split_whitespace()
+                    .nth(16)?
+                    .parse()
+                    .ok()
+            }
+
+            let caller_nice = std::fs::read_to_string("/proc/thread-self/stat")
+                .or_else(|_| std::fs::read_to_string("/proc/self/stat"))
+                .ok()
+                .and_then(|s| parse_proc_stat_nice(&s));
+            let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+                return;
+            };
+
+            let mut low_nices = Vec::new();
+            let mut high_nices = Vec::new();
+            for entry in tasks.flatten() {
+                let path = entry.path();
+                let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
+                    continue;
+                };
+                let Some(nice) = parse_proc_stat_nice(&stat) else {
+                    continue;
+                };
+                match comm.trim() {
+                    "rocksdb:low" => low_nices.push(nice),
+                    "rocksdb:high" => high_nices.push(nice),
+                    _ => {}
+                }
+            }
+
+            assert!(
+                !low_nices.is_empty(),
+                "expected at least one `rocksdb:low` compaction thread after compact_range_cf"
+            );
+            assert!(
+                !high_nices.is_empty(),
+                "expected at least one `rocksdb:high` flush thread after flush_cf"
+            );
+
+            if let Some(caller_nice) = caller_nice.filter(|&n| n < 19) {
+                assert!(
+                    high_nices.iter().all(|&n| n == caller_nice),
+                    "expected `rocksdb:high` flush threads to keep normal nice ({caller_nice}), got {high_nices:?}"
+                );
+                if expect_low_demoted {
+                    // `ThreadPoolImpl::BGThread` applies `SetCpuPriority(0, kLow)` lazily on each
+                    // worker's first queued job, so after a single compaction at least one
+                    // `rocksdb:low` thread has lowered its nice value to 19 (remaining idle
+                    // threads lower theirs upon waking for their first job).
+                    assert!(
+                        low_nices.contains(&19),
+                        "expected at least one `rocksdb:low` compaction thread at nice 19, got {low_nices:?}"
+                    );
+                } else {
+                    assert!(
+                        low_nices.iter().all(|&n| n == caller_nice),
+                        "expected `rocksdb:low` compaction threads to keep normal nice ({caller_nice}) when disabled, got {low_nices:?}"
+                    );
+                }
+            }
+        }
+
+        println!("ROCKSDB_LOW_PRIO_CHILD_OK:{mode}");
     }
 }
