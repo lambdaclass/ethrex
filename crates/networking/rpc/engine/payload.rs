@@ -3439,16 +3439,32 @@ mod tests {
         context: &RpcApiContext,
         payload: &ExecutionPayload,
     ) -> Result<Value, RpcErr> {
-        let params = Some(vec![
+        NewPayloadV4Request::parse(&raw_params(&v4_payload_params(payload)))
+            .expect("parse")
+            .handle(context.clone())
+            .await
+    }
+
+    /// Sends `payload` through `engine_newPayloadWithWitnessV4`. It runs the same
+    /// handler as `engine_newPayloadV4`, but collecting a witness turns off the block
+    /// warmer, so no prefetch thread can read state ahead of execution.
+    async fn try_new_payload_with_witness_v4(
+        context: &RpcApiContext,
+        payload: &ExecutionPayload,
+    ) -> Result<Value, RpcErr> {
+        NewPayloadWithWitnessV4Request::parse(&raw_params(&v4_payload_params(payload)))
+            .expect("parse")
+            .handle(context.clone())
+            .await
+    }
+
+    fn v4_payload_params(payload: &ExecutionPayload) -> Option<Vec<serde_json::Value>> {
+        Some(vec![
             serde_json::json!(payload),
             serde_json::json!(Vec::<H256>::new()),
             serde_json::json!(H256::zero()),
             serde_json::json!(Vec::<EncodedRequests>::new()),
-        ]);
-        NewPayloadV4Request::parse(&raw_params(&params))
-            .expect("parse")
-            .handle(context.clone())
-            .await
+        ])
     }
 
     /// A database read that fails while a valid block executes is a failure of this node,
@@ -3469,12 +3485,14 @@ mod tests {
 
         // Exactly one read fails: block execution's load of the EIP-4788 beacon-roots
         // contract, which the pre-block system call always makes. The fault is armed on
-        // the single-account read execution uses, so the best-effort prefetchers cannot
-        // consume it and the first call cannot come back VALID by luck.
+        // the single-account read execution uses. The faulted call goes through the
+        // witness variant of the same handler, which runs no block warmer: on the plain
+        // path the warmer's batched prefetch of the system contracts can fill the shared
+        // cache first, and execution would then never make the faulted read.
         ctx.storage.fail_next_account_state_read(
             ethrex_vm::system_contracts::BEACON_ROOTS_ADDRESS.address,
         );
-        let result = try_new_payload_v4(&ctx, &payload).await;
+        let result = try_new_payload_with_witness_v4(&ctx, &payload).await;
         assert!(
             !ctx.storage.account_state_read_failure_pending(),
             "the injected read failure never fired, so the test proves nothing"

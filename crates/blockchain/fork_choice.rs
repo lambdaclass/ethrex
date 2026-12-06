@@ -4,6 +4,7 @@ use ethrex_common::{
 };
 use ethrex_metrics::metrics;
 use ethrex_storage::{Store, error::StoreError, reorg_marker::DeepReorgMarker};
+use ethrex_vm::EvmError;
 use std::collections::HashMap;
 use tracing::{error, info, warn};
 
@@ -862,9 +863,12 @@ impl Drop for AbortReorgGuard<'_> {
 /// these to `StateNotReachable` (which responds `SYNCING`) would hide the
 /// verdict and let the CL retry the same invalid branch indefinitely.
 ///
-/// Infrastructure errors (missing parent block/state, DB/trie/RLP faults) are
+/// Infrastructure errors (missing parent block/state, trie/RLP faults) are
 /// NOT a statement about block validity ; they stay `StateNotReachable` so the
-/// FCU is retried rather than the branch wrongly rejected. Every `EvmError` is
+/// FCU is retried rather than the branch wrongly rejected. A failed database read
+/// (`ChainError::StoreError` or `EvmError::DB`) is not missing state either: it
+/// stays `InvalidForkChoice::StoreError`, which the engine API answers with an
+/// internal error instead of starting a sync. Every other `EvmError` is
 /// treated as infrastructure here, which is conservative: transaction-level faults
 /// are already reclassified into `ChainError::InvalidBlock` by `From<EvmError>`, and
 /// although some remaining ones do prove the block invalid (see
@@ -878,9 +882,12 @@ fn map_chain_error_for_fcu(err: ChainError, last_valid_hash: H256) -> InvalidFor
         ChainError::InvalidBlock(_) | ChainError::InvalidTransaction(_) => {
             InvalidForkChoice::InvalidAncestor(last_valid_hash)
         }
+        ChainError::StoreError(error) => InvalidForkChoice::StoreError(error),
+        ChainError::EvmError(EvmError::DB(message)) => {
+            InvalidForkChoice::StoreError(StoreError::Custom(message))
+        }
         ChainError::ParentNotFound
         | ChainError::ParentStateNotFound
-        | ChainError::StoreError(_)
         | ChainError::TrieError(_)
         | ChainError::RLPDecodeError(_)
         | ChainError::EvmError(_)
@@ -899,6 +906,36 @@ mod tests {
             number,
             ..Default::default()
         }
+    }
+
+    /// A side-chain block whose replay fails on a database read is not invalid and its
+    /// state is not missing: the failure must reach the engine API as a storage error
+    /// (answered -32603), not as `StateNotReachable` (answered SYNCING, starting a sync)
+    /// nor as `InvalidAncestor` (answered INVALID).
+    #[test]
+    fn replay_failure_classification() {
+        let parent = H256::repeat_byte(7);
+        for error in [
+            ChainError::StoreError(StoreError::Custom("read failed".to_string())),
+            ChainError::from(EvmError::DB("read failed".to_string())),
+        ] {
+            let mapped = map_chain_error_for_fcu(error, parent);
+            assert!(
+                matches!(&mapped, InvalidForkChoice::StoreError(_)),
+                "{mapped:?}"
+            );
+        }
+        assert!(matches!(
+            map_chain_error_for_fcu(ChainError::ParentStateNotFound, parent),
+            InvalidForkChoice::StateNotReachable
+        ));
+        assert!(matches!(
+            map_chain_error_for_fcu(
+                ChainError::from(EvmError::Transaction("nonce too low".to_string())),
+                parent
+            ),
+            InvalidForkChoice::InvalidAncestor(hash) if hash == parent
+        ));
     }
 
     #[test]
