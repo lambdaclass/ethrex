@@ -28,6 +28,14 @@ macro_rules! impl_native_crypto {
                 cfg!(all(target_arch = "x86_64", feature = "std"))
             }
 
+            fn is_native_crypto(&self) -> bool {
+                true
+            }
+
+            fn uses_global_recovery_cache(&self) -> bool {
+                cfg!(not(target_os = "zkvm"))
+            }
+
             fn keccak256_batch(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
                 crate::keccak::keccak_hash_batch(inputs, outputs);
             }

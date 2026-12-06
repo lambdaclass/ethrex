@@ -7,8 +7,9 @@
 //! decoded per-slot `CachingDatabase` is handed to `execute_block_pipeline`
 //! when the parent state and fork match (see `Blockchain::prewarmed`), the
 //! reads populate the persistent caches underneath (RocksDB block cache,
-//! code cache), and `warm_merkle_paths` walks the touched keys' trie paths
-//! so the merkleizer finds interior nodes warm. Strictly read-only:
+//! code cache), and `warm_dirty_trie_nodes` prefetches the dirty accounts' and
+//! storage slots' trie paths via `Store::prefetch_trie_nodes_with_depth_ranges` so
+//! the merkleizer finds interior nodes warm. Strictly read-only:
 //! speculative execution results are discarded and never reach shared
 //! state, so a wrong prediction costs wasted I/O, never incorrect state.
 
@@ -259,7 +260,7 @@ fn cap_sender_depth(
 }
 
 struct PrewarmCancel {
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     wait_mu: Mutex<()>,
     cvar: Condvar,
 }
@@ -267,7 +268,7 @@ struct PrewarmCancel {
 impl PrewarmCancel {
     fn new() -> Self {
         Self {
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             wait_mu: Mutex::new(()),
             cvar: Condvar::new(),
         }
@@ -277,6 +278,11 @@ impl PrewarmCancel {
     #[inline]
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "rayon")]
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
     }
 
     fn cancel(&self) {
@@ -399,11 +405,12 @@ impl MempoolPrewarmer {
                         // the feature — if it dies, every later trigger sends
                         // to a dropped receiver and prewarming silently
                         // disables itself for the rest of the process.
-                        let outcome =
+                        if let Err(payload) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 run_pass(&blockchain, max_workers, req)
-                            }));
-                        if outcome.is_err() {
+                            }))
+                        {
+                            ethrex_vm::backends::levm::dispose_panic_payload(payload);
                             warn!("Prewarm pass panicked; worker continuing");
                         }
                     }
@@ -495,15 +502,15 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     };
     let inner: Arc<dyn ethrex_vm::backends::LevmDatabase> =
         Arc::new(Box::new(vm_db) as ethrex_vm::DynVmDatabase);
-    // Concrete handle kept for `touched_keys_where` (not on the trait); the
-    // erased clone feeds `warm_txs` and the executor handoff.
+    // Concrete handle kept for `attach_flat_state`, `code_bytes`, and `PrewarmedEntry` handoff;
+    // the erased clone feeds `warm_txs_capturing_with_writes`.
     let cache = Arc::new(CachingDatabase::new(
         inner,
         blockchain.options.precompile_cache_enabled,
     ));
     // Read through the flat state cache when it holds the parent state, filling it with
     // what the slot warms. The prewarmer never moves it: the next block's execution does.
-    // Its hits are kept in the slot's own maps too, so the trie warm below walks them.
+    // Its hits are retained in the slot's own maps too so handoff to execution stays local.
     let warmed_fork = config.fork(header.timestamp);
     let flat_view = blockchain.flat_state.view_at(parent.hash(), warmed_fork);
     if let Some(view) = &flat_view {
@@ -529,19 +536,28 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
 
     let cancel = req.cancel.clone();
     let deadline = req.deadline_unix;
+    // Full-resolution monotonic deadline matching `deadline_unix` so synchronous storage shard
+    // admission, queue purging, and loop checks observe slot expiry at sub-second precision
+    // without rounding up to the next whole second.
+    let now_since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    let remaining = Duration::from_secs(deadline).saturating_sub(now_since_epoch);
+    let deadline_instant = Instant::now().checked_add(remaining);
+    let deadline_reached =
+        move || deadline_instant.map_or_else(|| unix_now() >= deadline, |dl| Instant::now() >= dl);
     // End the slot once its cache holds as much bytecode as the node's code cache is
     // configured to keep.
     let code_budget = blockchain.storage.code_cache_budget_bytes();
     let budget_cache = cache.clone();
     // Coarse stop check used between passes/ticks (checks deadline & code budget).
     let should_stop = move || {
-        cancel.is_cancelled() || unix_now() >= deadline || budget_cache.code_bytes() >= code_budget
+        cancel.is_cancelled() || deadline_reached() || budget_cache.code_bytes() >= code_budget
     };
     // Low-overhead stop check passed to LEVM's per-JUMP cancel hook: checks the cancel
     // flag and code-byte budget on every jump (two relaxed atomic loads, ~1ns) and samples
     // the slot deadline every 1024 jumps via a thread-local counter so long speculative
-    // transactions still honor both limits promptly without invoking `SystemTime::now()`
-    // on every jump opcode.
+    // transactions still honor both limits promptly without invoking the clock on every jump.
     thread_local! {
         static VM_JUMP_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
@@ -556,27 +572,43 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             c.set(next);
             next
         });
-        (tick & 1023) == 0 && unix_now() >= deadline
+        (tick & 1023) == 0 && deadline_reached()
     };
 
     // Per-sender ordered tx hashes already warmed this slot so delta ticks only execute
     // senders whose ready prefix actually changed (new tx arrival or replacement).
     let mut warmed_senders: SeededHashMap<Address, Vec<H256>> = Default::default();
+    // Bounded slot-local cache of cryptographically verified `(tx_hash, sender)` records so
+    // repeated ticks restore evicted active signers into `GLOBAL_SIGNER_CACHE`'s protected tier
+    // in O(1) without re-encoding or rehashing unchanged transactions.
+    const MAX_PREWARM_SIGNER_RECORDS: usize = 4_096;
+    let mut verified_signers: SeededHashMap<
+        H256,
+        Option<ethrex_common::types::VerifiedSignerRecord>,
+    > = Default::default();
     // Parent-state nonces are immutable for the entire slot; memoize to avoid probing
     // `CachingDatabase` for thousands of senders on every delta tick.
     let mut sender_nonces: SeededHashMap<Address, u64> = Default::default();
-    let mut last_merkle_warm: Option<Instant> = None;
     // Log-only tally of the slot's distinct warmed txs and their total gas,
     // keyed by tx hash to dedup across the re-warming delta passes. Not
     // load-bearing for warming control.
     let mut warmed_union: SeededHashMap<H256, u64> = SeededHashMap::default();
-    // Slot-level dedup for merkle-path warming (see `warm_merkle_paths`).
-    // Presence = account path already walked; the value keeps the hashed
-    // address and storage root so later delta passes can open storage tries
-    // for new slots of already-walked accounts without re-hashing.
+    // Slot-level dedup and cap for dirty trie-path warming (see `warm_dirty_trie_nodes`).
     // Seeded: pending transactions choose the keys.
-    let mut walked_accounts: SeededHashMap<Address, (H256, H256)> = Default::default();
+    let mut walked_accounts: SeededHashSet<Address> = Default::default();
     let mut walked_slots: SeededHashSet<(Address, H256)> = Default::default();
+    // Bounded retry queue for dirty keys/handles whose trie-node prefetch errored or did not
+    // complete cleanly, retried with finer chunking, backoff, and a hard slot-wide attempt cap
+    // while leaving `trie_warmed == false` for in-block fallback if retries fail or the slot ends.
+    // Handles are `Weak` so replaced or evicted captures are freed immediately under
+    // `PrewarmedTxMap`'s byte budget.
+    let mut retry_slots: Vec<(Address, H256)> = Vec::new();
+    let mut retry_accounts: Vec<Address> = Vec::new();
+    let mut retry_handles: Vec<std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>> =
+        Vec::new();
+    let mut retry_attempts: u32 = 0;
+    let mut next_retry_at: Option<Instant> = None;
+    let cancel_flag = req.cancel.cancel_flag();
     let mut merkle_paths: u64 = 0;
     let mut passes: u32 = 0;
     let mut any_err = false;
@@ -586,6 +618,72 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     loop {
         if should_stop() {
             break;
+        }
+        // Retry previously failed trie-warm keys with finer chunk granularity, exponential
+        // backoff, and a hard slot-wide cap so persistent read errors never replay healthy
+        // prefixes or repeatedly consume the slot's speculative I/O budget.
+        if (!retry_slots.is_empty() || !retry_accounts.is_empty())
+            && blockchain.storage.has_read_cache()
+            && retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT
+            && next_retry_at.is_none_or(|at| Instant::now() >= at)
+        {
+            retry_attempts = retry_attempts.saturating_add(1);
+            let pending_slots = std::mem::take(&mut retry_slots);
+            let pending_accounts = std::mem::take(&mut retry_accounts);
+            let (new_slots, new_accounts, _) = filter_unwalked_dirty_trie_keys(
+                pending_slots,
+                pending_accounts,
+                &walked_slots,
+                &walked_accounts,
+            );
+            if !new_slots.is_empty() || !new_accounts.is_empty() {
+                let (nodes, prefetch_ok) = warm_dirty_trie_nodes_chunked(
+                    &blockchain.storage,
+                    &new_slots,
+                    &new_accounts,
+                    PREWARM_TRIE_RETRY_CHUNK_SLOTS,
+                    PREWARM_TRIE_RETRY_CHUNK_ACCOUNTS,
+                    &mut walked_slots,
+                    &mut walked_accounts,
+                    &cancel_flag,
+                    deadline_instant,
+                    &should_stop,
+                );
+                merkle_paths += nodes;
+                if !prefetch_ok && !should_stop() {
+                    if retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT {
+                        retry_slots
+                            .extend(new_slots.into_iter().filter(|s| !walked_slots.contains(s)));
+                        retry_accounts.extend(
+                            new_accounts
+                                .into_iter()
+                                .filter(|a| !walked_accounts.contains(a)),
+                        );
+                        let backoff = PREWARM_TRIE_RETRY_BASE_COOLDOWN
+                            .saturating_mul(1u32 << retry_attempts.min(3));
+                        next_retry_at = Instant::now().checked_add(backoff);
+                    } else {
+                        next_retry_at = None;
+                    }
+                } else {
+                    next_retry_at = None;
+                }
+            } else {
+                next_retry_at = None;
+            }
+            if !should_stop() && !retry_handles.is_empty() {
+                ethrex_vm::backends::levm::PrewarmDirtyKeys::mark_weak_if_covered_and_retain(
+                    &mut retry_handles,
+                    &walked_slots,
+                    &walked_accounts,
+                    &should_stop,
+                );
+                if (retry_slots.is_empty() && retry_accounts.is_empty())
+                    || retry_attempts >= MAX_PREWARM_TRIE_RETRIES_PER_SLOT
+                {
+                    retry_handles.clear();
+                }
+            }
         }
         let seq = blockchain.mempool.tx_seq();
         if last_seq != Some(seq) {
@@ -611,21 +709,89 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             }
             let capped = cap_sender_depth(ready, MAX_WARMED_TXS_PER_SENDER_PER_PASS);
             let selected = select_warm_set(capped, base_fee, gas_budget);
+            // Keep the top `MAX_PREWARM_SIGNER_RECORDS` highest-priority transactions promoted and
+            // restored in `GLOBAL_SIGNER_CACHE`'s protected tier using verified slot-local records
+            // so gossip churn cannot evict active signers before `engine_newPayload`, verification
+            // work stays strictly bounded per tick, and unchanged transactions are never re-encoded
+            // or rehashed.
+            let mut pruned_signers_this_tick = false;
+            for (idx, (mtx, _)) in selected.iter().take(MAX_PREWARM_SIGNER_RECORDS).enumerate() {
+                if idx & 63 == 0 && should_stop() {
+                    break;
+                }
+                let tx = mtx.transaction();
+                let key = tx.hash(&NativeCrypto);
+                if let Some(cached) = verified_signers.get(&key) {
+                    if let Some(rec) = cached {
+                        rec.refresh_in_global_cache();
+                    }
+                } else {
+                    if !pruned_signers_this_tick
+                        && verified_signers.len() >= MAX_PREWARM_SIGNER_RECORDS
+                    {
+                        pruned_signers_this_tick = true;
+                        let mut active_keys: SeededHashSet<H256> = SeededHashSet::default();
+                        for (p_idx, (p_mtx, _)) in
+                            selected.iter().take(MAX_PREWARM_SIGNER_RECORDS).enumerate()
+                        {
+                            if p_idx & 63 == 0 && should_stop() {
+                                break;
+                            }
+                            active_keys.insert(p_mtx.transaction().hash(&NativeCrypto));
+                        }
+                        if should_stop() {
+                            break;
+                        }
+                        verified_signers.retain(|k, _| active_keys.contains(k));
+                    }
+                    let rec = tx.verify_signer_record(&NativeCrypto);
+                    if verified_signers.len() < MAX_PREWARM_SIGNER_RECORDS {
+                        verified_signers.insert(key, rec);
+                    }
+                }
+            }
+            if should_stop() {
+                break;
+            }
             let warm_set = filter_delta_warm_set(selected, &warmed_senders);
             if !warm_set.is_empty() {
                 for (mtx, _) in &warm_set {
-                    warmed_union.insert(
-                        mtx.transaction().hash(&NativeCrypto),
-                        mtx.transaction().gas_limit(),
-                    );
+                    let tx = mtx.transaction();
+                    let tx_hash = tx.hash(&NativeCrypto);
+                    warmed_union.insert(tx_hash, tx.gas_limit());
                 }
-                // `warm_txs_capturing` takes borrowed transactions directly from the `Arc` and
-                // caps concurrency to `max_workers` on the existing global Rayon pool.
+                // `warm_txs_capturing_with_writes` takes borrowed transactions directly from the
+                // `Arc`, caps concurrency to `max_workers` on the existing global Rayon pool, and
+                // streams each finished unit's dirty accounts/storage slots into `dirty_writes`
+                // without locking `CachingDatabase`.
                 let view: Vec<(&Transaction, Address)> = warm_set
                     .iter()
                     .map(|(mtx, s)| (mtx.transaction(), *s))
                     .collect();
-                let result = LEVM::warm_txs_capturing(
+                let warm_trie = blockchain.storage.has_read_cache();
+                let remaining_slots = if warm_trie {
+                    MAX_PREWARM_TRIE_SLOTS.saturating_sub(walked_slots.len())
+                } else {
+                    0
+                };
+                let remaining_accounts = if warm_trie {
+                    MAX_PREWARM_TRIE_ACCOUNTS.saturating_sub(walked_accounts.len())
+                } else {
+                    0
+                };
+                let dirty_sink = warm_trie.then(|| {
+                    PassDirtyTrieSink::new(
+                        &walked_slots,
+                        &walked_accounts,
+                        remaining_slots,
+                        remaining_accounts,
+                    )
+                });
+                let writes_sink: Option<&dyn ethrex_vm::backends::levm::WarmWritesSink> =
+                    dirty_sink
+                        .as_ref()
+                        .map(|s| s as &dyn ethrex_vm::backends::levm::WarmWritesSink);
+                let result = LEVM::warm_txs_capturing_with_writes(
                     &view,
                     &header,
                     cache_dyn.clone(),
@@ -635,26 +801,90 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                     &vm_should_stop,
                     Some(&prewarmed_txs),
                     Some(max_workers),
+                    writes_sink,
                 );
                 any_err |= result.is_err();
                 if !should_stop() {
                     record_warmed_senders(&warm_set, &mut warmed_senders);
                 }
                 passes += 1;
-                // Throttle full-cache merkle-path scans to at most once per second after the
-                // initial pass so delta ticks never hold `CachingDatabase` read locks repeatedly.
-                let due_for_merkle =
-                    last_merkle_warm.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-                if due_for_merkle && !should_stop() {
-                    merkle_paths += warm_merkle_paths(
-                        blockchain,
-                        parent,
-                        &cache,
-                        &mut walked_accounts,
-                        &mut walked_slots,
-                        &should_stop,
+                if !should_stop()
+                    && let Some(dirty_sink) = dirty_sink
+                    && let Some(mut buf) = dirty_sink.take_keys()
+                {
+                    let raw_slots: Vec<(Address, H256)> = buf.slots.drain().collect();
+                    let raw_accounts: Vec<Address> = buf.accounts.drain().collect();
+                    let mut captured_handles = std::mem::take(&mut buf.captured_handles);
+                    let (new_slots, new_accounts, _cap_hit) = filter_unwalked_dirty_trie_keys(
+                        raw_slots,
+                        raw_accounts,
+                        &walked_slots,
+                        &walked_accounts,
                     );
-                    last_merkle_warm = Some(Instant::now());
+                    let mut prefetch_ok = true;
+                    if !new_slots.is_empty() || !new_accounts.is_empty() {
+                        let (nodes, ok) = warm_dirty_trie_nodes(
+                            &blockchain.storage,
+                            &new_slots,
+                            &new_accounts,
+                            &mut walked_slots,
+                            &mut walked_accounts,
+                            &cancel_flag,
+                            deadline_instant,
+                            &should_stop,
+                        );
+                        merkle_paths += nodes;
+                        prefetch_ok = ok;
+                        if !ok
+                            && !should_stop()
+                            && retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT
+                        {
+                            let s_room = MAX_PREWARM_TRIE_SLOTS.saturating_sub(retry_slots.len());
+                            retry_slots.extend(
+                                new_slots
+                                    .into_iter()
+                                    .filter(|s| !walked_slots.contains(s))
+                                    .take(s_room),
+                            );
+                            let a_room =
+                                MAX_PREWARM_TRIE_ACCOUNTS.saturating_sub(retry_accounts.len());
+                            retry_accounts.extend(
+                                new_accounts
+                                    .into_iter()
+                                    .filter(|a| !walked_accounts.contains(a))
+                                    .take(a_room),
+                            );
+                            if (!retry_slots.is_empty() || !retry_accounts.is_empty())
+                                && next_retry_at.is_none()
+                            {
+                                let backoff = PREWARM_TRIE_RETRY_BASE_COOLDOWN
+                                    .saturating_mul(1u32 << retry_attempts.min(3));
+                                next_retry_at = Instant::now().checked_add(backoff);
+                            }
+                        }
+                    }
+                    // Mark each captured entry `trie_warmed` completely lock-free using the
+                    // `Weak<PrewarmDirtyKeys>` handles returned at insertion time — never locking
+                    // `PrewarmedTxMap::inner` so `newPayload` seeding can never be blocked, and
+                    // pruning expired or covered handles so retries never pin evicted summaries.
+                    if !should_stop() && !captured_handles.is_empty() {
+                        ethrex_vm::backends::levm::PrewarmDirtyKeys::mark_weak_if_covered_and_retain(
+                            &mut captured_handles,
+                            &walked_slots,
+                            &walked_accounts,
+                            &should_stop,
+                        );
+                        if !prefetch_ok
+                            && !captured_handles.is_empty()
+                            && retry_attempts < MAX_PREWARM_TRIE_RETRIES_PER_SLOT
+                        {
+                            const MAX_RETRY_HANDLES: usize = 4_096;
+                            retry_handles
+                                .retain(|w| w.upgrade().is_some_and(|h| !h.is_trie_warmed()));
+                            let h_room = MAX_RETRY_HANDLES.saturating_sub(retry_handles.len());
+                            retry_handles.extend(captured_handles.into_iter().take(h_room));
+                        }
+                    }
                 }
             }
         }
@@ -671,7 +901,7 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
 
     let stop_reason = if req.cancel.is_cancelled() {
         "cancelled"
-    } else if unix_now() >= deadline {
+    } else if deadline_reached() {
         "deadline"
     } else if cache.code_bytes() >= code_budget {
         "code-budget"
@@ -694,105 +924,296 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     );
 }
 
-/// Walks the account- and storage-trie paths of every key the warming pass
-/// has touched so far, via `get_proof` (which reads each interior node on the
-/// path). Ordinary reads skip interior trie nodes once flat-key-value is
-/// active, so without this the merkleizer finds them cold at block time; the
-/// proof walks pull them into the RocksDB block cache during the idle window.
-/// Proof outputs are discarded — the reads are the product. Returns the
-/// number of newly walked paths.
+/// Slot-wide caps on deduplicated dirty keys prefetched by the inter-slot mempool prewarmer
+/// before prefix expansion.
 #[cfg(feature = "rayon")]
-fn warm_merkle_paths(
-    blockchain: &Blockchain,
-    parent: &BlockHeader,
-    cache: &ethrex_vm::backends::CachingDatabase,
-    walked_accounts: &mut SeededHashMap<Address, (H256, H256)>,
+const MAX_PREWARM_TRIE_SLOTS: usize = 4_096;
+#[cfg(feature = "rayon")]
+const MAX_PREWARM_TRIE_ACCOUNTS: usize = 2_048;
+
+/// Chunk sizes for cancellable inter-slot trie-node prefetch batches (slots and accounts are
+/// prefetched in separate chunks so a failure in one table never unmarks healthy keys in the
+/// other), plus finer retry chunk sizes and slot-wide retry limits / backoff.
+#[cfg(feature = "rayon")]
+const PREWARM_TRIE_CHUNK_SLOTS: usize = 128;
+#[cfg(feature = "rayon")]
+const PREWARM_TRIE_CHUNK_ACCOUNTS: usize = 64;
+#[cfg(feature = "rayon")]
+const PREWARM_TRIE_RETRY_CHUNK_SLOTS: usize = 16;
+#[cfg(feature = "rayon")]
+const PREWARM_TRIE_RETRY_CHUNK_ACCOUNTS: usize = 16;
+#[cfg(feature = "rayon")]
+const MAX_PREWARM_TRIE_RETRIES_PER_SLOT: u32 = 3;
+#[cfg(feature = "rayon")]
+const PREWARM_TRIE_RETRY_BASE_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Global state-trie and per-contract storage-trie depth bounds during inter-slot prewarming:
+/// idle-slot warming covers full `0..=8` storage depths (shallow contract roots + deep large-token
+/// branches) while skipping the globally hot top 3 levels of the global state trie (`3..=8`).
+#[cfg(feature = "rayon")]
+const PREWARM_ACCOUNT_TRIE_MIN_DEPTH: usize = 3;
+#[cfg(feature = "rayon")]
+const PREWARM_TRIE_MAX_DEPTH: usize = 8;
+
+#[cfg(feature = "rayon")]
+#[derive(Default)]
+struct PassDirtyTrieKeys {
+    slots: SeededHashSet<(Address, H256)>,
+    accounts: SeededHashSet<Address>,
+    captured_handles: Vec<std::sync::Weak<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
+}
+
+/// Lock-free budget-reporting [`WarmWritesSink`](ethrex_vm::backends::levm::WarmWritesSink) for
+/// an inter-slot prewarm pass so speculative workers stop scanning as soon as the slot's
+/// remaining `(slots, accounts)` trie-warm budget is exhausted.
+#[cfg(feature = "rayon")]
+struct PassDirtyTrieSink<'a> {
+    buf: Mutex<PassDirtyTrieKeys>,
+    walked_slots: &'a SeededHashSet<(Address, H256)>,
+    walked_accounts: &'a SeededHashSet<Address>,
+    slot_cap: usize,
+    account_cap: usize,
+    remaining_slots: std::sync::atomic::AtomicUsize,
+    remaining_accounts: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "rayon")]
+impl<'a> PassDirtyTrieSink<'a> {
+    fn new(
+        walked_slots: &'a SeededHashSet<(Address, H256)>,
+        walked_accounts: &'a SeededHashSet<Address>,
+        slot_cap: usize,
+        account_cap: usize,
+    ) -> Self {
+        Self {
+            buf: Mutex::new(PassDirtyTrieKeys::default()),
+            walked_slots,
+            walked_accounts,
+            slot_cap,
+            account_cap,
+            remaining_slots: std::sync::atomic::AtomicUsize::new(slot_cap),
+            remaining_accounts: std::sync::atomic::AtomicUsize::new(account_cap),
+        }
+    }
+
+    fn take_keys(self) -> Option<PassDirtyTrieKeys> {
+        self.buf.into_inner().ok()
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl ethrex_vm::backends::levm::WarmWritesSink for PassDirtyTrieSink<'_> {
+    fn on_event(&self, event: ethrex_vm::backends::levm::WarmWritesEvent) {
+        match event {
+            ethrex_vm::backends::levm::WarmWritesEvent::Batch { slots, accounts } => {
+                if let Ok(mut buf) = self.buf.lock() {
+                    for slot in slots {
+                        if buf.slots.len() >= self.slot_cap {
+                            break;
+                        }
+                        if !self.walked_slots.contains(&slot) {
+                            buf.slots.insert(slot);
+                        }
+                    }
+                    for account in accounts {
+                        if buf.accounts.len() >= self.account_cap {
+                            break;
+                        }
+                        if !self.walked_accounts.contains(&account) {
+                            buf.accounts.insert(account);
+                        }
+                    }
+                    self.remaining_slots.store(
+                        self.slot_cap.saturating_sub(buf.slots.len()),
+                        Ordering::Relaxed,
+                    );
+                    self.remaining_accounts.store(
+                        self.account_cap.saturating_sub(buf.accounts.len()),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            ethrex_vm::backends::levm::WarmWritesEvent::CapturedDirty(handles) => {
+                if let Ok(mut buf) = self.buf.lock() {
+                    const MAX_CAPTURED_HANDLES_PER_PASS: usize = 8_192;
+                    let room =
+                        MAX_CAPTURED_HANDLES_PER_PASS.saturating_sub(buf.captured_handles.len());
+                    buf.captured_handles.extend(handles.into_iter().take(room));
+                }
+            }
+            ethrex_vm::backends::levm::WarmWritesEvent::Flush => {}
+        }
+    }
+
+    fn remaining_budget(&self) -> (usize, usize) {
+        (
+            self.remaining_slots.load(Ordering::Relaxed),
+            self.remaining_accounts.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Deduplicates and caps newly discovered dirty `(address, slot)` pairs and accounts against the
+/// slot's already-walked sets before prefix expansion without mutating `walked_slots` /
+/// `walked_accounts` until each prefetch chunk actually succeeds. Returns `(new_slots,
+/// new_accounts, truncated)`, where `truncated` is `true` iff any unseen key had to be dropped
+/// due to the cap.
+#[cfg(feature = "rayon")]
+fn filter_unwalked_dirty_trie_keys(
+    raw_slots: Vec<(Address, H256)>,
+    raw_accounts: Vec<Address>,
+    walked_slots: &SeededHashSet<(Address, H256)>,
+    walked_accounts: &SeededHashSet<Address>,
+) -> (Vec<(Address, H256)>, Vec<Address>, bool) {
+    let slot_budget = MAX_PREWARM_TRIE_SLOTS.saturating_sub(walked_slots.len());
+    let mut seen_slots: SeededHashSet<(Address, H256)> = SeededHashSet::default();
+    let mut new_slots = Vec::new();
+    let mut truncated = false;
+    for slot in raw_slots {
+        if walked_slots.contains(&slot) || seen_slots.contains(&slot) {
+            continue;
+        }
+        if new_slots.len() >= slot_budget {
+            truncated = true;
+            break;
+        }
+        seen_slots.insert(slot);
+        new_slots.push(slot);
+    }
+    let account_budget = MAX_PREWARM_TRIE_ACCOUNTS.saturating_sub(walked_accounts.len());
+    let mut seen_accounts: SeededHashSet<Address> = SeededHashSet::default();
+    let mut new_accounts = Vec::new();
+    for account in raw_accounts {
+        if walked_accounts.contains(&account) || seen_accounts.contains(&account) {
+            continue;
+        }
+        if new_accounts.len() >= account_budget {
+            truncated = true;
+            break;
+        }
+        seen_accounts.insert(account);
+        new_accounts.push(account);
+    }
+    (new_slots, new_accounts, truncated)
+}
+
+/// Prefetches the backend trie-node CFs (`STORAGE_TRIE_NODES` depths `0..=8`, `ACCOUNT_TRIE_NODES`
+/// depths `3..=8`) for dynamically discovered dirty mempool writes in bounded, cancellable and
+/// deadline-bounded chunks via `Store::prefetch_trie_nodes_with_depth_ranges_checked`. Records
+/// keys into `walked_slots` / `walked_accounts` only after each chunk completes cleanly
+/// (`outcome.completed && !should_stop()`) so failed, panicked, expired, or cancelled chunks
+/// remain retryable and eligible for in-block fallback. Returns `(warmed_nodes, completed_ok)`.
+#[cfg(feature = "rayon")]
+#[allow(clippy::too_many_arguments)]
+fn warm_dirty_trie_nodes(
+    storage: &ethrex_storage::Store,
+    slots: &[(Address, H256)],
+    accounts: &[Address],
     walked_slots: &mut SeededHashSet<(Address, H256)>,
+    walked_accounts: &mut SeededHashSet<Address>,
+    cancel_flag: &Arc<AtomicBool>,
+    deadline: Option<Instant>,
     should_stop: &(dyn Fn() -> bool + Sync),
-) -> u64 {
-    use ethrex_common::constants::EMPTY_TRIE_HASH;
-    use ethrex_common::utils::keccak;
-    use ethrex_storage::hash_key;
-    use tracing::debug;
+) -> (u64, bool) {
+    warm_dirty_trie_nodes_chunked(
+        storage,
+        slots,
+        accounts,
+        PREWARM_TRIE_CHUNK_SLOTS,
+        PREWARM_TRIE_CHUNK_ACCOUNTS,
+        walked_slots,
+        walked_accounts,
+        cancel_flag,
+        deadline,
+        should_stop,
+    )
+}
 
-    // Once the pass is told to stop, the block's execution owns this cache and may have
-    // added far more state to it than the slot warmed; collecting its keys would hold
-    // execution's cache writes behind the read locks.
-    if should_stop() {
-        return 0;
+#[cfg(feature = "rayon")]
+#[allow(clippy::too_many_arguments)]
+fn warm_dirty_trie_nodes_chunked(
+    storage: &ethrex_storage::Store,
+    slots: &[(Address, H256)],
+    accounts: &[Address],
+    slot_chunk_size: usize,
+    acct_chunk_size: usize,
+    walked_slots: &mut SeededHashSet<(Address, H256)>,
+    walked_accounts: &mut SeededHashSet<Address>,
+    cancel_flag: &Arc<AtomicBool>,
+    deadline: Option<Instant>,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> (u64, bool) {
+    if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+        return (0, false);
     }
-    // Collect only the delta: keys not walked in an earlier pass this slot.
-    // The cache grows monotonically, so filtering here keeps the per-pass
-    // allocation O(new) instead of re-cloning the whole accumulated set.
-    let touched = cache
-        .touched_keys_where(&|addr| !walked_accounts.contains_key(addr), &|slot_key| {
-            !walked_slots.contains(slot_key)
-        });
-    let mut walked: u64 = 0;
-
-    let state_trie = match blockchain.storage.open_state_trie(parent.state_root) {
-        Ok(trie) => trie,
-        Err(e) => {
-            debug!("Merkle warm skipped: state trie unavailable: {e}");
-            return 0;
-        }
-    };
-
-    for (addr, storage_root) in touched.accounts {
-        if should_stop() {
-            return walked;
-        }
-        let hashed = keccak(addr.to_fixed_bytes());
-        walked_accounts.insert(addr, (hashed, storage_root));
-        let _ = state_trie.get_proof(hashed.as_bytes());
-        walked += 1;
+    if slots.is_empty() && accounts.is_empty() {
+        return (0, true);
     }
-
-    // Group new slots per account so each storage trie is opened once.
-    // Defer inserting into `walked_slots` until we have the account's storage root
-    // and actually attempt its proof (or observe an empty storage trie), so a slot
-    // published before its account is cached in the per-block shards (e.g. while a
-    // `DirectFlatView` serves the account from flat state) is not marked walked before
-    // a later pass can warm it.
-    let mut by_account: SeededHashMap<Address, Vec<H256>> = Default::default();
-    for (addr, key) in touched.slots {
-        if walked_accounts.contains_key(&addr) && !walked_slots.contains(&(addr, key)) {
-            by_account.entry(addr).or_default().push(key);
+    let mut warmed_nodes: u64 = 0;
+    let mut all_ok = true;
+    for s_chunk in slots.chunks(slot_chunk_size.max(1)) {
+        if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+            all_ok = false;
+            break;
         }
-    }
-    for (addr, keys) in by_account {
-        if should_stop() {
-            return walked;
-        }
-        // Entries persist across the slot's passes, so slots of accounts
-        // walked in earlier deltas still resolve.
-        let Some((hashed, storage_root)) = walked_accounts.get(&addr).copied() else {
-            continue;
-        };
-        if storage_root == *EMPTY_TRIE_HASH {
-            for key in keys {
-                walked_slots.insert((addr, key));
+        match storage.prefetch_trie_nodes_with_depth_ranges_checked(
+            s_chunk,
+            &[],
+            0..=PREWARM_TRIE_MAX_DEPTH,
+            PREWARM_ACCOUNT_TRIE_MIN_DEPTH..=PREWARM_TRIE_MAX_DEPTH,
+            Some(cancel_flag),
+            deadline,
+        ) {
+            Ok(outcome) => {
+                warmed_nodes = warmed_nodes.saturating_add(outcome.hits as u64);
+                if outcome.completed && !should_stop() {
+                    for &slot in s_chunk {
+                        walked_slots.insert(slot);
+                    }
+                } else {
+                    all_ok = false;
+                    if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
+                }
             }
-            continue;
-        }
-        let Ok(storage_trie) =
-            blockchain
-                .storage
-                .open_storage_trie(hashed, parent.state_root, storage_root)
-        else {
-            continue;
-        };
-        for key in keys {
-            if should_stop() {
-                return walked;
-            }
-            if walked_slots.insert((addr, key)) {
-                let _ = storage_trie.get_proof(&hash_key(&key));
-                walked += 1;
+            Err(_) => {
+                all_ok = false;
             }
         }
     }
-    walked
+    for a_chunk in accounts.chunks(acct_chunk_size.max(1)) {
+        if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+            all_ok = false;
+            break;
+        }
+        match storage.prefetch_trie_nodes_with_depth_ranges_checked(
+            &[],
+            a_chunk,
+            0..=PREWARM_TRIE_MAX_DEPTH,
+            PREWARM_ACCOUNT_TRIE_MIN_DEPTH..=PREWARM_TRIE_MAX_DEPTH,
+            Some(cancel_flag),
+            deadline,
+        ) {
+            Ok(outcome) => {
+                warmed_nodes = warmed_nodes.saturating_add(outcome.hits as u64);
+                if outcome.completed && !should_stop() {
+                    for &acct in a_chunk {
+                        walked_accounts.insert(acct);
+                    }
+                } else {
+                    all_ok = false;
+                    if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                all_ok = false;
+            }
+        }
+    }
+    (warmed_nodes, all_ok && !should_stop())
 }
 
 #[cfg(test)]
@@ -1047,93 +1468,108 @@ mod tests {
     }
 
     #[cfg(feature = "rayon")]
-    #[tokio::test]
-    async fn warm_merkle_paths_defers_walked_slots_until_account_root_is_known() {
-        use crate::flat_state_cache::{FlatStateCache, FlatStateCacheBudget};
-        use crate::vm::StoreVmDatabase;
-        use ethrex_common::types::{Fork, Genesis};
-        use ethrex_levm::db::Database as LevmDatabase;
-        use ethrex_storage::{EngineType, Store};
-        use ethrex_vm::DynVmDatabase;
-        use ethrex_vm::backends::{CachingDatabase, FlatStateLayer};
-        use std::path::Path;
-        use std::str::FromStr;
-
-        let genesis_path = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/genesis/execution-api.json"
-        ));
-        let genesis = Genesis::try_from(genesis_path).expect("genesis loads");
-        let mut store = Store::new("", EngineType::InMemory).expect("store builds");
-        store
-            .add_initial_state(genesis)
-            .await
-            .expect("genesis state is added");
-        let header = store
-            .get_block_header(0)
-            .expect("header reads")
-            .expect("genesis header exists");
-        let blockchain = Blockchain::default_with_store(store.clone());
-
-        let contract =
-            Address::from_str("0x8bebc8ba651aee624937e7d897853ac30c95a067").expect("address");
-        let contract_state = store
-            .get_account_state_by_root(header.state_root, contract)
-            .expect("account reads")
-            .expect("contract exists");
-        let slot = H256::from_low_u64_be(2);
-
-        let db = StoreVmDatabase::new(store, header.clone()).expect("state exists");
-        let inner: Arc<dyn LevmDatabase> = Arc::new(Box::new(db) as DynVmDatabase);
-        let cache = Arc::new(CachingDatabase::new(inner, false));
-        let flat = Arc::new(FlatStateCache::new(
-            FlatStateCacheBudget {
-                slot_bytes: 4 << 20,
-                account_bytes: 4 << 20,
-            },
-            false,
-        ));
-        let view = flat
-            .attach(header.hash(), Fork::Paris, true, || true)
-            .expect("empty cache attaches");
-        view.fill_account(contract, contract_state);
-        assert!(cache.attach_flat_state(view));
-
-        // A direct-flat reader serves `contract` from flat state (never copying it into
-        // `cache`'s account shards) and publishes the cold slot into `cache`'s storage shards.
-        let direct = cache.direct_flat_view();
-        let _ = direct.get_account_state(contract).unwrap();
-        let _ = direct.get_storage_value(contract, slot).unwrap();
-
-        let mut walked_accounts = SeededHashMap::default();
+    #[test]
+    fn dedup_dirty_trie_keys_dedups_and_caps_before_expansion() {
         let mut walked_slots = SeededHashSet::default();
+        let mut walked_accounts = SeededHashSet::default();
+        let c = Address::from_low_u64_be(0x100);
+        let s0 = H256::from_low_u64_be(1);
+        let s1 = H256::from_low_u64_be(2);
 
-        // Pass 1: account is not yet in per-block shards, so the slot cannot be proved yet
-        // and MUST NOT be marked in `walked_slots`.
-        let walked1 = warm_merkle_paths(
-            &blockchain,
-            &header,
-            &cache,
-            &mut walked_accounts,
+        // Pass 1 deduplicates duplicates within the same pass without truncating.
+        let (slots1, accts1, trunc1) = filter_unwalked_dirty_trie_keys(
+            vec![(c, s0), (c, s0), (c, s1)],
+            vec![c, c],
+            &walked_slots,
+            &walked_accounts,
+        );
+        assert_eq!(slots1, vec![(c, s0), (c, s1)]);
+        assert_eq!(accts1, vec![c]);
+        assert!(!trunc1);
+        // Simulate successful chunk completion recording walked keys.
+        walked_slots.extend(slots1);
+        walked_accounts.extend(accts1);
+
+        // Pass 2 skips already-walked keys, enforces slot-wide caps, and reports truncation.
+        let overflow_slots: Vec<(Address, H256)> = (0..=(MAX_PREWARM_TRIE_SLOTS + 32))
+            .map(|i| (c, H256::from_low_u64_be(i as u64 + 10)))
+            .collect();
+        let overflow_accounts: Vec<Address> = (0..=(MAX_PREWARM_TRIE_ACCOUNTS + 32))
+            .map(|i| Address::from_low_u64_be(i as u64 + 200))
+            .collect();
+        let (slots2, accts2, trunc2) = filter_unwalked_dirty_trie_keys(
+            overflow_slots,
+            overflow_accounts,
+            &walked_slots,
+            &walked_accounts,
+        );
+        assert_eq!(slots2.len(), MAX_PREWARM_TRIE_SLOTS - 2);
+        assert_eq!(accts2.len(), MAX_PREWARM_TRIE_ACCOUNTS - 1);
+        assert!(trunc2);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn warm_dirty_trie_nodes_warms_storage_and_honors_cancel() {
+        use ethrex_storage::{EngineType, Store};
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let cancel = PrewarmCancel::new();
+        let cancel_flag = cancel.cancel_flag();
+        let mut walked_slots = SeededHashSet::default();
+        let mut walked_accounts = SeededHashSet::default();
+        let c = Address::from_low_u64_be(0x200);
+        let s = H256::from_low_u64_be(9);
+
+        // Active pass executes cleanly (0 hits on empty in-memory store), reports completion,
+        // and records keys as walked only after completion.
+        let (warmed, ok) = warm_dirty_trie_nodes(
+            &store,
+            &[(c, s)],
+            &[c],
             &mut walked_slots,
+            &mut walked_accounts,
+            &cancel_flag,
+            None,
             &|| false,
         );
-        assert_eq!(walked1, 0);
-        assert!(!walked_slots.contains(&(contract, slot)));
+        assert_eq!(warmed, 0);
+        assert!(ok);
+        assert!(walked_slots.contains(&(c, s)));
+        assert!(walked_accounts.contains(&c));
 
-        // Pass 2: a copying reader touches `contract`, populating its account shard entry;
-        // now `warm_merkle_paths` walks BOTH the account and the previously deferred slot.
-        let _ = cache.get_account_state(contract).unwrap();
-        let walked2 = warm_merkle_paths(
-            &blockchain,
-            &header,
-            &cache,
-            &mut walked_accounts,
+        // Pre-cancelled pass returns immediately with `ok == false` and does not mark new keys.
+        let s2 = H256::from_low_u64_be(10);
+        cancel.cancel();
+        assert!(cancel.is_cancelled());
+        let (cancelled, cancelled_ok) = warm_dirty_trie_nodes(
+            &store,
+            &[(c, s2)],
+            &[],
             &mut walked_slots,
+            &mut walked_accounts,
+            &cancel_flag,
+            None,
+            &|| cancel.is_cancelled(),
+        );
+        assert_eq!(cancelled, 0);
+        assert!(!cancelled_ok);
+        assert!(!walked_slots.contains(&(c, s2)));
+
+        // Already-expired deadline also returns immediately with `ok == false`.
+        let active_cancel = PrewarmCancel::new();
+        let active_flag = active_cancel.cancel_flag();
+        let (expired_hits, expired_ok) = warm_dirty_trie_nodes(
+            &store,
+            &[(c, s2)],
+            &[],
+            &mut walked_slots,
+            &mut walked_accounts,
+            &active_flag,
+            Some(Instant::now()),
             &|| false,
         );
-        assert_eq!(walked2, 2);
-        assert!(walked_accounts.contains_key(&contract));
-        assert!(walked_slots.contains(&(contract, slot)));
+        assert_eq!(expired_hits, 0);
+        assert!(!expired_ok);
+        assert!(!walked_slots.contains(&(c, s2)));
     }
 }

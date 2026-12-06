@@ -610,11 +610,13 @@ pub fn execute_precompile(
         .flatten()
         .ok_or_else(|| VMError::from(InternalError::InvalidPrecompileAddress))?;
 
-    // Check cache: skip identity (copy is cheaper than lookup), tiny SHA2/RIPEMD160 inputs
-    // (< 512 B take ~150-300 ns, cheaper than locking + hashing + allocating), and inputs
-    // exceeding the DoS-safe cap.
+    // Check cache: gate on `crypto.is_native_crypto()` so custom providers never share
+    // address/calldata precompile entries with native execution; skip identity (copy is cheaper
+    // than lookup), tiny SHA2/RIPEMD160 inputs (< 512 B take ~150-300 ns, cheaper than locking +
+    // hashing + allocating), and inputs exceeding the DoS-safe cap.
     let cache = cache.filter(|_| {
-        address != IDENTITY.address
+        crypto.is_native_crypto()
+            && address != IDENTITY.address
             && !((address == SHA2_256.address || address == RIPEMD_160.address)
                 && calldata.len() < 512)
             && calldata.len() <= PRECOMPILE_CACHE_MAX_INPUT_BYTES
