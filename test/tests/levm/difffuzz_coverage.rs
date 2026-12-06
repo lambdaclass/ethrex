@@ -79,14 +79,53 @@ const EXCLUDED: &[(Address, &str)] = &[(
      crypto implementation could model",
 )];
 
-/// Every address below 2^16, and every address with one non-zero byte at any position.
-fn probe_addresses() -> BTreeSet<Address> {
+/// The fork each precompile activates at, written from the EIPs rather than read from LEVM's
+/// table, so a change that moves an activation in the table and in `is_precompile` together
+/// still fails. Pre-merge activations are clamped to Paris, the first supported fork. EXECUTE
+/// is gated separately (L1 at LStar), as the checks below model.
+const ACTIVATION: &[(Address, Fork)] = &[
+    (addr(0x01), Fork::Paris),
+    (addr(0x02), Fork::Paris),
+    (addr(0x03), Fork::Paris),
+    (addr(0x04), Fork::Paris),
+    (addr(0x05), Fork::Paris),
+    (addr(0x06), Fork::Paris),
+    (addr(0x07), Fork::Paris),
+    (addr(0x08), Fork::Paris),
+    (addr(0x09), Fork::Paris),
+    // EIP-4844
+    (addr(0x0a), Fork::Cancun),
+    // EIP-2537
+    (addr(0x0b), Fork::Prague),
+    (addr(0x0c), Fork::Prague),
+    (addr(0x0d), Fork::Prague),
+    (addr(0x0e), Fork::Prague),
+    (addr(0x0f), Fork::Prague),
+    (addr(0x10), Fork::Prague),
+    (addr(0x11), Fork::Prague),
+    // EIP-7951
+    (P256VERIFY, Fork::Osaka),
+];
+
+/// Every address below 2^16, every address with one non-zero byte at any position, and every
+/// address in `registered` with one non-zero byte added above its 16-bit suffix, so a lookup
+/// that stops checking the high bytes and aliases such an address to a registered one fails.
+fn probe_addresses(registered: &BTreeSet<Address>) -> BTreeSet<Address> {
     let mut out: BTreeSet<Address> = (0..=u16::MAX).map(addr).collect();
     for pos in 0..20 {
         for byte in 1..=u8::MAX {
             let mut a = [0u8; 20];
             a[pos] = byte;
             out.insert(H160(a));
+        }
+    }
+    for registered in registered {
+        for pos in 0..18 {
+            for byte in [0x01, 0x80, 0xff] {
+                let mut a = registered.0;
+                a[pos] = byte;
+                out.insert(H160(a));
+            }
         }
     }
     out
@@ -115,8 +154,10 @@ fn difffuzz_covers_every_precompile() {
         forks.first() == Some(&Fork::Paris) && latest_fork() >= Fork::Osaka,
         "supported forks parsed as {forks:?}"
     );
-    let probes = probe_addresses();
     let whole_table: BTreeSet<Address> = PRECOMPILES.iter().map(|p| p.address).collect();
+    let mut registered = whole_table.clone();
+    registered.insert(EXECUTE);
+    let probes = probe_addresses(&registered);
     let covered: BTreeSet<Address> = COVERED.iter().map(|(a, _)| *a).collect();
     let excluded: BTreeSet<Address> = EXCLUDED.iter().map(|(a, _)| *a).collect();
     assert_eq!(covered.len(), COVERED.len(), "an address is listed twice");
@@ -124,6 +165,17 @@ fn difffuzz_covers_every_precompile() {
 
     for fork in forks {
         let table: BTreeSet<Address> = precompiles_for_fork(fork).map(|p| p.address).collect();
+        let pinned: BTreeSet<Address> = ACTIVATION
+            .iter()
+            .filter(|(_, since)| *since <= fork)
+            .map(|(a, _)| *a)
+            .collect();
+        assert_eq!(
+            fmt(&table),
+            fmt(&pinned),
+            "{fork:?}: the registration table disagrees with the activation forks pinned in \
+             ACTIVATION; if an activation really moved, update ACTIVATION too"
+        );
         let l1: BTreeSet<Address> = probes
             .iter()
             .copied()
