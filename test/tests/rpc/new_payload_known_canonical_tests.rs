@@ -409,3 +409,205 @@ async fn canonical_block_below_a_snap_pivot_is_valid() {
     let response = send(&ctx, &block_2, &built_2).await;
     assert_eq!(response["status"], "VALID", "got {response:?}");
 }
+
+/// `engine_forkchoiceUpdatedV3` to `head`, with no safe or finalized block and no payload
+/// attributes, and the payload status it answers.
+async fn forkchoice_updated(ctx: &RpcApiContext, head: H256) -> Value {
+    let request: ethrex_rpc::utils::RpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "engine_forkchoiceUpdatedV3",
+        "params": [
+            {
+                "headBlockHash": format!("{head:#x}"),
+                "safeBlockHash": format!("{:#x}", H256::zero()),
+                "finalizedBlockHash": format!("{:#x}", H256::zero()),
+            },
+            null,
+        ],
+    }))
+    .expect("valid FCU request");
+    let response = ethrex_rpc::engine::fork_choice::ForkChoiceUpdatedV3::call(
+        &request,
+        RpcApiContext::clone(ctx),
+    )
+    .await
+    .expect("forkchoiceUpdated returns a response");
+    response["payloadStatus"].clone()
+}
+
+fn is_canonical(store: &Store, block: &Block) -> bool {
+    store
+        .get_canonical_block_hash_sync(block.header.number)
+        .unwrap()
+        == Some(block.hash())
+}
+
+/// A payload whose parent state is missing is stored without being executed. If it claims
+/// a state root we do hold (here genesis's) and a forkchoice update then points at it,
+/// the update must not make it canonical or answer VALID: it was never executed. Before the
+/// fix the update took the reachable root for the block's own state, made it canonical,
+/// and answered VALID. Its parent's state is still missing, so it cannot be executed now:
+/// SYNCING.
+#[tokio::test]
+async fn forkchoice_to_an_unexecuted_block_claiming_a_reachable_root_is_not_valid() {
+    let (built_1, block_2, built_2) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, true).await;
+    let genesis_state_root = store.get_block_header(0).unwrap().unwrap().state_root;
+    let block_2 = with_state_root(block_2, genesis_state_root);
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let stored = send(&ctx, &block_2, &built_2).await;
+    assert_ne!(stored["status"], "VALID", "got {stored:?}");
+
+    let status = forkchoice_updated(&ctx, block_2.hash()).await;
+    assert_ne!(
+        status["status"], "VALID",
+        "a block that was never executed must not be made the head, got {status:?}"
+    );
+    assert_eq!(status["status"], "SYNCING", "got {status:?}");
+    assert!(
+        !is_canonical(&store, &block_2),
+        "it must not become canonical"
+    );
+}
+
+/// The same block stored unexecuted, once its parent has been executed: the forkchoice
+/// update executes it before making it canonical, and an invalid one (wrong state root)
+/// is answered INVALID, with the parent as the latest valid block.
+#[tokio::test]
+async fn forkchoice_executes_an_unexecuted_head_and_rejects_an_invalid_one() {
+    let (built_1, block_2, built_2) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let block_2 = with_state_root(block_2, H256::repeat_byte(0xab));
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let stored = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(stored["status"], "ACCEPTED", "got {stored:?}");
+    Blockchain::new(store.clone(), BlockchainOptions::default())
+        .add_block_pipeline_bal(
+            block_1.clone(),
+            built_1.block_access_list.clone().map(std::sync::Arc::new),
+        )
+        .expect("block 1 executes");
+
+    let status = forkchoice_updated(&ctx, block_2.hash()).await;
+    assert_eq!(status["status"], "INVALID", "got {status:?}");
+    assert_eq!(
+        status["latestValidHash"],
+        json!(block_1.hash()),
+        "got {status:?}"
+    );
+    assert!(
+        !is_canonical(&store, &block_2),
+        "it must not become canonical"
+    );
+}
+
+/// A valid block stored unexecuted is executed by the forkchoice update that makes it
+/// the head, so its state is there afterwards. Before the fix it became canonical with
+/// no state at all.
+#[tokio::test]
+async fn forkchoice_executes_a_valid_unexecuted_head() {
+    let (built_1, block_2, built_2) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let ctx = default_context_with_storage(store.clone()).await;
+
+    let stored = send(&ctx, &block_2, &built_2).await;
+    assert_eq!(stored["status"], "ACCEPTED", "got {stored:?}");
+    Blockchain::new(store.clone(), BlockchainOptions::default())
+        .add_block_pipeline_bal(
+            block_1.clone(),
+            built_1.block_access_list.clone().map(std::sync::Arc::new),
+        )
+        .expect("block 1 executes");
+
+    let status = forkchoice_updated(&ctx, block_2.hash()).await;
+    assert_eq!(status["status"], "VALID", "got {status:?}");
+    assert!(is_canonical(&store, &block_2));
+    assert!(
+        store
+            .is_state_layer_of_block(block_2.header.state_root, block_2.hash())
+            .unwrap(),
+        "the update executed block 2"
+    );
+}
+
+/// A payload built on a parent that was stored without being executed must not be
+/// executed on the state root that parent claims: here the parent claims genesis's root,
+/// and the child is a valid transition from genesis's state. Executing it would answer
+/// VALID for a chain whose parent was never validated.
+#[tokio::test]
+async fn payload_on_an_unexecuted_parent_claiming_a_reachable_root_is_not_executed() {
+    let (built_1, block_2, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let genesis_state_root = store.get_block_header(0).unwrap().unwrap().state_root;
+    let parent = with_state_root(block_2, genesis_state_root);
+    // Stored without execution, as the stash would.
+    store
+        .add_block(parent.clone())
+        .await
+        .expect("store the parent");
+
+    // A child that executes correctly on genesis's state, built where the parent's claimed
+    // root is all there is to read.
+    let builder = setup_store().await;
+    builder.add_block(block_1.clone()).await.unwrap();
+    builder.add_block(parent.clone()).await.unwrap();
+    let built_3 = build_on(&builder, &parent.header, 3);
+    let block_3 = built_3.payload.clone();
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = send(&ctx, &block_3, &built_3).await;
+    assert_ne!(
+        status["status"], "VALID",
+        "a child of a block that was never executed must not be answered VALID, got {status:?}"
+    );
+    assert_eq!(status["status"], "ACCEPTED", "got {status:?}");
+}
+
+/// `debug_executionWitness` by hash executes the block on its parent's state and stores
+/// the result as that block's state layer, which the engine API takes as evidence the
+/// block was executed and validated. It must not do that for a block stored without
+/// execution: here a child that would execute correctly on the genesis root its stashed
+/// parent claims.
+#[tokio::test]
+async fn execution_witness_by_hash_refuses_a_block_that_was_not_executed() {
+    let (built_1, block_2, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    let genesis_state_root = store.get_block_header(0).unwrap().unwrap().state_root;
+    let parent = with_state_root(block_2, genesis_state_root);
+    store
+        .add_block(parent.clone())
+        .await
+        .expect("store the parent");
+    let builder = setup_store().await;
+    builder.add_block(block_1.clone()).await.unwrap();
+    builder.add_block(parent.clone()).await.unwrap();
+    let block_3 = build_on(&builder, &parent.header, 3).payload;
+    store
+        .add_block(block_3.clone())
+        .await
+        .expect("store the child");
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let request =
+        ethrex_rpc::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest {
+            block_hash: block_3.hash(),
+        };
+    assert!(
+        request.handle(RpcApiContext::clone(&ctx)).await.is_err(),
+        "no witness for a block that was not executed"
+    );
+    assert!(
+        !store
+            .is_state_layer_of_block(block_3.header.state_root, block_3.hash())
+            .unwrap(),
+        "and no state layer for it"
+    );
+}
