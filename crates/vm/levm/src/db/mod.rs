@@ -1549,41 +1549,127 @@ impl CachingDatabase {
         Some((value, true))
     }
 
-    fn cached_account_state_with_root_hint_impl<const DIRECT_FLAT: bool>(
+    /// Non-mutating lookup for batch account reads: returns `(entry, Some(hit))` when the answer
+    /// came from `flat` in copying mode (`!DIRECT_FLAT`) so the caller can defer inserting the
+    /// flat hit into per-block shards until any backend miss batch succeeds and passes length
+    /// validation.
+    fn peek_account_for_batch<const DIRECT_FLAT: bool>(
         &self,
         address: Address,
-    ) -> Option<AccountStateWithHint> {
+    ) -> Option<(AccountStateWithHint, Option<FlatAccount>)> {
         if DIRECT_FLAT {
             if let Some(flat) = self.flat.get()
                 && let Some(hit) = flat.account(address)
             {
-                return Some((hit.state, self.flat_hit_root_hint(hit)));
+                return Some(((hit.state, self.flat_hit_root_hint(hit)), None));
             }
             return self
                 .read_account_shard(&address)
                 .ok()?
                 .get(&address)
-                .map(|entry| (entry.state, entry.root_hint));
+                .map(|entry| ((entry.state, entry.root_hint), None));
         }
-        let cached = self
+        if let Some(entry) = self
             .read_account_shard(&address)
             .ok()?
             .get(&address)
-            .copied();
-        if let Some(entry) = cached {
-            return Some((entry.state, entry.root_hint));
+            .copied()
+        {
+            return Some(((entry.state, entry.root_hint), None));
         }
         if let Some(hit) = self.flat.get().and_then(|flat| flat.account(address)) {
-            if let Ok(mut shard) = self.write_account_shard(&address) {
-                let entry = shard.entry(address).or_insert(AccountCacheEntry::from_flat(
-                    hit,
-                    self.inner_certifies_roots,
-                ));
-                return Some((entry.state, entry.root_hint));
-            }
-            return Some((hit.state, self.flat_hit_root_hint(hit)));
+            return Some(((hit.state, self.flat_hit_root_hint(hit)), Some(hit)));
         }
         None
+    }
+
+    fn commit_deferred_flat_account_hits(&self, flat_hits: Vec<(Address, FlatAccount)>) {
+        if flat_hits.is_empty() {
+            return;
+        }
+        let mut by_shard: [Vec<(Address, FlatAccount)>; CACHE_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for (addr, hit) in flat_hits {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "account_shard_idx masked to CACHE_SHARDS"
+            )]
+            by_shard[account_shard_idx(&addr)].push((addr, hit));
+        }
+        for (idx, entries) in by_shard.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            #[expect(clippy::indexing_slicing, reason = "idx in 0..CACHE_SHARDS")]
+            if let Ok(mut shard) = self.accounts[idx].write() {
+                for (addr, hit) in entries {
+                    shard.entry(addr).or_insert(AccountCacheEntry::from_flat(
+                        hit,
+                        self.inner_certifies_roots,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Non-mutating lookup for batch storage reads: returns `(value, true)` when the answer came
+    /// from `flat` in copying mode (`!DIRECT_FLAT`) so the caller can defer inserting the flat hit
+    /// into per-block shards until any backend miss batch succeeds and passes length validation.
+    fn peek_storage_for_batch<const DIRECT_FLAT: bool>(
+        &self,
+        address: Address,
+        key: H256,
+    ) -> Option<(U256, bool)> {
+        if DIRECT_FLAT {
+            if let Some(flat) = self.flat.get()
+                && let Some(value) = flat.storage(address, key)
+            {
+                return Some((value, false));
+            }
+            return self
+                .read_storage_shard(&address, &key)
+                .ok()?
+                .get(&(address, key))
+                .map(|entry| (entry.value, false));
+        }
+        if let Some(entry) = self
+            .read_storage_shard(&address, &key)
+            .ok()?
+            .get(&(address, key))
+            .copied()
+        {
+            return Some((entry.value, false));
+        }
+        if let Some(value) = self.flat.get().and_then(|flat| flat.storage(address, key)) {
+            return Some((value, true));
+        }
+        None
+    }
+
+    fn commit_deferred_flat_storage_hits(&self, flat_hits: Vec<((Address, H256), U256)>) {
+        if flat_hits.is_empty() {
+            return;
+        }
+        let mut by_shard: [Vec<((Address, H256), U256)>; CACHE_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        for ((addr, key), value) in flat_hits {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "storage_shard_idx masked to CACHE_SHARDS"
+            )]
+            by_shard[storage_shard_idx(&addr, &key)].push(((addr, key), value));
+        }
+        for (idx, entries) in by_shard.into_iter().enumerate() {
+            if entries.is_empty() {
+                continue;
+            }
+            #[expect(clippy::indexing_slicing, reason = "idx in 0..CACHE_SHARDS")]
+            if let Ok(mut shard) = self.storage[idx].write() {
+                for (k, value) in entries {
+                    shard.entry(k).or_insert(CacheEntry::from_flat(value));
+                }
+            }
+        }
     }
 
     fn get_account_states_batch_counted_with_root_hints_impl<const DIRECT_FLAT: bool>(
@@ -1598,14 +1684,18 @@ impl CachingDatabase {
     > {
         let mut found: SeededHashMap<Address, AccountStateWithHint> = Default::default();
         let mut seen: SeededHashSet<Address> = Default::default();
+        let mut flat_hits: Vec<(Address, FlatAccount)> = Vec::new();
         let mut missing = Vec::new();
         for &addr in addresses {
             if !seen.insert(addr) {
                 continue;
             }
-            match self.cached_account_state_with_root_hint_impl::<DIRECT_FLAT>(addr) {
-                Some(entry) => {
+            match self.peek_account_for_batch::<DIRECT_FLAT>(addr) {
+                Some((entry, flat_hit)) => {
                     found.insert(addr, entry);
+                    if let Some(hit) = flat_hit {
+                        flat_hits.push((addr, hit));
+                    }
                 }
                 None => missing.push(addr),
             }
@@ -1620,6 +1710,7 @@ impl CachingDatabase {
             found.extend(missing.into_iter().zip(read));
             counts
         };
+        self.commit_deferred_flat_account_hits(flat_hits);
         let entries = addresses
             .iter()
             .map(|addr| {
@@ -1640,14 +1731,18 @@ impl CachingDatabase {
         // look.
         let mut found: SeededHashMap<Address, AccountStateWithHint> = Default::default();
         let mut seen: SeededHashSet<Address> = Default::default();
+        let mut flat_hits: Vec<(Address, FlatAccount)> = Vec::new();
         let mut missing = Vec::new();
         for &addr in addresses {
             if !seen.insert(addr) {
                 continue;
             }
-            match self.cached_account_state_with_root_hint_impl::<DIRECT_FLAT>(addr) {
-                Some(entry) => {
+            match self.peek_account_for_batch::<DIRECT_FLAT>(addr) {
+                Some((entry, flat_hit)) => {
                     found.insert(addr, entry);
+                    if let Some(hit) = flat_hit {
+                        flat_hits.push((addr, hit));
+                    }
                 }
                 None => missing.push(addr),
             }
@@ -1656,6 +1751,7 @@ impl CachingDatabase {
             let read = self.read_accounts_below(&missing)?;
             found.extend(missing.into_iter().zip(read));
         }
+        self.commit_deferred_flat_account_hits(flat_hits);
         addresses
             .iter()
             .map(|addr| {
@@ -1664,6 +1760,64 @@ impl CachingDatabase {
                 })
             })
             .collect()
+    }
+
+    fn get_storage_values_batch_impl<const DIRECT_FLAT: bool>(
+        &self,
+        keys: &[(Address, H256)],
+        counted: bool,
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let mut found: SeededHashMap<(Address, H256), U256> = Default::default();
+        let mut seen: SeededHashSet<(Address, H256)> = Default::default();
+        let mut flat_hits: Vec<((Address, H256), U256)> = Vec::new();
+        let mut missing = Vec::new();
+        for &(addr, key) in keys {
+            if !seen.insert((addr, key)) {
+                continue;
+            }
+            match self.peek_storage_for_batch::<DIRECT_FLAT>(addr, key) {
+                Some((value, from_flat)) => {
+                    found.insert((addr, key), value);
+                    if from_flat {
+                        flat_hits.push(((addr, key), value));
+                    }
+                }
+                None => missing.push((addr, key)),
+            }
+        }
+        let read_counts = if missing.is_empty() {
+            BatchReadCounts::ZERO
+        } else {
+            let (read, counts) = if counted {
+                self.inner.get_storage_values_batch_counted(&missing)?
+            } else {
+                (
+                    self.inner.get_storage_values_batch(&missing)?,
+                    BatchReadCounts::ZERO,
+                )
+            };
+            self.publish_storage_from_below(&missing, &read)?;
+            found.extend(missing.into_iter().zip(read));
+            counts
+        };
+        self.commit_deferred_flat_storage_hits(flat_hits);
+        let values = keys
+            .iter()
+            .map(|k| {
+                found.get(k).copied().ok_or_else(|| {
+                    DatabaseError::Custom(format!("storage {k:?} missing after its read"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((values, read_counts))
     }
 
     fn get_account_states_batch_impl<const DIRECT_FLAT: bool>(
@@ -1678,38 +1832,53 @@ impl CachingDatabase {
         &self,
         addresses: &[Address],
     ) -> Result<(), DatabaseError> {
-        let missing: Vec<Address> = addresses
-            .iter()
-            .copied()
-            .filter(|&a| self.cached_account_state_impl::<DIRECT_FLAT>(a).is_none())
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
+        let mut seen: SeededHashSet<Address> = Default::default();
+        let mut missing = Vec::new();
+        let mut flat_hits = Vec::new();
+        for &a in addresses {
+            if !seen.insert(a) {
+                continue;
+            }
+            match self.peek_account_for_batch::<DIRECT_FLAT>(a) {
+                Some((_, Some(hit))) => flat_hits.push((a, hit)),
+                Some((_, None)) => {}
+                None => missing.push(a),
+            }
         }
-        self.read_accounts_below(&missing).map(|_| ())
+        if !missing.is_empty() {
+            self.read_accounts_below(&missing)?;
+        }
+        self.commit_deferred_flat_account_hits(flat_hits);
+        Ok(())
     }
 
     fn prefetch_storage_impl<const DIRECT_FLAT: bool>(
         &self,
         keys: &[(Address, H256)],
     ) -> Result<(), DatabaseError> {
-        let missing: Vec<(Address, H256)> = keys
-            .iter()
-            .copied()
-            .filter(|&(addr, key)| {
-                self.cached_storage_value_impl::<DIRECT_FLAT>(addr, key)
-                    .is_none()
-            })
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
+        let mut seen: SeededHashSet<(Address, H256)> = Default::default();
+        let mut missing = Vec::new();
+        let mut flat_hits = Vec::new();
+        for &(addr, key) in keys {
+            if !seen.insert((addr, key)) {
+                continue;
+            }
+            match self.peek_storage_for_batch::<DIRECT_FLAT>(addr, key) {
+                Some((value, true)) => flat_hits.push(((addr, key), value)),
+                Some((_, false)) => {}
+                None => missing.push((addr, key)),
+            }
         }
-        let values = if missing.len() >= BLOATED_BATCH_THRESHOLD {
-            self.inner.get_storage_values_batch(&missing)?
-        } else {
-            self.point_get_storage_many::<DIRECT_FLAT>(&missing)?
-        };
-        self.publish_storage_from_below(&missing, &values)
+        if !missing.is_empty() {
+            let values = if missing.len() >= BLOATED_BATCH_THRESHOLD {
+                self.inner.get_storage_values_batch(&missing)?
+            } else {
+                self.point_get_storage_many::<DIRECT_FLAT>(&missing)?
+            };
+            self.publish_storage_from_below(&missing, &values)?;
+        }
+        self.commit_deferred_flat_storage_hits(flat_hits);
+        Ok(())
     }
 
     fn prefetch_accounts_batched_impl<const DIRECT_FLAT: bool>(
@@ -1726,13 +1895,17 @@ impl CachingDatabase {
         let mut code_hashes = Vec::new();
         let mut seen: SeededHashSet<Address> = Default::default();
         let mut missing = Vec::new();
+        let mut flat_hits: Vec<(Address, FlatAccount)> = Vec::new();
         for &addr in addresses {
             if !seen.insert(addr) {
                 continue;
             }
-            if let Some(state) = self.cached_account_state_impl::<DIRECT_FLAT>(addr) {
+            if let Some(((state, _), flat_hit)) = self.peek_account_for_batch::<DIRECT_FLAT>(addr) {
                 if state.code_hash != *EMPTY_KECCAK_HASH {
                     code_hashes.push(state.code_hash);
+                }
+                if let Some(hit) = flat_hit {
+                    flat_hits.push((addr, hit));
                 }
             } else {
                 missing.push(addr);
@@ -1740,6 +1913,7 @@ impl CachingDatabase {
         }
         let (mut states, read_counts) = match missing.as_slice() {
             [] => {
+                self.commit_deferred_flat_account_hits(flat_hits);
                 return Ok((
                     code_hashes,
                     ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO,
@@ -1758,6 +1932,7 @@ impl CachingDatabase {
                 .get_account_states_batch_counted_with_root_hints(addrs)?,
         };
         self.publish_accounts_from_below(&missing, &mut states)?;
+        self.commit_deferred_flat_account_hits(flat_hits);
         for (state, _) in &states {
             if state.code_hash != *EMPTY_KECCAK_HASH {
                 code_hashes.push(state.code_hash);
@@ -1772,18 +1947,24 @@ impl CachingDatabase {
         measure_io: bool,
     ) -> Result<ethrex_common::utils::backend_read_metrics::BatchReadCounts, DatabaseError> {
         let mut seen: SeededHashSet<(Address, H256)> = Default::default();
-        let missing: Vec<(Address, H256)> = keys
-            .iter()
-            .copied()
-            .filter(|&(addr, key)| {
-                seen.insert((addr, key))
-                    && self
-                        .cached_storage_value_impl::<DIRECT_FLAT>(addr, key)
-                        .is_none()
-            })
-            .collect();
+        let mut missing = Vec::new();
+        let mut flat_hits: Vec<((Address, H256), U256)> = Vec::new();
+        for &(addr, key) in keys {
+            if !seen.insert((addr, key)) {
+                continue;
+            }
+            match self.peek_storage_for_batch::<DIRECT_FLAT>(addr, key) {
+                Some((value, from_flat)) => {
+                    if from_flat {
+                        flat_hits.push(((addr, key), value));
+                    }
+                }
+                None => missing.push((addr, key)),
+            }
+        }
         let (values, read_counts) = match missing.as_slice() {
             [] => {
+                self.commit_deferred_flat_storage_hits(flat_hits);
                 return Ok(ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO);
             }
             [(addr, slot)] if !measure_io => (
@@ -1797,6 +1978,7 @@ impl CachingDatabase {
             batch => self.inner.get_storage_values_batch_counted(batch)?,
         };
         self.publish_storage_from_below(&missing, &values)?;
+        self.commit_deferred_flat_storage_hits(flat_hits);
         Ok(read_counts)
     }
 }
@@ -2021,6 +2203,27 @@ impl Database for CachingDatabase {
         self.get_account_states_batch_counted_with_root_hints_impl::<false>(addresses)
     }
 
+    fn get_storage_values_batch(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<Vec<U256>, DatabaseError> {
+        self.get_storage_values_batch_impl::<false>(keys, false)
+            .map(|(values, _)| values)
+    }
+
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.get_storage_values_batch_impl::<false>(keys, true)
+    }
+
     fn code_cache_budget_bytes(&self) -> u64 {
         self.inner.code_cache_budget_bytes()
     }
@@ -2065,6 +2268,13 @@ impl Database for CachingDatabase {
                 BatchReadCounts::ZERO,
             )
         };
+        if codes.len() != missing.len() {
+            return Err(DatabaseError::Custom(format!(
+                "code batch length mismatch: expected {}, got {}",
+                missing.len(),
+                codes.len()
+            )));
+        }
         let mut warmed = 0u64;
         let mut cache = self.write_code()?;
         for (hash, code) in missing.into_iter().zip(codes) {
@@ -2274,6 +2484,28 @@ impl Database for DirectFlatView {
     > {
         self.cache
             .get_account_states_batch_counted_with_root_hints_impl::<true>(addresses)
+    }
+
+    fn get_storage_values_batch(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<Vec<U256>, DatabaseError> {
+        self.cache
+            .get_storage_values_batch_impl::<true>(keys, false)
+            .map(|(values, _)| values)
+    }
+
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.cache.get_storage_values_batch_impl::<true>(keys, true)
     }
 
     fn code_cache_budget_bytes(&self) -> u64 {
@@ -3211,6 +3443,9 @@ mod rooted_read_tests {
     }
 
     impl FlatStateLayer for BarrierFillingFlat {
+        fn synchronized_fills(&self) -> bool {
+            true
+        }
         fn account(&self, address: Address) -> Option<FlatAccount> {
             self.inner.account(address)
         }
@@ -3942,29 +4177,76 @@ mod rooted_read_tests {
             let store = Arc::new(BadBatchStore { delta });
             let cache = Arc::new(CachingDatabase::new(store, false));
             let flat = Arc::new(FillingFlat::new());
+            // Pre-populate address(0) / (address(0), key(0)) in `flat` so batches exercise a mix
+            // of flat hits and backend misses: a malformed backend reply must NOT copy flat hits
+            // into the copying cache's per-block shards either.
+            let flat_state = AccountState {
+                nonce: 42,
+                storage_root: root_of(address(99)),
+                ..Default::default()
+            };
+            let flat_val = U256::from(0xbeef);
+            flat.fill_account(address(99), flat_state);
+            flat.fill_storage(address(99), key(99), flat_val);
             assert!(cache.attach_flat_state(flat.clone()));
             let direct = cache.direct_flat_view();
 
-            // Counted and uncounted account batch mismatches must error without mutating cache or flat.
+            // Counted and uncounted account batch mismatches must error without mutating shards or flat.
             assert!(
                 direct
-                    .get_account_states_batch_counted_with_root_hints(&[address(1), address(2)])
+                    .get_account_states_batch_counted_with_root_hints(&[
+                        address(99),
+                        address(1),
+                        address(2)
+                    ])
                     .is_err()
             );
             assert!(
                 cache
-                    .prefetch_accounts_batched(&[address(1), address(2)], false)
+                    .get_account_states_batch_counted_with_root_hints(&[
+                        address(99),
+                        address(1),
+                        address(2)
+                    ])
                     .is_err()
+            );
+            assert!(
+                cache
+                    .prefetch_accounts_batched(&[address(99), address(1), address(2)], false)
+                    .is_err()
+            );
+            assert!(
+                cache
+                    .read_account_shard(&address(99))
+                    .unwrap()
+                    .get(&address(99))
+                    .is_none()
             );
             assert!(cache.cached_account_state(address(1)).is_none());
             assert!(cache.cached_account_state(address(2)).is_none());
             assert!(flat.account(address(1)).is_none());
             assert!(flat.account(address(2)).is_none());
 
-            // Storage batch mismatches must error without mutating cache or flat.
+            // Storage batch mismatches must error without mutating shards or flat.
             assert!(
                 cache
-                    .prefetch_storage_batched(&[(address(1), key(1)), (address(2), key(2))], false)
+                    .get_storage_values_batch_counted(&[
+                        (address(99), key(99)),
+                        (address(1), key(1)),
+                        (address(2), key(2)),
+                    ])
+                    .is_err()
+            );
+            assert!(
+                cache
+                    .prefetch_storage_batched(
+                        &[
+                            (address(99), key(99)),
+                            (address(1), key(1)),
+                            (address(2), key(2)),
+                        ],
+                        false
+                    )
                     .is_err()
             );
             assert!(
@@ -3972,8 +4254,33 @@ mod rooted_read_tests {
                     .prefetch_storage_batched(&[(address(1), key(1)), (address(2), key(2))], true)
                     .is_err()
             );
+            assert!(
+                cache
+                    .read_storage_shard(&address(99), &key(99))
+                    .unwrap()
+                    .get(&(address(99), key(99)))
+                    .is_none()
+            );
             assert!(cache.cached_storage_value(address(1), key(1)).is_none());
             assert!(flat.storage(address(1), key(1)).is_none());
+
+            // All-cache-hit counted storage batch reports ZERO backing-store reads.
+            let (vals, counts) = direct
+                .get_storage_values_batch_counted(&[(address(99), key(99))])
+                .unwrap();
+            assert_eq!(vals, vec![flat_val]);
+            assert_eq!(
+                counts,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO
+            );
+            let (vals, counts) = cache
+                .get_storage_values_batch_counted(&[(address(99), key(99))])
+                .unwrap();
+            assert_eq!(vals, vec![flat_val]);
+            assert_eq!(
+                counts,
+                ethrex_common::utils::backend_read_metrics::BatchReadCounts::ZERO
+            );
         }
     }
 }

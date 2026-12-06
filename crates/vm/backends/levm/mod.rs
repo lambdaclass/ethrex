@@ -2775,6 +2775,85 @@ impl OverlayDb {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((states, counts))
     }
+
+    fn get_storage_values_batch_inner(
+        &self,
+        keys: &[(Address, H256)],
+        counted: bool,
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        let mut results: Vec<Option<U256>> = vec![None; keys.len()];
+        let mut miss_idx = Vec::new();
+        let mut miss_keys = Vec::new();
+        if let Ok(log) = self.overlay.log.read() {
+            let check_clears = self.overlay.has_clears.load(Ordering::Acquire);
+            for (i, &(address, key)) in keys.iter().enumerate() {
+                let cleared = if check_clears {
+                    log.latest_clear(address, self.snap_id)
+                } else {
+                    None
+                };
+                if let Some((slot_cid, val)) = log.latest_slot(address, key, self.snap_id) {
+                    results[i] = Some(if cleared.is_none_or(|c| slot_cid >= c) {
+                        val
+                    } else {
+                        U256::zero()
+                    });
+                } else if cleared.is_some() {
+                    results[i] = Some(U256::zero());
+                } else {
+                    miss_idx.push(i);
+                    miss_keys.push((address, key));
+                }
+            }
+        } else {
+            miss_idx.extend(0..keys.len());
+            miss_keys.extend_from_slice(keys);
+        }
+
+        let counts = if miss_keys.is_empty() {
+            BatchReadCounts::ZERO
+        } else {
+            let (fetched, counts) = if counted {
+                self.base.get_storage_values_batch_counted(&miss_keys)?
+            } else {
+                (
+                    self.base.get_storage_values_batch(&miss_keys)?,
+                    BatchReadCounts::ZERO,
+                )
+            };
+            if fetched.len() != miss_keys.len() {
+                return Err(ethrex_levm::errors::DatabaseError::Custom(format!(
+                    "overlay base storage batch length mismatch: expected {}, got {}",
+                    miss_keys.len(),
+                    fetched.len()
+                )));
+            }
+            for (idx, val) in miss_idx.into_iter().zip(fetched) {
+                results[idx] = Some(val);
+            }
+            counts
+        };
+
+        let values = results
+            .into_iter()
+            .map(|entry| {
+                entry.ok_or_else(|| {
+                    ethrex_levm::errors::DatabaseError::Custom(
+                        "overlay storage batch slot missing after base read".to_string(),
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((values, counts))
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -2881,6 +2960,27 @@ impl Database for OverlayDb {
             }
         }
         self.base.get_storage_value(address, key)
+    }
+
+    fn get_storage_values_batch(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<Vec<U256>, ethrex_levm::errors::DatabaseError> {
+        self.get_storage_values_batch_inner(keys, false)
+            .map(|(values, _)| values)
+    }
+
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.get_storage_values_batch_inner(keys, true)
     }
 
     fn get_storage_value_with_root(
@@ -4554,6 +4654,20 @@ impl Database for WarmingStore {
     ) -> Result<Vec<U256>, ethrex_levm::errors::DatabaseError> {
         self.check()?;
         self.inner.get_storage_values_batch(keys)
+    }
+
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(Address, H256)],
+    ) -> Result<
+        (
+            Vec<U256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.get_storage_values_batch_counted(keys)
     }
 
     fn code_cache_budget_bytes(&self) -> u64 {

@@ -177,6 +177,50 @@ impl LevmDatabase for DatabaseLogger {
             .get_storage_value_with_root(address, key, storage_root, hashed_address)
     }
 
+    fn get_storage_values_batch(
+        &self,
+        keys: &[(CoreAddress, CoreH256)],
+    ) -> Result<Vec<CoreU256>, DatabaseError> {
+        {
+            let mut accessed = self
+                .state_accessed
+                .lock()
+                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+            for &(address, key) in keys {
+                accessed
+                    .entry(address)
+                    .and_modify(|slot_keys| slot_keys.push(key))
+                    .or_insert_with(|| vec![key]);
+            }
+        }
+        self.store.as_ref().get_storage_values_batch(keys)
+    }
+
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(CoreAddress, CoreH256)],
+    ) -> Result<
+        (
+            Vec<CoreU256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        {
+            let mut accessed = self
+                .state_accessed
+                .lock()
+                .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+            for &(address, key) in keys {
+                accessed
+                    .entry(address)
+                    .and_modify(|slot_keys| slot_keys.push(key))
+                    .or_insert_with(|| vec![key]);
+            }
+        }
+        self.store.as_ref().get_storage_values_batch_counted(keys)
+    }
+
     fn get_block_hash(&self, block_number: u64) -> Result<CoreH256, DatabaseError> {
         let block_hash = self.store.as_ref().get_block_hash(block_number)?;
         self.block_hashes_accessed

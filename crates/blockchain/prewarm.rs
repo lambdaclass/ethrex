@@ -763,6 +763,16 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             let txs_by_sender = match blockchain.mempool.filter_transactions(&filter) {
                 Ok(txs_by_sender) => txs_by_sender,
                 Err(e) => {
+                    // If the pass aborted before warming anything, clear its empty handoff
+                    // immediately so its pinned snapshot is not parked until TTL expiry.
+                    if passes == 0
+                        && let Ok(mut slot) = blockchain.prewarmed.0.lock()
+                        && slot
+                            .as_ref()
+                            .is_some_and(|entry| Arc::ptr_eq(&entry.cache, &cache))
+                    {
+                        slot.take();
+                    }
                     warn!("Prewarm pass aborted: mempool snapshot failed: {e}");
                     break;
                 }

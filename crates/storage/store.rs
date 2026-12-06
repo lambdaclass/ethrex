@@ -8423,15 +8423,34 @@ impl Store {
         // Require a compatible `(disk, trie_cache, last_written)` binding whose layer chain
         // reaches the snapshot's disk root (or active deep-reorg overlay): because both trie
         // and flat-KV tables are path-keyed, an incompatible snapshot would read unchanged
-        // keys from a different chain's disk state.
-        let Some(FlatReadView {
-            last_written,
-            trie_cache: cache,
-            disk: read_view,
-        }) = self.try_bind_flat_reads(state_root)?
-        else {
-            return Ok(None);
-        };
+        // keys from a different chain's disk state. Also mirror `open_trie_read_context` for
+        // non-empty in-memory layer chains rooted at `EMPTY_TRIE_HASH`, which are self-contained
+        // and read against `EmptyReadView` even when disk holds an unrelated root.
+        let (last_written, cache, read_view, flat_bound) =
+            match self.try_bind_flat_reads(state_root)? {
+                Some(FlatReadView {
+                    last_written,
+                    trie_cache,
+                    disk,
+                }) => (last_written, trie_cache, disk, true),
+                None => {
+                    let trie_cache = self
+                        .trie_cache
+                        .read()
+                        .map_err(|_| StoreError::LockError)?
+                        .clone();
+                    if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+                        (
+                            Vec::new(),
+                            trie_cache,
+                            Arc::new(EmptyReadView) as Arc<dyn StorageReadView>,
+                            false,
+                        )
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            };
         let state_trie = self.open_state_trie_shared(
             state_root,
             read_view.clone(),
@@ -8447,8 +8466,8 @@ impl Store {
             read_view,
             cache,
             last_written,
-            flat_bound: true,
-            fkv_complete,
+            flat_bound,
+            fkv_complete: flat_bound && fkv_complete,
             state_trie,
             reads: None,
         }))

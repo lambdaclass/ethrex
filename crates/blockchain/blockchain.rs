@@ -2331,11 +2331,14 @@ impl Blockchain {
                 prior_storage_roots,
             }
         });
-        // Release `block_cache`'s backing store (and any pinned snapshot) synchronously when
-        // uniquely owned while still offloading map deallocation off the critical path.
+        // Release `block_cache`'s backing store (and any pinned snapshot) synchronously.
+        // When uniquely owned, offload only the map allocations to `defer_drop`; when still
+        // shared (e.g. with a cancelling prewarmer), drop this handle synchronously so the
+        // background drop queue can never become the last owner pinning a RocksDB snapshot
+        // across post-execution writes.
         match Arc::try_unwrap(block_cache) {
             Ok(owned) => defer_drop(owned.into_caches_for_drop()),
-            Err(shared) => defer_drop(shared),
+            Err(shared) => drop(shared),
         }
 
         // Witness collection forces the streaming merkleizer (synthesized
