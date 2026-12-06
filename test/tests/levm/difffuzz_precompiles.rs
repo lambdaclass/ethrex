@@ -238,10 +238,27 @@ pub(crate) fn check_case(
     );
 }
 
+/// How many mismatch lines a check prints: 20, or all of them when `DIFFFUZZ_REPORT_ALL` is set.
+/// The planted-bug runner sets it, so a mismatch the planted bug does not explain cannot hide
+/// behind the first 20.
+pub(crate) fn report_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if std::env::var_os("DIFFFUZZ_REPORT_ALL").is_some() {
+            usize::MAX
+        } else {
+            20
+        }
+    })
+}
+
 /// Compares one case at `fork` through every provider, without a cache and through a fresh cache
-/// twice (a miss, then a hit for a cacheable success), counting mismatches in `bad`. Each
-/// mismatch prints a line `NAME (provider, path) MISMATCH ... levm=... expected=...`, the first
-/// 20 of them; the planted-bug runner matches these lines.
+/// twice (a miss, then a hit for a cacheable success), counting mismatches in `bad`. When the
+/// miss cached a success, the same input is replayed through the cache with one gas less than
+/// its cost, which must halt consuming the whole limit: a cache hit has to charge, and refuse,
+/// exactly like a computed call. Each mismatch prints a line
+/// `NAME (provider, path) MISMATCH ... levm=... expected=...` (see [`report_limit`]); the
+/// planted-bug runner matches these lines.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_case_at(
     fork: Fork,
@@ -256,21 +273,34 @@ pub(crate) fn check_case_at(
     for (provider, crypto) in providers {
         let cache = PrecompileCache::new();
         let run = |cache| guarded(|| levm_at(fork, address, input, gas_limit, *crypto, cache));
-        let runs = [
-            ("uncached", run(None)),
-            ("cache miss", run(Some(&cache))),
-            ("cache hit", run(Some(&cache))),
+        let mut runs = vec![
+            ("uncached", gas_limit, run(None), expected.clone()),
+            ("cache miss", gas_limit, run(Some(&cache)), expected.clone()),
+            ("cache hit", gas_limit, run(Some(&cache)), expected.clone()),
         ];
-        for (path, got) in runs {
-            if got.as_ref() != Ok(expected) {
+        if let Outcome::Success { gas_used, .. } = expected
+            && *gas_used > 0
+            && cache.get(&address, input).is_some()
+        {
+            let short = gas_used - 1;
+            let got = guarded(|| levm_at(fork, address, input, short, *crypto, Some(&cache)));
+            runs.push((
+                "underfunded cache hit",
+                short,
+                got,
+                Outcome::Halt { gas_used: short },
+            ));
+        }
+        for (path, limit, got, want) in runs {
+            if got.as_ref() != Ok(&want) {
                 *bad += 1;
-                if *bad <= 20 {
+                if *bad <= report_limit() {
                     eprintln!(
                         "{name} ({provider}, {path}) MISMATCH fork={fork:?} input={} \
-                         gas_limit={gas_limit} levm={} expected={}",
+                         gas_limit={limit} levm={} expected={}",
                         hex(input),
                         fmt_outcome(&got),
-                        fmt_outcome(&Ok(expected.clone()))
+                        fmt_outcome(&Ok(want))
                     );
                 }
             }
@@ -847,10 +877,11 @@ fn modexp_empty_modulus_check(r: &mut Rng, forks: &[Fork]) -> usize {
 /// EIP-198 pricing, from Byzantium to Berlin. ethrex is a post-merge client (see the LEVM crate
 /// docs, "Supported Forks"), and LEVM prices MODEXP by EIP-2565 at every fork before Osaka, so
 /// this fails by design; it documents the gap and checks the EIP-198 model for whoever adds
-/// pre-merge execution.
+/// pre-merge execution. Named outside the `difffuzz_` prefix so the documented
+/// `difffuzz_ -- --ignored` long runs do not select a test that fails on purpose.
 #[test]
 #[ignore = "pre-merge forks are unsupported: LEVM applies EIP-2565 pricing before Berlin too"]
-fn difffuzz_modexp_eip198_byzantium() {
+fn modexp_eip198_byzantium_model() {
     let mut r = Rng(0x0198_0198);
     assert_eq!(modexp_check(&mut r, 200, 256, false, &[Fork::Byzantium]), 0);
 }

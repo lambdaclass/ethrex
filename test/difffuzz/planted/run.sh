@@ -19,11 +19,14 @@
 #      A fuzzer that already fails cannot show that it caught anything.
 #   2. For each patch: apply it, run its fuzzer in release
 #      (`cargo test --release -p ethrex-test --test ethrex_tests -- --exact TEST`),
-#      revert it. The patch counts as caught only if the test failed, printed at
-#      least one mismatch line matching `Expect:`, and printed no mismatch,
-#      panic or propagated-error line that does not match it (so an unrelated
-#      breakage is not credited to the bug). A patch that fails to apply or to
-#      revert stops the run.
+#      revert it. The fuzzer runs with DIFFFUZZ_REPORT_ALL=1, so it prints every
+#      mismatch, not only the first 20. The patch counts as caught only if the
+#      test ran to its end (it printed its `NAME: ...` summary line), failed on
+#      its final mismatch assertion and nothing else, printed at least one
+#      mismatch line matching `Expect:`, and printed no mismatch, panic or
+#      propagated-error line that does not match it (so an unrelated breakage,
+#      such as a generator panic, is not credited to the bug). A patch that fails
+#      to apply or to revert stops the run.
 # The scheduled CI job runs this.
 set -uo pipefail
 
@@ -64,7 +67,7 @@ if ! git -C "$root" diff --quiet -- crates; then
 fi
 
 run_test() { # run_test TEST LOG
-    (cd "$root" && cargo test --release -p ethrex-test --test ethrex_tests -- --exact "$1") > "$2" 2>&1
+    (cd "$root" && DIFFFUZZ_REPORT_ALL=1 cargo test --release -p ethrex-test --test ethrex_tests -- --exact "$1") > "$2" 2>&1
 }
 
 # 1. Baseline.
@@ -73,6 +76,12 @@ for test in "${tests[@]}"; do
     log=$(mktemp)
     if ! run_test "$test" "$log"; then
         echo "::error::baseline: $test fails on the unpatched tree; no planted bug can be credited"
+        tail -n 30 "$log"
+        exit 1
+    fi
+    # `--exact` succeeds when no test matches the name, so require that this one ran.
+    if ! grep -q "^test $test \.\.\. ok" "$log" || ! grep -q "^test result: ok\. 1 passed" "$log"; then
+        echo "::error::baseline: $test did not run (renamed or filtered out?)"
         tail -n 30 "$log"
         exit 1
     fi
@@ -104,12 +113,24 @@ for patch in "$@"; do
 
     matching=$(grep -E ' MISMATCH ' "$log" | grep -cE "$expect" || true)
     stray=$(grep -E ' MISMATCH |PANIC\(|PROPAGATED\(' "$log" | grep -vcE "$expect" || true)
+    # The test's own summary line, printed after every case ran: its absence means a panic
+    # (in a generator, say) cut the run short.
+    finished=$(grep -c "^${test##*::}: " "$log" || true)
+    panics=$(grep -c "panicked at" "$log" || true)
     if ((test_status == 0)); then
         echo "::error file=$patch::$name was NOT caught: $test passed with the bug planted"
         status=1
     elif ! grep -q "^test $test \.\.\. FAILED" "$log"; then
         echo "::error file=$patch::$name did not build or $test did not run"
         tail -n 30 "$log"
+        status=1
+    elif ((finished == 0)); then
+        echo "::error file=$patch::$name: $test stopped before its summary line, so not every case ran"
+        grep -A3 "panicked at" "$log" | head -n 8 | cut -c1-300
+        status=1
+    elif ((panics != 1)) || ! grep -q 'assertion `left == right` failed' "$log"; then
+        echo "::error file=$patch::$name: $test failed on something other than its final mismatch assertion"
+        grep -A3 "panicked at" "$log" | head -n 8 | cut -c1-300
         status=1
     elif ((matching == 0)); then
         echo "::error file=$patch::$name: $test failed, but with no mismatch matching '$expect'"
