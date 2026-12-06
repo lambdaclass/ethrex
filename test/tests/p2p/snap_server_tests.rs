@@ -4,6 +4,7 @@
 //! https://github.com/ethereum/go-ethereum/blob/3e567b8b2901611f004b5a6070a9b6d286be128d/cmd/devp2p/internal/ethtest/snap.go#L69
 
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ethrex_common::{
@@ -1130,6 +1131,140 @@ async fn storage_ranges_bounds_lookup_count() -> Result<(), SnapError> {
         res.slots.is_empty(),
         "the populated account past the lookup cap must not be walked; got {} slot-set(s)",
         res.slots.len()
+    );
+    Ok(())
+}
+
+/// Builds a state holding each `(account_hash, n)` account with a storage trie of `n` slots
+/// (keys `1..=n` in the high bytes, values `1..=n`); `n = 0` leaves the storage empty.
+fn setup_storage_state(accounts: &[(H256, u32)]) -> Result<(Store, H256), SnapError> {
+    let store = Store::new("null", EngineType::InMemory).unwrap();
+    let mut state_trie = store.open_direct_state_trie(EMPTY_TRIE_HASH)?;
+    for &(account_hash, n) in accounts {
+        let mut storage_trie = store.open_direct_storage_trie(account_hash, EMPTY_TRIE_HASH)?;
+        for i in 1..=n {
+            storage_trie
+                .insert(
+                    storage_key(i).as_bytes().to_vec(),
+                    U256::from(i).encode_to_vec(),
+                )
+                .unwrap();
+        }
+        let account = AccountState {
+            nonce: 0,
+            balance: U256::zero(),
+            storage_root: storage_trie.hash(&NativeCrypto).unwrap(),
+            code_hash: H256::zero(),
+        };
+        state_trie
+            .insert(account_hash.as_bytes().to_vec(), account.encode_to_vec())
+            .unwrap();
+    }
+    Ok((store, state_trie.hash(&NativeCrypto).unwrap()))
+}
+
+/// The storage key of slot `i` in [`setup_storage_state`].
+fn storage_key(i: u32) -> H256 {
+    let mut key = [0u8; 32];
+    key[..4].copy_from_slice(&i.to_be_bytes());
+    H256(key)
+}
+
+/// A request for a state root the node does not hold gets an empty reply for both range
+/// messages, never ranges read from the state the node does hold.
+#[tokio::test]
+async fn ranges_for_unknown_state_root_get_empty_reply() -> Result<(), SnapError> {
+    let account_hash = H256::from_low_u64_be(0xabcd);
+    let (store, _root) = setup_storage_state(&[(account_hash, 4)])?;
+    let unknown_root = H256::repeat_byte(0x42);
+
+    let request = GetAccountRange {
+        id: 0,
+        root_hash: unknown_root,
+        starting_hash: *HASH_MIN,
+        limit_hash: *HASH_MAX,
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+    let res = process_account_range_request(request, store.clone())
+        .await
+        .unwrap();
+    assert!(
+        res.accounts.is_empty(),
+        "got {} account(s)",
+        res.accounts.len()
+    );
+    assert!(
+        res.proof.is_empty(),
+        "got {} proof node(s)",
+        res.proof.len()
+    );
+
+    let request = GetStorageRanges {
+        id: 0,
+        root_hash: unknown_root,
+        account_hashes: vec![account_hash],
+        starting_hash: *HASH_MIN,
+        limit_hash: *HASH_MAX,
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+    let res = process_storage_ranges_request(request, store)
+        .await
+        .unwrap();
+    assert!(res.slots.is_empty(), "got {} slot list(s)", res.slots.len());
+    assert!(
+        res.proof.is_empty(),
+        "got {} proof node(s)",
+        res.proof.len()
+    );
+    Ok(())
+}
+
+/// Generates the flat key-values of the state `store` holds and waits until the generation
+/// finishes, when the frontier is the all-`0xff` sentinel of 131 bytes.
+fn wait_for_full_flat_key_values(store: &Store) {
+    store
+        .generate_flatkeyvalue()
+        .expect("start the flat key-value generation");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let last_written = store
+            .last_written()
+            .expect("read the flat key-value frontier");
+        if last_written.len() == 131 && last_written.iter().all(|&byte| byte == 0xff) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the flat key-value generation did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A request for the empty state root gets an empty reply, even when the account it names
+/// is in the state the node holds and that state's flat key-values have been generated.
+#[tokio::test]
+async fn storage_ranges_for_empty_state_root_get_empty_reply() -> Result<(), SnapError> {
+    let account_hash = H256::from_low_u64_be(0xabcd);
+    let (store, _root) = setup_storage_state(&[(account_hash, 4)])?;
+    wait_for_full_flat_key_values(&store);
+
+    let request = GetStorageRanges {
+        id: 0,
+        root_hash: EMPTY_TRIE_HASH,
+        account_hashes: vec![account_hash],
+        starting_hash: *HASH_MIN,
+        limit_hash: *HASH_MAX,
+        response_bytes: MAX_RESPONSE_BYTES,
+    };
+    let res = process_storage_ranges_request(request, store)
+        .await
+        .unwrap();
+    assert!(res.slots.is_empty(), "got {} slot list(s)", res.slots.len());
+    assert!(
+        res.proof.is_empty(),
+        "got {} proof node(s)",
+        res.proof.len()
     );
     Ok(())
 }
