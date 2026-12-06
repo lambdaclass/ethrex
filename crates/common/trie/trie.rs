@@ -97,11 +97,101 @@ pub type NodeRLP = Vec<u8>;
 /// Represents a node in the Merkle Patricia Trie.
 pub type TrieNode = (Nibbles, NodeRLP);
 
+/// Owned pure-memory structures extracted from a [`Trie`] for bounded deferred deallocation.
+///
+/// Holds no [`TrieDB`] handle, so on `std` builds (where [`NodeRef`] is `Send`) callers can
+/// safely offload its drop to a background thread without keeping database snapshots alive.
+#[must_use]
+pub struct DeferredTrieNodes {
+    root: NodeRef,
+    pending_removal: FxHashSet<Nibbles>,
+    /// High-water mark of `pending_removal.capacity()` recorded before deletions so hashbrown
+    /// tombstones cannot understate the allocated bucket table.
+    pending_removal_peak_cap: usize,
+    dirty: FxHashSet<Nibbles>,
+}
+
+impl DeferredTrieNodes {
+    /// Returns whether the detached trie root holds an in-memory or hashed node reference.
+    #[inline]
+    pub fn has_root(&self) -> bool {
+        self.root.is_valid()
+    }
+
+    /// Estimates the heap bytes retained by `self` (path sets, all [`Nibbles`] buffers, and
+    /// in-memory [`NodeRef::Node`] subtrees, with allocator size-class + metadata headroom),
+    /// excluding `size_of::<Self>()` (which the caller accounts for once when boxing). Stops
+    /// early and returns `None` as soon as the running total exceeds `budget`.
+    pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        #[inline]
+        fn alloc_bound(bytes: usize) -> usize {
+            if bytes == 0 {
+                0
+            } else {
+                let overhead = if bytes >= 64 * 1024 { 4096 } else { 32 };
+                bytes
+                    .max(16)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(overhead)
+            }
+        }
+        #[inline]
+        fn hash_set_table_bytes<T>(cap: usize) -> usize {
+            if cap == 0 {
+                return 0;
+            }
+            let buckets = if cap < 4 {
+                4
+            } else if cap < 8 {
+                8
+            } else {
+                cap.saturating_mul(8)
+                    .saturating_div(7)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX / 2)
+            };
+            alloc_bound(
+                buckets
+                    .saturating_mul(core::mem::size_of::<T>().saturating_add(1))
+                    .saturating_add(16)
+                    .saturating_add(core::mem::align_of::<T>()),
+            )
+        }
+
+        let pending_cap = self
+            .pending_removal_peak_cap
+            .max(self.pending_removal.capacity());
+        let mut total = hash_set_table_bytes::<Nibbles>(pending_cap)
+            .checked_add(hash_set_table_bytes::<Nibbles>(self.dirty.capacity()))?;
+        if total > budget {
+            return None;
+        }
+        for nib in &self.pending_removal {
+            total = total.checked_add(nib.heap_bytes())?;
+            if total > budget {
+                return None;
+            }
+        }
+        for nib in &self.dirty {
+            total = total.checked_add(nib.heap_bytes())?;
+            if total > budget {
+                return None;
+            }
+        }
+        let root_bytes = self
+            .root
+            .estimated_in_memory_bytes_bounded(budget - total)?;
+        total.checked_add(root_bytes)
+    }
+}
+
 /// Ethereum-compatible Merkle Patricia Trie
 pub struct Trie {
     db: Box<dyn TrieDB>,
     pub root: NodeRef,
     pending_removal: FxHashSet<Nibbles>,
+    pending_removal_peak_cap: usize,
     dirty: FxHashSet<Nibbles>,
 }
 
@@ -119,6 +209,7 @@ impl Trie {
             db,
             root: NodeRef::default(),
             pending_removal: Default::default(),
+            pending_removal_peak_cap: 0,
             dirty: Default::default(),
         }
     }
@@ -133,6 +224,7 @@ impl Trie {
                 Default::default()
             },
             pending_removal: Default::default(),
+            pending_removal_peak_cap: 0,
             dirty: Default::default(),
         }
     }
@@ -143,6 +235,29 @@ impl Trie {
     ///   become inconsistent.
     pub fn db(&self) -> &dyn TrieDB {
         self.db.as_ref()
+    }
+
+    /// Drops the backing [`TrieDB`] synchronously on the caller's thread and returns only the
+    /// owned in-memory trie structures (`root`, `pending_removal`, `dirty`) for bounded deferred
+    /// deallocation.
+    ///
+    /// Guarantees that any storage snapshot or DB view held inside `self.db` is released before
+    /// the returned values can be handed to a background drop queue.
+    pub fn into_nodes_for_drop(self) -> DeferredTrieNodes {
+        let Self {
+            db,
+            root,
+            pending_removal,
+            pending_removal_peak_cap,
+            dirty,
+        } = self;
+        drop(db);
+        DeferredTrieNodes {
+            pending_removal_peak_cap: pending_removal_peak_cap.max(pending_removal.capacity()),
+            root,
+            pending_removal,
+            dirty,
+        }
     }
 
     /// Retrieve an RLP-encoded value from the trie given its RLP-encoded path.
@@ -213,6 +328,9 @@ impl Trie {
 
         if !self.pending_removal.is_empty() {
             let nib = Nibbles::from_hex(slice.to_vec());
+            self.pending_removal_peak_cap = self
+                .pending_removal_peak_cap
+                .max(self.pending_removal.capacity());
             self.pending_removal.remove(&nib);
             if self.db.supports_flatkeyvalue() {
                 self.dirty.insert(nib);
@@ -660,6 +778,9 @@ impl Trie {
         if self.pending_removal.is_empty() {
             return;
         }
+        self.pending_removal_peak_cap = self
+            .pending_removal_peak_cap
+            .max(self.pending_removal.capacity());
         self.pending_removal.retain(|nib| {
             if nib.as_ref().first() == Some(&index) {
                 acc.push((nib.clone(), Vec::new()));
@@ -1639,12 +1760,14 @@ mod tests {
             db: Box::new(InMemoryTrieDB::new(Arc::clone(&map1))),
             root: base.root.clone(),
             pending_removal: Default::default(),
+            pending_removal_peak_cap: 0,
             dirty: Default::default(),
         };
         let mut t2 = Trie {
             db: Box::new(InMemoryTrieDB::new(Arc::clone(&map2))),
             root: base.root.clone(),
             pending_removal: Default::default(),
+            pending_removal_peak_cap: 0,
             dirty: Default::default(),
         };
 
@@ -1737,6 +1860,70 @@ mod tests {
         assert_eq!(
             reopened.get(&[0x12, 0x34, 0x56]).unwrap(),
             Some(vec![0xBB; 40])
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn into_nodes_for_drop_releases_db_synchronously() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SentinelTrieDB {
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for SentinelTrieDB {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl TrieDB for SentinelTrieDB {
+            fn get(&self, _key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(None)
+            }
+
+            fn put_batch(&self, _key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut trie = Trie::new(Box::new(SentinelTrieDB {
+            dropped: Arc::clone(&dropped),
+        }));
+        trie.insert(vec![0x01, 0x02], vec![0xAA; 40]).unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        let deferred = trie.into_nodes_for_drop();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "Trie::into_nodes_for_drop must drop the backing TrieDB inline"
+        );
+        assert!(deferred.has_root());
+        let resident = deferred
+            .estimated_bytes_bounded(usize::MAX)
+            .expect("small in-memory trie must fit unbounded estimate");
+        assert!(resident > 0);
+        assert_eq!(
+            deferred.estimated_bytes_bounded(resident - 1),
+            None,
+            "bounded resident estimator must short-circuit when tree exceeds budget"
+        );
+        drop(deferred);
+
+        // Temporary trie (`Trie::new_temp`, where `dirty` stays empty) must still report its
+        // full resident node size accurately.
+        let mut temp = Trie::new_temp();
+        for i in 0u8..32 {
+            temp.insert(vec![i, i.wrapping_mul(7)], vec![i; 64])
+                .unwrap();
+        }
+        let temp_deferred = temp.into_nodes_for_drop();
+        let temp_bytes = temp_deferred.estimated_bytes_bounded(usize::MAX).unwrap();
+        assert!(
+            temp_bytes >= 32 * 64,
+            "temp trie with empty dirty set must still charge resident nodes"
         );
     }
 }

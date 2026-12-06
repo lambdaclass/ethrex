@@ -4885,6 +4885,247 @@ impl WarmedTxs {
         }
     }
 
+    /// O(1) lower bound covering the warmed-slot array plus the committed overlay's outer hash
+    /// tables and control allocations before walking individual warmed transactions or histories.
+    pub fn fixed_table_bytes(&self) -> Option<usize> {
+        use ethrex_levm::db::alloc_size_bound;
+
+        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))]
+        let mut total = alloc_size_bound(
+            self.slots
+                .len()
+                .saturating_mul(core::mem::size_of::<WarmedSlotEntry>()),
+        );
+        #[cfg(feature = "rayon")]
+        {
+            const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
+            total = total
+                .checked_add(alloc_size_bound(
+                    ARC_HEADER_BYTES.saturating_add(core::mem::size_of::<CommittedOverlay>()),
+                ))?
+                .checked_add(alloc_size_bound(
+                    ARC_HEADER_BYTES.saturating_add(core::mem::size_of::<ReadAhead>()),
+                ))?
+                .checked_add(alloc_size_bound(
+                    self.read_ahead
+                        .upfront_positions
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .capacity()
+                        .saturating_mul(core::mem::size_of::<usize>()),
+                ))?;
+            let log = self
+                .overlay
+                .log
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            total = total
+                .checked_add(ethrex_levm::db::hash_map_table_bytes::<
+                    Address,
+                    Vec<(usize, OverlayAccount)>,
+                >(log.accounts.capacity()))?
+                .checked_add(ethrex_levm::db::hash_map_table_bytes::<
+                    (Address, H256),
+                    Vec<(usize, U256)>,
+                >(log.slots.capacity()))?
+                .checked_add(ethrex_levm::db::hash_map_table_bytes::<H256, Code>(
+                    log.codes.capacity(),
+                ))?
+                .checked_add(
+                    ethrex_levm::db::hash_map_table_bytes::<Address, Vec<usize>>(
+                        log.cleared_storage.capacity(),
+                    ),
+                )?;
+        }
+        Some(total)
+    }
+
+    /// Estimates per-entry heap bytes across warmed transaction slots and overlay history vectors,
+    /// excluding [`Self::fixed_table_bytes`], stopping early once `budget` is exceeded.
+    pub fn estimated_entries_bytes_bounded(
+        &self,
+        #[cfg_attr(not(feature = "rayon"), allow(unused_variables))] budget: usize,
+    ) -> Option<usize> {
+        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))]
+        let mut total = 0usize;
+        #[cfg(feature = "rayon")]
+        {
+            use ethrex_levm::db::{alloc_size_bound, bytes_heap_bytes, code_heap_bytes};
+
+            for entry in &self.slots {
+                let slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(tx) = &slot.tx {
+                    total = total
+                        .checked_add(alloc_size_bound(
+                            tx.account_reads
+                                .capacity()
+                                .saturating_mul(core::mem::size_of::<AccountReadCheck>()),
+                        ))?
+                        .checked_add(alloc_size_bound(
+                            tx.slot_reads
+                                .capacity()
+                                .saturating_mul(
+                                    core::mem::size_of::<(Address, Vec<(H256, U256)>)>(),
+                                ),
+                        ))?
+                        .checked_add(alloc_size_bound(
+                            tx.accounts
+                                .capacity()
+                                .saturating_mul(core::mem::size_of::<AccountWrite>()),
+                        ))?
+                        .checked_add(alloc_size_bound(
+                            tx.slots
+                                .capacity()
+                                .saturating_mul(core::mem::size_of::<SlotWrite>()),
+                        ))?
+                        .checked_add(alloc_size_bound(
+                            tx.codes
+                                .capacity()
+                                .saturating_mul(core::mem::size_of::<Code>()),
+                        ))?
+                        .checked_add(alloc_size_bound(
+                            tx.cold_checked_addresses
+                                .capacity()
+                                .saturating_mul(core::mem::size_of::<Address>()),
+                        ))?
+                        .checked_add(bytes_heap_bytes(&tx.report.output))?
+                        .checked_add(alloc_size_bound(
+                            tx.report
+                                .logs
+                                .capacity()
+                                .saturating_mul(core::mem::size_of::<ethrex_common::types::Log>()),
+                        ))?;
+                    if total > budget {
+                        return None;
+                    }
+                    for (_, slots) in &tx.slot_reads {
+                        total = total.checked_add(alloc_size_bound(
+                            slots
+                                .capacity()
+                                .saturating_mul(core::mem::size_of::<(H256, U256)>()),
+                        ))?;
+                        if total > budget {
+                            return None;
+                        }
+                    }
+                    for code in &tx.codes {
+                        total = total.checked_add(code_heap_bytes(code))?;
+                        if total > budget {
+                            return None;
+                        }
+                    }
+                    for log in &tx.report.logs {
+                        total = total
+                            .checked_add(alloc_size_bound(
+                                log.topics
+                                    .capacity()
+                                    .saturating_mul(core::mem::size_of::<H256>()),
+                            ))?
+                            .checked_add(bytes_heap_bytes(&log.data))?;
+                        if total > budget {
+                            return None;
+                        }
+                    }
+                    if let Some(frames) = &tx.report.frame_results {
+                        total = total.checked_add(alloc_size_bound(
+                            frames.capacity().saturating_mul(core::mem::size_of::<(
+                                u8,
+                                u64,
+                                Vec<ethrex_common::types::Log>,
+                            )>()),
+                        ))?;
+                        if total > budget {
+                            return None;
+                        }
+                        for (_, _, logs) in frames {
+                            total = total.checked_add(alloc_size_bound(
+                                logs.capacity().saturating_mul(core::mem::size_of::<
+                                    ethrex_common::types::Log,
+                                >()),
+                            ))?;
+                            if total > budget {
+                                return None;
+                            }
+                            for log in logs {
+                                total = total
+                                    .checked_add(alloc_size_bound(
+                                        log.topics
+                                            .capacity()
+                                            .saturating_mul(core::mem::size_of::<H256>()),
+                                    ))?
+                                    .checked_add(bytes_heap_bytes(&log.data))?;
+                                if total > budget {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let log = self
+                .overlay
+                .log
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            for history in log.accounts.values() {
+                total = total.checked_add(alloc_size_bound(
+                    history
+                        .capacity()
+                        .saturating_mul(core::mem::size_of::<(usize, OverlayAccount)>()),
+                ))?;
+                if total > budget {
+                    return None;
+                }
+            }
+            for history in log.slots.values() {
+                total = total.checked_add(alloc_size_bound(
+                    history
+                        .capacity()
+                        .saturating_mul(core::mem::size_of::<(usize, U256)>()),
+                ))?;
+                if total > budget {
+                    return None;
+                }
+            }
+            for code in log.codes.values() {
+                total = total.checked_add(code_heap_bytes(code))?;
+                if total > budget {
+                    return None;
+                }
+            }
+            for clears in log.cleared_storage.values() {
+                total = total.checked_add(alloc_size_bound(
+                    clears
+                        .capacity()
+                        .saturating_mul(core::mem::size_of::<usize>()),
+                ))?;
+                if total > budget {
+                    return None;
+                }
+            }
+        }
+        Some(total)
+    }
+
+    /// Estimates heap bytes retained by unconsumed warmed slots and the intra-block committed
+    /// overlay (excluding `size_of::<Self>()`, which the enclosing drop queue charges once),
+    /// stopping early and returning `None` as soon as the running total exceeds `budget`.
+    pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let fixed = self.fixed_table_bytes()?;
+        if fixed > budget {
+            return None;
+        }
+        let entries = self.estimated_entries_bytes_bounded(budget.checked_sub(fixed)?)?;
+        fixed.checked_add(entries)
+    }
+
+    /// Estimates heap bytes retained by unconsumed warmed slots and the intra-block committed
+    /// overlay (excluding `size_of::<Self>()`, which the enclosing drop queue charges once).
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes_bounded(usize::MAX)
+            .unwrap_or(usize::MAX)
+    }
+
     #[cfg(feature = "rayon")]
     pub fn set_parent_store(&self, store: &Arc<dyn Database>) {
         let _ = self

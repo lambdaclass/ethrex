@@ -195,6 +195,78 @@ pub enum NodeRef {
 }
 
 impl NodeRef {
+    /// Estimates the heap bytes retained by in-memory [`NodeRef::Node`] subtrees reachable from
+    /// `self`, stopping early and returning `None` as soon as the running total exceeds `budget`.
+    ///
+    /// Never performs database reads (`NodeRef::Hash` contributes 0 bytes) and uses an explicit
+    /// iterative stack so deep tries cannot overflow the call stack.
+    pub fn estimated_in_memory_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let NodeRef::Node(root, _) = self else {
+            return Some(0);
+        };
+        const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
+        #[inline]
+        fn alloc_bound(bytes: usize) -> usize {
+            if bytes == 0 {
+                0
+            } else {
+                let overhead = if bytes >= 64 * 1024 { 4096 } else { 32 };
+                bytes
+                    .max(16)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(overhead)
+            }
+        }
+        let arc_node_bytes =
+            alloc_bound(ARC_HEADER_BYTES.saturating_add(core::mem::size_of::<Node>()));
+        if arc_node_bytes > budget {
+            return None;
+        }
+        let box_branch_bytes = alloc_bound(core::mem::size_of::<BranchNode>());
+        let mut total = 0usize;
+        let mut stack: Vec<&Node> = Vec::with_capacity(64);
+        stack.push(root.as_ref());
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Branch(branch) => {
+                    let node_bytes = arc_node_bytes
+                        .checked_add(box_branch_bytes)?
+                        .checked_add(alloc_bound(branch.value.capacity()))?;
+                    total = total.checked_add(node_bytes)?;
+                    if total > budget {
+                        return None;
+                    }
+                    for child in &branch.choices {
+                        if let NodeRef::Node(child_node, _) = child {
+                            stack.push(child_node.as_ref());
+                        }
+                    }
+                }
+                Node::Extension(ext) => {
+                    let node_bytes = arc_node_bytes.checked_add(ext.prefix.heap_bytes())?;
+                    total = total.checked_add(node_bytes)?;
+                    if total > budget {
+                        return None;
+                    }
+                    if let NodeRef::Node(child_node, _) = &ext.child {
+                        stack.push(child_node.as_ref());
+                    }
+                }
+                Node::Leaf(leaf) => {
+                    let node_bytes = arc_node_bytes
+                        .checked_add(leaf.partial.heap_bytes())?
+                        .checked_add(alloc_bound(leaf.value.capacity()))?;
+                    total = total.checked_add(node_bytes)?;
+                    if total > budget {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(total)
+    }
+
     /// Gets a shared reference to the inner node.
     /// Requires that the trie is in a consistent state, ie that all leaves being pointed are in the database.
     /// Outside of snapsync this should always be the case.

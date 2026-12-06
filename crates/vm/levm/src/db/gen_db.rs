@@ -345,9 +345,210 @@ pub struct GeneralizedDatabase {
     /// Simulation-only precompile relocations (`movePrecompileToAddress`).
     /// `None` on every consensus path, where dispatch is unchanged.
     pub precompile_moves: Option<Arc<PrecompileMoves>>,
+    /// High-water marks of capacities recorded before `.remove()` calls on tables that delete
+    /// entries, so hashbrown tombstones never understate allocated bucket tables on drop.
+    current_accounts_peak_cap: usize,
+    codes_peak_cap: usize,
+    parent_storage_meta_peak_cap: usize,
+}
+
+/// Owned pure-memory caches extracted from a [`GeneralizedDatabase`] for deferred deallocation.
+///
+/// Holds no [`Database`] (`Arc<dyn Database>` or `Weak<dyn Database>`) handles, and retains only
+/// the collections whose heap allocations are accounted for in [`Self::estimated_bytes`], so
+/// callers can safely offload its drop to a bounded background drop queue without keeping RocksDB
+/// snapshots alive or bypassing byte-budget accounting.
+#[must_use]
+pub struct DeferredDatabaseCaches {
+    current_accounts_state: CacheDB,
+    initial_accounts_state: CacheDB,
+    dirty_accounts: Vec<Address>,
+    dirty_storage: Vec<(Address, H256)>,
+    shared_base: Option<Arc<CacheDB>>,
+    codes: SeededHashMap<H256, Code>,
+    bal_seeded_code_hashes: SeededHashSet<H256>,
+    code_metadata: SeededHashMap<H256, CodeMetadata>,
+    accessed_accounts: Option<SeededHashSet<Address>>,
+    parent_storage_meta: SeededHashMap<Address, super::StorageRootHint>,
+    current_accounts_peak_cap: usize,
+    codes_peak_cap: usize,
+    parent_storage_meta_peak_cap: usize,
+}
+
+impl DeferredDatabaseCaches {
+    /// O(1) lower bound covering all outer backing arrays and hash tables before walking
+    /// per-account storage maps or cached bytecodes.
+    pub fn fixed_table_bytes(&self) -> Option<usize> {
+        const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
+        let mut total = super::alloc_size_bound(
+            self.dirty_accounts
+                .capacity()
+                .saturating_mul(core::mem::size_of::<Address>()),
+        )
+        .checked_add(super::alloc_size_bound(
+            self.dirty_storage
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(Address, H256)>()),
+        ))?
+        .checked_add(super::hash_map_table_bytes::<H256, Code>(
+            self.codes_peak_cap.max(self.codes.capacity()),
+        ))?
+        .checked_add(super::hash_map_table_bytes::<H256, ()>(
+            self.bal_seeded_code_hashes.capacity(),
+        ))?
+        .checked_add(super::hash_map_table_bytes::<H256, CodeMetadata>(
+            self.code_metadata.capacity(),
+        ))?
+        .checked_add(self.accessed_accounts.as_ref().map_or(0, |s| {
+            super::hash_map_table_bytes::<Address, ()>(s.capacity())
+        }))?
+        .checked_add(
+            super::hash_map_table_bytes::<Address, super::StorageRootHint>(
+                self.parent_storage_meta_peak_cap
+                    .max(self.parent_storage_meta.capacity()),
+            ),
+        )?
+        .checked_add(super::hash_map_table_bytes::<Address, LevmAccount>(
+            self.current_accounts_peak_cap
+                .max(self.current_accounts_state.capacity()),
+        ))?
+        .checked_add(super::hash_map_table_bytes::<Address, LevmAccount>(
+            self.initial_accounts_state.capacity(),
+        ))?;
+        if let Some(base) = self.shared_base.as_deref() {
+            total = total
+                .checked_add(super::alloc_size_bound(
+                    ARC_HEADER_BYTES.saturating_add(core::mem::size_of::<CacheDB>()),
+                ))?
+                .checked_add(super::hash_map_table_bytes::<Address, LevmAccount>(
+                    base.capacity(),
+                ))?;
+        }
+        Some(total)
+    }
+
+    /// Estimates per-entry heap bytes (per-account storage maps and cached bytecodes), excluding
+    /// [`Self::fixed_table_bytes`], stopping early and returning `None` once `budget` is exceeded.
+    pub fn estimated_entries_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let mut total = cache_db_entries_bytes_bounded(&self.current_accounts_state, budget)?;
+        let init_bytes = cache_db_entries_bytes_bounded(
+            &self.initial_accounts_state,
+            budget.checked_sub(total)?,
+        )?;
+        total = total.checked_add(init_bytes)?;
+        if let Some(base) = self.shared_base.as_deref() {
+            let base_bytes = cache_db_entries_bytes_bounded(base, budget.checked_sub(total)?)?;
+            total = total.checked_add(base_bytes)?;
+        }
+        for code in self.codes.values() {
+            total = total.checked_add(super::code_heap_bytes(code))?;
+            if total > budget {
+                return None;
+            }
+        }
+        Some(total)
+    }
+
+    /// Estimates heap bytes retained by these extracted VM caches (excluding `size_of::<Self>()`,
+    /// which the enclosing drop queue charges once), stopping early and returning `None` as soon
+    /// as the running total exceeds `budget`.
+    pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let fixed = self.fixed_table_bytes()?;
+        if fixed > budget {
+            return None;
+        }
+        let entries = self.estimated_entries_bytes_bounded(budget.checked_sub(fixed)?)?;
+        fixed.checked_add(entries)
+    }
+
+    /// Estimates heap bytes retained by these extracted VM caches (excluding `size_of::<Self>()`,
+    /// which the enclosing drop queue charges once), computed on demand so inline fallbacks pay
+    /// zero sizing overhead.
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes_bounded(usize::MAX)
+            .unwrap_or(usize::MAX)
+    }
+}
+
+const _: fn() = || {
+    fn assert_send_static<T: Send + 'static>() {}
+    assert_send_static::<DeferredDatabaseCaches>();
+};
+
+fn cache_db_entries_bytes_bounded(db: &CacheDB, budget: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for account in db.values() {
+        total = total.checked_add(super::hash_map_table_bytes::<H256, U256>(
+            account.storage.capacity(),
+        ))?;
+        if total > budget {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 impl GeneralizedDatabase {
+    /// Drops the backing [`Database`] handles (`store` and `parent_storage_meta_store`) and
+    /// transient per-tx/recorder fields synchronously on the caller's thread, returning only
+    /// the owned in-memory caches for bounded deferred deallocation.
+    pub fn into_caches_for_drop(self) -> DeferredDatabaseCaches {
+        let Self {
+            store,
+            current_accounts_state,
+            initial_accounts_state,
+            dirty_accounts,
+            dirty_storage,
+            dirty_storage_overflowed: _,
+            track_dirty_storage: _,
+            shared_base,
+            codes,
+            bal_seeded_code_hashes,
+            code_metadata,
+            tx_backup,
+            bal_recorder,
+            skip_initial_tracking: _,
+            accessed_accounts,
+            tx_reads,
+            reads_paused: _,
+            tx_touched,
+            lazy_bal,
+            parent_storage_meta,
+            parent_storage_meta_store,
+            precompile_moves,
+            current_accounts_peak_cap,
+            codes_peak_cap,
+            parent_storage_meta_peak_cap,
+        } = self;
+        // Release all database / snapshot references and transient fields synchronously on this
+        // thread (normally `None` at block end; dropping inline on error paths ensures zero
+        // uncharged heap allocations enter the background drop queue).
+        drop(store);
+        drop(parent_storage_meta_store);
+        drop(tx_backup);
+        drop(bal_recorder);
+        drop(tx_reads);
+        drop(tx_touched);
+        drop(lazy_bal);
+        drop(precompile_moves);
+
+        DeferredDatabaseCaches {
+            current_accounts_state,
+            initial_accounts_state,
+            dirty_accounts,
+            dirty_storage,
+            shared_base,
+            codes,
+            bal_seeded_code_hashes,
+            code_metadata,
+            accessed_accounts,
+            parent_storage_meta,
+            current_accounts_peak_cap,
+            codes_peak_cap,
+            parent_storage_meta_peak_cap,
+        }
+    }
+
     pub fn new(store: Arc<dyn Database>) -> Self {
         Self {
             store,
@@ -372,6 +573,9 @@ impl GeneralizedDatabase {
             parent_storage_meta: Default::default(),
             parent_storage_meta_store: None,
             precompile_moves: None,
+            current_accounts_peak_cap: 0,
+            codes_peak_cap: 0,
+            parent_storage_meta_peak_cap: 0,
         }
     }
 
@@ -413,6 +617,9 @@ impl GeneralizedDatabase {
             parent_storage_meta: Default::default(),
             parent_storage_meta_store: None,
             precompile_moves: None,
+            current_accounts_peak_cap: 0,
+            codes_peak_cap: 0,
+            parent_storage_meta_peak_cap: 0,
         }
     }
 
@@ -487,6 +694,9 @@ impl GeneralizedDatabase {
             parent_storage_meta: Default::default(),
             parent_storage_meta_store: None,
             precompile_moves: None,
+            current_accounts_peak_cap: 0,
+            codes_peak_cap: 0,
+            parent_storage_meta_peak_cap: 0,
         }
     }
 
@@ -666,6 +876,9 @@ impl GeneralizedDatabase {
                 self.parent_storage_meta.insert(address, hint);
             }
             None => {
+                self.parent_storage_meta_peak_cap = self
+                    .parent_storage_meta_peak_cap
+                    .max(self.parent_storage_meta.capacity());
                 self.parent_storage_meta.remove(&address);
             }
         }
@@ -826,6 +1039,7 @@ impl GeneralizedDatabase {
     #[inline]
     pub(crate) fn evict_reverted_code(&mut self, code_hash: &H256) {
         if !self.bal_seeded_code_hashes.contains(code_hash) {
+            self.codes_peak_cap = self.codes_peak_cap.max(self.codes.capacity());
             self.codes.remove(code_hash);
         }
     }
@@ -1397,12 +1611,18 @@ impl GeneralizedDatabase {
                     }
                     new_state_account.status = AccountStatus::Unmodified;
                 } else {
+                    self.current_accounts_peak_cap = self
+                        .current_accounts_peak_cap
+                        .max(self.current_accounts_state.capacity());
                     self.current_accounts_state.remove(&address);
                 }
                 continue;
             }
 
             if currently_destroyed || baseline_destroyed || removed {
+                self.current_accounts_peak_cap = self
+                    .current_accounts_peak_cap
+                    .max(self.current_accounts_state.capacity());
                 if let Some(new_state_account) = self.current_accounts_state.remove(&address) {
                     match self.initial_accounts_state.get_mut(&address) {
                         Some(initial_account)
@@ -1878,5 +2098,83 @@ mod tx_reads_tests {
             updates2[0].added_storage.get(&write_key),
             Some(&U256::from(5))
         );
+    }
+
+    #[test]
+    fn into_caches_for_drop_releases_store_synchronously() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SentinelStore {
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for SentinelStore {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Database for SentinelStore {
+            fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::from(7))
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+            fn get_account_state_with_root_hint(
+                &self,
+                address: Address,
+            ) -> Result<(AccountState, Option<crate::db::StorageRootHint>), DatabaseError>
+            {
+                Ok((
+                    self.get_account_state(address)?,
+                    Some((H256::repeat_byte(0x11), Some(H256::repeat_byte(0x22)))),
+                ))
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let store: Arc<dyn Database> = Arc::new(SentinelStore {
+            dropped: Arc::clone(&dropped),
+        });
+        let mut db = GeneralizedDatabase::new(Arc::clone(&store));
+        // Populate both account/storage maps and `parent_storage_meta_store` Weak handle.
+        let _ = db.get_account(holder()).unwrap();
+        let _ = db
+            .storage_value(holder(), H256::from_low_u64_be(1))
+            .unwrap();
+        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::weak_count(&store), 1);
+
+        let deferred = db.into_caches_for_drop();
+        // Keep `store` alive long enough to observe both strong and weak counts drop to 1 / 0
+        // (Arc::weak_count reports 0 once strong_count reaches 0 even if Weak handles remained).
+        assert_eq!(Arc::strong_count(&store), 1);
+        assert_eq!(Arc::weak_count(&store), 0);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        drop(store);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "backing store must drop while DeferredDatabaseCaches is still alive"
+        );
+        assert!(deferred.estimated_bytes() > 0);
+        drop(deferred);
     }
 }

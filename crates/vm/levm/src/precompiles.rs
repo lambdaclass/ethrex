@@ -448,6 +448,76 @@ impl PrecompileCache {
         }
     }
 
+    /// O(1) lower bound covering the outer shard hash tables before walking cached entries.
+    pub fn fixed_table_bytes(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for shard_lock in &self.shards {
+            let shard = shard_lock
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            total = total.checked_add(crate::db::hash_map_table_bytes::<
+                (Address, Fork),
+                SeededHashMap<Bytes, (Bytes, u64)>,
+            >(shard.capacity()))?;
+        }
+        Some(total)
+    }
+
+    /// Estimates per-entry heap bytes (inner maps plus copied calldata/output buffers), excluding
+    /// [`Self::fixed_table_bytes`], stopping early and returning `None` once `budget` is exceeded.
+    pub fn estimated_entries_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let mut total = 0usize;
+        for shard_lock in &self.shards {
+            let shard = shard_lock
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for inner in shard.values() {
+                total = total.checked_add(
+                    crate::db::hash_map_table_bytes::<Bytes, (Bytes, u64)>(inner.capacity()),
+                )?;
+                if total > budget {
+                    return None;
+                }
+                for (calldata, (output, _)) in inner {
+                    total = total
+                        .checked_add(crate::db::bytes_heap_bytes(calldata))?
+                        .checked_add(crate::db::bytes_heap_bytes(output))?;
+                    if total > budget {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(total)
+    }
+
+    /// O(1) lower bound on [`Self::estimated_entries_bytes_bounded`], derived from the atomic
+    /// `used_bytes` counter maintained on insert (`calldata.len() + output.len() + entry slot`,
+    /// which never exceeds the inner table plus allocator-rounded buffer bytes).
+    pub fn min_entries_bytes(&self) -> usize {
+        self.used_bytes.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Estimates heap bytes retained by this cache (excluding `size_of::<Self>()`, which the
+    /// enclosing owner charges once), stopping early and returning `None` as soon as the running
+    /// total exceeds `budget`.
+    pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let fixed = self.fixed_table_bytes()?;
+        if fixed.checked_add(self.min_entries_bytes())? > budget {
+            return None;
+        }
+        let entries = self.estimated_entries_bytes_bounded(budget.checked_sub(fixed)?)?;
+        fixed.checked_add(entries)
+    }
+
+    /// Estimates heap bytes retained by this cache (excluding `size_of::<Self>()`, which the
+    /// enclosing owner charges once), including both outer and inner allocator-rounded hash
+    /// tables plus copied calldata/output buffers.
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes_bounded(usize::MAX)
+            .unwrap_or(usize::MAX)
+    }
+
     #[inline]
     fn shard_index(address: &Address) -> usize {
         (usize::from(address.0[18]) ^ usize::from(address.0[19])) & (PRECOMPILE_CACHE_SHARDS - 1)
