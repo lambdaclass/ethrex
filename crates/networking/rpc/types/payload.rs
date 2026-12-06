@@ -108,6 +108,7 @@ impl EncodedTransaction {
     /// Transactions can be encoded in the following formats:
     /// A) `TransactionType || Transaction` (Where Transaction type is an 8-bit number between 0 and 0x7f, and Transaction is an rlp encoded transaction of type TransactionType)
     /// B) `LegacyTransaction` (An rlp encoded LegacyTransaction)
+    #[cfg(test)]
     fn decode(&self) -> Result<Transaction, RLPDecodeError> {
         Transaction::decode_canonical(self.0.as_ref())
     }
@@ -175,17 +176,9 @@ fn hash_decoded_transaction_leaf(
     );
     if use_raw_canonical {
         debug_assert_eq!(tx.encode_canonical_to_vec().as_slice(), raw);
-        if let Some(tx_hash) = tx.seed_hash_from_canonical(raw, crypto) {
-            tx.seed_sender_from_global_cache(tx_hash);
-        }
         trie.leaf_hash_into(index, raw, leaf_buf, crypto)
     } else {
-        tx.with_canonical_bytes(|canonical| {
-            if let Some(tx_hash) = tx.seed_hash_from_canonical(canonical, crypto) {
-                tx.seed_sender_from_global_cache(tx_hash);
-            }
-            trie.leaf_hash_into(index, canonical, leaf_buf, crypto)
-        })
+        tx.with_canonical_bytes(|canonical| trie.leaf_hash_into(index, canonical, leaf_buf, crypto))
     }
 }
 
@@ -208,7 +201,7 @@ fn decode_transactions_with_root(
             let mut leaf_hashes = Vec::with_capacity(encoded_transactions.len());
             let mut leaf_buf = Vec::with_capacity(1024);
             for (index, encoded_tx) in encoded_transactions.iter().enumerate() {
-                let tx = encoded_tx.decode()?;
+                let tx = Transaction::decode_canonical_seeded(encoded_tx.0.as_ref(), crypto)?;
                 let leaf_hash = hash_decoded_transaction_leaf(
                     index,
                     encoded_tx.0.as_ref(),
@@ -232,7 +225,7 @@ fn decode_transactions_with_root(
             .map_init(
                 || Vec::with_capacity(2048),
                 |leaf_buf, (index, encoded_tx)| {
-                    let tx = encoded_tx.decode()?;
+                    let tx = Transaction::decode_canonical_seeded(encoded_tx.0.as_ref(), crypto)?;
                     let leaf_hash = hash_decoded_transaction_leaf(
                         index,
                         encoded_tx.0.as_ref(),
@@ -489,7 +482,7 @@ pub(crate) fn decode_hex_transactions_with_root(
                     // takes precedence over BadRlp (matching serde-before-RLP order).
                     continue;
                 }
-                match Transaction::decode_canonical(hex_buf.as_slice()) {
+                match Transaction::decode_canonical_seeded(hex_buf.as_slice(), crypto) {
                     Ok(tx) => {
                         let leaf_hash = hash_decoded_transaction_leaf(
                             index,
@@ -524,7 +517,7 @@ pub(crate) fn decode_hex_transactions_with_root(
                 |(hex_buf, leaf_buf), (index, tx_hex)| {
                     serde_utils::decode_hex_into(tx_hex.as_ref(), hex_buf)
                         .map_err(|_| TxDecodeError::BadHex)?;
-                    let tx = Transaction::decode_canonical(hex_buf.as_slice())
+                    let tx = Transaction::decode_canonical_seeded(hex_buf.as_slice(), crypto)
                         .map_err(TxDecodeError::BadRlp)?;
                     let leaf_hash = hash_decoded_transaction_leaf(
                         index,

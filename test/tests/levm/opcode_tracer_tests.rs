@@ -63,6 +63,7 @@ fn make_tx(contract: Address, sender: Address, gas_limit: u64) -> Transaction {
             cell
         },
         cached_canonical: OnceCell::new(),
+        verified_digest: Default::default(),
     })
 }
 

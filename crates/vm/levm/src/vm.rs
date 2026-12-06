@@ -751,6 +751,10 @@ pub struct VM<'a> {
     /// Always `None` during canonical execution (zero overhead); set by speculative warmers so
     /// CPU-heavy transactions abort immediately once canonical execution finishes.
     pub cancel_check: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Whether this VM invocation is a speculative warming/prewarming run rather than canonical
+    /// demand execution (keeps EIP-7702 authority cache insertions in the bounded probationary
+    /// tier so speculative runs cannot evict demand-verified authorities).
+    pub speculative: bool,
 
     /// Whether the top-level call-frame backup must be PRESERVED (deep-cloned) on the
     /// revert / invalid-tx paths because a `BackupHook` will read it in `finalize_execution`
@@ -1265,6 +1269,7 @@ impl<'a> VM<'a> {
             initcode_pool: Vec::new(),
             vm_type,
             cancel_check: None,
+            speculative: false,
             preserve_top_level_backup,
             state_gas_used: 0,
             state_gas_reservoir: 0,
@@ -4562,6 +4567,7 @@ impl<'a> VM<'a> {
             validation_observer: ValidationObserver::disabled(),
             frame_tx_context: None,
             cancel_check: None,
+            speculative: false,
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),

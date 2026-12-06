@@ -1301,10 +1301,51 @@ fn point_read_keys_pinned_with<'k>(
     }
 }
 
+/// Like [`point_read_keys_pinned_with`], polling `should_stop` before each point read and
+/// returning `false` if stopped early.
+fn point_read_keys_pinned_until<'k>(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    keys: impl ExactSizeIterator<Item = &'k [u8]>,
+    read_opts: &ReadOptions,
+    snapshot_for_point_reads: bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
+    mut on_result: impl FnMut(usize, Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error>),
+) -> bool {
+    if snapshot_for_point_reads && keys.len() > 1 {
+        let snapshot = db.snapshot();
+        let mut snapshot_opts = ReadOptions::default();
+        snapshot_opts.set_snapshot(&snapshot);
+        for (idx, key) in keys.enumerate() {
+            if should_stop() {
+                return false;
+            }
+            #[cfg(test)]
+            if idx == 1 {
+                batched_reads::run_between_point_reads_hook();
+            }
+            on_result(idx, db.get_pinned_cf_opt(cf, key, &snapshot_opts));
+        }
+    } else {
+        for (idx, key) in keys.enumerate() {
+            if should_stop() {
+                return false;
+            }
+            #[cfg(test)]
+            if idx == 1 {
+                batched_reads::run_between_point_reads_hook();
+            }
+            on_result(idx, db.get_pinned_cf_opt(cf, key, read_opts));
+        }
+    }
+    !should_stop()
+}
+
 /// Shared implementation for `StorageReadView::warm_multi_get` on both live and snapshot views.
 ///
 /// Always uses pinned reads on the speculative lane (or a single pinned point read for
-/// `KeyOrder::SingleDistinct`), avoiding `Vec<u8>` value copies and duplicate clones.
+/// `KeyOrder::SingleDistinct`), avoiding `Vec<u8>` value copies and duplicate clones, and polls
+/// `should_stop` before starting and between point reads in fallback mode.
 fn warm_multi_get_impl(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
@@ -1312,72 +1353,102 @@ fn warm_multi_get_impl(
     batched_read_opts: &ReadOptions,
     point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
-) -> usize {
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> (usize, bool) {
+    if should_stop() {
+        return (0, false);
+    }
     match classify_key_order(keys) {
-        KeyOrder::SingleDistinct => {
-            if matches!(
-                db.get_pinned_cf_opt(cf, keys[0], point_read_opts),
-                Ok(Some(_))
-            ) {
-                keys.len()
-            } else {
-                0
-            }
-        }
+        KeyOrder::SingleDistinct => match db.get_pinned_cf_opt(cf, keys[0], point_read_opts) {
+            Ok(Some(_)) => (keys.len(), true),
+            Ok(None) => (0, true),
+            Err(_) => (0, false),
+        },
         KeyOrder::SortedUnique => run_batched_read(
             keys.len(),
             ReadLane::Speculative,
             || {
-                db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
-                    .into_iter()
-                    .filter(|res| matches!(res, Ok(Some(_))))
-                    .count()
+                if should_stop() {
+                    return (0, false);
+                }
+                let mut hits = 0usize;
+                let mut all_ok = true;
+                for res in
+                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
+                {
+                    match res {
+                        Ok(Some(_)) => hits += 1,
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
+                    }
+                }
+                (hits, all_ok)
             },
             || {
                 let mut hits = 0usize;
-                point_read_keys_pinned_with(
+                let mut all_ok = true;
+                let finished = point_read_keys_pinned_until(
                     db,
                     cf,
                     keys.iter().copied(),
                     point_read_opts,
                     snapshot_for_point_reads,
-                    |_, res| {
-                        if matches!(res, Ok(Some(_))) {
-                            hits += 1;
-                        }
+                    should_stop,
+                    |_, res| match res {
+                        Ok(Some(_)) => hits += 1,
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
                     },
                 );
-                hits
+                (hits, all_ok && finished)
             },
         ),
         KeyOrder::NeedsSortOrDedup => run_batched_read(
             keys.len(),
             ReadLane::Speculative,
             || {
+                if should_stop() {
+                    return (0, false);
+                }
                 let sorted = SortedBatchKeys::from_keys(keys);
-                db.batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, batched_read_opts)
+                let mut hits = 0usize;
+                let mut all_ok = true;
+                for (u_idx, res) in db
+                    .batched_multi_get_cf_opt(
+                        cf,
+                        sorted.unique_keys_iter(),
+                        true,
+                        batched_read_opts,
+                    )
                     .into_iter()
                     .enumerate()
-                    .filter(|(_, res)| matches!(res, Ok(Some(_))))
-                    .map(|(u_idx, _)| sorted.multiplicity(u_idx))
-                    .sum()
+                {
+                    match res {
+                        Ok(Some(_)) => hits += sorted.multiplicity(u_idx),
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
+                    }
+                }
+                (hits, all_ok)
             },
             || {
                 let sorted = SortedBatchKeys::from_keys(keys);
                 let mut hits = 0usize;
-                point_read_keys_pinned_with(
+                let mut all_ok = true;
+                let finished = point_read_keys_pinned_until(
                     db,
                     cf,
                     sorted.unique_keys_iter(),
                     point_read_opts,
                     snapshot_for_point_reads,
-                    |u_idx, res| {
-                        if matches!(res, Ok(Some(_))) {
-                            hits += sorted.multiplicity(u_idx);
-                        }
+                    should_stop,
+                    |u_idx, res| match res {
+                        Ok(Some(_)) => hits += sorted.multiplicity(u_idx),
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
                     },
                 );
-                hits
+                (hits, all_ok && finished)
             },
         ),
     }
@@ -2080,6 +2151,10 @@ impl StorageBackend for RocksDBBackend {
         Ok(Arc::clone(&self.read_view))
     }
 
+    fn has_read_cache(&self) -> bool {
+        true
+    }
+
     fn db_stats(&self) -> Option<crate::api::RocksDbStats> {
         use crate::api::{CfStats, RocksDbStats, tables::TABLES};
 
@@ -2296,12 +2371,17 @@ impl StorageReadView for RocksDBReadTx {
         }
     }
 
-    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> (usize, bool) {
         if keys.is_empty() {
-            return 0;
+            return (0, !should_stop());
         }
         let Some(cf) = self.db.cf_handle_fast(table) else {
-            return 0;
+            return (0, false);
         };
         warm_multi_get_impl(
             &self.db,
@@ -2310,7 +2390,16 @@ impl StorageReadView for RocksDBReadTx {
             &WARM_READ_OPTS,
             &DEFAULT_READ_OPTS,
             true,
+            should_stop,
         )
+    }
+
+    fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
+        self.warm_multi_get_until(table, keys, &|| false)
+    }
+
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        self.warm_multi_get_checked(table, keys).0
     }
 
     fn multi_get(
@@ -2650,12 +2739,17 @@ impl StorageReadView for RocksDBSnapshotReadTx {
         }
     }
 
-    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> (usize, bool) {
         if keys.is_empty() {
-            return 0;
+            return (0, !should_stop());
         }
         let Ok(cf) = self.cf(table) else {
-            return 0;
+            return (0, false);
         };
         warm_multi_get_impl(
             self.db_ref(),
@@ -2664,7 +2758,16 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             &self.read_opts,
             &self.read_opts,
             false,
+            should_stop,
         )
+    }
+
+    fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
+        self.warm_multi_get_until(table, keys, &|| false)
+    }
+
+    fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+        self.warm_multi_get_checked(table, keys).0
     }
 
     fn multi_get(

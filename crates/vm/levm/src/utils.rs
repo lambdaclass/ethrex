@@ -213,9 +213,221 @@ pub fn get_authorized_address_from_code(code: &[u8]) -> Result<Address, VMError>
     }
 }
 
+#[cfg(not(target_os = "zkvm"))]
+mod eip7702_auth_cache {
+    use ethrex_common::seeded_hash::SeededHashMap;
+    use ethrex_common::{Address, U256};
+    use std::collections::VecDeque;
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::{LazyLock, Mutex, OnceLock};
+
+    const SHARDS: usize = 16;
+    /// Demand-verified positive recovery tier per shard (16 * 192 = 3,072 entries) using
+    /// second-chance hit promotion so hot authorities resist eviction.
+    const PROTECTED_PER_SHARD: usize = 192;
+    /// Bounded admission tier per shard (16 * 64 = 1,024 entries) for speculative prewarm and
+    /// negative (`None`) recoveries so neither can evict demand-verified successes.
+    const PROBATIONARY_PER_SHARD: usize = 64;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) struct AuthCacheKey {
+        pub(super) chain_id: U256,
+        pub(super) address: Address,
+        pub(super) nonce: u64,
+        pub(super) y_parity: u8,
+        pub(super) r_signature: U256,
+        pub(super) s_signature: U256,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ProtectedEntry {
+        address: Address,
+        visited: bool,
+    }
+
+    #[derive(Default)]
+    struct Shard {
+        protected: SeededHashMap<AuthCacheKey, ProtectedEntry>,
+        protected_order: VecDeque<AuthCacheKey>,
+        probationary: SeededHashMap<AuthCacheKey, Option<Address>>,
+        probationary_order: VecDeque<AuthCacheKey>,
+    }
+
+    impl Shard {
+        fn insert_protected(&mut self, key: AuthCacheKey, address: Address) {
+            if let Some(entry) = self.protected.get_mut(&key) {
+                entry.visited = true;
+                return;
+            }
+            if self.protected.len() >= PROTECTED_PER_SHARD {
+                // Second-chance clock eviction: demote visited entries once, evict first unvisited.
+                while let Some(candidate) = self.protected_order.pop_front() {
+                    let Some(entry) = self.protected.get_mut(&candidate) else {
+                        continue;
+                    };
+                    if entry.visited {
+                        entry.visited = false;
+                        self.protected_order.push_back(candidate);
+                    } else {
+                        self.protected.remove(&candidate);
+                        break;
+                    }
+                }
+            }
+            self.protected.insert(
+                key,
+                ProtectedEntry {
+                    address,
+                    visited: false,
+                },
+            );
+            self.protected_order.push_back(key);
+        }
+
+        fn remove_probationary(&mut self, key: &AuthCacheKey) -> Option<Option<Address>> {
+            let removed = self.probationary.remove(key)?;
+            // `probationary_order` is strictly bounded by `PROBATIONARY_PER_SHARD` (64), so
+            // unlinking on every removal keeps `probationary_order.len() == probationary.len()`.
+            if let Some(pos) = self.probationary_order.iter().position(|k| k == key) {
+                self.probationary_order.remove(pos);
+            }
+            Some(removed)
+        }
+
+        fn insert_probationary(&mut self, key: AuthCacheKey, value: Option<Address>) {
+            if self.protected.contains_key(&key) || self.probationary.contains_key(&key) {
+                return;
+            }
+            if self.probationary.len() >= PROBATIONARY_PER_SHARD {
+                while let Some(evicted) = self.probationary_order.pop_front() {
+                    if self.probationary.remove(&evicted).is_some() {
+                        break;
+                    }
+                }
+            }
+            self.probationary.insert(key, value);
+            self.probationary_order.push_back(key);
+        }
+    }
+
+    static SHARD_HASHER: OnceLock<RandomState> = OnceLock::new();
+    static CACHE: LazyLock<[Mutex<Shard>; SHARDS]> =
+        LazyLock::new(|| std::array::from_fn(|_| Mutex::new(Shard::default())));
+
+    #[inline]
+    fn shard_for(key: &AuthCacheKey) -> Option<&'static Mutex<Shard>> {
+        let hash = SHARD_HASHER.get_or_init(RandomState::new).hash_one(key);
+        let idx = usize::try_from(hash & 0x0f).ok()?;
+        CACHE.get(idx)
+    }
+
+    /// Read-only cache probe (used by speculative helpers so probes never alter eviction order).
+    pub(super) fn peek(key: &AuthCacheKey) -> Option<Option<Address>> {
+        let shard = shard_for(key)?;
+        let guard = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.protected.get(key) {
+            return Some(Some(entry.address));
+        }
+        guard.probationary.get(key).copied()
+    }
+
+    /// Demand lookup: marks protected hits as visited and promotes probationary positive hits into
+    /// the protected tier (unlinking the probationary deque entry immediately).
+    pub(super) fn get_demand(key: &AuthCacheKey) -> Option<Option<Address>> {
+        let shard = shard_for(key)?;
+        let mut guard = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.protected.get_mut(key) {
+            entry.visited = true;
+            return Some(Some(entry.address));
+        }
+        let hit = guard.probationary.get(key).copied()?;
+        if let Some(addr) = hit {
+            let _ = guard.remove_probationary(key);
+            guard.insert_protected(*key, addr);
+        }
+        Some(hit)
+    }
+
+    pub(super) fn insert(key: AuthCacheKey, value: Option<Address>, speculative: bool) {
+        let Some(shard) = shard_for(&key) else {
+            return;
+        };
+        let mut guard = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (speculative, value) {
+            (false, Some(addr)) => {
+                let _ = guard.remove_probationary(&key);
+                guard.insert_protected(key, addr);
+            }
+            _ => {
+                guard.insert_probationary(key, value);
+            }
+        }
+    }
+}
+
+/// Checks whether `auth_tuple` already has a known recovery result without performing ECDSA
+/// recovery: returns `Some(None)` for tuples failing the EIP-7702 signature range checks,
+/// `Some(cached)` on a process-level cache hit, and `None` when recovery has not run yet.
+pub fn eip7702_cached_authority(auth_tuple: &AuthorizationTuple) -> Option<Option<Address>> {
+    if auth_tuple.s_signature > *SECP256K1_ORDER_OVER2 || U256::zero() >= auth_tuple.s_signature {
+        return Some(None);
+    }
+    if auth_tuple.r_signature > *SECP256K1_ORDER || U256::zero() >= auth_tuple.r_signature {
+        return Some(None);
+    }
+    let y_parity: u8 = if auth_tuple.y_parity.is_zero() {
+        0
+    } else if auth_tuple.y_parity == U256::one() {
+        1
+    } else {
+        return Some(None);
+    };
+    #[cfg(not(target_os = "zkvm"))]
+    {
+        let key = eip7702_auth_cache::AuthCacheKey {
+            chain_id: auth_tuple.chain_id,
+            address: auth_tuple.address,
+            nonce: auth_tuple.nonce,
+            y_parity,
+            r_signature: auth_tuple.r_signature,
+            s_signature: auth_tuple.s_signature,
+        };
+        eip7702_auth_cache::peek(&key)
+    }
+    #[cfg(target_os = "zkvm")]
+    {
+        let _ = y_parity;
+        None
+    }
+}
+
+/// Speculative background EIP-7702 authority recovery: inserts into the bounded probationary
+/// cache tier so speculative work can never evict demand-verified successes.
+pub fn eip7702_recover_address_speculative(
+    auth_tuple: &AuthorizationTuple,
+    crypto: &dyn ethrex_crypto::Crypto,
+) -> Result<Option<Address>, VMError> {
+    eip7702_recover_address_inner(auth_tuple, crypto, true)
+}
+
 pub fn eip7702_recover_address(
     auth_tuple: &AuthorizationTuple,
     crypto: &dyn ethrex_crypto::Crypto,
+) -> Result<Option<Address>, VMError> {
+    eip7702_recover_address_inner(auth_tuple, crypto, false)
+}
+
+fn eip7702_recover_address_inner(
+    auth_tuple: &AuthorizationTuple,
+    crypto: &dyn ethrex_crypto::Crypto,
+    speculative: bool,
 ) -> Result<Option<Address>, VMError> {
     use ethrex_rlp::encode::RLPEncode;
 
@@ -229,23 +441,61 @@ pub fn eip7702_recover_address(
         return Ok(None);
     }
 
+    let y_parity: u8 =
+        TryInto::<u8>::try_into(auth_tuple.y_parity).map_err(|_| InternalError::TypeConversion)?;
+
+    #[cfg(not(target_os = "zkvm"))]
+    let use_cache = crypto.uses_global_recovery_cache();
+
+    #[cfg(not(target_os = "zkvm"))]
+    let cache_key = if use_cache {
+        let key = eip7702_auth_cache::AuthCacheKey {
+            chain_id: auth_tuple.chain_id,
+            address: auth_tuple.address,
+            nonce: auth_tuple.nonce,
+            y_parity,
+            r_signature: auth_tuple.r_signature,
+            s_signature: auth_tuple.s_signature,
+        };
+        let cached = if speculative {
+            eip7702_auth_cache::peek(&key)
+        } else {
+            eip7702_auth_cache::get_demand(&key)
+        };
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     let mut rlp_buf = Vec::with_capacity(128);
     rlp_buf.push(MAGIC);
     (auth_tuple.chain_id, auth_tuple.address, auth_tuple.nonce).encode(&mut rlp_buf);
     let msg = crypto.keccak256(&rlp_buf);
-
-    let y_parity: u8 =
-        TryInto::<u8>::try_into(auth_tuple.y_parity).map_err(|_| InternalError::TypeConversion)?;
 
     let mut sig = [0u8; 65];
     sig[..32].copy_from_slice(&auth_tuple.r_signature.to_big_endian());
     sig[32..64].copy_from_slice(&auth_tuple.s_signature.to_big_endian());
     sig[64] = y_parity;
 
-    match crypto.recover_signer(&sig, &msg) {
-        Ok(address) => Ok(Some(address)),
-        Err(_) => Ok(None),
+    let (recovered, deterministic_outcome) = match crypto.recover_signer(&sig, &msg) {
+        Ok(address) => (Some(address), true),
+        Err(
+            ethrex_crypto::CryptoError::InvalidSignature
+            | ethrex_crypto::CryptoError::InvalidRecoveryId
+            | ethrex_crypto::CryptoError::RecoveryFailed,
+        ) => (None, true),
+        Err(_) => (None, false),
+    };
+    #[cfg(not(target_os = "zkvm"))]
+    if deterministic_outcome && let Some(key) = cache_key {
+        eip7702_auth_cache::insert(key, recovered, speculative);
     }
+    #[cfg(target_os = "zkvm")]
+    let _ = (deterministic_outcome, speculative);
+    Ok(recovered)
 }
 
 /// Gets code of an account, returning early if it's not a delegated account, otherwise
@@ -390,7 +640,17 @@ impl<'a> VM<'a> {
         // IMPORTANT:
         // If any of the below steps fail, immediately stop processing that tuple and continue to the next tuple in the list. It will in the case of multiple tuples for the same authority, set the code using the address in the last valid occurrence.
         // If transaction execution results in failure (any exceptional condition or code reverting), setting delegation designations is not rolled back (unless the atomic prepare region OOGs, which rolls back everything).
-        for auth_tuple in self.tx.authorization_list().cloned().unwrap_or_default() {
+        let auth_list = self
+            .tx
+            .authorization_list()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for auth_tuple in auth_list {
+            if self.is_cancelled() {
+                return Err(VMError::from(InternalError::Custom(
+                    "execution cancelled".to_string(),
+                )));
+            }
             let chain_id_not_equals_this_chain_id = auth_tuple.chain_id != self.env.chain_id;
             let chain_id_not_zero = !auth_tuple.chain_id.is_zero();
 
@@ -407,7 +667,11 @@ impl<'a> VM<'a> {
 
             // 3. authority = ecrecover(keccak(MAGIC || rlp([chain_id, address, nonce])), y_parity, r, s)
             //      s value must be less than or equal to secp256k1n/2, as specified in EIP-2.
-            let Some(authority_address) = eip7702_recover_address(&auth_tuple, self.crypto)? else {
+            let Some(authority_address) = (if self.speculative || self.cancel_check.is_some() {
+                eip7702_recover_address_speculative(auth_tuple, self.crypto)?
+            } else {
+                eip7702_recover_address(auth_tuple, self.crypto)?
+            }) else {
                 continue;
             };
 

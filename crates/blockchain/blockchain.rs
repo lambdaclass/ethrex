@@ -502,10 +502,13 @@ impl std::fmt::Debug for FcuPoolMaintenance {
     }
 }
 
-/// Shallowest trie level read when prefetching the paths of a block's speculative writes. The
-/// top levels are shared by every path and stay cached, so probing them only spends lookups.
+/// Shallowest and deepest trie levels read when prefetching the paths of a block's speculative
+/// writes (`3..=8` for both storage and account tries: skips the globally/frequently hot top 3
+/// levels while preserving depths `6..=8` for large mainnet contracts like USDT/USDC/WETH).
 #[cfg(feature = "rayon")]
 const SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH: usize = 3;
+#[cfg(feature = "rayon")]
+const SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH: usize = 8;
 
 /// Maximum deduplicated storage slots queued for speculative trie-path prefetch per block.
 #[cfg(feature = "rayon")]
@@ -528,20 +531,26 @@ fn dispatch_trie_warm_job(
     storage: Store,
     slots: Vec<(Address, H256)>,
     accounts: Vec<Address>,
-    min_depth: usize,
+    storage_depths: std::ops::RangeInclusive<usize>,
+    account_depths: std::ops::RangeInclusive<usize>,
     trie_warm_done: Arc<AtomicBool>,
-) {
+) -> bool {
     if slots.is_empty() && accounts.is_empty() {
-        return;
+        return true;
     }
     let expired = trie_warm_done.clone();
     ethrex_vm::backends::levm::spawn_warm_io_expiring(expired, move || {
         if trie_warm_done.load(Ordering::Acquire) {
             return;
         }
-        let _ =
-            storage.prefetch_trie_nodes_until(&slots, &accounts, min_depth, Some(&trie_warm_done));
-    });
+        let _ = storage.prefetch_trie_nodes_with_depth_ranges(
+            &slots,
+            &accounts,
+            storage_depths,
+            account_depths,
+            Some(&trie_warm_done),
+        );
+    })
 }
 
 #[cfg(feature = "rayon")]
@@ -552,14 +561,72 @@ struct SpeculativeTrieBatchState {
     seen_accounts: SeededHashSet<Address>,
     pending_slots: Vec<(Address, H256)>,
     pending_accounts: Vec<Address>,
+    flush_requested: bool,
+    worker_scheduled: bool,
+}
+
+#[cfg(feature = "rayon")]
+impl SpeculativeTrieBatchState {
+    fn has_ready_batch(&self) -> bool {
+        if self.pending_slots.is_empty() && self.pending_accounts.is_empty() {
+            return false;
+        }
+        self.flush_requested
+            || self.pending_slots.len() >= SPECULATIVE_TRIE_CHUNK_SLOTS
+            || self.pending_accounts.len() >= SPECULATIVE_TRIE_CHUNK_ACCOUNTS
+    }
+
+    /// Explicitly discards unscheduled pending keys and releases their deduplication claims so
+    /// queue-capacity rejection or worker unwind never strands pending flushes or leaks budget.
+    fn discard_pending(&mut self, budget: &SpeculativeTrieBatchBudget) {
+        for slot in self.pending_slots.drain(..) {
+            self.seen_slots.remove(&slot);
+        }
+        for account in self.pending_accounts.drain(..) {
+            self.seen_accounts.remove(&account);
+        }
+        self.flush_requested = false;
+        self.worker_scheduled = false;
+        budget.sync_from_seen(self.seen_slots.len(), self.seen_accounts.len());
+    }
+}
+
+#[cfg(feature = "rayon")]
+struct SpeculativeTrieBatchBudget {
+    remaining_slots: std::sync::atomic::AtomicUsize,
+    remaining_accounts: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "rayon")]
+impl SpeculativeTrieBatchBudget {
+    fn new() -> Self {
+        Self {
+            remaining_slots: std::sync::atomic::AtomicUsize::new(MAX_SPECULATIVE_TRIE_SLOTS),
+            remaining_accounts: std::sync::atomic::AtomicUsize::new(MAX_SPECULATIVE_TRIE_ACCOUNTS),
+        }
+    }
+
+    fn sync_from_seen(&self, seen_slots: usize, seen_accounts: usize) {
+        self.remaining_slots.store(
+            MAX_SPECULATIVE_TRIE_SLOTS.saturating_sub(seen_slots),
+            Ordering::Relaxed,
+        );
+        self.remaining_accounts.store(
+            MAX_SPECULATIVE_TRIE_ACCOUNTS.saturating_sub(seen_accounts),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// Per-block deduplicating and coalescing buffer for speculative trie-path prefetching.
-/// Caps total keys per block and flushes in bounded chunks so small units cannot flood
-/// `warm-bg` or `shard-read`.
+/// Caps total keys per block and owns a single bounded `warm-bg` dispatcher loop that drains
+/// pending keys directly from shared state (coalescing concurrent producers without mid-air
+/// rejection races; when both warm-I/O queues are saturated, admission rejection explicitly
+/// discards the pending batch and releases its deduplication claims and budget).
 #[cfg(feature = "rayon")]
 struct SpeculativeTrieBatch {
-    state: std::sync::Mutex<SpeculativeTrieBatchState>,
+    state: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+    budget: Arc<SpeculativeTrieBatchBudget>,
     storage: Store,
     trie_warm_done: Arc<AtomicBool>,
 }
@@ -568,17 +635,30 @@ struct SpeculativeTrieBatch {
 impl SpeculativeTrieBatch {
     fn new(storage: Store, trie_warm_done: Arc<AtomicBool>) -> Self {
         Self {
-            state: std::sync::Mutex::new(SpeculativeTrieBatchState::default()),
+            state: Arc::new(std::sync::Mutex::new(SpeculativeTrieBatchState::default())),
+            budget: Arc::new(SpeculativeTrieBatchBudget::new()),
             storage,
             trie_warm_done,
         }
     }
 
     fn record(&self, slots: Vec<(Address, H256)>, accounts: Vec<Address>) {
-        if self.trie_warm_done.load(Ordering::Acquire) {
+        self.record_inner(slots, accounts, false);
+    }
+
+    /// Deduplicates, caps, and immediately dispatches unwarmed trie keys from prewarm-seeded
+    /// transactions using the in-block `3..=8` depth bounds for both storage and account tries
+    /// (keeping full `0..=8` shallow-storage probing exclusively in the 12s idle-slot prewarmer).
+    fn record_and_flush_seeded(&self, slots: Vec<(Address, H256)>, accounts: Vec<Address>) {
+        self.record_inner(slots, accounts, true);
+    }
+
+    fn record_inner(&self, slots: Vec<(Address, H256)>, accounts: Vec<Address>, force_flush: bool) {
+        if (slots.is_empty() && accounts.is_empty()) || self.trie_warm_done.load(Ordering::Acquire)
+        {
             return;
         }
-        let to_flush = {
+        let spawn_dispatcher = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
@@ -598,25 +678,22 @@ impl SpeculativeTrieBatch {
                     state.pending_accounts.push(account);
                 }
             }
-            if state.pending_slots.len() >= SPECULATIVE_TRIE_CHUNK_SLOTS
-                || state.pending_accounts.len() >= SPECULATIVE_TRIE_CHUNK_ACCOUNTS
+            self.budget
+                .sync_from_seen(state.seen_slots.len(), state.seen_accounts.len());
+            if force_flush
+                && (!state.pending_slots.is_empty() || !state.pending_accounts.is_empty())
             {
-                Some((
-                    std::mem::take(&mut state.pending_slots),
-                    std::mem::take(&mut state.pending_accounts),
-                ))
+                state.flush_requested = true;
+            }
+            if !state.worker_scheduled && state.has_ready_batch() {
+                state.worker_scheduled = true;
+                true
             } else {
-                None
+                false
             }
         };
-        if let Some((flush_slots, flush_accounts)) = to_flush {
-            dispatch_trie_warm_job(
-                self.storage.clone(),
-                flush_slots,
-                flush_accounts,
-                SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH,
-                self.trie_warm_done.clone(),
-            );
+        if spawn_dispatcher {
+            self.spawn_dispatcher();
         }
     }
 
@@ -624,28 +701,119 @@ impl SpeculativeTrieBatch {
         if self.trie_warm_done.load(Ordering::Acquire) {
             return;
         }
-        let to_flush = {
+        let spawn_dispatcher = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
             if state.pending_slots.is_empty() && state.pending_accounts.is_empty() {
-                None
+                return;
+            }
+            state.flush_requested = true;
+            if !state.worker_scheduled {
+                state.worker_scheduled = true;
+                true
             } else {
-                Some((
-                    std::mem::take(&mut state.pending_slots),
-                    std::mem::take(&mut state.pending_accounts),
-                ))
+                false
             }
         };
-        if let Some((flush_slots, flush_accounts)) = to_flush {
-            dispatch_trie_warm_job(
-                self.storage.clone(),
-                flush_slots,
-                flush_accounts,
-                SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH,
-                self.trie_warm_done.clone(),
-            );
+        if spawn_dispatcher {
+            self.spawn_dispatcher();
         }
+    }
+
+    /// Spawns the single bounded dispatcher loop on `warm-bg` (with bounded retry-lane admission
+    /// if the primary best-effort queue is temporarily saturated). Pending keys remain owned by
+    /// `self.state` until popped by the dispatcher, avoiding concurrent flush/reinsertion races
+    /// and coalescing concurrent producers into single sorted parallel `shard-read` sweeps.
+    fn spawn_dispatcher(&self) {
+        let shared = Arc::clone(&self.state);
+        let shared_fallback = Arc::clone(&self.state);
+        let budget = Arc::clone(&self.budget);
+        let storage = self.storage.clone();
+        let trie_warm_done = Arc::clone(&self.trie_warm_done);
+        let expired = Arc::clone(&self.trie_warm_done);
+        let enqueued =
+            ethrex_vm::backends::levm::spawn_warm_io_expiring_retriable(expired, move || {
+                struct ResetWorkerGuard {
+                    shared: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
+                    budget: Arc<SpeculativeTrieBatchBudget>,
+                    active: bool,
+                }
+                impl Drop for ResetWorkerGuard {
+                    fn drop(&mut self) {
+                        if self.active
+                            && let Ok(mut state) = self.shared.lock()
+                        {
+                            state.discard_pending(&self.budget);
+                        }
+                    }
+                }
+                let mut guard = ResetWorkerGuard {
+                    shared: Arc::clone(&shared),
+                    budget: Arc::clone(&budget),
+                    active: true,
+                };
+                loop {
+                    if trie_warm_done.load(Ordering::Acquire) {
+                        if let Ok(mut state) = shared.lock() {
+                            state.pending_slots.clear();
+                            state.pending_accounts.clear();
+                            state.flush_requested = false;
+                            state.worker_scheduled = false;
+                            guard.active = false;
+                        }
+                        return;
+                    }
+                    let (flush_slots, flush_accounts) = {
+                        let Ok(mut state) = shared.lock() else {
+                            return;
+                        };
+                        if !state.has_ready_batch() {
+                            state.worker_scheduled = false;
+                            guard.active = false;
+                            return;
+                        }
+                        state.flush_requested = false;
+                        (
+                            std::mem::take(&mut state.pending_slots),
+                            std::mem::take(&mut state.pending_accounts),
+                        )
+                    };
+                    let _ = storage.prefetch_trie_nodes_with_depth_ranges(
+                        &flush_slots,
+                        &flush_accounts,
+                        SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
+                        SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
+                        Some(&trie_warm_done),
+                    );
+                }
+            });
+        if !enqueued && let Ok(mut state) = shared_fallback.lock() {
+            state.discard_pending(&self.budget);
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl ethrex_vm::backends::levm::WarmWritesSink for SpeculativeTrieBatch {
+    fn on_event(&self, event: ethrex_vm::backends::levm::WarmWritesEvent) {
+        match event {
+            ethrex_vm::backends::levm::WarmWritesEvent::Batch { slots, accounts } => {
+                self.record(slots, accounts)
+            }
+            ethrex_vm::backends::levm::WarmWritesEvent::CapturedDirty(_) => {}
+            ethrex_vm::backends::levm::WarmWritesEvent::Flush => self.flush_remaining(),
+        }
+    }
+
+    fn remaining_budget(&self) -> (usize, usize) {
+        if self.trie_warm_done.load(Ordering::Relaxed) {
+            return (0, 0);
+        }
+        (
+            self.budget.remaining_slots.load(Ordering::Relaxed),
+            self.budget.remaining_accounts.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1502,25 +1670,29 @@ impl Blockchain {
             warmed.set_parent_store(&caching_store);
         }
         #[cfg(feature = "rayon")]
-        if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
-            && block_fork < Fork::Amsterdam
-        {
-            let seeded = warmed.seed_from_prewarmed(
-                &block.body.transactions,
-                &block.header,
-                &chain_config,
-                prewarmed_txs,
-                &NativeCrypto,
-            );
-            if seeded > 0 {
-                debug!(
-                    block = block.header.number,
-                    seeded,
-                    total = block.body.transactions.len(),
-                    "Seeded WarmedTxs from mempool prewarmer"
+        let seeded_trie_hints: Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>> =
+            if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
+                && block_fork < Fork::Amsterdam
+            {
+                let (seeded, hints) = warmed.seed_from_prewarmed_with_trie_hints(
+                    &block.body.transactions,
+                    &block.header,
+                    &chain_config,
+                    prewarmed_txs,
+                    &NativeCrypto,
                 );
-            }
-        }
+                if seeded > 0 {
+                    debug!(
+                        block = block.header.number,
+                        seeded,
+                        total = block.body.transactions.len(),
+                        "Seeded WarmedTxs from mempool prewarmer"
+                    );
+                }
+                hints
+            } else {
+                Vec::new()
+            };
         // Replace the VM's store with the caching version
         vm.db.store = caching_store.clone();
 
@@ -1655,16 +1827,35 @@ impl Blockchain {
         // it cannot pollute the witness.
         #[cfg(feature = "rayon")]
         let trie_prefetch_input: Option<TriePrefetchInput> = if self.options.bal_prefetch_enabled
+            && self.storage.has_read_cache()
             && let Some(updates) = optimistic_updates.as_ref()
         {
             let mut write_slots: Vec<(Address, H256)> = Vec::new();
+            let mut write_accounts: Vec<Address> = Vec::new();
+            let mut total_writes: usize = 0;
             for (addr, item) in updates {
-                for slot in item.added_storage.keys() {
-                    write_slots.push((*addr, *slot));
+                total_writes = total_writes
+                    .saturating_add(1)
+                    .saturating_add(item.added_storage.len());
+                if write_accounts.len() < MAX_SPECULATIVE_TRIE_ACCOUNTS {
+                    write_accounts.push(*addr);
+                }
+                if write_slots.len() < MAX_SPECULATIVE_TRIE_SLOTS {
+                    for slot in item.added_storage.keys() {
+                        if write_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS {
+                            break;
+                        }
+                        write_slots.push((*addr, *slot));
+                    }
+                }
+                if total_writes >= BLOATED_BATCH_THRESHOLD
+                    && write_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS
+                    && write_accounts.len() >= MAX_SPECULATIVE_TRIE_ACCOUNTS
+                {
+                    break;
                 }
             }
-            let write_accounts: Vec<Address> = updates.keys().copied().collect();
-            if write_slots.len() + write_accounts.len() >= BLOATED_BATCH_THRESHOLD {
+            if total_writes >= BLOATED_BATCH_THRESHOLD {
                 Some((write_slots, write_accounts))
             } else {
                 None
@@ -1757,33 +1948,43 @@ impl Blockchain {
                                         }
                                     } else {
                                         // Pre-Amsterdam / P2P sync: speculative tx re-execution.
-                                        // Without a BAL the merkleizer's write set is unknown up
-                                        // front, so the warmer reports what each unit wrote and its
-                                        // deduplicated, coalesced trie paths are read on `warm-bg`
-                                        // (expiring automatically once this block finishes).
-                                        let trie_batch = SpeculativeTrieBatch::new(
-                                            self.storage.clone(),
-                                            trie_warm_done_for_warmer,
-                                        );
-                                        let warm_trie_paths =
-                                            |event: ethrex_vm::backends::levm::WarmWritesEvent| {
-                                                match event {
-                                                    ethrex_vm::backends::levm::WarmWritesEvent::Batch {
-                                                        slots,
-                                                        accounts,
-                                                    } => trie_batch.record(slots, accounts),
-                                                    ethrex_vm::backends::levm::WarmWritesEvent::Flush => {
-                                                        trie_batch.flush_remaining()
-                                                    }
-                                                }
-                                            };
+                                        // Only enable speculative trie-path warming when the
+                                        // backend has an external read cache (RocksDB); in-memory
+                                        // backends have no disk cache to warm and holding an
+                                        // `InMemoryBackend` snapshot across overlapping writes
+                                        // would trigger full-DB `Arc::make_mut` clones.
+                                        let trie_batch = self.storage.has_read_cache().then(|| {
+                                            SpeculativeTrieBatch::new(
+                                                self.storage.clone(),
+                                                trie_warm_done_for_warmer,
+                                            )
+                                        });
+                                        if let Some(ref batch) = trie_batch
+                                            && !seeded_trie_hints.is_empty()
+                                            && ethrex_vm::backends::levm::should_speculative_trie_prefetch()
+                                            && let Some(warmed) = warmed
+                                        {
+                                            let (slots, accounts) = warmed
+                                                .collect_seeded_unwarmed_trie_keys(
+                                                    &seeded_trie_hints,
+                                                    block.header.coinbase,
+                                                    batch,
+                                                    &|| cancelled_ref.load(Ordering::Acquire),
+                                                );
+                                            batch.record_and_flush_seeded(slots, accounts);
+                                        }
+                                        let writes_sink: Option<
+                                            &dyn ethrex_vm::backends::levm::WarmWritesSink,
+                                        > = trie_batch
+                                            .as_ref()
+                                            .map(|b| b as &dyn ethrex_vm::backends::levm::WarmWritesSink);
                                         if let Err(e) = LEVM::warm_block(
                                             block,
                                             caching_store,
                                             vm_type,
                                             &NativeCrypto,
                                             cancelled_ref,
-                                            Some(&warm_trie_paths),
+                                            writes_sink,
                                             warmed,
                                             discovery,
                                             Some(warming_done_ref),
@@ -1841,11 +2042,12 @@ impl Blockchain {
                 // I/O pool (no per-block OS thread spawn or `.join()` on the critical path).
                 #[cfg(feature = "rayon")]
                 if let Some((slots, accounts)) = trie_prefetch_input {
-                    dispatch_trie_warm_job(
+                    let _ = dispatch_trie_warm_job(
                         self.storage.clone(),
                         slots,
                         accounts,
-                        0,
+                        0..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
+                        0..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
                         trie_warm_done.clone(),
                     );
                 }
@@ -10019,6 +10221,89 @@ mod reorg_guard_tests {
             .expect("second caller panicked")
             .expect("second verification failed");
         assert_eq!(limiter.active.available_permits(), 1);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_trie_batch_dedups_caps_flushes_and_honors_cancel() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let batch = SpeculativeTrieBatch::new(store, done.clone());
+
+        let addr = Address::from_low_u64_be(0x5555);
+        let slot_a = H256::from_low_u64_be(1);
+        let slot_b = H256::from_low_u64_be(2);
+
+        // Empty record is a no-op; duplicates are deduplicated before queuing.
+        batch.record(Vec::new(), Vec::new());
+        batch.record(
+            vec![(addr, slot_a), (addr, slot_a), (addr, slot_b)],
+            vec![addr, addr],
+        );
+        {
+            let state = batch.state.lock().unwrap();
+            assert_eq!(state.seen_slots.len(), 2);
+            assert_eq!(state.pending_slots.len(), 2);
+            assert_eq!(state.seen_accounts.len(), 1);
+            assert_eq!(state.pending_accounts.len(), 1);
+        }
+
+        let wait_drained = |batch: &SpeculativeTrieBatch| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let drained = {
+                    let state = batch.state.lock().unwrap();
+                    state.pending_slots.is_empty() && state.pending_accounts.is_empty()
+                };
+                if drained {
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            panic!("SpeculativeTrieBatch dispatcher did not drain pending keys");
+        };
+
+        // Explicit flush drains pending buffers on `warm-bg`.
+        batch.flush_remaining();
+        wait_drained(&batch);
+
+        // Reaching chunk threshold triggers an automatic coalesced flush.
+        let chunk_slots: Vec<(Address, H256)> = (0..SPECULATIVE_TRIE_CHUNK_SLOTS)
+            .map(|i| (addr, H256::from_low_u64_be(100 + i as u64)))
+            .collect();
+        batch.record(chunk_slots, Vec::new());
+        wait_drained(&batch);
+        {
+            let state = batch.state.lock().unwrap();
+            assert_eq!(state.seen_slots.len(), 2 + SPECULATIVE_TRIE_CHUNK_SLOTS);
+        }
+
+        // Per-block cap bounds `seen_slots` / `seen_accounts` before prefix expansion.
+        let overflow_slots: Vec<(Address, H256)> = (0..(MAX_SPECULATIVE_TRIE_SLOTS + 64))
+            .map(|i| (addr, H256::from_low_u64_be(10_000 + i as u64)))
+            .collect();
+        let overflow_accounts: Vec<Address> = (0..(MAX_SPECULATIVE_TRIE_ACCOUNTS + 64))
+            .map(|i| Address::from_low_u64_be(20_000 + i as u64))
+            .collect();
+        batch.record(overflow_slots, overflow_accounts);
+        {
+            let state = batch.state.lock().unwrap();
+            assert_eq!(state.seen_slots.len(), MAX_SPECULATIVE_TRIE_SLOTS);
+            assert_eq!(state.seen_accounts.len(), MAX_SPECULATIVE_TRIE_ACCOUNTS);
+        }
+
+        // Once cancelled (`trie_warm_done = true`), further records are ignored immediately.
+        let done_batch = SpeculativeTrieBatch::new(
+            Store::new("", ethrex_storage::EngineType::InMemory).unwrap(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        done_batch.record(vec![(addr, slot_a)], vec![addr]);
+        {
+            let state = done_batch.state.lock().unwrap();
+            assert!(state.seen_slots.is_empty());
+            assert!(state.seen_accounts.is_empty());
+        }
+        done.store(true, Ordering::Release);
     }
 }
 
