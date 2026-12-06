@@ -1943,6 +1943,10 @@ impl OverlayDb {
 
 #[cfg(feature = "rayon")]
 impl Database for OverlayDb {
+    fn has_synthetic_accounts(&self) -> bool {
+        true
+    }
+
     fn get_account_state(
         &self,
         address: Address,
@@ -1953,6 +1957,35 @@ impl Database for OverlayDb {
             return Ok(acct.to_account_state());
         }
         self.base.get_account_state(address)
+    }
+
+    fn get_account_state_with_root_hint(
+        &self,
+        address: Address,
+    ) -> Result<
+        (
+            ethrex_common::types::AccountState,
+            Option<ethrex_levm::db::StorageRootHint>,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        if let Ok(log) = self.overlay.log.read()
+            && let Some(acct) = log.latest_account(address, self.snap_id)
+        {
+            return Ok((acct.to_account_state(), None));
+        }
+        self.base.get_account_state_with_root_hint(address)
+    }
+
+    fn get_account_states_batch_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<ethrex_levm::db::AccountStateWithHint>, ethrex_levm::errors::DatabaseError>
+    {
+        addresses
+            .iter()
+            .map(|&addr| self.get_account_state_with_root_hint(addr))
+            .collect()
     }
 
     fn get_storage_value(
@@ -1978,6 +2011,39 @@ impl Database for OverlayDb {
             }
         }
         self.base.get_storage_value(address, key)
+    }
+
+    fn get_storage_value_with_root(
+        &self,
+        address: Address,
+        key: H256,
+        storage_root: H256,
+        hashed_address: Option<H256>,
+    ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+        let mut overlaid_account = false;
+        if let Ok(log) = self.overlay.log.read() {
+            let cleared = if self.overlay.has_clears.load(Ordering::Acquire) {
+                log.latest_clear(address, self.snap_id)
+            } else {
+                None
+            };
+            if let Some((slot_cid, val)) = log.latest_slot(address, key, self.snap_id) {
+                return Ok(if cleared.is_none_or(|c| slot_cid >= c) {
+                    val
+                } else {
+                    U256::zero()
+                });
+            }
+            if cleared.is_some() {
+                return Ok(U256::zero());
+            }
+            overlaid_account = log.latest_account(address, self.snap_id).is_some();
+        }
+        if overlaid_account {
+            return self.base.get_storage_value(address, key);
+        }
+        self.base
+            .get_storage_value_with_root(address, key, storage_root, hashed_address)
     }
 
     fn get_block_hash(
@@ -2038,6 +2104,18 @@ impl Database for OverlayDb {
         self.base.cached_account_state(address)
     }
 
+    fn cached_account_state_with_residency(
+        &self,
+        address: Address,
+    ) -> Option<(ethrex_common::types::AccountState, bool)> {
+        if let Ok(log) = self.overlay.log.read()
+            && let Some(acct) = log.latest_account(address, self.snap_id)
+        {
+            return Some((acct.to_account_state(), false));
+        }
+        self.base.cached_account_state_with_residency(address)
+    }
+
     fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
         if let Ok(log) = self.overlay.log.read() {
             let cleared = if self.overlay.has_clears.load(Ordering::Acquire) {
@@ -2057,6 +2135,32 @@ impl Database for OverlayDb {
             }
         }
         self.base.cached_storage_value(address, key)
+    }
+
+    fn cached_storage_value_with_residency(
+        &self,
+        address: Address,
+        key: H256,
+    ) -> Option<(U256, bool)> {
+        if let Ok(log) = self.overlay.log.read() {
+            let cleared = if self.overlay.has_clears.load(Ordering::Acquire) {
+                log.latest_clear(address, self.snap_id)
+            } else {
+                None
+            };
+            if let Some((slot_cid, val)) = log.latest_slot(address, key, self.snap_id) {
+                let val = if cleared.is_none_or(|c| slot_cid >= c) {
+                    val
+                } else {
+                    U256::zero()
+                };
+                return Some((val, false));
+            }
+            if cleared.is_some() {
+                return Some((U256::zero(), false));
+            }
+        }
+        self.base.cached_storage_value_with_residency(address, key)
     }
 
     fn cached_account_code(&self, code_hash: H256) -> Option<Code> {
@@ -3271,12 +3375,30 @@ impl WarmingStore {
 
 #[cfg(feature = "rayon")]
 impl Database for WarmingStore {
+    fn has_synthetic_accounts(&self) -> bool {
+        self.inner.has_synthetic_accounts()
+    }
+
     fn get_account_state(
         &self,
         address: Address,
     ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
         self.check()?;
         self.inner.get_account_state(address)
+    }
+
+    fn get_account_state_with_root_hint(
+        &self,
+        address: Address,
+    ) -> Result<
+        (
+            ethrex_common::types::AccountState,
+            Option<ethrex_levm::db::StorageRootHint>,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner.get_account_state_with_root_hint(address)
     }
 
     fn get_storage_value(
@@ -3286,6 +3408,18 @@ impl Database for WarmingStore {
     ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
         self.check()?;
         self.inner.get_storage_value(address, key)
+    }
+
+    fn get_storage_value_with_root(
+        &self,
+        address: Address,
+        key: H256,
+        storage_root: H256,
+        hashed_address: Option<H256>,
+    ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+        self.check()?;
+        self.inner
+            .get_storage_value_with_root(address, key, storage_root, hashed_address)
     }
 
     fn get_block_hash(
@@ -3326,8 +3460,23 @@ impl Database for WarmingStore {
         self.inner.cached_account_state(address)
     }
 
+    fn cached_account_state_with_residency(
+        &self,
+        address: Address,
+    ) -> Option<(ethrex_common::types::AccountState, bool)> {
+        self.inner.cached_account_state_with_residency(address)
+    }
+
     fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
         self.inner.cached_storage_value(address, key)
+    }
+
+    fn cached_storage_value_with_residency(
+        &self,
+        address: Address,
+        key: H256,
+    ) -> Option<(U256, bool)> {
+        self.inner.cached_storage_value_with_residency(address, key)
     }
 
     fn cached_account_code(&self, code_hash: H256) -> Option<Code> {
@@ -3352,6 +3501,31 @@ impl Database for WarmingStore {
     ) -> Result<Vec<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError> {
         self.check()?;
         self.inner.get_account_states_batch(addresses)
+    }
+
+    fn get_account_states_batch_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<ethrex_levm::db::AccountStateWithHint>, ethrex_levm::errors::DatabaseError>
+    {
+        self.check()?;
+        self.inner
+            .get_account_states_batch_with_root_hints(addresses)
+    }
+
+    fn get_account_states_batch_counted_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<ethrex_levm::db::AccountStateWithHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check()?;
+        self.inner
+            .get_account_states_batch_counted_with_root_hints(addresses)
     }
 
     fn get_account_codes_batch(
@@ -4253,8 +4427,8 @@ impl Database for DiscoveryDb {
         &self,
         address: Address,
     ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
-        if let Some(state) = self.cache.cached_account_state(address) {
-            if self.cache.has_resident_account(address) {
+        if let Some((state, resident)) = self.cache.cached_account_state_with_residency(address) {
+            if resident {
                 self.observed_reads.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(state);
@@ -4271,8 +4445,10 @@ impl Database for DiscoveryDb {
         address: Address,
         key: H256,
     ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
-        if let Some(value) = self.cache.cached_storage_value(address, key) {
-            if self.cache.has_resident_storage(address, key) {
+        if let Some((value, resident)) =
+            self.cache.cached_storage_value_with_residency(address, key)
+        {
+            if resident {
                 self.observed_reads.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(value);
@@ -7095,9 +7271,16 @@ impl LEVM {
                 .map(|c| c.post_nonce)
                 .unwrap_or(prestate.nonce);
 
-            // Final code: last entry or prestate
+            // Final code: last entry or prestate. If the final code_hash matches prestate
+            // (e.g. an authority switched delegation A -> B -> A within the block), omit
+            // the redundant bytecode write to match single-flush sequential execution.
             let (code_hash, code) = if let Some(c) = acct_changes.code_changes.last() {
-                code_from_bal(&c.new_code)
+                let (ch, code) = code_from_bal(&c.new_code);
+                if ch == prestate.code_hash {
+                    (ch, None)
+                } else {
+                    (ch, code)
+                }
             } else {
                 (prestate.code_hash, None)
             };
@@ -7129,7 +7312,7 @@ impl LEVM {
                 .nonce_changes
                 .last()
                 .is_some_and(|c| c.post_nonce != prestate.nonce);
-            let code_changed = acct_changes.code_changes.last().is_some();
+            let code_changed = code_hash != prestate.code_hash;
             let acc_info_updated = balance_changed || nonce_changed || code_changed;
 
             if !removed && !acc_info_updated && added_storage.is_empty() {
@@ -7499,10 +7682,13 @@ impl LEVM {
         if let Some(merkleizer) = merkleizer {
             let account_updates = Self::bal_to_account_updates(&bal, store.as_ref())?;
             store.record_block_writes(&account_updates);
-            merkleizer
-                .send(account_updates)
-                .map_err(|e| EvmError::Custom(format!("merkleizer send failed: {e}")))?;
-            queue_length.fetch_add(1, Ordering::Relaxed);
+            // Increment before sending so the merkleizer consumer can never observe the message
+            // and `fetch_sub(1)` before the producer increments `queue_length`.
+            queue_length.fetch_add(1, Ordering::AcqRel);
+            if let Err(e) = merkleizer.send(account_updates) {
+                queue_length.fetch_sub(1, Ordering::Relaxed);
+                return Err(EvmError::Custom(format!("merkleizer send failed: {e}")));
+            }
         }
 
         // Build a checklist of all BAL storage_reads. Entries are removed as they
@@ -12946,6 +13132,37 @@ mod bal_tests {
         let u = &updates[0];
         assert_eq!(u.info.as_ref().unwrap().code_hash, expected_hash);
         assert_eq!(u.code.as_ref().unwrap().code(), &code[..]);
+    }
+
+    #[test]
+    fn test_bal_to_account_updates_code_round_trip_to_prestate_is_noop() {
+        let address = addr(7);
+        let code_a = Bytes::from(vec![0xef, 0x01, 0x00, 0xaa]);
+        let code_b = Bytes::from(vec![0xef, 0x01, 0x00, 0xbb]);
+        let hash_a =
+            ethrex_common::types::Code::from_bytecode(code_a.clone(), &ethrex_crypto::NativeCrypto)
+                .hash;
+        let mut store = MockStore::new();
+        store.accounts.insert(
+            address,
+            ethrex_common::types::AccountState {
+                nonce: 1,
+                balance: U256::from(100),
+                storage_root: *EMPTY_TRIE_HASH,
+                code_hash: hash_a,
+            },
+        );
+
+        let bal =
+            BlockAccessList::from_accounts(vec![AccountChanges::new(address).with_code_changes(
+                vec![
+                    ethrex_common::types::block_access_list::CodeChange::new(1, code_b),
+                    ethrex_common::types::block_access_list::CodeChange::new(2, code_a),
+                ],
+            )]);
+
+        let updates = LEVM::bal_to_account_updates(&bal, &store).unwrap();
+        assert!(updates.is_empty());
     }
 }
 

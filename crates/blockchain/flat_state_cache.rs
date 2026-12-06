@@ -135,6 +135,46 @@ pub enum StateChanges {
     AccessList(Arc<BlockAccessList>),
 }
 
+/// Crate-internal representation of a block's state changes, keeping the shared per-transaction
+/// batch representation private so [`StateChanges`] stays source-compatible for external callers.
+#[derive(Debug)]
+pub(crate) struct InternalBlockStateChanges {
+    pub(crate) block_hash: H256,
+    pub(crate) parent_hash: H256,
+    pub(crate) fork: Fork,
+    pub(crate) generation: u64,
+    pub(crate) changes: InternalStateChanges,
+    pub(crate) storage_roots: Vec<(H256, H256)>,
+    pub(crate) prior_storage_roots: Vec<(Address, H256)>,
+}
+
+/// Crate-internal variant of [`StateChanges`] that also accepts tight `Arc<[AccountUpdate]>`
+/// batches shared with the streaming merkleizer.
+#[derive(Debug)]
+pub(crate) enum InternalStateChanges {
+    Updates(Vec<AccountUpdate>),
+    BatchedUpdates(Vec<Arc<[AccountUpdate]>>),
+    AccessList(Arc<BlockAccessList>),
+}
+
+impl From<BlockStateChanges> for InternalBlockStateChanges {
+    fn from(value: BlockStateChanges) -> Self {
+        let changes = match value.changes {
+            StateChanges::Updates(updates) => InternalStateChanges::Updates(updates),
+            StateChanges::AccessList(bal) => InternalStateChanges::AccessList(bal),
+        };
+        Self {
+            block_hash: value.block_hash,
+            parent_hash: value.parent_hash,
+            fork: value.fork,
+            generation: value.generation,
+            changes,
+            storage_roots: value.storage_roots,
+            prior_storage_roots: value.prior_storage_roots,
+        }
+    }
+}
+
 /// A slab entry, keyed by [`Keyed::Key`].
 trait Keyed: Copy {
     type Key: Copy + Eq;
@@ -148,9 +188,11 @@ struct SlotEntry {
     /// The account's wipe generation when the slot was cached; see the module docs.
     wipe_gen: u32,
     slot: [u8; 32],
-    /// Big-endian value.
-    value: [u8; 32],
+    /// Native little-endian limbs (`U256.0`), avoiding big-endian byte swaps on hits and fills.
+    value: [u64; 4],
 }
+
+const _: () = assert!(size_of::<SlotEntry>() == 88);
 
 impl Keyed for SlotEntry {
     type Key = ([u8; 20], [u8; 32]);
@@ -179,10 +221,6 @@ impl Keyed for AccountEntry {
 }
 
 impl AccountEntry {
-    fn new(address: Address, state: AccountState) -> Self {
-        Self::with_hash(address, keccak(address), state)
-    }
-
     fn with_hash(address: Address, hashed_address: H256, state: AccountState) -> Self {
         let flags = if state == AccountState::default() {
             ACCOUNT_ABSENT
@@ -233,80 +271,113 @@ fn panic_while_applying() {
     }
 }
 
+fn updates_payload_bytes(updates: &[AccountUpdate]) -> usize {
+    updates.iter().fold(0usize, |total, update| {
+        total
+            .saturating_add(
+                update
+                    .added_storage
+                    .capacity()
+                    .saturating_mul(size_of::<(H256, U256)>().saturating_add(1)),
+            )
+            .saturating_add(update.code.as_ref().map_or(0, |code| code.size()))
+    })
+}
+
+fn updates_bytes(updates: &Vec<AccountUpdate>) -> usize {
+    updates
+        .capacity()
+        .saturating_mul(size_of::<AccountUpdate>())
+        .saturating_add(updates_payload_bytes(updates))
+}
+
+/// Strong + weak refcount header of an `Arc` allocation.
+const ARC_HEADER_BYTES: usize = 2 * size_of::<usize>();
+
+/// Bytes owned by one `Arc<[AccountUpdate]>` allocation: strong + weak refcounts, the inline
+/// slice elements (with no spare `Vec` capacity), and each update's storage map and bytecode.
+fn batched_slice_bytes(updates: &[AccountUpdate]) -> usize {
+    ARC_HEADER_BYTES
+        .saturating_add(updates.len().saturating_mul(size_of::<AccountUpdate>()))
+        .saturating_add(updates_payload_bytes(updates))
+}
+
 /// What a block's changes take in memory, roughly: what the queue and the recent blocks
 /// count against their byte caps. Vectors and maps count by their allocated capacity, spare
 /// room included, and bytecode by its length. A pure function of the changes, which never
 /// change once queued, so it adds and subtracts alike.
-fn changes_bytes(changes: &BlockStateChanges) -> usize {
+fn changes_bytes(changes: &InternalBlockStateChanges) -> usize {
     let body = match &changes.changes {
-        StateChanges::Updates(updates) => updates
+        InternalStateChanges::Updates(updates) => updates_bytes(updates),
+        InternalStateChanges::BatchedUpdates(batches) => batches
             .capacity()
-            .saturating_mul(size_of::<AccountUpdate>())
-            .saturating_add(updates.iter().fold(0usize, |total, update| {
-                total
-                    .saturating_add(
-                        update
-                            .added_storage
-                            .capacity()
-                            .saturating_mul(size_of::<(H256, U256)>().saturating_add(1)),
-                    )
-                    .saturating_add(update.code.as_ref().map_or(0, |code| code.size()))
+            .saturating_mul(size_of::<Arc<[AccountUpdate]>>())
+            .saturating_add(batches.iter().fold(0usize, |total, updates| {
+                total.saturating_add(batched_slice_bytes(updates))
             })),
-        StateChanges::AccessList(bal) => bal.accounts().iter().fold(
-            bal.accounts_capacity()
-                .saturating_mul(size_of::<AccountChanges>()),
-            |total, account| {
-                let slot_changes: usize = account
-                    .storage_changes
-                    .iter()
-                    .map(|slot| {
-                        slot.slot_changes
-                            .capacity()
-                            .saturating_mul(size_of::<StorageChange>())
-                    })
-                    .fold(0, usize::saturating_add);
-                let code: usize = account
-                    .code_changes
-                    .iter()
-                    .map(|change| change.new_code.len())
-                    .fold(0, usize::saturating_add);
-                total
-                    .saturating_add(
-                        account
+        InternalStateChanges::AccessList(bal) => ARC_HEADER_BYTES
+            .saturating_add(size_of::<BlockAccessList>())
+            .saturating_add(
+                bal.accounts().iter().fold(
+                    bal.accounts_capacity()
+                        .saturating_mul(size_of::<AccountChanges>()),
+                    |total, account| {
+                        let slot_changes: usize = account
                             .storage_changes
-                            .capacity()
-                            .saturating_mul(size_of::<SlotChange>()),
-                    )
-                    .saturating_add(slot_changes)
-                    .saturating_add(
-                        account
-                            .storage_reads
-                            .capacity()
-                            .saturating_mul(size_of::<U256>()),
-                    )
-                    .saturating_add(
-                        account
-                            .balance_changes
-                            .capacity()
-                            .saturating_mul(size_of::<BalanceChange>()),
-                    )
-                    .saturating_add(
-                        account
-                            .nonce_changes
-                            .capacity()
-                            .saturating_mul(size_of::<NonceChange>()),
-                    )
-                    .saturating_add(
-                        account
+                            .iter()
+                            .map(|slot| {
+                                slot.slot_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<StorageChange>())
+                            })
+                            .fold(0, usize::saturating_add);
+                        let code: usize = account
                             .code_changes
-                            .capacity()
-                            .saturating_mul(size_of::<CodeChange>()),
-                    )
-                    .saturating_add(code)
-            },
-        ),
+                            .iter()
+                            .map(|change| change.new_code.len())
+                            .fold(0, usize::saturating_add);
+                        total
+                            .saturating_add(
+                                account
+                                    .storage_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<SlotChange>()),
+                            )
+                            .saturating_add(slot_changes)
+                            .saturating_add(
+                                account
+                                    .storage_reads
+                                    .capacity()
+                                    .saturating_mul(size_of::<U256>()),
+                            )
+                            .saturating_add(
+                                account
+                                    .balance_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<BalanceChange>()),
+                            )
+                            .saturating_add(
+                                account
+                                    .nonce_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<NonceChange>()),
+                            )
+                            .saturating_add(
+                                account
+                                    .code_changes
+                                    .capacity()
+                                    .saturating_mul(size_of::<CodeChange>()),
+                            )
+                            .saturating_add(code)
+                    },
+                ),
+            ),
     };
-    body.saturating_add(size_of::<BlockStateChanges>())
+    // Include the outer `Arc<InternalBlockStateChanges>` refcount header and its pointer slot
+    // inside `Control::queue` / `Control::known`.
+    body.saturating_add(ARC_HEADER_BYTES)
+        .saturating_add(size_of::<InternalBlockStateChanges>())
+        .saturating_add(size_of::<Arc<InternalBlockStateChanges>>())
         .saturating_add(
             changes
                 .storage_roots
@@ -645,10 +716,10 @@ struct Control {
     ring: VecDeque<UndoBlock>,
     ring_bytes: usize,
     /// Recent blocks' changes, applied or not, newest last.
-    known: VecDeque<Arc<BlockStateChanges>>,
+    known: VecDeque<Arc<InternalBlockStateChanges>>,
     /// [`changes_bytes`] summed over `known`.
     known_bytes: usize,
-    queue: VecDeque<Arc<BlockStateChanges>>,
+    queue: VecDeque<Arc<InternalBlockStateChanges>>,
     /// [`changes_bytes`] summed over `queue`.
     queue_bytes: usize,
 }
@@ -861,26 +932,27 @@ impl FlatStateCache {
         }
         found
             .filter(|entry| entry.wipe_gen == wipe_gen)
-            .map(|entry| U256::from_big_endian(&entry.value))
+            .map(|entry| U256(entry.value))
     }
 
-    fn fill_account(&self, epoch: u64, address: Address, state: AccountState) {
+    fn fill_account(&self, epoch: u64, address: Address, state: AccountState) -> Option<H256> {
         if self.account_max_entries == 0 || !self.epoch_is(epoch) {
-            return;
+            return None;
         }
         pause_after_epoch_check();
-        let entry = AccountEntry::new(address, state);
+        let hashed_address = keccak(address);
+        let entry = AccountEntry::with_hash(address, hashed_address, state);
         let hash = self.account_hash(&address.0);
         let Some(shard) = self.account_shard(hash) else {
-            return;
+            return Some(hashed_address);
         };
         // A fill is optional: one that would wait for the shard is skipped, so cold fills
         // never queue behind each other or behind a block being applied.
         let Ok(mut slab) = shard.0.try_write() else {
-            return;
+            return Some(hashed_address);
         };
         if !self.epoch_is(epoch) {
-            return;
+            return Some(hashed_address);
         }
         slab.insert_if_absent(
             probe_hash(hash),
@@ -888,6 +960,7 @@ impl FlatStateCache {
             self.account_max_entries,
             &|entry: &AccountEntry| probe_hash(self.account_hash(&entry.address)),
         );
+        Some(hashed_address)
     }
 
     fn fill_slot(&self, epoch: u64, address: Address, key: H256, value: U256) {
@@ -905,7 +978,7 @@ impl FlatStateCache {
             address: address.0,
             wipe_gen,
             slot: key.0,
-            value: value.to_big_endian(),
+            value: value.0,
         };
         let hash = self.slot_hash(&address.0, &key.0);
         let Some(shard) = self.slot_shard(hash) else {
@@ -1054,6 +1127,11 @@ impl FlatStateCache {
 
     /// Queues a validated block's changes, applied in order off the caller's thread.
     pub fn enqueue(self: &Arc<Self>, changes: BlockStateChanges) {
+        self.enqueue_internal(changes.into());
+    }
+
+    /// Crate-internal entry point for [`InternalBlockStateChanges`] (including `BatchedUpdates`).
+    pub(crate) fn enqueue_internal(self: &Arc<Self>, changes: InternalBlockStateChanges) {
         if !self.is_enabled() {
             return;
         }
@@ -1077,7 +1155,12 @@ impl FlatStateCache {
 
     /// Queues `changes` unless they were taken before the cache was last emptied, or the queue
     /// is full by count or by bytes. Returns whether they were queued.
-    fn push_queued(&self, control: &mut Control, changes: BlockStateChanges) -> bool {
+    fn push_queued(
+        &self,
+        control: &mut Control,
+        changes: impl Into<InternalBlockStateChanges>,
+    ) -> bool {
+        let changes = changes.into();
         if changes.generation != self.generation.load(Ordering::Acquire) {
             debug!("Dropping a block's changes taken before the flat state cache was emptied");
             return false;
@@ -1137,7 +1220,7 @@ impl FlatStateCache {
 
     /// Keeps a block's changes for a later move to its branch, dropping the oldest past
     /// [`KNOWN_BLOCKS`] blocks or [`KNOWN_MAX_BYTES`].
-    fn remember(control: &mut Control, changes: Arc<BlockStateChanges>) {
+    fn remember(control: &mut Control, changes: Arc<InternalBlockStateChanges>) {
         control.known_bytes = control.known_bytes.saturating_add(changes_bytes(&changes));
         control.known.push_back(changes);
         while control.known.len() > KNOWN_BLOCKS || control.known_bytes > KNOWN_MAX_BYTES {
@@ -1264,22 +1347,31 @@ impl FlatStateCache {
             .map(|entry| entry.state)
     }
 
-    fn normalize(&self, changes: &BlockStateChanges) -> NormalizedChanges {
+    fn normalize(&self, changes: &InternalBlockStateChanges) -> NormalizedChanges {
         let roots: SeededHashMap<H256, H256> = changes.storage_roots.iter().copied().collect();
         let reported_root = |hashed_address: &H256| roots.get(hashed_address).copied();
         match &changes.changes {
-            StateChanges::Updates(updates) => {
+            InternalStateChanges::Updates(updates) => {
                 let prior_roots: SeededHashMap<Address, H256> =
                     changes.prior_storage_roots.iter().copied().collect();
                 self.normalize_updates(updates, &prior_roots, reported_root)
             }
-            StateChanges::AccessList(bal) => self.normalize_access_list(bal, reported_root),
+            InternalStateChanges::BatchedUpdates(batches) => {
+                let prior_roots: SeededHashMap<Address, H256> =
+                    changes.prior_storage_roots.iter().copied().collect();
+                self.normalize_updates(
+                    batches.iter().flat_map(|batch| batch.iter()),
+                    &prior_roots,
+                    reported_root,
+                )
+            }
+            InternalStateChanges::AccessList(bal) => self.normalize_access_list(bal, reported_root),
         }
     }
 
-    fn normalize_updates(
+    fn normalize_updates<'a>(
         &self,
-        updates: &[AccountUpdate],
+        updates: impl IntoIterator<Item = &'a AccountUpdate>,
         prior_roots: &SeededHashMap<Address, H256>,
         reported_root: impl Fn(&H256) -> Option<H256>,
     ) -> NormalizedChanges {
@@ -1418,7 +1510,7 @@ impl FlatStateCache {
 
     /// Applies a block whose parent is the tip, recording its undo entry, and makes the block
     /// the tip. Waiting readers see the epoch move; fills pinned to the old one are dropped.
-    fn apply_block(&self, control: &mut Control, changes: &BlockStateChanges) {
+    fn apply_block(&self, control: &mut Control, changes: &InternalBlockStateChanges) {
         let Some(parent) = control.tip else {
             return;
         };
@@ -1547,7 +1639,7 @@ impl FlatStateCache {
                     address: address.0,
                     wipe_gen: gens.get(&address).copied().unwrap_or(0),
                     slot: key.0,
-                    value: value.to_big_endian(),
+                    value: value.0,
                 };
                 slab.upsert(probe, entry, self.slot_max_entries, &rehash);
             }
@@ -1650,7 +1742,7 @@ impl FlatStateCache {
         &self,
         control: &Control,
         head: H256,
-    ) -> Option<(usize, Vec<Arc<BlockStateChanges>>)> {
+    ) -> Option<(usize, Vec<Arc<InternalBlockStateChanges>>)> {
         let mut branch = Vec::new();
         let mut cursor = head;
         for _ in 0..=KNOWN_BLOCKS {
@@ -1696,11 +1788,7 @@ impl FlatStateCache {
                 slab.for_each(|entry| {
                     let address = Address::from(entry.address);
                     if wipes.get(&address).copied().unwrap_or(0) == entry.wipe_gen {
-                        g(
-                            address,
-                            H256(entry.slot),
-                            U256::from_big_endian(&entry.value),
-                        );
+                        g(address, H256(entry.slot), U256(entry.value));
                     }
                 });
             }
@@ -1734,7 +1822,10 @@ impl FlatStateCache {
 
     /// The changes applied for `block_hash`, while it is among the recent blocks kept.
     #[cfg(test)]
-    pub(crate) fn applied_changes(&self, block_hash: H256) -> Option<Arc<BlockStateChanges>> {
+    pub(crate) fn applied_changes(
+        &self,
+        block_hash: H256,
+    ) -> Option<Arc<InternalBlockStateChanges>> {
         self.control()
             .known
             .iter()
@@ -1824,7 +1915,7 @@ impl FlatStateLayer for FlatStateView {
         };
         let value = prior
             .filter(|entry| entry.wipe_gen == wipe_gen)
-            .map(|entry| U256::from_big_endian(&entry.value));
+            .map(|entry| U256(entry.value));
         if !self.cache.epoch_is(self.epoch) {
             return None;
         }
@@ -1832,8 +1923,14 @@ impl FlatStateLayer for FlatStateView {
     }
 
     fn fill_account(&self, address: Address, state: AccountState) {
+        let _ = self.fill_account_with_hash(address, state);
+    }
+
+    fn fill_account_with_hash(&self, address: Address, state: AccountState) -> Option<H256> {
         if self.overlay.is_none() && self.fills.load(Ordering::Relaxed) {
-            self.cache.fill_account(self.epoch, address, state);
+            self.cache.fill_account(self.epoch, address, state)
+        } else {
+            None
         }
     }
 
@@ -1969,7 +2066,7 @@ mod tests {
                         address: [0; 20],
                         wipe_gen: i,
                         slot: [0; 32],
-                        value: [0; 32],
+                        value: [0; 4],
                     };
                     slab.insert_new(rehash(&entry), entry, max, &rehash);
                     if slab.entries.len() == max {
@@ -2672,7 +2769,7 @@ mod tests {
             update.code = Some(code.clone());
             block(number, number - 1, vec![update], hash(100))
         };
-        let bytes = changes_bytes(&big(1));
+        let bytes = changes_bytes(&big(1).into());
         assert!(2 * bytes <= MAX_QUEUED_BYTES && 3 * bytes > MAX_QUEUED_BYTES);
         assert!(2 * bytes <= KNOWN_MAX_BYTES && 3 * bytes > KNOWN_MAX_BYTES);
 
@@ -2686,7 +2783,7 @@ mod tests {
         assert_eq!(control.queue_bytes, 2 * bytes);
 
         for number in 1..=3 {
-            FlatStateCache::remember(&mut control, Arc::new(big(number)));
+            FlatStateCache::remember(&mut control, Arc::new(big(number).into()));
         }
         assert_eq!(control.known.len(), 2);
         assert!(control.known_bytes <= KNOWN_MAX_BYTES);
@@ -2840,7 +2937,7 @@ mod tests {
             storage_roots: Vec::new(),
             prior_storage_roots: Vec::new(),
         };
-        let bytes = changes_bytes(&deploying(1));
+        let bytes = changes_bytes(&deploying(1).into());
         assert!(2 * bytes <= MAX_QUEUED_BYTES && 3 * bytes > MAX_QUEUED_BYTES);
         assert!(2 * bytes <= KNOWN_MAX_BYTES && 3 * bytes > KNOWN_MAX_BYTES);
 
@@ -2853,7 +2950,7 @@ mod tests {
         );
         assert_eq!(control.queue_bytes, 2 * bytes);
         for number in 1..=3 {
-            FlatStateCache::remember(&mut control, Arc::new(deploying(number)));
+            FlatStateCache::remember(&mut control, Arc::new(deploying(number).into()));
         }
         assert_eq!(control.known.len(), 2);
         assert!(control.known_bytes <= KNOWN_MAX_BYTES);
@@ -2865,7 +2962,14 @@ mod tests {
             Vec::with_capacity(MAX_QUEUED_BYTES / size_of::<AccountUpdate>() + 1),
             hash(100),
         );
-        assert!(changes_bytes(&roomy) > MAX_QUEUED_BYTES);
+        assert!(
+            changes_bytes(&InternalBlockStateChanges::from(block(
+                4,
+                3,
+                Vec::with_capacity(MAX_QUEUED_BYTES / size_of::<AccountUpdate>() + 1),
+                hash(100),
+            ))) > MAX_QUEUED_BYTES
+        );
         assert!(
             !cache.push_queued(&mut control, roomy),
             "spare capacity took the queue over its byte cap"
@@ -2878,10 +2982,165 @@ mod tests {
             ))),
             ..deploying(5)
         };
-        assert!(changes_bytes(&roomy_list) > MAX_QUEUED_BYTES);
+        assert!(
+            changes_bytes(&InternalBlockStateChanges::from(BlockStateChanges {
+                changes: StateChanges::AccessList(Arc::new(BlockAccessList::with_capacity(
+                    MAX_QUEUED_BYTES / size_of::<AccountChanges>() + 1,
+                ))),
+                ..deploying(5)
+            })) > MAX_QUEUED_BYTES
+        );
         assert!(
             !cache.push_queued(&mut control, roomy_list),
             "an access list's spare capacity took the queue over its byte cap"
         );
+    }
+
+    /// Freezing sparse `Vec<AccountUpdate>` batches into `Arc<[AccountUpdate]>` drops spare
+    /// vector capacity, while many small batches still count their per-`Arc` header and pointer
+    /// overhead against both queue and recent-block byte caps.
+    #[test]
+    fn batched_updates_trim_spare_capacity_and_account_for_arc_overhead() {
+        let cache = cache(1 << 20, 1 << 20);
+        // Sparse Vec (huge capacity, 1 element) converted to Arc<[AccountUpdate]> sheds spare room.
+        let mut sparse = Vec::with_capacity(MAX_QUEUED_BYTES / size_of::<AccountUpdate>() + 1);
+        sparse.push(AccountUpdate::new(address(1)));
+        let frozen: Arc<[AccountUpdate]> = Arc::from(sparse);
+        let sparse_block = InternalBlockStateChanges {
+            block_hash: hash(1),
+            parent_hash: hash(0),
+            fork: FORK,
+            generation: 0,
+            changes: InternalStateChanges::BatchedUpdates(vec![frozen]),
+            storage_roots: Vec::new(),
+            prior_storage_roots: Vec::new(),
+        };
+        assert!(
+            changes_bytes(&sparse_block) < 1024,
+            "frozen slice must not retain spare Vec capacity"
+        );
+        // Empty block changes still account for the outer `Arc` header, struct body, and deque
+        // pointer slot so near-limit admissions cannot overshoot the nominal cap.
+        let empty_block = InternalBlockStateChanges {
+            block_hash: hash(99),
+            parent_hash: hash(98),
+            fork: FORK,
+            generation: 0,
+            changes: InternalStateChanges::BatchedUpdates(Vec::new()),
+            storage_roots: Vec::new(),
+            prior_storage_roots: Vec::new(),
+        };
+        assert_eq!(
+            changes_bytes(&empty_block),
+            ARC_HEADER_BYTES
+                + size_of::<InternalBlockStateChanges>()
+                + size_of::<Arc<InternalBlockStateChanges>>()
+        );
+        let mut control = cache.control();
+        assert!(cache.push_queued(&mut control, sparse_block));
+
+        // Many tiny 1-element batches: each carries Arc<[AccountUpdate]> fat pointer + 2*usize
+        // Arc header + 1 AccountUpdate, which must trip MAX_QUEUED_BYTES and KNOWN_MAX_BYTES.
+        let per_batch_min =
+            size_of::<Arc<[AccountUpdate]>>() + 2 * size_of::<usize>() + size_of::<AccountUpdate>();
+        let batch_count = MAX_QUEUED_BYTES / per_batch_min + 1;
+        let small_batches = |number: u64, count: usize| {
+            let batches: Vec<Arc<[AccountUpdate]>> = (0..count)
+                .map(|i| Arc::from(vec![AccountUpdate::new(address(i as u64))]))
+                .collect();
+            InternalBlockStateChanges {
+                block_hash: hash(number),
+                parent_hash: hash(number - 1),
+                fork: FORK,
+                generation: 0,
+                changes: InternalStateChanges::BatchedUpdates(batches),
+                storage_roots: Vec::new(),
+                prior_storage_roots: Vec::new(),
+            }
+        };
+        let huge_small = small_batches(2, batch_count);
+        assert!(changes_bytes(&huge_small) > MAX_QUEUED_BYTES);
+        assert!(
+            !cache.push_queued(&mut control, huge_small),
+            "many small Arc batches must trip the queue byte cap"
+        );
+
+        let third_count = (KNOWN_MAX_BYTES / 3) / per_batch_min + 1;
+        for number in 10..=13 {
+            FlatStateCache::remember(&mut control, Arc::new(small_batches(number, third_count)));
+        }
+        assert!(control.known_bytes <= KNOWN_MAX_BYTES);
+        assert!(control.known.len() < 4);
+    }
+
+    /// Native `[u64; 4]` slot values round-trip identically through fills, block applies,
+    /// fork overlays, and `for_each_entry`, and `InternalStateChanges::BatchedUpdates` applies
+    /// identically to `StateChanges::Updates`.
+    #[test]
+    fn native_limbs_and_batched_updates_round_trip() {
+        let cache = cache(4 << 20, 4 << 20);
+        let view0 = cache.attach(hash(0), FORK, true, || true).unwrap();
+        let filled_val = U256([
+            0x0123_4567_89ab_cdef,
+            0xfedc_ba98_7654_3210,
+            0x1122_3344_5566_7788,
+            0x99aa_bbcc_ddee_ff00,
+        ]);
+        let updated_val = U256([
+            0xaaaa_bbbb_cccc_dddd,
+            0x1111_2222_3333_4444,
+            0x5555_6666_7777_8888,
+            0x9999_0000_eeee_ffff,
+        ]);
+        let slot1 = hash(1);
+        let slot2 = hash(2);
+        let filled_hash = view0.fill_account_with_hash(address(1), AccountState::default());
+        assert_eq!(filled_hash, Some(keccak(address(1))));
+        view0.fill_storage(address(1), slot1, filled_val);
+        assert_eq!(view0.storage(address(1), slot1), Some(filled_val));
+
+        let mut u1 = AccountUpdate::new(address(1));
+        u1.info = info(1, 50);
+        u1.added_storage.insert(slot1, updated_val);
+        let mut u2 = AccountUpdate::new(address(1));
+        u2.info = info(2, 75);
+        u2.added_storage.insert(slot2, filled_val);
+        let changes = InternalBlockStateChanges {
+            block_hash: hash(1),
+            parent_hash: hash(0),
+            fork: FORK,
+            generation: cache.generation(),
+            changes: InternalStateChanges::BatchedUpdates(vec![
+                Arc::from(vec![u1]),
+                Arc::from(vec![u2]),
+            ]),
+            storage_roots: vec![(keccak(address(1)), hash(99))],
+            prior_storage_roots: Vec::new(),
+        };
+        assert!(changes_bytes(&changes) > size_of::<InternalBlockStateChanges>());
+        cache.enqueue_internal(changes);
+        cache.settle();
+
+        let view1 = view(&cache, 1);
+        assert_eq!(view1.storage(address(1), slot1), Some(updated_val));
+        assert_eq!(view1.storage(address(1), slot2), Some(filled_val));
+        assert_eq!(view1.account(address(1)).unwrap().state.nonce, 2);
+
+        // ForkOverlay at parent hash(0) must restore `filled_val` for `slot1`.
+        let overlay = cache.attach(hash(0), FORK, false, || false).unwrap();
+        assert!(overlay.is_overlay());
+        assert_eq!(overlay.storage(address(1), slot1), Some(filled_val));
+        assert_eq!(overlay.storage(address(1), slot2), None);
+
+        // `for_each_entry` reports native limbs accurately too.
+        let mut seen = std::collections::HashMap::new();
+        cache.for_each_entry(
+            |_, _| {},
+            |addr, key, val| {
+                seen.insert((addr, key), val);
+            },
+        );
+        assert_eq!(seen.get(&(address(1), slot1)), Some(&updated_val));
+        assert_eq!(seen.get(&(address(1), slot2)), Some(&filled_val));
     }
 }

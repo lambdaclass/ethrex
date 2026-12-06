@@ -17,7 +17,8 @@ pub use ethrex_levm::StatelessValidator;
 pub use ethrex_levm::call_frame::CallFrameBackup;
 use ethrex_levm::db::gen_db::GeneralizedDatabase;
 pub use ethrex_levm::db::{
-    BLOATED_BATCH_THRESHOLD, CachingDatabase, Database as LevmDatabase, FlatAccount, FlatStateLayer,
+    BLOATED_BATCH_THRESHOLD, CachingDatabase, Database as LevmDatabase, DirectFlatView,
+    FlatAccount, FlatStateLayer,
 };
 pub use ethrex_levm::errors::{self, InternalError, VMError};
 use ethrex_levm::errors::{ExecutionReport, TxResult};
