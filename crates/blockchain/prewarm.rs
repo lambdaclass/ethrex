@@ -479,11 +479,14 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         header.blob_gas_used = Some(0);
     }
 
-    // DB stack pinned at the parent (head) state, mirroring
-    // execute_block_pipeline: StoreVmDatabase -> CachingDatabase. Reads
-    // populate the persistent RocksDB block/code caches underneath; the
-    // decoded layers here are throwaway.
-    let vm_db = match StoreVmDatabase::new(blockchain.storage.clone(), parent.clone()) {
+    // DB stack pinned at the parent (head) state via an unshared snapshot view,
+    // mirroring execute_block_pipeline: StoreVmDatabase(StateView) -> CachingDatabase.
+    // Pinning ensures a concurrent commit or reorg cannot expose newer disk state if
+    // execution later wraps this cache in `DirectFlatView` and a flat entry evicts.
+    let vm_db = match StoreVmDatabase::new_with_unshared_state_view(
+        blockchain.storage.clone(),
+        parent.clone(),
+    ) {
         Ok(vm_db) => vm_db,
         Err(e) => {
             warn!("Prewarm pass skipped: state db unavailable: {e}");
@@ -736,19 +739,24 @@ fn warm_merkle_paths(
     };
 
     for (addr, storage_root) in touched.accounts {
-        let hashed = keccak(addr.to_fixed_bytes());
-        walked_accounts.insert(addr, (hashed, storage_root));
         if should_stop() {
             return walked;
         }
+        let hashed = keccak(addr.to_fixed_bytes());
+        walked_accounts.insert(addr, (hashed, storage_root));
         let _ = state_trie.get_proof(hashed.as_bytes());
         walked += 1;
     }
 
     // Group new slots per account so each storage trie is opened once.
+    // Defer inserting into `walked_slots` until we have the account's storage root
+    // and actually attempt its proof (or observe an empty storage trie), so a slot
+    // published before its account is cached in the per-block shards (e.g. while a
+    // `DirectFlatView` serves the account from flat state) is not marked walked before
+    // a later pass can warm it.
     let mut by_account: SeededHashMap<Address, Vec<H256>> = Default::default();
     for (addr, key) in touched.slots {
-        if walked_slots.insert((addr, key)) {
+        if walked_accounts.contains_key(&addr) && !walked_slots.contains(&(addr, key)) {
             by_account.entry(addr).or_default().push(key);
         }
     }
@@ -762,6 +770,9 @@ fn warm_merkle_paths(
             continue;
         };
         if storage_root == *EMPTY_TRIE_HASH {
+            for key in keys {
+                walked_slots.insert((addr, key));
+            }
             continue;
         }
         let Ok(storage_trie) =
@@ -775,8 +786,10 @@ fn warm_merkle_paths(
             if should_stop() {
                 return walked;
             }
-            let _ = storage_trie.get_proof(&hash_key(&key));
-            walked += 1;
+            if walked_slots.insert((addr, key)) {
+                let _ = storage_trie.get_proof(&hash_key(&key));
+                walked += 1;
+            }
         }
     }
     walked
@@ -1031,5 +1044,96 @@ mod tests {
         assert_eq!(prewarm_pool_threads(16), 4);
         assert_eq!(prewarm_pool_threads(32), 6);
         assert_eq!(prewarm_pool_threads(128), 6);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[tokio::test]
+    async fn warm_merkle_paths_defers_walked_slots_until_account_root_is_known() {
+        use crate::flat_state_cache::{FlatStateCache, FlatStateCacheBudget};
+        use crate::vm::StoreVmDatabase;
+        use ethrex_common::types::{Fork, Genesis};
+        use ethrex_levm::db::Database as LevmDatabase;
+        use ethrex_storage::{EngineType, Store};
+        use ethrex_vm::DynVmDatabase;
+        use ethrex_vm::backends::{CachingDatabase, FlatStateLayer};
+        use std::path::Path;
+        use std::str::FromStr;
+
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("genesis loads");
+        let mut store = Store::new("", EngineType::InMemory).expect("store builds");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("genesis state is added");
+        let header = store
+            .get_block_header(0)
+            .expect("header reads")
+            .expect("genesis header exists");
+        let blockchain = Blockchain::default_with_store(store.clone());
+
+        let contract =
+            Address::from_str("0x8bebc8ba651aee624937e7d897853ac30c95a067").expect("address");
+        let contract_state = store
+            .get_account_state_by_root(header.state_root, contract)
+            .expect("account reads")
+            .expect("contract exists");
+        let slot = H256::from_low_u64_be(2);
+
+        let db = StoreVmDatabase::new(store, header.clone()).expect("state exists");
+        let inner: Arc<dyn LevmDatabase> = Arc::new(Box::new(db) as DynVmDatabase);
+        let cache = Arc::new(CachingDatabase::new(inner, false));
+        let flat = Arc::new(FlatStateCache::new(
+            FlatStateCacheBudget {
+                slot_bytes: 4 << 20,
+                account_bytes: 4 << 20,
+            },
+            false,
+        ));
+        let view = flat
+            .attach(header.hash(), Fork::Paris, true, || true)
+            .expect("empty cache attaches");
+        view.fill_account(contract, contract_state);
+        assert!(cache.attach_flat_state(view));
+
+        // A direct-flat reader serves `contract` from flat state (never copying it into
+        // `cache`'s account shards) and publishes the cold slot into `cache`'s storage shards.
+        let direct = cache.direct_flat_view();
+        let _ = direct.get_account_state(contract).unwrap();
+        let _ = direct.get_storage_value(contract, slot).unwrap();
+
+        let mut walked_accounts = SeededHashMap::default();
+        let mut walked_slots = SeededHashSet::default();
+
+        // Pass 1: account is not yet in per-block shards, so the slot cannot be proved yet
+        // and MUST NOT be marked in `walked_slots`.
+        let walked1 = warm_merkle_paths(
+            &blockchain,
+            &header,
+            &cache,
+            &mut walked_accounts,
+            &mut walked_slots,
+            &|| false,
+        );
+        assert_eq!(walked1, 0);
+        assert!(!walked_slots.contains(&(contract, slot)));
+
+        // Pass 2: a copying reader touches `contract`, populating its account shard entry;
+        // now `warm_merkle_paths` walks BOTH the account and the previously deferred slot.
+        let _ = cache.get_account_state(contract).unwrap();
+        let walked2 = warm_merkle_paths(
+            &blockchain,
+            &header,
+            &cache,
+            &mut walked_accounts,
+            &mut walked_slots,
+            &|| false,
+        );
+        assert_eq!(walked2, 2);
+        assert!(walked_accounts.contains_key(&contract));
+        assert!(walked_slots.contains(&(contract, slot)));
     }
 }

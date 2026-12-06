@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ethrex_common::Address;
 use ethrex_common::H256;
@@ -333,6 +333,15 @@ pub struct GeneralizedDatabase {
     /// Optional BAL cursor for lazy per-read prefix materialization.
     /// When set, account loads and storage reads consult the BAL before hitting the store.
     pub lazy_bal: Option<LazyBalCursor>,
+    /// Parent-state `(storage_root, hashed_address)` hints returned by
+    /// [`Database::get_account_state_with_root_hint`], kept locally so cold storage faults can
+    /// still pass the storage root and address hash down even if an intermediate flat cache
+    /// evicts the account between the account load and the first cold slot read.
+    ///
+    /// Bound to `parent_storage_meta_store` (`Weak::upgrade` + `Arc::ptr_eq`, ABA-free) so
+    /// replacing `self.store` with a different snapshot can never reuse stale hints.
+    parent_storage_meta: SeededHashMap<Address, super::StorageRootHint>,
+    parent_storage_meta_store: Option<Weak<dyn Database>>,
     /// Simulation-only precompile relocations (`movePrecompileToAddress`).
     /// `None` on every consensus path, where dispatch is unchanged.
     pub precompile_moves: Option<Arc<PrecompileMoves>>,
@@ -360,6 +369,8 @@ impl GeneralizedDatabase {
             reads_paused: false,
             tx_touched: None,
             lazy_bal: None,
+            parent_storage_meta: Default::default(),
+            parent_storage_meta_store: None,
             precompile_moves: None,
         }
     }
@@ -399,6 +410,8 @@ impl GeneralizedDatabase {
             reads_paused: false,
             tx_touched: None,
             lazy_bal: None,
+            parent_storage_meta: Default::default(),
+            parent_storage_meta_store: None,
             precompile_moves: None,
         }
     }
@@ -471,6 +484,8 @@ impl GeneralizedDatabase {
             reads_paused: false,
             tx_touched: None,
             lazy_bal: None,
+            parent_storage_meta: Default::default(),
+            parent_storage_meta_store: None,
             precompile_moves: None,
         }
     }
@@ -636,7 +651,24 @@ impl GeneralizedDatabase {
         }
 
         // Store fallback.
-        let state = self.store.get_account_state(address)?;
+        let (state, root_hint) = self.store.get_account_state_with_root_hint(address)?;
+        let same_store = self
+            .parent_storage_meta_store
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|s| Arc::ptr_eq(&s, &self.store));
+        if !same_store {
+            self.parent_storage_meta.clear();
+            self.parent_storage_meta_store = Some(Arc::downgrade(&self.store));
+        }
+        match root_hint {
+            Some(hint) => {
+                self.parent_storage_meta.insert(address, hint);
+            }
+            None => {
+                self.parent_storage_meta.remove(&address);
+            }
+        }
         let account = LevmAccount::from(state);
         if !self.skip_initial_tracking {
             self.initial_accounts_state.insert(address, account.clone());
@@ -1009,7 +1041,27 @@ impl GeneralizedDatabase {
         address: Address,
         key: H256,
     ) -> Result<U256, InternalError> {
-        let value = self.store.get_storage_value(address, key)?;
+        let same_store = self
+            .parent_storage_meta_store
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|s| Arc::ptr_eq(&s, &self.store));
+        if !same_store && !self.parent_storage_meta.is_empty() {
+            self.parent_storage_meta.clear();
+            self.parent_storage_meta_store = None;
+        }
+        let value = match same_store
+            .then(|| self.parent_storage_meta.get(&address).copied())
+            .flatten()
+        {
+            Some((storage_root, hashed_address)) => self.store.get_storage_value_with_root(
+                address,
+                key,
+                storage_root,
+                hashed_address,
+            )?,
+            None => self.store.get_storage_value(address, key)?,
+        };
         if self.skip_initial_tracking {
             return Ok(value);
         }
@@ -1161,6 +1213,8 @@ impl GeneralizedDatabase {
         }
         self.initial_accounts_state.clear();
         self.current_accounts_state.clear();
+        self.parent_storage_meta.clear();
+        self.parent_storage_meta_store = None;
         self.dirty_accounts.clear();
         self.dirty_storage.clear();
         self.dirty_storage_overflowed = false;

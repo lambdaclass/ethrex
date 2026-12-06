@@ -6754,6 +6754,40 @@ impl Store {
             disk: read_view,
         } = self.bind_flat_reads(state_root)?;
 
+        self.get_account_states_batch_with_view(
+            state_root,
+            addresses,
+            measure_io,
+            true,
+            &last_written,
+            &trie_cache,
+            &read_view,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_account_states_batch_with_view(
+        &self,
+        state_root: H256,
+        addresses: &[Address],
+        measure_io: bool,
+        flat_bound: bool,
+        last_written: &[u8],
+        trie_cache: &Arc<TrieLayerCache>,
+        read_view: &Arc<dyn StorageReadView>,
+    ) -> Result<
+        (
+            Vec<Option<AccountState>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        if addresses.is_empty() {
+            return Ok((Vec::new(), BatchReadCounts::ZERO));
+        }
+
         let mut results: Vec<Option<AccountState>> = vec![None; addresses.len()];
         // Per-address leaf paths (nibbles + leaf flag). Fixed 65 bytes on the stack/Vec
         // with zero per-address heap allocations.
@@ -6784,7 +6818,7 @@ impl Store {
         // past-frontier flat-KV pre-images). The per-address trie fallback goes
         // through `TrieWrapper`, which routes reads through the overlay.
         let overlay_active = trie_cache.overlay_serves(state_root);
-        let fkv_cursor: &[u8] = last_written.as_slice();
+        let fkv_cursor: &[u8] = last_written;
         for (i, path) in leaf_paths.iter().enumerate() {
             if let Some(decoded) = trie_cache.get_with(state_root, path.as_slice(), |value| {
                 if value.is_empty() {
@@ -6796,7 +6830,7 @@ impl Store {
                 results[i] = decoded?;
                 continue;
             }
-            if !overlay_active && fkv_cursor >= path.as_slice() {
+            if flat_bound && !overlay_active && fkv_cursor >= path.as_slice() {
                 fkv_indices.push(i);
             } else {
                 trie_indices.push(i);
@@ -6822,7 +6856,7 @@ impl Store {
                 }
             };
             let fkv_counts = sharded_flat_multi_get_into(
-                &read_view,
+                read_view,
                 ACCOUNT_FLATKEYVALUE,
                 &leaf_paths,
                 &fkv_indices,
@@ -6846,9 +6880,9 @@ impl Store {
                 measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
             let state_trie = self.open_state_trie_shared(
                 state_root,
-                Arc::clone(&read_view),
-                Arc::clone(&trie_cache),
-                last_written.clone(),
+                Arc::clone(read_view),
+                Arc::clone(trie_cache),
+                last_written.to_vec(),
             )?;
             if let Some(scope) = open_scope.as_ref() {
                 let (open_disk, open_total) = scope.take();
@@ -7014,6 +7048,42 @@ impl Store {
             disk: read_view,
         } = self.bind_flat_reads(state_root)?;
 
+        self.get_storage_values_batch_with_view(
+            state_root,
+            slots,
+            measure_io,
+            true,
+            &last_written,
+            &trie_cache,
+            &read_view,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_storage_values_batch_with_view(
+        &self,
+        state_root: H256,
+        slots: &[(H256, H256, H256)],
+        measure_io: bool,
+        flat_bound: bool,
+        last_written: &[u8],
+        trie_cache: &Arc<TrieLayerCache>,
+        read_view: &Arc<dyn StorageReadView>,
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        // The empty state holds no slot. The flat tables may still hold slots of the accounts
+        // it removed, so they are not read for it.
+        if slots.is_empty() || state_root == EMPTY_TRIE_HASH {
+            return Ok((vec![None; slots.len()], BatchReadCounts::ZERO));
+        }
+
         let mut results: Vec<Option<U256>> = vec![None; slots.len()];
         // Per-slot prefixed FKV leaf paths, fixed 131 bytes: 64 account-hash
         // nibbles + 1 (account leaf flag) + 1 (separator) + 64 hashed-slot
@@ -7043,7 +7113,7 @@ impl Store {
         // routes through the overlay. Mirrors the gate in
         // `get_storage_at_root` and `get_account_states_batch_by_root`.
         let overlay_active = trie_cache.overlay_serves(state_root);
-        let fkv_cursor: &[u8] = last_written.as_slice();
+        let fkv_cursor: &[u8] = last_written;
         for (i, path) in leaf_paths.iter().enumerate() {
             // A storage trie with the empty root holds no slot, whatever the flat tables still
             // hold for the account from before its storage was removed.
@@ -7064,7 +7134,7 @@ impl Store {
                 results[i] = decoded?;
                 continue;
             }
-            if !overlay_active && fkv_cursor >= path.as_slice() {
+            if flat_bound && !overlay_active && fkv_cursor >= path.as_slice() {
                 fkv_indices.push(i);
             } else {
                 trie_indices.push(i);
@@ -7097,7 +7167,7 @@ impl Store {
                 }
             };
             let fkv_counts = sharded_flat_multi_get_into(
-                &read_view,
+                read_view,
                 STORAGE_FLATKEYVALUE,
                 &leaf_paths,
                 &fkv_indices,
@@ -7123,7 +7193,8 @@ impl Store {
                 let i = trie_indices[0];
                 let (account_hash, storage_root, slot) = slots[i];
                 results[i] = self.storage_from_trie_in_view(
-                    (&read_view, &trie_cache, &last_written),
+                    (read_view, trie_cache, last_written),
+                    flat_bound,
                     state_root,
                     account_hash,
                     storage_root,
@@ -7136,7 +7207,7 @@ impl Store {
             } else {
                 let workers = trie_indices.len().min(8);
                 let chunk = trie_indices.len().div_ceil(workers);
-                let view = (&read_view, &trie_cache, &last_written);
+                let view = (read_view, trie_cache, last_written);
                 let (entries, worker_counts) = std::thread::scope(|scope| {
                     let handles: Vec<_> = trie_indices
                         .chunks(chunk)
@@ -7153,6 +7224,7 @@ impl Store {
                                         i,
                                         self.storage_from_trie_in_view(
                                             view,
+                                            flat_bound,
                                             state_root,
                                             account_hash,
                                             storage_root,
@@ -7845,6 +7917,19 @@ impl Store {
         self.open_state_view(state_root, false)
     }
 
+    /// Opens a caller-private pinned [`StateView`] without sharing or installing it in
+    /// `latest_block_header`'s recent-state table (avoiding `HeadStateReads` lock overhead
+    /// for block execution and prewarming, which keep their own caches).
+    pub fn unshared_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
+        let Some(pinned) = self.pin_state(state_root)? else {
+            return Ok(None);
+        };
+        Ok(Some(StateView {
+            store: self.clone(),
+            pinned: Arc::new(pinned),
+        }))
+    }
+
     fn open_state_view(
         &self,
         state_root: H256,
@@ -7901,16 +7986,31 @@ impl Store {
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
     /// node does not hold that state.
     fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
-        // The order matters. The flat-key-value frontier only moves forward while
-        // it is generated, so reading it before the snapshot never has reads skip
-        // the trie for keys the snapshot has no flat value for yet. A commit
-        // writes the disk before it drops the committed layer from the cache, so
-        // taking the snapshot before the cache can pair an older disk with a newer
-        // cache, where the root then reads as not held, but never a newer disk with
-        // layers it has already absorbed, which would answer with newer state.
-        let last_written = self.last_written()?;
-        let read_view = self.backend.begin_snapshot_read()?;
-        let cache = self.gated_snapshot(state_root)?;
+        // Snapshot `fkv_complete` BEFORE taking the RocksDB snapshot so a generator that
+        // finishes after the snapshot was opened never causes reads to assume flat-KV covers
+        // keys absent from `read_view`.
+        let fkv_complete = self.fkv_complete.load(Ordering::Acquire);
+        // Prefer `bind_flat_reads` so the snapshot and trie cache are proven consistent for
+        // direct flat-KV reads (point and batch) as well as trie reads. Fall back to the
+        // historical trie-only pin when `state_root` is empty or does not reach the current
+        // disk root (e.g. an archive root).
+        let (last_written, read_view, cache, flat_bound) = if state_root != EMPTY_TRIE_HASH
+            && let Ok(view) = self.bind_flat_reads(state_root)
+        {
+            (view.last_written, view.disk, view.trie_cache, true)
+        } else {
+            // The order matters. The flat-key-value frontier only moves forward while
+            // it is generated, so reading it before the snapshot never has reads skip
+            // the trie for keys the snapshot has no flat value for yet. A commit
+            // writes the disk before it drops the committed layer from the cache, so
+            // taking the snapshot before the cache can pair an older disk with a newer
+            // cache, where the root then reads as not held, but never a newer disk with
+            // layers it has already absorbed, which would answer with newer state.
+            let last_written = self.last_written()?;
+            let read_view = self.backend.begin_snapshot_read()?;
+            let cache = self.gated_snapshot(state_root)?;
+            (last_written, read_view, cache, false)
+        };
         let state_trie = self.open_state_trie_shared(
             state_root,
             read_view.clone(),
@@ -7926,6 +8026,8 @@ impl Store {
             read_view,
             cache,
             last_written,
+            flat_bound,
+            fkv_complete,
             state_trie,
             reads: None,
         }))
@@ -8305,19 +8407,22 @@ impl Store {
     /// Reads `slot` of the account at `account_hash` from the trie at `state_root` through a
     /// bound view (`read_view`, `trie_cache`, `last_written`), as the trie path of
     /// [`Self::get_storage_at_root_with_known_storage_root`] does through the live store.
+    #[allow(clippy::too_many_arguments)]
     fn storage_from_trie_in_view(
         &self,
         (read_view, trie_cache, last_written): (
             &Arc<dyn StorageReadView>,
             &Arc<TrieLayerCache>,
-            &Vec<u8>,
+            &[u8],
         ),
+        flat_bound: bool,
         state_root: H256,
         account_hash: H256,
         storage_root: H256,
         slot: H256,
     ) -> Result<Option<U256>, StoreError> {
-        let use_fkv = Self::flatkeyvalue_computed_with_last_written(account_hash, last_written)
+        let use_fkv = flat_bound
+            && Self::flatkeyvalue_computed_with_last_written(account_hash, last_written)
             && !trie_cache.overlay_serves(state_root);
         if !use_fkv && storage_root == EMPTY_TRIE_HASH {
             return Ok(None);
@@ -8333,7 +8438,7 @@ impl Store {
             storage_root,
             Arc::clone(read_view),
             Arc::clone(trie_cache),
-            last_written.clone(),
+            last_written.to_vec(),
         )?;
         storage_trie
             .get(&hash_key_fixed(&slot))?
@@ -8981,6 +9086,11 @@ struct PinnedState {
     read_view: Arc<dyn StorageReadView>,
     cache: Arc<TrieLayerCache>,
     last_written: Vec<u8>,
+    /// Whether `(read_view, cache, last_written)` was bound via `bind_flat_reads` and is
+    /// therefore proven consistent for direct flat-KV reads (both point and batch).
+    flat_bound: bool,
+    /// Snapshot of `Store::fkv_complete` observed before `read_view` was opened.
+    fkv_complete: bool,
     state_trie: Trie,
     /// The reads made through a recent head's pinned state, kept for the views that share
     /// it. `None` on a view opened for one caller.
@@ -9006,13 +9116,81 @@ impl StateView {
         if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
             return Ok(account);
         }
-        let account = self
-            .store
-            .get_account_state_from_trie(&self.pinned.state_trie, address)?;
+        let pinned = &self.pinned;
+        let account = if pinned.flat_bound
+            && pinned.fkv_complete
+            && !pinned.cache.overlay_serves(pinned.state_root)
+        {
+            let hashed_address = hash_address_fixed(&address);
+            let key = account_leaf_key(&hashed_address);
+            if let Some(decoded) = pinned.cache.get_with(pinned.state_root, &key, |bytes| {
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    AccountState::decode(bytes)
+                        .map(Some)
+                        .map_err(StoreError::RLPDecode)
+                }
+            }) {
+                decoded?
+            } else {
+                let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
+                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                    .then(std::time::Instant::now);
+                let mut io_elapsed = None;
+                let _ =
+                    pinned
+                        .read_view
+                        .get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
+                            if let Some(start) = io_start {
+                                io_elapsed = Some(start.elapsed());
+                            }
+                            if !bytes.is_empty() {
+                                decoded = AccountState::decode(bytes)
+                                    .map(Some)
+                                    .map_err(StoreError::RLPDecode);
+                            }
+                        })?;
+                if let Some(start) = io_start {
+                    ethrex_common::utils::backend_read_metrics::record_duration(
+                        io_elapsed.unwrap_or_else(|| start.elapsed()),
+                    );
+                }
+                decoded?
+            }
+        } else {
+            self.store
+                .get_account_state_from_trie(&pinned.state_trie, address)?
+        };
         if let Some(reads) = reads {
             reads.remember_account(address, account);
         }
         Ok(account)
+    }
+
+    /// Batched account lookup served entirely from this pinned snapshot and trie cache,
+    /// without re-binding against the live store.
+    pub fn account_states_batch(
+        &self,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<AccountState>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        let pinned = &self.pinned;
+        self.store.get_account_states_batch_with_view(
+            pinned.state_root,
+            addresses,
+            measure_io,
+            pinned.flat_bound,
+            &pinned.last_written,
+            &pinned.cache,
+            &pinned.read_view,
+        )
     }
 
     /// The state trie of this view's state, for a caller that changes it in memory to
@@ -9058,27 +9236,95 @@ impl StateView {
         storage_root: H256,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
+        if storage_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
         let reads = self.pinned.reads.as_ref();
         if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
             return Ok(value);
         }
         let pinned = &self.pinned;
-        let storage_trie = self.store.open_storage_trie_shared(
-            hashed_address,
-            pinned.state_root,
-            storage_root,
-            pinned.read_view.clone(),
-            pinned.cache.clone(),
-            pinned.last_written.clone(),
-        )?;
-        let value = storage_trie
-            .get(&hash_key_fixed(&storage_key))?
-            .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
-            .transpose()?;
+        let value = if pinned.flat_bound
+            && pinned.fkv_complete
+            && !pinned.cache.overlay_serves(pinned.state_root)
+        {
+            let hashed_key = hash_key_fixed(&storage_key);
+            let key = prefixed_storage_leaf_key(&hashed_address, &hashed_key);
+            if let Some(decoded) = pinned.cache.get_with(pinned.state_root, &key, |bytes| {
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
+                }
+            }) {
+                decoded?
+            } else {
+                let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
+                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                    .then(std::time::Instant::now);
+                let mut io_elapsed = None;
+                let _ =
+                    pinned
+                        .read_view
+                        .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
+                            if let Some(start) = io_start {
+                                io_elapsed = Some(start.elapsed());
+                            }
+                            if !bytes.is_empty() {
+                                decoded =
+                                    U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
+                            }
+                        })?;
+                if let Some(start) = io_start {
+                    ethrex_common::utils::backend_read_metrics::record_duration(
+                        io_elapsed.unwrap_or_else(|| start.elapsed()),
+                    );
+                }
+                decoded?
+            }
+        } else {
+            let storage_trie = self.store.open_storage_trie_shared(
+                hashed_address,
+                pinned.state_root,
+                storage_root,
+                pinned.read_view.clone(),
+                pinned.cache.clone(),
+                pinned.last_written.clone(),
+            )?;
+            storage_trie
+                .get(&hash_key_fixed(&storage_key))?
+                .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
+                .transpose()?
+        };
         if let Some(reads) = reads {
             reads.remember_slot((address, storage_key), value);
         }
         Ok(value)
+    }
+
+    /// Batched storage lookup served entirely from this pinned snapshot and trie cache,
+    /// without re-binding against the live store.
+    pub fn storage_values_batch(
+        &self,
+        slots: &[(H256, H256, H256)],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<Option<U256>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        StoreError,
+    > {
+        let pinned = &self.pinned;
+        self.store.get_storage_values_batch_with_view(
+            pinned.state_root,
+            slots,
+            measure_io,
+            pinned.flat_bound,
+            &pinned.last_written,
+            &pinned.cache,
+            &pinned.read_view,
+        )
     }
 
     /// The value of `address`'s storage slot `storage_key`, or `None` if unset.
