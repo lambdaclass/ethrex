@@ -11885,6 +11885,9 @@ impl LEVM {
             canonical_pay_frame,
         ) {
             Ok(sim) => sim,
+            // A failed read says nothing about the transaction: report it as the
+            // database failure it is, so the caller does not take it for a rejection.
+            Err(err) if err.is_database() => return Err(EvmError::from(err)),
             Err(err) => {
                 // A preamble / VM error means the prefix cannot be validated;
                 // treat it as a (conservative) rejection rather than failing the

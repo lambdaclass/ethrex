@@ -4053,54 +4053,121 @@ mod database_failure_in_frame {
         }
     }
 
-    fn run(failing: Option<Address>) -> Result<ExecutionReport, VMError> {
-        let tx = frame_tx_with_frames(vec![verify_frame(FUNDED_SENDER)]);
+    /// PUSH1 0xBB; BALANCE; POP; STOP.
+    const PROBE_CODE: &[u8] = &[0x60, 0xBB, 0x31, 0x50, 0x00];
+
+    fn run(
+        failing: Option<Address>,
+        frames: Vec<Frame>,
+        accounts: &[SeededAccount],
+    ) -> (Result<ExecutionReport, VMError>, GeneralizedDatabase) {
+        let tx = frame_tx_with_frames(frames);
         let mut cache: FxHashMap<Address, Account> = FxHashMap::default();
-        cache.insert(
-            FUNDED_SENDER,
-            Account::new(
-                AUTO_SEED_SENDER_BALANCE,
-                Code::from_bytecode(Bytes::from_static(PROBE_THEN_APPROVE_CODE), &NativeCrypto),
-                0,
-                FxHashMap::default(),
-            ),
-        );
+        for (address, balance, nonce, code) in accounts {
+            cache.insert(
+                *address,
+                Account::new(
+                    *balance,
+                    Code::from_bytecode(code.clone(), &NativeCrypto),
+                    *nonce,
+                    FxHashMap::default(),
+                ),
+            );
+        }
         let mut db =
             GeneralizedDatabase::new_with_account_state(Arc::new(FailingRead { failing }), cache);
         let env = frame_tx_env(&tx);
         let transaction = Transaction::FrameTransaction(tx);
-        let mut vm = VM::new(
-            env,
-            &mut db,
-            &transaction,
-            LevmCallTracer::disabled(),
-            VMType::L1,
-            &NativeCrypto,
-            None,
+        let result = {
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &transaction,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                &NativeCrypto,
+                None,
+            )
+            .expect("VM::new should succeed for a frame tx");
+            vm.execute()
+        };
+        (result, db)
+    }
+
+    fn is_database_error(result: &Result<ExecutionReport, VMError>) -> bool {
+        matches!(
+            result,
+            Err(VMError::Internal(e)) if matches!(e.as_ref(), InternalError::Database(_))
         )
-        .expect("VM::new should succeed for a frame tx");
-        vm.execute()
     }
 
     #[test]
     fn a_failed_read_in_a_verify_frame_is_a_database_error() {
+        let accounts = [(
+            FUNDED_SENDER,
+            AUTO_SEED_SENDER_BALANCE,
+            0,
+            Bytes::from_static(PROBE_THEN_APPROVE_CODE),
+        )];
+        let frames = || vec![verify_frame(FUNDED_SENDER)];
+
         // Control: with the read healthy the transaction is valid, so the failure below
         // is the only thing that can make it fail.
-        let report = run(None).expect("the frame tx is valid when the read succeeds");
+        let (result, _) = run(None, frames(), &accounts);
+        let report = result.expect("the frame tx is valid when the read succeeds");
         assert!(
             matches!(report.result, TxResult::Success),
             "{:?}",
             report.result
         );
 
-        let result = run(Some(Address::from_low_u64_be(PROBED)));
+        let (result, db) = run(Some(Address::from_low_u64_be(PROBED)), frames(), &accounts);
         assert!(
-            matches!(
-                &result,
-                Err(VMError::Internal(e)) if matches!(e.as_ref(), InternalError::Database(_))
-            ),
+            is_database_error(&result),
             "a failed read in a VERIFY frame must surface as a database error, not as \
              an invalid transaction; got {result:?}"
         );
+        assert_db_cache_unchanged(&db, &accounts);
+    }
+
+    /// A read that fails in a frame after an earlier frame approved payment leaves no
+    /// trace of the transaction in the shared database: no nonce increment, no fee
+    /// debit. A payload builder skips the failed transaction and keeps building on
+    /// that database.
+    #[test]
+    fn a_failed_read_after_approval_leaves_no_state() {
+        let probe = Address::from_low_u64_be(0xCC);
+        let accounts = [
+            (
+                FUNDED_SENDER,
+                AUTO_SEED_SENDER_BALANCE,
+                0,
+                Bytes::from(APPROVE_BOTH_CODE.to_vec()),
+            ),
+            (probe, U256::zero(), 0, Bytes::from_static(PROBE_CODE)),
+        ];
+        let frames = || {
+            vec![
+                verify_frame(FUNDED_SENDER),
+                Frame {
+                    mode: u8::from(FrameMode::Default),
+                    flags: 0,
+                    target: Some(probe),
+                    gas_limit: 100_000,
+                    value: U256::zero(),
+                    data: Bytes::new(),
+                },
+            ]
+        };
+
+        // Control: the approval charges the sender and bumps its nonce.
+        let (result, db) = run(None, frames(), &accounts);
+        result.expect("the frame tx is valid when the read succeeds");
+        assert_eq!(nonce_of(&db, FUNDED_SENDER), 1);
+        assert!(balance_of(&db, FUNDED_SENDER) < AUTO_SEED_SENDER_BALANCE);
+
+        let (result, db) = run(Some(Address::from_low_u64_be(PROBED)), frames(), &accounts);
+        assert!(is_database_error(&result), "got {result:?}");
+        assert_db_cache_unchanged(&db, &accounts);
     }
 }

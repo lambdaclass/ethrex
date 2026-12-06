@@ -2270,9 +2270,11 @@ async fn classify_execution(
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
         // the block is. Recording it as bad would make us reject our own canonical chain
         // and everything built on it. Answer as for any known block whose state we
-        // cannot rebuild, as the fast path above does.
+        // cannot rebuild, as the fast path above does. A failure of this node (a
+        // database read) is not that: the state was not rebuilt, so it is answered with
+        // the internal error below, never as the block's status.
         Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))
-            if reexecuting_canonical_block =>
+            if reexecuting_canonical_block && error.is_invalid_block() =>
         {
             error!(%block_hash, %block_number, "Re-executing a canonical block failed, keeping it: {error}");
             payload_status_for_existing_block(

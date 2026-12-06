@@ -1571,8 +1571,6 @@ impl<'a> VM<'a> {
     /// Execute a frame transaction (EIP-8141).
     /// This bypasses the normal prepare/finalize hooks and orchestrates per-frame execution.
     fn execute_frame_tx(&mut self) -> Result<ExecutionReport, VMError> {
-        use crate::errors::TxResult;
-
         // EIP-8141 fork gating: reject frame transactions observed in a block or
         // submitted to any non-mempool entry point before Hegota activates.
         if self.env.config.fork < Fork::Hegota {
@@ -1687,6 +1685,27 @@ impl<'a> VM<'a> {
         let tx_level_checkpoint = self
             .state_journal
             .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
+
+        // Every error out of the frames, a database failure as much as an invalid
+        // transaction, leaves the shared database as it was before the transaction: a
+        // payload builder that skips the transaction keeps building on it.
+        let result = self.execute_frames(frame_tx, sender, tx_level_checkpoint.clone());
+        if result.is_err() {
+            self.state_journal.rollback(tx_level_checkpoint, self.db)?;
+        }
+        result
+    }
+
+    /// The frames of `frame_tx`, run after [`Self::execute_frame_tx`]'s validation, and
+    /// the transaction's gas finalization. On `Err` the caller rolls the shared database
+    /// back to `tx_level_checkpoint`.
+    fn execute_frames(
+        &mut self,
+        frame_tx: ethrex_common::types::FrameTransaction,
+        sender: Address,
+        tx_level_checkpoint: crate::call_frame::StateJournalCheckpoint,
+    ) -> Result<ExecutionReport, VMError> {
+        use crate::errors::TxResult;
 
         // ENTRY_POINT address used as caller for DEFAULT/VERIFY frames
         let entry_point = ethrex_common::types::frame_tx_entry_point();
@@ -2197,8 +2216,8 @@ impl<'a> VM<'a> {
         if tx_invalid {
             // TX is invalid — Err must leave `db.current_accounts_state`
             // unchanged from before the tx (same contract as non-frame
-            // `execute()`). Roll back every frame's effects to `tx_level_checkpoint`.
-            self.state_journal.rollback(tx_level_checkpoint, self.db)?;
+            // `execute()`). `execute_frame_tx` rolls every frame's effects back to
+            // `tx_level_checkpoint`.
             return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));

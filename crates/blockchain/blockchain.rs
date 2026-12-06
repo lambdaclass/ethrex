@@ -2731,7 +2731,8 @@ impl Blockchain {
         let trie = self
             .storage
             .state_trie(first_block_header.parent_hash)
-            .map_err(|_| ChainError::ParentStateNotFound)?
+            // A failed read stays a storage error; only an absent state is missing.
+            .map_err(ChainError::StoreError)?
             .ok_or(ChainError::ParentStateNotFound)?;
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
 
@@ -2922,7 +2923,7 @@ impl Blockchain {
             let (new_state_trie_witness, updated_trie) = TrieLogger::open_trie(
                 self.storage
                     .state_trie(block.header.hash())
-                    .map_err(|_| ChainError::ParentStateNotFound)?
+                    .map_err(ChainError::StoreError)?
                     .ok_or(ChainError::ParentStateNotFound)?,
             );
 
@@ -3062,7 +3063,8 @@ impl Blockchain {
         let trie = self
             .storage
             .state_trie(parent_header.hash())
-            .map_err(|_| ChainError::ParentStateNotFound)?
+            // A failed read stays a storage error; only an absent state is missing.
+            .map_err(ChainError::StoreError)?
             .ok_or(ChainError::ParentStateNotFound)?;
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
 
@@ -4759,6 +4761,9 @@ impl Blockchain {
                         }
                         // Simulation passed flag is false: evict.
                         Ok(_) => true,
+                        // A failed read says nothing about the tx: keep it, as
+                        // for the balance read above.
+                        Err(error) if error.is_local_failure() => false,
                         // A simulation error means the prefix can no longer be
                         // validated against the new state: evict (conservative).
                         Err(_) => true,
