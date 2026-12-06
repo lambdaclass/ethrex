@@ -364,7 +364,7 @@ async fn trace_transaction(
         acquire_rpc_evm_permit(RpcEvmClass::Heavy, Some(remaining()), TRACING_TIMEOUT).await?;
     let blockchain = context.blockchain.clone();
     let with_log = matches!(&tracer, BlockTracer::Call(config) if config.with_log);
-    let (parents, log_index_base) = tokio::time::timeout(remaining(), async {
+    let (parents, log_index_base) = spawned_rt::tasks::timeout(remaining(), async {
         let parents = blockchain
             .trace_parents(block.header.parent_hash, reexec)
             .await?;
@@ -822,7 +822,7 @@ async fn trace_block<T: Send + 'static>(
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let permit =
         acquire_rpc_evm_permit(RpcEvmClass::Heavy, Some(remaining()), TRACING_TIMEOUT).await?;
-    let parents = tokio::time::timeout(
+    let parents = spawned_rt::tasks::timeout(
         remaining(),
         context
             .blockchain
@@ -1074,7 +1074,7 @@ impl RawRpcHandler for TraceCallRequest {
         let (state, log_index_base) = match block {
             // The nonce, when missing, is read from this same state by the trace itself.
             None => (TraceCallState::Stored(header), 0),
-            Some(block) => tokio::time::timeout(remaining(), async {
+            Some(block) => spawned_rt::tasks::timeout(remaining(), async {
                 // A missing nonce comes from the block's committed state, read first, as
                 // `handle` reads it.
                 if transaction.nonce.is_none() {

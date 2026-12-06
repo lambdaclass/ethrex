@@ -570,7 +570,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
-        let server = tokio::spawn(crate::server::serve(
+        let server = spawned_rt::tasks::spawn(crate::server::serve(
             listener,
             router,
             crate::server::HttpServerConfig::default(),
@@ -586,7 +586,7 @@ mod tests {
             .await
             .unwrap();
         let mut response = Vec::new();
-        tokio::time::timeout(
+        spawned_rt::tasks::timeout(
             std::time::Duration::from_secs(10),
             stream.read_to_end(&mut response),
         )

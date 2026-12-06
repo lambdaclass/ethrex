@@ -733,7 +733,9 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         let lookup =
             (parts.payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
                 let storage = context.storage.clone();
-                tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+                spawned_rt::tasks::spawn_blocking(move || {
+                    storage.get_block_header_by_hash(claimed_hash)
+                })
             });
         let Ok((transactions, transactions_root)) =
             decode_hex_transactions_with_root(&parts.payload.transactions)
@@ -1611,7 +1613,9 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
         let tx_count = borrowed.transactions.len();
         let lookup = (tx_count >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
             let storage = context.storage.clone();
-            tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+            spawned_rt::tasks::spawn_blocking(move || {
+                storage.get_block_header_by_hash(claimed_hash)
+            })
         });
 
         let (transactions, transactions_root) =
@@ -1894,7 +1898,7 @@ async fn get_block_and_claimed_header_from_payload(
     let claimed_hash = payload.block_hash;
     let lookup = (payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
         let storage = storage.clone();
-        tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+        spawned_rt::tasks::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
     });
     let block = get_block_from_payload(
         payload,
@@ -2131,7 +2135,7 @@ async fn try_execute_payload(
             // still waiting on `execution_result`; once `classify_execution` begins, let
             // it run to completion so `_classifier_token` is held until any DB write
             // finishes.
-            tokio::spawn(async move {
+            spawned_rt::tasks::spawn(async move {
                 let _classifier_token = classifier_token;
                 let result = tokio::select! {
                     biased;
@@ -2190,7 +2194,7 @@ pub(crate) async fn stash_accepted_block(
         RpcErr::Internal("Auth-RPC server is shutting down; refusing payload stash".to_string())
     })?;
     let stash_storage = storage.clone();
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         let _write_token = write_token;
         stash_storage.add_block(block).await
     })
@@ -2981,7 +2985,7 @@ mod tests {
         else {
             panic!("nothing else is executing the block");
         };
-        let response = tokio::time::timeout(
+        let response = spawned_rt::tasks::timeout(
             std::time::Duration::from_secs(5),
             new_payload_v4(&ctx, &forged),
         )

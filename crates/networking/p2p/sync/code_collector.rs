@@ -4,9 +4,9 @@ use crate::sync::SyncError;
 use crate::utils::{dump_to_file, get_code_hashes_snapshot_file};
 use ethrex_common::H256;
 use ethrex_rlp::encode::RLPEncode;
+use spawned_rt::tasks::JoinSet;
 use std::collections::HashSet;
 use std::path::PathBuf;
-use tokio::task::JoinSet;
 use tracing::error;
 
 /// Manages code hash collection and async file writing

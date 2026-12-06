@@ -140,7 +140,7 @@ async fn heal_state_trie(
     // interval — logged value is a per-interval rate, not a cumulative total.
     let mut backpressure_stalls: usize = 0;
     let mut nodes_to_write: Vec<(Nibbles, Node)> = Vec::new();
-    let mut db_joinset = tokio::task::JoinSet::new();
+    let mut db_joinset = spawned_rt::tasks::JoinSet::new();
 
     // channel to send the tasks to the peers
     let (task_sender, mut task_receiver) =
@@ -156,7 +156,7 @@ async fn heal_state_trie(
         // Unconditional yield: ensures we cooperate with the tokio runtime even
         // when backpressure skips the dispatch branch (which holds the only
         // other yield point) and the response channel is empty.
-        tokio::task::yield_now().await;
+        spawned_rt::tasks::yield_now().await;
 
         if last_update.elapsed() >= SHOW_PROGRESS_INTERVAL_DURATION {
             let num_peers = peers
@@ -303,14 +303,14 @@ async fn heal_state_trie(
                         }
 
                         // Sleep a bit to avoid busy polling
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        spawned_rt::tasks::sleep(Duration::from_millis(10)).await;
                         continue;
                     };
 
                     let tx = task_sender.clone();
                     inflight_tasks += 1;
 
-                    tokio::spawn(async move {
+                    spawned_rt::tasks::spawn(async move {
                         // TODO: check errors to determine whether the current block is stale
                         let response =
                             request_state_trienodes(connection, permit, state_root, batch.clone())
@@ -593,7 +593,7 @@ mod tests {
             &mut storage_accounts,
             &mut code_hash_collector,
         );
-        let done = tokio::time::timeout(Duration::from_secs(10), healing)
+        let done = spawned_rt::tasks::timeout(Duration::from_secs(10), healing)
             .await
             .expect("healing returns once its deadline has passed")
             .expect("healing does not fail");

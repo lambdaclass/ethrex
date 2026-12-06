@@ -488,7 +488,7 @@ impl CallBundleRequest {
         .await?;
         let replay = match self.transaction_index {
             Some(index) => Some(
-                tokio::time::timeout(
+                spawned_rt::tasks::timeout(
                     budget.saturating_sub(started.elapsed()),
                     replay_before_bundle(&context, &parent, fields.number, index),
                 )

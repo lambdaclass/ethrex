@@ -266,7 +266,7 @@ impl PeerConnection {
             .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
 
         // Wait for the response or timeout. This blocks the calling task (and not the ConnectionServer task)
-        match tokio::time::timeout(timeout, oneshot_rx).await {
+        match spawned_rt::tasks::timeout(timeout, oneshot_rx).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(error)) => Err(PeerConnectionError::RecvError(error.to_string())),
             Err(_timeout) => {
@@ -555,7 +555,7 @@ impl PeerConnectionServer {
         // Bound the handshake: a peer that opens TCP and then stalls must not park this
         // actor + socket forever (otherwise established sockets accumulate above the peer
         // target). On timeout the handshake future is dropped, closing the socket.
-        let handshake_result = match tokio::time::timeout(
+        let handshake_result = match spawned_rt::tasks::timeout(
             HANDSHAKE_TIMEOUT,
             handshake::perform(state, eth_version.clone(), snap_version.clone()),
         )
@@ -1563,9 +1563,9 @@ pub(crate) fn spawn_outbound_writer(
     // the bounded queue closes.
     let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_timed_out = timed_out.clone();
-    tokio::spawn(async move {
+    spawned_rt::tasks::spawn(async move {
         while let Some(message) = rx.recv().await {
-            match tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, sink.send(message)).await {
+            match spawned_rt::tasks::timeout(OUTBOUND_SEND_TIMEOUT, sink.send(message)).await {
                 Ok(Ok(())) => {}
                 // Send error: the socket is gone; let the closed queue surface as `Disconnected`.
                 Ok(Err(_)) => break,
@@ -1852,7 +1852,7 @@ async fn handle_incoming_message(
                 let peer = state.node.to_string();
                 #[cfg(feature = "l2")]
                 let is_l2_mode = state.l2_state.is_supported();
-                tokio::spawn(async move {
+                spawned_rt::tasks::spawn(async move {
                     for tx in txs.transactions {
                         #[cfg(feature = "l2")]
                         if (is_l2_mode && matches!(tx, Transaction::EIP4844Transaction(_)))
@@ -1905,7 +1905,7 @@ async fn handle_incoming_message(
             // Offload synchronous storage/RLP/hashing work off the connection task,
             // as for the snap/2 variant below.
             let storage = state.storage.clone();
-            let response = tokio::task::spawn_blocking(move || {
+            let response = spawned_rt::tasks::spawn_blocking(move || {
                 build_block_access_lists_response(id, &block_hashes, &storage)
             })
             .await
@@ -2386,9 +2386,10 @@ async fn handle_incoming_message(
             // which is CPU-bound; keep it off the connection task and the shared
             // runtime workers, as for `GetBlockAccessLists`.
             let blockchain = state.blockchain.clone();
-            let response = tokio::task::spawn_blocking(move || req.handle(&blockchain.mempool))
-                .await
-                .map_err(|e| PeerConnectionError::InternalError(e.to_string()))?;
+            let response =
+                spawned_rt::tasks::spawn_blocking(move || req.handle(&blockchain.mempool))
+                    .await
+                    .map_err(|e| PeerConnectionError::InternalError(e.to_string()))?;
             send(state, Message::Cells(response)).await?;
         }
         // eth/72 (EIP-8070): Cells ingest — verify received cells against the
@@ -2584,7 +2585,7 @@ async fn handle_incoming_message(
             // so other peers/messages keep flowing on this tokio worker.
             let storage = state.storage.clone();
             let response =
-                tokio::task::spawn_blocking(move || build_snap2_bal_response(req, &storage))
+                spawned_rt::tasks::spawn_blocking(move || build_snap2_bal_response(req, &storage))
                     .await
                     .map_err(|e| PeerConnectionError::InternalError(e.to_string()))??;
             send(state, Message::Snap2BlockAccessLists(response)).await?

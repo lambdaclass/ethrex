@@ -94,7 +94,7 @@ async fn wait_for_flat_tables(store: &Store) {
             started.elapsed() < Duration::from_secs(60),
             "flat key-value generation did not finish"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        spawned_rt::tasks::sleep(Duration::from_millis(20)).await;
     }
 }
 

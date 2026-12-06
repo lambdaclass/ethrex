@@ -392,7 +392,7 @@ mod tests {
         let (context, _) = context_with_syncer().await;
         let polls = (0..64).map(|_| {
             let context = context.clone();
-            tokio::spawn(async move { Syncing.handle_typed(context).await })
+            spawned_rt::tasks::spawn(async move { Syncing.handle_typed(context).await })
         });
         for status in futures::future::join_all(polls).await {
             let status = status.unwrap();

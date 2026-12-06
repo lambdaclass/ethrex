@@ -36,6 +36,7 @@ use ethrex_storage::{Store, error::StoreError};
 use ethrex_trie::TrieError;
 use ethrex_trie::trie_sorted::TrieGenerationError;
 use spawned_concurrency::error::ActorError;
+use spawned_rt::time::Instant;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
@@ -43,7 +44,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::mpsc::error::SendError;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -448,7 +448,7 @@ async fn probe_sync_head_number(peers: &mut PeerHandler, sync_head: H256) -> Opt
             }
         }
         if attempt < PROBE_SYNC_HEAD_ATTEMPTS {
-            tokio::time::sleep(PROBE_SYNC_HEAD_RETRY_DELAY).await;
+            spawned_rt::tasks::sleep(PROBE_SYNC_HEAD_RETRY_DELAY).await;
         }
     }
     None
@@ -479,7 +479,7 @@ pub enum SyncError {
     #[error(transparent)]
     Rlp(#[from] RLPDecodeError),
     #[error(transparent)]
-    JoinHandle(#[from] tokio::task::JoinError),
+    JoinHandle(#[from] spawned_rt::tasks::JoinError),
     #[error("Missing data from DB")]
     CorruptDB,
     /// A forkchoice update was rewriting the canonical chain at this block while the

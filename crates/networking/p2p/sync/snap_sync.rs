@@ -180,7 +180,7 @@ pub async fn sync_cycle_snap(
             debug!(
                 "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
             );
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            spawned_rt::tasks::sleep(Duration::from_secs(2)).await;
             continue;
         };
         // Reset failure counter on success so it tracks consecutive failures
@@ -1023,7 +1023,7 @@ pub async fn update_pivot(
                 "update_pivot: backing off for {}s (rotation={rotation_count})",
                 delay.as_secs()
             );
-            tokio::time::sleep(delay).await;
+            spawned_rt::tasks::sleep(delay).await;
         }
 
         // One permit per attempt: consumed by `get_block_header` below.
@@ -1043,11 +1043,11 @@ pub async fn update_pivot(
                 debug!("update_pivot: no eligible peers available, waiting");
                 #[cfg(feature = "metrics")]
                 ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("no_peers");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                spawned_rt::tasks::sleep(Duration::from_secs(1)).await;
             } else if excluded_peers.is_empty() {
                 // Peers exist but none match — shouldn't happen in practice
                 debug!("update_pivot: peers exist but none selectable, retrying");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                spawned_rt::tasks::sleep(Duration::from_secs(1)).await;
             } else {
                 // All non-excluded peers were already tried — rotation done
                 debug!(
@@ -1223,7 +1223,7 @@ async fn wait_for_snap2_peer(peers: &PeerHandler) -> bool {
             );
             return false;
         }
-        tokio::time::sleep(POLL).await;
+        spawned_rt::tasks::sleep(POLL).await;
     }
 }
 
@@ -1239,7 +1239,7 @@ async fn snap2_peer_available(peers: &PeerHandler) -> bool {
 
 pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_state_root");
-    let validated = tokio::task::spawn_blocking(move || {
+    let validated = spawned_rt::tasks::spawn_blocking(move || {
         store
             .open_locked_state_trie(state_root)
             .expect("couldn't open trie")
@@ -1259,7 +1259,7 @@ pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
 
 pub async fn validate_storage_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_storage_root");
-    let is_valid = tokio::task::spawn_blocking(move || {
+    let is_valid = spawned_rt::tasks::spawn_blocking(move || {
         store
             .iter_accounts(state_root)
             .expect("couldn't iterate accounts")
@@ -1413,7 +1413,7 @@ async fn insert_accounts(
         let store_clone = store.clone();
         let storage_roots = storage_roots.clone();
         let current_state_root: Result<H256, SyncError> =
-            tokio::task::spawn_blocking(move || -> Result<H256, SyncError> {
+            spawned_rt::tasks::spawn_blocking(move || -> Result<H256, SyncError> {
                 let mut trie = store_clone.open_direct_state_trie(computed_state_root)?;
 
                 for (account_hash, mut account) in account_states_snapshot {
@@ -1468,7 +1468,7 @@ async fn insert_storages(
 
         let store_clone = store.clone();
         info!("Starting compute of account_storages_snapshot");
-        let storage_trie_node_changes = tokio::task::spawn_blocking(move || {
+        let storage_trie_node_changes = spawned_rt::tasks::spawn_blocking(move || {
             let store: Store = store_clone;
 
             account_storages_snapshot
