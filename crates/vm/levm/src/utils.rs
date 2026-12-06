@@ -23,7 +23,6 @@ use ethrex_common::{
     utils::{keccak, u256_to_big_endian},
 };
 use ethrex_common::{types::TxKind, utils::u256_from_big_endian_const};
-use ethrex_rlp;
 use rustc_hash::{FxHashMap, FxHashSet};
 pub type Storage = FxHashMap<U256, H256>;
 
@@ -424,13 +423,233 @@ pub fn eip7702_recover_address(
     eip7702_recover_address_inner(auth_tuple, crypto, false)
 }
 
+/// `MAGIC || rlp([chain_id, address, nonce])`, the message an EIP-7702 authorization signs,
+/// encoded on the stack: a list header of at most 2 bytes over a chain id of at most 33 bytes, an
+/// address of 21 and a nonce of at most 9, so 66 bytes at most. Returns the bytes and their
+/// length.
+fn eip7702_authorization_message(
+    auth_tuple: &AuthorizationTuple,
+) -> Result<([u8; 66], usize), VMError> {
+    let chain_id = auth_tuple.chain_id.to_big_endian();
+    let chain_id = without_leading_zeros(&chain_id);
+    let nonce = auth_tuple.nonce.to_be_bytes();
+    let nonce = without_leading_zeros(&nonce);
+    let payload = rlp_uint_length(chain_id)
+        .checked_add(21)
+        .and_then(|length| length.checked_add(rlp_uint_length(nonce)))
+        .ok_or(InternalError::Overflow)?;
+    let payload_byte = u8::try_from(payload).map_err(|_| InternalError::TypeConversion)?;
+
+    let mut message = [0u8; 66];
+    let mut writer = StackWriter {
+        buf: &mut message,
+        at: 0,
+    };
+    writer.put(&[MAGIC])?;
+    if payload <= 55 {
+        writer.put(&[0xc0_u8
+            .checked_add(payload_byte)
+            .ok_or(InternalError::Overflow)?])?;
+    } else {
+        writer.put(&[0xf8, payload_byte])?;
+    }
+    writer.put_uint(chain_id)?;
+    // An address is a 20-byte string: `0x80 + 20`, then its bytes.
+    writer.put(&[0x94])?;
+    writer.put(auth_tuple.address.as_bytes())?;
+    writer.put_uint(nonce)?;
+    let length = writer.at;
+    Ok((message, length))
+}
+
+/// `bytes` without its leading zero bytes: the minimal big-endian form of an unsigned integer.
+fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
+    let first = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
+    bytes.get(first..).unwrap_or_default()
+}
+
+/// Length of the RLP encoding of the unsigned integer whose minimal big-endian bytes are `be`.
+fn rlp_uint_length(be: &[u8]) -> usize {
+    match be {
+        [byte] if *byte < 0x80 => 1,
+        _ => be.len().saturating_add(1),
+    }
+}
+
+/// Writes RLP pieces into a fixed buffer, refusing any that would not fit.
+struct StackWriter<'a> {
+    buf: &'a mut [u8],
+    at: usize,
+}
+
+impl StackWriter<'_> {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), VMError> {
+        let end = self
+            .at
+            .checked_add(bytes.len())
+            .ok_or(InternalError::Overflow)?;
+        self.buf
+            .get_mut(self.at..end)
+            .ok_or(InternalError::Slicing)?
+            .copy_from_slice(bytes);
+        self.at = end;
+        Ok(())
+    }
+
+    /// The RLP encoding of the unsigned integer whose minimal big-endian bytes are `be`.
+    fn put_uint(&mut self, be: &[u8]) -> Result<(), VMError> {
+        match be {
+            [byte] if *byte < 0x80 => self.put(&[*byte]),
+            _ => {
+                let length = u8::try_from(be.len()).map_err(|_| InternalError::TypeConversion)?;
+                self.put(&[0x80_u8.checked_add(length).ok_or(InternalError::Overflow)?])?;
+                self.put(be)
+            }
+        }
+    }
+}
+
+/// Authorization lists from this length on are recovered in parallel by a caller running on a
+/// rayon pool, which takes part in the work itself.
+#[cfg(all(feature = "rayon", not(target_os = "zkvm")))]
+const PARALLEL_AUTHORITY_RECOVERY_MIN: usize = 8;
+
+/// Authorization lists from this length on are recovered on scoped threads by a caller outside
+/// any rayon pool (block execution), at least this many authorizations per thread so a thread
+/// pays for its start.
+#[cfg(all(feature = "rayon", not(target_os = "zkvm")))]
+const THREADED_AUTHORITY_RECOVERY_CHUNK: usize = 64;
+
+/// Most threads, the caller included, one authorization list is recovered on.
+#[cfg(all(feature = "rayon", not(target_os = "zkvm")))]
+const MAX_AUTHORITY_RECOVERY_THREADS: usize = 8;
+
+/// Authorizations a thread claims at a time when recovering a list on scoped threads.
+#[cfg(all(feature = "rayon", not(target_os = "zkvm")))]
+const AUTHORITY_RECOVERY_CLAIM: usize = 16;
+
+/// The authority each authorization of `auth_list` yields on a chain whose id is `chain_id`, in
+/// list order, recovered in parallel; `None` for one the transaction skips before recovering
+/// (a chain id other than 0 and `chain_id`, or a nonce of `u64::MAX`) and for an invalid
+/// signature, exactly as [`eip7702_recover_address`] decides one at a time. Returns `Ok(None)`
+/// when the list is too short to gain from it, and the cancellation error as soon as `cancelled`
+/// holds.
+///
+/// On a rayon pool's worker the list is split over the pool, the caller taking part. Block
+/// execution runs outside any pool, and the pool may then be busy with warming tasks that run
+/// for a whole block and never pick up another job, so it recovers on scoped threads instead,
+/// taking part itself.
+#[cfg(all(feature = "rayon", not(target_os = "zkvm")))]
+pub fn eip7702_recover_authorities_in_parallel(
+    auth_list: &[AuthorizationTuple],
+    chain_id: U256,
+    crypto: &dyn ethrex_crypto::Crypto,
+    speculative: bool,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<Option<Vec<Option<Address>>>, VMError> {
+    use rayon::prelude::*;
+    let recover_one = |auth_tuple: &AuthorizationTuple| -> Result<Option<Address>, VMError> {
+        if cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(execution_cancelled());
+        }
+        if (!auth_tuple.chain_id.is_zero() && auth_tuple.chain_id != chain_id)
+            || auth_tuple.nonce == u64::MAX
+        {
+            return Ok(None);
+        }
+        eip7702_recover_address_inner(auth_tuple, crypto, speculative)
+    };
+    if rayon::current_thread_index().is_some() {
+        if auth_list.len() < PARALLEL_AUTHORITY_RECOVERY_MIN || rayon::current_num_threads() <= 1 {
+            return Ok(None);
+        }
+        return auth_list
+            .par_iter()
+            .map(recover_one)
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some);
+    }
+    if auth_list.len() < THREADED_AUTHORITY_RECOVERY_CHUNK {
+        return Ok(None);
+    }
+    let threads = auth_list
+        .len()
+        .div_ceil(THREADED_AUTHORITY_RECOVERY_CHUNK)
+        .clamp(2, MAX_AUTHORITY_RECOVERY_THREADS)
+        .min(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get));
+    if threads < 2 {
+        return Ok(None);
+    }
+    // The caller and its helpers claim small batches from a shared counter, the caller taking
+    // part, so a helper that gets no core leaves its share to the others: on a saturated host the
+    // recovery is never slower than one done one at a time by the caller.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let start = next.fetch_add(
+                AUTHORITY_RECOVERY_CLAIM,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let Some(batch) = auth_list.get(start..) else {
+                break;
+            };
+            let Some(batch) = batch.get(..AUTHORITY_RECOVERY_CLAIM.min(batch.len())) else {
+                break;
+            };
+            if batch.is_empty() {
+                break;
+            }
+            done.push((
+                start,
+                batch
+                    .iter()
+                    .map(recover_one)
+                    .collect::<Result<Vec<_>, VMError>>(),
+            ));
+        }
+        done
+    };
+    let work = &work;
+    std::thread::scope(|scope| {
+        let mut helpers = Vec::with_capacity(threads);
+        for _ in 1..threads {
+            match std::thread::Builder::new().spawn_scoped(scope, work) {
+                Ok(helper) => helpers.push(helper),
+                // No thread for this helper: the caller and the helpers already running claim
+                // its share.
+                Err(_) => break,
+            }
+        }
+        let mut done = work();
+        for helper in helpers {
+            match helper.join() {
+                Ok(helper_done) => done.extend(helper_done),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        done.sort_unstable_by_key(|(start, _)| *start);
+        let mut authorities = Vec::with_capacity(auth_list.len());
+        for (_, batch) in done {
+            authorities.extend(batch?);
+        }
+        Ok(Some(authorities))
+    })
+}
+
+/// The error a cancelled execution stops with.
+fn execution_cancelled() -> VMError {
+    VMError::from(InternalError::Custom("execution cancelled".to_string()))
+}
+
 fn eip7702_recover_address_inner(
     auth_tuple: &AuthorizationTuple,
     crypto: &dyn ethrex_crypto::Crypto,
     speculative: bool,
 ) -> Result<Option<Address>, VMError> {
-    use ethrex_rlp::encode::RLPEncode;
-
     if auth_tuple.s_signature > *SECP256K1_ORDER_OVER2 || U256::zero() >= auth_tuple.s_signature {
         return Ok(None);
     }
@@ -470,10 +689,8 @@ fn eip7702_recover_address_inner(
         None
     };
 
-    let mut rlp_buf = Vec::with_capacity(128);
-    rlp_buf.push(MAGIC);
-    (auth_tuple.chain_id, auth_tuple.address, auth_tuple.nonce).encode(&mut rlp_buf);
-    let msg = crypto.keccak256(&rlp_buf);
+    let (message, length) = eip7702_authorization_message(auth_tuple)?;
+    let msg = crypto.keccak256(message.get(..length).ok_or(InternalError::Slicing)?);
 
     let mut sig = [0u8; 65];
     sig[..32].copy_from_slice(&auth_tuple.r_signature.to_big_endian());
@@ -645,11 +862,29 @@ impl<'a> VM<'a> {
             .authorization_list()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        for auth_tuple in auth_list {
+        let speculative = self.speculative || self.cancel_check.is_some();
+        // A long list's authorities are recovered in parallel up front; the loop below still
+        // applies each authorization in order, exactly as when it recovers them one at a time.
+        // Amsterdam charges an authorization's gas as it is applied, so the prepare region can
+        // run out of gas at the first one; recovering the whole list up front would then pay
+        // for authorizations never applied, so Amsterdam recovers each as it reaches it.
+        #[cfg(all(feature = "rayon", not(target_os = "zkvm")))]
+        let recovered = if amsterdam {
+            None
+        } else {
+            eip7702_recover_authorities_in_parallel(
+                auth_list,
+                self.env.chain_id,
+                self.crypto,
+                speculative,
+                self.cancel_check,
+            )?
+        };
+        #[cfg(not(all(feature = "rayon", not(target_os = "zkvm"))))]
+        let recovered: Option<Vec<Option<Address>>> = None;
+        for (index, auth_tuple) in auth_list.iter().enumerate() {
             if self.is_cancelled() {
-                return Err(VMError::from(InternalError::Custom(
-                    "execution cancelled".to_string(),
-                )));
+                return Err(execution_cancelled());
             }
             let chain_id_not_equals_this_chain_id = auth_tuple.chain_id != self.env.chain_id;
             let chain_id_not_zero = !auth_tuple.chain_id.is_zero();
@@ -667,11 +902,14 @@ impl<'a> VM<'a> {
 
             // 3. authority = ecrecover(keccak(MAGIC || rlp([chain_id, address, nonce])), y_parity, r, s)
             //      s value must be less than or equal to secp256k1n/2, as specified in EIP-2.
-            let Some(authority_address) = (if self.speculative || self.cancel_check.is_some() {
-                eip7702_recover_address_speculative(auth_tuple, self.crypto)?
-            } else {
-                eip7702_recover_address(auth_tuple, self.crypto)?
-            }) else {
+            let authority = match &recovered {
+                Some(recovered) => *recovered.get(index).ok_or(InternalError::Slicing)?,
+                None if speculative => {
+                    eip7702_recover_address_speculative(auth_tuple, self.crypto)?
+                }
+                None => eip7702_recover_address(auth_tuple, self.crypto)?,
+            };
+            let Some(authority_address) = authority else {
                 continue;
             };
 
@@ -1419,6 +1657,43 @@ pub fn create_eth_transfer_log(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The authorization message encoded on the stack SHALL be byte for byte the magic byte
+    /// followed by the RLP list of the chain id, the address and the nonce, at the bounds of
+    /// each length class.
+    #[test]
+    fn the_authorization_message_matches_its_rlp_encoding() {
+        use ethrex_rlp::encode::RLPEncode;
+        let chain_ids = [
+            U256::zero(),
+            U256::one(),
+            U256::from(127),
+            U256::from(128),
+            U256::from(255),
+            U256::from(256),
+            U256::from(u64::MAX),
+            U256::MAX,
+        ];
+        let nonces = [0, 1, 127, 128, 255, 256, u64::MAX - 1, u64::MAX];
+        for chain_id in chain_ids {
+            for nonce in nonces {
+                let auth_tuple = AuthorizationTuple {
+                    chain_id,
+                    address: Address::repeat_byte(0xd0),
+                    nonce,
+                    ..Default::default()
+                };
+                let mut expected = vec![MAGIC];
+                (chain_id, auth_tuple.address, nonce).encode(&mut expected);
+                let (message, length) = eip7702_authorization_message(&auth_tuple).unwrap();
+                assert_eq!(
+                    message.get(..length),
+                    Some(expected.as_slice()),
+                    "{chain_id} {nonce}"
+                );
+            }
+        }
+    }
 
     /// The fast product matches the full one on values at and around every limb boundary,
     /// including products that overflow 256 bits.

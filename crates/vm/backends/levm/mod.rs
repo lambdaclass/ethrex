@@ -554,10 +554,17 @@ fn group_by_sender_offset<'a>(
     units
 }
 
-/// Per-block cap on background EIP-7702 authorization pre-recoveries so a single block cannot
-/// self-evict the 4,096-entry process-level authority cache or stall cancellation.
+/// Per-block cap on background EIP-7702 authorization pre-recoveries. Pre-recovered authorities
+/// wait in the authority cache's speculative tier, 16 shards of 64 entries evicted oldest first,
+/// so a block cannot pre-recover much past three quarters of its 1,024 entries before uneven
+/// shards evict the first ones, which execution needs first (about 0.1% of 768 random tuples are
+/// evicted on average, 5% of 1,024). A 60M-gas block holds about 2,400 authorizations at most.
 #[cfg(feature = "rayon")]
-const MAX_EIP7702_PREWARM_AUTHS: usize = 256;
+const MAX_EIP7702_PREWARM_AUTHS: usize = 768;
+
+/// Pre-recoveries from this many on run in parallel on the calling worker's pool.
+#[cfg(feature = "rayon")]
+const EIP7702_PARALLEL_PREWARM_MIN: usize = 8;
 
 /// Minimum authorization-list length on a single Type-4 transaction before warm-store execution
 /// spawns a spare-worker background EIP-7702 recovery helper alongside Wave 1. Smaller lists are
@@ -623,9 +630,11 @@ const WAVE2_MAX_TRIE_EXTRACTIONS: usize = 16;
 /// Warms the process-level EIP-7702 authority recovery cache on a single spare worker for distinct
 /// eligible uncached authorization tuples in `txs` (post-Prague, matching `chain_id` or chain_id
 /// 0, `nonce < MAX`, bounded by a single shared per-block `budget`, deduplicated across tuples,
-/// and checking `should_stop` before every recovery). Runs sequentially on the calling worker so
-/// it never steals Rayon pool cores from Wave 1. Compiled out on `zkvm` where the host cache is
-/// disabled, and zero-overhead when no eligible Type-4 tuples are present or all are cached.
+/// and checking `should_stop` before every recovery). Scans sequentially on the calling worker,
+/// then recovers what it kept: a batch of [`EIP7702_PARALLEL_PREWARM_MIN`] or more in parallel on
+/// the calling worker's pool, whose idle workers join in, a smaller one on the calling worker.
+/// Compiled out on `zkvm` where the host cache is disabled, and zero-overhead when no eligible
+/// Type-4 tuples are present or all are cached.
 #[cfg(feature = "rayon")]
 fn warm_eip7702_authorizations(
     txs: &[Transaction],
@@ -661,16 +670,17 @@ fn warm_eip7702_authorizations(
         let mut seen: SeededHashSet<(U256, Address, u64, U256, U256, U256)> =
             SeededHashSet::default();
         let mut scanned = 0usize;
-        for (tx_idx, tx) in txs.iter().enumerate() {
+        let mut pending = Vec::new();
+        'scan: for (tx_idx, tx) in txs.iter().enumerate() {
             if tx_idx >= MAX_EIP7702_PREWARM_TX_SCAN || should_stop() {
-                return;
+                break 'scan;
             }
             if let Some(auth_list) = tx.authorization_list()
                 && auth_list.len() >= min_list_len
             {
                 for auth in auth_list {
                     if scanned >= MAX_EIP7702_PREWARM_SCAN || should_stop() {
-                        return;
+                        break 'scan;
                     }
                     scanned += 1;
                     if (!auth.chain_id.is_zero() && auth.chain_id != chain_id_u256)
@@ -694,19 +704,30 @@ fn warm_eip7702_authorizations(
                     }
                     // Claim one slot from the shared per-block distinct-tuple budget.
                     if !try_claim_budget(budget) {
-                        return;
+                        break 'scan;
                     }
-                    if let Err(payload) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _ = ethrex_levm::utils::eip7702_recover_address_speculative(
-                                auth, crypto,
-                            );
-                        }))
-                    {
-                        dispose_panic_payload(payload);
-                    }
+                    pending.push(auth);
                 }
             }
+        }
+        let recover = |auth: &ethrex_common::types::AuthorizationTuple| {
+            if should_stop() {
+                return;
+            }
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = ethrex_levm::utils::eip7702_recover_address_speculative(auth, crypto);
+            })) {
+                dispose_panic_payload(payload);
+            }
+        };
+        if pending.len() >= EIP7702_PARALLEL_PREWARM_MIN
+            && rayon::current_thread_index().is_some()
+            && rayon::current_num_threads() > 1
+        {
+            use rayon::prelude::*;
+            pending.par_iter().for_each(|auth| recover(auth));
+        } else {
+            pending.iter().for_each(|auth| recover(auth));
         }
     }
 }
@@ -20290,6 +20311,153 @@ mod read_ahead_retry_tests {
             r_signature: U256::from_big_endian(&bytes[..32]),
             s_signature: U256::from_big_endian(&bytes[32..]),
         }
+    }
+
+    /// [`NativeCrypto`] that keeps no recovery in the process-level authority cache.
+    #[derive(Debug)]
+    struct UncachedCrypto;
+
+    impl Crypto for UncachedCrypto {
+        fn uses_global_recovery_cache(&self) -> bool {
+            false
+        }
+
+        fn recover_signer(
+            &self,
+            sig: &[u8; 65],
+            msg: &[u8; 32],
+        ) -> Result<Address, ethrex_crypto::CryptoError> {
+            NativeCrypto.recover_signer(sig, msg)
+        }
+    }
+
+    /// `valid` authorizations signed for chain 1 and for any chain, delegating to distinct
+    /// targets from `first_target` on (so no other test recovers the same tuples), then one of
+    /// each kind a transaction on chain 1 skips: a high `s`, a zero `r`, a parity of 2, another
+    /// chain id, a nonce of `u64::MAX`.
+    fn mixed_eip7702_authorizations(valid: u64, first_target: u64) -> Vec<AuthorizationTuple> {
+        let target = |i: u64| Address::from_low_u64_be(first_target + i);
+        let mut list: Vec<AuthorizationTuple> = (0..valid)
+            .map(|i| {
+                let key = u8::try_from(i % 200 + 1).unwrap();
+                sign_eip7702_auth(key, i % 2, target(i), i)
+            })
+            .collect();
+        let good = sign_eip7702_auth(0xa1, 1, target(valid), 3);
+        let order = U256::from_str_radix(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            16,
+        )
+        .unwrap();
+        list.extend([
+            AuthorizationTuple {
+                s_signature: order - good.s_signature,
+                y_parity: U256::one() - good.y_parity,
+                ..good
+            },
+            AuthorizationTuple {
+                r_signature: U256::zero(),
+                ..good
+            },
+            AuthorizationTuple {
+                y_parity: U256::from(2),
+                ..good
+            },
+            sign_eip7702_auth(0xa2, 2, target(valid + 1), 3),
+            sign_eip7702_auth(0xa3, 1, target(valid + 2), u64::MAX),
+        ]);
+        list
+    }
+
+    /// The authority a transaction on chain 1 takes from each authorization, one at a time.
+    fn eip7702_authorities_one_at_a_time(list: &[AuthorizationTuple]) -> Vec<Option<Address>> {
+        list.iter()
+            .map(|auth| {
+                if (!auth.chain_id.is_zero() && auth.chain_id != U256::one())
+                    || auth.nonce == u64::MAX
+                {
+                    None
+                } else {
+                    ethrex_levm::utils::eip7702_recover_address(auth, &UncachedCrypto).unwrap()
+                }
+            })
+            .collect()
+    }
+
+    /// Authorities recovered in parallel SHALL be those recovered one at a time, in list order,
+    /// with a crypto provider that keeps them in the authority cache and with one that does not:
+    /// on scoped threads outside any pool, and on the pool from one of its workers. A short list
+    /// is left to the caller.
+    #[cfg(all(feature = "rayon", not(target_os = "zkvm")))]
+    #[test]
+    fn authorities_recovered_in_parallel_match_those_recovered_one_at_a_time() {
+        use ethrex_levm::utils::eip7702_recover_authorities_in_parallel as recover;
+        let chain = U256::one();
+
+        let list = mixed_eip7702_authorizations(140, 0x7702_1000);
+        let expected = eip7702_authorities_one_at_a_time(&list);
+        assert_eq!(expected.iter().flatten().count(), 140);
+        let cached = CountingRecoverCrypto::new();
+        let recovered = recover(&list, chain, &cached, false, None).unwrap();
+        assert_eq!(recovered.as_deref(), Some(&expected[..]), "outside a pool");
+        assert_eq!(cached.calls(), 140, "every valid signature recovered");
+        let recovered = recover(&list, chain, &UncachedCrypto, true, None).unwrap();
+        assert_eq!(recovered.as_deref(), Some(&expected[..]), "uncached");
+        let at_threshold = mixed_eip7702_authorizations(59, 0x7702_4000);
+        assert_eq!(at_threshold.len(), 64);
+        let recovered = recover(&at_threshold, chain, &UncachedCrypto, false, None).unwrap();
+        assert_eq!(
+            recovered,
+            Some(eip7702_authorities_one_at_a_time(&at_threshold)),
+            "64 authorizations are recovered on threads"
+        );
+
+        let list = mixed_eip7702_authorizations(20, 0x7702_2000);
+        let expected = eip7702_authorities_one_at_a_time(&list);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let cached = CountingRecoverCrypto::new();
+        let recovered = pool
+            .install(|| recover(&list, chain, &cached, false, None))
+            .unwrap();
+        assert_eq!(recovered.as_deref(), Some(&expected[..]), "on a pool");
+        assert_eq!(cached.calls(), 20);
+        let recovered = pool
+            .install(|| recover(&list, chain, &UncachedCrypto, false, None))
+            .unwrap();
+        assert_eq!(
+            recovered.as_deref(),
+            Some(&expected[..]),
+            "on a pool, uncached"
+        );
+
+        assert_eq!(
+            recover(&list, chain, &UncachedCrypto, false, None).unwrap(),
+            None
+        );
+    }
+
+    /// A parallel recovery SHALL stop with the cancellation error, recovering nothing, once its
+    /// cancellation check holds, outside a pool and on one.
+    #[cfg(all(feature = "rayon", not(target_os = "zkvm")))]
+    #[test]
+    fn a_cancelled_parallel_authority_recovery_recovers_nothing() {
+        use ethrex_levm::utils::eip7702_recover_authorities_in_parallel as recover;
+        let cancelled = || true;
+        let list = mixed_eip7702_authorizations(140, 0x7702_3000);
+        let crypto = CountingRecoverCrypto::new();
+        assert!(recover(&list, U256::one(), &crypto, true, Some(&cancelled)).is_err());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        assert!(
+            pool.install(|| recover(&list[..20], U256::one(), &crypto, true, Some(&cancelled)))
+                .is_err()
+        );
+        assert_eq!(crypto.calls(), 0);
     }
 
     #[cfg(not(target_os = "zkvm"))]
