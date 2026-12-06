@@ -179,6 +179,11 @@ thread_local! {
     /// Makes this test thread find no trie-warming pool, as if it could not be started.
     static TRIE_WARM_POOL_UNAVAILABLE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Forces `get_account_codes_batch_inner` on this thread to take the sharded `multi_get`
+    /// path with the given target shard size, so unit tests can exercise both small and
+    /// heap-tracked (`> 64`-key) shards directly.
+    static FORCE_CODE_SHARD_SIZE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Decodes a stored bytecode entry for `hash`. This is the bulk prefetch warm path; a legacy
@@ -190,10 +195,14 @@ pub(crate) fn decode_code_slice(hash: &H256, bytes: &[u8]) -> Result<Code, Store
     Ok(Code::from_parts_unchecked(*hash, bytecode_slice, jumpdests))
 }
 
-/// Decodes a stored bytecode entry for `hash`, if there is one.
-fn decode_code(hash: &H256, value: Option<Vec<u8>>) -> Result<Option<Code>, StoreError> {
-    let Some(bytes) = value else { return Ok(None) };
-    decode_code_slice(hash, &bytes).map(Some)
+/// Stack-allocated RLP encoding of a 32-byte `H256` (`[0xa0, ..bytes]`), identical to
+/// `hash.encode_to_vec()` without heap allocation.
+#[inline]
+fn encode_h256_rlp(hash: &H256) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    out[0] = 0xa0;
+    out[1..].copy_from_slice(hash.as_bytes());
+    out
 }
 
 /// Shard count for a sorted, sharded `multi_get` over `n` keys.
@@ -286,9 +295,6 @@ const SHARDS_IN_FLIGHT_PER_BATCH: usize = 16;
 
 /// A shard of a batched read, run on a shard-read thread.
 type ShardRead = Box<dyn FnOnce() + Send>;
-
-/// What a `multi_get` returns for each of its keys.
-type MultiGetResults = Vec<Result<Option<Vec<u8>>, StoreError>>;
 
 /// Read counts of a batched read, scored per shard.
 type ReadCounts = ethrex_common::utils::backend_read_metrics::BatchReadCounts;
@@ -950,45 +956,416 @@ fn ordered_shard_outputs<T>(
     (all, counts)
 }
 
-/// `multi_get` of the sorted `keys` in `table`, with its read counts when `measure_io` is set.
-fn timed_multi_get(
+/// Deduplicates a slice of indices already sorted by `keys[i]`.
+///
+/// Returns `None` when every key is already distinct (zero-allocation fast path). Otherwise
+/// returns `Some((unique_indices, group_ends))`, where `unique_indices[u]` represents all
+/// original positions in `sorted_indices[group_start..group_ends[u]]`.
+fn dedup_sorted_indices<const KEY_LEN: usize>(
+    keys: &[[u8; KEY_LEN]],
+    sorted_indices: &[usize],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    if sorted_indices.windows(2).all(|w| keys[w[0]] != keys[w[1]]) {
+        return None;
+    }
+    let mut unique = Vec::with_capacity(sorted_indices.len());
+    let mut group_ends = Vec::with_capacity(sorted_indices.len());
+    for (pos, &idx) in sorted_indices.iter().enumerate() {
+        if unique
+            .last()
+            .is_some_and(|&prev_idx| keys[prev_idx] == keys[idx])
+        {
+            if let Some(end) = group_ends.last_mut() {
+                *end = pos + 1;
+            }
+        } else {
+            unique.push(idx);
+            group_ends.push(pos + 1);
+        }
+    }
+    Some((unique, group_ends))
+}
+
+/// Compact seen-index tracker: uses a single stack `u64` bitmask for batches of at most 64
+/// unique keys (covering every `FLAT_KEYS_PER_SHARD` flat-KV shard with zero heap allocations)
+/// and falls back to `Vec<bool>` for larger shards or batches (such as 256-key bytecode shards).
+enum SeenSlots {
+    Inline(u64),
+    Heap(Vec<bool>),
+}
+
+impl SeenSlots {
+    #[inline]
+    fn new(len: usize) -> Self {
+        if len <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Heap(vec![false; len])
+        }
+    }
+
+    /// Marks `idx` as seen and returns whether it was already seen.
+    #[inline]
+    fn mark(&mut self, idx: usize) -> bool {
+        match self {
+            Self::Inline(bits) => {
+                let mask = 1u64 << idx;
+                let prev = (*bits & mask) != 0;
+                *bits |= mask;
+                prev
+            }
+            Self::Heap(v) => std::mem::replace(&mut v[idx], true),
+        }
+    }
+
+    #[inline]
+    fn was_seen(&self, idx: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (*bits & (1u64 << idx)) != 0,
+            Self::Heap(v) => v[idx],
+        }
+    }
+}
+
+/// Zero-copy-capable pinned `multi_get` of `keys` in `table`, decoding each hit in-place with
+/// `decode` and measuring backing-store I/O duration (excluding callback validation, decoding,
+/// and scattering time) when `measure_io` is set.
+///
+/// Duplicate keys are deduplicated before calling the backend so every backend performs
+/// exactly `unique_keys.len()` lookups, and both the latency threshold and `disk`/`warm`
+/// weights in [`ReadCounts`] reflect that exact lookup count.
+fn timed_multi_get_pinned_decoded<T>(
     read_view: &dyn StorageReadView,
     table: &'static str,
     keys: &[&[u8]],
     measure_io: bool,
-) -> (MultiGetResults, ReadCounts) {
-    let start = measure_io.then(std::time::Instant::now);
-    let values = read_view.multi_get(table, keys);
-    let counts = start.map_or(ReadCounts::ZERO, |start| {
-        ReadCounts::from_batch(start.elapsed(), keys.len())
-    });
-    (values, counts)
+    decode: impl FnMut(usize, &[u8]) -> Result<Option<T>, StoreError>,
+) -> (Vec<Result<Option<T>, StoreError>>, ReadCounts) {
+    timed_multi_get_pinned_decoded_with_clock(
+        read_view,
+        table,
+        keys,
+        measure_io,
+        std::time::Instant::now,
+        |start, end| end.saturating_duration_since(start),
+        decode,
+    )
 }
 
-/// `multi_get` of the sorted `keys` in `table`, in contiguous `FLAT_KEYS_PER_SHARD`-key shards
-/// read at once on the shard-read threads. Adjacent keys stay in one shard and share RocksDB
-/// blocks. The results are in key order, and each shard's read counts are scored on their own.
-/// Callers treat a failed batch read as best-effort.
-fn sharded_flat_multi_get(
-    read_view: &Arc<dyn StorageReadView>,
+fn timed_multi_get_pinned_decoded_with_clock<T, C: Copy>(
+    read_view: &dyn StorageReadView,
     table: &'static str,
     keys: &[&[u8]],
     measure_io: bool,
-    what: &'static str,
-) -> (MultiGetResults, ReadCounts) {
-    if keys.len() <= FLAT_KEYS_PER_SHARD {
-        return timed_multi_get(read_view.as_ref(), table, keys, measure_io);
+    mut now: impl FnMut() -> C,
+    elapsed: impl Fn(C, C) -> std::time::Duration,
+    mut decode: impl FnMut(usize, &[u8]) -> Result<Option<T>, StoreError>,
+) -> (Vec<Result<Option<T>, StoreError>>, ReadCounts) {
+    if keys.is_empty() {
+        return (Vec::new(), ReadCounts::ZERO);
     }
-    let shards: Vec<&[&[u8]]> = keys.chunks(FLAT_KEYS_PER_SHARD).collect();
+
+    struct DedupBatch<'a> {
+        unique_keys: Vec<&'a [u8]>,
+        positions: Vec<Vec<usize>>,
+    }
+
+    // Check for duplicates so every backend (including InMemoryBackend) executes one lookup
+    // per distinct key and ReadCounts matches the actual number of backend lookups performed.
+    let dedup_map: Option<DedupBatch<'_>> =
+        if keys.len() <= 1 || keys.windows(2).all(|w| w[0] < w[1]) {
+            // Empty, single-key, or strictly increasing: guaranteed duplicate-free with zero allocs.
+            None
+        } else {
+            let mut by_key: rustc_hash::FxHashMap<&[u8], usize> =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(keys.len(), Default::default());
+            let mut unique_keys: Vec<&[u8]> = Vec::with_capacity(keys.len());
+            let mut positions: Vec<Vec<usize>> = Vec::with_capacity(keys.len());
+            for (idx, &k) in keys.iter().enumerate() {
+                if let Some(&u_idx) = by_key.get(k) {
+                    positions[u_idx].push(idx);
+                } else {
+                    let u_idx = unique_keys.len();
+                    by_key.insert(k, u_idx);
+                    unique_keys.push(k);
+                    positions.push(vec![idx]);
+                }
+            }
+            if unique_keys.len() == keys.len() {
+                None
+            } else {
+                Some(DedupBatch {
+                    unique_keys,
+                    positions,
+                })
+            }
+        };
+
+    let query_keys: &[&[u8]] = match dedup_map.as_ref() {
+        Some(batch) => batch.unique_keys.as_slice(),
+        None => keys,
+    };
+    let query_len = query_keys.len();
+
+    let mut out: Vec<Result<Option<T>, StoreError>> = (0..keys.len()).map(|_| Ok(None)).collect();
+    let mut seen = SeenSlots::new(query_len);
+    let mut delivered_unique = 0usize;
+    let mut duplicate_query_pos: Option<usize> = None;
+    let mut out_of_bounds_pos: Option<usize> = None;
+
+    let start = measure_io.then(&mut now);
+    let mut callback_elapsed = std::time::Duration::ZERO;
+    read_view.multi_get_pinned_with(table, query_keys, &mut |q_pos, res| {
+        let cb_start = measure_io.then(&mut now);
+        if q_pos >= query_len {
+            out_of_bounds_pos.get_or_insert(q_pos);
+        } else if seen.mark(q_pos) {
+            duplicate_query_pos.get_or_insert(q_pos);
+        } else {
+            delivered_unique += 1;
+            let target_indices: &[usize] = match dedup_map.as_ref() {
+                Some(batch) => batch.positions[q_pos].as_slice(),
+                None => std::slice::from_ref(&q_pos),
+            };
+            match res {
+                Ok(Some(bytes)) => {
+                    for &orig_pos in target_indices {
+                        out[orig_pos] = decode(orig_pos, bytes);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if let Some((&last, rest)) = target_indices.split_last() {
+                        let msg = err.to_string();
+                        for &orig_pos in rest {
+                            out[orig_pos] = Err(StoreError::Custom(msg.clone()));
+                        }
+                        out[last] = Err(err);
+                    }
+                }
+            }
+        }
+        if let Some(t0) = cb_start {
+            callback_elapsed = callback_elapsed.saturating_add(elapsed(t0, now()));
+        }
+    });
+    if let Some(pos) = out_of_bounds_pos {
+        let msg = format!(
+            "Storage backend emitted out-of-bounds multi_get_pinned_with index {pos} for table {table} (len {query_len})"
+        );
+        return (
+            (0..keys.len())
+                .map(|_| Err(StoreError::Custom(msg.clone())))
+                .collect(),
+            ReadCounts::ZERO,
+        );
+    }
+    if let Some(pos) = duplicate_query_pos {
+        let msg = format!(
+            "Storage backend emitted duplicate multi_get_pinned_with result for table {table} index {pos}"
+        );
+        return (
+            (0..keys.len())
+                .map(|_| Err(StoreError::Custom(msg.clone())))
+                .collect(),
+            ReadCounts::ZERO,
+        );
+    }
+    if delivered_unique != query_len {
+        for q_pos in 0..query_len {
+            if !seen.was_seen(q_pos) {
+                let target_indices: &[usize] = match dedup_map.as_ref() {
+                    Some(batch) => batch.positions[q_pos].as_slice(),
+                    None => std::slice::from_ref(&q_pos),
+                };
+                for &orig_pos in target_indices {
+                    out[orig_pos] = Err(StoreError::Custom(format!(
+                        "Storage backend omitted multi_get_pinned_with result for table {table} index {orig_pos}"
+                    )));
+                }
+            }
+        }
+        return (out, ReadCounts::ZERO);
+    }
+    let counts = start.map_or(ReadCounts::ZERO, |t_start| {
+        let total_elapsed = elapsed(t_start, now());
+        let io_elapsed = total_elapsed.saturating_sub(callback_elapsed);
+        ReadCounts::from_batch(io_elapsed, query_len)
+    });
+    (out, counts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn single_shard_flat_multi_get_into_with_clock<const KEY_LEN: usize, T: Copy, C: Copy>(
+    read_view: &dyn StorageReadView,
+    table: &'static str,
+    keys: &[[u8; KEY_LEN]],
+    sorted_indices: &[usize],
+    unique_indices: &[usize],
+    group_ends: Option<&[usize]>,
+    results: &mut [Option<T>],
+    measure_io: bool,
+    mut now: impl FnMut() -> C,
+    elapsed: impl Fn(C, C) -> std::time::Duration,
+    mut decode: impl FnMut(&[u8]) -> Result<Option<T>, StoreError>,
+) -> Result<ReadCounts, StoreError> {
+    let query_len = unique_indices.len();
+    debug_assert!(query_len <= FLAT_KEYS_PER_SHARD);
+    let mut key_refs: [&[u8]; FLAT_KEYS_PER_SHARD] = [&[]; FLAT_KEYS_PER_SHARD];
+    for (dst, &idx) in key_refs[..query_len].iter_mut().zip(unique_indices) {
+        *dst = keys[idx].as_slice();
+    }
+
+    let mut seen = SeenSlots::new(query_len);
+    let mut delivered_unique = 0usize;
+    let mut duplicate_query_pos: Option<usize> = None;
+    let mut out_of_bounds_pos: Option<usize> = None;
+    let mut first_err: Option<(usize, StoreError)> = None;
+
+    let start = measure_io.then(&mut now);
+    let mut callback_elapsed = std::time::Duration::ZERO;
+    read_view.multi_get_pinned_with(table, &key_refs[..query_len], &mut |q_pos, res| {
+        let cb_start = measure_io.then(&mut now);
+        if q_pos >= query_len {
+            out_of_bounds_pos.get_or_insert(q_pos);
+        } else if seen.mark(q_pos) {
+            duplicate_query_pos.get_or_insert(q_pos);
+        } else {
+            delivered_unique += 1;
+            let decoded = match res {
+                Ok(Some(bytes)) => decode(bytes),
+                Ok(None) => Ok(None),
+                Err(err) => Err(err),
+            };
+            match decoded {
+                Ok(val) => {
+                    if let Some(ends) = group_ends {
+                        let group_start = if q_pos == 0 { 0 } else { ends[q_pos - 1] };
+                        for &slot in &sorted_indices[group_start..ends[q_pos]] {
+                            results[slot] = val;
+                        }
+                    } else {
+                        results[unique_indices[q_pos]] = val;
+                    }
+                }
+                Err(err) => {
+                    if first_err.as_ref().is_none_or(|(pos, _)| q_pos < *pos) {
+                        first_err = Some((q_pos, err));
+                    }
+                }
+            }
+        }
+        if let Some(t0) = cb_start {
+            callback_elapsed = callback_elapsed.saturating_add(elapsed(t0, now()));
+        }
+    });
+    if let Some(pos) = out_of_bounds_pos {
+        return Err(StoreError::Custom(format!(
+            "Storage backend emitted out-of-bounds multi_get_pinned_with index {pos} for table {table} (len {query_len})"
+        )));
+    }
+    if let Some(pos) = duplicate_query_pos {
+        return Err(StoreError::Custom(format!(
+            "Storage backend emitted duplicate multi_get_pinned_with result for table {table} index {pos}"
+        )));
+    }
+    if delivered_unique != query_len {
+        let missing = (0..query_len).find(|&pos| !seen.was_seen(pos)).unwrap_or(0);
+        return Err(StoreError::Custom(format!(
+            "Storage backend omitted multi_get_pinned_with result for table {table} index {missing}"
+        )));
+    }
+    if let Some((_, err)) = first_err {
+        return Err(err);
+    }
+    let counts = start.map_or(ReadCounts::ZERO, |t_start| {
+        let io_elapsed = elapsed(t_start, now()).saturating_sub(callback_elapsed);
+        ReadCounts::from_batch(io_elapsed, query_len)
+    });
+    Ok(counts)
+}
+
+/// Sharded `multi_get_pinned_with` of sorted fixed-size keys in `table`, decoding each hit
+/// directly into `results` inside the callback.
+///
+/// For single-shard batches (`unique_indices.len() <= FLAT_KEYS_PER_SHARD`), keys are passed
+/// via a stack-allocated slice and decoded directly into `results` with zero intermediate
+/// result buffers (zero-copy on RocksDB inline/point-read routes; under `rocksdb-io-uring`,
+/// unregistered callers reading 3–16 distinct keys still go through the RocksDB read pool, which
+/// copies hit values before invoking the callback). Larger batches split into contiguous
+/// `FLAT_KEYS_PER_SHARD`-key shards read in parallel on the registered `shard-read` threads
+/// (inline pinned slices). Callback validation, decoding, and scattering time are excluded from
+/// `ReadCounts` when `measure_io` is set.
+#[allow(clippy::too_many_arguments)]
+fn sharded_flat_multi_get_into<const KEY_LEN: usize, T: Copy + Send + 'static>(
+    read_view: &Arc<dyn StorageReadView>,
+    table: &'static str,
+    keys: &[[u8; KEY_LEN]],
+    sorted_indices: &[usize],
+    results: &mut [Option<T>],
+    measure_io: bool,
+    what: &'static str,
+    decode: fn(&[u8]) -> Result<Option<T>, StoreError>,
+) -> Result<ReadCounts, StoreError> {
+    let dedup = dedup_sorted_indices(keys, sorted_indices);
+    let unique_indices: &[usize] = match dedup.as_ref() {
+        Some((unique, _)) => unique.as_slice(),
+        None => sorted_indices,
+    };
+    let group_ends: Option<&[usize]> = dedup.as_ref().map(|(_, ends)| ends.as_slice());
+
+    if unique_indices.len() <= FLAT_KEYS_PER_SHARD {
+        return single_shard_flat_multi_get_into_with_clock(
+            read_view.as_ref(),
+            table,
+            keys,
+            sorted_indices,
+            unique_indices,
+            group_ends,
+            results,
+            measure_io,
+            std::time::Instant::now,
+            |start, end| end.saturating_duration_since(start),
+            decode,
+        );
+    }
+
+    let shards: Vec<&[usize]> = unique_indices.chunks(FLAT_KEYS_PER_SHARD).collect();
     let outputs = run_shards(shards.len(), |i| {
-        let shard: Vec<Vec<u8>> = shards[i].iter().map(|key| key.to_vec()).collect();
+        let shard_keys: Vec<[u8; KEY_LEN]> = shards[i].iter().map(|&idx| keys[idx]).collect();
         let read_view = Arc::clone(read_view);
         Box::new(move || {
-            let keys: Vec<&[u8]> = shard.iter().map(Vec::as_slice).collect();
-            timed_multi_get(read_view.as_ref(), table, &keys, measure_io)
-        }) as Shard<Option<Vec<u8>>>
+            let mut key_refs: [&[u8]; FLAT_KEYS_PER_SHARD] = [&[]; FLAT_KEYS_PER_SHARD];
+            let len = shard_keys.len();
+            for (dst, key) in key_refs[..len].iter_mut().zip(&shard_keys) {
+                *dst = key.as_slice();
+            }
+            timed_multi_get_pinned_decoded(
+                read_view.as_ref(),
+                table,
+                &key_refs[..len],
+                measure_io,
+                |_, bytes| decode(bytes),
+            )
+        }) as Shard<Option<T>>
     });
-    ordered_shard_outputs(shards.iter().map(|shard| shard.len()), outputs, what)
+    let (decoded, counts) =
+        ordered_shard_outputs(shards.iter().map(|shard| shard.len()), outputs, what);
+    if let Some(ends) = group_ends {
+        let mut start = 0usize;
+        for (res, &end) in decoded.into_iter().zip(ends) {
+            let val = res?;
+            for &slot in &sorted_indices[start..end] {
+                results[slot] = val;
+            }
+            start = end;
+        }
+    } else {
+        for (&slot, res) in unique_indices.iter().zip(decoded) {
+            results[slot] = res?;
+        }
+    }
+    Ok(counts)
 }
 
 /// Ceiling on the RocksDB shared block cache: 12 GiB.
@@ -2090,8 +2467,9 @@ impl Store {
         if buffered.is_some() {
             return Ok(buffered);
         }
+        let hash_key = encode_h256_rlp(&block_hash);
         let mut header = None;
-        txn.get_pinned_with(HEADERS, &block_hash.encode_to_vec(), &mut |bytes| {
+        txn.get_pinned_with(HEADERS, &hash_key, &mut |bytes| {
             header = Some(BlockHeader::decode(bytes))
         })?;
         let Some(header) = header.transpose()? else {
@@ -2886,8 +3264,23 @@ impl Store {
         // Both paths decode in whatever thread did the read, so rebuilding the jumpdest
         // bitmap for a legacy entry stays off the caller's thread and stays parallel.
         let decode_slice = decode_code_slice;
-        let (decoded, read_counts) = if shards > parallelism {
-            let chunk = missing.len().div_ceil(shards);
+        let shard_count = if shards > parallelism {
+            Some(shards)
+        } else {
+            #[cfg(test)]
+            {
+                FORCE_CODE_SHARD_SIZE
+                    .get()
+                    .filter(|_| missing.len() > 1)
+                    .map(|target| missing.len().div_ceil(target.max(1)).max(2))
+            }
+            #[cfg(not(test))]
+            {
+                None
+            }
+        };
+        let (decoded, read_counts) = if let Some(shard_count) = shard_count {
+            let chunk = missing.len().div_ceil(shard_count);
             // A panicked shard becomes an `Err` per key it covered, keeping the results
             // aligned with `missing` and leaving the caller's best-effort handling to decide.
             let shards: Vec<&[H256]> = missing.chunks(chunk).collect();
@@ -2896,14 +3289,13 @@ impl Store {
                 let read_view = Arc::clone(&read_view);
                 Box::new(move || {
                     let keys: Vec<&[u8]> = hashes.iter().map(|h| h.as_bytes()).collect();
-                    let (raw, counts) =
-                        timed_multi_get(read_view.as_ref(), ACCOUNT_CODES, &keys, measure_io);
-                    let decoded = raw
-                        .into_iter()
-                        .zip(hashes.iter())
-                        .map(|(value, hash)| decode_code(hash, value?))
-                        .collect();
-                    (decoded, counts)
+                    timed_multi_get_pinned_decoded(
+                        read_view.as_ref(),
+                        ACCOUNT_CODES,
+                        &keys,
+                        measure_io,
+                        |pos, bytes| decode_slice(&hashes[pos], bytes).map(Some),
+                    )
                 }) as Shard<Option<Code>>
             });
             ordered_shard_outputs(
@@ -3024,12 +3416,9 @@ impl Store {
         {
             return Ok(true);
         }
-        // Check DB without reading the full value
-        Ok(self
-            .backend
-            .begin_read()?
-            .get(ACCOUNT_CODES, code_hash.as_bytes())?
-            .is_some())
+        // Check DB without copying the bytecode value into a Vec<u8>.
+        self.backend
+            .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |_| {})
     }
 
     /// Get code metadata (length) by its hash.
@@ -3054,52 +3443,72 @@ impl Store {
             return Ok(Some(metadata));
         }
 
-        // Try reading from metadata table
-        let metadata =
-            if let Some(bytes) = ethrex_common::utils::backend_read_metrics::timed(|| {
-                self.backend
-                    .begin_read()?
-                    .get(ACCOUNT_CODE_METADATA, code_hash.as_bytes())
-            })? {
-                let length = u64::from_be_bytes(bytes.try_into().map_err(|_| {
-                    StoreError::Custom("Invalid metadata length encoding".to_string())
-                })?);
-                CodeMetadata { length }
-            } else {
-                // Fallback: load full code and extract length (auto-migration)
-                let Some(code) = self.get_account_code(code_hash)? else {
-                    return Ok(None);
-                };
-                let metadata = CodeMetadata {
-                    length: code.len() as u64,
-                };
-
-                // Backfill the row for future reads, fire and forget.
-                //
-                // Only when a Tokio runtime is reachable: this read is on the execution
-                // path (`EXTCODESIZE`), which runs on rayon workers, and
-                // `tokio::task::spawn` panics outside a runtime. Skipping the backfill
-                // costs one code read the next time that hash is asked for; panicking
-                // would take the node down.
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let metadata_buf = metadata.length.to_be_bytes().to_vec();
-                    let hash_key = code_hash.0.to_vec();
-                    let backend = self.backend.clone();
-                    handle.spawn(async move {
-                        if let Err(e) = async {
-                            let mut tx = backend.begin_write()?;
-                            tx.put(ACCOUNT_CODE_METADATA, &hash_key, &metadata_buf)?;
-                            tx.commit()
-                        }
-                        .await
-                        {
-                            tracing::warn!("Failed to write code metadata during backfill: {}", e);
-                        }
-                    });
+        // Try reading from metadata table without allocating a read view or copying bytes.
+        let mut decoded_meta: Option<Result<CodeMetadata, StoreError>> = None;
+        let io_start =
+            ethrex_common::utils::backend_read_metrics::is_active().then(std::time::Instant::now);
+        let mut io_elapsed = None;
+        let lookup = self.backend.get_pinned_with(
+            ACCOUNT_CODE_METADATA,
+            code_hash.as_bytes(),
+            &mut |bytes| {
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
                 }
-
-                metadata
+                decoded_meta = Some(
+                    <[u8; 8]>::try_from(bytes)
+                        .map(|arr| CodeMetadata {
+                            length: u64::from_be_bytes(arr),
+                        })
+                        .map_err(|_| {
+                            StoreError::Custom("Invalid metadata length encoding".to_string())
+                        }),
+                );
+            },
+        );
+        if let Some(start) = io_start {
+            ethrex_common::utils::backend_read_metrics::record_duration(
+                io_elapsed.unwrap_or_else(|| start.elapsed()),
+            );
+        }
+        lookup?;
+        let metadata = if let Some(res) = decoded_meta {
+            res?
+        } else {
+            // Fallback: load full code and extract length (auto-migration)
+            let Some(code) = self.get_account_code(code_hash)? else {
+                return Ok(None);
             };
+            let metadata = CodeMetadata {
+                length: code.len() as u64,
+            };
+
+            // Backfill the row for future reads, fire and forget.
+            //
+            // Only when a Tokio runtime is reachable: this read is on the execution
+            // path (`EXTCODESIZE`), which runs on rayon workers, and
+            // `tokio::task::spawn` panics outside a runtime. Skipping the backfill
+            // costs one code read the next time that hash is asked for; panicking
+            // would take the node down.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let metadata_buf = metadata.length.to_be_bytes().to_vec();
+                let hash_key = code_hash.0.to_vec();
+                let backend = self.backend.clone();
+                handle.spawn(async move {
+                    if let Err(e) = async {
+                        let mut tx = backend.begin_write()?;
+                        tx.put(ACCOUNT_CODE_METADATA, &hash_key, &metadata_buf)?;
+                        tx.commit()
+                    }
+                    .await
+                    {
+                        tracing::warn!("Failed to write code metadata during backfill: {}", e);
+                    }
+                });
+            }
+
+            metadata
+        };
 
         // Update cache
         self.code_metadata_cache
@@ -3921,16 +4330,27 @@ impl Store {
         if last.number == block_number {
             return Ok(Some(last.hash()));
         }
-        let txn = self.backend.begin_read()?;
-        ethrex_common::utils::backend_read_metrics::timed(|| {
-            txn.get(
-                CANONICAL_BLOCK_HASHES,
-                block_number.to_le_bytes().as_slice(),
-            )
-        })?
-        .map(|bytes| H256::decode(bytes.as_slice()))
-        .transpose()
-        .map_err(StoreError::from)
+        let mut decoded: Option<Result<BlockHash, StoreError>> = None;
+        let io_start =
+            ethrex_common::utils::backend_read_metrics::is_active().then(std::time::Instant::now);
+        let mut io_elapsed = None;
+        let lookup = self.backend.get_pinned_with(
+            CANONICAL_BLOCK_HASHES,
+            block_number.to_le_bytes().as_slice(),
+            &mut |bytes| {
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
+                }
+                decoded = Some(H256::decode(bytes).map_err(StoreError::from));
+            },
+        );
+        if let Some(start) = io_start {
+            ethrex_common::utils::backend_read_metrics::record_duration(
+                io_elapsed.unwrap_or_else(|| start.elapsed()),
+            );
+        }
+        lookup?;
+        decoded.transpose()
     }
 
     /// CAUTION: This method writes directly to the underlying database, bypassing any caching layer.
@@ -6100,25 +6520,26 @@ impl Store {
             // heavy block serializes thousands of random reads (coldbench: ~13x
             // slower than this sharded path). Mirrors the storage FKV batch.
             fkv_indices.sort_unstable_by(|&a, &b| leaf_paths[a].cmp(&leaf_paths[b]));
-            let keys: Vec<&[u8]> = fkv_indices
-                .iter()
-                .map(|&i| leaf_paths[i].as_slice())
-                .collect();
-            let (raw, fkv_counts) = sharded_flat_multi_get(
+            let decode_account = |bytes: &[u8]| {
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    AccountState::decode(bytes)
+                        .map(Some)
+                        .map_err(StoreError::RLPDecode)
+                }
+            };
+            let fkv_counts = sharded_flat_multi_get_into(
                 &read_view,
                 ACCOUNT_FLATKEYVALUE,
-                &keys,
+                &leaf_paths,
+                &fkv_indices,
+                &mut results,
                 measure_io,
                 "account prefetch",
-            );
+                decode_account,
+            )?;
             read_counts = read_counts.merge(fkv_counts);
-            for (slot, res) in fkv_indices.iter().zip(raw) {
-                let Some(encoded) = res? else { continue };
-                if encoded.is_empty() {
-                    continue;
-                }
-                results[*slot] = Some(AccountState::decode(&encoded)?);
-            }
         }
 
         if !trie_indices.is_empty() {
@@ -6365,34 +6786,35 @@ impl Store {
             // point of the batch: it removes the random-order amplification of
             // issuing one point lookup per slot in execution order.
             fkv_indices.sort_unstable_by(|&a, &b| leaf_paths[a].cmp(&leaf_paths[b]));
-            let keys: Vec<&[u8]> = fkv_indices
-                .iter()
-                .map(|&i| leaf_paths[i].as_slice())
-                .collect();
-            // Sharded parallel multi_get. A single `multi_get` runs the whole
-            // batch serially inside RocksDB (async_io is OFF in our build, so
-            // no io_uring => queue depth ~= 1), which on a cold NVMe is purely
-            // read-latency-bound: it touches few blocks (sorted) but serializes
-            // them. Splitting the SORTED keys into contiguous shards read by
-            // the shard-read threads keeps the per-shard block sharing while
-            // issuing the shards concurrently, so effective queue depth ~= shard
-            // count. A batch of one shard is read on this thread. All shards
-            // share one read view (one snapshot) so the reads stay consistent.
-            let (raw, fkv_counts) = sharded_flat_multi_get(
+            // Sharded parallel `multi_get_pinned_with`. Even when `rocksdb-io-uring` enables
+            // per-SST `MultiRead`, a single `multi_get` without cross-SST `async_io`
+            // coroutines (and all reads without `rocksdb-io-uring`) serializes across SST
+            // files and levels, which on a cold NVMe is read-latency-bound. Splitting the
+            // SORTED unique keys into contiguous shards read by the registered `shard-read`
+            // threads keeps per-shard block sharing while issuing shards concurrently across
+            // SSTs and decoding from RocksDB pinned slices. A batch of one shard runs directly
+            // via `read_view.multi_get_pinned_with` without shard-pool handoff (using pinned
+            // slices inline/point-read, or the RocksDB read pool on unregistered threads with
+            // 3–16 distinct keys under `rocksdb-io-uring`), writing decoded `U256`s straight
+            // into `results`. All shards share one read view (one snapshot) for consistency.
+            let decode_slot = |bytes: &[u8]| {
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
+                }
+            };
+            let fkv_counts = sharded_flat_multi_get_into(
                 &read_view,
                 STORAGE_FLATKEYVALUE,
-                &keys,
+                &leaf_paths,
+                &fkv_indices,
+                &mut results,
                 measure_io,
                 "storage prefetch",
-            );
+                decode_slot,
+            )?;
             read_counts = read_counts.merge(fkv_counts);
-            for (slot_idx, res) in fkv_indices.iter().zip(raw) {
-                let Some(encoded) = res? else { continue };
-                if encoded.is_empty() {
-                    continue;
-                }
-                results[*slot_idx] = Some(U256::decode(&encoded).map_err(StoreError::RLPDecode)?);
-            }
         }
 
         if !trie_indices.is_empty() {
@@ -7523,16 +7945,27 @@ impl Store {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
-        let txn = self.backend.begin_read()?;
-        ethrex_common::utils::backend_read_metrics::timed(|| {
-            txn.get(
-                CANONICAL_BLOCK_HASHES,
-                block_number.to_le_bytes().as_slice(),
-            )
-        })?
-        .map(|bytes| H256::decode(bytes.as_slice()))
-        .transpose()
-        .map_err(StoreError::from)
+        let mut decoded: Option<Result<BlockHash, StoreError>> = None;
+        let io_start =
+            ethrex_common::utils::backend_read_metrics::is_active().then(std::time::Instant::now);
+        let mut io_elapsed = None;
+        let lookup = self.backend.get_pinned_with(
+            CANONICAL_BLOCK_HASHES,
+            block_number.to_le_bytes().as_slice(),
+            &mut |bytes| {
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
+                }
+                decoded = Some(H256::decode(bytes).map_err(StoreError::from));
+            },
+        );
+        if let Some(start) = io_start {
+            ethrex_common::utils::backend_read_metrics::record_duration(
+                io_elapsed.unwrap_or_else(|| start.elapsed()),
+            );
+        }
+        lookup?;
+        decoded.transpose()
     }
 
     fn load_block_header(
@@ -7550,15 +7983,26 @@ impl Store {
         &self,
         block_hash: BlockHash,
     ) -> Result<Option<BlockHeader>, StoreError> {
-        let txn = self.backend.begin_read()?;
-        let hash_key = block_hash.encode_to_vec();
-        let header_value = ethrex_common::utils::backend_read_metrics::timed(|| {
-            txn.get(HEADERS, hash_key.as_slice())
-        })?;
-        let mut header = header_value
-            .map(|bytes| BlockHeaderRLP::from_bytes(bytes).to())
-            .transpose()
-            .map_err(StoreError::from)?;
+        let hash_key = encode_h256_rlp(&block_hash);
+        let mut decoded: Option<Result<BlockHeader, StoreError>> = None;
+        let io_start =
+            ethrex_common::utils::backend_read_metrics::is_active().then(std::time::Instant::now);
+        let mut io_elapsed = None;
+        let lookup = self
+            .backend
+            .get_pinned_with(HEADERS, &hash_key, &mut |bytes| {
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
+                }
+                decoded = Some(BlockHeader::decode(bytes).map_err(StoreError::from));
+            });
+        if let Some(start) = io_start {
+            ethrex_common::utils::backend_read_metrics::record_duration(
+                io_elapsed.unwrap_or_else(|| start.elapsed()),
+            );
+        }
+        lookup?;
+        let mut header = decoded.transpose()?;
         header.as_mut().inspect(|h| {
             // Set the hash so we avoid recomputing it later
             let _ = h.hash.set(block_hash);
@@ -16139,6 +16583,1250 @@ mod sync_read_tests {
         assert_eq!(
             store.get_block_headers_sync(0, 3, |_| true).unwrap(),
             (vec![], Some(0))
+        );
+    }
+
+    #[test]
+    fn encode_h256_rlp_matches_rlp_encode() {
+        for hash in [
+            H256::zero(),
+            H256::repeat_byte(0xff),
+            H256::from_low_u64_be(0x0123_4567_89ab_cdef),
+            keccak(b"ethrex-rocksdb-p95"),
+        ] {
+            assert_eq!(
+                encode_h256_rlp(&hash).as_slice(),
+                hash.encode_to_vec().as_slice()
+            );
+        }
+    }
+
+    #[derive(Default, Debug)]
+    struct BackendCallCounts {
+        pinned_multi_gets: std::sync::atomic::AtomicUsize,
+        copying_multi_gets: std::sync::atomic::AtomicUsize,
+        max_pinned_multi_get_len: std::sync::atomic::AtomicUsize,
+        pinned_gets: std::sync::atomic::AtomicUsize,
+        copying_gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BackendCallCounts {
+        fn reset(&self) {
+            self.pinned_multi_gets.store(0, Ordering::Release);
+            self.copying_multi_gets.store(0, Ordering::Release);
+            self.max_pinned_multi_get_len.store(0, Ordering::Release);
+            self.pinned_gets.store(0, Ordering::Release);
+            self.copying_gets.store(0, Ordering::Release);
+        }
+    }
+
+    /// Wraps `store.backend` so every `begin_read`, `begin_snapshot_read`, and direct backend
+    /// point lookup records pinned vs copying dispatch counts and maximum pinned batch width.
+    fn wrap_counting_backend(store: &mut Store) -> Arc<BackendCallCounts> {
+        struct CountingView {
+            inner: Arc<dyn StorageReadView>,
+            counts: Arc<BackendCallCounts>,
+        }
+        impl StorageReadView for CountingView {
+            fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.counts.copying_gets.fetch_add(1, Ordering::Relaxed);
+                self.inner.get(table, key)
+            }
+            fn get_pinned_with(
+                &self,
+                table: &'static str,
+                key: &[u8],
+                f: &mut dyn FnMut(&[u8]),
+            ) -> Result<bool, StoreError> {
+                self.counts.pinned_gets.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_pinned_with(table, key, f)
+            }
+            fn multi_get(
+                &self,
+                table: &'static str,
+                keys: &[&[u8]],
+            ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+                self.counts
+                    .copying_multi_gets
+                    .fetch_add(1, Ordering::Relaxed);
+                self.inner.multi_get(table, keys)
+            }
+            fn multi_get_pinned_with(
+                &self,
+                table: &'static str,
+                keys: &[&[u8]],
+                f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+            ) {
+                self.counts
+                    .pinned_multi_gets
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counts
+                    .max_pinned_multi_get_len
+                    .fetch_max(keys.len(), Ordering::Relaxed);
+                self.inner.multi_get_pinned_with(table, keys, f);
+            }
+            fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
+                self.inner.warm_multi_get(table, keys)
+            }
+            fn prefix_iterator(
+                &self,
+                table: &'static str,
+                prefix: &[u8],
+            ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError>
+            {
+                self.inner.prefix_iterator(table, prefix)
+            }
+            fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.first_key(table)
+            }
+            fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.last_key(table)
+            }
+        }
+        #[derive(Debug)]
+        struct CountingBackend {
+            inner: Arc<dyn StorageBackend>,
+            counts: Arc<BackendCallCounts>,
+        }
+        impl StorageBackend for CountingBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                Ok(Arc::new(CountingView {
+                    inner: self.inner.begin_read()?,
+                    counts: Arc::clone(&self.counts),
+                }))
+            }
+            fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                Ok(Arc::new(CountingView {
+                    inner: self.inner.begin_snapshot_read()?,
+                    counts: Arc::clone(&self.counts),
+                }))
+            }
+            fn get_pinned_with(
+                &self,
+                table: &'static str,
+                key: &[u8],
+                f: &mut dyn FnMut(&[u8]),
+            ) -> Result<bool, StoreError> {
+                self.counts.pinned_gets.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_pinned_with(table, key, f)
+            }
+            fn begin_write(
+                &self,
+            ) -> Result<Box<dyn crate::api::StorageWriteBatch + 'static>, StoreError> {
+                self.inner.begin_write()
+            }
+            fn begin_locked(
+                &self,
+                table_name: &'static str,
+            ) -> Result<Box<dyn crate::api::StorageLockedView + 'static>, StoreError> {
+                self.inner.begin_locked(table_name)
+            }
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+            fn flush(&self) -> Result<(), StoreError> {
+                self.inner.flush()
+            }
+        }
+        let counts = Arc::new(BackendCallCounts::default());
+        store.backend = Arc::new(CountingBackend {
+            inner: Arc::clone(&store.backend),
+            counts: Arc::clone(&counts),
+        });
+        counts
+    }
+
+    /// Pinned sharded flat-KV decoding and zero-copy single-key lookups
+    /// (`load_block_header_by_hash`, `get_canonical_block_hash_sync`, `load_canonical_block_hash`,
+    /// `get_code_metadata`, `code_exists`) SHALL match standard lookups across both small
+    /// (`<= FLAT_KEYS_PER_SHARD`) and multi-shard (`> FLAT_KEYS_PER_SHARD`) batches including
+    /// unsorted/duplicate keys and misses.
+    #[test]
+    fn pinned_sharded_flat_batch_and_single_lookups_equivalence() {
+        #[cfg(feature = "rocksdb")]
+        let _serial = crate::backend::rocksdb::tests::RING_COUNT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        #[cfg(feature = "rocksdb")]
+        let _dir = tempfile::tempdir().unwrap();
+        #[cfg(feature = "rocksdb")]
+        let mut store = Store::new(_dir.path(), EngineType::RocksDB).unwrap();
+        #[cfg(not(feature = "rocksdb"))]
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+
+        // Populate 40 accounts with non-empty storage slots so flat-KV batch reads exercise
+        // both single-shard (<= 16) and multi-shard (> 16) paths.
+        let mut updates = Vec::new();
+        let mut addrs = Vec::new();
+        let mut code_hashes = Vec::new();
+        for i in 1u64..=40 {
+            let addr = Address::from_low_u64_be(i);
+            addrs.push(addr);
+            let bytecode = Bytes::from(vec![0x60u8, (i & 0xff) as u8, 0x00, 0x5b]);
+            let code = Code::from_bytecode(bytecode, &NativeCrypto);
+            let code_hash = code.hash;
+            code_hashes.push((code_hash, code.len() as u64));
+            let mut added_storage = SeededHashMap::default();
+            added_storage.insert(H256::from_low_u64_be(i * 10), U256::from(i * 100));
+            added_storage.insert(H256::from_low_u64_be(i * 10 + 1), U256::from(i * 100 + 1));
+            updates.push(AccountUpdate {
+                address: addr,
+                removed: false,
+                info: Some(AccountInfo {
+                    code_hash,
+                    balance: U256::from(i * 1_000),
+                    nonce: i,
+                }),
+                code: Some(code),
+                added_storage,
+                removed_storage: false,
+            });
+        }
+
+        // Mark FKV complete before committing block 1 so `commit_to_disk` writes flat-KV leaves
+        // into `ACCOUNT_FLATKEYVALUE` and `STORAGE_FLATKEYVALUE` and batch reads hit them directly.
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.commit().unwrap();
+            *store.last_computed_flatkeyvalue.write().unwrap() = vec![0xff];
+            store.fkv_complete.store(true, Ordering::Release);
+        }
+
+        let mut genesis_block = block(0, H256::zero(), 0..0);
+        genesis_block.header.state_root = EMPTY_TRIE_HASH;
+        let genesis_hash = genesis_block.hash();
+        rt.block_on(async {
+            store.add_block(genesis_block.clone()).await.unwrap();
+            store
+                .forkchoice_update(vec![(0, genesis_hash)], 0, genesis_hash, None, None)
+                .await
+                .unwrap();
+        });
+
+        let applied = store
+            .apply_account_updates_batch(genesis_hash, &updates)
+            .unwrap()
+            .unwrap();
+        let state_root = applied.state_trie_hash;
+        let mut b1 = block(1, genesis_hash, 0..1);
+        b1.header.state_root = state_root;
+        let b1_hash = b1.hash();
+        let update_batch = UpdateBatch {
+            account_updates: applied.state_updates,
+            storage_updates: applied.storage_updates,
+            receipts: vec![(b1_hash, vec![])],
+            blocks: vec![b1.clone()],
+            code_updates: applied.code_updates,
+            commit_depth: Some(0),
+            wait_for_flush: true,
+        };
+        store.store_block_updates(update_batch).unwrap();
+        rt.block_on(async {
+            store
+                .forkchoice_update(vec![(1, b1_hash)], 1, b1_hash, None, None)
+                .await
+                .unwrap();
+        });
+
+        // Commit block 1's trie layer to disk and flush RocksDB SSTs so subsequent batch reads
+        // MUST read and decode every populated account and storage slot from the flat-KV tables
+        // on disk rather than answering from the in-memory `trie_cache`.
+        {
+            let trie = store.trie_cache.read().unwrap().clone();
+            commit_to_disk(
+                store.backend.as_ref(),
+                &store.flatkeyvalue_control_tx,
+                &store.trie_cache,
+                &store.trie_commits,
+                &trie,
+                state_root,
+                false,
+            )
+            .unwrap();
+            store.backend.flush().unwrap();
+        }
+
+        // Wrap the backend so snapshot views verify that single- and multi-shard flat-KV reads
+        // dispatch through `multi_get_pinned_with` and never regress to copying `multi_get`, and
+        // uncached point lookups dispatch through `get_pinned_with` rather than copying `get`.
+        let call_counts = wrap_counting_backend(&mut store);
+
+        // Build unsorted query list with duplicates and missing accounts.
+        let missing_addr = Address::from_low_u64_be(9_999);
+        let mut query_addrs: Vec<Address> = addrs.iter().rev().copied().collect();
+        query_addrs.push(missing_addr);
+        query_addrs.push(addrs[0]);
+        query_addrs.push(addrs[19]);
+        query_addrs.push(missing_addr);
+
+        // Multi-shard (> 16) and single-shard (<= 16) account batch reads from disk.
+        call_counts.reset();
+        let (batch_accounts, acc_counts) = store
+            .get_account_states_batch_by_root_counted(state_root, &query_addrs)
+            .unwrap();
+        assert!(
+            call_counts.pinned_multi_gets.load(Ordering::Acquire) >= 2,
+            "multi-shard account batch must invoke multi_get_pinned_with across >= 2 shards"
+        );
+        assert_eq!(
+            call_counts.copying_multi_gets.load(Ordering::Acquire),
+            0,
+            "multi-shard account batch must not fall back to copying multi_get"
+        );
+        // Every populated account + the missing account must have hit backing-store flat-KV
+        // (40 populated + 1 missing = 41 distinct lookups, deduplicating the 3 duplicate entries).
+        assert_eq!(acc_counts.disk + acc_counts.warm, addrs.len() + 1);
+        assert_eq!(
+            batch_accounts.iter().filter(|a| a.is_some()).count(),
+            addrs.len() + 2
+        );
+        for (addr, got) in query_addrs.iter().zip(&batch_accounts) {
+            let expected = store.get_account_state_by_root(state_root, *addr).unwrap();
+            assert_eq!(got, &expected, "account mismatch for {addr:?}");
+        }
+        call_counts.reset();
+        let (small_accounts, small_acc_counts) = store
+            .get_account_states_batch_by_root_counted(state_root, &query_addrs[..8])
+            .unwrap();
+        assert_eq!(
+            call_counts.pinned_multi_gets.load(Ordering::Acquire),
+            1,
+            "single-shard account batch must invoke multi_get_pinned_with once"
+        );
+        assert_eq!(
+            call_counts.copying_multi_gets.load(Ordering::Acquire),
+            0,
+            "single-shard account batch must not fall back to copying multi_get"
+        );
+        assert_eq!(small_acc_counts.disk + small_acc_counts.warm, 8);
+        assert_eq!(&small_accounts[..], &batch_accounts[..8]);
+
+        // Multi-shard (> 16) and single-shard (<= 16) storage batch reads with duplicate hits & misses.
+        let mut slot_queries: Vec<(H256, H256, H256)> = Vec::new();
+        for (idx, addr) in addrs.iter().enumerate() {
+            let i = (idx + 1) as u64;
+            let acc_hash = hash_address_fixed(addr);
+            let acc_state = store
+                .get_account_state_by_root(state_root, *addr)
+                .unwrap()
+                .unwrap();
+            slot_queries.push((
+                acc_hash,
+                acc_state.storage_root,
+                H256::from_low_u64_be(i * 10),
+            ));
+            slot_queries.push((
+                acc_hash,
+                acc_state.storage_root,
+                H256::from_low_u64_be(i * 10 + 1),
+            ));
+            slot_queries.push((
+                acc_hash,
+                acc_state.storage_root,
+                H256::from_low_u64_be(999_999),
+            ));
+        }
+        slot_queries.reverse();
+        slot_queries.push(slot_queries[0]); // duplicate miss
+        slot_queries.push(slot_queries[1]); // duplicate hit
+        call_counts.reset();
+        let (batch_slots, slot_counts) = store
+            .get_storage_values_batch_by_root_counted(state_root, &slot_queries)
+            .unwrap();
+        assert!(
+            call_counts.pinned_multi_gets.load(Ordering::Acquire) >= 2,
+            "multi-shard storage batch must invoke multi_get_pinned_with across >= 2 shards"
+        );
+        assert_eq!(
+            call_counts.copying_multi_gets.load(Ordering::Acquire),
+            0,
+            "multi-shard storage batch must not fall back to copying multi_get"
+        );
+        // Every distinct slot (40 * 3 = 120) must have hit backing-store flat-KV.
+        assert_eq!(slot_counts.disk + slot_counts.warm, addrs.len() * 3);
+        assert_eq!(
+            batch_slots.iter().filter(|s| s.is_some()).count(),
+            addrs.len() * 2 + 1
+        );
+        for ((acc_hash, storage_root, slot), got) in slot_queries.iter().zip(&batch_slots) {
+            let expected = store
+                .get_storage_at_root_with_known_storage_root(
+                    state_root,
+                    *acc_hash,
+                    *storage_root,
+                    *slot,
+                )
+                .unwrap();
+            assert_eq!(got, &expected, "storage mismatch for slot {slot:?}");
+        }
+        call_counts.reset();
+        let (small_slots, small_slot_counts) = store
+            .get_storage_values_batch_by_root_counted(state_root, &slot_queries[..6])
+            .unwrap();
+        assert_eq!(
+            call_counts.pinned_multi_gets.load(Ordering::Acquire),
+            1,
+            "single-shard storage batch must invoke multi_get_pinned_with once"
+        );
+        assert_eq!(
+            call_counts.copying_multi_gets.load(Ordering::Acquire),
+            0,
+            "single-shard storage batch must not fall back to copying multi_get"
+        );
+        assert_eq!(small_slot_counts.disk + small_slot_counts.warm, 6);
+        assert_eq!(&small_slots[..], &batch_slots[..6]);
+
+        // Verify zero-copy single-key lookups on disk (evicting latest_block_header cache via
+        // reading genesis block 0 while head is block 1, and checking code_exists + metadata)
+        // dispatch through `get_pinned_with` rather than copying `get`.
+        call_counts.reset();
+        assert_eq!(
+            store.get_canonical_block_hash_sync(0).unwrap(),
+            Some(genesis_hash)
+        );
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 1);
+        assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+
+        call_counts.reset();
+        assert_eq!(
+            store.load_canonical_block_hash(0).unwrap(),
+            Some(genesis_hash)
+        );
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 1);
+        assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+
+        call_counts.reset();
+        assert_eq!(
+            store.load_block_header_by_hash(genesis_hash).unwrap(),
+            Some(genesis_block.header)
+        );
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 1);
+        assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+
+        for (code_hash, expected_len) in &code_hashes[..5] {
+            call_counts.reset();
+            assert!(store.code_exists(*code_hash).unwrap());
+            assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 1);
+            assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+
+            call_counts.reset();
+            let meta = store.get_code_metadata(*code_hash).unwrap().unwrap();
+            assert_eq!(meta.length, *expected_len);
+            assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 1);
+            assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+        }
+        call_counts.reset();
+        assert!(!store.code_exists(H256::repeat_byte(0xde)).unwrap());
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 1);
+        assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+
+        call_counts.reset();
+        assert_eq!(
+            store.get_code_metadata(H256::repeat_byte(0xde)).unwrap(),
+            None
+        );
+        // Miss checks `ACCOUNT_CODE_METADATA` then falls back to `ACCOUNT_CODES`, both pinned.
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 2);
+        assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+
+        // Verify stored empty flat-KV values decode to `Ok(None)` while malformed RLP bytes
+        // propagate `Err(StoreError::RLPDecode(_))` through the pinned flat-KV decoders.
+        let empty_addr = Address::from_low_u64_be(50_001);
+        let corrupt_addr = Address::from_low_u64_be(50_002);
+        let acc0_hash = hash_address_fixed(&addrs[0]);
+        let acc0_storage_root = store
+            .get_account_state_by_root(state_root, addrs[0])
+            .unwrap()
+            .unwrap()
+            .storage_root;
+        let empty_slot = H256::from_low_u64_be(50_001);
+        let corrupt_slot = H256::from_low_u64_be(50_002);
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            let empty_acc_key = account_leaf_key(&hash_address_fixed(&empty_addr));
+            let corrupt_acc_key = account_leaf_key(&hash_address_fixed(&corrupt_addr));
+            let empty_slot_key =
+                prefixed_storage_leaf_key(&acc0_hash, &hash_key_fixed(&empty_slot));
+            let corrupt_slot_key =
+                prefixed_storage_leaf_key(&acc0_hash, &hash_key_fixed(&corrupt_slot));
+            tx.put(ACCOUNT_FLATKEYVALUE, &empty_acc_key, &[]).unwrap();
+            tx.put(ACCOUNT_FLATKEYVALUE, &corrupt_acc_key, &[0xff, 0xff])
+                .unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, &empty_slot_key, &[]).unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, &corrupt_slot_key, &[0xff, 0xff])
+                .unwrap();
+            tx.commit().unwrap();
+            store.backend.flush().unwrap();
+        }
+        assert_eq!(
+            store
+                .get_account_states_batch_by_root(state_root, &[empty_addr, empty_addr])
+                .unwrap(),
+            vec![None, None]
+        );
+        assert!(matches!(
+            store.get_account_states_batch_by_root(state_root, &[addrs[0], corrupt_addr]),
+            Err(StoreError::RLPDecode(_))
+        ));
+        assert_eq!(
+            store
+                .get_storage_values_batch_by_root(
+                    state_root,
+                    &[
+                        (acc0_hash, acc0_storage_root, empty_slot),
+                        (acc0_hash, acc0_storage_root, empty_slot),
+                    ],
+                )
+                .unwrap(),
+            vec![None, None]
+        );
+        assert!(matches!(
+            store.get_storage_values_batch_by_root(
+                state_root,
+                &[
+                    (acc0_hash, acc0_storage_root, H256::from_low_u64_be(10)),
+                    (acc0_hash, acc0_storage_root, corrupt_slot),
+                ],
+            ),
+            Err(StoreError::RLPDecode(_))
+        ));
+    }
+
+    /// `get_account_codes_batch` on the sharded `multi_get_pinned_with` path SHALL decode
+    /// blob-backed bytecodes, inline small bytecodes, legacy raw-RLP rows (without jumpdest
+    /// bitmaps), duplicate hits, and duplicate misses identically to `get_account_code`.
+    #[test]
+    fn sharded_account_codes_batch_decodes_blobs_legacy_and_duplicates() {
+        #[cfg(feature = "rocksdb")]
+        let _serial = crate::backend::rocksdb::tests::RING_COUNT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "rocksdb")]
+        let _dir = tempfile::tempdir().unwrap();
+        #[cfg(feature = "rocksdb")]
+        let mut store = Store::new(_dir.path(), EngineType::RocksDB).unwrap();
+        #[cfg(not(feature = "rocksdb"))]
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+
+        let mut expected_codes: Vec<(H256, Code)> = Vec::new();
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            // 1. Blob-backed (> 32 bytes) and inline (<= 32 bytes) modern encoded rows.
+            // 150 distinct entries + empty + legacy rows ensures a multi-shard batch where
+            // each shard carries > 64 keys (`SeenSlots::Heap`), exercising real RocksDB `.blob`
+            // reads, heap-backed callback tracking, and cross-shard alignment together.
+            for i in 0u16..150 {
+                let mut raw = vec![0x5bu8; if i % 2 == 0 { 128 } else { 12 }];
+                raw[0] = 0x61; // PUSH2
+                raw[1] = (i >> 8) as u8;
+                raw[2] = (i & 0xff) as u8;
+                raw[3] = 0x5b;
+                let code = Code::from_bytecode(Bytes::from(raw), &NativeCrypto);
+                let encoded = encode_code(&code);
+                tx.put(ACCOUNT_CODES, code.hash.as_bytes(), &encoded)
+                    .unwrap();
+                expected_codes.push((code.hash, code));
+            }
+            // 1b. Valid encoded empty contract (distinct from absent row or malformed zero-length row).
+            {
+                let empty_code = Code::from_bytecode(Bytes::new(), &NativeCrypto);
+                let encoded = encode_code(&empty_code);
+                tx.put(ACCOUNT_CODES, empty_code.hash.as_bytes(), &encoded)
+                    .unwrap();
+                expected_codes.push((empty_code.hash, empty_code));
+            }
+            // 2. Legacy RLP-list-of-u32 rows (before bitmap representation; recomputed on decode).
+            for i in 0u8..4 {
+                let mut raw = vec![0x60u8, i, 0x5b, 0x00];
+                raw.extend(std::iter::repeat_n(0x5b, 64)); // > 32B so RocksDB stores in blob file
+                let bytecode = Bytes::from(raw);
+                let code = Code::from_bytecode(bytecode, &NativeCrypto);
+                let offsets: Vec<u32> = (0..code.len())
+                    .filter(|offset| code.is_valid_jumpdest(*offset))
+                    .map(|offset| offset as u32)
+                    .collect();
+                let mut legacy_encoded = Vec::new();
+                code.code().encode(&mut legacy_encoded);
+                offsets.encode(&mut legacy_encoded);
+                tx.put(ACCOUNT_CODES, code.hash.as_bytes(), &legacy_encoded)
+                    .unwrap();
+                expected_codes.push((code.hash, code));
+            }
+            tx.commit().unwrap();
+            store.backend.flush().unwrap();
+        }
+        #[cfg(feature = "rocksdb")]
+        {
+            // Confirm RocksDB actually created at least one physical `.blob` file for the >32B
+            // bytecode entries rather than storing all fixture values inline.
+            let blob_bytes: u64 = std::fs::read_dir(_dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "blob"))
+                .map(|path| std::fs::metadata(path).unwrap().len())
+                .sum();
+            assert!(
+                blob_bytes > 0,
+                "ACCOUNT_CODES fixture must create non-empty RocksDB .blob file(s)"
+            );
+        }
+
+        // Wrap the backend to verify that the sharded path invokes `multi_get_pinned_with`
+        // across multiple >64-key shards (`SeenSlots::Heap`) and never falls back to copying `multi_get`.
+        let call_counts = wrap_counting_backend(&mut store);
+
+        let miss_a = H256::repeat_byte(0xee);
+        let miss_b = H256::repeat_byte(0xef);
+        let legacy_idx = expected_codes.len() - 1;
+        let mut query: Vec<H256> = expected_codes.iter().map(|(h, _)| *h).collect();
+        query.push(miss_a);
+        query.push(expected_codes[0].0); // duplicate blob-backed hit
+        query.push(expected_codes[legacy_idx].0); // duplicate legacy hit
+        query.push(miss_b);
+        query.push(miss_a); // duplicate miss
+        query.reverse();
+
+        struct ForceShardedGuard;
+        impl Drop for ForceShardedGuard {
+            fn drop(&mut self) {
+                FORCE_CODE_SHARD_SIZE.set(None);
+            }
+        }
+        FORCE_CODE_SHARD_SIZE.set(Some(80));
+        let _guard = ForceShardedGuard;
+        let (got, counts) = store.get_account_codes_batch_counted(&query).unwrap();
+        drop(_guard);
+
+        assert!(
+            call_counts.pinned_multi_gets.load(Ordering::Acquire) >= 2,
+            "sharded bytecode batch must invoke multi_get_pinned_with across >= 2 shards"
+        );
+        assert!(
+            call_counts.max_pinned_multi_get_len.load(Ordering::Acquire) > 64,
+            "sharded bytecode batch must exercise >64-key shards (SeenSlots::Heap) on real RocksDB blobs"
+        );
+        assert_eq!(
+            call_counts.copying_multi_gets.load(Ordering::Acquire),
+            0,
+            "sharded bytecode batch must not fall back to copying multi_get"
+        );
+
+        assert_eq!(got.len(), query.len());
+        // Distinct missing hashes queried against backend = all present + 2 misses.
+        assert_eq!(counts.disk + counts.warm, expected_codes.len() + 2);
+        let by_hash: HashMap<H256, Code> = expected_codes.into_iter().collect();
+        for (hash, result) in query.iter().zip(got) {
+            assert_eq!(
+                result.as_ref().map(|c| (c.hash, c.code(), c.jumpdests())),
+                by_hash.get(hash).map(|c| (c.hash, c.code(), c.jumpdests())),
+                "code mismatch for {hash:?}"
+            );
+        }
+
+        // Malformed bytecode bytes (both non-empty invalid RLP and zero-length stored rows) MUST
+        // propagate `Err(StoreError::RLPDecode(_))` through the sharded pinned bytecode decoder.
+        let corrupt_code_hash = H256::repeat_byte(0xdc);
+        let zero_len_code_hash = H256::repeat_byte(0xdd);
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(ACCOUNT_CODES, corrupt_code_hash.as_bytes(), &[0xff, 0xff])
+                .unwrap();
+            tx.put(ACCOUNT_CODES, zero_len_code_hash.as_bytes(), &[])
+                .unwrap();
+            tx.commit().unwrap();
+            store.backend.flush().unwrap();
+        }
+        FORCE_CODE_SHARD_SIZE.set(Some(2));
+        let _guard = ForceShardedGuard;
+        assert!(matches!(
+            store.get_account_codes_batch_counted(&[miss_a, corrupt_code_hash, miss_b]),
+            Err(StoreError::RLPDecode(_))
+        ));
+        assert!(matches!(
+            store.get_account_codes_batch_counted(&[miss_a, zero_len_code_hash, miss_b]),
+            Err(StoreError::RLPDecode(_))
+        ));
+        drop(_guard);
+    }
+
+    /// `timed_multi_get_pinned_decoded` SHALL deduplicate before calling the backend, base
+    /// both latency classification and `disk`/`warm` weights on the exact distinct lookup
+    /// count, exclude decode CPU time from I/O latency, and preserve hits, misses, and errors.
+    #[test]
+    fn batch_read_metrics_deterministic_distinct_lookups_and_decode_exclusion() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        use std::time::Duration;
+
+        struct MockClockView<'a> {
+            clock_us: &'a AtomicU64,
+            io_cost_us: u64,
+            seen_keys: &'a AtomicUsize,
+        }
+        impl StorageReadView for MockClockView<'_> {
+            fn get(
+                &self,
+                _table: &'static str,
+                _key: &[u8],
+            ) -> Result<Option<Vec<u8>>, StoreError> {
+                Ok(None)
+            }
+            fn multi_get_pinned_with(
+                &self,
+                _table: &'static str,
+                keys: &[&[u8]],
+                f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+            ) {
+                self.seen_keys.store(keys.len(), Ordering::SeqCst);
+                self.clock_us.fetch_add(self.io_cost_us, Ordering::SeqCst);
+                // Deliver callbacks out of order (reversed) to exercise unordered delivery.
+                for (idx, &k) in keys.iter().enumerate().rev() {
+                    match k {
+                        b"hit" => f(idx, Ok(Some(b"val"))),
+                        b"err" => f(idx, Err(StoreError::Custom("io-err".to_string()))),
+                        _ => f(idx, Ok(None)),
+                    }
+                }
+            }
+            fn prefix_iterator(
+                &self,
+                _table: &'static str,
+                _prefix: &[u8],
+            ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError>
+            {
+                Ok(Box::new(std::iter::empty()))
+            }
+            fn first_key(&self, _table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                Ok(None)
+            }
+            fn last_key(&self, _table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                Ok(None)
+            }
+        }
+
+        // Case 1: 16 copies of 1 distinct key at 150 us (> 120 us 1-key threshold, < 400 us
+        // 16-key threshold). Backend must see 1 lookup, and ReadCounts must record weight 1
+        // (not 16) as disk!
+        let clock_us = AtomicU64::new(0);
+        let seen_keys = AtomicUsize::new(0);
+        let view = MockClockView {
+            clock_us: &clock_us,
+            io_cost_us: 150,
+            seen_keys: &seen_keys,
+        };
+        let dup_keys: Vec<&[u8]> = vec![b"hit"; 16];
+        let (vals, counts) = timed_multi_get_pinned_decoded_with_clock(
+            &view,
+            STORAGE_FLATKEYVALUE,
+            &dup_keys,
+            true,
+            || Duration::from_micros(clock_us.load(Ordering::SeqCst)),
+            |start, end| end.saturating_sub(start),
+            |_, bytes| Ok(Some(bytes.to_vec())),
+        );
+        assert_eq!(seen_keys.load(Ordering::SeqCst), 1);
+        assert_eq!(vals.len(), 16);
+        assert!(vals.iter().all(|v| matches!(v, Ok(Some(b)) if b == b"val")));
+        assert_eq!(counts.disk, 1);
+        assert_eq!(counts.warm, 0);
+
+        // Case 2: 16 distinct keys at the SAME 150 us (< 400 us 16-key threshold) => warm 16.
+        let distinct_storage: Vec<[u8; 4]> = (0u32..16).map(|i| i.to_be_bytes()).collect();
+        let distinct_keys: Vec<&[u8]> = distinct_storage.iter().map(|k| k.as_slice()).collect();
+        clock_us.store(0, Ordering::SeqCst);
+        seen_keys.store(0, Ordering::SeqCst);
+        let (vals, counts) = timed_multi_get_pinned_decoded_with_clock(
+            &view,
+            STORAGE_FLATKEYVALUE,
+            &distinct_keys,
+            true,
+            || Duration::from_micros(clock_us.load(Ordering::SeqCst)),
+            |start, end| end.saturating_sub(start),
+            |_, bytes| Ok(Some(bytes.to_vec())),
+        );
+        assert_eq!(seen_keys.load(Ordering::SeqCst), 16);
+        assert_eq!(vals.len(), 16);
+        assert_eq!(counts.disk, 0);
+        assert_eq!(counts.warm, 16);
+
+        // Case 3: Callback/decode-time exclusion + mixed hit, miss, and error with duplicates.
+        // Backend I/O costs 50 us (warm for 3 distinct keys: threshold = 170 us), while
+        // decode adds 2_000 us per hit -> must STILL classify as warm (weight 3)!
+        let fast_view = MockClockView {
+            clock_us: &clock_us,
+            io_cost_us: 50,
+            seen_keys: &seen_keys,
+        };
+        clock_us.store(0, Ordering::SeqCst);
+        seen_keys.store(0, Ordering::SeqCst);
+        let mixed: Vec<&[u8]> = vec![b"err", b"hit", b"miss", b"hit", b"err"];
+        let (vals, counts) = timed_multi_get_pinned_decoded_with_clock(
+            &fast_view,
+            STORAGE_FLATKEYVALUE,
+            &mixed,
+            true,
+            || Duration::from_micros(clock_us.load(Ordering::SeqCst)),
+            |start, end| end.saturating_sub(start),
+            |_, bytes| {
+                clock_us.fetch_add(2_000, Ordering::SeqCst);
+                Ok(Some(bytes.to_vec()))
+            },
+        );
+        assert_eq!(seen_keys.load(Ordering::SeqCst), 3);
+        assert_eq!(counts.disk, 0);
+        assert_eq!(counts.warm, 3);
+        assert!(vals[0].is_err());
+        assert_eq!(
+            vals[1].as_ref().unwrap().as_deref(),
+            Some(b"val".as_slice())
+        );
+        assert_eq!(vals[2].as_ref().unwrap(), &None);
+        assert_eq!(
+            vals[3].as_ref().unwrap().as_deref(),
+            Some(b"val".as_slice())
+        );
+        assert!(vals[4].is_err());
+
+        // Case 4: Single-shard direct-write flat-KV path (`single_shard_flat_multi_get_into_with_clock`)
+        // MUST exclude decode/callback CPU time from disk-vs-warm classification AND weight by
+        // distinct lookups rather than duplicate multiplicity.
+        {
+            // 4a: 3 distinct keys (with duplicates -> 5 output slots), 50 us I/O (< 170 us
+            // warm threshold) + 2_000 us decode per hit -> MUST still classify as warm (0 disk, 3 warm).
+            let flat_keys: [[u8; 3]; 5] = [*b"hit", *b"hit", *b"k02", *b"k03", *b"k03"];
+            let sorted_indices: [usize; 5] = [0, 1, 2, 3, 4];
+            let (unique_indices, group_ends) =
+                dedup_sorted_indices(&flat_keys, &sorted_indices).unwrap();
+            let mut results: [Option<u8>; 5] = [None; 5];
+            clock_us.store(0, Ordering::SeqCst);
+            seen_keys.store(0, Ordering::SeqCst);
+            let counts = single_shard_flat_multi_get_into_with_clock(
+                &fast_view,
+                STORAGE_FLATKEYVALUE,
+                &flat_keys,
+                &sorted_indices,
+                &unique_indices,
+                Some(&group_ends),
+                &mut results,
+                true,
+                || Duration::from_micros(clock_us.load(Ordering::SeqCst)),
+                |start, end| end.saturating_sub(start),
+                |bytes| {
+                    clock_us.fetch_add(2_000, Ordering::SeqCst);
+                    Ok(bytes.first().copied())
+                },
+            )
+            .unwrap();
+            assert_eq!(seen_keys.load(Ordering::SeqCst), 3);
+            assert_eq!(counts.disk, 0);
+            assert_eq!(counts.warm, 3);
+            assert_eq!(results, [Some(b'v'), Some(b'v'), None, None, None]);
+
+            // 4b: 1 distinct key repeated 8 times at 150 us I/O (> 120 us 1-key threshold) ->
+            // MUST classify as disk with weight 1 (0 warm, 1 disk).
+            let dup_flat: [[u8; 3]; 8] = [*b"hit"; 8];
+            let dup_sorted: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+            let (dup_unique, dup_ends) = dedup_sorted_indices(&dup_flat, &dup_sorted).unwrap();
+            let mut dup_results: [Option<u8>; 8] = [None; 8];
+            clock_us.store(0, Ordering::SeqCst);
+            seen_keys.store(0, Ordering::SeqCst);
+            let counts = single_shard_flat_multi_get_into_with_clock(
+                &view,
+                STORAGE_FLATKEYVALUE,
+                &dup_flat,
+                &dup_sorted,
+                &dup_unique,
+                Some(&dup_ends),
+                &mut dup_results,
+                true,
+                || Duration::from_micros(clock_us.load(Ordering::SeqCst)),
+                |start, end| end.saturating_sub(start),
+                |bytes| Ok(bytes.first().copied()),
+            )
+            .unwrap();
+            assert_eq!(seen_keys.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.disk, 1);
+            assert_eq!(counts.warm, 0);
+            assert_eq!(dup_results, [Some(b'v'); 8]);
+        }
+    }
+
+    /// `timed_multi_get_pinned_decoded` SHALL reject omitted, duplicate, and out-of-bounds
+    /// `multi_get_pinned_with` callbacks as `StoreError` rather than silently returning `Ok(None)`,
+    /// for both unique and deduplicated batches.
+    #[test]
+    fn timed_multi_get_pinned_decoded_rejects_omitted_duplicate_and_oob_callbacks() {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            OmitIndex1,
+            DuplicateIndex0,
+            OutOfBounds,
+        }
+        struct MisbehavingView(Mode);
+        impl StorageReadView for MisbehavingView {
+            fn get(
+                &self,
+                _table: &'static str,
+                _key: &[u8],
+            ) -> Result<Option<Vec<u8>>, StoreError> {
+                Ok(None)
+            }
+            fn multi_get_pinned_with(
+                &self,
+                _table: &'static str,
+                keys: &[&[u8]],
+                f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+            ) {
+                match self.0 {
+                    Mode::OmitIndex1 => {
+                        for idx in (0..keys.len()).rev() {
+                            if idx != 1 {
+                                f(idx, Ok(Some(keys[idx])));
+                            }
+                        }
+                    }
+                    Mode::DuplicateIndex0 => {
+                        for idx in (0..keys.len()).rev() {
+                            f(idx, Ok(Some(keys[idx])));
+                        }
+                        f(0, Ok(Some(keys[0])));
+                    }
+                    Mode::OutOfBounds => {
+                        for idx in (0..keys.len()).rev() {
+                            f(idx, Ok(Some(keys[idx])));
+                        }
+                        f(keys.len(), Ok(None));
+                    }
+                }
+            }
+            fn prefix_iterator(
+                &self,
+                _table: &'static str,
+                _prefix: &[u8],
+            ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError>
+            {
+                Ok(Box::new(std::iter::empty()))
+            }
+            fn first_key(&self, _table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                Ok(None)
+            }
+            fn last_key(&self, _table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                Ok(None)
+            }
+        }
+
+        let unique_keys: [&[u8]; 3] = [b"k0", b"k1", b"k2"];
+        let dup_keys: [&[u8]; 4] = [b"k0", b"k1", b"k2", b"k1"];
+
+        // 1. Omitted callback: omitted unique index (and any duplicates of it) MUST return Err,
+        // never silently `Ok(None)`, and zero the malformed shard's read counts.
+        let (res_u, counts_u) = timed_multi_get_pinned_decoded(
+            &MisbehavingView(Mode::OmitIndex1),
+            STORAGE_FLATKEYVALUE,
+            &unique_keys,
+            true,
+            |_, b| Ok(Some(b.to_vec())),
+        );
+        assert_eq!(counts_u.disk + counts_u.warm, 0);
+        assert_eq!(
+            res_u[0].as_ref().unwrap().as_deref(),
+            Some(b"k0".as_slice())
+        );
+        assert!(matches!(
+            &res_u[1],
+            Err(StoreError::Custom(msg)) if msg.contains("omitted")
+        ));
+        assert_eq!(
+            res_u[2].as_ref().unwrap().as_deref(),
+            Some(b"k2".as_slice())
+        );
+
+        let (res_d, counts_d) = timed_multi_get_pinned_decoded(
+            &MisbehavingView(Mode::OmitIndex1),
+            STORAGE_FLATKEYVALUE,
+            &dup_keys,
+            true,
+            |_, b| Ok(Some(b.to_vec())),
+        );
+        assert_eq!(counts_d.disk + counts_d.warm, 0);
+        assert_eq!(
+            res_d[0].as_ref().unwrap().as_deref(),
+            Some(b"k0".as_slice())
+        );
+        assert!(matches!(
+            &res_d[1],
+            Err(StoreError::Custom(msg)) if msg.contains("omitted")
+        ));
+        assert_eq!(
+            res_d[2].as_ref().unwrap().as_deref(),
+            Some(b"k2".as_slice())
+        );
+        assert!(matches!(
+            &res_d[3],
+            Err(StoreError::Custom(msg)) if msg.contains("omitted")
+        ));
+
+        // 2. Duplicate callback index -> all slots return Err mentioning "duplicate" and ZERO counts.
+        for keys in [unique_keys.as_slice(), dup_keys.as_slice()] {
+            let (res, counts) = timed_multi_get_pinned_decoded(
+                &MisbehavingView(Mode::DuplicateIndex0),
+                STORAGE_FLATKEYVALUE,
+                keys,
+                true,
+                |_, b| Ok(Some(b.to_vec())),
+            );
+            assert_eq!(counts.disk + counts.warm, 0);
+            assert_eq!(res.len(), keys.len());
+            assert!(res.iter().all(|r| matches!(
+                r,
+                Err(StoreError::Custom(msg)) if msg.contains("duplicate")
+            )));
+        }
+
+        // 3. Out-of-bounds callback index -> all slots return Err mentioning "out-of-bounds" and ZERO counts.
+        for keys in [unique_keys.as_slice(), dup_keys.as_slice()] {
+            let (res, counts) = timed_multi_get_pinned_decoded(
+                &MisbehavingView(Mode::OutOfBounds),
+                STORAGE_FLATKEYVALUE,
+                keys,
+                true,
+                |_, b| Ok(Some(b.to_vec())),
+            );
+            assert_eq!(counts.disk + counts.warm, 0);
+            assert_eq!(res.len(), keys.len());
+            assert!(res.iter().all(|r| matches!(
+                r,
+                Err(StoreError::Custom(msg)) if msg.contains("out-of-bounds")
+            )));
+        }
+
+        // 4. Single-shard direct-write `sharded_flat_multi_get_into` rejects all three contract
+        // violations identically (both unique and duplicate inputs).
+        let fixed_keys: [[u8; 2]; 4] = [*b"k0", *b"k1", *b"k1", *b"k2"];
+        for (mode, expected) in [
+            (Mode::OmitIndex1, "omitted"),
+            (Mode::DuplicateIndex0, "duplicate"),
+            (Mode::OutOfBounds, "out-of-bounds"),
+        ] {
+            let view: Arc<dyn StorageReadView> = Arc::new(MisbehavingView(mode));
+            for indices in [&[0usize, 1, 3][..], &[0usize, 1, 2, 3][..]] {
+                let mut out: [Option<u8>; 4] = [None; 4];
+                let err = sharded_flat_multi_get_into(
+                    &view,
+                    STORAGE_FLATKEYVALUE,
+                    &fixed_keys,
+                    indices,
+                    &mut out,
+                    true,
+                    "test",
+                    |b| Ok(b.first().copied()),
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(&err, StoreError::Custom(msg) if msg.contains(expected)),
+                    "expected {expected} error, got {err:?}"
+                );
+            }
+        }
+
+        // 5. Large shard (`70` distinct keys > 64) exercises `SeenSlots::Heap` for valid
+        // delivery and for omitted, duplicate, and out-of-bounds callbacks at index >= 64.
+        {
+            #[derive(Clone, Copy)]
+            enum HeapMode {
+                Valid,
+                OmitIndex(usize),
+                DuplicateIndex(usize),
+                OutOfBounds,
+            }
+            struct LargeShardView(HeapMode);
+            impl StorageReadView for LargeShardView {
+                fn get(
+                    &self,
+                    _table: &'static str,
+                    _key: &[u8],
+                ) -> Result<Option<Vec<u8>>, StoreError> {
+                    Ok(None)
+                }
+                fn multi_get_pinned_with(
+                    &self,
+                    _table: &'static str,
+                    keys: &[&[u8]],
+                    f: &mut dyn FnMut(usize, crate::api::PinnedSliceResult<'_>),
+                ) {
+                    match self.0 {
+                        HeapMode::Valid => {
+                            for idx in (0..keys.len()).rev() {
+                                f(idx, Ok(Some(keys[idx])));
+                            }
+                        }
+                        HeapMode::OmitIndex(skip) => {
+                            for idx in (0..keys.len()).rev() {
+                                if idx != skip {
+                                    f(idx, Ok(Some(keys[idx])));
+                                }
+                            }
+                        }
+                        HeapMode::DuplicateIndex(dup) => {
+                            for idx in (0..keys.len()).rev() {
+                                f(idx, Ok(Some(keys[idx])));
+                            }
+                            f(dup, Ok(Some(keys[dup])));
+                        }
+                        HeapMode::OutOfBounds => {
+                            for idx in (0..keys.len()).rev() {
+                                f(idx, Ok(Some(keys[idx])));
+                            }
+                            f(keys.len(), Ok(None));
+                        }
+                    }
+                }
+                fn prefix_iterator(
+                    &self,
+                    _table: &'static str,
+                    _prefix: &[u8],
+                ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError>
+                {
+                    Ok(Box::new(std::iter::empty()))
+                }
+                fn first_key(&self, _table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                    Ok(None)
+                }
+                fn last_key(&self, _table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                    Ok(None)
+                }
+            }
+
+            let heap_storage: Vec<[u8; 4]> = (0u32..70).map(|i| i.to_be_bytes()).collect();
+            let heap_keys: Vec<&[u8]> = heap_storage.iter().map(|k| k.as_slice()).collect();
+
+            let (ok_res, ok_counts) = timed_multi_get_pinned_decoded(
+                &LargeShardView(HeapMode::Valid),
+                ACCOUNT_CODES,
+                &heap_keys,
+                true,
+                |_, b| Ok(Some(b.to_vec())),
+            );
+            assert_eq!(ok_counts.disk + ok_counts.warm, 70);
+            assert_eq!(ok_res.len(), 70);
+            for (idx, item) in ok_res.iter().enumerate() {
+                assert_eq!(
+                    item.as_ref().unwrap().as_deref(),
+                    Some(heap_storage[idx].as_slice())
+                );
+            }
+
+            let (omit_res, omit_counts) = timed_multi_get_pinned_decoded(
+                &LargeShardView(HeapMode::OmitIndex(65)),
+                ACCOUNT_CODES,
+                &heap_keys,
+                true,
+                |_, b| Ok(Some(b.to_vec())),
+            );
+            assert_eq!(omit_counts.disk + omit_counts.warm, 0);
+            assert!(matches!(
+                &omit_res[65],
+                Err(StoreError::Custom(msg)) if msg.contains("omitted")
+            ));
+            assert_eq!(
+                omit_res[64].as_ref().unwrap().as_deref(),
+                Some(heap_storage[64].as_slice())
+            );
+            assert_eq!(
+                omit_res[69].as_ref().unwrap().as_deref(),
+                Some(heap_storage[69].as_slice())
+            );
+
+            let (dup_res, dup_counts) = timed_multi_get_pinned_decoded(
+                &LargeShardView(HeapMode::DuplicateIndex(65)),
+                ACCOUNT_CODES,
+                &heap_keys,
+                true,
+                |_, b| Ok(Some(b.to_vec())),
+            );
+            assert_eq!(dup_counts.disk + dup_counts.warm, 0);
+            assert!(dup_res.iter().all(|r| matches!(
+                r,
+                Err(StoreError::Custom(msg)) if msg.contains("duplicate")
+            )));
+
+            let (oob_res, oob_counts) = timed_multi_get_pinned_decoded(
+                &LargeShardView(HeapMode::OutOfBounds),
+                ACCOUNT_CODES,
+                &heap_keys,
+                true,
+                |_, b| Ok(Some(b.to_vec())),
+            );
+            assert_eq!(oob_counts.disk + oob_counts.warm, 0);
+            assert!(oob_res.iter().all(|r| matches!(
+                r,
+                Err(StoreError::Custom(msg)) if msg.contains("out-of-bounds")
+            )));
+        }
+    }
+
+    /// Single-key pinned lookups (`get_code_metadata`, `get_canonical_block_hash_sync`,
+    /// `load_canonical_block_hash`, `load_block_header_by_hash`) SHALL record backend read
+    /// duration even when the backend returns an error.
+    #[test]
+    fn single_pinned_lookups_record_metrics_on_backend_error() {
+        #[derive(Debug)]
+        struct FailingBackend;
+        impl StorageBackend for FailingBackend {
+            fn clear_table(&self, _table: &'static str) -> Result<(), StoreError> {
+                Err(StoreError::Custom("boom".to_string()))
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                Err(StoreError::Custom("boom".to_string()))
+            }
+            fn get_pinned_with(
+                &self,
+                _table: &'static str,
+                _key: &[u8],
+                _f: &mut dyn FnMut(&[u8]),
+            ) -> Result<bool, StoreError> {
+                Err(StoreError::Custom("boom".to_string()))
+            }
+            fn begin_write(
+                &self,
+            ) -> Result<Box<dyn crate::api::StorageWriteBatch + 'static>, StoreError> {
+                Err(StoreError::Custom("boom".to_string()))
+            }
+            fn begin_locked(
+                &self,
+                _table_name: &'static str,
+            ) -> Result<Box<dyn crate::api::StorageLockedView + 'static>, StoreError> {
+                Err(StoreError::Custom("boom".to_string()))
+            }
+            fn create_checkpoint(&self, _path: &Path) -> Result<(), StoreError> {
+                Err(StoreError::Custom("boom".to_string()))
+            }
+        }
+
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.backend = Arc::new(FailingBackend);
+
+        let scope = ethrex_common::utils::backend_read_metrics::Scope::enter();
+        assert!(store.get_code_metadata(H256::repeat_byte(0x11)).is_err());
+        assert!(store.get_canonical_block_hash_sync(42).is_err());
+        assert!(store.load_canonical_block_hash(42).is_err());
+        assert!(
+            store
+                .load_block_header_by_hash(H256::repeat_byte(0x22))
+                .is_err()
+        );
+        let (_disk, total) = scope.take();
+        assert_eq!(
+            total, 4,
+            "all 4 failing single-key lookups must record backend_read_metrics"
         );
     }
 }

@@ -149,8 +149,19 @@ pub trait StorageReadView: Send + Sync {
         }
     }
 
-    /// Zero-copy batched lookup: invokes `f(idx, res)` exactly once for every index in
-    /// `0..keys.len()` with pinned value slices without copying each hit into a `Vec<u8>`.
+    /// Batched lookup delivering callback-scoped slices: invokes `f(idx, res)` exactly once
+    /// for every index in `0..keys.len()`, borrowing each present value for the duration of
+    /// the callback.
+    ///
+    /// Backends that support pinned slices (e.g. RocksDB inline and point-read routes) avoid
+    /// copying hit values into a `Vec<u8>` as an optimization; the default implementation and
+    /// RocksDB's pooled `rocksdb-io-uring` route copy values before invoking `f` on the caller
+    /// thread.
+    ///
+    /// Callback invocation order across indices is unspecified (for example, on unsorted or
+    /// duplicate inputs, RocksDB's inline and point-read routes deliver callbacks in sorted-key
+    /// order passing each key's original input index `idx`, whereas its pooled
+    /// `rocksdb-io-uring` route scatters results back into input order before invoking `f`).
     ///
     /// Implementations MUST deliver one callback per input index (no omissions or duplicates);
     /// callers treat missing or duplicate indices as a backend error.

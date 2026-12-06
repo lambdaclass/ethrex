@@ -80,7 +80,7 @@
 19 crates/guest-program-v2/fuzz-diff/src/precompile_inputs.rs exempt FFI: blst (C), fuzzing only
 
 # --- Storage ---
-11 crates/storage/backend/rocksdb.rs exempt FFI: RocksDB (C++)
+17 crates/storage/backend/rocksdb.rs exempt FFI: RocksDB (C++)
 
 # --- LEVM: pure Rust, not yet in the Miri job ---
 47 crates/vm/levm/src/basic_block.rs exempt pure Rust (unchecked bytecode/stack access); levm not yet in the Miri job
