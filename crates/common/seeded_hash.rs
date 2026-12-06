@@ -42,8 +42,19 @@ pub type SeededHashSet<K> = std::collections::HashSet<K, SeededState>;
 
 /// A foldhash quality `RandomState`, seeded per process and per map, whose hasher takes
 /// fixed-size keys through foldhash's integer path. See the module docs.
+#[cfg(not(spawned_sim))]
 #[derive(Clone, Debug, Default)]
 pub struct SeededState(foldhash::quality::RandomState);
+
+/// Under Spawned's deterministic simulator (`--cfg spawned_sim`) every map hashes with one
+/// fixed seed. foldhash seeds each map from a process seed, stack addresses and
+/// thread-local state, so a map's iteration order (which reaches the transactions a
+/// broadcast sends, for one) could change between two runs of the same simulated seed,
+/// as it did when the simulator tests ran side by side. Simulator builds never face
+/// crafted keys.
+#[cfg(spawned_sim)]
+#[derive(Clone, Debug, Default)]
+pub struct SeededState(foldhash::quality::FixedState);
 
 impl BuildHasher for SeededState {
     type Hasher = SeededHasher;

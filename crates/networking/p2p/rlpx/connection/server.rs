@@ -211,6 +211,8 @@ impl PeerConnection {
         let connection = PeerConnectionServer {
             state,
             _admission_permit: Some(admission_permit),
+            #[cfg(test)]
+            fake_wire: None,
         };
         Self {
             handle: connection.start(),
@@ -226,6 +228,8 @@ impl PeerConnection {
         let connection = PeerConnectionServer {
             state,
             _admission_permit: None,
+            #[cfg(test)]
+            fake_wire: None,
         };
         Self {
             handle: connection.start(),
@@ -289,12 +293,51 @@ impl PeerConnection {
         let connection = PeerConnectionServer {
             state: ConnectionState::HandshakeFailed,
             _admission_permit: None,
+            fake_wire: None,
         };
         Self {
             handle: connection.start(),
         }
     }
+
+    /// A connection whose far end is `wire` instead of a socket: it skips the
+    /// handshake, records every message sent to the peer and holds every
+    /// request until the test answers it (or the caller times out). Used by
+    /// the simulator tests in `sim_tests`.
+    #[cfg(spawned_sim)]
+    pub(crate) fn fake(wire: SharedFakeWire) -> PeerConnection {
+        let connection = PeerConnectionServer {
+            state: ConnectionState::HandshakeFailed,
+            _admission_permit: None,
+            fake_wire: Some(wire),
+        };
+        Self {
+            handle: connection.start(),
+        }
+    }
+
+    /// The connection actor behind this handle: clones of one handle share it.
+    #[cfg(spawned_sim)]
+    pub(crate) fn actor_id(&self) -> spawned_concurrency::ActorId {
+        self.handle.id()
+    }
 }
+
+/// The far end of a [`PeerConnection::fake`] connection.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct FakeWire {
+    /// Messages sent to the peer, in order.
+    pub sent: Vec<Message>,
+    /// Requests sent to the peer that the test has not answered yet.
+    pub pending: Vec<(Message, oneshot::Sender<Message>)>,
+    /// Set once the peer has gone: later messages and requests are dropped,
+    /// as a closed socket would drop them.
+    pub closed: bool,
+}
+
+#[cfg(test)]
+pub(crate) type SharedFakeWire = Arc<std::sync::Mutex<FakeWire>>;
 
 #[derive(Debug)]
 pub struct Initiator {
@@ -539,12 +582,19 @@ pub struct PeerConnectionServer {
     /// initiate). Held for the actor's lifetime and released when the actor is dropped, so the
     /// inbound connection count stays bounded. See `P2PContext::inbound_admission`.
     _admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Test-only far end that replaces the socket (see [`PeerConnection::fake`]).
+    #[cfg(test)]
+    fake_wire: Option<SharedFakeWire>,
 }
 
 #[actor(protocol = PeerConnectionServerProtocol, allow_shared_state)]
 impl PeerConnectionServer {
     #[started]
     async fn started(&mut self, ctx: &Context<Self>) {
+        #[cfg(test)]
+        if self.fake_wire.is_some() {
+            return;
+        }
         // Set a default eth version that we can update after we negotiate peer capabilities.
         // This eth version will only be used to encode & decode the initial `Hello` messages.
         let eth_version = Arc::new(RwLock::new(EthCapVersion::default()));
@@ -708,6 +758,14 @@ impl PeerConnectionServer {
         msg: peer_connection_server_protocol::OutgoingMessage,
         ctx: &Context<Self>,
     ) {
+        #[cfg(test)]
+        if let Some(wire) = &self.fake_wire {
+            let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
+            if !wire.closed {
+                wire.sent.push(msg.message);
+            }
+            return;
+        }
         if let ConnectionState::Established(ref mut established_state) = self.state {
             trace!(
                 peer=%established_state.node,
@@ -727,6 +785,16 @@ impl PeerConnectionServer {
         msg: peer_connection_server_protocol::OutgoingRequest,
         ctx: &Context<Self>,
     ) {
+        #[cfg(test)]
+        if let Some(wire) = &self.fake_wire {
+            let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(sender) = Arc::<oneshot::Sender<Message>>::into_inner(msg.sender)
+                && !wire.closed
+            {
+                wire.pending.push((msg.message, sender));
+            }
+            return;
+        }
         if let ConnectionState::Established(ref mut established_state) = self.state {
             trace!(
                 peer=%established_state.node,
@@ -1221,6 +1289,7 @@ async fn send_all_pooled_tx_hashes(
                 txs.iter().map(|tx| tx.hash(&NativeCrypto)).collect(),
                 state.node.node_id(),
             )
+            .await
             .map_err(|e| PeerConnectionError::BroadcastError(e.to_string()))?;
         send_tx_hashes(
             txs,
@@ -1837,11 +1906,13 @@ async fn handle_incoming_message(
                     .map(|tx| tx.hash(&NativeCrypto))
                     .collect();
 
-                // Tell the broadcaster right away that the peer knows these, before
-                // any of them can reach the pool: it only tracks hashes to avoid
-                // re-broadcasting to the sender, and the actual broadcast happens on
-                // a periodic timer that queries the mempool directly. Those the pool
-                // does not keep are forgotten again once insertion is done.
+                // Tell the broadcaster that the peer knows these, and wait for it to
+                // have recorded them before any of them can reach the pool: the
+                // broadcast runs on a timer that reads the pool, and a tick queued
+                // ahead of the record would otherwise send them back to this peer.
+                // The request is sent here, in message order; the admission task
+                // below awaits its reply. Those the pool does not keep are
+                // forgotten again once insertion is done.
                 let peer_id = state.node.node_id();
                 let marked = state.tx_broadcaster.add_txs(tx_hashes.clone(), peer_id);
 
@@ -1853,6 +1924,11 @@ async fn handle_incoming_message(
                 #[cfg(feature = "l2")]
                 let is_l2_mode = state.l2_state.is_supported();
                 spawned_rt::tasks::spawn(async move {
+                    if let Err(e) = marked.await {
+                        // Only if the broadcaster is gone or too busy to answer in
+                        // time; admit them anyway, as before the wait was added.
+                        debug!(peer=%peer, error=%e, "Failed to mark transactions as known");
+                    }
                     for tx in txs.transactions {
                         #[cfg(feature = "l2")]
                         if (is_l2_mode && matches!(tx, Transaction::EIP4844Transaction(_)))
@@ -1881,8 +1957,6 @@ async fn handle_incoming_message(
                         debug!(peer=%peer, error=%e, "Failed to forget unadmitted transactions");
                     }
                 });
-
-                marked.map_err(|e| PeerConnectionError::BroadcastError(e.to_string()))?;
             }
         }
         Message::GetBlockHeaders(msg_data) if peer_supports_eth => {

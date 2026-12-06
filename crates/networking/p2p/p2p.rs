@@ -79,6 +79,11 @@ pub mod tx_broadcaster;
 pub mod types;
 pub mod utils;
 
+// Deterministic simulator tests: built only with
+// RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" (see `make test-sim`).
+#[cfg(all(test, spawned_sim))]
+mod sim_tests;
+
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 
