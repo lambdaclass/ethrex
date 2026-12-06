@@ -1994,8 +1994,7 @@ async fn try_execute_payload(
     // reachable so the re-execution can succeed. This rebuilds the layer and
     // prevents subsequent FCUs from looping back into `reorg_apply_deep`.
     if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
-        let state_materialized = storage.is_state_in_layer_cache(known_header.state_root)?
-            || storage.has_state_root(known_header.state_root)?;
+        let state_materialized = storage.has_state_root(known_header.state_root)?;
         if state_materialized {
             return payload_status_for_existing_block(
                 &block,
@@ -2005,28 +2004,32 @@ async fn try_execute_payload(
             )
             .await;
         }
-        // Header known but our state was evicted. Only re-execute when we can:
-        // the parent state must be reachable (cache, disk, or overlay-backed)
-        // for execution to make progress. Otherwise preserve the legacy
-        // snap-sync fast-path and reply VALID without re-execution.
+        // Header known but our state was evicted or never materialized. Only
+        // re-execute when we can: the parent state must be reachable (cache,
+        // disk, or overlay-backed) for execution to make progress. Otherwise
+        // preserve the legacy snap-sync fast-path ONLY for canonical blocks
+        // (reply VALID without re-execution); a non-canonical stashed ACCEPTED
+        // payload whose parent state is still unavailable must keep returning
+        // ACCEPTED rather than claiming VALID without ever executing.
         let parent_reachable = match storage.get_block_header_by_hash(block.header.parent_hash)? {
-            Some(parent) => {
-                storage.is_state_in_layer_cache(parent.state_root)?
-                    || storage.has_state_root(parent.state_root)?
-            }
+            Some(parent) => storage.has_state_root(parent.state_root)?,
             None => false,
         };
+        let is_canonical = storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
         if !parent_reachable {
-            return payload_status_for_existing_block(
-                &block,
-                &context.storage,
-                &context.blockchain,
-                make_witness,
-            )
-            .await;
+            if is_canonical {
+                return payload_status_for_existing_block(
+                    &block,
+                    &context.storage,
+                    &context.blockchain,
+                    make_witness,
+                )
+                .await;
+            }
+            return Ok(PayloadStatus::accepted());
         }
-        reexecuting_canonical_block = block_number <= storage.get_latest_block_number()?
-            && storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
+        reexecuting_canonical_block =
+            is_canonical && block_number <= storage.get_latest_block_number()?;
         // Fall through ; execution below will rebuild the layer.
     }
 

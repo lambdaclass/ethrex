@@ -1555,10 +1555,12 @@ impl Blockchain {
         skip_all,
         fields(namespace = "block_execution")
     )]
+    #[allow(clippy::too_many_arguments)]
     fn execute_block_pipeline(
         &self,
         block: &Block,
         parent_header: &BlockHeader,
+        parent_trie_ctx: TrieReadContext,
         vm: &mut Evm,
         bal: Option<Arc<BlockAccessList>>,
         collect_witness: bool,
@@ -2153,6 +2155,7 @@ impl Blockchain {
                                     .handle_merkleization_bal_from_updates(
                                         prepared,
                                         parent_header_ref,
+                                        Some(parent_trie_ctx),
                                         flat_state_active,
                                         block_cache_ref,
                                         cache_commit_gen,
@@ -2162,6 +2165,7 @@ impl Blockchain {
                             Some(rx) => self.handle_merkleization(
                                 rx,
                                 parent_header_ref,
+                                Some(parent_trie_ctx),
                                 queue_length_ref,
                                 max_queue_length_ref,
                                 collect_witness,
@@ -2412,6 +2416,7 @@ impl Blockchain {
         &self,
         rx: Receiver<Vec<AccountUpdate>>,
         parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
         queue_length: &AtomicUsize,
         max_queue_length: &mut usize,
         collect_witness: bool,
@@ -2423,6 +2428,7 @@ impl Blockchain {
         self.handle_merkleization_inner(
             rx,
             parent_header,
+            preopened_ctx,
             queue_length,
             max_queue_length,
             collect_witness,
@@ -2440,6 +2446,7 @@ impl Blockchain {
         &self,
         rx: Receiver<Vec<AccountUpdate>>,
         parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
         queue_length: &AtomicUsize,
         max_queue_length: &mut usize,
         collect_witness: bool,
@@ -2450,7 +2457,13 @@ impl Blockchain {
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<StreamingMerkleOutput, StoreError> {
         let parent_state_root = parent_header.state_root;
-        let trie_ctx = self.storage.open_trie_read_context(parent_state_root)?;
+        let trie_ctx = match preopened_ctx {
+            Some(ctx) => {
+                debug_assert_eq!(ctx.state_root(), parent_state_root);
+                ctx
+            }
+            None => self.storage.open_trie_read_context(parent_state_root)?,
+        };
 
         // Create 16 worker channels (crossbeam for select! support)
         let mut workers_tx = Vec::with_capacity(16);
@@ -2865,10 +2878,12 @@ impl Blockchain {
         skip_all,
         fields(namespace = "block_execution")
     )]
+    #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_bal_from_updates(
         &self,
         prepared: SeededHashMap<Address, BalSynthesisItem>,
         parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
         report_storage_roots: bool,
         block_cache: &CachingDatabase,
         cache_commit_gen: u64,
@@ -2876,6 +2891,7 @@ impl Blockchain {
         self.handle_merkleization_bal_from_updates_inner(
             prepared,
             parent_header,
+            preopened_ctx,
             report_storage_roots,
             block_cache,
             cache_commit_gen,
@@ -2884,10 +2900,12 @@ impl Blockchain {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_bal_from_updates_inner(
         &self,
         prepared: SeededHashMap<Address, BalSynthesisItem>,
         parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
         report_storage_roots: bool,
         block_cache: &CachingDatabase,
         cache_commit_gen: u64,
@@ -2900,7 +2918,13 @@ impl Blockchain {
         // is unchanged.
         const STORAGE_SHARD_THRESHOLD: usize = 2048;
         let parent_state_root = parent_header.state_root;
-        let trie_ctx = self.storage.open_trie_read_context(parent_state_root)?;
+        let trie_ctx = match preopened_ctx {
+            Some(ctx) => {
+                debug_assert_eq!(ctx.state_root(), parent_state_root);
+                ctx
+            }
+            None => self.storage.open_trie_read_context(parent_state_root)?,
+        };
 
         // Batch-hash addresses via SIMD Keccak-256. Bytecode updates are collected in
         // Stage C from the shard workers' existing parent state-trie reads so no extra
@@ -4170,14 +4194,28 @@ impl Blockchain {
         let should_store_witness = self.options.precompute_witnesses && self.is_synced();
         let collect_witness = should_store_witness || force_witness;
 
+        // Pin the parent state snapshot ONCE before execution and share it between the VM
+        // (`StoreVmDatabase::from_state_view`) and merkleization (`TrieReadContext`).
+        // If a competing canonical flush orphans the parent state before pinning, return
+        // `ChainError::ParentStateNotFound` (classified as SYNCING, never INVALID); once pinned,
+        // both execution and merkleization read the exact same consistent parent snapshot even if
+        // another flush advances disk state mid-block.
+        let parent_state_view = Arc::new(
+            self.storage
+                .unshared_state_view(parent_state_root)?
+                .ok_or(ChainError::ParentStateNotFound)?,
+        );
+        let parent_trie_ctx = parent_state_view.trie_read_context();
+
         let (mut vm, logger) = if collect_witness {
             // If witness pre-generation is enabled, we wrap the db with a logger
             // to track state access (block hashes, storage keys, codes) during execution
             // avoiding the need to re-execute the block later.
-            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::new_with_unshared_state_view(
+            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::from_state_view(
                 self.storage.clone(),
                 parent_header.clone(),
-            )?);
+                parent_state_view,
+            ));
 
             let logger = Arc::new(DatabaseLogger::new(Arc::new(vm_db)));
 
@@ -4196,10 +4234,11 @@ impl Blockchain {
             attach_stateless_validator(&mut vm);
             (vm, Some(logger))
         } else {
-            let vm_db = StoreVmDatabase::new_with_unshared_state_view(
+            let vm_db = StoreVmDatabase::from_state_view(
                 self.storage.clone(),
                 parent_header.clone(),
-            )?;
+                parent_state_view,
+            );
             let vm = self.new_evm(vm_db)?;
             (vm, None)
         };
@@ -4220,6 +4259,7 @@ impl Blockchain {
             self.execute_block_pipeline(
                 &block,
                 &parent_header,
+                parent_trie_ctx,
                 &mut vm,
                 bal,
                 collect_witness,
@@ -7890,6 +7930,7 @@ mod tests {
             .handle_merkleization(
                 rx1,
                 &genesis_header,
+                None,
                 &q1,
                 &mut max_q1,
                 false,
@@ -7918,6 +7959,7 @@ mod tests {
             .handle_merkleization(
                 rx2,
                 &genesis_header,
+                None,
                 &q2,
                 &mut max_q2,
                 false,
@@ -7934,6 +7976,7 @@ mod tests {
             .handle_merkleization_bal_from_updates(
                 synthesized,
                 &genesis_header,
+                None,
                 true,
                 &test_cache,
                 test_commit_gen,
@@ -7987,6 +8030,7 @@ mod tests {
             .handle_merkleization(
                 rx3,
                 &genesis_header,
+                None,
                 &q3,
                 &mut max_q3,
                 false,
@@ -8013,6 +8057,7 @@ mod tests {
             .handle_merkleization(
                 rx4,
                 &genesis_header,
+                None,
                 &q4,
                 &mut max_q4,
                 false,
@@ -8029,6 +8074,7 @@ mod tests {
             .handle_merkleization_bal_from_updates(
                 synth_set_clear,
                 &genesis_header,
+                None,
                 true,
                 &test_cache,
                 test_commit_gen,
@@ -8087,6 +8133,7 @@ mod tests {
             .handle_merkleization(
                 rx5,
                 &genesis_header,
+                None,
                 &q5,
                 &mut max_q5,
                 false,
@@ -8106,6 +8153,7 @@ mod tests {
             .handle_merkleization(
                 rx6,
                 &genesis_header,
+                None,
                 &q6,
                 &mut max_q6,
                 false,
@@ -8122,6 +8170,7 @@ mod tests {
             .handle_merkleization_bal_from_updates(
                 synth_rt,
                 &genesis_header,
+                None,
                 true,
                 &test_cache,
                 test_commit_gen,
@@ -8238,6 +8287,7 @@ mod tests {
             .handle_merkleization(
                 rx,
                 &genesis_header,
+                None,
                 &queue_length,
                 &mut max_queue,
                 false,
@@ -8772,6 +8822,7 @@ mod tests {
             .handle_merkleization_inner(
                 rx,
                 &parent_header,
+                None,
                 &queue_length,
                 &mut max_q,
                 false,
@@ -8824,12 +8875,45 @@ mod tests {
         }
         assert!(reported_map.is_empty(), "unexpected extra storage roots");
 
-        // 3. No duplicate state-trie paths emitted (Item 4: no mid-block pre-collect bloat).
+        // 3. No duplicate state-trie paths emitted (Item 4: no mid-block pre-collect bloat),
+        // and explicit flat-KV leaf tombstones ARE emitted for removed accounts and zeroed slots.
         let mut seen_state_paths: FxHashSet<&Nibbles> = FxHashSet::default();
         for (nib, _) in &streamed.state_updates {
             assert!(
                 seen_state_paths.insert(nib),
                 "duplicate state_updates node emitted for path {nib:?}"
+            );
+        }
+        let h26_nib = Nibbles::from_bytes(keccak(addr(0x26)).as_bytes());
+        assert!(
+            streamed
+                .state_updates
+                .iter()
+                .any(|(nib, val)| *nib == h26_nib && val.is_empty()),
+            "removed account 0x26 must emit an explicit state leaf tombstone"
+        );
+        let h23 = keccak(addr(0x23));
+        let h23_slot2_nib = Nibbles::from_bytes(keccak(slot(2)).as_bytes());
+        assert!(
+            streamed
+                .storage_updates
+                .iter()
+                .filter(|(acct, _)| *acct == h23)
+                .flat_map(|(_, nodes)| nodes.iter())
+                .any(|(nib, val)| *nib == h23_slot2_nib && val.is_empty()),
+            "promoted account 0x23 slot 2 must emit an explicit storage leaf tombstone"
+        );
+        let h27 = keccak(addr(0x27));
+        for s in 1..=6u64 {
+            let slot_nib = Nibbles::from_bytes(keccak(slot(s)).as_bytes());
+            assert!(
+                streamed
+                    .storage_updates
+                    .iter()
+                    .filter(|(acct, _)| *acct == h27)
+                    .flat_map(|(_, nodes)| nodes.iter())
+                    .any(|(nib, val)| *nib == slot_nib && val.is_empty()),
+                "emptied local account 0x27 slot {s} must emit an explicit storage leaf tombstone"
             );
         }
 
@@ -8966,6 +9050,40 @@ mod tests {
         assert_eq!(read_slot(0x2a, 4), Some(U256::from(4)));
         assert_eq!(read_slot(0x2b, 300), None);
         assert_eq!(read_slot(0x2b, 403), Some(U256::from(403)));
+
+        // Also exercise direct `Trie::get` against the flushed on-disk state and storage tries
+        // (which hits `ACCOUNT_FLATKEYVALUE` / `STORAGE_FLATKEYVALUE` whenever the FKV cursor
+        // covers the path) to verify flushed values and leaf tombstones match the trie walk.
+        let read_direct_slot = |id: u8, s: u64| -> Option<U256> {
+            let hashed_addr = keccak(addr(id));
+            let acct_rlp = direct_state
+                .get(hashed_addr.as_bytes())
+                .expect("direct state get")?;
+            let acct = AccountState::decode(&acct_rlp).expect("decode acct");
+            if acct.storage_root == *EMPTY_TRIE_HASH {
+                return None;
+            }
+            let st = store
+                .open_direct_storage_trie(hashed_addr, acct.storage_root)
+                .expect("open direct storage trie");
+            st.get(keccak(slot(s)).as_bytes())
+                .expect("direct storage get")
+                .map(|rlp| U256::decode(&rlp).expect("decode slot"))
+        };
+        assert_eq!(read_direct_slot(0x20, 1), Some(U256::from(777)));
+        assert_eq!(read_direct_slot(0x23, 1), Some(U256::from(9999)));
+        assert_eq!(read_direct_slot(0x23, 2), None);
+        assert_eq!(read_direct_slot(0x23, 38), Some(U256::from(380)));
+        assert_eq!(
+            direct_state
+                .get(keccak(addr(0x26)).as_bytes())
+                .expect("direct removed account get"),
+            None
+        );
+        assert_eq!(read_direct_slot(0x27, 1), None);
+        assert_eq!(read_direct_slot(0x28, 900), Some(U256::from(900)));
+        assert_eq!(read_direct_slot(0x29, 901), Some(U256::from(901)));
+        assert_eq!(read_direct_slot(0x2a, 4), Some(U256::from(4)));
     }
 
     /// Deterministically exercises real 16-worker streaming promotion AFTER observing the owner
@@ -9819,6 +9937,7 @@ mod tests {
             .handle_merkleization_bal_from_updates_inner(
                 prepared.clone(),
                 &parent_header,
+                None,
                 true,
                 &block_cache,
                 cache_commit_gen,
@@ -9838,6 +9957,7 @@ mod tests {
             .handle_merkleization_bal_from_updates_inner(
                 prepared,
                 &parent_header,
+                None,
                 false,
                 &block_cache,
                 cache_commit_gen + 1,

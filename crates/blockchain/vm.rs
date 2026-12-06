@@ -851,6 +851,31 @@ impl StoreVmDatabase {
         })
     }
 
+    /// Builds a [`StoreVmDatabase`] backed by an already-pinned [`StateView`] for
+    /// `block_header.state_root`, allowing callers to share the exact same database snapshot
+    /// and trie-layer cache with sibling pipeline stages (e.g. merkleization).
+    pub fn from_state_view(
+        store: Store,
+        block_header: BlockHeader,
+        state_view: Arc<StateView>,
+    ) -> Self {
+        debug_assert_eq!(state_view.state_root(), block_header.state_root);
+        let block_hash = block_header.hash();
+        let mut block_hash_cache = BTreeMap::new();
+        block_hash_cache.insert(block_header.number, block_hash);
+        if block_header.number > 0 {
+            block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
+        }
+        StoreVmDatabase {
+            store,
+            block_hash,
+            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
+            account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
+            state_root: block_header.state_root,
+            state_view: Some(state_view),
+        }
+    }
+
     /// [`Self::new`] backed by a caller-private pinned [`StateView`] (see
     /// [`Store::unshared_state_view`]): point reads, rooted reads, and batch reads all read
     /// from one consistent database snapshot and trie-layer cache without touching the shared
@@ -869,20 +894,7 @@ impl StoreVmDatabase {
         else {
             return Self::new(store, block_header);
         };
-        let block_hash = block_header.hash();
-        let mut block_hash_cache = BTreeMap::new();
-        block_hash_cache.insert(block_header.number, block_hash);
-        if block_header.number > 0 {
-            block_hash_cache.insert(block_header.number - 1, block_header.parent_hash);
-        }
-        Ok(StoreVmDatabase {
-            store,
-            block_hash,
-            block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
-            account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
-            state_root: block_header.state_root,
-            state_view: Some(Arc::new(view)),
-        })
+        Ok(Self::from_state_view(store, block_header, Arc::new(view)))
     }
 
     /// [`Self::new_with_block_hash_cache`] whose single account and slot reads go through
