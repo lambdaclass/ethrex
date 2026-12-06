@@ -3,6 +3,7 @@
 
 use std::str::FromStr;
 
+use bytes::Bytes;
 use ethrex_p2p::{
     discovery::{
         fuzzing::{
@@ -20,10 +21,58 @@ use ethrex_p2p::{
 use ethrex_rlp::{
     decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
     encode::RLPEncode,
+    structs::Decoder,
 };
 use secp256k1::SecretKey;
 
 use crate::take;
+
+/// A record's encoding split into its raw items: signature, seq and each (key, value).
+type RawRecord<'a> = (&'a [u8], &'a [u8], Vec<(Bytes, &'a [u8])>);
+
+fn raw_record(bytes: &[u8]) -> Option<RawRecord<'_>> {
+    let decoder = Decoder::new(bytes).ok()?;
+    let (signature, decoder) = decoder.get_encoded_item_ref().ok()?;
+    let (seq, mut decoder) = decoder.get_encoded_item_ref().ok()?;
+    let mut pairs = vec![];
+    loop {
+        let (key, next): (Option<Bytes>, _) = decoder.decode_optional_field();
+        let Some(key) = key else {
+            return Some((signature, seq, pairs));
+        };
+        let (value, next) = next.get_encoded_item_ref().ok()?;
+        pairs.push((key, value));
+        decoder = next;
+    }
+}
+
+/// Whether two encodings of a record differ only in the value of their `eth` entry. That
+/// difference is known and left as is (see #7779): the node keeps only the fork id of an
+/// `eth` entry, dropping later list elements as the eth ENR spec allows, and verifies the
+/// signature over the rebuilt entry, so such a record verifies in a form other than the
+/// one received. The target tolerates exactly that difference and fails on any other.
+fn only_eth_entry_differs(received: &[u8], rebuilt: &[u8]) -> bool {
+    let (Some(received), Some(rebuilt)) = (raw_record(received), raw_record(rebuilt)) else {
+        return false;
+    };
+    let eth = |(_, _, pairs): &RawRecord<'_>| {
+        pairs
+            .iter()
+            .find(|(key, _)| key.as_ref() == b"eth")
+            .map(|(_, value)| value.to_vec())
+    };
+    let without_eth = |(signature, seq, pairs): &RawRecord<'_>| {
+        let pairs: Vec<(Bytes, Vec<u8>)> = pairs
+            .iter()
+            .filter(|(key, _)| key.as_ref() != b"eth")
+            .map(|(key, value)| (key.clone(), value.to_vec()))
+            .collect();
+        (signature.to_vec(), seq.to_vec(), pairs)
+    };
+    eth(&received).is_some()
+        && eth(&received) != eth(&rebuilt)
+        && without_eth(&received) == without_eth(&rebuilt)
+}
 
 /// The `discv4_packet` target: `mode || rest`. With an even `mode`, `rest` is `packet-type ||
 /// packet-data`, hashed and signed by a fixed peer key as a real peer would; with an odd
@@ -229,11 +278,8 @@ pub fn enr(filter: &EthForkIdFilter, data: &[u8]) -> Option<EnrOutcome> {
     assert_eq!(again, record, "a record changed across encode and decode");
 
     let verified = record.verify_signature();
-    if verified {
-        assert_eq!(
-            encoded, bytes,
-            "accepted a validly signed record in a non-canonical encoding: {record:?}"
-        );
+    if verified && encoded != bytes && !only_eth_entry_differs(&bytes, &encoded) {
+        panic!("accepted a validly signed record in a non-canonical encoding: {record:?}");
     }
     if let Ok(node) = Node::from_enr(&record) {
         let _ = node.node_id();

@@ -16,7 +16,7 @@ use ethrex_common::{
 use ethrex_crypto::keccak::keccak_hash;
 use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rpc::{
-    RpcApiContext,
+    RpcApiContext, RpcRequestWrapper,
     test_utils::{
         TestContext, call_authrpc_body, call_http_body, default_context_with_storage, setup_store,
     },
@@ -281,31 +281,30 @@ pub fn rpc_request(harness: &RpcHarness, data: &[u8]) -> Option<(RpcPort, String
     let (flags, body) = data.split_first()?;
     // axum's `String` extractor rejects a body that is not UTF-8 before the handler runs.
     let body = std::str::from_utf8(body).ok()?.to_string();
-    let parsed = serde_json::from_str::<Value>(&body).ok();
-    // The router dispatches on the decoded `method` of a request or of each request in a
-    // batch, so the exclusion looks at the same names: a body that does not parse names
-    // no method the router could reach.
-    let requests = match &parsed {
-        Some(Value::Array(batch)) => batch.iter().collect(),
-        Some(request) => vec![request],
-        None => vec![],
-    };
-    let methods = requests
-        .iter()
-        .filter_map(|request| request.get("method")?.as_str());
-    if methods.clone().any(|method| {
+    // The exclusion and the method name come from the router's own parse of the body
+    // (`RpcRequestWrapper`, which skips unknown fields), so they see exactly the requests
+    // it dispatches; a body it rejects reaches no method.
+    let (single, methods): (bool, Vec<String>) =
+        match serde_json::from_str::<RpcRequestWrapper>(&body) {
+            Ok(RpcRequestWrapper::Single(request)) => (true, vec![request.method]),
+            Ok(RpcRequestWrapper::Multiple(batch)) => (
+                false,
+                batch.into_iter().map(|request| request.method).collect(),
+            ),
+            Err(_) => (false, vec![]),
+        };
+    if methods.iter().any(|method| {
         RPC_NOT_DISPATCHED
             .iter()
-            .any(|(skipped, _)| method == *skipped)
+            .any(|(skipped, _)| method == skipped)
     }) {
         return None;
     }
-    let method = match &parsed {
-        Some(Value::Array(_)) => None,
-        _ => methods.clone().next(),
-    }
-    .unwrap_or_default()
-    .to_string();
+    let method = if single {
+        methods.into_iter().next().unwrap_or_default()
+    } else {
+        String::new()
+    };
     let port = match flags % 3 {
         0 => RpcPort::Http,
         1 => RpcPort::AuthRpc,
@@ -330,13 +329,14 @@ pub fn rpc_request(harness: &RpcHarness, data: &[u8]) -> Option<(RpcPort, String
 }
 
 /// Whether a JSON-RPC response came from a method's handler: anything but the router's
-/// own rejections, a parse error (-32700), an invalid request (-32600) or a method not
-/// found or not served on this port (-32601).
+/// own rejections, a parse error (-32700), an invalid request (-32600), a method not
+/// found or not served on this port (-32601), or the public port's "Invalid request
+/// body" (-32000) for a body that is not a request envelope.
 pub fn reached_a_handler(response: &Value) -> bool {
-    !matches!(
-        response["error"]["code"].as_i64(),
-        Some(-32700 | -32600 | -32601)
-    )
+    let error = &response["error"];
+    let rejected_body =
+        error["code"].as_i64() == Some(-32000) && error["message"] == "Invalid request body";
+    !rejected_body && !matches!(error["code"].as_i64(), Some(-32700 | -32600 | -32601))
 }
 
 /// The request body of a call to `method` with `params` (JSON text).
