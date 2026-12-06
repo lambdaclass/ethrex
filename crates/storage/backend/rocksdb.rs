@@ -44,6 +44,65 @@ const ROCKSDB_NUM_LEVELS: usize = 7;
 /// setting it afterwards never reaches a memtable that never fills.
 const MAX_RANGE_DELETES_BEFORE_FLUSH: u32 = 1_000;
 
+/// Checks once after the first RocksDB open whether RocksDB's start-up `io_uring` probe
+/// succeeded, without opening a ring or using `unsafe`.
+///
+/// When the kernel or a container seccomp profile blocks `io_uring_setup` (`EPERM`/`ENOSYS`),
+/// RocksDB's `PosixFileSystem` leaves `thread_local_io_urings_` null and falls back silently
+/// to synchronous `pread` for every read. Detecting that case lets `batched_read_route` route
+/// batched reads inline (zero-copy pinned slices) instead of bouncing unregistered callers
+/// through `batched_reads::POOL`. If `/proc/self/fd` cannot be inspected, we stay conservative
+/// and keep bounded pool routing active.
+#[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+fn probe_io_uring_runtime() {
+    static PROBED: std::sync::Once = std::sync::Once::new();
+    PROBED.call_once(|| {
+        let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+            info!(
+                "Could not read /proc/self/fd to probe RocksDB io_uring; \
+                 keeping bounded batched-read pool routing"
+            );
+            return;
+        };
+        let mut inspected_any = false;
+        let mut scan_complete = true;
+        let mut has_ring = false;
+        for entry in dir {
+            let Ok(entry) = entry else {
+                scan_complete = false;
+                continue;
+            };
+            match std::fs::read_link(entry.path()) {
+                Ok(target) => {
+                    inspected_any = true;
+                    if target.as_os_str() == "anon_inode:[io_uring]" {
+                        has_ring = true;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    scan_complete = false;
+                }
+            }
+        }
+        if has_ring {
+            batched_reads::set_io_uring_runtime_state(true);
+            info!("RocksDB io_uring enabled (async_io active)");
+        } else if !inspected_any || !scan_complete {
+            info!(
+                "Incomplete /proc/self/fd scan while probing RocksDB io_uring; \
+                 keeping bounded batched-read pool routing"
+            );
+        } else {
+            batched_reads::set_io_uring_runtime_state(false);
+            warn!(
+                "RocksDB io_uring unavailable at runtime (kernel or seccomp blocked \
+                 io_uring_setup); routing batched reads inline via synchronous pread"
+            );
+        }
+    });
+}
+
 /// Adapter wrapping `tx_locations_merge` to match RocksDB's expected signature.
 fn tx_locations_merge_op(
     _new_key: &[u8],
@@ -129,6 +188,9 @@ fn batched_read_route(keys: usize) -> BatchedReadRoute {
     #[cfg(test)]
     if batched_reads::point_reads_forced() {
         return BatchedReadRoute::PointReads;
+    }
+    if !batched_reads::io_uring_active() {
+        return BatchedReadRoute::Inline;
     }
     if keys <= 1 {
         BatchedReadRoute::PointReads
@@ -240,7 +302,7 @@ fn run_batched_read<R>(
 /// batched-read threads. Only a thread that lives as long as the process may ask, since each
 /// one may keep an `io_uring` ring. At most `REGISTERED_THREADS` threads get the permission;
 /// returns whether this one has it.
-pub(crate) fn read_batches_on_this_thread() -> bool {
+pub fn read_batches_on_this_thread() -> bool {
     #[cfg(feature = "rocksdb-io-uring")]
     {
         batched_reads::register_this_thread()
@@ -260,7 +322,7 @@ pub(crate) mod batched_reads {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::sync::mpsc::sync_channel;
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
@@ -269,9 +331,11 @@ pub(crate) mod batched_reads {
     pub(crate) const READ_THREADS: usize = 32;
 
     /// Threads that live as long as the process and register to run batched reads themselves:
-    /// the store's up to 32 persistent `shard-read` threads (shared by flat-KV batch reads and
-    /// speculative trie-node warming).
-    pub(crate) const REGISTERED_THREADS: usize = 32;
+    /// - up to 32 persistent `shard-read` threads (flat-KV batch reads and speculative trie warming)
+    /// - up to 34 persistent `merkle-worker` threads (up to 2 pools of 17, covering `ethrex l2 --dev`
+    ///   which runs L1 and L2 in the same process; capped by `MAX_REGISTERED_MERKLE_POOLS`)
+    /// - up to 16 persistent global `rayon-worker` threads (`cmd/ethrex/ethrex.rs`)
+    pub(crate) const REGISTERED_THREADS: usize = 82;
 
     /// Most keys a batched read on any other thread reads with point reads, on that thread.
     /// Point reads read uncached keys one after another, while a batched read reads the blocks
@@ -355,6 +419,38 @@ pub(crate) mod batched_reads {
     }
 
     static REGISTERED: AtomicUsize = AtomicUsize::new(0);
+
+    const IO_URING_UNKNOWN: u8 = 0;
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    const IO_URING_ACTIVE: u8 = 1;
+    const IO_URING_DISABLED: u8 = 2;
+
+    /// Process-wide runtime `io_uring` probe state. Starts as `IO_URING_UNKNOWN` (treated as
+    /// active so ring bounds are enforced until a successful `/proc/self/fd` inspection proves
+    /// RocksDB opened no start-up `io_uring` ring).
+    static IO_URING_RUNTIME_STATE: AtomicU8 = AtomicU8::new(IO_URING_UNKNOWN);
+
+    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+    pub(crate) fn set_io_uring_runtime_state(active: bool) {
+        IO_URING_RUNTIME_STATE.store(
+            if active {
+                IO_URING_ACTIVE
+            } else {
+                IO_URING_DISABLED
+            },
+            Ordering::Release,
+        );
+    }
+
+    /// Whether RocksDB may open per-thread `io_uring` rings at runtime. Returns `true`
+    /// conservatively unless the start-up probe proved `io_uring` is unavailable.
+    pub(crate) fn io_uring_active() -> bool {
+        #[cfg(test)]
+        if let Some(forced) = IO_URING_OVERRIDE_FOR_TEST.get() {
+            return forced;
+        }
+        IO_URING_RUNTIME_STATE.load(Ordering::Acquire) != IO_URING_DISABLED
+    }
 
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -576,9 +672,45 @@ pub(crate) mod batched_reads {
     #[cfg(test)]
     thread_local! {
         static POINT_READS_FORCED: Cell<bool> = const { Cell::new(false) };
+        static IO_URING_OVERRIDE_FOR_TEST: Cell<Option<bool>> = const { Cell::new(None) };
         static BETWEEN_POINT_READS_HOOK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
         static OBSERVE_ROUTE: Cell<bool> = const { Cell::new(false) };
         static LAST_OBSERVED_ROUTE: Cell<Option<ObservedRoute>> = const { Cell::new(None) };
+    }
+
+    /// Scoped test guard that forces `io_uring_active()` to `active` on the current thread
+    /// without mutating process-wide state.
+    #[cfg(test)]
+    pub(crate) struct IoUringActiveOverrideGuard {
+        prev: Option<bool>,
+        _not_send: std::marker::PhantomData<*const ()>,
+    }
+
+    #[cfg(test)]
+    impl IoUringActiveOverrideGuard {
+        pub(crate) fn enter(active: bool) -> Self {
+            Self {
+                prev: IO_URING_OVERRIDE_FOR_TEST.replace(Some(active)),
+                _not_send: std::marker::PhantomData,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for IoUringActiveOverrideGuard {
+        fn drop(&mut self) {
+            IO_URING_OVERRIDE_FOR_TEST.set(self.prev);
+        }
+    }
+
+    /// Releases a registration slot claimed by a test thread that performed no cold SST reads
+    /// (zero `io_uring` rings opened), keeping the process-wide `REGISTERED` counter clean across
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn unregister_this_thread_for_test() {
+        if READS_INLINE.replace(None) == Some(true) {
+            REGISTERED.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Scoped, thread-bound (`!Send`) opt-in guard for observing batch dispatch routes/lanes
@@ -2045,6 +2177,9 @@ impl RocksDBBackend {
         )
         .map_err(|e| StoreError::Custom(format!("Failed to open RocksDB with all CFs: {}", e)))?;
 
+        #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+        probe_io_uring_runtime();
+
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
@@ -2091,6 +2226,10 @@ impl RocksDBBackend {
             false,
         )
         .map_err(|e| StoreError::Custom(format!("Failed to open RocksDB read-only: {e}")))?;
+
+        #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
+        probe_io_uring_runtime();
+
         let db = Arc::new(RocksDBHandle::new(db));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
@@ -4345,7 +4484,11 @@ pub(crate) mod tests {
             let expected_native_route = |lane: ReadLane| -> batched_reads::ObservedRoute {
                 #[cfg(feature = "rocksdb-io-uring")]
                 {
-                    batched_reads::ObservedRoute::Pooled(lane)
+                    if batched_reads::io_uring_active() {
+                        batched_reads::ObservedRoute::Pooled(lane)
+                    } else {
+                        batched_reads::ObservedRoute::Inline(lane)
+                    }
                 }
                 #[cfg(not(feature = "rocksdb-io-uring"))]
                 {
@@ -4499,7 +4642,11 @@ pub(crate) mod tests {
         let expected_live_route = |lane: ReadLane| -> batched_reads::ObservedRoute {
             #[cfg(feature = "rocksdb-io-uring")]
             {
-                batched_reads::ObservedRoute::Pooled(lane)
+                if batched_reads::io_uring_active() {
+                    batched_reads::ObservedRoute::Pooled(lane)
+                } else {
+                    batched_reads::ObservedRoute::Inline(lane)
+                }
             }
             #[cfg(not(feature = "rocksdb-io-uring"))]
             {
@@ -5679,5 +5826,107 @@ pub(crate) mod tests {
                 ]
             );
         }
+    }
+
+    /// A registered persistent thread (such as `merkle-worker` or global `rayon-worker`) SHALL
+    /// execute `> POINT_READ_KEYS` `multi_get_pinned_with` batches inline with zero-copy pinned
+    /// slices rather than bouncing through `batched_reads::POOL`, and an unregistered caller
+    /// SHALL also execute inline when runtime `io_uring` is disabled (e.g. seccomp-blocked
+    /// containers).
+    #[cfg(feature = "rocksdb-io-uring")]
+    #[test]
+    fn registered_thread_runs_pinned_batched_read_inline() {
+        use batched_reads::{
+            IoUringActiveOverrideGuard, ObserveRouteGuard, ObservedRoute, POINT_READ_KEYS,
+        };
+
+        struct UnregisterGuard;
+        impl Drop for UnregisterGuard {
+            fn drop(&mut self) {
+                batched_reads::unregister_this_thread_for_test();
+            }
+        }
+
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let backend = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+        let count = POINT_READ_KEYS + 4;
+        let keys: Vec<[u8; 8]> = (0..count as u64).map(u64::to_be_bytes).collect();
+        // Keep entries in memtable (unflushed) so this test verifies routing without opening
+        // a per-thread SST `io_uring` ring on the short-lived test thread.
+        let mut tx = backend.begin_write().unwrap();
+        for k in &keys {
+            tx.put(STORAGE_FLATKEYVALUE, k, b"val").unwrap();
+        }
+        tx.commit().unwrap();
+
+        let run_pinned = || {
+            let key_refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let mut hits = 0usize;
+            backend.begin_read().unwrap().multi_get_pinned_with(
+                STORAGE_FLATKEYVALUE,
+                &key_refs,
+                &mut |_idx, res| {
+                    if matches!(res, Ok(Some(v)) if v == b"val") {
+                        hits += 1;
+                    }
+                },
+            );
+            assert_eq!(hits, count);
+        };
+
+        // Positive control: with io_uring active, an unregistered thread bounces to `POOL`.
+        let unregistered_active_route = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _active = IoUringActiveOverrideGuard::enter(true);
+                    let _observe = ObserveRouteGuard::enter();
+                    run_pinned();
+                    batched_reads::take_observed_route()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(
+            unregistered_active_route,
+            Some(ObservedRoute::Pooled(ReadLane::Foreground))
+        );
+
+        // Registered thread: with io_uring active, runs zero-copy pinned reads inline.
+        let registered_route = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _active = IoUringActiveOverrideGuard::enter(true);
+                    assert!(read_batches_on_this_thread());
+                    let _unregister = UnregisterGuard;
+                    let _observe = ObserveRouteGuard::enter();
+                    run_pinned();
+                    batched_reads::take_observed_route()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(
+            registered_route,
+            Some(ObservedRoute::Inline(ReadLane::Foreground))
+        );
+
+        // Runtime io_uring disabled (e.g. seccomp-blocked container): unregistered callers also
+        // run inline without pool handoff or value copying.
+        let seccomp_disabled_route = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _disabled = IoUringActiveOverrideGuard::enter(false);
+                    let _observe = ObserveRouteGuard::enter();
+                    run_pinned();
+                    batched_reads::take_observed_route()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(
+            seccomp_disabled_route,
+            Some(ObservedRoute::Inline(ReadLane::Foreground))
+        );
     }
 }

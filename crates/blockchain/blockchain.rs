@@ -1160,19 +1160,29 @@ enum BodyCheck {
 }
 
 impl Blockchain {
+    fn build_merkle_pool_inner(register_batched_reads: bool) -> Arc<rayon::ThreadPool> {
+        let mut builder = rayon::ThreadPoolBuilder::new()
+            .num_threads(17)
+            .thread_name(|i| format!("merkle-worker-{i}"));
+        if register_batched_reads {
+            builder = builder.start_handler(|_| {
+                ethrex_storage::read_batches_on_this_thread();
+            });
+        }
+        Arc::new(
+            builder
+                .build()
+                .expect("Failed to create merkle thread pool"),
+        )
+    }
+
     /// Build a fresh 17-thread merkleization pool.
     ///
     /// The size is load-bearing, not a tuning knob: 16 shard workers plus one
     /// watcher, and all 16 must be resident at once because they cross-communicate
     /// over channels. A smaller pool deadlocks rather than running slower.
     pub fn build_merkle_pool() -> Arc<rayon::ThreadPool> {
-        Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(17)
-                .thread_name(|i| format!("merkle-worker-{i}"))
-                .build()
-                .expect("Failed to create merkle thread pool"),
-        )
+        Self::build_merkle_pool_inner(false)
     }
 
     /// This `Blockchain`'s merkleization pool, building it on first use.
@@ -1180,12 +1190,38 @@ impl Blockchain {
         self.merkle_pool.get_or_init(Self::build_merkle_pool)
     }
 
-    /// Builds the merkleization pool now, unless it is already seeded.
+    /// Builds the persistent merkleization pool now, unless it is already seeded,
+    /// registering its 17 process-lifetime workers for inline RocksDB batched reads.
+    ///
+    /// At most two merkle pools per process register (1 for L1 or standalone L2, 2 for
+    /// `ethrex l2 --dev` which runs L1 and L2 in the same process), so repeated
+    /// `init_blockchain` calls in multi-restart test harnesses cannot starve `shard-read`
+    /// or global Rayon registration slots.
     ///
     /// Node startup calls this so a pool that cannot be created fails the process at
     /// boot, rather than panicking inside the merkleizer during the first block.
     pub fn preinitialize_merkle_pool(&self) {
-        let _ = self.merkle_pool();
+        const MAX_REGISTERED_MERKLE_POOLS: usize = 2;
+        static REGISTERED_MERKLE_POOLS: AtomicUsize = AtomicUsize::new(0);
+
+        let _ = self.merkle_pool.get_or_init(|| {
+            let mut taken = REGISTERED_MERKLE_POOLS.load(Ordering::Acquire);
+            let register = loop {
+                if taken >= MAX_REGISTERED_MERKLE_POOLS {
+                    break false;
+                }
+                match REGISTERED_MERKLE_POOLS.compare_exchange_weak(
+                    taken,
+                    taken + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => taken = actual,
+                }
+            };
+            Self::build_merkle_pool_inner(register)
+        });
     }
 
     /// Whether the merkleization pool has been built yet.

@@ -263,9 +263,19 @@ fn main() -> eyre::Result<()> {
         default_tokio_threads(fast_cpus),
     )?;
 
+    // Cap registered global Rayon workers to match `default_rayon_threads`'s upper bound so a
+    // high `RAYON_NUM_THREADS` override cannot starve persistent `merkle-worker` or `shard-read`
+    // threads of process-wide inline batched-read slots.
+    const MAX_REGISTERED_RAYON_WORKERS: usize = 16;
+
     rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
         .thread_name(|i| format!("rayon-worker-{i}"))
+        .start_handler(|i| {
+            if i < MAX_REGISTERED_RAYON_WORKERS {
+                ethrex_storage::read_batches_on_this_thread();
+            }
+        })
         .build_global()
         .expect("failed to build rayon threadpool");
 

@@ -96,6 +96,22 @@ pub use store::{
     rocksdb_block_cache_size_for,
 };
 
+/// Registers the calling persistent thread to run RocksDB batched reads inline (zero-copy pinned
+/// slices without `POOL` channel handoff) when `rocksdb-io-uring` is enabled.
+///
+/// Only threads that live as long as the process may call this, since each registered thread may
+/// keep one `io_uring` ring for the process lifetime.
+pub fn read_batches_on_this_thread() -> bool {
+    #[cfg(feature = "rocksdb")]
+    {
+        backend::rocksdb::read_batches_on_this_thread()
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        true
+    }
+}
+
 /// Store Schema Version, must be updated on any breaking change.
 ///
 /// When bumping this version, add a corresponding migration function to

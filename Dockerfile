@@ -65,6 +65,11 @@ FROM chef AS builder
 
 ARG PROFILE=release
 ARG BUILD_FLAGS=""
+# Enable RocksDB io_uring batched async I/O by default on Linux Docker builds
+# (`liburing-dev` / `liburing2` are installed in the builder / runtime stages;
+# RocksDB falls back silently to synchronous `pread` when a container's seccomp
+# profile blocks `io_uring_setup`). Pass `--build-arg IO_URING_FLAGS=""` to opt out.
+ARG IO_URING_FLAGS="--features rocksdb-io-uring"
 ARG TARGETARCH
 
 # vergen-git2 reads .git unless these env vars are set. Pass via build args
@@ -80,7 +85,7 @@ COPY --from=planner --link /ethrex/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/ethrex/target,id=ethrex-target-${TARGETARCH},sharing=locked \
-    cargo chef cook --profile $PROFILE --recipe-path recipe.json $BUILD_FLAGS
+    cargo chef cook --profile $PROFILE --recipe-path recipe.json $IO_URING_FLAGS $BUILD_FLAGS
 
 # Fetch solc using buildx's TARGETARCH (no shell uname).
 RUN case "$TARGETARCH" in \
@@ -116,7 +121,7 @@ ENV COMPILE_CONTRACTS=true
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/ethrex/target,id=ethrex-target-${TARGETARCH},sharing=locked \
-    cargo build --profile $PROFILE $BUILD_FLAGS \
+    cargo build --profile $PROFILE $IO_URING_FLAGS $BUILD_FLAGS \
     && mkdir -p /ethrex/bin \
     && cp /ethrex/target/${PROFILE}/ethrex /ethrex/bin/ethrex
 
