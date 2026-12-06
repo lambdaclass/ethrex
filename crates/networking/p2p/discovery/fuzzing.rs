@@ -60,8 +60,10 @@ impl Discv4Harness {
     /// The packet a peer sends for `body` (`packet-type || packet-data`): hashed and signed
     /// by the node's own encoder, so `Packet::decode` gets past both checks to the message.
     pub fn seal(&self, body: &[u8]) -> Vec<u8> {
+        let mut data = vec![0; 65];
+        data.extend_from_slice(body);
         let mut wire = Vec::new();
-        seal_packet(body, &self.peer_key, &mut wire);
+        seal_packet(&mut data, &self.peer_key, &mut wire);
         wire
     }
 

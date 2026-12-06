@@ -744,7 +744,7 @@ pub async fn call_authrpc_body(
     });
     let response = crate::rpc::handle_authrpc_request(State(context.clone()), body, permit)
         .await
-        .map_or_else(|status| status.into_response(), |response| response);
+        .unwrap_or_else(|status| status.into_response());
     axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .map(|bytes| bytes.to_vec())

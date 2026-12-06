@@ -31,7 +31,7 @@ use crate::take;
 /// before it consults its peer table, and returns the variant decoded.
 pub fn discv4_packet(harness: &Discv4Harness, data: &[u8]) -> Option<&'static str> {
     let (mode, rest) = data.split_first()?;
-    let sealed = mode % 2 == 0;
+    let sealed = mode.is_multiple_of(2);
     let wire = if sealed {
         harness.seal(rest)
     } else {

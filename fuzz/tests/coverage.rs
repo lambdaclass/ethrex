@@ -237,7 +237,7 @@ mod rpc {
 
     use ethrex_fuzz::rpc::{
         RPC_METHODS, RPC_NOT_DISPATCHED, RpcHarness, RpcPort, TX_TYPES, raw_transaction,
-        request_body, rpc_request, tx_type_name,
+        reached_a_handler, request_body, rpc_request, tx_type_name,
     };
 
     /// Methods without a seed, each with the reason: the ones the target does not dispatch.
@@ -261,8 +261,17 @@ mod rpc {
                     .is_some_and(|message| message.starts_with("Method not found"))
             })
         };
+        // Served on one of the two ports: a handler answered, not the router's own
+        // rejection (method not found, parse error, invalid request).
+        let served = |method: &str| {
+            let http = harness.http(request_body(method, "[]"));
+            let auth =
+                serde_json::from_slice(&harness.authrpc(request_body(method, "[]"), false)).ok();
+            [http, auth].iter().flatten().any(reached_a_handler)
+        };
         for method in RPC_METHODS {
             assert!(!not_found(method), "the router does not serve {method}");
+            assert!(served(method), "no handler answers {method}");
         }
         assert!(not_found("eth_notAMethod"));
     }
@@ -272,11 +281,24 @@ mod rpc {
     #[test]
     fn rpc_seeds_reach_every_method() {
         let harness = RpcHarness::new();
-        let reached: BTreeSet<String> = seeds("rpc_request")
+        let reached_on: BTreeSet<(String, String)> = seeds("rpc_request")
             .iter()
             .filter_map(|seed| rpc_request(&harness, seed))
-            .map(|(_, method)| method)
+            .map(|(port, method)| (format!("{port:?}"), method))
             .collect();
+        let reached: BTreeSet<String> = reached_on.iter().map(|(_, m)| m.clone()).collect();
+        // The live Auth-RPC port takes the raw-JSON path for these: a seed must reach each
+        // through the port with a body-budget permit.
+        for method in [
+            "engine_newPayloadV3",
+            "engine_newPayloadV4",
+            "engine_newPayloadV5",
+        ] {
+            assert!(
+                reached_on.contains(&(format!("{:?}", RpcPort::AuthRpc), method.to_string())),
+                "no rpc_request seed reaches {method} through the raw-JSON Auth-RPC path"
+            );
+        }
         let dict = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("rpc.dict"),
         )
@@ -323,11 +345,18 @@ mod rpc {
     fn check_raw_transaction_seeds() {
         let harness = RpcHarness::new();
         let mut reached = BTreeSet::new();
-        let mut with_blobs = false;
+        let mut with_blobs = BTreeSet::new();
         for seed in seeds("raw_transaction") {
             if let Some(outcome) = raw_transaction(&harness, &seed) {
+                assert!(
+                    outcome.handled,
+                    "eth_sendRawTransaction's handler did not answer seed {:?}",
+                    outcome.tx_type
+                );
                 reached.insert((seed[0] % 2, outcome.tx_type));
-                with_blobs |= outcome.with_blobs;
+                if outcome.with_blobs {
+                    with_blobs.insert(seed[0] % 2);
+                }
             }
         }
         for tx_type in TX_TYPES {
@@ -338,7 +367,12 @@ mod rpc {
                 );
             }
         }
-        assert!(with_blobs, "no raw_transaction seed carries a blob sidecar");
+        for mode in [0, 1] {
+            assert!(
+                with_blobs.contains(&mode),
+                "no raw_transaction seed in mode {mode} carries a blob sidecar"
+            );
+        }
         // TX_TYPES is what `tx_type_name` names.
         let named: BTreeSet<_> = [
             ethrex_common::types::TxType::Legacy,

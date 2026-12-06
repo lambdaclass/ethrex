@@ -110,4 +110,22 @@ fn parse_duration_rejects_durations_that_do_not_fit() {
     assert_eq!(parse_duration(format!("{}m", f64::MAX)), None);
     let near_max = format!("{}s", u64::MAX / 2 + 1);
     assert_eq!(parse_duration(format!("{near_max}{near_max}")), None);
+    // The subsecond units count whole micro- or nanoseconds in a `u64`; a magnitude past
+    // that is rejected, not saturated to a wrong finite duration.
+    assert_eq!(parse_duration(format!("{}ms", "9".repeat(20))), None);
+    assert_eq!(parse_duration(format!("{}us", "9".repeat(20))), None);
+    assert_eq!(parse_duration(format!("{}µs", "9".repeat(20))), None);
+    assert_eq!(parse_duration(format!("{}ns", "9".repeat(20))), None);
+    assert_eq!(
+        parse_duration("1.5ms".to_string()),
+        Some(Duration::from_micros(1500))
+    );
+    assert_eq!(
+        parse_duration("2us".to_string()),
+        Some(Duration::from_nanos(2000))
+    );
+    assert_eq!(
+        parse_duration("7ns".to_string()),
+        Some(Duration::from_nanos(7))
+    );
 }

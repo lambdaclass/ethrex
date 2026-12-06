@@ -257,7 +257,7 @@ impl RpcHarness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcPort {
     Http,
-    /// Auth-RPC with a body-budget permit, as on the live port: `engine_newPayloadV3`/`V4`
+    /// Auth-RPC with a body-budget permit, as on the live port: `engine_newPayloadV3`/`V4`/`V5`
     /// take the raw-JSON path.
     AuthRpc,
     /// Auth-RPC through the generic dispatch only.
@@ -274,43 +274,69 @@ pub const RPC_NOT_DISPATCHED: &[(&str, &str)] = &[(
 
 /// The `rpc_request` target: `flags || body`, the body a client POSTs, sent to the port
 /// `flags` picks. Every response must be JSON: a panic, a hang or a response that is not
-/// JSON is a bug. Returns the port and the method named, for the coverage test.
+/// JSON is a bug. Returns the port and, for the coverage test, the method the router
+/// dispatched: empty when the request named none, was a batch, or the response shows the
+/// router did not reach a handler (parse error, invalid request, method not found).
 pub fn rpc_request(harness: &RpcHarness, data: &[u8]) -> Option<(RpcPort, String)> {
     let (flags, body) = data.split_first()?;
     // axum's `String` extractor rejects a body that is not UTF-8 before the handler runs.
     let body = std::str::from_utf8(body).ok()?.to_string();
-    if RPC_NOT_DISPATCHED
+    let parsed = serde_json::from_str::<Value>(&body).ok();
+    // The router dispatches on the decoded `method` of a request or of each request in a
+    // batch, so the exclusion looks at the same names: a body that does not parse names
+    // no method the router could reach.
+    let requests = match &parsed {
+        Some(Value::Array(batch)) => batch.iter().collect(),
+        Some(request) => vec![request],
+        None => vec![],
+    };
+    let methods = requests
         .iter()
-        .any(|(skipped, _)| body.contains(skipped))
-    {
+        .filter_map(|request| request.get("method")?.as_str());
+    if methods.clone().any(|method| {
+        RPC_NOT_DISPATCHED
+            .iter()
+            .any(|(skipped, _)| method == *skipped)
+    }) {
         return None;
     }
-    let method = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|request| request.get("method")?.as_str().map(str::to_string))
-        .unwrap_or_default();
+    let method = match &parsed {
+        Some(Value::Array(_)) => None,
+        _ => methods.clone().next(),
+    }
+    .unwrap_or_default()
+    .to_string();
     let port = match flags % 3 {
         0 => RpcPort::Http,
         1 => RpcPort::AuthRpc,
         _ => RpcPort::AuthRpcGeneric,
     };
-    match port {
-        RpcPort::Http => {
-            let _ = harness.http(body);
-        }
+    let response = match port {
+        RpcPort::Http => harness.http(body),
         RpcPort::AuthRpc | RpcPort::AuthRpcGeneric => {
             let response = harness.authrpc(body, port == RpcPort::AuthRpc);
-            if !response.is_empty() {
+            (!response.is_empty()).then(|| {
                 serde_json::from_slice::<Value>(&response).unwrap_or_else(|err| {
                     panic!(
                         "Auth-RPC answered with something that is not JSON ({err}): {:?}",
                         String::from_utf8_lossy(&response)
                     )
-                });
-            }
+                })
+            })
         }
-    }
-    Some((port, method))
+    };
+    let dispatched = response.as_ref().is_some_and(reached_a_handler);
+    Some((port, if dispatched { method } else { String::new() }))
+}
+
+/// Whether a JSON-RPC response came from a method's handler: anything but the router's
+/// own rejections, a parse error (-32700), an invalid request (-32600) or a method not
+/// found or not served on this port (-32601).
+pub fn reached_a_handler(response: &Value) -> bool {
+    !matches!(
+        response["error"]["code"].as_i64(),
+        Some(-32700 | -32600 | -32601)
+    )
 }
 
 /// The request body of a call to `method` with `params` (JSON text).
@@ -352,6 +378,8 @@ pub struct RawTxOutcome {
     pub tx_type: &'static str,
     /// A blob transaction in the network (wrapper) form, with its sidecar.
     pub with_blobs: bool,
+    /// The RPC method's handler answered (always true in the odd mode, which skips RPC).
+    pub handled: bool,
 }
 
 fn p2p_form(request: &SendRawTransactionRequest) -> Option<P2PTransaction> {
@@ -384,9 +412,13 @@ fn p2p_form(request: &SendRawTransactionRequest) -> Option<P2PTransaction> {
 ///   sender's balance see fuzzer-chosen transactions.
 pub fn raw_transaction(harness: &RpcHarness, data: &[u8]) -> Option<RawTxOutcome> {
     let (mode, bytes) = data.split_first()?;
-    if mode % 2 == 0 {
+    let mut handled = true;
+    if mode.is_multiple_of(2) {
         let params = format!(r#"["0x{}"]"#, hex::encode(bytes));
-        let _ = harness.http(request_body("eth_sendRawTransaction", &params));
+        handled = harness
+            .http(request_body("eth_sendRawTransaction", &params))
+            .as_ref()
+            .is_some_and(reached_a_handler);
     }
     let request = SendRawTransactionRequest::decode_canonical(bytes).ok()?;
     let p2p = p2p_form(&request);
@@ -408,8 +440,9 @@ pub fn raw_transaction(harness: &RpcHarness, data: &[u8]) -> Option<RawTxOutcome
     let outcome = RawTxOutcome {
         tx_type: tx_type_name(transaction.tx_type()),
         with_blobs: matches!(&request, SendRawTransactionRequest::EIP4844(w) if !w.blobs_bundle.blobs.is_empty()),
+        handled,
     };
-    if mode % 2 == 1 {
+    if !mode.is_multiple_of(2) {
         let blockchain = &harness.context().blockchain;
         if let SendRawTransactionRequest::EIP4844(wrapped) = &request
             && let Ok(fork) = blockchain.current_fork()
