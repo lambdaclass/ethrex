@@ -604,9 +604,14 @@ impl Blockchain {
             // TODO(#5011): this doesn't stop the building task, but only keeps it running in the background,
             //   which wastes CPU resources.
             match cancel_token.run_until_cancelled(building_task).await {
-                Some(Ok(current_res)) => {
-                    res = current_res?;
+                Some(Ok(Ok(current_res))) => {
+                    res = current_res;
                     last_built_seq = seq_before;
+                }
+                // A rebuild that failed (a database read, say) leaves the payload already
+                // built valid: keep returning it, as the final rebuild below does.
+                Some(Ok(Err(err))) => {
+                    warn!(%err, "Payload rebuild failed; keeping the previous result");
                 }
                 Some(Err(err)) => {
                     warn!(%err, "Payload-building task panicked");
@@ -1493,16 +1498,6 @@ impl Blockchain {
     }
 }
 
-/// Returns true if `e` represents a transaction nonce mismatch.
-///
-/// The VM surfaces this as `TxValidationError::NonceMismatch` which gets
-/// stringified through `EvmError::Transaction(String)` →
-/// `ChainError::InvalidBlock(InvalidBlockError::InvalidTransaction(String))`.
-/// There is no typed variant to match at the `ChainError` level, so we detect
-/// it by the stable Display substring. Used to keep gapped-nonce frame txs
-/// pooled instead of evicting them: a nonce gap is transient because the
-/// `TransactionQueue` feeds the lowest pooled nonce without comparing to the
-/// account nonce, so the tx becomes valid once earlier nonces are included.
 /// Whether a tx failed because of this node (its database, its machinery) rather than
 /// anything about the tx. Such a failure aborts the build and keeps the tx pooled.
 fn is_local_failure(e: &ChainError) -> bool {
@@ -1513,6 +1508,16 @@ fn is_local_failure(e: &ChainError) -> bool {
     }
 }
 
+/// Returns true if `e` represents a transaction nonce mismatch.
+///
+/// The VM surfaces this as `TxValidationError::NonceMismatch` which gets
+/// stringified through `EvmError::Transaction(String)` →
+/// `ChainError::InvalidBlock(InvalidBlockError::InvalidTransaction(String))`.
+/// There is no typed variant to match at the `ChainError` level, so we detect
+/// it by the stable Display substring. Used to keep gapped-nonce frame txs
+/// pooled instead of evicting them: a nonce gap is transient because the
+/// `TransactionQueue` feeds the lowest pooled nonce without comparing to the
+/// account nonce, so the tx becomes valid once earlier nonces are included.
 fn is_nonce_mismatch(e: &ChainError) -> bool {
     e.to_string().contains("Nonce mismatch")
 }
