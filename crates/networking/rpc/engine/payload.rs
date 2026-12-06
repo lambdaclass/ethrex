@@ -41,6 +41,22 @@ use crate::utils::{RpcRequest, RpcRequestId, parse_json_hex};
 // -> https://github.com/ethereum/consensus-specs/blob/a84880a47a88700d8dfa451c2a7cd4b3f309bd0d/specs/phase0/p2p-interface.md#configuration
 const GET_PAYLOAD_BODIES_REQUEST_MAX_SIZE: u64 = 1024;
 
+/// Rejects an `engine_newPayloadV3/V4/V5` payload parameter that is not a JSON object.
+///
+/// The spec defines the payload as an object (`ExecutionPayloadV3`/`V4`) and requires
+/// `-32602: Invalid params` for anything that does not match it (cancun.md,
+/// `engine_newPayloadV3` specification 1). Serde would otherwise also read a struct from
+/// a positional JSON array, which the zero-copy fast paths and the standard handlers do
+/// not read the same way. `text` is the parameter as it came in, already known to be
+/// valid JSON, so an object is exactly a text starting with `{`.
+fn reject_non_object_payload(text: &str) -> Result<(), RpcErr> {
+    if text.trim_start().starts_with('{') {
+        Ok(())
+    } else {
+        Err(RpcErr::WrongParam("payload".to_string()))
+    }
+}
+
 // NewPayload V1-V2-V3 implementations
 pub struct NewPayloadV1Request {
     pub payload: ExecutionPayload,
@@ -161,6 +177,7 @@ impl RpcHandler for NewPayloadV3Request {
         if params.len() != 3 {
             return Err(RpcErr::BadParams("Expected 3 params".to_owned()));
         }
+        reject_non_object_payload(params[0].get())?;
         Ok(NewPayloadV3Request {
             payload: serde_json::from_str(params[0].get())
                 .map_err(|_| RpcErr::WrongParam("payload".to_string()))?,
@@ -234,6 +251,7 @@ impl RpcHandler for NewPayloadV4Request {
         if params.len() != 4 {
             return Err(RpcErr::BadParams("Expected 4 params".to_owned()));
         }
+        reject_non_object_payload(params[0].get())?;
         Ok(NewPayloadV4Request {
             payload: serde_json::from_str(params[0].get())
                 .map_err(|_| RpcErr::WrongParam("payload".to_string()))?,
@@ -430,12 +448,15 @@ impl RpcHandler for NewPayloadV5Request {
         // We hash the raw RLP bytes as-received to preserve the exact encoding
         // (including any ordering) for accurate block hash validation.
         let payload_value = &params[0];
+        // Before the probe below, which reads nothing from a non-object and would leave
+        // a positional payload with no block access list hash.
+        reject_non_object_payload(payload_value.get())?;
 
         // The header's `block_access_list_hash` commits to the BAL exactly as it came
         // over the wire, so it is hashed from the raw bytes rather than from a
         // re-encoding of the decoded list.
-        // A payload that is not even an object is left for the full deserialization below
-        // to reject.
+        // The payload is an object here; a probe failure means the field is malformed,
+        // which the full deserialization below rejects.
         let raw_bal = serde_json::from_str::<PayloadBlockAccessListField>(payload_value.get())
             .ok()
             .and_then(|field| field.block_access_list)
@@ -637,8 +658,10 @@ fn well_formed_new_payload_v5<'a>(
     let [payload, blob_hashes, beacon_root, requests] = ranges else {
         return None;
     };
-    let payload: BorrowedExecutionPayloadV5<'a> =
-        serde_json::from_str(body.get(payload.clone())?).ok()?;
+    let payload = body.get(payload.clone())?;
+    // A non-object payload is left for the standard handler to reject.
+    reject_non_object_payload(payload).ok()?;
+    let payload: BorrowedExecutionPayloadV5<'a> = serde_json::from_str(payload).ok()?;
     let (payload, block_access_list_text) = payload.split_block_access_list();
     // The header commits to the bytes `hex::decode` reads after exactly one `0x`.
     // `decode_hex_into` would strip any further `0x` that decoder rejects, so such a
@@ -1572,6 +1595,7 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
             .get(ranges[2].clone())
             .ok_or_else(|| RpcErr::WrongParam("parent_beacon_block_root".to_string()))?;
 
+        reject_non_object_payload(payload_str)?;
         let borrowed: BorrowedExecutionPayload<'_> = serde_json::from_str(payload_str)
             .map_err(|_| RpcErr::WrongParam("payload".to_string()))?;
 
@@ -3211,6 +3235,17 @@ mod tests {
     /// A store on the Amsterdam `l1-bal.json` genesis with [`funded_key`]'s account funded,
     /// or, with `amsterdam` false, on the same genesis with Amsterdam never activated.
     async fn amsterdam_store(amsterdam: bool) -> Store {
+        funded_store(|config| {
+            if !amsterdam {
+                config.amsterdam_time = None;
+            }
+        })
+        .await
+    }
+
+    /// A store on the `l1-bal.json` genesis with [`funded_key`]'s account funded and its
+    /// chain config changed by `configure`.
+    async fn funded_store(configure: impl FnOnce(&mut ChainConfig)) -> Store {
         use ethrex_common::types::{Genesis, GenesisAccount};
 
         let public = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, &funded_key())
@@ -3229,9 +3264,7 @@ mod tests {
                 nonce: 0,
             },
         );
-        if !amsterdam {
-            genesis.config.amsterdam_time = None;
-        }
+        configure(&mut genesis.config);
         let mut store = Store::new("new-payload-v5", EngineType::InMemory).unwrap();
         store.add_initial_state(genesis).await.unwrap();
         store
@@ -3273,10 +3306,25 @@ mod tests {
     /// An Amsterdam block holding `tx_count` transfers, built (not stored) on
     /// [`amsterdam_store`], with its `engine_newPayloadV5` parameters other than the payload.
     async fn amsterdam_block(tx_count: u64) -> (Block, BlockAccessList, Vec<EncodedRequests>) {
+        let (block, bal, requests) = version_block(Version::V5, tx_count).await;
+        (
+            block,
+            bal.expect("an Amsterdam build records its access list"),
+            requests,
+        )
+    }
+
+    /// A block for `version` holding `tx_count` transfers, built (not stored) on a
+    /// [`Version::store`], with its access list and the execution requests the engine API
+    /// carries.
+    async fn version_block(
+        version: Version,
+        tx_count: u64,
+    ) -> (Block, Option<BlockAccessList>, Vec<EncodedRequests>) {
         use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
         use ethrex_common::types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER};
 
-        let store = amsterdam_store(true).await;
+        let store = version.store().await;
         let blockchain = Blockchain::for_test_harness(store.clone());
         let chain_id = store.get_chain_config().chain_id;
         for tx in signed_transfers(tx_count, chain_id) {
@@ -3290,7 +3338,7 @@ mod tests {
             random: H256::zero(),
             withdrawals: Some(Vec::new()),
             beacon_root: Some(H256::zero()),
-            slot_number: Some(1),
+            slot_number: matches!(version, Version::V5).then_some(1),
             version: 5,
             elasticity_multiplier: ELASTICITY_MULTIPLIER,
             gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
@@ -3304,13 +3352,7 @@ mod tests {
             .into_iter()
             .filter(|requests| !requests.is_empty())
             .collect();
-        (
-            built.payload,
-            built
-                .block_access_list
-                .expect("an Amsterdam build records its access list"),
-            requests,
-        )
+        (built.payload, built.block_access_list, requests)
     }
 
     /// An `engine_newPayloadV5` request body with `payload` and the other parameters of
@@ -3538,5 +3580,194 @@ mod tests {
         let valid = serde_json::json!(ExecutionPayload::from_block(block.clone(), Some(bal)));
         let response = v5_parity(&valid, &requests, true, true).await;
         assert_executed(&response, &block);
+    }
+
+    /// The `engine_newPayload` versions Auth-RPC serves from a zero-copy fast path.
+    #[derive(Clone, Copy, Debug)]
+    enum Version {
+        V3,
+        V4,
+        V5,
+    }
+
+    impl Version {
+        fn method(self) -> &'static str {
+            match self {
+                Version::V3 => "engine_newPayloadV3",
+                Version::V4 => "engine_newPayloadV4",
+                Version::V5 => "engine_newPayloadV5",
+            }
+        }
+
+        /// A funded store whose genesis is in this version's fork: Cancun, Prague, or
+        /// Amsterdam.
+        async fn store(self) -> Store {
+            funded_store(|config| match self {
+                Version::V3 => {
+                    config.prague_time = None;
+                    config.osaka_time = None;
+                    config.amsterdam_time = None;
+                }
+                Version::V4 => config.amsterdam_time = None,
+                Version::V5 => {}
+            })
+            .await
+        }
+
+        /// The request parameters for `payload`.
+        fn params(self, payload: Value, requests: &[EncodedRequests]) -> Vec<Value> {
+            let mut params = vec![
+                payload,
+                serde_json::json!(Vec::<H256>::new()),
+                serde_json::json!(H256::zero()),
+            ];
+            if !matches!(self, Version::V3) {
+                params.push(serde_json::json!(requests));
+            }
+            params
+        }
+    }
+
+    /// `payload` as a positional JSON array: its fields' values in the order it
+    /// serializes them, which is the order its struct declares them in.
+    fn positional(payload: &ExecutionPayload) -> Value {
+        struct InOrder(Vec<Value>);
+        impl<'de> serde::Deserialize<'de> for InOrder {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Fields;
+                impl<'de> serde::de::Visitor<'de> for Fields {
+                    type Value = InOrder;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("an object")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<InOrder, A::Error> {
+                        let mut values = Vec::new();
+                        while let Some((_, value)) = map.next_entry::<String, Value>()? {
+                            values.push(value);
+                        }
+                        Ok(InOrder(values))
+                    }
+                }
+                deserializer.deserialize_map(Fields)
+            }
+        }
+        let text = serde_json::to_string(payload).unwrap();
+        Value::Array(serde_json::from_str::<InOrder>(&text).unwrap().0)
+    }
+
+    /// The Auth-RPC response to `body` on a fresh store for `version`, given the request
+    /// body's budget permit (which a single newPayload request needs to take the fast path).
+    async fn auth_value(version: Version, body: String, permit: bool) -> Value {
+        let ctx = default_context_with_storage(version.store().await).await;
+        let permit = permit.then(|| {
+            let budget = Arc::new(tokio::sync::Semaphore::new(1));
+            crate::rpc::BodyBudgetPermit::holding(budget.try_acquire_owned().unwrap())
+        });
+        let response = crate::rpc::handle_authrpc_request(
+            axum::extract::State(RpcApiContext::clone(&ctx)),
+            body,
+            permit,
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The answer to `params` sent as a single request, which Auth-RPC serves from the
+    /// fast path, after checking that the same request in a batch of one, which it serves
+    /// from the standard handler, gets the same answer.
+    async fn fast_slow_parity(version: Version, case: &str, params: Vec<Value>) -> Value {
+        let single = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": version.method(),
+            "params": params,
+        })
+        .to_string();
+        let batch = format!("[{single}]");
+        let fast = auth_value(version, single, true).await;
+        let slow = auth_value(version, batch, true).await;
+        assert_eq!(
+            slow,
+            Value::Array(vec![fast.clone()]),
+            "{version:?} {case}: the fast path and the standard handler disagree"
+        );
+        fast
+    }
+
+    /// For `engine_newPayloadV3`, `V4` and `V5`, the fast path a single Auth-RPC request
+    /// takes and the standard handler a batch of one takes give the same answer to the
+    /// same parameters: a valid payload, the payload as a positional JSON array (rejected
+    /// with -32602 on both), each optional field `null` and absent, a `"0x"` block access
+    /// list, and one parameter too few or too many.
+    #[tokio::test]
+    async fn new_payload_fast_path_and_standard_handler_agree() {
+        for version in [Version::V3, Version::V4, Version::V5] {
+            let (block, bal, requests) = version_block(version, 2).await;
+            let payload = ExecutionPayload::from_block(block.clone(), bal);
+            let object = serde_json::json!(payload);
+
+            let response =
+                fast_slow_parity(version, "valid", version.params(object.clone(), &requests)).await;
+            assert_executed(&response, &block);
+
+            let response = fast_slow_parity(
+                version,
+                "positional payload",
+                version.params(positional(&payload), &requests),
+            )
+            .await;
+            assert_eq!(response["error"]["code"], -32602, "{version:?}: {response}");
+
+            for field in [
+                "withdrawals",
+                "blobGasUsed",
+                "excessBlobGas",
+                "slotNumber",
+                "blockAccessList",
+            ] {
+                let mut with_null = object.clone();
+                with_null[field] = Value::Null;
+                fast_slow_parity(
+                    version,
+                    &format!("{field} null"),
+                    version.params(with_null, &requests),
+                )
+                .await;
+                let mut absent = object.clone();
+                absent.as_object_mut().unwrap().remove(field);
+                fast_slow_parity(
+                    version,
+                    &format!("{field} absent"),
+                    version.params(absent, &requests),
+                )
+                .await;
+            }
+
+            let mut empty_bal = object.clone();
+            empty_bal["blockAccessList"] = "0x".into();
+            fast_slow_parity(
+                version,
+                "\"0x\" block access list",
+                version.params(empty_bal, &requests),
+            )
+            .await;
+
+            let mut too_few = version.params(object.clone(), &requests);
+            too_few.pop();
+            let response = fast_slow_parity(version, "one param too few", too_few).await;
+            assert_eq!(response["error"]["code"], -32602, "{version:?}: {response}");
+
+            let mut too_many = version.params(object.clone(), &requests);
+            too_many.push(Value::Null);
+            let response = fast_slow_parity(version, "one param too many", too_many).await;
+            assert_eq!(response["error"]["code"], -32602, "{version:?}: {response}");
+        }
     }
 }
