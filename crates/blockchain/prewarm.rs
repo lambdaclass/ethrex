@@ -17,15 +17,15 @@ use crate::PrewarmedEntry;
 use crate::{Blockchain, BlockchainType};
 #[cfg(feature = "rayon")]
 use ethrex_common::H256;
+use ethrex_common::seeded_hash::SeededHashMap;
 #[cfg(feature = "rayon")]
-use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
+use ethrex_common::seeded_hash::SeededHashSet;
 #[cfg(any(feature = "rayon", test))]
 use ethrex_common::types::Transaction;
 use ethrex_common::types::{BlockHeader, MempoolTransaction};
 use ethrex_common::{Address, U256};
 #[cfg(feature = "rayon")]
 use ethrex_crypto::NativeCrypto;
-use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 #[cfg(feature = "rayon")]
@@ -74,7 +74,7 @@ fn next_slot_deadline_unix(parent_timestamp: u64) -> u64 {
 /// Keeps `MempoolTransaction` (`Arc`-backed) rather than deep-cloning `Transaction`.
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
 fn select_warm_set(
-    txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
+    txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>>,
     base_fee: Option<u64>,
     gas_budget: u64,
 ) -> Vec<(MempoolTransaction, Address)> {
@@ -141,11 +141,11 @@ fn trim_to_ready(txs: Vec<MempoolTransaction>, account_nonce: u64) -> Vec<Mempoo
 /// thousands of mempool senders are not re-probed on every tick.
 #[cfg(feature = "rayon")]
 fn filter_ready_cached(
-    mut txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
+    mut txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>>,
     db: &dyn ethrex_vm::backends::LevmDatabase,
     nonce_cache: &mut SeededHashMap<Address, u64>,
     should_stop: &dyn Fn() -> bool,
-) -> FxHashMap<Address, Vec<MempoolTransaction>> {
+) -> SeededHashMap<Address, Vec<MempoolTransaction>> {
     use ethrex_vm::backends::LevmDatabase;
     let mut cancelled = false;
     txs_by_sender.retain(|sender, txs| {
@@ -172,9 +172,9 @@ fn filter_ready_cached(
 
 #[cfg(all(test, feature = "rayon"))]
 fn filter_ready(
-    txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
+    txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>>,
     db: &dyn ethrex_vm::backends::LevmDatabase,
-) -> FxHashMap<Address, Vec<MempoolTransaction>> {
+) -> SeededHashMap<Address, Vec<MempoolTransaction>> {
     let mut nonce_cache = SeededHashMap::default();
     filter_ready_cached(txs_by_sender, db, &mut nonce_cache, &|| false)
 }
@@ -248,9 +248,9 @@ fn record_warmed_senders(
 /// cross-pass accounting; senders left empty are removed.
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
 fn cap_sender_depth(
-    mut txs_by_sender: FxHashMap<Address, Vec<MempoolTransaction>>,
+    mut txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>>,
     cap: usize,
-) -> FxHashMap<Address, Vec<MempoolTransaction>> {
+) -> SeededHashMap<Address, Vec<MempoolTransaction>> {
     txs_by_sender.retain(|_, txs| {
         txs.truncate(cap);
         !txs.is_empty()
@@ -558,7 +558,7 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // Log-only tally of the slot's distinct warmed txs and their total gas,
     // keyed by tx hash to dedup across the re-warming delta passes. Not
     // load-bearing for warming control.
-    let mut warmed_union: FxHashMap<H256, u64> = FxHashMap::default();
+    let mut warmed_union: SeededHashMap<H256, u64> = SeededHashMap::default();
     // Slot-level dedup for merkle-path warming (see `warm_merkle_paths`).
     // Presence = account path already walked; the value keeps the hashed
     // address and storage root so later delta passes can open storage tries
@@ -779,7 +779,6 @@ mod tests {
     use super::*;
     use ethrex_common::Address;
     use ethrex_common::types::{EIP1559Transaction, MempoolTransaction, Transaction};
-    use rustc_hash::FxHashMap;
 
     fn make_tx(
         sender_byte: u8,
@@ -805,7 +804,7 @@ mod tests {
         let (_, a1) = make_tx(0xaa, 1, 100, 50, 21_000);
         let (_, a2) = make_tx(0xaa, 2, 100, 50, 21_000);
         let (b, b0) = make_tx(0xbb, 0, 100, 50, 21_000);
-        let mut map = FxHashMap::default();
+        let mut map = SeededHashMap::default();
         map.insert(a, vec![a0, a1, a2]);
         map.insert(b, vec![b0]);
         let capped = cap_sender_depth(map, 2);
@@ -816,7 +815,7 @@ mod tests {
         // Sender under the cap is untouched.
         assert_eq!(capped[&b].len(), 1);
         // An empty group is dropped.
-        let mut empty = FxHashMap::default();
+        let mut empty = SeededHashMap::default();
         empty.insert(a, Vec::<MempoolTransaction>::new());
         assert!(cap_sender_depth(empty, 2).is_empty());
     }
@@ -861,7 +860,7 @@ mod tests {
     fn select_prefers_higher_tip_sender_and_respects_budget() {
         let (a, tx_a) = make_tx(0xaa, 0, 100, 50, 21_000); // high tip
         let (b, tx_b) = make_tx(0xbb, 0, 100, 10, 21_000); // low tip
-        let mut map = FxHashMap::default();
+        let mut map = SeededHashMap::default();
         map.insert(a, vec![tx_a]);
         map.insert(b, vec![tx_b]);
         // Budget only fits one tx: the high-tip sender must win.
@@ -874,7 +873,7 @@ mod tests {
     fn select_keeps_nonce_order_within_sender() {
         let (a, tx0) = make_tx(0xaa, 0, 100, 50, 21_000);
         let (_, tx1) = make_tx(0xaa, 1, 100, 50, 21_000);
-        let mut map = FxHashMap::default();
+        let mut map = SeededHashMap::default();
         map.insert(a, vec![tx0, tx1]);
         let set = select_warm_set(map, Some(1), 1_000_000);
         assert_eq!(set.len(), 2);
@@ -887,7 +886,7 @@ mod tests {
         let (a, tx0) = make_tx(0xaa, 0, 100, 50, 30_000);
         let (_, tx1) = make_tx(0xaa, 1, 100, 50, 30_000);
         let (_, tx2) = make_tx(0xaa, 2, 100, 50, 30_000);
-        let mut map = FxHashMap::default();
+        let mut map = SeededHashMap::default();
         map.insert(a, vec![tx0, tx1, tx2]);
         // Budget 40k: tx0 (30k) is under, tx1 crosses to 60k and is included, tx2 is not.
         let set = select_warm_set(map, Some(1), 40_000);
@@ -964,7 +963,7 @@ mod tests {
         let (bad, bad7) = make_tx(0xbb, 7, 100, 50, 21_000);
         let (_, bad8) = make_tx(0xbb, 8, 100, 50, 21_000);
 
-        let mut map = FxHashMap::default();
+        let mut map = SeededHashMap::default();
         map.insert(ok, vec![ok4, ok5, ok6]);
         map.insert(bad, vec![bad7, bad8]);
 

@@ -4733,9 +4733,9 @@ impl Store {
 
         // Parallelize per-account storage trie updates when addresses are unique and at least
         // two accounts touch storage; fall back to sequential execution otherwise (e.g. if a
-        // caller passes multiple updates for the same address in order).
-        let mut seen =
-            rustc_hash::FxHashSet::with_capacity_and_hasher(updates.len(), Default::default());
+        // caller passes multiple updates for the same address in order). Seeded: the addresses
+        // are the ones the applied block or call wrote, which its sender chooses.
+        let mut seen = SeededHashSet::with_capacity_and_hasher(updates.len(), Default::default());
         let mut all_unique = true;
         let mut storage_accounts = 0usize;
         for update in &updates {
