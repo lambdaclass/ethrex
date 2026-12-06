@@ -8,6 +8,25 @@ use ethrex_common::{
 pub trait VmDatabase: Send + Sync + DynClone {
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError>;
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError>;
+    /// Reads a slot of an account whose storage root at this database's state the caller
+    /// already knows, with the account's hashed address when the caller has it, so a backend
+    /// can skip looking the account up again. Default: a plain [`Self::get_storage_slot`],
+    /// which ignores both; a wrapper that answers some reads itself, or records them, keeps
+    /// the default so those answers and records still apply.
+    fn get_storage_slot_with_root(
+        &self,
+        address: Address,
+        key: H256,
+        _storage_root: H256,
+        _hashed_address: Option<H256>,
+    ) -> Result<Option<U256>, EvmError> {
+        self.get_storage_slot(address, key)
+    }
+    /// The bytecode this database keeps in memory for `code_hash`, without a disk read.
+    /// Default: `None`; a wrapper that answers some reads itself, or records them, keeps it.
+    fn peek_account_code(&self, _code_hash: H256) -> Option<Code> {
+        None
+    }
     fn get_block_hash(&self, block_number: u64) -> Result<H256, EvmError>;
     fn get_chain_config(&self) -> Result<ChainConfig, EvmError>;
     fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError>;

@@ -498,6 +498,14 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         inner,
         blockchain.options.precompile_cache_enabled,
     ));
+    // Read through the flat state cache when it holds the parent state, filling it with
+    // what the slot warms. The prewarmer never moves it: the next block's execution does.
+    // Its hits are kept in the slot's own maps too, so the trie warm below walks them.
+    let warmed_fork = config.fork(header.timestamp);
+    let flat_view = blockchain.flat_state.view_at(parent.hash(), warmed_fork);
+    if let Some(view) = &flat_view {
+        cache.attach_flat_state(view.clone());
+    }
     let cache_dyn: Arc<dyn ethrex_vm::backends::LevmDatabase> = cache.clone();
 
     // Publish the cache for handoff: `execute_block_pipeline` seeds the next
@@ -505,13 +513,13 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // `PrewarmedCache`). Published at slot start so even a cut-short pass
     // hands over whatever it warmed; entries written by an in-flight delta
     // after cancellation are still valid parent-state reads.
-    let warmed_fork = config.fork(header.timestamp);
     let prewarmed_txs = Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new());
     if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
         *slot = Some(PrewarmedEntry {
             parent_hash: parent.hash(),
             fork: warmed_fork,
-            cache: cache_dyn.clone(),
+            cache: cache.clone(),
+            flat_view,
             prewarmed_txs: prewarmed_txs.clone(),
         });
     }
@@ -649,7 +657,7 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         }
         // Arrival-poll cadence: 250ms keeps inter-slot CPU and allocator overhead low on
         // power-constrained NUCs while still picking up new mempool arrivals promptly,
-        // waking immediately on cancellation so `cache` is dropped before `carry_block_writes`.
+        // waking immediately on cancellation so `cache` is dropped promptly.
         req.cancel.sleep_or_cancel(Duration::from_millis(250));
     }
 
