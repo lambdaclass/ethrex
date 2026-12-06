@@ -61,7 +61,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{SyncSender, TryRecvError, sync_channel},
     },
     thread::JoinHandle,
@@ -1102,12 +1102,17 @@ pub struct Store {
     ///
     /// Set before an overlay is installed, and before the rendezvous that precedes the
     /// install, so every persist-worker message that starts after the rendezvous sees it
-    /// and takes the gate. Cleared only with the forkchoice lock and the gate held, once
-    /// the cache has no overlay (an overlay is only ever installed with the forkchoice lock
-    /// held, so a clear cannot overtake an install). It may stay set after the overlay is
-    /// gone (the reconciliation commit removes it from the persist worker): that costs a
-    /// gate, never a missed overlay.
+    /// and takes the gate. A forkchoice update clears it, with the gate held, once the
+    /// cache has no overlay and no install is under way (`overlay_installs`); the check and
+    /// the clear, and an install's count and set, are made under `overlay_flag`, so a
+    /// clear cannot come between an install's set and its rendezvous. That matters for
+    /// startup recovery, which installs without the forkchoice lock. It may stay set after
+    /// the overlay is gone (the reconciliation commit removes it from the persist worker):
+    /// that costs a gate, never a missed overlay.
     overlay_installed: Arc<AtomicBool>,
+    /// Orders the rare writes of `overlay_installed` (see there). Never taken while the
+    /// flag is clear.
+    overlay_flag: Arc<Mutex<()>>,
 
     /// Whether a deep-reorg marker may be on disk (see [`crate::reorg_marker`]). While it is
     /// clear, a forkchoice update neither opens a read view nor reads the marker. Read from
@@ -3765,6 +3770,7 @@ impl Store {
             marker_write: Arc::new(Mutex::new(())),
             unguarded_writes: Arc::new(AtomicUsize::new(0)),
             overlay_installs: Arc::new(AtomicUsize::new(0)),
+            overlay_flag: Arc::new(Mutex::new(())),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             background_threads: Default::default(),
         };
@@ -5023,11 +5029,11 @@ impl Store {
                 .map_err(|_| StoreError::LockError)?
                 .overlay()
                 .cloned();
-            if overlay.is_none() && self.overlay_installs.load(Ordering::SeqCst) == 0 {
-                // The reconciliation commit removed it. With the gate held and no install
-                // under way, none can publish another before the flag clears; one that
-                // starts later sets the flag again before its rendezvous.
-                self.overlay_installed.store(false, Ordering::SeqCst);
+            if overlay.is_none() {
+                // The reconciliation commit removed it. Under `overlay_flag`, an install
+                // either has counted itself already (the flag stays) or sets the flag after
+                // this clear, before its rendezvous.
+                self.clear_overlay_flag();
             }
             let held_here = overlay.as_ref().is_some_and(|o| o.is_reconcilable());
             if let Some(overlay) = overlay.as_ref().filter(|_| held_here) {
@@ -6489,8 +6495,15 @@ impl Store {
         // [`Self::rendezvous_persist_worker`] and `persist_gate`).
         // From here every message the worker starts takes the gate: the flag is set before
         // the rendezvous, which waits for the messages started without it.
-        let _installing = OverlayInstall::enter(&self.overlay_installs);
-        self.overlay_installed.store(true, Ordering::SeqCst);
+        let _installing = {
+            let _flag = self
+                .overlay_flag
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let installing = OverlayInstall::enter(&self.overlay_installs);
+            self.overlay_installed.store(true, Ordering::SeqCst);
+            installing
+        };
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
         let _gate = self.lock_persist_gate();
 
@@ -6675,8 +6688,8 @@ impl Store {
         updated.drop_overlay_and_dependents();
         *guard = Arc::new(updated);
         drop(guard);
-        // Called with the forkchoice lock held, as every install is (see `overlay_installed`).
-        self.overlay_installed.store(false, Ordering::Release);
+        // The cache has no overlay now; see `overlay_installed`.
+        self.clear_overlay_flag();
         self.superseded_reorg_cache
             .lock()
             .map_err(|_| StoreError::LockError)?
@@ -6733,10 +6746,21 @@ impl Store {
             threshold,
             self.safe_commit_root.clone(),
         ));
-        // The apply pass holds the forkchoice lock, as every install does (see
-        // `overlay_installed`), and the fresh cache has no overlay.
-        self.overlay_installed.store(false, Ordering::Release);
+        // The fresh cache has no overlay; see `overlay_installed`.
+        self.clear_overlay_flag();
         Ok(())
+    }
+
+    /// Clears `overlay_installed`, with the gate held and the cache found without an
+    /// overlay, unless an install is under way (see `overlay_installed`).
+    fn clear_overlay_flag(&self) {
+        let _flag = self
+            .overlay_flag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.overlay_installs.load(Ordering::SeqCst) == 0 {
+            self.overlay_installed.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Takes a block hash and returns an iterator to its ancestors. Block headers are returned
