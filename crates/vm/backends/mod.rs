@@ -257,6 +257,35 @@ impl Evm {
         Ok(execution_report)
     }
 
+    /// [`Evm::execute_tx_simulate`] that stops early once `cancel_check` returns true, checked
+    /// at the interpreter's existing cancellation points (`JUMP`/`JUMPI`). The stop comes back
+    /// as [`SimulationTxError::Evm`]; `None` runs exactly like [`Evm::execute_tx_simulate`].
+    pub fn execute_tx_simulate_with_cancel(
+        &mut self,
+        tx: &Transaction,
+        block_header: &BlockHeader,
+        cumulative_gas_spent: &mut u64,
+        sender: Address,
+        config: &SimTxConfig,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<ExecutionReport, SimulationTxError> {
+        let execution_report = LEVM::execute_tx_for_simulation_with_cancel(
+            tx,
+            sender,
+            block_header,
+            &mut self.db,
+            self.vm_type,
+            self.crypto.as_ref(),
+            config.validate,
+            config.trace_transfers,
+            cancel_check,
+        )?;
+
+        *cumulative_gas_spent += execution_report.gas_spent;
+
+        Ok(execution_report)
+    }
+
     /// Current nonce for `address`, read through the live EVM cache so writes
     /// from previously executed transactions (same simulated block) are
     /// visible. Used by `eth_simulateV1` nonce auto-fill.

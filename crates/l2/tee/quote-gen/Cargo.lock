@@ -1234,6 +1234,7 @@ dependencies = [
 name = "ethrex-rpc"
 version = "34.0.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "axum-extra",
  "bytes",
@@ -1251,7 +1252,10 @@ dependencies = [
  "futures",
  "hex",
  "hex-literal",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
+ "lru",
  "rand 0.8.5",
  "rayon",
  "reqwest",
@@ -1264,6 +1268,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -1275,6 +1280,7 @@ name = "ethrex-storage"
 version = "34.0.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "bytes",
  "ethrex-common",
  "ethrex-crypto",

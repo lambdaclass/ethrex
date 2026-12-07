@@ -385,6 +385,10 @@ async fn handle_forkchoice(
         return Ok((None, PayloadStatus::syncing().into()));
     }
 
+    // The canonical head before this update, so that an update that keeps it (one that
+    // only moves the safe or finalized block, or repeats the last one) does not notify it
+    // again. A reorg always changes the head's hash, even at the same height.
+    let previous_head_hash = context.storage.get_latest_block_header().hash();
     match apply_fork_choice_with_deep_reorg(
         &context.blockchain,
         fork_choice_state.head_block_hash,
@@ -394,11 +398,20 @@ async fn handle_forkchoice(
     .await
     {
         Ok(head) => {
-            // Immediately invalidate any in-flight mempool sweep from an older canonical head
-            // before fetching the block body or modifying the pool (also covers missing bodies).
-            let fcu_generation = context.blockchain.invalidate_fcu_pool_maintenance();
-            // Fork Choice was succesful, the node is up to date with the current chain
+            // Fork Choice was succesful, the node is up to date with the current chain.
+            // Marked before newHeads goes out, so a subscriber that asks eth_syncing as soon
+            // as it hears of the first head already finds the node synced.
             context.blockchain.set_synced();
+            // Notify all eth_subscribe("newHeads") subscribers as soon as a new head is
+            // canonical, before the mempool housekeeping below reads the block back.
+            if let Some(ws) = &context.ws
+                && head.hash() != previous_head_hash
+            {
+                let _ = ws.subscription_manager.new_head(head.clone());
+            }
+            // Capture the post-transition generation (invalidating again in case a concurrent
+            // FCU raced) before scheduling background mempool housekeeping for this head.
+            let fcu_generation = context.blockchain.invalidate_fcu_pool_maintenance();
             // Remove included transactions from the mempool after we accept the fork choice
             // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
             match context.storage.get_block_by_hash(head.hash()).await {
@@ -427,11 +440,6 @@ async fn handle_forkchoice(
                     ));
                 }
             };
-
-            // Notify all eth_subscribe("newHeads") subscribers.
-            if let Some(ws) = &context.ws {
-                let _ = ws.subscription_manager.new_head(head.clone());
-            }
 
             Ok((
                 Some(head),

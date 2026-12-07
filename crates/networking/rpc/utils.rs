@@ -524,11 +524,10 @@ pub struct RpcRequest {
 
 impl RpcRequest {
     pub fn namespace(&self) -> Result<RpcNamespace, RpcErr> {
-        let mut parts = self.method.split('_');
-        let Some(namespace) = parts.next() else {
-            return Err(RpcErr::MethodNotFound(self.method.clone()));
-        };
-        resolve_namespace(namespace, self.method.clone())
+        // `split` yields at least one piece, the whole name when it has no `_`. The name
+        // is only copied for the error.
+        let prefix = self.method.split('_').next().unwrap_or_default();
+        RpcNamespace::from_prefix(prefix).ok_or_else(|| RpcErr::MethodNotFound(self.method.clone()))
     }
 
     pub fn new(method: &str, params: Option<Vec<Value>>) -> Self {

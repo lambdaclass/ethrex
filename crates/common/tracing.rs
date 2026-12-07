@@ -40,6 +40,7 @@ use ethereum_types::H256;
 use ethereum_types::{Address, U256};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Collection of traces of each call frame as defined in geth's `callTracer` output
 /// https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers#call-tracer
@@ -236,8 +237,9 @@ pub struct OpcodeStep {
     /// `Some(map)` at SLOAD/SSTORE steps when storage capture is enabled; `None`
     /// otherwise. The map is a cumulative snapshot of every slot touched by an
     /// SLOAD/SSTORE so far in the transaction — matching geth's structLogger.
-    /// The tracer maintains this in `LevmOpcodeTracer::cumulative_storage`.
-    pub storage: Option<BTreeMap<H256, H256>>,
+    /// The tracer maintains this in `LevmOpcodeTracer::cumulative_storage`; steps between
+    /// two changes to it share one snapshot instead of each holding a copy.
+    pub storage: Option<Arc<BTreeMap<H256, H256>>>,
     pub error: Option<String>,
 }
 
@@ -766,5 +768,75 @@ impl serde::Serialize for Eip3155Step<'_> {
         }
 
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod opcode_step_wire_tests {
+    use super::*;
+
+    fn step(op: u8, storage: Option<Arc<BTreeMap<H256, H256>>>) -> OpcodeStep {
+        OpcodeStep {
+            pc: 7,
+            op,
+            gas: 1000,
+            gas_cost: 100,
+            mem_size: 0,
+            depth: 1,
+            return_data: Bytes::new(),
+            refund: 0,
+            stack: Some(vec![U256::from(1)]),
+            memory: None,
+            storage,
+            error: None,
+        }
+    }
+
+    /// A shared storage snapshot SHALL serialize exactly as the map it holds, in both
+    /// step formats, and two steps sharing one snapshot SHALL serialize alike.
+    #[test]
+    fn shared_storage_snapshots_keep_the_wire_format() {
+        let snapshot = Arc::new(BTreeMap::from([(
+            H256::from_low_u64_be(1),
+            H256::from_low_u64_be(0x0a),
+        )]));
+        let first = step(0x54, Some(Arc::clone(&snapshot)));
+        let second = step(0x54, Some(snapshot));
+        let key = format!("0x{}", "0".repeat(63) + "1");
+        let value = format!("0x{}", "0".repeat(63) + "a");
+        let emit = StructLoggerEmit::default();
+        let struct_logger =
+            serde_json::to_string(&StructLoggerStep { step: &first, emit }).unwrap();
+        assert_eq!(
+            struct_logger,
+            format!(
+                r#"{{"pc":7,"op":"SLOAD","gas":1000,"gasCost":100,"depth":1,"stack":["0x1"],"storage":{{"{key}":"{value}"}}}}"#
+            )
+        );
+        assert_eq!(
+            struct_logger,
+            serde_json::to_string(&StructLoggerStep {
+                step: &second,
+                emit
+            })
+            .unwrap()
+        );
+        let eip3155 = serde_json::to_string(&Eip3155Step(&first)).unwrap();
+        assert!(
+            eip3155.contains(&format!(r#""storage":{{"{key}":"{value}"}}"#)),
+            "{eip3155}"
+        );
+        assert_eq!(
+            eip3155,
+            serde_json::to_string(&Eip3155Step(&second)).unwrap()
+        );
+        assert!(
+            !serde_json::to_string(&StructLoggerStep {
+                step: &step(0x60, None),
+                emit
+            })
+            .unwrap()
+            .contains("storage")
+        );
     }
 }

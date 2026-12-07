@@ -150,7 +150,9 @@ pub async fn apply_fork_choice(
         }
 
         // Find blocks that will be part of the new canonical chain.
-        let Some(new_canonical_blocks) = find_link_with_canonical_chain(store, &head).await? else {
+        let Some(new_canonical_blocks) =
+            find_link_with_canonical_chain(store, &head, head_is_canonical).await?
+        else {
             return Err(InvalidForkChoice::UnlinkedHead);
         };
         (head_is_canonical, new_canonical_blocks)
@@ -221,10 +223,19 @@ pub async fn apply_fork_choice(
         ));
     }
 
-    let Some(link_header) = store.get_block_header_by_hash(link_block_hash)? else {
-        // Probably unreachable, but we return this error just in case.
-        error!("Link block not found although it was just retrieved from the DB");
-        return Err(InvalidForkChoice::UnlinkedHead);
+    // The link block is the head itself on the common paths (a head extending the
+    // canonical chain, or an already canonical head), whose header is in hand.
+    let read_link_header;
+    let link_header = if link_block_hash == head_hash {
+        &head
+    } else {
+        let Some(header) = store.get_block_header_by_hash(link_block_hash)? else {
+            // Probably unreachable, but we return this error just in case.
+            error!("Link block not found although it was just retrieved from the DB");
+            return Err(InvalidForkChoice::UnlinkedHead);
+        };
+        read_link_header = header;
+        &read_link_header
     };
 
     // If the state can't be constructed from the DB, the caller starts a sync
@@ -300,7 +311,8 @@ fn check_order(
 
 // Find branch of the blockchain connecting a block with the canonical chain. Returns the
 // number-hash pairs representing all blocks in that brunch. If genesis is reached and the link
-// hasn't been found, an error is returned.
+// hasn't been found, an error is returned. `block_is_canonical` says whether the canonical
+// chain holds the block, which every caller has already read.
 //
 // Return values:
 // - Err(StoreError): a db-related error happened.
@@ -311,12 +323,12 @@ fn check_order(
 async fn find_link_with_canonical_chain(
     store: &Store,
     block_header: &BlockHeader,
+    block_is_canonical: bool,
 ) -> Result<Option<Vec<(BlockNumber, BlockHash)>>, StoreError> {
     let mut block_number = block_header.number;
-    let block_hash = block_header.hash();
     let mut branch = Vec::new();
 
-    if is_canonical(store, block_number, block_hash).await? {
+    if block_is_canonical {
         return Ok(Some(branch));
     }
 
@@ -485,7 +497,7 @@ async fn reorg_apply_deep(
     // Branch is head's non-canonical ancestors, in descending order. The
     // deepest entry's `(number-1)` is the pivot. Head itself is NOT in the
     // branch and must be appended to the replay list below.
-    let new_canonical_blocks = find_link_with_canonical_chain(store, &head)
+    let new_canonical_blocks = find_link_with_canonical_chain(store, &head, head_is_canonical)
         .await?
         .ok_or(InvalidForkChoice::UnlinkedHead)?;
 

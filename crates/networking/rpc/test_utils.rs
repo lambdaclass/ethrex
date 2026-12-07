@@ -10,11 +10,10 @@ use crate::{
     rpc::{
         AUTHRPC_BODY_READ_TIMEOUT, AUTHRPC_BUDGET_WAIT_TIMEOUT, ClientVersion,
         DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, NodeData, RpcApiContext,
-        authrpc_router, handle_http_request, start_api, start_block_executor,
+        authrpc_router, serve_public_body, start_api, start_block_executor,
     },
     utils::RpcNamespace,
 };
-use axum::extract::State;
 use axum_extra::TypedHeader;
 use axum_extra::headers::{Authorization, authorization::Bearer};
 use bytes::Bytes;
@@ -464,6 +463,7 @@ fn context_with(
         ws: None,
         log_query_limits: Default::default(),
         allowed_namespaces: Arc::new(all_namespaces_for_tests()),
+        result_cache: Default::default(),
     };
     TestContext {
         context: Some(context),
@@ -603,10 +603,14 @@ pub async fn spawn_authrpc_server_with_timeouts(
     let stop = CancellationToken::new();
     let stopped = stop.clone();
     let task = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move { stopped.cancelled().await })
-            .await
-            .unwrap()
+        crate::server::serve(
+            listener,
+            router,
+            crate::server::HttpServerConfig::default(),
+            stopped.cancelled_owned(),
+        )
+        .await
+        .unwrap()
     });
     AuthRpcTestServer { addr, stop, task }
 }
@@ -702,10 +706,10 @@ pub async fn read_response(stream: &mut tokio::net::TcpStream) -> (u16, String) 
 /// Drive the public HTTP RPC handler without needing axum extractor types at
 /// the call site.
 pub async fn call_http(context: &RpcApiContext, body: String) -> Value {
-    handle_http_request(State(context.clone()), body)
+    let response = serve_public_body(context, serde_json::from_str(&body))
         .await
-        .expect("handle_http_request should not return a status code error")
-        .0
+        .into_vec();
+    serde_json::from_slice(&response).expect("the public HTTP handler answers with JSON")
 }
 
 // ── eth/72 (EIP-8070) internal-fn shims ─────────────────────────────────────

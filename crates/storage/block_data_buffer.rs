@@ -91,6 +91,11 @@ impl BlockDataBuffer {
         self.unflushed.push_back(hash);
     }
 
+    /// The buffered block with `hash`, shared rather than copied.
+    pub fn get_buffered_block(&self, hash: &BlockHash) -> Option<Arc<BufferedBlock>> {
+        self.by_hash.get(hash).cloned()
+    }
+
     pub fn get_header(&self, hash: &BlockHash) -> Option<BlockHeader> {
         self.by_hash.get(hash).map(|b| b.header.clone())
     }

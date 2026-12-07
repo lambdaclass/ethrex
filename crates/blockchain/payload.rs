@@ -526,8 +526,20 @@ impl Blockchain {
         let cancel_token = CancellationToken::new();
         let cancel_token_clone = cancel_token.clone();
         let payload_build_task = tokio::task::spawn(async move {
+            // The first build runs on the blocking pool like every rebuild, so a
+            // forkchoiceUpdated with payload attributes never holds an async worker
+            // thread for a whole block build.
+            let start = Instant::now();
+            let last_built_seq = self_clone.mempool.tx_seq();
+            let blockchain = self_clone.clone();
+            let first_payload = payload.clone();
+            let res = tokio::task::spawn_blocking(move || blockchain.build_payload(first_payload))
+                .await
+                .map_err(|err| {
+                    ChainError::Custom(format!("Payload-building task panicked: {err}"))
+                })??;
             self_clone
-                .build_payload_loop(payload, cancel_token_clone)
+                .rebuild_payload_until_done(payload, cancel_token_clone, start, last_built_seq, res)
                 .await
         });
         let mut payloads = self.payloads.lock().await;
@@ -552,13 +564,29 @@ impl Blockchain {
         cancel_token: CancellationToken,
     ) -> Result<PayloadBuildResult, ChainError> {
         let start = Instant::now();
-        const SECONDS_PER_SLOT: Duration = Duration::from_secs(12);
-        // Attempt to rebuild the payload as many times within the given timeframe to maximize fee revenue
         // TODO(#4997): start with an empty block
         // Snapshot the mempool sequence *before* the build so any tx that lands
         // during the build is seen as newer than the current `res`.
-        let mut last_built_seq = self.mempool.tx_seq();
-        let mut res = self.build_payload(payload.clone())?;
+        let last_built_seq = self.mempool.tx_seq();
+        let res = self.build_payload(payload.clone())?;
+        self.rebuild_payload_until_done(payload, cancel_token, start, last_built_seq, res)
+            .await
+    }
+
+    /// The part of [`Self::build_payload_loop`] after the first build: rebuilds `payload`
+    /// as new transactions arrive until the slot that began at `start` ends or
+    /// `cancel_token` is cancelled, starting from `res`, the first build, which saw the
+    /// mempool up to `last_built_seq`.
+    async fn rebuild_payload_until_done(
+        self: Arc<Blockchain>,
+        payload: Block,
+        cancel_token: CancellationToken,
+        start: Instant,
+        mut last_built_seq: u64,
+        mut res: PayloadBuildResult,
+    ) -> Result<PayloadBuildResult, ChainError> {
+        const SECONDS_PER_SLOT: Duration = Duration::from_secs(12);
+        // Attempt to rebuild the payload as many times within the given timeframe to maximize fee revenue
         while start.elapsed() < SECONDS_PER_SLOT && !cancel_token.is_cancelled() {
             // Wait for new transactions, cancellation, or slot deadline before rebuilding
             let remaining = SECONDS_PER_SLOT.saturating_sub(start.elapsed());

@@ -12,7 +12,10 @@ use ethrex_common::{
 };
 use ethrex_rpc::engine::fork_choice::{ForkChoiceUpdatedV3, ForkChoiceUpdatedV4};
 use ethrex_rpc::engine::payload::GetPayloadV5Request;
-use ethrex_rpc::rpc::RpcHandler;
+use ethrex_rpc::rpc::{RpcHandler, WebSocketConfig};
+use ethrex_rpc::subscription_manager::{
+    SUBSCRIBER_CHANNEL_CAPACITY, SubscriptionManager, SubscriptionManagerProtocol,
+};
 use ethrex_rpc::test_utils::default_context_with_storage;
 use ethrex_rpc::types::fork_choice::PayloadAttributesV4;
 use ethrex_rpc::types::payload::ExecutionPayloadResponse;
@@ -187,6 +190,89 @@ async fn test_fcu_v3_finalized_ancestor_returns_valid_with_null_payload_id() {
         "payloadId must be null when head is a finalized ancestor; got {:?}",
         response["payloadId"]
     );
+}
+
+/// `engine_forkchoiceUpdatedV3` with `head`, `safe` and `finalized`, and no payload
+/// attributes.
+fn fcu_v3_request(head: H256, safe: H256, finalized: H256) -> RpcRequest {
+    serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "engine_forkchoiceUpdatedV3",
+        "params": [
+            {
+                "headBlockHash": format!("{head:#x}"),
+                "safeBlockHash": format!("{safe:#x}"),
+                "finalizedBlockHash": format!("{finalized:#x}"),
+            },
+            null,
+        ],
+    }))
+    .expect("valid FCU request")
+}
+
+/// A forkchoice update SHALL notify `newHeads` subscribers of the head it makes canonical
+/// once: an update that advances the chain and a reorg to a sibling at the same height
+/// are notified, and an update that keeps the head, whether it moves only the safe and
+/// finalized blocks or repeats the last update, is not.
+#[tokio::test]
+async fn forkchoice_updates_notify_each_new_head_once() {
+    let store = test_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let blockchain = Blockchain::default_with_store(store.clone());
+    let block_1 = new_block(&store, &genesis_header).await;
+    blockchain.add_block(block_1.clone()).unwrap();
+    let block_2 = new_block(&store, &block_1.header).await;
+    blockchain.add_block(block_2.clone()).unwrap();
+    let sibling_2 = new_block(&store, &block_1.header).await;
+    blockchain.add_block(sibling_2.clone()).unwrap();
+    assert_ne!(block_2.hash(), sibling_2.hash());
+
+    let mut context = default_context_with_storage(store.clone()).await;
+    let manager = SubscriptionManager::spawn(store.clone());
+    context.ws = Some(WebSocketConfig {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        subscription_manager: manager.clone(),
+    });
+    let (heads_tx, mut heads_rx) = tokio::sync::mpsc::channel(SUBSCRIBER_CHANNEL_CAPACITY);
+    manager.subscribe(heads_tx).await.unwrap().unwrap();
+
+    // Runs a forkchoice update, then a request round trip to the manager, after which it
+    // has handled any head the update sent it. Returns the heads notified, by hash.
+    let mut update = async |head: H256, safe: H256, finalized: H256| -> Vec<String> {
+        let response =
+            ForkChoiceUpdatedV3::call(&fcu_v3_request(head, safe, finalized), context.clone())
+                .await
+                .expect("FCU V3 call should succeed");
+        assert_eq!(response["payloadStatus"]["status"], "VALID", "{response}");
+        manager.pending_transaction_subscribers().await.unwrap();
+        let mut notified = Vec::new();
+        while let Ok(notification) = heads_rx.try_recv() {
+            let notification: serde_json::Value = serde_json::from_str(&notification).unwrap();
+            notified.push(
+                notification["params"]["result"]["hash"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        notified
+    };
+    let hash = |block: &Block| format!("{:#x}", block.hash());
+    let (zero, hash_1) = (H256::zero(), block_1.hash());
+
+    assert_eq!(update(hash_1, zero, zero).await, [hash(&block_1)]);
+    assert!(update(hash_1, hash_1, hash_1).await.is_empty());
+    assert!(update(hash_1, hash_1, hash_1).await.is_empty());
+    assert_eq!(
+        update(block_2.hash(), hash_1, hash_1).await,
+        [hash(&block_2)]
+    );
+    assert_eq!(
+        update(sibling_2.hash(), hash_1, hash_1).await,
+        [hash(&sibling_2)]
+    );
+    assert!(update(sibling_2.hash(), hash_1, hash_1).await.is_empty());
 }
 
 // execution-apis#796: PayloadAttributesV4 carries a required CL-supplied
