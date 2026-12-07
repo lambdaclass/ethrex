@@ -78,7 +78,7 @@
 
 use ethrex_common::{
     H256,
-    seeded_hash::{SeededHashMap, SeededState},
+    seeded_hash::{SeededHashMap, SeededHashSet, SeededState},
     types::BlockNumber,
 };
 use fastbloom::AtomicBloomFilter;
@@ -117,6 +117,11 @@ struct TrieLayer {
     block_number: BlockNumber,
     /// Hash of the block whose post-state this layer represents.
     block_hash: H256,
+    /// Sorted, deduplicated hashed account addresses whose storage trie was wiped in this
+    /// layer (`removed || removed_storage`). Acts as a barrier stopping flat-KV storage
+    /// lookups from seeing pre-wipe rows in older layers or on disk, and directs
+    /// `commit_to_disk` to remove those stale `STORAGE_FLATKEYVALUE` rows (with journaling).
+    wiped_storages: Vec<H256>,
 }
 
 /// The layers a lookup from one state root visits, newest to oldest: the layer at that root,
@@ -593,6 +598,10 @@ pub struct TrieLayerCache {
     /// FIFO insertion order for `validated_blocks`, used to evict only the oldest entries
     /// instead of clearing the entire cache at rollover.
     validated_blocks_order: std::collections::VecDeque<H256>,
+    /// Hashed account addresses whose storage trie was wiped in any currently resident layer.
+    /// Empty in steady state on post-Cancun chains; even when non-empty, unrelated accounts
+    /// take the O(1) fast path without walking the layer chain.
+    wiped_accounts: SeededHashSet<H256>,
 }
 
 impl fmt::Debug for TrieLayerCache {
@@ -629,6 +638,7 @@ impl TrieLayerCache {
             safe_commit_root,
             validated_blocks: Default::default(),
             validated_blocks_order: Default::default(),
+            wiped_accounts: SeededHashSet::default(),
         }
     }
 
@@ -975,8 +985,39 @@ impl TrieLayerCache {
     /// In regular sync each call adds one block's trie diffs. In full sync (batch mode), each
     /// call adds diffs for an entire batch of ~1024 blocks.
     ///
+    /// Storage-slot lookup that respects per-layer storage-wipe barriers.
+    ///
+    /// When `account_hash` was not wiped by any resident layer (checked in O(1) via
+    /// `wiped_accounts`), delegates directly to [`Self::get_with`]. Only for an account whose
+    /// storage was wiped in a resident layer does it walk the layer chain newest-to-oldest: a
+    /// slot write in a layer wins, while encountering a layer that wiped `account_hash` returns
+    /// `Some(f(&[]))` (absent/zero) and stops before any older layer or on-disk stale row.
+    pub fn get_storage_slot_with<R>(
+        &self,
+        state_root: H256,
+        account_hash: H256,
+        leaf_key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        if self.wiped_accounts.is_empty() || !self.wiped_accounts.contains(&account_hash) {
+            return self.get_with(state_root, leaf_key, f);
+        }
+        let entry = self.layers.get(&state_root)?;
+        let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
+        for layer in chain.layers.iter() {
+            if let Some(value) = layer.nodes.get(leaf_key) {
+                return Some(f(value));
+            }
+            if layer.wiped_storages.binary_search(&account_hash).is_ok() {
+                return Some(f(&[]));
+            }
+        }
+        None
+    }
+
     /// No-ops if `parent == state_root` (empty block with no state change), or if `state_root`
     /// is already present (duplicate insertion guard).
+    #[cfg(test)]
     pub fn put_batch(
         &mut self,
         parent: H256,
@@ -985,8 +1026,30 @@ impl TrieLayerCache {
         block_hash: H256,
         key_values: Vec<(Nibbles, Vec<u8>)>,
     ) {
+        self.put_batch_with_wipes(
+            parent,
+            state_root,
+            block_number,
+            block_hash,
+            key_values,
+            Vec::new(),
+        );
+    }
+
+    /// Like [`Self::put_batch`], also recording hashed account addresses whose storage trie was
+    /// wiped in this layer so flat-KV readers observe an immediate wipe barrier and disk commits
+    /// delete stale `STORAGE_FLATKEYVALUE` rows.
+    pub fn put_batch_with_wipes(
+        &mut self,
+        parent: H256,
+        state_root: H256,
+        block_number: BlockNumber,
+        block_hash: H256,
+        key_values: Vec<(Nibbles, Vec<u8>)>,
+        mut wiped_storages: Vec<H256>,
+    ) {
         self.record_validated_block(block_hash, state_root);
-        if parent == state_root && key_values.is_empty() {
+        if parent == state_root && key_values.is_empty() && wiped_storages.is_empty() {
             return;
         } else if parent == state_root {
             // L1 always changes the state root (system contracts run even on empty blocks), so
@@ -1012,12 +1075,19 @@ impl TrieLayerCache {
             .map(|(path, value)| (path.into_vec(), value))
             .collect();
 
+        wiped_storages.sort_unstable();
+        wiped_storages.dedup();
+        if !wiped_storages.is_empty() {
+            self.wiped_accounts.extend(wiped_storages.iter().copied());
+        }
+
         let entry = TrieLayer {
             nodes,
             parent,
             id,
             block_number,
             block_hash,
+            wiped_storages,
         };
         // The new layer can be the missing parent of a layer inserted before it.
         self.clear_chains();
@@ -1118,6 +1188,15 @@ impl TrieLayerCache {
             }
             keep
         });
+        if !self.wiped_accounts.is_empty() {
+            self.wiped_accounts.clear();
+            for entry in self.layers.values() {
+                if !entry.layer.wiped_storages.is_empty() {
+                    self.wiped_accounts
+                        .extend(entry.layer.wiped_storages.iter().copied());
+                }
+            }
+        }
         // Snapshots taken before this commit, including the one still published while this
         // clone writes to disk, keep the removed layers: retiring them makes their lookups
         // probe those layers directly once the index no longer names them.
@@ -1137,6 +1216,7 @@ impl TrieLayerCache {
                 block_hash: layer.block_hash,
                 parent_state_root: layer.parent,
                 nodes: layer.nodes.into_iter().collect(),
+                wiped_storages: layer.wiped_storages,
             })
             .collect();
         Some(committed)
@@ -1158,6 +1238,8 @@ pub struct CommittedLayer {
     pub parent_state_root: H256,
     /// Merged trie node updates in oldest-first order, ready for a sequential disk write.
     pub nodes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Hashed account addresses whose storage trie was wiped in this layer.
+    pub wiped_storages: Vec<H256>,
 }
 
 /// [`TrieDB`] adapter that checks in-memory diff-layers ([`TrieLayerCache`]) first,
@@ -1179,6 +1261,8 @@ pub struct TrieWrapper {
     prefix_nibbles: Option<Nibbles>,
     /// Pre-computed `inner.overlay_serves(state_root)` for this fixed snapshot and root.
     overlay_serves: bool,
+    /// Hashed account address when this wrapper serves a storage trie.
+    prefix_account: Option<H256>,
 }
 
 impl TrieWrapper {
@@ -1198,6 +1282,7 @@ impl TrieWrapper {
             db,
             prefix_nibbles,
             overlay_serves,
+            prefix_account: prefix,
         }
     }
 }
@@ -1314,7 +1399,18 @@ impl TrieDB for TrieWrapper {
             // side-chain write at this key supersedes the pivot value the overlay holds.
             // An overlay hit pre-empts disk because disk still reflects the OLD chain's
             // edge `D`, not the pivot.
-            if let Some(value) = self.inner.get(self.state_root, prefixed) {
+            if let Some(account_hash) = self.prefix_account
+                && prefixed.len() == 131
+            {
+                if let Some(value) =
+                    self.inner
+                        .get_storage_slot_with(self.state_root, account_hash, prefixed, |v| {
+                            v.to_vec()
+                        })
+                {
+                    return Some(Some(value));
+                }
+            } else if let Some(value) = self.inner.get(self.state_root, prefixed) {
                 return Some(Some(value));
             }
             // Overlay gate: the overlay reconstructs the pivot's state and the new-chain
@@ -3528,6 +3624,7 @@ mod seeded_map_tests {
             id: 0,
             block_number: 0,
             block_hash: H256::zero(),
+            wiped_storages: Vec::new(),
         };
         assert_seeded(layer.nodes.hasher());
 

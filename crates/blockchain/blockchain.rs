@@ -56,6 +56,7 @@ pub mod simulate;
 pub mod stateless;
 pub mod tracing;
 pub mod vm;
+pub mod warm_start;
 
 use ::tracing::{info, instrument, warn};
 // Every `debug!` call site lives in the rayon warmer path, so the import is
@@ -1103,6 +1104,10 @@ pub struct Blockchain {
     /// (`remove_stale_txs` + EIP-8141 frame-tx revalidation), keeping full-pool scans off
     /// the synchronous `engine_forkchoiceUpdated` response path.
     fcu_maintenance: FcuPoolMaintenance,
+    /// Shared foreground-activity and shutdown coordinator for keys-only warm-start.
+    foreground: Arc<warm_start::ForegroundCoordinator>,
+    /// Single-shot handle to the dedicated keys-only warm-start OS worker thread.
+    warm_start: OnceLock<warm_start::WarmStartHandle>,
 }
 
 /// Compile-time flag indicating whether block/payload Prometheus telemetry is enabled.
@@ -2806,6 +2811,8 @@ impl Blockchain {
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
+            foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
+            warm_start: OnceLock::new(),
         }
     }
 
@@ -2839,6 +2846,8 @@ impl Blockchain {
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
+            foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
+            warm_start: OnceLock::new(),
         }
     }
 
@@ -2893,6 +2902,8 @@ impl Blockchain {
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
+            foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
+            warm_start: OnceLock::new(),
         }
     }
 
@@ -2917,10 +2928,180 @@ impl Blockchain {
 
     /// Whether blocks run with the flat state cache: it has a budget, and the store's flat
     /// key-value table is complete or the cache does not wait for it.
-    fn flat_state_active(&self) -> bool {
+    pub(crate) fn flat_state_active(&self) -> bool {
         self.flat_state.is_enabled()
             && (!self.flat_state.needs_complete_flat_key_values()
                 || self.storage.flat_key_values_complete())
+    }
+
+    /// Marks foreground execution/RPC/payload-building activity and immediately cancels any
+    /// running warm-start slice. Held via RAII [`warm_start::ForegroundGuard`] (wait-free drop).
+    pub fn enter_foreground_activity(&self) -> warm_start::ForegroundGuard {
+        let wake = self
+            .warm_start
+            .get()
+            .map(warm_start::WarmStartHandle::worker_thread);
+        self.foreground.enter(wake)
+    }
+
+    /// Returns `true` while any foreground execution, Engine API request, payload build,
+    /// reorg, state sync, or shutdown is active.
+    pub fn is_foreground_busy(&self) -> bool {
+        self.foreground.is_active()
+            || self.is_reorg_in_progress()
+            || self.state_sync_needs_trie_nodes()
+    }
+
+    pub(crate) fn try_arm_warm_slice(&self) -> Option<Arc<AtomicBool>> {
+        self.foreground
+            .try_arm_warm_slice(self.is_reorg_in_progress() || self.state_sync_needs_trie_nodes())
+    }
+
+    pub(crate) fn foreground_coordinator(&self) -> Arc<warm_start::ForegroundCoordinator> {
+        Arc::clone(&self.foreground)
+    }
+
+    /// Returns `true` if the dedicated warm-start worker was configured and spawned.
+    pub fn has_warm_start_worker(&self) -> bool {
+        self.warm_start.get().is_some()
+    }
+
+    /// Configures keys-only warm-start persistence for `datadir` (single-shot).
+    ///
+    /// Performs **zero file I/O** on the calling thread so Auth-RPC readiness can never be
+    /// delayed by checkpoint files or stalled storage. Initializes an empty [`FlatStateCache`]
+    /// tip to the verified canonical head (pure in-memory) and spawns a parked OS worker thread
+    /// that loads the checkpoint only after [`Self::notify_rpc_ready`] is called.
+    pub fn configure_warm_start(self: &Arc<Self>, datadir: std::path::PathBuf) {
+        if !self.flat_state.is_enabled() || self.warm_start.get().is_some() {
+            return;
+        }
+        let chain_config = self.storage.get_chain_config();
+        let (head_version, head_header) = {
+            let (ver, snap) = self.storage.canonical_head_snapshot();
+            if ver > 0 {
+                (ver, snap)
+            } else {
+                let Ok(head_num) = self.storage.get_latest_block_number() else {
+                    return;
+                };
+                let Ok(Some(hdr)) = self.storage.get_block_header(head_num) else {
+                    return;
+                };
+                (0, hdr)
+            }
+        };
+
+        // If `regenerate_head_state` replayed 0 blocks, adopt the verified durable head
+        // synchronously (pure in-memory) so background refill only ever uses `try_view_at`
+        // without moving the tip.
+        let head_fork = chain_config.fork(head_header.timestamp);
+        let _ = self
+            .flat_state
+            .init_tip_if_empty(head_header.hash(), head_fork);
+
+        match warm_start::WarmStartHandle::spawn(self, datadir, head_version, head_header) {
+            Ok(handle) => {
+                // Single-shot installation; if a concurrent caller raced, dropping `handle`
+                // signals its worker to exit cleanly.
+                let worker_thread = handle.worker_thread();
+                if self.warm_start.set(handle).is_ok() {
+                    self.flat_state.set_tip_wake(worker_thread);
+                }
+            }
+            Err(err) => {
+                warn!("{err}; continuing without keys-only warm-start");
+            }
+        }
+    }
+
+    /// Signals that Auth-RPC listeners are bound and actively serving, allowing the dedicated
+    /// warm-start worker to load any checkpoint and begin cancellable idle-slot warming.
+    pub fn notify_rpc_ready(&self) {
+        if let Some(handle) = self.warm_start.get() {
+            handle.notify_rpc_ready();
+        }
+    }
+
+    /// Notifies the warm-start worker of a monotonically versioned canonical head snapshot
+    /// (from `engine_forkchoiceUpdated` or sync completion), discarding out-of-order updates
+    /// and driving idle-slot refill resumption and periodic checkpointing.
+    pub fn notify_canonical_head_advanced(&self, version: u64, head: BlockHeader) {
+        if let Some(handle) = self.warm_start.get() {
+            handle.notify_canonical_head(version, head);
+        }
+    }
+
+    /// Permanently closes warm-start admission and cancels any in-flight refill or periodic
+    /// checkpointing. Call at the beginning of graceful shutdown before draining Auth-RPC and
+    /// flushing the database.
+    pub fn begin_warm_start_shutdown(&self) {
+        self.foreground.begin_shutdown();
+        if let Some(handle) = self.warm_start.get() {
+            handle.notify_shutdown();
+        }
+    }
+
+    /// Waits up to `timeout` for any in-flight warm-start database read to finish and release
+    /// its [`Store`] reference before calling `store.shutdown()`.
+    pub async fn drain_warm_start_db_reads(&self, timeout: std::time::Duration) {
+        if let Some(handle) = self.warm_start.get() {
+            handle.wait_for_db_reads_idle(timeout).await;
+        }
+    }
+
+    /// Requests one final crash-durable keys-only checkpoint from the single-publisher
+    /// warm-start OS thread with a hard absolute `deadline` and atomic commit-state handoff.
+    ///
+    /// Reserves a commit margin INSIDE `deadline` so `renameat` + dir `fsync` is never started
+    /// right at expiry and the caller NEVER waits past `deadline`.
+    ///
+    /// Intended to be called *after* `store.shutdown().await` succeeds so optional checkpoint
+    /// I/O never delays database durability, and because it runs on the independent OS worker
+    /// thread it cannot block Tokio runtime teardown if the filesystem stalls past `deadline`.
+    pub async fn checkpoint_warm_start_keys_until(&self, deadline: std::time::Instant) -> bool {
+        let Some(handle) = self.warm_start.get() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        const SHUTDOWN_COMMIT_MARGIN: std::time::Duration = std::time::Duration::from_millis(250);
+        let commit_cutoff = deadline
+            .checked_sub(SHUTDOWN_COMMIT_MARGIN)
+            .filter(|&c| c > now)
+            .unwrap_or(deadline);
+        let commit_state = Arc::new(warm_start::ShutdownCommitState::new());
+        let Some(mut rx) =
+            handle.request_shutdown_checkpoint(commit_cutoff, Arc::clone(&commit_state))
+        else {
+            return false;
+        };
+        let tokio_cutoff = tokio::time::Instant::from_std(commit_cutoff);
+        match tokio::time::timeout_at(tokio_cutoff, &mut rx).await {
+            Ok(Ok(wrote)) => wrote,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                if commit_state.try_cancel() {
+                    // Cancelled cleanly BEFORE `renameat`: worker will delete temp file and
+                    // will NEVER replace the existing checkpoint after we return.
+                    warn!(
+                        "Timed out waiting for optional shutdown warm-start checkpoint; cancelled before rename"
+                    );
+                    false
+                } else {
+                    // Worker already entered atomic `renameat` + dir `fsync` before `commit_cutoff`;
+                    // wait strictly up to the remaining advertised `deadline` (never past it).
+                    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+                    tokio::time::timeout_at(tokio_deadline, rx)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(false)
+                }
+            }
+        }
     }
 
     /// The flat state view `block` executes with, moving the cache to the block's parent if
@@ -4133,6 +4314,7 @@ impl Blockchain {
                 };
             let mut hashed_address_cache: SeededHashMap<Address, H256> = Default::default();
             let mut has_storage: FxHashSet<H256> = Default::default();
+            let mut wiped_storages: FxHashSet<H256> = Default::default();
 
             let mut accumulator: Option<SeededHashMap<Address, AccountUpdate>> =
                 collect_witness.then(SeededHashMap::default);
@@ -4233,6 +4415,9 @@ impl Blockchain {
                                 }
                             };
 
+                        if update.removed || update.removed_storage {
+                            wiped_storages.insert(hashed_address);
+                        }
                         let bucket = hashed_address.as_fixed_bytes()[0] >> 4;
                         if update.removed {
                             has_storage.insert(hashed_address);
@@ -4363,7 +4548,9 @@ impl Blockchain {
                             update.info.as_ref(),
                             update.code,
                         );
-
+                        if update.removed || update.removed_storage {
+                            wiped_storages.insert(hashed_address);
+                        }
                         let bucket = hashed_address.as_fixed_bytes()[0] >> 4;
                         if update.removed {
                             has_storage.insert(hashed_address);
@@ -4571,6 +4758,7 @@ impl Blockchain {
                     state_trie_hash,
                     state_updates,
                     storage_updates,
+                    wiped_storages: wiped_storages.into_iter().collect(),
                     code_updates,
                 },
                 accumulated_updates,
@@ -5032,6 +5220,7 @@ impl Blockchain {
                 state_trie_hash,
                 state_updates,
                 storage_updates,
+                wiped_storages: Vec::new(),
                 code_updates,
             },
             reported_storage_roots,
@@ -5731,6 +5920,7 @@ impl Blockchain {
         let update_batch = UpdateBatch {
             account_updates: account_updates_list.state_updates,
             storage_updates: account_updates_list.storage_updates,
+            wiped_storages: account_updates_list.wiped_storages,
             receipts: vec![(block.hash(), execution_result.receipts)],
             blocks: vec![block],
             code_updates: account_updates_list.code_updates,
@@ -5985,6 +6175,7 @@ impl Blockchain {
         Result<Option<ExecutionWitness>, ChainError>,
         Option<DeferredBlockLogs>,
     ) {
+        let _fg_guard = self.enter_foreground_activity();
         telemetry.is_payload = true;
         let (_, witness, result, deferred_logs) = match self.add_block_pipeline_inner(
             block,
@@ -12756,6 +12947,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: seed_batch.state_updates,
                     storage_updates: seed_batch.storage_updates,
+                    wiped_storages: seed_batch.wiped_storages,
                     blocks: vec![parent_block],
                     receipts: vec![],
                     code_updates: seed_batch.code_updates,
@@ -12783,6 +12975,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: vec![],
                     storage_updates: vec![],
+                    wiped_storages: vec![],
                     blocks: vec![Block::new(seed_flush_header.clone(), Default::default())],
                     receipts: vec![],
                     code_updates: vec![],
@@ -13227,6 +13420,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: streamed.state_updates,
                     storage_updates: streamed.storage_updates,
+                    wiped_storages: streamed.wiped_storages,
                     blocks: vec![post_block],
                     receipts: vec![],
                     code_updates: streamed.code_updates,
@@ -13252,6 +13446,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: vec![],
                     storage_updates: vec![],
+                    wiped_storages: vec![],
                     blocks: vec![flush_block],
                     receipts: vec![],
                     code_updates: vec![],
@@ -13561,6 +13756,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: seed_batch.state_updates,
                     storage_updates: seed_batch.storage_updates,
+                    wiped_storages: seed_batch.wiped_storages,
                     blocks: vec![parent_block],
                     receipts: vec![],
                     code_updates: seed_batch.code_updates,
@@ -14688,6 +14884,7 @@ mod tests {
                     UpdateBatch {
                         account_updates: b1_batch.state_updates,
                         storage_updates: b1_batch.storage_updates,
+                        wiped_storages: b1_batch.wiped_storages,
                         blocks: vec![Block::new(b1_header.clone(), Default::default())],
                         receipts: vec![],
                         code_updates: b1_batch.code_updates,
@@ -14707,6 +14904,7 @@ mod tests {
                     UpdateBatch {
                         account_updates: vec![],
                         storage_updates: vec![],
+                        wiped_storages: vec![],
                         blocks: vec![Block::new(flush_hdr, Default::default())],
                         receipts: vec![],
                         code_updates: vec![],
@@ -15034,6 +15232,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: b1_batch.state_updates,
                     storage_updates: b1_batch.storage_updates,
+                    wiped_storages: b1_batch.wiped_storages,
                     blocks: vec![Block::new(b1_header.clone(), Default::default())],
                     receipts: vec![],
                     code_updates: b1_batch.code_updates,
@@ -15349,6 +15548,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: b2_seed_batch.state_updates,
                     storage_updates: b2_seed_batch.storage_updates,
+                    wiped_storages: b2_seed_batch.wiped_storages,
                     blocks: vec![Block::new(b2_seed_hdr.clone(), Default::default())],
                     receipts: vec![],
                     code_updates: b2_seed_batch.code_updates,
@@ -16373,6 +16573,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: b1_batch.state_updates,
                     storage_updates: b1_batch.storage_updates,
+                    wiped_storages: b1_batch.wiped_storages,
                     blocks: vec![Block::new(b1_header.clone(), Default::default())],
                     receipts: vec![],
                     code_updates: b1_batch.code_updates,
@@ -16622,6 +16823,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: b1_batch.state_updates,
                     storage_updates: b1_batch.storage_updates,
+                    wiped_storages: b1_batch.wiped_storages,
                     blocks: vec![Block::new(parent_header.clone(), Default::default())],
                     receipts: vec![],
                     code_updates: b1_batch.code_updates,
@@ -16687,6 +16889,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: sibling_batch.state_updates,
                     storage_updates: sibling_batch.storage_updates,
+                    wiped_storages: sibling_batch.wiped_storages,
                     blocks: vec![Block::new(other_header.clone(), Default::default())],
                     receipts: vec![],
                     code_updates: sibling_batch.code_updates,
@@ -16985,6 +17188,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: seed_batch.state_updates,
                     storage_updates: seed_batch.storage_updates,
+                    wiped_storages: seed_batch.wiped_storages,
                     blocks: vec![parent_block],
                     receipts: vec![],
                     code_updates: seed_batch.code_updates,
@@ -17223,6 +17427,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: seeded.state_updates,
                     storage_updates: seeded.storage_updates,
+                    wiped_storages: seeded.wiped_storages,
                     blocks: vec![Block::new(seeded_header.clone(), Default::default())],
                     receipts: vec![],
                     code_updates: seeded.code_updates,
@@ -17247,6 +17452,7 @@ mod tests {
                 UpdateBatch {
                     account_updates: vec![],
                     storage_updates: vec![],
+                    wiped_storages: vec![],
                     blocks: vec![Block::new(seeded_flush, Default::default())],
                     receipts: vec![],
                     code_updates: vec![],

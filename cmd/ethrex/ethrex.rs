@@ -4,6 +4,7 @@ use ethrex::{
     initializers::{init_l1, init_tracing},
     utils::{NodeConfigFile, get_client_version, is_memory_datadir, store_node_config_file},
 };
+use ethrex_blockchain::Blockchain;
 use ethrex_p2p::{peer_table::PeerTable, types::SharedLocalNode};
 use ethrex_storage::Store;
 use serde::Deserialize;
@@ -66,8 +67,12 @@ async fn server_shutdown(
     peer_table: PeerTable,
     shared_local_node: SharedLocalNode,
     store: &Store,
+    blockchain: &Blockchain,
 ) {
     info!("Server shut down started...");
+    let shutdown_started = std::time::Instant::now();
+    // Close warm-start admission and cancel any in-flight refill or periodic checkpoint first.
+    blockchain.begin_warm_start_shutdown();
     // Stop feeding new blocks before draining, so the persist queue can't grow.
     cancel_token.cancel();
     // Wait for Auth-RPC (bounded connection drain, handler cancellation, detached
@@ -88,9 +93,31 @@ async fn server_shutdown(
     // buffered block-data tail and leaves the DB needing WAL recovery on next
     // start. In-memory trie diff-layers are intentionally left uncommitted and
     // re-executed on the next start (see `Store::shutdown`).
+    // Drain any in-flight warm-start DB read so it releases its `Store` handle before DB flush.
+    blockchain
+        .drain_warm_start_db_reads(Duration::from_millis(500))
+        .await;
     info!("Flushing database to disk...");
-    if let Err(err) = store.shutdown().await {
-        error!("Failed to flush database on shutdown: {err}");
+    let store_shutdown_ok = match store.shutdown().await {
+        Ok(()) => true,
+        Err(err) => {
+            error!("Failed to flush database on shutdown: {err}");
+            false
+        }
+    };
+    // Best-effort keys-only warm-start checkpoint *after* database durability succeeds,
+    // strictly bounded by the remaining shutdown grace budget (capped at 2s) and coordinated
+    // via an atomic commit-state handoff so a timed-out write never renames after exit.
+    if store_shutdown_ok && !is_memory_datadir(datadir) {
+        let total_grace = ethrex_rpc::AUTHRPC_MAX_SHUTDOWN_TIMEOUT + Duration::from_secs(5);
+        let remaining = total_grace
+            .saturating_sub(shutdown_started.elapsed())
+            .min(Duration::from_secs(2));
+        if remaining >= Duration::from_millis(50) {
+            let _ = blockchain
+                .checkpoint_warm_start_keys_until(std::time::Instant::now() + remaining)
+                .await;
+        }
     }
     if !is_memory_datadir(datadir) {
         let node_config_path = datadir.join("node_config.json");
@@ -316,7 +343,7 @@ async fn async_main(
     );
     tokio::spawn(periodically_check_version_update());
 
-    let (datadir, cancel_token, authrpc_done, peer_table, shared_local_node, store) =
+    let (datadir, cancel_token, authrpc_done, peer_table, shared_local_node, store, blockchain) =
         init_l1(opts, Some(log_filter_handler)).await?;
 
     let mut signal_terminate = signal(SignalKind::terminate())?;
@@ -325,14 +352,14 @@ async fn async_main(
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain).await;
         }
         _ = signal_terminate.recv() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain).await;
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
         _ = cancel_token.cancelled() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain).await;
         }
     }
 

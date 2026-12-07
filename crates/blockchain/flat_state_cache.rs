@@ -111,6 +111,102 @@ const COUNT_MASK: u8 = 0x03;
 /// [`AccountEntry::flags`] bit of an account that does not exist at the cached state.
 const ACCOUNT_ABSENT: u32 = 1;
 
+/// Result of [`FlatStateCache::try_view_at`], distinguishing transient control-lock or queue
+/// contention from tip mismatch or a disabled cache so callers wait on the right signal.
+#[derive(Debug)]
+pub enum TryViewOutcome {
+    Attached {
+        view: Arc<FlatStateView>,
+        generation: u64,
+        slot_generation: u64,
+    },
+    /// Control lock is held or block changes are still queued; caller may back off briefly.
+    ContendedOrQueued,
+    /// Cache tip does not match `(parent_hash, fork)`; caller should wait for a head change.
+    TipMismatch,
+    /// Cache is disabled.
+    Disabled,
+}
+
+/// Outcome of a speculative warm-start fill into [`FlatStateView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmFillOutcome {
+    /// Entry was inserted into the cache slab for the current epoch.
+    Inserted,
+    /// Entry was already present at the current epoch (and wipe generation for slots).
+    AlreadyPresent,
+    /// Target shard was already at capacity; skipped without running an eviction sweep.
+    ShardFull,
+    /// Target shard or wipe-map lock was contended by foreground work; skipped without blocking.
+    Contended,
+    /// Cancelled by foreground activity right before admission.
+    Cancelled,
+    /// Cache was disabled, view did not permit fills, or epoch changed before insertion.
+    Stale,
+}
+
+/// Bounded keys-only sample exported from [`FlatStateCache::sample_hot_keys`] for restart
+/// warm-start persistence. Contains strictly addresses and storage-slot keys — never state
+/// values, balances, nonces, roots, or bytecode.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SampledHotKeys {
+    /// Distinct account addresses ordered hottest-first (SIEVE count 3 -> 2 -> 1 -> 0).
+    pub accounts: Vec<Address>,
+    /// Number of leading entries in `accounts` belonging to the hot core (SIEVE count >= 2
+    /// or owners of SIEVE >= 2 slots).
+    pub hot_account_count: usize,
+    /// Storage slots as `(account_idx, slot)` ordered hottest-first, where every
+    /// `account_idx` is a valid index into `accounts`.
+    pub slots: Vec<(u32, H256)>,
+    /// Number of leading entries in `slots` belonging to the hot core (SIEVE count >= 2).
+    pub hot_slot_count: usize,
+}
+
+/// Result of [`FlatStateCache::sample_hot_keys_bounded`], carrying shard sampling coverage so
+/// callers never overwrite a healthy checkpoint with an incomplete or aborted sample.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SampledHotKeysOutcome {
+    pub keys: SampledHotKeys,
+    pub account_shards_sampled: usize,
+    pub slot_shards_sampled: usize,
+    pub account_shards_truncated: usize,
+    pub slot_shards_truncated: usize,
+    pub total_shards: usize,
+    pub wipe_map_sampled: bool,
+    /// Observed length of `FlatStateCache::wipes` during this sample so callers can size
+    /// future off-lock preallocation buffers without allocating under the wipe read lock.
+    pub wipe_map_len: usize,
+    pub aborted: bool,
+}
+
+impl SampledHotKeysOutcome {
+    /// Returns `true` iff sampling finished without foreground abort, read the wipe map cleanly,
+    /// and fully sampled at least 75% of shards for each requested table without lock-time or
+    /// inspection-cap truncation.
+    pub fn is_complete(&self, sampled_accounts: bool, sampled_slots: bool) -> bool {
+        if self.aborted || !self.wipe_map_sampled || self.total_shards == 0 {
+            return false;
+        }
+        let min_shards = self.total_shards.saturating_mul(3).div_ceil(4);
+        (!sampled_accounts || self.account_shards_sampled >= min_shards)
+            && (!sampled_slots || self.slot_shards_sampled >= min_shards)
+    }
+
+    pub fn had_contention_or_truncation(
+        &self,
+        sampled_accounts: bool,
+        sampled_slots: bool,
+    ) -> bool {
+        self.aborted
+            || !self.wipe_map_sampled
+            || (sampled_accounts
+                && (self.account_shards_sampled < self.total_shards
+                    || self.account_shards_truncated > 0))
+            || (sampled_slots
+                && (self.slot_shards_sampled < self.total_shards || self.slot_shards_truncated > 0))
+    }
+}
+
 /// What a block changed, applied to the cache once the block is validated and stored.
 #[derive(Debug)]
 pub struct BlockStateChanges {
@@ -564,17 +660,146 @@ impl<E: Keyed> Slab<E> {
         self.insert_new(probe, entry, max_entries, rehash);
     }
 
-    /// Stores `entry` unless its key is already held.
+    /// Stores `entry` unless its key is already held. Returns `true` iff a new entry was inserted.
     fn insert_if_absent(
         &mut self,
         probe: u64,
         entry: E,
         max_entries: usize,
         rehash: &impl Fn(&E) -> u64,
-    ) {
+    ) -> bool {
         if self.position(probe, entry.key()).is_none() {
             self.insert_new(probe, entry, max_entries, rehash);
+            true
+        } else {
+            false
         }
+    }
+
+    /// Allocates an empty slab with pre-reserved backing vectors and hash table so speculative
+    /// warm-start can install it into an empty shard in O(1) without allocating or rehashing
+    /// under the shard write lock.
+    fn with_preallocated_capacity(target: usize) -> Self {
+        let wanted_table = target.saturating_mul(2).saturating_add(2);
+        Self {
+            table: HashTable::with_capacity(wanted_table),
+            entries: Vec::with_capacity(target),
+            meta: Vec::with_capacity(target),
+            hand: 0,
+            live: 0,
+        }
+    }
+
+    /// Moves all live entries from `self` into a preallocated `fresh` slab with ZERO allocation
+    /// under the shard write lock, preserving exact SIEVE counts, and returns the old backing
+    /// buffers so the caller drops/frees them strictly outside the lock.
+    fn migrate_into_preallocated(
+        &mut self,
+        mut fresh: Self,
+        rehash: &impl Fn(&E) -> u64,
+    ) -> Option<(Vec<E>, Vec<AtomicU8>, HashTable<u32>)> {
+        if self.live >= fresh.entries.capacity()
+            || self.live >= fresh.meta.capacity()
+            || self.live >= fresh.table.capacity()
+        {
+            return None;
+        }
+        let old_entries = std::mem::take(&mut self.entries);
+        let old_meta = std::mem::take(&mut self.meta);
+        for (entry, meta) in old_entries.iter().copied().zip(old_meta.iter()) {
+            let m = meta.load(Ordering::Relaxed);
+            if m & OCCUPIED == 0 {
+                continue;
+            }
+            let pos = fresh.entries.len();
+            let Ok(position) = u32::try_from(pos) else {
+                break;
+            };
+            let probe = rehash(&entry);
+            fresh.entries.push(entry);
+            fresh.meta.push(AtomicU8::new(m));
+            let entries_ref = &fresh.entries;
+            fresh.table.insert_unique(probe, position, |&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| entries_ref.get(i))
+                    .map_or(0, rehash)
+            });
+            fresh.live = fresh.live.saturating_add(1);
+        }
+        let old_table = std::mem::replace(&mut self.table, fresh.table);
+        self.entries = fresh.entries;
+        self.meta = fresh.meta;
+        self.hand = 0;
+        self.live = fresh.live;
+        Some((old_entries, old_meta, old_table))
+    }
+
+    /// Whether this slab has pre-reserved capacity for one more entry in `entries`, `meta`, AND
+    /// `table` so speculative warm-start insertion performs ZERO allocation, ZERO rehashing,
+    /// and ZERO eviction under the shard write lock.
+    fn has_free_preallocated_slot(&self, max_entries: usize) -> bool {
+        self.entries.len() < max_entries
+            && self.entries.len() < self.entries.capacity()
+            && self.meta.len() < self.meta.capacity()
+            && self.table.len() < self.table.capacity()
+    }
+
+    fn insert_preallocated_no_grow(&mut self, probe: u64, entry: E, rehash: &impl Fn(&E) -> u64) {
+        self.entries.push(entry);
+        self.meta.push(AtomicU8::new(OCCUPIED));
+        let index = self.entries.len().saturating_sub(1);
+        let Ok(position) = u32::try_from(index) else {
+            return;
+        };
+        let entries = &self.entries;
+        self.table.insert_unique(probe, position, |&i| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| entries.get(i))
+                .map_or(0, rehash)
+        });
+        self.live = self.live.saturating_add(1);
+    }
+
+    fn insert_if_absent_no_evict(
+        &mut self,
+        probe: u64,
+        entry: E,
+        max_entries: usize,
+        rehash: &impl Fn(&E) -> u64,
+    ) -> Result<bool, ()> {
+        if self.position(probe, entry.key()).is_some() {
+            return Ok(false);
+        }
+        if !self.has_free_preallocated_slot(max_entries) {
+            return Err(());
+        }
+        self.insert_preallocated_no_grow(probe, entry, rehash);
+        Ok(true)
+    }
+
+    /// Non-evicting, non-allocating slot upsert for speculative warm-start: overwrites an
+    /// existing entry in place (e.g. stale wipe generation), or inserts into pre-reserved
+    /// capacity without evicting, reallocating, or rehashing under the shard write lock.
+    fn upsert_no_evict(
+        &mut self,
+        probe: u64,
+        entry: E,
+        max_entries: usize,
+        rehash: &impl Fn(&E) -> u64,
+    ) -> Result<(), ()> {
+        if let Some(i) = self.position(probe, entry.key()) {
+            if let Some(slot) = self.entries.get_mut(i) {
+                *slot = entry;
+            }
+            return Ok(());
+        }
+        if !self.has_free_preallocated_slot(max_entries) {
+            return Err(());
+        }
+        self.insert_preallocated_no_grow(probe, entry, rehash);
+        Ok(())
     }
 
     fn insert_new(
@@ -954,6 +1179,14 @@ pub struct FlatStateCache {
     epoch: AtomicU64,
     /// Bumped each time the cache is emptied; see [`BlockStateChanges::generation`].
     generation: AtomicU64,
+    /// Bumped on every full clear AND every slot-only reset (`reset_slots_locked`) so
+    /// speculative warm-start detects discarded slot entries even when accounts remain intact.
+    slot_generation: AtomicU64,
+    /// Bumped whenever the cache adopts or changes its tip so warm-start wakes from
+    /// `TipMismatch` even without a full cache clear.
+    tip_seq: AtomicU64,
+    /// Optional warm-start worker thread handle to unpark wait-free when `tip_seq` changes.
+    tip_wake: std::sync::OnceLock<std::thread::Thread>,
     /// Whether a worker is scheduled to apply the queue. Kept out of `control`, so a worker
     /// that panics can clear it on its way out without taking the lock.
     worker_running: AtomicBool,
@@ -1004,6 +1237,9 @@ impl FlatStateCache {
             needs_complete_flat_key_values,
             epoch: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            slot_generation: AtomicU64::new(0),
+            tip_seq: AtomicU64::new(0),
+            tip_wake: std::sync::OnceLock::new(),
             worker_running: AtomicBool::new(false),
             queue_len: AtomicUsize::new(0),
             queue_bytes: AtomicUsize::new(0),
@@ -1067,6 +1303,54 @@ impl FlatStateCache {
             return Some(0);
         }
         Some(self.wipes.read().ok()?.get(address).copied().unwrap_or(0))
+    }
+
+    /// Non-blocking version of [`Self::gen_of`] for speculative warm-start. Returns `None` if
+    /// the wipe map lock is contended or poisoned.
+    fn try_gen_of(&self, address: &Address) -> Option<u32> {
+        if !self.has_wipes.load(Ordering::Acquire) {
+            return Some(0);
+        }
+        Some(
+            self.wipes
+                .try_read()
+                .ok()?
+                .get(address)
+                .copied()
+                .unwrap_or(0),
+        )
+    }
+
+    /// Non-blocking account peek (`None` = contended/stale, `Some(None)` = absent,
+    /// `Some(Some(entry))` = cached). Leaves SIEVE counters untouched.
+    fn try_peek_account(&self, epoch: u64, address: Address) -> Option<Option<AccountEntry>> {
+        if !self.epoch_is(epoch) {
+            return None;
+        }
+        let hash = self.account_hash(&address.0);
+        let shard = self.account_shard(hash)?;
+        let slab = shard.0.try_read().ok()?;
+        let found = slab.peek(probe_hash(hash), address.0);
+        drop(slab);
+        self.epoch_is(epoch).then_some(found)
+    }
+
+    /// Non-blocking slot peek (`None` = contended/stale, `Some(None)` = absent,
+    /// `Some(Some(val))` = cached). Leaves SIEVE counters untouched.
+    fn try_peek_slot(&self, epoch: u64, address: Address, key: H256) -> Option<Option<U256>> {
+        if !self.epoch_is(epoch) {
+            return None;
+        }
+        let wipe_gen = self.try_gen_of(&address)?;
+        let hash = self.slot_hash(&address.0, &key.0);
+        let shard = self.slot_shard(hash)?;
+        let slab = shard.0.try_read().ok()?;
+        let found = slab
+            .peek(probe_hash(hash), (address.0, key.0))
+            .filter(|entry| entry.wipe_gen == wipe_gen)
+            .map(|entry| U256(entry.value));
+        drop(slab);
+        self.epoch_is(epoch).then_some(found)
     }
 
     fn read_account(&self, epoch: u64, address: Address) -> Option<AccountEntry> {
@@ -1133,7 +1417,7 @@ impl FlatStateCache {
         if !self.epoch_is(epoch) {
             return Some(hashed_address);
         }
-        slab.insert_if_absent(
+        let _ = slab.insert_if_absent(
             probe_hash(hash),
             entry,
             self.account_max_entries,
@@ -1142,14 +1426,88 @@ impl FlatStateCache {
         Some(hashed_address)
     }
 
+    fn try_fill_account_outcome(
+        &self,
+        epoch: u64,
+        address: Address,
+        state: AccountState,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> WarmFillOutcome {
+        if should_cancel() {
+            return WarmFillOutcome::Cancelled;
+        }
+        if self.account_max_entries == 0 || !self.epoch_is(epoch) {
+            return WarmFillOutcome::Stale;
+        }
+        pause_after_epoch_check();
+        let hashed_address = keccak(address);
+        let entry = AccountEntry::with_hash(address, hashed_address, state);
+        let hash = self.account_hash(&address.0);
+        let Some(shard) = self.account_shard(hash) else {
+            return WarmFillOutcome::Stale;
+        };
+        if should_cancel() {
+            return WarmFillOutcome::Cancelled;
+        }
+        // If this shard has no free preallocated capacity yet (cold restart OR tiny capacity
+        // initialized by head-state regeneration) and is still below `SPECULATIVE_PREALLOC_CAP`,
+        // preallocate a larger slab strictly OUTSIDE the shard write lock so insertion never
+        // allocates or frees while holding a foreground shard lock.
+        const SPECULATIVE_PREALLOC_CAP: usize = 2_048;
+        let prealloc_limit = self.account_max_entries.clamp(1, SPECULATIVE_PREALLOC_CAP);
+        let mut prealloc_slab = match shard.0.try_read() {
+            Ok(slab)
+                if !slab.has_free_preallocated_slot(self.account_max_entries)
+                    && slab.live < prealloc_limit =>
+            {
+                drop(slab);
+                Some(Slab::with_preallocated_capacity(prealloc_limit))
+            }
+            Ok(_) => None,
+            Err(_) => return WarmFillOutcome::Contended,
+        };
+        if should_cancel() {
+            return WarmFillOutcome::Cancelled;
+        }
+        let mut deferred_drop = None;
+        let outcome = {
+            let Ok(mut slab) = shard.0.try_write() else {
+                return WarmFillOutcome::Contended;
+            };
+            if should_cancel() {
+                return WarmFillOutcome::Cancelled;
+            }
+            if !self.epoch_is(epoch) {
+                return WarmFillOutcome::Stale;
+            }
+            let rehash = |entry: &AccountEntry| probe_hash(self.account_hash(&entry.address));
+            if !slab.has_free_preallocated_slot(self.account_max_entries)
+                && slab.live < prealloc_limit
+                && let Some(fresh) = prealloc_slab.take()
+            {
+                deferred_drop = slab.migrate_into_preallocated(fresh, &rehash);
+            }
+            match slab.insert_if_absent_no_evict(
+                probe_hash(hash),
+                entry,
+                self.account_max_entries,
+                &rehash,
+            ) {
+                Ok(true) => WarmFillOutcome::Inserted,
+                Ok(false) => WarmFillOutcome::AlreadyPresent,
+                Err(()) => WarmFillOutcome::ShardFull,
+            }
+        };
+        drop(deferred_drop);
+        drop(prealloc_slab);
+        outcome
+    }
+
     fn fill_slot(&self, epoch: u64, address: Address, key: H256, value: U256) {
         if self.slot_max_entries == 0 || !self.epoch_is(epoch) {
             return;
         }
         pause_after_epoch_check();
-        // Read before the shard lock: a generation changed by an apply this fill races is
-        // either missed, and the entry stays hidden under the new one, or seen, and then the
-        // epoch check under the lock sees the apply too.
         let Some(wipe_gen) = self.gen_of(&address) else {
             return;
         };
@@ -1163,7 +1521,6 @@ impl FlatStateCache {
         let Some(shard) = self.slot_shard(hash) else {
             return;
         };
-        // Optional, like an account fill.
         let Ok(mut slab) = shard.0.try_write() else {
             return;
         };
@@ -1177,6 +1534,92 @@ impl FlatStateCache {
             Some(_) => slab.upsert(probe, entry, self.slot_max_entries, &rehash),
             None => slab.insert_new(probe, entry, self.slot_max_entries, &rehash),
         }
+    }
+
+    fn try_fill_slot_outcome(
+        &self,
+        epoch: u64,
+        address: Address,
+        key: H256,
+        value: U256,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> WarmFillOutcome {
+        if should_cancel() {
+            return WarmFillOutcome::Cancelled;
+        }
+        if self.slot_max_entries == 0 || !self.epoch_is(epoch) {
+            return WarmFillOutcome::Stale;
+        }
+        pause_after_epoch_check();
+        let Some(wipe_gen) = self.try_gen_of(&address) else {
+            return WarmFillOutcome::Contended;
+        };
+        let entry = SlotEntry {
+            address: address.0,
+            wipe_gen,
+            slot: key.0,
+            value: value.0,
+        };
+        let hash = self.slot_hash(&address.0, &key.0);
+        let Some(shard) = self.slot_shard(hash) else {
+            return WarmFillOutcome::Stale;
+        };
+        if should_cancel() {
+            return WarmFillOutcome::Cancelled;
+        }
+        // If this shard has no free preallocated capacity yet (cold restart OR tiny capacity
+        // initialized by head-state regeneration) and is still below `SPECULATIVE_PREALLOC_CAP`,
+        // preallocate a larger slab strictly OUTSIDE the shard write lock so insertion never
+        // allocates or frees while holding a foreground shard lock.
+        const SPECULATIVE_PREALLOC_CAP: usize = 2_048;
+        let prealloc_limit = self.slot_max_entries.clamp(1, SPECULATIVE_PREALLOC_CAP);
+        let mut prealloc_slab = match shard.0.try_read() {
+            Ok(slab)
+                if !slab.has_free_preallocated_slot(self.slot_max_entries)
+                    && slab.live < prealloc_limit =>
+            {
+                drop(slab);
+                Some(Slab::with_preallocated_capacity(prealloc_limit))
+            }
+            Ok(_) => None,
+            Err(_) => return WarmFillOutcome::Contended,
+        };
+        if should_cancel() {
+            return WarmFillOutcome::Cancelled;
+        }
+        let mut deferred_drop = None;
+        let outcome = {
+            let Ok(mut slab) = shard.0.try_write() else {
+                return WarmFillOutcome::Contended;
+            };
+            if should_cancel() {
+                return WarmFillOutcome::Cancelled;
+            }
+            if !self.epoch_is(epoch) {
+                return WarmFillOutcome::Stale;
+            }
+            let probe = probe_hash(hash);
+            let rehash =
+                |entry: &SlotEntry| probe_hash(self.slot_hash(&entry.address, &entry.slot));
+            if let Some(held) = slab.peek(probe, (address.0, key.0))
+                && held.wipe_gen == wipe_gen
+            {
+                return WarmFillOutcome::AlreadyPresent;
+            }
+            if !slab.has_free_preallocated_slot(self.slot_max_entries)
+                && slab.live < prealloc_limit
+                && let Some(fresh) = prealloc_slab.take()
+            {
+                deferred_drop = slab.migrate_into_preallocated(fresh, &rehash);
+            }
+            match slab.upsert_no_evict(probe, entry, self.slot_max_entries, &rehash) {
+                Ok(()) => WarmFillOutcome::Inserted,
+                Err(()) => WarmFillOutcome::ShardFull,
+            }
+        };
+        drop(deferred_drop);
+        drop(prealloc_slab);
+        outcome
     }
 
     fn view(
@@ -1356,6 +1799,58 @@ impl FlatStateCache {
                 fork,
             }))
         .then(|| self.view(true, None, parent_state_root))
+    }
+
+    /// Non-blocking view attachment for speculative background warm-start.
+    ///
+    /// Uses `try_lock` on the control mutex and declines immediately if the lock is held OR
+    /// if any block state changes are still queued (never draining `control.queue` on a
+    /// background thread so foreground `engine_newPayload` writers never wait behind it).
+    pub fn try_view_at(self: &Arc<Self>, parent_hash: H256, fork: Fork) -> TryViewOutcome {
+        if !self.is_enabled() {
+            return TryViewOutcome::Disabled;
+        }
+        let Ok(control) = self.control.try_lock() else {
+            return TryViewOutcome::ContendedOrQueued;
+        };
+        if !control.queue.is_empty() {
+            return TryViewOutcome::ContendedOrQueued;
+        }
+        let expected = Tip {
+            hash: parent_hash,
+            fork,
+        };
+        if control.tip != Some(expected) {
+            return TryViewOutcome::TipMismatch;
+        }
+        TryViewOutcome::Attached {
+            view: self.view(true, None, None),
+            generation: self.generation(),
+            slot_generation: self.slot_generation(),
+        }
+    }
+
+    /// How many times cached slots have been dropped (full clears plus slot-only resets).
+    pub fn slot_generation(&self) -> u64 {
+        self.slot_generation.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter bumped whenever the cache adopts or advances a tip.
+    pub fn tip_seq(&self) -> u64 {
+        self.tip_seq.load(Ordering::Acquire)
+    }
+
+    /// Registers a single background worker thread to unpark wait-free on tip changes.
+    pub(crate) fn set_tip_wake(&self, thread: std::thread::Thread) {
+        let _ = self.tip_wake.set(thread);
+    }
+
+    #[inline]
+    fn bump_tip_seq(&self) {
+        self.tip_seq.fetch_add(1, Ordering::AcqRel);
+        if let Some(thread) = self.tip_wake.get() {
+            thread.unpark();
+        }
     }
 
     /// Whether `view` still reads the cache's current state.
@@ -1568,6 +2063,7 @@ impl FlatStateCache {
     fn adopt(&self, control: &mut Control, tip: Tip) {
         self.epoch.fetch_add(2, Ordering::AcqRel);
         control.tip = Some(tip);
+        self.bump_tip_seq();
     }
 
     /// Empties the cache, freeing its memory off the shard locks.
@@ -1592,6 +2088,8 @@ impl FlatStateCache {
         self.queue_len.store(0, Ordering::Release);
         self.queue_bytes.store(0, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.slot_generation.fetch_add(1, Ordering::AcqRel);
+        self.bump_tip_seq();
         odd.finish();
         drop(freed_queue);
         drop(freed);
@@ -1639,6 +2137,12 @@ impl FlatStateCache {
         freed
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_reset_slots_for_test(&self) {
+        let mut ctrl = self.control();
+        self.reset_slots_locked(&mut ctrl);
+    }
+
     /// Drops every cached slot, the wipe generations and the undo ring, keeping the tip and
     /// the cached accounts. Every account is back at generation 0 afterwards, so no unwind or
     /// overlay may reach a state from before: one could restore generation 0 for an account and
@@ -1649,6 +2153,7 @@ impl FlatStateCache {
         let freed_wipes = self.take_wipes();
         control.ring.clear();
         control.ring_bytes = 0;
+        self.slot_generation.fetch_add(1, Ordering::AcqRel);
         odd.finish();
         debug!(
             accounts = freed_wipes.len(),
@@ -1872,6 +2377,7 @@ impl FlatStateCache {
             hash: changes.block_hash,
             fork: changes.fork,
         });
+        self.bump_tip_seq();
         control.ring_bytes = control.ring_bytes.saturating_add(undo.bytes());
         control.ring.push_back(undo);
         while control.ring.len() > UNDO_DEPTH || control.ring_bytes > UNDO_MAX_BYTES {
@@ -2031,6 +2537,7 @@ impl FlatStateCache {
             }
         }
         control.tip = Some(undo.parent);
+        self.bump_tip_seq();
         odd.finish();
         debug!(block = %undo.block_hash, "Unwound a block from the flat state cache");
         true
@@ -2149,6 +2656,468 @@ impl FlatStateCache {
         self.control().tip.map(|tip| tip.hash)
     }
 
+    /// Initializes the cache tip to `(head_hash, fork)` only if the cache is enabled and
+    /// currently has no tip (e.g. a restart where zero uncommitted blocks needed replay).
+    /// Never moves an existing tip.
+    pub fn init_tip_if_empty(&self, head_hash: H256, fork: Fork) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let mut control = self.control();
+        self.drain_queue(&mut control);
+        if control.tip.is_some() {
+            return false;
+        }
+        self.adopt(
+            &mut control,
+            Tip {
+                hash: head_hash,
+                fork,
+            },
+        );
+        true
+    }
+
+    /// Maximum number of `(accounts, slots)` the cache can hold across all shards.
+    pub fn capacity_entries(&self) -> (usize, usize) {
+        (
+            self.account_max_entries.saturating_mul(SHARD_COUNT),
+            self.slot_max_entries.saturating_mul(SHARD_COUNT),
+        )
+    }
+
+    /// Samples a bounded set of hot keys (strictly keys only, zero state values) for
+    /// restart warm-start persistence.
+    ///
+    /// Never acquires `self.control`, and uses non-blocking `try_read()` on every shard so
+    /// checkpointing can never contend with `engine_newPayload` or block application.
+    pub fn sample_hot_keys(&self, max_accounts: usize, max_slots: usize) -> SampledHotKeys {
+        self.sample_hot_keys_bounded(max_accounts, max_slots, 0, &|| false)
+            .keys
+    }
+
+    /// Bounded, rotating, foreground-abortable hot-key sampler.
+    ///
+    /// - Rotates both shard visit order and intra-slab start index by `shard_offset` across
+    ///   checkpoints so tie-breaking never biases early shards.
+    /// - Bounds entries inspected and time spent under each shard's `try_read()` guard,
+    ///   reusing pre-allocated scratch buffers so no heap growth happens while holding a lock.
+    /// - Drops each shard lock immediately before merging candidates.
+    /// - Reserves account budget for hot-slot owners so standalone hot accounts cannot crowd
+    ///   out hot storage slots.
+    /// - Reports coverage and foreground aborts so callers preserve an existing healthy
+    ///   checkpoint when a sample is materially incomplete.
+    pub fn sample_hot_keys_bounded(
+        &self,
+        max_accounts: usize,
+        max_slots: usize,
+        shard_offset: usize,
+        should_abort: &dyn Fn() -> bool,
+    ) -> SampledHotKeysOutcome {
+        self.sample_hot_keys_bounded_with_wipe_hint(
+            max_accounts,
+            max_slots,
+            shard_offset,
+            1_024,
+            should_abort,
+        )
+    }
+
+    /// Like [`Self::sample_hot_keys_bounded`], with a caller-supplied preallocation hint for
+    /// the off-lock wipe-map copy buffer so ZERO heap allocation ever happens under
+    /// `self.wipes.try_read()`.
+    pub fn sample_hot_keys_bounded_with_wipe_hint(
+        &self,
+        max_accounts: usize,
+        max_slots: usize,
+        shard_offset: usize,
+        wipe_capacity_hint: usize,
+        should_abort: &dyn Fn() -> bool,
+    ) -> SampledHotKeysOutcome {
+        const MAX_INSPECT_PER_SHARD: usize = 2048;
+        const MAX_SHARD_LOCK_TIME: std::time::Duration = std::time::Duration::from_micros(250);
+
+        if !self.is_enabled() || (max_accounts == 0 && max_slots == 0) {
+            return SampledHotKeysOutcome {
+                total_shards: SHARD_COUNT,
+                wipe_map_sampled: true,
+                ..SampledHotKeysOutcome::default()
+            };
+        }
+
+        let mut outcome = SampledHotKeysOutcome {
+            total_shards: SHARD_COUNT,
+            wipe_map_sampled: true,
+            ..SampledHotKeysOutcome::default()
+        };
+
+        let mut acct_tiers: [Vec<Address>; 4] = Default::default();
+        if max_accounts > 0 {
+            let per_shard = max_accounts.div_ceil(SHARD_COUNT).max(1);
+            // Allow denser shards to contribute up to 4x their nominal share so sparse shards
+            // do not leave global checkpoint capacity unused.
+            let per_shard_collect = per_shard.saturating_mul(4).min(max_accounts);
+            let mut local: [Vec<Address>; 4] =
+                std::array::from_fn(|_| Vec::with_capacity(per_shard_collect));
+            for step in 0..SHARD_COUNT {
+                if should_abort() {
+                    outcome.aborted = true;
+                    return outcome;
+                }
+                let shard_idx = (shard_offset.wrapping_add(step)) % SHARD_COUNT;
+                for tier in &mut local {
+                    tier.clear();
+                }
+                let (sampled, truncated) = {
+                    let Ok(slab) = self.accounts[shard_idx].0.try_read() else {
+                        continue;
+                    };
+                    let len = slab.entries.len();
+                    let mut was_truncated = false;
+                    if len > 0 {
+                        let start = shard_offset.wrapping_mul(257) % len;
+                        let limit = len.min(MAX_INSPECT_PER_SHARD);
+                        let lock_start = std::time::Instant::now();
+                        for i in 0..limit {
+                            if (i & 127) == 127 {
+                                if should_abort() {
+                                    outcome.aborted = true;
+                                    break;
+                                }
+                                if lock_start.elapsed() >= MAX_SHARD_LOCK_TIME {
+                                    was_truncated = true;
+                                    break;
+                                }
+                            }
+                            let pos = (start + i) % len;
+                            let m = slab.meta[pos].load(Ordering::Relaxed);
+                            if m & OCCUPIED == 0 {
+                                continue;
+                            }
+                            let entry = &slab.entries[pos];
+                            let tier = usize::from(m & COUNT_MASK);
+                            if entry.flags & ACCOUNT_ABSENT != 0 && tier < 2 {
+                                continue;
+                            }
+                            if local[tier].len() < per_shard_collect {
+                                local[tier].push(Address::from(entry.address));
+                                if tier == 3 && local[3].len() >= per_shard_collect {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (true, was_truncated)
+                };
+                if outcome.aborted {
+                    return outcome;
+                }
+                if sampled {
+                    if truncated {
+                        outcome.account_shards_truncated += 1;
+                    } else {
+                        outcome.account_shards_sampled += 1;
+                    }
+                    let mut rem = per_shard_collect;
+                    for tier in (0..4).rev() {
+                        if rem == 0 {
+                            break;
+                        }
+                        let take = local[tier].len().min(rem);
+                        acct_tiers[tier].extend(local[tier].drain(..take));
+                        rem -= take;
+                    }
+                }
+            }
+        }
+
+        let mut slot_tiers: [Vec<(Address, H256)>; 4] = Default::default();
+        if max_slots > 0 && max_accounts > 0 {
+            let wipes_snapshot = if self.has_wipes.load(Ordering::Acquire) {
+                // Preallocate the flat staging buffer strictly OUTSIDE the wipe read lock and
+                // NEVER grow it under the lock; build the HashMap only after releasing the guard.
+                let prealloc_cap = wipe_capacity_hint.clamp(256, 16_384);
+                let mut staged: Vec<(Address, u32)> = Vec::with_capacity(prealloc_cap);
+                let copy_ok = match self.wipes.try_read() {
+                    Ok(guard) => {
+                        let lock_start = std::time::Instant::now();
+                        outcome.wipe_map_len = guard.len();
+                        let mut ok = true;
+                        if guard.len() > staged.capacity() {
+                            // Decline immediately with zero allocation under lock; caller sees
+                            // `outcome.wipe_map_len` and can retry with a larger off-lock hint.
+                            ok = false;
+                        } else {
+                            for (idx, (&addr, &wgen)) in guard.iter().enumerate() {
+                                if (idx & 127) == 127 {
+                                    if should_abort() {
+                                        outcome.aborted = true;
+                                        ok = false;
+                                        break;
+                                    }
+                                    if lock_start.elapsed() >= MAX_SHARD_LOCK_TIME {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if staged.len() >= staged.capacity() {
+                                    ok = false;
+                                    break;
+                                }
+                                staged.push((addr, wgen));
+                            }
+                        }
+                        drop(guard);
+                        ok
+                    }
+                    Err(_) => false,
+                };
+                if outcome.aborted {
+                    return outcome;
+                }
+                if copy_ok {
+                    let mut copied: SeededHashMap<Address, u32> =
+                        SeededHashMap::with_capacity_and_hasher(staged.len(), Default::default());
+                    copied.extend(staged);
+                    Some(copied)
+                } else {
+                    outcome.wipe_map_sampled = false;
+                    None
+                }
+            } else {
+                Some(SeededHashMap::default())
+            };
+            if let Some(wipes) = wipes_snapshot {
+                let per_shard = max_slots.div_ceil(SHARD_COUNT).max(1);
+                let per_shard_collect = per_shard.saturating_mul(4).min(max_slots);
+                let mut local: [Vec<(Address, H256)>; 4] =
+                    std::array::from_fn(|_| Vec::with_capacity(per_shard_collect));
+                for step in 0..SHARD_COUNT {
+                    if should_abort() {
+                        outcome.aborted = true;
+                        return outcome;
+                    }
+                    let shard_idx = (shard_offset.wrapping_add(step)) % SHARD_COUNT;
+                    for tier in &mut local {
+                        tier.clear();
+                    }
+                    let (sampled, truncated) = {
+                        let Ok(slab) = self.slots[shard_idx].0.try_read() else {
+                            continue;
+                        };
+                        let len = slab.entries.len();
+                        let mut was_truncated = false;
+                        if len > 0 {
+                            let start = shard_offset.wrapping_mul(257) % len;
+                            let limit = len.min(MAX_INSPECT_PER_SHARD);
+                            let lock_start = std::time::Instant::now();
+                            for i in 0..limit {
+                                if (i & 127) == 127 {
+                                    if should_abort() {
+                                        outcome.aborted = true;
+                                        break;
+                                    }
+                                    if lock_start.elapsed() >= MAX_SHARD_LOCK_TIME {
+                                        was_truncated = true;
+                                        break;
+                                    }
+                                }
+                                let pos = (start + i) % len;
+                                let m = slab.meta[pos].load(Ordering::Relaxed);
+                                if m & OCCUPIED == 0 {
+                                    continue;
+                                }
+                                let entry = &slab.entries[pos];
+                                let addr = Address::from(entry.address);
+                                if wipes.get(&addr).copied().unwrap_or(0) != entry.wipe_gen {
+                                    continue;
+                                }
+                                let tier = usize::from(m & COUNT_MASK);
+                                if local[tier].len() < per_shard_collect {
+                                    local[tier].push((addr, H256(entry.slot)));
+                                    if tier == 3 && local[3].len() >= per_shard_collect {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        (true, was_truncated)
+                    };
+                    if outcome.aborted {
+                        return outcome;
+                    }
+                    if sampled {
+                        if truncated {
+                            outcome.slot_shards_truncated += 1;
+                        } else {
+                            outcome.slot_shards_sampled += 1;
+                        }
+                        let mut rem = per_shard_collect;
+                        for tier in (0..4).rev() {
+                            if rem == 0 {
+                                break;
+                            }
+                            let take = local[tier].len().min(rem);
+                            slot_tiers[tier].extend(local[tier].drain(..take));
+                            rem -= take;
+                        }
+                    }
+                }
+            }
+        }
+
+        if should_abort() {
+            outcome.aborted = true;
+            return outcome;
+        }
+
+        // Jointly rank accounts and slot owners so hot-slot owners get reserved space in the
+        // hot account prefix and standalone hot accounts cannot crowd out hot storage slots.
+        let mut accounts: Vec<Address> = Vec::with_capacity(max_accounts.min(4096));
+        let mut addr_to_idx: SeededHashMap<Address, u32> = SeededHashMap::default();
+        let push_account = |addr: Address,
+                            limit: usize,
+                            accounts: &mut Vec<Address>,
+                            map: &mut SeededHashMap<Address, u32>| {
+            if let Some(&idx) = map.get(&addr) {
+                return Some(idx);
+            }
+            if accounts.len() >= limit {
+                return None;
+            }
+            let idx = u32::try_from(accounts.len()).ok()?;
+            accounts.push(addr);
+            map.insert(addr, idx);
+            Some(idx)
+        };
+
+        // Reserve up to half of `max_accounts` for distinct owners of hot slots (tier >= 2).
+        let mut distinct_hot_slot_owners: Vec<Address> = Vec::new();
+        {
+            let mut seen_owners: SeededHashMap<Address, ()> = SeededHashMap::default();
+            let mut checked = 0usize;
+            for tier in [3usize, 2usize] {
+                for &(addr, _) in &slot_tiers[tier] {
+                    checked += 1;
+                    if checked.is_multiple_of(256) && should_abort() {
+                        outcome.aborted = true;
+                        return outcome;
+                    }
+                    if seen_owners.insert(addr, ()).is_none() {
+                        distinct_hot_slot_owners.push(addr);
+                        if distinct_hot_slot_owners.len() >= max_accounts {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let hot_owner_reserve = distinct_hot_slot_owners.len().min(max_accounts / 2);
+        let standalone_hot_limit = max_accounts.saturating_sub(hot_owner_reserve);
+
+        // Pass 1: Standalone hot accounts up to `standalone_hot_limit`, keeping overflow for Pass 3.
+        let mut overflow_hot_accounts: Vec<Address> = Vec::new();
+        let mut step = 0usize;
+        for tier in [3usize, 2usize] {
+            for addr in acct_tiers[tier].drain(..) {
+                step += 1;
+                if step.is_multiple_of(256) && should_abort() {
+                    outcome.aborted = true;
+                    return outcome;
+                }
+                if push_account(addr, standalone_hot_limit, &mut accounts, &mut addr_to_idx)
+                    .is_none()
+                {
+                    overflow_hot_accounts.push(addr);
+                }
+            }
+        }
+        // Pass 2: Owners of hot slots (tier >= 2) into the hot prefix.
+        for addr in distinct_hot_slot_owners {
+            step += 1;
+            if step.is_multiple_of(256) && should_abort() {
+                outcome.aborted = true;
+                return outcome;
+            }
+            if push_account(addr, max_accounts, &mut accounts, &mut addr_to_idx).is_none() {
+                break;
+            }
+        }
+        // Pass 3: Any remaining standalone hot accounts that still fit.
+        for addr in overflow_hot_accounts {
+            step += 1;
+            if step.is_multiple_of(256) && should_abort() {
+                outcome.aborted = true;
+                return outcome;
+            }
+            if push_account(addr, max_accounts, &mut accounts, &mut addr_to_idx).is_none() {
+                break;
+            }
+        }
+        let hot_account_count = accounts.len();
+
+        // Reserve space among remaining capacity for tier 1/0 slot owners before filling warm accounts.
+        let remaining_cap = max_accounts.saturating_sub(accounts.len());
+        let warm_owner_reserve = remaining_cap / 2;
+        let warm_acct_limit = max_accounts.saturating_sub(warm_owner_reserve);
+        let mut overflow_warm_accounts: Vec<Address> = Vec::new();
+        for tier in [1usize, 0usize] {
+            for addr in acct_tiers[tier].drain(..) {
+                step += 1;
+                if step.is_multiple_of(256) && should_abort() {
+                    outcome.aborted = true;
+                    return outcome;
+                }
+                if push_account(addr, warm_acct_limit, &mut accounts, &mut addr_to_idx).is_none() {
+                    overflow_warm_accounts.push(addr);
+                }
+            }
+        }
+
+        // Assemble slots hottest-first, guaranteeing every slot's owner is in `accounts`.
+        let mut slots: Vec<(u32, H256)> = Vec::with_capacity(max_slots.min(8192));
+        let mut hot_slot_count = 0usize;
+        for tier in (0..4).rev() {
+            for (addr, slot) in slot_tiers[tier].drain(..) {
+                step += 1;
+                if step.is_multiple_of(256) && should_abort() {
+                    outcome.aborted = true;
+                    return outcome;
+                }
+                if slots.len() >= max_slots {
+                    break;
+                }
+                if let Some(idx) = push_account(addr, max_accounts, &mut accounts, &mut addr_to_idx)
+                {
+                    slots.push((idx, slot));
+                    if tier >= 2 {
+                        hot_slot_count += 1;
+                    }
+                }
+            }
+        }
+
+        // Fill any leftover account budget with remaining warm standalone accounts.
+        for addr in overflow_warm_accounts {
+            step += 1;
+            if step.is_multiple_of(256) && should_abort() {
+                outcome.aborted = true;
+                return outcome;
+            }
+            if push_account(addr, max_accounts, &mut accounts, &mut addr_to_idx).is_none() {
+                break;
+            }
+        }
+
+        outcome.keys = SampledHotKeys {
+            accounts,
+            hot_account_count,
+            slots,
+            hot_slot_count,
+        };
+        outcome
+    }
+
     /// The changes applied for `block_hash`, while it is among the recent blocks kept.
     #[cfg(test)]
     pub(crate) fn applied_changes(
@@ -2202,6 +3171,62 @@ impl FlatStateView {
     pub fn set_fills(&self, fills: bool) {
         self.fills
             .store(fills && self.overlay.is_none(), Ordering::Relaxed);
+    }
+
+    /// Non-blocking account peek for speculative warm-start (`None` = contended/stale,
+    /// `Some(None)` = absent, `Some(Some(acct))` = resident). Never blocks foreground writers
+    /// and leaves SIEVE counts untouched.
+    pub fn try_peek_account(&self, address: Address) -> Option<Option<FlatAccount>> {
+        if self.overlay.is_some() {
+            return None;
+        }
+        self.cache.try_peek_account(self.epoch, address).map(|opt| {
+            opt.map(|entry| FlatAccount {
+                state: entry.state,
+                hashed_address: H256(entry.hashed_address),
+            })
+        })
+    }
+
+    /// Non-blocking storage slot peek for speculative warm-start (`None` = contended/stale,
+    /// `Some(None)` = absent, `Some(Some(val))` = resident). Never blocks foreground writers
+    /// and leaves SIEVE counts untouched.
+    pub fn try_peek_storage(&self, address: Address, key: H256) -> Option<Option<U256>> {
+        if self.overlay.is_some() {
+            return None;
+        }
+        self.cache.try_peek_slot(self.epoch, address, key)
+    }
+
+    /// Speculative warm-start account fill that rechecks `should_cancel` before and under the
+    /// shard lock, never evicts resident entries, and reports the exact admission outcome.
+    pub fn try_fill_account(
+        &self,
+        address: Address,
+        state: AccountState,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> WarmFillOutcome {
+        if self.overlay.is_some() || !self.fills.load(Ordering::Relaxed) {
+            return WarmFillOutcome::Stale;
+        }
+        self.cache
+            .try_fill_account_outcome(self.epoch, address, state, should_cancel)
+    }
+
+    /// Speculative warm-start storage slot fill that rechecks `should_cancel` before and under
+    /// the shard lock, never evicts resident entries, and reports the exact admission outcome.
+    pub fn try_fill_storage(
+        &self,
+        address: Address,
+        key: H256,
+        value: U256,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> WarmFillOutcome {
+        if self.overlay.is_some() || !self.fills.load(Ordering::Relaxed) {
+            return WarmFillOutcome::Stale;
+        }
+        self.cache
+            .try_fill_slot_outcome(self.epoch, address, key, value, should_cancel)
     }
 }
 
@@ -3860,5 +4885,141 @@ mod tests {
         assert_eq!(control.queue_bytes, 0);
         drop(control);
         drop(pending);
+    }
+
+    #[test]
+    fn try_view_at_declines_when_control_held_or_queue_nonempty() {
+        let cache = cache(16 * 1024 * 1024, 16 * 1024 * 1024);
+        assert!(cache.init_tip_if_empty(hash(1), FORK));
+
+        // Succeeds when control is free and queue is empty.
+        let TryViewOutcome::Attached {
+            view,
+            generation: gen0,
+            slot_generation: slot_gen0,
+        } = cache.try_view_at(hash(1), FORK)
+        else {
+            panic!("expected Attached");
+        };
+        assert_eq!(gen0, cache.generation());
+        assert_eq!(slot_gen0, cache.slot_generation());
+
+        // Truthful WarmFillOutcome accounting.
+        let a1 = address(10);
+        let state = AccountState {
+            nonce: 1,
+            balance: U256::from(5),
+            storage_root: *EMPTY_TRIE_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
+        };
+        assert_eq!(
+            view.try_fill_account(a1, state, &|| true),
+            WarmFillOutcome::Cancelled
+        );
+        assert_eq!(
+            view.try_fill_account(a1, state, &|| false),
+            WarmFillOutcome::Inserted
+        );
+        assert_eq!(
+            view.try_fill_account(a1, state, &|| false),
+            WarmFillOutcome::AlreadyPresent
+        );
+        assert!(view.try_peek_account(a1).unwrap().is_some());
+        let s1 = hash(77);
+        assert_eq!(
+            view.try_fill_storage(a1, s1, U256::from(42), &|| false),
+            WarmFillOutcome::Inserted
+        );
+        assert_eq!(
+            view.try_fill_storage(a1, s1, U256::from(42), &|| false),
+            WarmFillOutcome::AlreadyPresent
+        );
+        assert_eq!(view.try_peek_storage(a1, s1), Some(Some(U256::from(42))));
+
+        // Slot-only reset advances slot_generation without advancing full generation.
+        {
+            let mut ctrl = cache.control();
+            cache.reset_slots_locked(&mut ctrl);
+        }
+        assert_eq!(cache.generation(), gen0);
+        assert_eq!(cache.slot_generation(), slot_gen0 + 1);
+
+        // Declines immediately while control lock is held (never blocks foreground writers).
+        {
+            let _held = cache.control();
+            assert!(matches!(
+                cache.try_view_at(hash(1), FORK),
+                TryViewOutcome::ContendedOrQueued
+            ));
+        }
+
+        // Declines immediately while queue is non-empty (never drains queue from background).
+        {
+            let mut ctrl = cache.control();
+            let changes = block(2, 1, vec![], *EMPTY_TRIE_HASH);
+            assert!(cache.push_queued(&mut ctrl, changes));
+        }
+        assert!(matches!(
+            cache.try_view_at(hash(1), FORK),
+            TryViewOutcome::ContendedOrQueued
+        ));
+        // After settling, tip is hash(2) and try_view_at succeeds there.
+        cache.settle();
+        assert!(matches!(
+            cache.try_view_at(hash(1), FORK),
+            TryViewOutcome::TipMismatch
+        ));
+        assert!(matches!(
+            cache.try_view_at(hash(2), FORK),
+            TryViewOutcome::Attached { .. }
+        ));
+    }
+
+    #[test]
+    fn sample_hot_keys_bounded_reserves_slot_owners_and_aborts_cleanly() {
+        let cache = cache(16 * 1024 * 1024, 16 * 1024 * 1024);
+        assert!(cache.init_tip_if_empty(hash(1), FORK));
+        let view = view(&cache, 1);
+
+        let base_state = AccountState {
+            nonce: 1,
+            balance: U256::from(1),
+            storage_root: *EMPTY_TRIE_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
+        };
+        // Insert 30 hot standalone accounts (SIEVE >= 2).
+        for i in 1..=30u64 {
+            let a = address(i);
+            view.fill_account(a, base_state);
+            let _ = view.account(a);
+            let _ = view.account(a);
+        }
+        // Insert 10 hot storage slots owned by distinct accounts 101..=110 (not in standalone accounts).
+        for i in 101..=110u64 {
+            let owner = address(i);
+            let slot = hash(i);
+            view.fill_storage(owner, slot, U256::from(i));
+            let _ = view.storage(owner, slot);
+            let _ = view.storage(owner, slot);
+        }
+
+        // With max_accounts = 12, owner reservation must admit hot-slot owners even though
+        // 30 standalone hot accounts exist.
+        let out = cache.sample_hot_keys_bounded(12, 20, 5, &|| false);
+        assert!(out.is_complete(true, true));
+        assert_eq!(out.keys.accounts.len(), 12);
+        assert!(
+            out.keys.slots.len() >= 6,
+            "hot-slot owners must get reserved space, got {} slots",
+            out.keys.slots.len()
+        );
+        for &(idx, _) in &out.keys.slots {
+            assert!((idx as usize) < out.keys.accounts.len());
+        }
+
+        // Foreground abort must mark outcome aborted and incomplete.
+        let aborted = cache.sample_hot_keys_bounded(12, 20, 0, &|| true);
+        assert!(aborted.aborted);
+        assert!(!aborted.is_complete(true, true));
     }
 }

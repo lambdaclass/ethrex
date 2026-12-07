@@ -2589,6 +2589,7 @@ mod state_view_tests {
             .store_block_updates(UpdateBatch {
                 account_updates: updates.state_updates,
                 storage_updates: updates.storage_updates,
+                wiped_storages: updates.wiped_storages,
                 blocks: vec![Block::new(header.clone(), BlockBody::default())],
                 receipts: vec![],
                 code_updates: updates.code_updates,
@@ -2777,6 +2778,7 @@ mod state_view_tests {
                 .store_block_updates(UpdateBatch {
                     account_updates: updates.state_updates,
                     storage_updates: updates.storage_updates,
+                    wiped_storages: updates.wiped_storages,
                     blocks: vec![Block::new(child_header.clone(), BlockBody::default())],
                     receipts: vec![],
                     code_updates: updates.code_updates,

@@ -3754,6 +3754,7 @@ dependencies = [
 name = "ethrex-blockchain"
 version = "33.0.0"
 dependencies = [
+ "arc-swap",
  "bytes",
  "crossbeam",
  "ethrex-common",
@@ -3770,6 +3771,7 @@ dependencies = [
  "libssz-merkle",
  "rayon",
  "rustc-hash 2.1.2",
+ "rustix 1.1.6",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -4336,6 +4338,7 @@ dependencies = [
  "rayon",
  "rocksdb",
  "rustc-hash 2.1.2",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
