@@ -890,8 +890,8 @@ mod safegcd {
             }
             let limit: u32;
             let mask: u64;
-            let w: u64;
-            if eta < 0 {
+
+            let w: u64 = if eta < 0 {
                 // Negate eta and replace (f, g) with (g, -f).
                 eta = -eta;
                 let tmp = f;
@@ -907,17 +907,16 @@ mod safegcd {
                 // than eta + 1 before eta's sign flips again.
                 limit = ((eta + 1) as u32).min(i);
                 mask = (u64::MAX >> (64 - limit)) & 63;
-                w = f
-                    .wrapping_mul(g)
+                f.wrapping_mul(g)
                     .wrapping_mul(f.wrapping_mul(f).wrapping_sub(2))
-                    & mask;
+                    & mask
             } else {
                 // Cancel up to 4 bits of g.
                 limit = ((eta + 1) as u32).min(i);
                 mask = (u64::MAX >> (64 - limit)) & 15;
                 let w0 = f.wrapping_add(((f.wrapping_add(1)) & 4) << 1);
-                w = w0.wrapping_neg().wrapping_mul(g) & mask;
-            }
+                w0.wrapping_neg().wrapping_mul(g) & mask
+            };
             g = g.wrapping_add(f.wrapping_mul(w));
             q = q.wrapping_add(u.wrapping_mul(w));
             r = r.wrapping_add(v.wrapping_mul(w));

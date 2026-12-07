@@ -98,17 +98,18 @@ fn allocated_in(f: impl FnOnce()) -> (usize, usize) {
 fn a_repeated_precompile_cache_insert_copies_nothing() {
     let cache = PrecompileCache::new();
     let address = Address::from_low_u64_be(1);
+    let fork = Fork::Osaka;
     let calldata = [7u8; 64];
     let output = [9u8; 32];
-    cache.insert(address, &calldata, &output, 1);
+    cache.insert(address, fork, &calldata, &output, 1);
     assert!(
-        cache.get(&address, &calldata).is_some(),
+        cache.get(&address, fork, &calldata).is_some(),
         "the first insert was not cached"
     );
 
     // The warmer and the executor both insert the calls they compute. The second insert
     // finds the entry, and must not copy the calldata and output only to drop them.
-    let allocations = allocations_in(|| cache.insert(address, &calldata, &output, 1));
+    let allocations = allocations_in(|| cache.insert(address, fork, &calldata, &output, 1));
 
     assert_eq!(allocations, 0);
 }

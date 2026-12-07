@@ -31,6 +31,9 @@ lru.workspace = true
 indexmap.workspace = true
 arc-swap.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 [features]
 default = []
 rocksdb = ["dep:rocksdb"]

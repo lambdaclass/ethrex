@@ -36,10 +36,10 @@ impl Hook for BackupHook {
                 .bal_checkpoint
                 .take(),
         );
-        vm.state_journal.clear();
         let pre_execution_backup = std::mem::take(&mut self.pre_execution_backup);
         execution_backup.extend(pre_execution_backup);
         vm.db.tx_backup = Some(execution_backup);
+        vm.state_journal.clear();
 
         Ok(())
     }

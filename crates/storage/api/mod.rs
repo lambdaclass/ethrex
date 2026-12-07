@@ -73,6 +73,13 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// Opens a new read view.
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError>;
 
+    /// Returns `true` iff this backend is backed by an external read cache (e.g. RocksDB block
+    /// cache / OS page cache) that benefits from speculative read-ahead prefetching. In-memory
+    /// backends return `false` so speculative sweeps never hold snapshots across overlapping writes.
+    fn has_read_cache(&self) -> bool {
+        false
+    }
+
     /// Zero-copy point lookup without allocating a `StorageReadView` wrapper or copying the value.
     fn get_pinned_with(
         &self,
@@ -81,6 +88,18 @@ pub trait StorageBackend: Debug + Send + Sync {
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool, StoreError> {
         self.begin_read()?.get_pinned_with(table, key, f)
+    }
+
+    /// Zero-copy point lookup that avoids inserting missed blocks into backend block caches
+    /// (e.g. RocksDB `ReadOptions::set_fill_cache(false)`). Used by speculative warm-start
+    /// reads that populate application-level caches without polluting shared DB block caches.
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.get_pinned_with(table, key, f)
     }
 
     /// Opens a read view pinned to the database as it is now: writes committed
@@ -149,8 +168,31 @@ pub trait StorageReadView: Send + Sync {
         }
     }
 
-    /// Zero-copy batched lookup: invokes `f(idx, res)` exactly once for every index in
-    /// `0..keys.len()` with pinned value slices without copying each hit into a `Vec<u8>`.
+    /// Zero-copy point lookup that avoids inserting missed blocks into backend block caches
+    /// (e.g. RocksDB `ReadOptions::set_fill_cache(false)`). Always executes as a single-key
+    /// point read and never enters batched foreground read pools.
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.get_pinned_with(table, key, f)
+    }
+
+    /// Batched lookup delivering callback-scoped slices: invokes `f(idx, res)` exactly once
+    /// for every index in `0..keys.len()`, borrowing each present value for the duration of
+    /// the callback.
+    ///
+    /// Backends that support pinned slices (e.g. RocksDB inline and point-read routes) avoid
+    /// copying hit values into a `Vec<u8>` as an optimization; the default implementation and
+    /// RocksDB's pooled `rocksdb-io-uring` route copy values before invoking `f` on the caller
+    /// thread.
+    ///
+    /// Callback invocation order across indices is unspecified (for example, on unsorted or
+    /// duplicate inputs, RocksDB's inline and point-read routes deliver callbacks in sorted-key
+    /// order passing each key's original input index `idx`, whereas its pooled
+    /// `rocksdb-io-uring` route scatters results back into input order before invoking `f`).
     ///
     /// Implementations MUST deliver one callback per input index (no omissions or duplicates);
     /// callers treat missing or duplicate indices as a backend error.
@@ -169,13 +211,51 @@ pub trait StorageReadView: Send + Sync {
         }
     }
 
+    /// Warming-only batched read: populates backend caches and returns
+    /// `(hits, attempted, completed)` without copying every value into a `Vec<u8>`. Polls
+    /// `should_stop` between point reads when supported by the backend; `attempted` (and
+    /// optional live `attempted_counter`) reflects the exact number of keys actually issued to
+    /// the backend, and `completed` is `true` iff every lookup completed without a backend error
+    /// or early stop.
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
+        let mut hits = 0usize;
+        let mut attempted = 0usize;
+        let mut all_ok = true;
+        for key in keys {
+            if should_stop() {
+                return (hits, attempted, false);
+            }
+            attempted += 1;
+            if let Some(c) = attempted_counter {
+                c.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            match self.get(table, key) {
+                Ok(Some(_)) => hits += 1,
+                Ok(None) => {}
+                Err(_) => all_ok = false,
+            }
+        }
+        (hits, attempted, all_ok && !should_stop())
+    }
+
+    /// Warming-only batched read: populates backend caches and returns `(hits, all_ok)` without
+    /// copying every value into a `Vec<u8>`. `all_ok` is `true` iff every lookup completed without
+    /// a backend error (distinguishing absent keys from failed reads).
+    fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
+        let (hits, _, ok) = self.warm_multi_get_until(table, keys, &|| false, None);
+        (hits, ok)
+    }
+
     /// Warming-only batched read: populates backend caches and returns the number of keys found
     /// without copying every value into a `Vec<u8>`.
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
-        self.multi_get(table, keys)
-            .into_iter()
-            .filter(|r| matches!(r, Ok(Some(_))))
-            .count()
+        self.warm_multi_get_checked(table, keys).0
     }
 
     /// Retrieves multiple values by key from the specified table.

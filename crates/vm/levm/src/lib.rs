@@ -1,3 +1,22 @@
+#![cfg_attr(
+    all(
+        feature = "nightly-tco",
+        not(feature = "perf_opcode_timings"),
+        not(target_os = "zkvm"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    feature(explicit_tail_calls, rust_preserve_none_cc)
+)]
+#![cfg_attr(
+    all(
+        feature = "nightly-tco",
+        not(feature = "perf_opcode_timings"),
+        not(target_os = "zkvm"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    allow(incomplete_features)
+)]
+
 //! # LEVM - Lambda EVM
 //!
 //! A pure Rust implementation of the Ethereum Virtual Machine.
@@ -87,6 +106,13 @@ pub use environment::*;
 pub mod account;
 pub mod execute_precompile;
 pub(crate) mod hash_memo;
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) mod tco_dispatch;
 #[cfg(feature = "perf_opcode_timings")]
 pub mod timings;
 

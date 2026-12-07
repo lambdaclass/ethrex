@@ -233,7 +233,7 @@ unsafe fn pack_nibble_pairs_x86_64(nibbles: &[u8], output: *mut u8) {
     // Scalar tail (handles remaining pairs when n is not a multiple of 32,
     // or when SSSE3 is unavailable). The reads are safe slice accesses
     // (`chunks_exact` lets LLVM drop the bounds checks); only the write is raw.
-    for pair in nibbles[i..n].chunks_exact(2) {
+    for pair in nibbles[i..n].as_chunks::<2>().0 {
         // SAFETY: `o` counts the pairs packed so far, so `o < nibbles.len() / 2`, and
         // the caller guarantees `output` is writable for `nibbles.len() / 2` bytes.
         unsafe { *output.add(o) = (pair[0] << 4) | pair[1] };
@@ -277,7 +277,7 @@ unsafe fn pack_nibble_pairs_aarch64(nibbles: &[u8], output: *mut u8) {
 #[allow(unsafe_code)]
 #[inline]
 unsafe fn pack_nibble_pairs_scalar(nibbles: &[u8], output: *mut u8) {
-    for (o, pair) in nibbles.chunks_exact(2).enumerate() {
+    for (o, pair) in nibbles.as_chunks::<2>().0.iter().enumerate() {
         // SAFETY: `o < nibbles.len() / 2` and the caller guarantees `output` is
         // writable for `nibbles.len() / 2` bytes.
         unsafe { *output.add(o) = (pair[0] << 4) | pair[1] };
@@ -524,6 +524,27 @@ impl Nibbles {
     /// Returns true if there are no nibbles
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
+    }
+
+    /// Estimated heap bytes currently allocated by `self.data` and `self.already_consumed`,
+    /// accounting for power-of-two allocator size classes plus allocator metadata/page overhead.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        #[inline]
+        fn alloc_bound(bytes: usize) -> usize {
+            if bytes == 0 {
+                0
+            } else {
+                let overhead = if bytes >= 64 * 1024 { 4096 } else { 32 };
+                bytes
+                    .max(16)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(overhead)
+            }
+        }
+        alloc_bound(self.data.capacity())
+            .saturating_add(alloc_bound(self.already_consumed.capacity()))
     }
 
     /// If `prefix` is a prefix of self, move the offset after

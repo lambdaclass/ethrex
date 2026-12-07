@@ -29,8 +29,8 @@ use crate::{
     utils::{size_offset_to_usize, u256_to_usize},
     vm::VM,
 };
-use ethrex_common::{H256, U256, types::Fork};
-use std::{mem, slice};
+use ethrex_common::{types::Fork, utils::u256_to_h256};
+use std::slice;
 
 /// Implementation for the `POP` opcode.
 pub struct OpPopHandler;
@@ -263,14 +263,7 @@ impl OpcodeHandler for OpSLoadHandler {
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let storage_slot_key = *vm.current_call_frame.stack.top_mut()?;
         let address = vm.current_call_frame.to;
-        let key = {
-            #[expect(unsafe_code)]
-            unsafe {
-                let mut hash = mem::transmute::<U256, H256>(storage_slot_key);
-                hash.0.reverse();
-                hash
-            }
-        };
+        let key = u256_to_h256(storage_slot_key);
 
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::sload(
@@ -312,12 +305,7 @@ impl OpcodeHandler for OpSStoreHandler {
 
         let [storage_slot_key, value] = *vm.current_call_frame.stack.pop()?;
         let to = vm.current_call_frame.to;
-        #[expect(unsafe_code)]
-        let key = unsafe {
-            let mut hash = mem::transmute::<U256, H256>(storage_slot_key);
-            hash.0.reverse();
-            hash
-        };
+        let key = u256_to_h256(storage_slot_key);
 
         if fork >= Fork::Amsterdam {
             // EIP-8038 prices the cold storage access independently of the 2300
@@ -661,11 +649,64 @@ impl OpcodeHandler for OpJumpDestHandler {
     }
 }
 
+/// Polls `vm.cancel_check` before charging gas or popping jump operands, rewinding `pc` to the
+/// `JUMP`/`JUMPI` opcode on both cancellation and panic unwind and refreshing `Memory::cached_base`
+/// so resuming or inspecting the VM sees an exact pre-jump checkpoint matching `run_dispatch_fast`
+/// and `run_dispatch_tco`.
+#[cold]
+#[inline(never)]
+fn poll_jump_cancel(vm: &mut VM<'_>) -> Result<(), VMError> {
+    struct JumpCancelGuard<'a> {
+        call_frame: &'a mut crate::call_frame::CallFrame,
+        opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
+        completed: bool,
+    }
+    impl Drop for JumpCancelGuard<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.call_frame.memory.refresh_cached_base_no_alloc();
+            if !self.completed {
+                self.call_frame.pc = self.call_frame.pc.saturating_sub(1);
+                self.opcode_tracer.rollback_last_step();
+            }
+        }
+    }
+    let cancel_check = vm.cancel_check;
+    let mut guard = JumpCancelGuard {
+        call_frame: &mut vm.current_call_frame,
+        opcode_tracer: &mut vm.opcode_tracer,
+        completed: false,
+    };
+    let cancelled = cancel_check.is_some_and(|check| check());
+    if cancelled {
+        let _ = guard.call_frame.memory.refresh_cached_base();
+        return Err(VMError::from(crate::errors::InternalError::Custom(
+            "execution cancelled".to_string(),
+        )));
+    }
+    guard.call_frame.memory.refresh_cached_base()?;
+    guard.completed = true;
+    Ok(())
+}
+
 /// Implementation for the `JUMP` opcode.
 pub struct OpJumpHandler;
 impl OpcodeHandler for OpJumpHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        if vm.cancel_check.is_some() {
+            if vm.current_call_frame.check_gas(gas_cost::JUMP).is_err() {
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::JUMP)?;
+            }
+            if vm.current_call_frame.stack.peek::<1>().is_err() {
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::JUMP)?;
+                return Err(ExceptionalHalt::StackUnderflow.into());
+            }
+            poll_jump_cancel(vm)?;
+        }
+
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::JUMP)?;
 
@@ -681,6 +722,21 @@ pub struct OpJumpIHandler;
 impl OpcodeHandler for OpJumpIHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        if vm.cancel_check.is_some() {
+            if vm.current_call_frame.check_gas(gas_cost::JUMPI).is_err() {
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::JUMPI)?;
+            }
+            let Ok(&[_target, condition]) = vm.current_call_frame.stack.peek::<2>() else {
+                vm.current_call_frame
+                    .increase_consumed_gas(gas_cost::JUMPI)?;
+                return Err(ExceptionalHalt::StackUnderflow.into());
+            };
+            if !condition.is_zero() {
+                poll_jump_cancel(vm)?;
+            }
+        }
+
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::JUMPI)?;
 
@@ -705,11 +761,6 @@ impl OpcodeHandler for OpJumpIHandler {
 /// dispatch would have logged.
 #[inline(always)]
 fn jump(vm: &mut VM<'_>, target: usize, parent_gas_cost: u64) -> Result<(), VMError> {
-    if vm.is_cancelled() {
-        return Err(VMError::from(crate::errors::InternalError::Custom(
-            "execution cancelled".to_string(),
-        )));
-    }
     // Check target address validity: the target has to be a JUMPDEST that is not part
     // of a literal (aka. a PUSH immediate). Both are answered by the bitmap, which only
     // has bits set for JUMPDESTs reached by the opcode walk.

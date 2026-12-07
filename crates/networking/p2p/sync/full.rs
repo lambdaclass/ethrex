@@ -95,7 +95,10 @@ async fn request_bodies_with_retry(
 /// on them fails forever with `state root missing`, so full sync must keep and re-execute
 /// them rather than skip them as "already canonical".
 pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, SyncError> {
-    Ok(store.is_canonical_sync(header.hash())? && store.has_state_root(header.state_root)?)
+    let hash = header.hash();
+    Ok(!store.is_block_stashed_accepted(hash)
+        && store.is_canonical_sync(hash)?
+        && store.has_state_root(header.state_root)?)
 }
 
 /// Whether the forkchoice head is already executed locally: its header is known and its
@@ -107,10 +110,16 @@ pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, Sync
 /// right after `engine_newPayload` executes the block, the follow-up FCU that would
 /// canonicalize it has not been applied yet.
 pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncError> {
-    match store.get_block_header_by_hash(sync_head)? {
-        Some(header) => Ok(store.has_state_root(header.state_root)?),
-        None => Ok(false),
+    // Read the header BEFORE checking `is_block_stashed_accepted` so this matches the
+    // mark-before-persist ordering in `stash_accepted_block`: a concurrent stash that marks
+    // and then writes the header cannot slip between a negative marker check and a header hit.
+    let Some(header) = store.get_block_header_by_hash(sync_head)? else {
+        return Ok(false);
+    };
+    if store.is_block_stashed_accepted(sync_head) {
+        return Ok(false);
     }
+    Ok(store.has_state_root(header.state_root)?)
 }
 
 /// Index of the first resume point in a single newest->oldest header batch, or `None` if the
@@ -804,7 +813,7 @@ async fn run_blocks_pipeline(
             .first()
             .map(|block| block.header.parent_hash)
             .unwrap_or_default();
-        for (block, bal) in blocks.into_iter().zip(bals.into_iter()) {
+        for (block, bal) in blocks.into_iter().zip(bals) {
             let block_hash = block.hash();
             blockchain
                 .add_block_pipeline_bounded(block, bal.map(Arc::new), DB_COMMIT_THRESHOLD)

@@ -28,8 +28,13 @@ bytes.workspace = true
 rustc-hash.workspace = true
 crossbeam.workspace = true
 rayon.workspace = true
+arc-swap.workspace = true
+hashbrown = { version = "0.16.1", default-features = false }
 tokio = { workspace = true, features = ["time", "rt", "sync", "macros"] }
 tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
@@ -40,11 +45,12 @@ tempfile.workspace = true
 path = "./blockchain.rs"
 
 [features]
-default = ["secp256k1", "rayon"]
+default = ["secp256k1", "rayon", "nightly-tco"]
 rayon = ["ethrex-vm/rayon"]
 secp256k1 = ["ethrex-common/secp256k1", "ethrex-vm/secp256k1"]
 c-kzg = ["ethrex-common/c-kzg", "ethrex-vm/c-kzg"]
 metrics = ["ethrex-metrics/transactions", "ethrex-metrics/metrics"]
+nightly-tco = ["ethrex-vm/nightly-tco"]
 testing = []
 
 [lints.clippy]

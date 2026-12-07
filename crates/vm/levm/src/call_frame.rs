@@ -44,6 +44,17 @@ impl Stack {
     }
 
     #[inline]
+    pub fn peek<const N: usize>(&self) -> Result<&[U256; N], ExceptionalHalt> {
+        const {
+            assert!(N <= STACK_LIMIT);
+        }
+        self.values
+            .get(self.offset..)
+            .and_then(|s| s.first_chunk::<N>())
+            .ok_or(ExceptionalHalt::StackUnderflow)
+    }
+
+    #[inline]
     pub fn pop<const N: usize>(&mut self) -> Result<&[U256; N], ExceptionalHalt> {
         // Compile-time check for stack underflow.
         const {
@@ -871,9 +882,14 @@ impl CallFrame {
     /// Increases gas consumption of CallFrame and Environment, returning an error if the callframe gas limit is reached.
     #[inline(always)]
     #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
-    #[expect(clippy::arithmetic_side_effects, reason = "arithmethic checked")]
     pub fn increase_consumed_gas(&mut self, gas: u64) -> Result<(), ExceptionalHalt> {
-        self.gas_remaining -= gas as i64;
+        // Reject costs > i64::MAX before narrowing to signed gas so release builds cannot wrap
+        // large u64 costs into a negative i64 (crediting gas) and debug builds cannot panic.
+        if gas > i64::MAX as u64 {
+            self.gas_remaining = -1;
+            return Err(ExceptionalHalt::OutOfGas);
+        }
+        self.gas_remaining = self.gas_remaining.saturating_sub(gas as i64);
 
         if self.gas_remaining < 0 {
             return Err(ExceptionalHalt::OutOfGas);
@@ -919,7 +935,31 @@ impl<'a> VM<'a> {
         }
         // Populate quickened basic-block table only on forks where fused dispatch is active
         // and when tracing / EIP-8141 validation aren't active.
-        if self.env.config.fork >= ethrex_common::types::Fork::Shanghai
+        // Under `nightly-tco` (without `perf_opcode_timings`), Shanghai+ non-debug frames run
+        // directly on raw bytecode via `run_dispatch_tco` and never read `basic_blocks`.
+        #[cfg(all(
+            feature = "nightly-tco",
+            not(feature = "perf_opcode_timings"),
+            not(target_os = "zkvm"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let uses_tco = {
+            #[cfg(feature = "debug")]
+            let debug_enabled = self.debug_mode.enabled;
+            #[cfg(not(feature = "debug"))]
+            let debug_enabled = false;
+            !debug_enabled
+        };
+        #[cfg(not(all(
+            feature = "nightly-tco",
+            not(feature = "perf_opcode_timings"),
+            not(target_os = "zkvm"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let uses_tco = false;
+
+        if !uses_tco
+            && self.env.config.fork >= ethrex_common::types::Fork::Shanghai
             && !self.opcode_tracer.active
             && !self.validation_observer.active
         {

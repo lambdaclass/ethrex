@@ -9,8 +9,10 @@ use crate::{
     eth::gas_tip_estimator::GasTipEstimator,
     rpc::{
         AUTHRPC_BODY_READ_TIMEOUT, AUTHRPC_BUDGET_WAIT_TIMEOUT, ClientVersion,
-        DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, NodeData, RpcApiContext,
-        authrpc_router, serve_public_body, start_api, start_block_executor,
+        DEFAULT_AUTHRPC_MAX_INFLIGHT_BODY_SIZE, DEFAULT_RPC_GAS_CAP, ExecutorDequeueGateState,
+        NodeData, RpcApiContext, authrpc_router, authrpc_router_with_ingress_notify,
+        handle_authrpc_request, serve_public_body, start_api, start_block_executor,
+        start_block_executor_with_gate,
     },
     utils::RpcNamespace,
 };
@@ -419,22 +421,97 @@ impl Drop for TestContext {
 pub async fn default_context_with_storage(storage: Store) -> TestContext {
     let syncer = Some(Arc::new(dummy_sync_manager().await));
     let peer_handler = Some(dummy_peer_handler(storage.clone()).await);
-    context_with(storage, syncer, peer_handler)
+    context_with(storage, syncer, peer_handler, None)
+}
+
+/// Test-only handle that pauses `block_executor` *before* calling `blocking_recv()` on the
+/// block worker channel so a subsequent payload genuinely resides in the channel until
+/// released, enabling deterministic channel queue-wait and persist-backlog assertions.
+/// Automatically releases on drop so panics never deadlock [`TestContext`] teardown.
+pub struct ExecutorGate {
+    state: Arc<ExecutorDequeueGateState>,
+}
+
+impl ExecutorGate {
+    /// Arm the gate so `block_executor` pauses *before* its next `blocking_recv()` call
+    /// right after finishing the next block.
+    pub fn arm_pause_after_next_block(&self) {
+        let mut guard = self.state.paused.lock().unwrap_or_else(|e| e.into_inner());
+        guard.2 = true;
+    }
+
+    /// Wait up to `timeout` until `block_executor` is paused before `blocking_recv()`
+    /// without blocking the current Tokio runtime worker.
+    pub async fn wait_entered(&self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.state.entered_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .state
+                .paused
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+            {
+                return;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("block_executor did not reach pre-recv gate within {timeout:?}")
+                });
+        }
+    }
+
+    /// Release `block_executor` to call `blocking_recv()`, capture dequeue telemetry, and
+    /// execute the queued block.
+    pub fn release(&self) {
+        let mut guard = self.state.paused.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = false;
+        guard.2 = false;
+        self.state.condvar.notify_all();
+    }
+}
+
+impl Drop for ExecutorGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Like [`default_context_with_storage`], returning an [`ExecutorGate`] to deterministically
+/// pause `block_executor` before `blocking_recv()`.
+pub async fn default_context_with_gated_executor(storage: Store) -> (TestContext, ExecutorGate) {
+    let syncer = Some(Arc::new(dummy_sync_manager().await));
+    let peer_handler = Some(dummy_peer_handler(storage.clone()).await);
+    let gate_state = Arc::new(ExecutorDequeueGateState {
+        paused: std::sync::Mutex::new((false, false, false)),
+        condvar: std::sync::Condvar::new(),
+        entered_notify: tokio::sync::Notify::new(),
+    });
+    let ctx = context_with(storage, syncer, peer_handler, Some(Arc::clone(&gate_state)));
+    (ctx, ExecutorGate { state: gate_state })
 }
 
 /// Like [`default_context_with_storage`], without a sync manager or peer handler, for
 /// tests that need neither.
 pub fn context_without_p2p(storage: Store) -> TestContext {
-    context_with(storage, None, None)
+    context_with(storage, None, None, None)
 }
 
 fn context_with(
     storage: Store,
     syncer: Option<Arc<SyncManager>>,
     peer_handler: Option<PeerHandler>,
+    dequeue_gate: Option<Arc<ExecutorDequeueGateState>>,
 ) -> TestContext {
     let blockchain = Arc::new(Blockchain::for_test_harness(storage.clone()));
-    let (block_worker_channel, executor) = start_block_executor(blockchain.clone());
+    let (block_worker_channel, executor) = match dequeue_gate {
+        Some(gate) => start_block_executor_with_gate(blockchain.clone(), gate),
+        None => start_block_executor(blockchain.clone()),
+    };
     let context = RpcApiContext {
         storage,
         blockchain,
@@ -583,6 +660,41 @@ pub async fn spawn_authrpc_server(
         AUTHRPC_BODY_READ_TIMEOUT,
     )
     .await
+}
+
+/// Like [`spawn_authrpc_server`], also returning a [`tokio::sync::Notify`] signaled
+/// immediately after the server's `reserve_body_budget` layer captures the request's
+/// ingress timestamp (before body extraction), so tests can synchronize pauses
+/// deterministically after server-side ingress admission.
+pub async fn spawn_authrpc_server_with_ingress_notify(
+    context: &RpcApiContext,
+    max_inflight_body_size: usize,
+) -> (AuthRpcTestServer, Arc<tokio::sync::Notify>) {
+    let on_ingress = Arc::new(tokio::sync::Notify::new());
+    let (consensus_liveness, _) = tokio::sync::watch::channel(());
+    let router = authrpc_router_with_ingress_notify(
+        context.clone(),
+        consensus_liveness,
+        max_inflight_body_size,
+        AUTHRPC_BUDGET_WAIT_TIMEOUT,
+        AUTHRPC_BODY_READ_TIMEOUT,
+        Arc::clone(&on_ingress),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    let task = tokio::spawn(async move {
+        crate::server::serve(
+            listener,
+            router,
+            crate::server::HttpServerConfig::default(),
+            stopped.cancelled_owned(),
+        )
+        .await
+        .unwrap()
+    });
+    (AuthRpcTestServer { addr, stop, task }, on_ingress)
 }
 
 /// Like [`spawn_authrpc_server`], with `budget_wait_timeout` and `body_read_timeout` in
@@ -751,6 +863,112 @@ pub fn parse_custody_columns(value: &Value) -> Result<Option<u128>, RpcErr> {
 /// Shim over the crate-private `engine::fork_choice::apply_custody_update`.
 pub fn apply_custody_update(context: &RpcApiContext, custody_columns: Option<u128>) {
     crate::engine::fork_choice::apply_custody_update(context, custody_columns)
+}
+
+/// Whether an `engine_newPayload` execution of `block_hash` is running (shim over the
+/// crate-private in-flight payload set).
+pub fn is_payload_in_flight(context: &RpcApiContext, block_hash: H256) -> bool {
+    context
+        .block_worker_channel
+        .in_flight()
+        .get(block_hash)
+        .is_some()
+}
+
+/// An `engine_newPayload` execution registered by [`hold_payload_in_flight`]. Dropping it
+/// abandons the execution, as a cancelled one is: requests waiting on it get an error and
+/// the block leaves the in-flight set.
+pub struct InFlightPayloadHold {
+    completion: crate::engine::in_flight::Completion,
+}
+
+impl InFlightPayloadHold {
+    /// Current number of watch receivers attached to this in-flight execution (for
+    /// deterministic follower synchronization in tests).
+    pub fn receiver_count(&self) -> usize {
+        self.completion.receiver_count()
+    }
+
+    /// Publishes a `VALID` outcome for `block_hash` to every waiting follower request.
+    pub fn publish_valid(self, block_hash: H256) {
+        self.completion
+            .publish(Ok(crate::types::payload::PayloadStatus::valid_with_hash(
+                block_hash,
+            )));
+    }
+}
+
+/// Registers `block_hash` as an `engine_newPayload` execution in progress, as the request
+/// that enqueues a block does, without enqueuing anything.
+///
+/// # Panics
+///
+/// Panics if an execution of `block_hash` is already running.
+pub fn hold_payload_in_flight(context: &RpcApiContext, block_hash: H256) -> InFlightPayloadHold {
+    let role: Result<crate::engine::in_flight::Role<()>, RpcErr> = context
+        .block_worker_channel
+        .in_flight()
+        .join_or_start(block_hash, || Ok(()));
+    match role {
+        Ok(crate::engine::in_flight::Role::Leader { completion, .. }) => {
+            InFlightPayloadHold { completion }
+        }
+        _ => panic!("an execution of {block_hash:#x} is already running"),
+    }
+}
+
+/// Replaces `context`'s block executor channel with a closed channel so tests can exercise
+/// failed-enqueue behavior end-to-end over HTTP.
+pub fn close_block_executor(context: &mut RpcApiContext) {
+    context.block_worker_channel = crate::rpc::BlockWorkerChannel::closed_for_test();
+}
+
+/// Drive [`handle_authrpc_request`] directly with a caller-supplied monotonic `ingress_at`
+/// timestamp so integration tests can verify exact restart-window label attribution across
+/// `cold_0_5m`, `warming_5_15m`, and `warm_15m_plus` boundaries.
+pub async fn call_authrpc_with_ingress_at(
+    context: &RpcApiContext,
+    body: String,
+    ingress_at: std::time::Instant,
+) -> Value {
+    let response = handle_authrpc_request(
+        axum::extract::State(context.clone()),
+        body,
+        None,
+        Some(ingress_at),
+    )
+    .await
+    .expect("Auth-RPC handler returned HTTP error");
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Cumulative number of `engine_newPayloadV5` requests handled via the raw fast path
+/// (rather than the `new_payload_v5_from_body` fallback).
+pub fn v5_raw_fast_path_hits() -> u64 {
+    crate::engine::payload::v5_raw_fast_path_hits()
+}
+
+/// Sends an `engine_forkchoiceUpdated` without payload attributes that waits at most
+/// `wait_timeout` before it applies, instead of the usual 7 s (shim over the crate-private
+/// forkchoice handler).
+pub async fn forkchoice_updated_with_wait_timeout(
+    context: &RpcApiContext,
+    fork_choice_state: &ForkChoiceState,
+    wait_timeout: Duration,
+) -> Result<Value, RpcErr> {
+    let (_, response) = crate::engine::fork_choice::handle_forkchoice_with_wait_timeout(
+        fork_choice_state,
+        context.clone(),
+        4,
+        false,
+        wait_timeout,
+    )
+    .await?;
+    serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
 }
 
 /// Shim over the crate-private `engine::blobs::parse_indices_bitarray`.

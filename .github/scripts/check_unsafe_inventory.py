@@ -167,7 +167,7 @@ def miri_runs():
         crate, filters, k = None, [], 0
         while k < len(args):
             a = args[k]
-            if a in ("-p", "--package", "--target", "--skip", "--features", "-F"):
+            if a in ("-p", "--package", "--target", "--skip", "--features", "-F", "--manifest-path"):
                 if a in ("-p", "--package"):
                     crate = args[k + 1]
                 k += 2

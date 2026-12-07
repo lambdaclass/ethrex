@@ -499,6 +499,7 @@ jobs:
           # cache keeps the build warm without touching GHCR.
           cache_write: ${{ github.event_name != 'workflow_dispatch' }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TAG_VERSION }}-${{ matrix.arch }}
+          pgo: "1"
           platforms: linux/${{ matrix.arch }}
           variant: l1
 

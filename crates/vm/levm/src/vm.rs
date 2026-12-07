@@ -17,12 +17,12 @@ use crate::{
         hook::{Hook, VmHooks},
     },
     memory::{CallData, Memory},
-    opcode_tracer::LevmOpcodeTracer,
+    opcode_tracer::{LevmOpcodeTracer, OpcodeTracerCheckpoint},
     opcodes::OpCodeFn,
     precompiles::{
         self, SIZE_PRECOMPILES_CANCUN, SIZE_PRECOMPILES_PRAGUE, SIZE_PRECOMPILES_PRE_CANCUN,
     },
-    tracing::LevmCallTracer,
+    tracing::{CallTracerCheckpoint, LevmCallTracer},
     validation_observer::ValidationObserver,
 };
 use bytes::Bytes;
@@ -32,7 +32,8 @@ use ethrex_common::{
     tracing::CallType,
     types::{
         AccessListEntry, Code, Fork, Frame, FrameMode, InitcodeBuffer, Log, Transaction, TxType,
-        block_access_list::BlockAccessListCheckpoint, fee_config::FeeConfig,
+        block_access_list::{BlockAccessListCheckpoint, TxCheckpoint},
+        fee_config::FeeConfig,
     },
 };
 use ethrex_crypto::Crypto;
@@ -41,7 +42,6 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     mem,
-    rc::Rc,
 };
 
 /// Storage mapping from slot key to value.
@@ -92,10 +92,11 @@ pub enum VMType {
 /// Most fields are private by design. The backup mechanism only works correctly
 /// if data modifications are append-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SubstateJournalEntry {
+pub(crate) enum SubstateJournalEntry {
     Selfdestruct(Address),
     AccessedAddress(Address),
     AccessedSlot(Address, H256),
+    SlotOriginal(Address, H256),
     CreatedAccount(Address),
     TransientStorage {
         key: (Address, U256),
@@ -104,7 +105,7 @@ enum SubstateJournalEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SubstateCheckpoint {
+pub(crate) struct SubstateCheckpoint {
     journal_len: usize,
     logs_len: usize,
     refunded_gas: u64,
@@ -114,9 +115,9 @@ struct SubstateCheckpoint {
 pub struct Substate {
     /// Undo journal for reverting nested call-frame substate mutations on failure.
     /// Committing a sub-call is O(1) (just pops a checkpoint); lookups are O(1) flat map hits.
-    journal: Vec<SubstateJournalEntry>,
+    pub(crate) journal: Vec<SubstateJournalEntry>,
     /// Stack of active checkpoints pushed by `push_backup`.
-    checkpoints: Vec<SubstateCheckpoint>,
+    pub(crate) checkpoints: Vec<SubstateCheckpoint>,
     /// Fork of the enclosing transaction. Lets the warmth helpers treat precompile addresses as
     /// always-warm without occupying a hashset slot (EIP-2929). Constant for a tx.
     fork: Fork,
@@ -126,7 +127,7 @@ pub struct Substate {
     /// Precompiles are NOT stored here; they are warm by construction (see `is_warm_precompile`).
     accessed_addresses: AccessedAddresses,
     /// Storage slots accessed per address (for EIP-2929 warm/cold gas costs).
-    accessed_storage_slots: AccessedStorageSlots,
+    pub(crate) accessed_storage_slots: AccessedStorageSlots,
     /// Addresses supplied in the transaction's initial EIP-2930 access list (preserved in
     /// `make_access_list` even when they have no accessed storage keys).
     initial_access_list_addresses: Vec<Address>,
@@ -135,10 +136,20 @@ pub struct Substate {
     /// Accumulated gas refund (e.g., from storage clears).
     pub refunded_gas: u64,
     /// Transient storage (EIP-1153), cleared at end of transaction.
-    transient_storage: TransientStorage,
+    pub(crate) transient_storage: TransientStorage,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
+    /// Reusable scratch buffer for large custom-`Crypto` `KECCAK256` (>128B) and precompile
+    /// (>256B) snapshots. Lives on `Substate` so `VM::new_pooled_with_substate` /
+    /// `reclaim_into_with_substate` reuses its capacity across transactions on bump-allocated
+    /// zkVM guests, wrapped in `std::sync::Mutex` so `Substate` preserves `Send + Sync`.
+    pub(crate) keccak_scratch: std::sync::Mutex<Vec<u8>>,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Substate>();
+};
 
 impl Substate {
     pub fn from_accesses(
@@ -167,6 +178,7 @@ impl Substate {
             refunded_gas: 0,
             transient_storage: TransientStorage::default(),
             logs: Vec::new(),
+            keccak_scratch: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -184,6 +196,12 @@ impl Substate {
             _ => SIZE_PRECOMPILES_PRE_CANCUN,
         };
         (n >= 1 && u64::from(n) <= max_contiguous) || (n == 0x100 && self.fork >= Fork::Osaka)
+    }
+
+    /// Number of active substate backup checkpoints.
+    #[inline]
+    pub(crate) fn backup_depth(&self) -> usize {
+        self.checkpoints.len()
     }
 
     /// Push a checkpoint that can be either reverted or committed. All data up to this point is
@@ -226,6 +244,11 @@ impl Substate {
                         SubstateJournalEntry::AccessedSlot(addr, key) => {
                             if let Some(slot) = self.accessed_storage_slots.get_mut(&(addr, key)) {
                                 slot.warm = false;
+                            }
+                        }
+                        SubstateJournalEntry::SlotOriginal(addr, key) => {
+                            if let Some(slot) = self.accessed_storage_slots.get_mut(&(addr, key)) {
+                                slot.original = None;
                             }
                         }
                         SubstateJournalEntry::CreatedAccount(addr) => {
@@ -328,7 +351,17 @@ impl Substate {
                     .push(SubstateJournalEntry::AccessedSlot(address, key));
             }
         }
-        let original = *entry.original.get_or_insert(current_value);
+        let original = match entry.original {
+            Some(orig) => orig,
+            None => {
+                entry.original = Some(current_value);
+                if !self.checkpoints.is_empty() {
+                    self.journal
+                        .push(SubstateJournalEntry::SlotOriginal(address, key));
+                }
+                current_value
+            }
+        };
         (original, was_cold)
     }
 
@@ -425,10 +458,16 @@ impl Substate {
         }
     }
 
-    /// Extract all logs in order by moving out of the substate (zero clone).
+    /// Extract all logs emitted in the current scope (zero-clone move when no outer backup
+    /// checkpoint holds earlier logs, preserving any pre-existing outer-checkpoint logs).
     #[inline]
     pub fn take_logs(&mut self) -> Vec<Log> {
-        std::mem::take(&mut self.logs)
+        let start = self.checkpoints.last().map_or(0, |cp| cp.logs_len);
+        if start == 0 {
+            std::mem::take(&mut self.logs)
+        } else {
+            self.logs.split_off(start.min(self.logs.len()))
+        }
     }
 
     /// Extract all logs in order.
@@ -443,10 +482,14 @@ impl Substate {
     /// `commit_backup()` to return only the logs emitted during the current scope.
     #[inline]
     pub fn current_logs(&self) -> Vec<Log> {
-        let start = self.checkpoints.last().map_or(0, |cp| cp.logs_len);
+        let start = self
+            .checkpoints
+            .last()
+            .map_or(0, |cp| cp.logs_len)
+            .min(self.logs.len());
         #[expect(
             clippy::indexing_slicing,
-            reason = "checkpoint logs_len <= self.logs.len()"
+            reason = "start is clamped to self.logs.len()"
         )]
         self.logs[start..].to_vec()
     }
@@ -458,6 +501,19 @@ impl Substate {
     pub fn logs_len(&self) -> usize {
         let start = self.checkpoints.last().map_or(0, |cp| cp.logs_len);
         self.logs.len().saturating_sub(start)
+    }
+
+    /// Total number of logs currently recorded across all open scopes.
+    #[inline]
+    pub(crate) fn total_logs_len(&self) -> usize {
+        self.logs.len()
+    }
+
+    /// Truncates the log vector back to `len` (used to undo uncommitted logs on early settlement
+    /// failure without altering active backup checkpoints).
+    #[inline]
+    pub(crate) fn truncate_logs(&mut self, len: usize) {
+        self.logs.truncate(len);
     }
 
     /// Push a log record.
@@ -587,6 +643,116 @@ pub struct PrefixSimResult {
     pub total_gas_used: u64,
 }
 
+/// Per-TCO-chain hot caches invalidated immediately upon exiting TCO in `run_dispatch_tco`.
+///
+/// # Safety & Aliasing Invariants
+/// 1. **Single-root DB provenance**: While `db_ptr` is non-null (for the duration of an
+///    uninterrupted TCO handler chain), no TCO handler may read or reborrow `VM::db` directly.
+///    All in-chain database reads/writes must project disjoint fields from `db_ptr` via
+///    `addr_of!` / `addr_of_mut!` (flags such as `has_tx_reads` are captured in [`Self::enter_chain`]
+///    before `db_ptr` is created).
+/// 2. **Address & borrow stability**: Inside an uninterrupted TCO chain, neither
+///    `db.current_accounts_state`, `account.storage`, nor `substate.accessed_storage_slots` ever
+///    inserts, removes, or rehashes entries, and `current_call_frame.to` never changes. Whenever a
+///    handler is about to call `get_mut` on `accessed_storage_slots` or `(*acc_ptr).storage` (or
+///    take `&mut substate`), it must first clear the matching cached pointers via
+///    [`Self::clear_last_slot`] so no stale raw pointer is dereferenced after a map reborrow.
+/// 3. **Coupled slot-cache invariant**: `last_slot_ptr` is non-null if and only if
+///    `last_access_ptr`, `cached_to_account`, and `db_ptr` are all non-null and mutually
+///    consistent for `(current_call_frame.to, last_slot_u256)`. All updates must go through
+///    [`Self::enter_chain`], [`Self::set_last_slot`], [`Self::clear_last_slot`],
+///    [`Self::clear_slot_pointers`], and [`Self::clear_pointers`].
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) struct TcoSlotCache {
+    pub(crate) last_slot_u256: U256,
+    pub(crate) db_ptr: *mut GeneralizedDatabase,
+    pub(crate) cached_to_account: *mut crate::account::LevmAccount,
+    pub(crate) last_slot_ptr: *mut U256,
+    pub(crate) last_access_ptr: *mut SlotAccess,
+    pub(crate) is_native_keccak: bool,
+    pub(crate) has_tx_reads: bool,
+}
+
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl Default for TcoSlotCache {
+    fn default() -> Self {
+        Self {
+            last_slot_u256: U256::zero(),
+            db_ptr: core::ptr::null_mut(),
+            cached_to_account: core::ptr::null_mut(),
+            last_slot_ptr: core::ptr::null_mut(),
+            last_access_ptr: core::ptr::null_mut(),
+            is_native_keccak: false,
+            has_tx_reads: false,
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl TcoSlotCache {
+    /// Initializes per-chain DB state before entering a TCO handler chain.
+    /// Captures `has_tx_reads` before deriving `db_ptr` so in-chain env opcodes never touch
+    /// `VM::db` directly while `db_ptr` is live.
+    #[inline(always)]
+    pub(crate) fn enter_chain(&mut self, db: &mut GeneralizedDatabase) {
+        self.clear_slot_pointers();
+        self.has_tx_reads = db.tx_reads.is_some();
+        self.db_ptr = core::ptr::from_mut(db);
+    }
+
+    /// Installs a verified warm slot entry into the 1-entry cache atomically.
+    #[inline(always)]
+    pub(crate) fn set_last_slot(
+        &mut self,
+        slot_u256: U256,
+        slot_ptr: *mut U256,
+        access_ptr: *mut SlotAccess,
+    ) {
+        debug_assert!(!self.db_ptr.is_null());
+        debug_assert!(!self.cached_to_account.is_null());
+        debug_assert!(!slot_ptr.is_null());
+        debug_assert!(!access_ptr.is_null());
+        self.last_slot_u256 = slot_u256;
+        self.last_slot_ptr = slot_ptr;
+        self.last_access_ptr = access_ptr;
+    }
+
+    /// Invalidates the 1-entry slot pointers before re-borrowing `accessed_storage_slots`,
+    /// `account.storage`, or `substate`.
+    #[inline(always)]
+    pub(crate) fn clear_last_slot(&mut self) {
+        self.last_slot_ptr = core::ptr::null_mut();
+        self.last_access_ptr = core::ptr::null_mut();
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_slot_pointers(&mut self) {
+        self.cached_to_account = core::ptr::null_mut();
+        self.clear_last_slot();
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_pointers(&mut self) {
+        self.db_ptr = core::ptr::null_mut();
+        self.clear_slot_pointers();
+    }
+}
+
 pub struct VM<'a> {
     /// Stack of parent call frames (for nested calls).
     pub call_frames: Vec<CallFrame>,
@@ -636,6 +802,10 @@ pub struct VM<'a> {
     /// Always `None` during canonical execution (zero overhead); set by speculative warmers so
     /// CPU-heavy transactions abort immediately once canonical execution finishes.
     pub cancel_check: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Whether this VM invocation is a speculative warming/prewarming run rather than canonical
+    /// demand execution (keeps EIP-7702 authority cache insertions in the bounded probationary
+    /// tier so speculative runs cannot evict demand-verified authorities).
+    pub speculative: bool,
 
     /// Whether the top-level call-frame backup must be PRESERVED (deep-cloned) on the
     /// revert / invalid-tx paths because a `BackupHook` will read it in `finalize_execution`
@@ -721,6 +891,14 @@ pub struct VM<'a> {
     /// generation, the stateless validator itself) — those paths can't supply
     /// one without a dependency cycle or recursion.
     pub stateless_validator: Option<&'a dyn crate::StatelessValidator>,
+    /// Per-TCO-chain warm-storage & crypto fast-path cache (invalidated on TCO exit).
+    #[cfg(all(
+        feature = "nightly-tco",
+        not(feature = "perf_opcode_timings"),
+        not(target_os = "zkvm"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) tco_cache: TcoSlotCache,
 }
 
 /// secp256k1 group order `n`.
@@ -1062,12 +1240,9 @@ impl<'a> VM<'a> {
         self.call_frames.clear();
         self.current_call_frame.calldata = CallData::default();
         let mut root_memory = self.current_call_frame.memory;
-        debug_assert_eq!(
-            Rc::strong_count(&root_memory.buffer),
-            1,
-            "root memory buffer must be Rc-unique at reclaim; a frame is still holding it and \
-             would observe the reset_for_reuse clear",
-        );
+        // When no external caller retained a `Memory`/`CallData` clone, `reset_for_reuse` clears
+        // the backing `Vec<u8>` in place and preserves capacity; if a host still holds a clone,
+        // `reset_for_reuse` detaches cleanly instead of corrupting the retained view.
         root_memory.reset_for_reuse();
         memory_pool.push(root_memory);
     }
@@ -1142,6 +1317,7 @@ impl<'a> VM<'a> {
             initcode_pool: Vec::new(),
             vm_type,
             cancel_check: None,
+            speculative: false,
             preserve_top_level_backup,
             state_gas_used: 0,
             state_gas_reservoir: 0,
@@ -1181,6 +1357,13 @@ impl<'a> VM<'a> {
             opcode_table: VM::build_opcode_table(fork),
             crypto,
             stateless_validator,
+            #[cfg(all(
+                feature = "nightly-tco",
+                not(feature = "perf_opcode_timings"),
+                not(target_os = "zkvm"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            tco_cache: TcoSlotCache::default(),
         };
 
         if vm.tracer.active {
@@ -1275,32 +1458,36 @@ impl<'a> VM<'a> {
             "credit_state_gas_refund called pre-Amsterdam"
         );
         // LIFO: drain the frame's spill (gas borrowed from gas_remaining) first.
+        // Compute every checked counter BEFORE mutating any field so an overflow/underflow error
+        // can never leave partially updated state-gas accounting behind.
         let from_gas_left = self.current_call_frame.frame_state_gas_spilled.min(amount);
-        // Return the spilled portion to gas_remaining (i64).
-        self.current_call_frame.gas_remaining = self
+        let new_gas_remaining = self
             .current_call_frame
             .gas_remaining
             .checked_add(i64::try_from(from_gas_left).map_err(|_| InternalError::Overflow)?)
             .ok_or(InternalError::Overflow)?;
-        // Safe: from_gas_left = min(spill, amount) <= frame_state_gas_spilled.
-        self.current_call_frame.frame_state_gas_spilled -= from_gas_left;
-        // Block accounting: the refilled spill is no longer regular gas.
-        self.state_gas_spill = self
+        let new_state_gas_spill = self
             .state_gas_spill
             .checked_sub(from_gas_left)
             .ok_or(InternalError::Underflow)?;
-        // The remainder of the refund flows into the shared reservoir.
         // Safe: from_gas_left = min(spill, amount) <= amount.
         let to_reservoir = amount - from_gas_left;
-        self.state_gas_reservoir = self
+        let new_state_gas_reservoir = self
             .state_gas_reservoir
             .checked_add(to_reservoir)
             .ok_or(InternalError::Overflow)?;
         // state_gas_used always drops by the full amount (may go negative).
-        self.state_gas_used = self
+        let new_state_gas_used = self
             .state_gas_used
             .checked_sub(i64::try_from(amount).map_err(|_| InternalError::Overflow)?)
             .ok_or(InternalError::Overflow)?;
+
+        self.current_call_frame.gas_remaining = new_gas_remaining;
+        // Safe: from_gas_left = min(spill, amount) <= frame_state_gas_spilled.
+        self.current_call_frame.frame_state_gas_spilled -= from_gas_left;
+        self.state_gas_spill = new_state_gas_spill;
+        self.state_gas_reservoir = new_state_gas_reservoir;
+        self.state_gas_used = new_state_gas_used;
         Ok(())
     }
 
@@ -1501,78 +1688,331 @@ impl<'a> VM<'a> {
             return self.execute_frame_tx();
         }
 
-        if let Err(e) = self.prepare_execution() {
-            // Restore cache to state previous to this Tx execution because this Tx is invalid.
-            // Consume the backup unless a `BackupHook` will read it (L2 / stateless); on L1 it
-            // is dead once the cache is restored.
-            if self.preserve_top_level_backup {
-                self.restore_cache_state()?;
-            } else {
-                self.restore_cache_state_consuming()?;
+        // Capture pre-prepare state and arm a tx-scoped rollback guard across `prepare_execution`,
+        // execution, and `finalize_execution` so any invalid-tx error, propagating abort
+        // (`Cancelled`, `InternalError`), finalization error, or panic unwind restores DB,
+        // tx-level BAL (`tx_restore`), substate (incl. prepare-time warmth/refunds/logs and CREATE
+        // logs), root frame state gas, VM state gas, and tracer cleanly.
+        struct ExecuteAbortRollbackGuard<'a, 'b> {
+            vm: &'a mut VM<'b>,
+            tx_start_checkpoint: Option<StateJournalCheckpoint>,
+            tx_bal_checkpoint: Option<TxCheckpoint>,
+            substate_backups_before: usize,
+            saved_tracer_checkpoint: CallTracerCheckpoint,
+            saved_opcode_tracer_checkpoint: OpcodeTracerCheckpoint,
+            state_gas_used_at_tx_entry: i64,
+            state_gas_reservoir_at_tx_entry: u64,
+            state_gas_reservoir_initial_at_tx_entry: u64,
+            state_gas_spill_at_tx_entry: u64,
+            intrinsic_state_gas_at_tx_entry: u64,
+            value_new_account_charged_at_tx_entry: bool,
+            saved_prep_baseline_state_gas: i64,
+            saved_prep_baseline_reservoir: u64,
+            saved_prep_baseline_state_gas_spill: u64,
+            root_frame_pc: usize,
+            root_frame_gas_remaining: i64,
+            root_frame_code_address: Address,
+            root_frame_bytecode: Option<Code>,
+            root_frame_stack: Option<Vec<U256>>,
+            root_frame_memory: Option<Vec<u8>>,
+            root_frame_sub_return_data: Vec<u8>,
+            root_frame_sub_return_data_ptr: usize,
+            root_frame_sub_return_data_len: usize,
+            saved_root_journal_checkpoint: Option<StateJournalCheckpoint>,
+            saved_prep_region_backup_marker: Option<StateJournalCheckpoint>,
+            root_frame_state_gas_spilled: u64,
+            root_frame_state_gas_used_at_entry: i64,
+            saved_pending_prep_oog: bool,
+            completed: bool,
+        }
+        impl ExecuteAbortRollbackGuard<'_, '_> {
+            fn rollback_inner(&mut self) -> Result<(), VMError> {
+                while self.vm.substate.backup_depth() > self.substate_backups_before {
+                    self.vm.substate.revert_backup();
+                }
+                let mut rollback_res = if let Some(cp) = self.tx_start_checkpoint.take() {
+                    self.vm.state_journal.rollback(cp, self.vm.db)
+                } else {
+                    Ok(())
+                };
+                if let Some(bal_cp) = self.tx_bal_checkpoint.take()
+                    && let Some(recorder) = self.vm.db.bal_recorder.as_mut()
+                {
+                    recorder.tx_restore(bal_cp);
+                }
+                // Restore the root call frame to its exact tx-entry state (including pre-existing
+                // journal boundaries, resolved code, stack, memory, and return data).
+                if !self.vm.call_frames.is_empty() {
+                    let mut frames = mem::take(&mut self.vm.call_frames).into_iter();
+                    if let Some(root_frame) = frames.next() {
+                        let mut active = mem::replace(&mut self.vm.current_call_frame, root_frame);
+                        active.stack.clear();
+                        self.vm.stack_pool.push(active.stack);
+                    }
+                    for mut frame in frames {
+                        frame.stack.clear();
+                        self.vm.stack_pool.push(frame.stack);
+                    }
+                }
+                if let Some(cp) = self.saved_root_journal_checkpoint.take() {
+                    self.vm.current_call_frame.journal_checkpoint = cp;
+                }
+                if let Some(cp) = self.saved_prep_region_backup_marker.take() {
+                    self.vm.prep_region_backup_marker = cp;
+                }
+                self.vm.current_call_frame.pc = self.root_frame_pc;
+                self.vm.current_call_frame.gas_remaining = self.root_frame_gas_remaining;
+                self.vm.current_call_frame.code_address = self.root_frame_code_address;
+                if let Some(code) = self.root_frame_bytecode.take() {
+                    self.vm.current_call_frame.bytecode = code;
+                }
+                self.vm.current_call_frame.stack.clear();
+                if let Some(saved_stack) = self.root_frame_stack.take() {
+                    for word in saved_stack.into_iter().rev() {
+                        let _ = self.vm.current_call_frame.stack.push(word);
+                    }
+                }
+                self.vm.current_call_frame.memory.reset_for_reuse();
+                if let Some(saved_mem) = self.root_frame_memory.take()
+                    && let Err(err) = self.vm.current_call_frame.memory.store_data(0, &saved_mem)
+                    && rollback_res.is_ok()
+                {
+                    rollback_res = Err(err);
+                }
+                self.vm.current_call_frame.frame_state_gas_spilled =
+                    self.root_frame_state_gas_spilled;
+                self.vm.current_call_frame.state_gas_used_at_entry =
+                    self.root_frame_state_gas_used_at_entry;
+                self.vm.state_gas_used = self.state_gas_used_at_tx_entry;
+                self.vm.state_gas_reservoir = self.state_gas_reservoir_at_tx_entry;
+                self.vm.state_gas_reservoir_initial = self.state_gas_reservoir_initial_at_tx_entry;
+                self.vm.state_gas_spill = self.state_gas_spill_at_tx_entry;
+                self.vm.intrinsic_state_gas = self.intrinsic_state_gas_at_tx_entry;
+                self.vm.value_new_account_charged = self.value_new_account_charged_at_tx_entry;
+                self.vm.prep_baseline_state_gas = self.saved_prep_baseline_state_gas;
+                self.vm.prep_baseline_reservoir = self.saved_prep_baseline_reservoir;
+                self.vm.prep_baseline_state_gas_spill = self.saved_prep_baseline_state_gas_spill;
+                self.vm.pending_prep_oog = self.saved_pending_prep_oog;
+                self.vm.tracer.rollback(self.saved_tracer_checkpoint);
+                self.vm
+                    .opcode_tracer
+                    .rollback(self.saved_opcode_tracer_checkpoint.clone());
+                // Only replace `sub_return_data` if it changed during execution (avoiding
+                // dropping an untouched pre-existing `Bytes` buffer during unwind), and run
+                // after all state/DB/gas/tracer restoration has completed.
+                if (
+                    self.vm.current_call_frame.sub_return_data.as_ptr().addr(),
+                    self.vm.current_call_frame.sub_return_data.len(),
+                ) != (
+                    self.root_frame_sub_return_data_ptr,
+                    self.root_frame_sub_return_data_len,
+                ) || self.vm.current_call_frame.sub_return_data.as_ref()
+                    != self.root_frame_sub_return_data.as_slice()
+                {
+                    self.vm.current_call_frame.sub_return_data =
+                        Bytes::from(mem::take(&mut self.root_frame_sub_return_data));
+                }
+                rollback_res
             }
-            return Err(e);
         }
-
-        // Clear state journal so that changes made in prepare_execution are written in stone.
-        // We want to apply these changes even if the Tx reverts. E.g. Incrementing sender nonce
-        self.state_journal.clear();
-        self.current_call_frame.journal_checkpoint = StateJournalCheckpoint::default();
-
-        // Empty bytecode would only execute STOP; skip the dispatch loop.
-        // The BAL checkpoint below is intentionally skipped: a codeless transfer cannot
-        // fail past this point and has no inner calls, so there's nothing to roll back.
-        if self.is_simple_transfer_fast_path() {
-            // EIP-8037: no `refill_frame_state_gas` needed here — a codeless transfer always
-            // succeeds, runs no opcodes, and charges no execution state gas, so the frame's
-            // `frame_state_gas_spilled` is 0 and `state_gas_used` equals its entry baseline.
-            #[expect(clippy::as_conversions, reason = "gas_remaining is non-negative here")]
-            let gas_used = self
-                .current_call_frame
-                .gas_limit
-                .checked_sub(self.current_call_frame.gas_remaining as u64)
-                .ok_or(InternalError::Underflow)?;
-            let context_result = ContextResult {
-                result: TxResult::Success,
-                gas_used,
-                gas_spent: gas_used,
-                output: Bytes::new(),
-            };
-            return self.finalize_execution(context_result);
-        }
-
-        // EIP-7928: Take a BAL checkpoint AFTER clearing the backup. This captures the state
-        // after prepare_execution (nonce increment, etc.) but before actual execution.
-        // When the top-level call fails, we restore to this checkpoint so that inner call
-        // state changes (like value transfers) are reverted from the BAL.
-        self.current_call_frame.journal_checkpoint.bal_checkpoint =
-            self.db.bal_recorder.as_ref().map(|r| r.checkpoint());
-
-        // EIP-8037: skip the CREATE nonce bump / endowment / collision check when the
-        // atomic prepare region OOG'd (`pending_prep_oog`). EELS raises in
-        // `prepare_dispatch` before `process_create_message` runs, so the contract is
-        // never created — `run_execution` below emits the full-gas revert. Bumping the
-        // nonce here would leave a phantom nonce=1 the region rollback can't reach.
-        if !self.pending_prep_oog && self.is_create()? {
-            // Create contract, reverting the Tx if address is already occupied.
-            if let Some(context_result) = self.handle_create_transaction()? {
-                let report = self.finalize_execution(context_result)?;
-                return Ok(report);
+        impl Drop for ExecuteAbortRollbackGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let _ = self.rollback_inner();
+                }
             }
         }
 
+        let root_frame_memory = if self.current_call_frame.memory.is_empty() {
+            None
+        } else {
+            let mem_len = self.current_call_frame.memory.len();
+            Some(
+                self.current_call_frame
+                    .memory
+                    .load_range(0, mem_len)?
+                    .to_vec(),
+            )
+        };
+        let tx_start_checkpoint = self.state_journal.checkpoint(None);
+        let tx_bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.tx_checkpoint());
+        let substate_backups_before = self.substate.backup_depth();
+        let saved_tracer_checkpoint = self.tracer.checkpoint();
+        let saved_opcode_tracer_checkpoint = self.opcode_tracer.checkpoint();
+        let state_gas_used_at_tx_entry = self.state_gas_used;
+        let state_gas_reservoir_at_tx_entry = self.state_gas_reservoir;
+        let state_gas_reservoir_initial_at_tx_entry = self.state_gas_reservoir_initial;
+        let state_gas_spill_at_tx_entry = self.state_gas_spill;
+        let intrinsic_state_gas_at_tx_entry = self.intrinsic_state_gas;
+        let value_new_account_charged_at_tx_entry = self.value_new_account_charged;
+        let saved_prep_baseline_state_gas = self.prep_baseline_state_gas;
+        let saved_prep_baseline_reservoir = self.prep_baseline_reservoir;
+        let saved_prep_baseline_state_gas_spill = self.prep_baseline_state_gas_spill;
+        let root_frame_pc = self.current_call_frame.pc;
+        let root_frame_gas_remaining = self.current_call_frame.gas_remaining;
+        let root_frame_code_address = self.current_call_frame.code_address;
+        let root_frame_bytecode = self.current_call_frame.bytecode.clone();
+        let root_frame_stack = if self.current_call_frame.stack.is_empty() {
+            None
+        } else {
+            self.current_call_frame
+                .stack
+                .values
+                .get(self.current_call_frame.stack.offset..)
+                .map(<[U256]>::to_vec)
+        };
+        // Copy non-empty return data into a plain `Vec<u8>` (empty `Vec::new()` in the common
+        // case) and record its `(ptr, len)` identity so dropping `exec_guard` on commit never
+        // invokes a custom `Bytes` destructor and rollback skips overwriting an unchanged buffer.
+        let root_frame_sub_return_data_ptr =
+            self.current_call_frame.sub_return_data.as_ptr().addr();
+        let root_frame_sub_return_data_len = self.current_call_frame.sub_return_data.len();
+        let root_frame_sub_return_data = if self.current_call_frame.sub_return_data.is_empty() {
+            Vec::new()
+        } else {
+            self.current_call_frame.sub_return_data.to_vec()
+        };
+        let saved_root_journal_checkpoint = self.current_call_frame.journal_checkpoint.clone();
+        let saved_prep_region_backup_marker = self.prep_region_backup_marker.clone();
+        let root_frame_state_gas_spilled = self.current_call_frame.frame_state_gas_spilled;
+        let root_frame_state_gas_used_at_entry = self.current_call_frame.state_gas_used_at_entry;
+        let saved_pending_prep_oog = self.pending_prep_oog;
+        // Push a tx-scoped substate backup before `prepare_execution` so preparation-time warmth,
+        // refunds, and transfer logs (as well as CREATE substate) are rolled back if the
+        // transaction aborts or panics. `take_logs()` splits off only logs emitted past this
+        // checkpoint's `logs_len`, preserving any pre-existing outer-checkpoint logs.
         self.substate.push_backup();
-        let context_result = self.run_execution()?;
 
-        let report = self.finalize_execution(context_result)?;
+        let mut exec_guard = ExecuteAbortRollbackGuard {
+            vm: self,
+            tx_start_checkpoint: Some(tx_start_checkpoint),
+            tx_bal_checkpoint,
+            substate_backups_before,
+            saved_tracer_checkpoint,
+            saved_opcode_tracer_checkpoint,
+            state_gas_used_at_tx_entry,
+            state_gas_reservoir_at_tx_entry,
+            state_gas_reservoir_initial_at_tx_entry,
+            state_gas_spill_at_tx_entry,
+            intrinsic_state_gas_at_tx_entry,
+            value_new_account_charged_at_tx_entry,
+            saved_prep_baseline_state_gas,
+            saved_prep_baseline_reservoir,
+            saved_prep_baseline_state_gas_spill,
+            root_frame_pc,
+            root_frame_gas_remaining,
+            root_frame_code_address,
+            root_frame_bytecode: Some(root_frame_bytecode),
+            root_frame_stack,
+            root_frame_memory,
+            root_frame_sub_return_data,
+            root_frame_sub_return_data_ptr,
+            root_frame_sub_return_data_len,
+            saved_root_journal_checkpoint: Some(saved_root_journal_checkpoint),
+            saved_prep_region_backup_marker: Some(saved_prep_region_backup_marker),
+            root_frame_state_gas_spilled,
+            root_frame_state_gas_used_at_entry,
+            saved_pending_prep_oog,
+            completed: false,
+        };
 
-        Ok(report)
+        let tx_result: Result<ExecutionReport, VMError> = (|| {
+            exec_guard.vm.prepare_execution()?;
+
+            // Empty bytecode would only execute STOP; skip the dispatch loop.
+            // The post-prepare BAL checkpoint below is intentionally skipped: a codeless transfer
+            // cannot fail past this point and has no inner calls, so there's nothing to roll back
+            // on EVM revert (while `exec_guard` still covers any `finalize_execution` failure).
+            if exec_guard.vm.is_simple_transfer_fast_path() {
+                exec_guard.vm.current_call_frame.journal_checkpoint =
+                    exec_guard.vm.state_journal.checkpoint(None);
+                // EIP-8037: no `refill_frame_state_gas` needed here — a codeless transfer always
+                // succeeds, runs no opcodes, and charges no execution state gas, so the frame's
+                // `frame_state_gas_spilled` is 0 and `state_gas_used` equals its entry baseline.
+                #[expect(clippy::as_conversions, reason = "gas_remaining is non-negative here")]
+                let gas_used = exec_guard
+                    .vm
+                    .current_call_frame
+                    .gas_limit
+                    .checked_sub(exec_guard.vm.current_call_frame.gas_remaining as u64)
+                    .ok_or(InternalError::Underflow)?;
+                let context_result = ContextResult {
+                    result: TxResult::Success,
+                    gas_used,
+                    gas_spent: gas_used,
+                    output: Bytes::new(),
+                };
+                return exec_guard.vm.finalize_execution(context_result);
+            }
+
+            // Keep `prepare_execution` entries below this post-prepare checkpoint on `state_journal`
+            // instead of clearing them:
+            // - A normal EVM revert rolls back ONLY to this post-prepare checkpoint (keeping sender
+            //   nonce and upfront fee payment written in stone while reverting execution + BAL writes).
+            // - An aborted transaction (`Cancelled`, `InternalError`, finalization failure, or panic
+            //   unwind) rolls back ALL the way to `tx_start_checkpoint` + `tx_bal_checkpoint`.
+            exec_guard.vm.current_call_frame.journal_checkpoint =
+                exec_guard.vm.state_journal.checkpoint(
+                    exec_guard
+                        .vm
+                        .db
+                        .bal_recorder
+                        .as_ref()
+                        .map(|r| r.checkpoint()),
+                );
+
+            // EIP-8037: skip the CREATE nonce bump / endowment / collision check when the
+            // atomic prepare region OOG'd (`pending_prep_oog`). EELS raises in
+            // `prepare_dispatch` before `process_create_message` runs, so the contract is
+            // never created — `run_execution` below emits the full-gas revert. Bumping the
+            // nonce here would leave a phantom nonce=1 the region rollback can't reach.
+            if !exec_guard.vm.pending_prep_oog && exec_guard.vm.is_create()? {
+                // Create contract, reverting the Tx if address is already occupied.
+                if let Some(context_result) = exec_guard.vm.handle_create_transaction()? {
+                    return exec_guard.vm.finalize_execution(context_result);
+                }
+            }
+
+            let tx_scoped_backup_depth = exec_guard.vm.substate.backup_depth();
+            exec_guard.vm.substate.push_backup();
+            let context_result = exec_guard.vm.run_execution()?;
+            // Normal bytecode execution settles the execution-scoped substate backup in
+            // `handle_state_backup`, whereas a top-level precompile call returns early from
+            // `run_execution`. Settle the execution-scoped backup here (leaving only the outer
+            // tx-scoped backup with `logs_len == 0`) before `finalize_execution` drains `substate.logs`.
+            while exec_guard.vm.substate.backup_depth() > tx_scoped_backup_depth {
+                if context_result.is_success() {
+                    exec_guard.vm.substate.commit_backup();
+                } else {
+                    exec_guard.vm.substate.revert_backup();
+                }
+            }
+
+            exec_guard.vm.finalize_execution(context_result)
+        })();
+
+        match tx_result {
+            Ok(report) => {
+                while exec_guard.vm.substate.backup_depth() > substate_backups_before {
+                    exec_guard.vm.substate.commit_backup();
+                }
+                exec_guard.completed = true;
+                Ok(report)
+            }
+            Err(err) => {
+                // Propagate any rollback failure on ordinary `Err` returns rather than silently
+                // leaving partial transaction state behind.
+                let rollback_res = exec_guard.rollback_inner();
+                exec_guard.completed = true;
+                rollback_res?;
+                Err(err)
+            }
+        }
     }
 
     /// Execute a frame transaction (EIP-8141).
     /// This bypasses the normal prepare/finalize hooks and orchestrates per-frame execution.
     fn execute_frame_tx(&mut self) -> Result<ExecutionReport, VMError> {
-        use crate::errors::TxResult;
-
         // EIP-8141 fork gating: reject frame transactions observed in a block or
         // submitted to any non-mempool entry point before Hegota activates.
         if self.env.config.fork < Fork::Hegota {
@@ -1647,8 +2087,22 @@ impl<'a> VM<'a> {
             ));
         }
 
-        // Initialize FrameTxContext
+        // EIP-8141: every outer signature must validate before installing `FrameTxContext` or
+        // executing any frame; otherwise the whole transaction is invalid.
         let sig_hash = frame_tx.compute_sig_hash();
+        if !validate_frame_signatures(
+            &frame_tx.signatures,
+            sig_hash,
+            frame_tx.sender,
+            self.env.config.fork,
+            self.crypto,
+        ) {
+            return Err(VMError::from(
+                crate::errors::TxValidationError::InvalidFrameTransaction,
+            ));
+        }
+
+        // Initialize FrameTxContext
         let max_gas = frame_tx.max_gas();
         self.frame_tx_context = Some(FrameTxContext {
             sender_approved: false,
@@ -1662,20 +2116,6 @@ impl<'a> VM<'a> {
             blob_base_fee: self.env.base_blob_fee_per_gas,
         });
 
-        // EIP-8141: every outer signature must validate
-        // before any frame executes; otherwise the whole transaction is invalid.
-        if !validate_frame_signatures(
-            &frame_tx.signatures,
-            sig_hash,
-            frame_tx.sender,
-            self.env.config.fork,
-            self.crypto,
-        ) {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InvalidFrameTransaction,
-            ));
-        }
-
         // Tx-level rollback accumulator: if the tx is later declared invalid
         // after frames committed, restore `db.current_accounts_state` so the
         // payload builder (which reuses the shared db across txs) sees no
@@ -1684,10 +2124,139 @@ impl<'a> VM<'a> {
         // each frame's original values are absorbed here (first-seen-wins)
         // before that clear destroys them. Substate is per-VM and discarded on
         // Err, so it needs no snapshot.
+        struct FrameTxRollbackGuard<'a, 'b> {
+            vm: &'a mut VM<'b>,
+            tx_level_checkpoint: Option<crate::call_frame::StateJournalCheckpoint>,
+            tx_bal_checkpoint: Option<TxCheckpoint>,
+            saved_outer_journal_checkpoint: Option<crate::call_frame::StateJournalCheckpoint>,
+            saved_origin: Address,
+            substate_backups_before: usize,
+            saved_tracer_checkpoint: CallTracerCheckpoint,
+            saved_opcode_tracer_checkpoint: OpcodeTracerCheckpoint,
+            state_gas_used_at_tx_entry: i64,
+            state_gas_reservoir_at_tx_entry: u64,
+            state_gas_spill_at_tx_entry: u64,
+            committed: bool,
+        }
+        impl FrameTxRollbackGuard<'_, '_> {
+            fn rollback_inner(&mut self) -> Result<(), VMError> {
+                while self.vm.substate.backup_depth() > self.substate_backups_before {
+                    self.vm.substate.revert_backup();
+                }
+                self.vm.state_gas_used = self.state_gas_used_at_tx_entry;
+                self.vm.state_gas_reservoir = self.state_gas_reservoir_at_tx_entry;
+                self.vm.state_gas_spill = self.state_gas_spill_at_tx_entry;
+                self.vm.env.origin = self.saved_origin;
+                self.vm.frame_tx_context = None;
+                let rollback_res = if let Some(mut cp) = self.tx_level_checkpoint.take() {
+                    // Use `tx_restore` below rather than call-level `restore` so a rejected or
+                    // aborted frame tx leaves no touched addresses or storage reads in BAL.
+                    cp.bal_checkpoint = None;
+                    self.vm.state_journal.rollback(cp, self.vm.db)
+                } else {
+                    Ok(())
+                };
+                if let Some(bal_cp) = self.tx_bal_checkpoint.take()
+                    && let Some(recorder) = self.vm.db.bal_recorder.as_mut()
+                {
+                    recorder.tx_restore(bal_cp);
+                }
+                if let Some(outer_cp) = self.saved_outer_journal_checkpoint.take() {
+                    self.vm.current_call_frame.journal_checkpoint = outer_cp;
+                }
+                // Roll back tracers AFTER DB and BAL restoration so a panicking custom `Bytes`
+                // destructor inside live tracer output can never prevent DB/BAL rollback.
+                self.vm.tracer.rollback(self.saved_tracer_checkpoint);
+                self.vm
+                    .opcode_tracer
+                    .rollback(self.saved_opcode_tracer_checkpoint.clone());
+                rollback_res
+            }
+        }
+        impl Drop for FrameTxRollbackGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    let _ = self.rollback_inner();
+                }
+            }
+        }
+
         let tx_level_checkpoint = self
             .state_journal
             .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
+        let tx_bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.tx_checkpoint());
+        let saved_outer_journal_checkpoint = core::mem::replace(
+            &mut self.current_call_frame.journal_checkpoint,
+            self.state_journal.checkpoint(None),
+        );
+        let saved_origin = self.env.origin;
+        let substate_backups_before = self.substate.backup_depth();
+        let saved_tracer_checkpoint = self.tracer.checkpoint();
+        let saved_opcode_tracer_checkpoint = self.opcode_tracer.checkpoint();
+        let state_gas_used_at_tx_entry = self.state_gas_used;
+        let state_gas_reservoir_at_tx_entry = self.state_gas_reservoir;
+        let state_gas_spill_at_tx_entry = self.state_gas_spill;
+        // Push a transaction-scoped substate backup so even after earlier frames or atomic
+        // batches commit, a later error or panic unwind still rolls back ALL substate mutations
+        // (logs, refunds, warm accesses, selfdestructs) to tx entry.
+        self.substate.push_backup();
 
+        let mut tx_guard = FrameTxRollbackGuard {
+            vm: self,
+            tx_level_checkpoint: Some(tx_level_checkpoint),
+            tx_bal_checkpoint,
+            saved_outer_journal_checkpoint: Some(saved_outer_journal_checkpoint),
+            saved_origin,
+            substate_backups_before,
+            saved_tracer_checkpoint,
+            saved_opcode_tracer_checkpoint,
+            state_gas_used_at_tx_entry,
+            state_gas_reservoir_at_tx_entry,
+            state_gas_spill_at_tx_entry,
+            committed: false,
+        };
+
+        let tx_result = tx_guard.vm.execute_frame_tx_body(&frame_tx);
+
+        match tx_result {
+            Ok(report) => {
+                // Frame txs short-circuit the hook/finalize path, so the BackupHook never
+                // runs and `db.tx_backup` stays None on the success path. Populate it on
+                // success so a block builder rejecting the tx post-execution (`undo_last_tx`)
+                // can roll back every committed frame's originals. Defer dropping any prior
+                // `db.tx_backup` until after committing (`CallFrameBackup` holds only plain
+                // maps/primitives with no custom `Drop`).
+                let prev_backup = if tx_guard.vm.preserve_top_level_backup {
+                    let bal_cp = tx_guard
+                        .tx_level_checkpoint
+                        .as_ref()
+                        .and_then(|cp| cp.bal_checkpoint.clone());
+                    let new_backup = tx_guard.vm.state_journal.to_call_frame_backup(bal_cp);
+                    tx_guard.vm.db.tx_backup.replace(new_backup)
+                } else {
+                    None
+                };
+                while tx_guard.vm.substate.backup_depth() > substate_backups_before {
+                    tx_guard.vm.substate.commit_backup();
+                }
+                tx_guard.committed = true;
+                drop(prev_backup);
+                Ok(report)
+            }
+            Err(e) => {
+                tx_guard.committed = true;
+                tx_guard.rollback_inner()?;
+                Err(e)
+            }
+        }
+    }
+
+    fn execute_frame_tx_body(
+        &mut self,
+        frame_tx: &ethrex_common::types::FrameTransaction,
+    ) -> Result<ExecutionReport, VMError> {
+        use crate::errors::TxResult;
+        let sender = frame_tx.sender;
         // ENTRY_POINT address used as caller for DEFAULT/VERIFY frames
         let entry_point = ethrex_common::types::frame_tx_entry_point();
 
@@ -1713,6 +2282,7 @@ impl<'a> VM<'a> {
         let mut batch_logs_start: usize = 0;
         let mut batch_approval_snapshot: (bool, Option<Address>) = (false, None);
         let mut batch_bal_checkpoint: Option<BlockAccessListCheckpoint> = None;
+        let mut batch_tracer_checkpoint: Option<CallTracerCheckpoint> = None;
         // EIP-8037: snapshot the shared `state_gas_used` at batch entry so a batch
         // revert (which unrolls every in-batch frame's state) also drops the state
         // gas those frames accumulated.
@@ -1785,6 +2355,7 @@ impl<'a> VM<'a> {
                 // writes the block does not contain and the block fails its own
                 // BAL validation on re-execution.
                 batch_bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.checkpoint());
+                batch_tracer_checkpoint = Some(self.tracer.checkpoint());
                 // The outer call-frame backup is already empty here: the
                 // `!in_atomic_batch` block above absorbed it into
                 // `tx_level_backup` and cleared it on entry to this frame, so
@@ -1894,13 +2465,13 @@ impl<'a> VM<'a> {
             // Invoked in BOTH execution branches so the transfer is recorded in
             // the call_frame_backup that branch's failure path restores.
             macro_rules! do_frame_value_transfer {
-                () => {
+                ($vm:expr) => {
                     if !frame.value.is_zero() && !value_transfer_reverted {
-                        self.transfer(sender, target, frame.value)?;
+                        $vm.transfer(sender, target, frame.value)?;
                         // EIP-7708 / traceTransfers log parity with
                         // default_hook::transfer_value: which logs apply is decided in
                         // `push_eth_transfer_logs`.
-                        self.add_eth_transfer_logs(sender, target, frame.value);
+                        $vm.add_eth_transfer_logs(sender, target, frame.value);
                     }
                 };
             }
@@ -1916,7 +2487,12 @@ impl<'a> VM<'a> {
             let state_gas_reservoir_at_frame_entry = self.state_gas_reservoir;
             let state_gas_spill_at_frame_entry = self.state_gas_spill;
 
-            let frame_checkpoint = self.state_journal.checkpoint(None);
+            // Capture a per-frame BAL checkpoint alongside the state journal so a reverting
+            // standalone frame (or non-propagating `VMError`) discards its BAL writes while
+            // keeping reads/touched addresses per EIP-7928.
+            let frame_checkpoint = self
+                .state_journal
+                .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
             let (frame_success, frame_gas_used, frame_logs) = if value_transfer_reverted {
                 self.substate.revert_backup();
                 self.state_journal.rollback(frame_checkpoint, self.db)?;
@@ -1929,7 +2505,7 @@ impl<'a> VM<'a> {
                 // success without executing anything — NOT into the default-code path.
                 // Rollback targets `frame_checkpoint`, so the deferred transfer is undone
                 // on a default-code revert without disturbing earlier batch frames.
-                do_frame_value_transfer!();
+                do_frame_value_transfer!(self);
                 use crate::opcode_handlers::frame_tx::execute_default_code;
                 match execute_default_code(self, frame, target) {
                     Ok((success, gas_used, logs)) => {
@@ -1950,7 +2526,10 @@ impl<'a> VM<'a> {
                             (false, gas_used, Vec::new())
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        if e.should_propagate() {
+                            return Err(e);
+                        }
                         self.substate.revert_backup();
                         self.state_journal.rollback(frame_checkpoint, self.db)?;
                         (false, frame.gas_limit, Vec::new())
@@ -1982,67 +2561,114 @@ impl<'a> VM<'a> {
                     frame_stack,
                     Memory::default(), // memory
                 );
-                call_frame.journal_checkpoint = frame_checkpoint;
+                call_frame.journal_checkpoint = frame_checkpoint.clone();
+
+                struct InnerFrameRestoreGuard<'a, 'b> {
+                    vm: &'a mut VM<'b>,
+                    saved_call_frame: Option<CallFrame>,
+                    saved_call_frames: Option<Vec<CallFrame>>,
+                    saved_tracer_checkpoint: CallTracerCheckpoint,
+                    completed: bool,
+                }
+                impl Drop for InnerFrameRestoreGuard<'_, '_> {
+                    fn drop(&mut self) {
+                        if let Some(saved_frame) = self.saved_call_frame.take() {
+                            let mut finished_frame =
+                                mem::replace(&mut self.vm.current_call_frame, saved_frame);
+                            finished_frame.stack.clear();
+                            self.vm.stack_pool.push(finished_frame.stack);
+                        }
+                        if let Some(saved_frames) = self.saved_call_frames.take() {
+                            self.vm.call_frames = saved_frames;
+                        }
+                        if !self.completed {
+                            self.vm.tracer.rollback(self.saved_tracer_checkpoint);
+                        }
+                    }
+                }
 
                 let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
                 let saved_call_frames = mem::take(&mut self.call_frames);
+                let saved_tracer_checkpoint = self.tracer.checkpoint();
+                let frame_backup_depth = self.substate.backup_depth();
+                let frame_outcome: Result<(bool, u64, Vec<Log>), VMError> = {
+                    let mut inner_guard = InnerFrameRestoreGuard {
+                        vm: self,
+                        saved_call_frame: Some(saved_call_frame),
+                        saved_call_frames: Some(saved_call_frames),
+                        saved_tracer_checkpoint,
+                        completed: false,
+                    };
+                    let outcome = {
+                        let vm = &mut *inner_guard.vm;
+                        (|| {
+                            // current_call_frame is now the INNER frame, so the deferred
+                            // transfer records into the inner backup that the revert failure
+                            // path (vm.substate.revert_backup + restore_cache_state)
+                            // restores — fixing the value-leak on a reverting SENDER frame.
+                            do_frame_value_transfer!(vm);
 
-                // current_call_frame is now the INNER frame, so the deferred
-                // transfer records into the inner backup that the revert failure
-                // path (self.substate.revert_backup + restore_cache_state)
-                // restores — fixing the value-leak on a reverting SENDER frame.
-                do_frame_value_transfer!();
+                            let frame_result = vm.run_execution();
 
-                let frame_result = self.run_execution();
+                            match frame_result {
+                                Ok(ctx_result) => {
+                                    let gas_used = ctx_result.gas_used;
+                                    let success = ctx_result.is_success();
 
-                let result = match frame_result {
-                    Ok(ctx_result) => {
-                        let gas_used = ctx_result.gas_used;
-                        let success = ctx_result.is_success();
-
-                        if success {
-                            // The inner frame is the initial call frame (call_frames
-                            // was emptied above), so `run_execution` already ran
-                            // `handle_state_backup` and committed this frame's backup,
-                            // merging its logs up into the scope measured by
-                            // `substate_logs_before`. Recover exactly this frame's logs
-                            // by slicing off everything that predated it — do NOT commit
-                            // again (a second commit would collapse an extra backup
-                            // level, breaking atomic-batch rollback) and do NOT read
-                            // `current_logs()` wholesale (it now also holds prior frames'
-                            // logs, which would duplicate them into frame_receipts[i]).
-                            let mut merged_logs = self.substate.current_logs();
-                            let this_frame_logs = merged_logs.split_off(substate_logs_before);
-                            (true, gas_used, this_frame_logs)
-                        } else {
-                            // A normal EVM revert reaches `handle_state_backup` inside
-                            // `run_execution`, which already reverted the backup and
-                            // restored the cache for this frame; repeating it here would
-                            // revert an extra level.
-                            (false, gas_used, Vec::new())
-                        }
+                                    if success {
+                                        // Normal code execution commits this frame's backup inside
+                                        // `run_execution::handle_state_backup`, but a precompile
+                                        // frame at a code-bearing address returns before
+                                        // `handle_state_backup`. Commit if still open so logs merge
+                                        // into the parent scope before slicing and the tx-level
+                                        // backup stays balanced.
+                                        if vm.substate.backup_depth() >= frame_backup_depth {
+                                            vm.substate.commit_backup();
+                                        }
+                                        let mut merged_logs = vm.substate.current_logs();
+                                        let this_frame_logs = merged_logs
+                                            .split_off(substate_logs_before.min(merged_logs.len()));
+                                        Ok((true, gas_used, this_frame_logs))
+                                    } else {
+                                        // Normal EVM revert already reverted the backup and cache
+                                        // inside `handle_state_backup`; handle a reverting precompile
+                                        // frame that returned early before `handle_state_backup`.
+                                        if vm.substate.backup_depth() >= frame_backup_depth {
+                                            vm.substate.revert_backup();
+                                            vm.restore_cache_state()?;
+                                        }
+                                        Ok((false, gas_used, Vec::new()))
+                                    }
+                                }
+                                Err(e) => {
+                                    if e.should_propagate() {
+                                        return Err(e);
+                                    }
+                                    // A non-propagating `VMError` exits `run_execution` before it reaches
+                                    // `handle_state_backup`, so this frame's backup (and any nested
+                                    // backups left open) must be reverted and the cache rolled back to
+                                    // `frame_checkpoint` here.
+                                    while vm.substate.backup_depth() >= frame_backup_depth {
+                                        vm.substate.revert_backup();
+                                    }
+                                    vm.state_journal.rollback(frame_checkpoint, vm.db)?;
+                                    // Roll back abandoned nested tracer entries for this failed frame.
+                                    vm.tracer.rollback(saved_tracer_checkpoint);
+                                    Ok((false, frame.gas_limit, Vec::new()))
+                                }
+                            }
+                        })()
+                    };
+                    // Keep tracer entries only when the inner frame succeeded; reverted, failed,
+                    // or unwinding frames roll back logs/calls appended to the enclosing parent
+                    // trace frame because EIP-8141 frames share the outer call-tracer context.
+                    if matches!(outcome, Ok((true, _, _))) {
+                        inner_guard.completed = true;
                     }
-                    Err(_e) => {
-                        // A `VMError` propagates out of `run_execution` before it reaches
-                        // `handle_state_backup`, so this frame's backup is still live and
-                        // must be reverted (and the cache restored) here.
-                        self.substate.revert_backup();
-                        self.restore_cache_state()?;
-                        (false, frame.gas_limit, Vec::new())
-                    }
+                    outcome
                 };
 
-                // Restore call frame state
-                let mut finished_frame =
-                    mem::replace(&mut self.current_call_frame, saved_call_frame);
-                self.call_frames = saved_call_frames;
-                // Successful frame entries already remain on `self.state_journal` after both
-                // the outer batch checkpoint and `tx_level_checkpoint`; no merge/absorb needed.
-
-                finished_frame.stack.clear();
-                self.stack_pool.push(finished_frame.stack);
-
-                result
+                frame_outcome?
             };
 
             // EIP-8037: a failed frame's state changes were reverted above, so it
@@ -2096,6 +2722,9 @@ impl<'a> VM<'a> {
                     && let Some(recorder) = self.db.bal_recorder.as_mut()
                 {
                     recorder.restore(checkpoint);
+                }
+                if let Some(tracer_cp) = batch_tracer_checkpoint.take() {
+                    self.tracer.rollback(tracer_cp);
                 }
                 // EIP-8037: the whole batch unrolled, so none of its frames created
                 // state — drop the state gas accumulated since batch entry.
@@ -2181,10 +2810,6 @@ impl<'a> VM<'a> {
         }
 
         if tx_invalid {
-            // TX is invalid — Err must leave `db.current_accounts_state`
-            // unchanged from before the tx (same contract as non-frame
-            // `execute()`). Roll back every frame's effects to `tx_level_checkpoint`.
-            self.state_journal.rollback(tx_level_checkpoint, self.db)?;
             return Err(VMError::from(
                 crate::errors::TxValidationError::InvalidFrameTransaction,
             ));
@@ -2300,25 +2925,6 @@ impl<'a> VM<'a> {
         let mut logs_after = self.substate.current_logs();
         if logs_after.len() > logs_before {
             all_logs.extend(logs_after.split_off(logs_before));
-        }
-
-        // Frame txs short-circuit the hook/finalize path, so the BackupHook never
-        // runs and `db.tx_backup` stays None on the success path. A block builder
-        // can execute a frame tx successfully and then reject it (e.g. the EIP-8037
-        // 2D-gas overflow post-check, or an L2 invalid cross-chain message), calling
-        // `undo_last_tx` — which needs the top-level backup to roll the committed
-        // state back; otherwise the excluded tx's mutations leak into later txs and
-        // the built block's state root diverges from re-execution. Populate it here
-        // exactly as `BackupHook::finalize_execution` would: `tx_level_backup` holds
-        // every committed frame's originals, and the outer call-frame backup now also
-        // holds the refund/coinbase/self-destruct originals. Gated on
-        // `preserve_top_level_backup` so it is set only when a hook reads it (L2);
-        // on L1 the field is never consulted.
-        if self.preserve_top_level_backup {
-            self.db.tx_backup = Some(
-                self.state_journal
-                    .to_call_frame_backup(tx_level_checkpoint.bal_checkpoint),
-            );
         }
 
         // Derive top-level status from ALL frames: the transaction succeeded
@@ -2630,7 +3236,7 @@ impl<'a> VM<'a> {
                     frame_stack,
                     Memory::default(),
                 );
-                call_frame.journal_checkpoint = prefix_frame_cp.clone();
+                call_frame.journal_checkpoint = prefix_frame_cp;
 
                 let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
                 let saved_call_frames = mem::take(&mut self.call_frames);
@@ -2828,7 +3434,31 @@ impl<'a> VM<'a> {
         // `stack.offset`, `gas_remaining`, and frame pointers in CPU registers across inline
         // opcodes and fused basic blocks, spilling only on slow-path handler calls or frame exits.
         match (self.opcode_tracer.active, self.validation_observer.active) {
-            #[cfg(not(feature = "perf_opcode_timings"))]
+            #[cfg(all(
+                feature = "nightly-tco",
+                not(feature = "perf_opcode_timings"),
+                not(target_os = "zkvm"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            (false, false) => {
+                #[cfg(feature = "debug")]
+                let debug_enabled = self.debug_mode.enabled;
+                #[cfg(not(feature = "debug"))]
+                let debug_enabled = false;
+                if !debug_enabled && self.env.config.fork >= Fork::Shanghai {
+                    self.run_dispatch_tco()
+                } else {
+                    self.run_dispatch_fast()
+                }
+            }
+            #[cfg(all(
+                not(feature = "perf_opcode_timings"),
+                not(all(
+                    feature = "nightly-tco",
+                    not(target_os = "zkvm"),
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                ))
+            ))]
             (false, false) => self.run_dispatch_fast(),
             #[cfg(feature = "perf_opcode_timings")]
             (false, false) => self.run_dispatch::<false, false>(),
@@ -2848,14 +3478,50 @@ impl<'a> VM<'a> {
         clippy::as_conversions,
         reason = "gas, stack offset, and padded bytecode bounds are checked before every op"
     )]
-    fn run_dispatch_fast(&mut self) -> Result<ContextResult, VMError> {
+    pub(crate) fn run_dispatch_fast(&mut self) -> Result<ContextResult, VMError> {
         use crate::constants::STACK_LIMIT;
         use crate::opcode_handlers::bitwise_comparison::store_u64;
 
         enum InnerExit {
             Stop,
             Cancelled,
+            Error(VMError),
             SlowOp(u8),
+        }
+
+        #[cold]
+        #[inline(never)]
+        #[expect(clippy::too_many_arguments, reason = "cold register spill helper")]
+        fn poll_cancel_fast(
+            check: &(dyn Fn() -> bool + Sync),
+            pc_slot: &mut usize,
+            sp_slot: &mut usize,
+            gas_slot: &mut i64,
+            memory: &mut crate::memory::Memory,
+            pre_pc: usize,
+            pre_sp: usize,
+            pre_gas: i64,
+        ) -> Result<bool, VMError> {
+            struct FastCancelGuard<'a>(&'a mut crate::memory::Memory);
+            impl Drop for FastCancelGuard<'_> {
+                #[inline]
+                fn drop(&mut self) {
+                    self.0.refresh_cached_base_no_alloc();
+                }
+            }
+            *pc_slot = pre_pc;
+            *sp_slot = pre_sp;
+            *gas_slot = pre_gas;
+            let cancelled = {
+                let _guard = FastCancelGuard(memory);
+                check()
+            };
+            if cancelled {
+                let _ = memory.refresh_cached_base();
+                return Ok(true);
+            }
+            memory.refresh_cached_base()?;
+            Ok(false)
         }
 
         let mut error = OnceCell::<VMError>::new();
@@ -2869,8 +3535,15 @@ impl<'a> VM<'a> {
         let debug_enabled = self.debug_mode.enabled;
         #[cfg(not(feature = "debug"))]
         let debug_enabled = false;
+        // Disable jump superinstruction fusion when `cancel_check` is installed so every taken
+        // `JUMP`/`JUMPI` polls cancellation at the exact `JUMP`/`JUMPI` opcode boundary (matching
+        // canonical `run_dispatch` and `run_dispatch_tco` identically even under quickening).
+        let allow_jump_fusion = !debug_enabled && cancel_check.is_none();
 
         loop {
+            // Repair backing memory at loop entry (matches `run_dispatch` and `run_dispatch_tco`)
+            // so resuming after a truncating callback unwind sees consistent ancestor/frame memory.
+            self.current_call_frame.memory.refresh_cached_base()?;
             let (exit, final_pc, final_sp, final_gas) = {
                 let frame = &mut self.current_call_frame;
                 let mut pc = frame.pc;
@@ -3000,34 +3673,31 @@ impl<'a> VM<'a> {
                                     && sp < STACK_LIMIT
                                     && imm + 32 <= memory.len() =>
                                 {
-                                    gas -= 6;
-                                    pc += 2;
                                     #[expect(
                                         unsafe_code,
                                         reason = "sp < STACK_LIMIT and imm + 32 <= memory.len() checked"
                                     )]
                                     unsafe {
                                         let val = *vals.get_unchecked(sp);
-                                        sp += 1;
                                         memory.store_word_in_bounds(imm, val);
                                     }
+                                    gas -= 6;
+                                    pc += 2;
+                                    sp += 1;
                                     continue;
                                 }
                                 // PUSH1 + JUMP
-                                0x56 if !debug_enabled
+                                0x56 if allow_jump_fusion
                                     && gas >= 11
                                     && sp > 0
                                     && bytecode.is_valid_jumpdest(imm) =>
                                 {
-                                    if cancel_check.is_some_and(|check| check()) {
-                                        break InnerExit::Cancelled;
-                                    }
                                     gas -= 11;
                                     pc = imm;
                                     continue;
                                 }
                                 // PUSH1 + JUMPI
-                                0x57 if !debug_enabled
+                                0x57 if allow_jump_fusion
                                     && gas >= 13
                                     && sp > 0
                                     && sp < STACK_LIMIT =>
@@ -3040,9 +3710,6 @@ impl<'a> VM<'a> {
                                         pc += 2;
                                         continue;
                                     } else if bytecode.is_valid_jumpdest(imm) {
-                                        if cancel_check.is_some_and(|check| check()) {
-                                            break InnerExit::Cancelled;
-                                        }
                                         gas -= 13;
                                         sp += 1;
                                         pc = imm;
@@ -3076,20 +3743,17 @@ impl<'a> VM<'a> {
                             };
                             match next_op {
                                 // PUSH2 + JUMP
-                                0x56 if !debug_enabled
+                                0x56 if allow_jump_fusion
                                     && gas >= 11
                                     && sp > 0
                                     && bytecode.is_valid_jumpdest(imm) =>
                                 {
-                                    if cancel_check.is_some_and(|check| check()) {
-                                        break InnerExit::Cancelled;
-                                    }
                                     gas -= 11;
                                     pc = imm;
                                     continue;
                                 }
                                 // PUSH2 + JUMPI
-                                0x57 if !debug_enabled
+                                0x57 if allow_jump_fusion
                                     && gas >= 13
                                     && sp > 0
                                     && sp < STACK_LIMIT =>
@@ -3102,9 +3766,6 @@ impl<'a> VM<'a> {
                                         pc += 3;
                                         continue;
                                     } else if bytecode.is_valid_jumpdest(imm) {
-                                        if cancel_check.is_some_and(|check| check()) {
-                                            break InnerExit::Cancelled;
-                                        }
                                         gas -= 13;
                                         sp += 1;
                                         pc = imm;
@@ -3220,7 +3881,7 @@ impl<'a> VM<'a> {
                         }
                         // ISZERO (0x15) + superinstruction ISZERO + PUSH1/2 + JUMPI
                         0x15 if gas >= 3 && sp < STACK_LIMIT => {
-                            if !debug_enabled && gas >= 16 && sp > 0 {
+                            if allow_jump_fusion && gas >= 16 && sp > 0 {
                                 #[expect(
                                     unsafe_code,
                                     reason = "padded bytecode has BYTECODE_PADDING > 32"
@@ -3245,9 +3906,6 @@ impl<'a> VM<'a> {
                                             pc += 4;
                                             continue;
                                         } else if bytecode.is_valid_jumpdest(imm) {
-                                            if cancel_check.is_some_and(|check| check()) {
-                                                break InnerExit::Cancelled;
-                                            }
                                             gas -= 16;
                                             sp += 1;
                                             pc = imm;
@@ -3274,9 +3932,6 @@ impl<'a> VM<'a> {
                                             pc += 3;
                                             continue;
                                         } else if bytecode.is_valid_jumpdest(imm) {
-                                            if cancel_check.is_some_and(|check| check()) {
-                                                break InnerExit::Cancelled;
-                                            }
                                             gas -= 16;
                                             sp += 1;
                                             pc = imm;
@@ -3443,16 +4098,16 @@ impl<'a> VM<'a> {
                                     .checked_add(32)
                                     .is_some_and(|end| end <= memory.len())
                                 {
-                                    gas -= 3;
                                     #[expect(
                                         unsafe_code,
                                         reason = "sp + 1 < STACK_LIMIT and offset + 32 <= memory.len() checked"
                                     )]
                                     unsafe {
                                         let value = *vals.get_unchecked(sp + 1);
-                                        sp += 2;
                                         memory.store_word_in_bounds(offset, value);
                                     }
+                                    gas -= 3;
+                                    sp += 2;
                                     continue;
                                 }
                             }
@@ -3469,8 +4124,21 @@ impl<'a> VM<'a> {
                             {
                                 let dest = dest_u256.0[0] as usize;
                                 if bytecode.is_valid_jumpdest(dest) {
-                                    if cancel_check.is_some_and(|check| check()) {
-                                        break InnerExit::Cancelled;
+                                    if let Some(check) = cancel_check {
+                                        match poll_cancel_fast(
+                                            check,
+                                            &mut frame.pc,
+                                            &mut frame.stack.offset,
+                                            &mut frame.gas_remaining,
+                                            memory,
+                                            pc_of_current_op,
+                                            sp,
+                                            gas,
+                                        ) {
+                                            Ok(true) => break InnerExit::Cancelled,
+                                            Ok(false) => {}
+                                            Err(err) => break InnerExit::Error(err),
+                                        }
                                     }
                                     gas -= 8;
                                     sp += 1;
@@ -3498,8 +4166,21 @@ impl<'a> VM<'a> {
                             {
                                 let dest = dest_u256.0[0] as usize;
                                 if bytecode.is_valid_jumpdest(dest) {
-                                    if cancel_check.is_some_and(|check| check()) {
-                                        break InnerExit::Cancelled;
+                                    if let Some(check) = cancel_check {
+                                        match poll_cancel_fast(
+                                            check,
+                                            &mut frame.pc,
+                                            &mut frame.stack.offset,
+                                            &mut frame.gas_remaining,
+                                            memory,
+                                            pc_of_current_op,
+                                            sp,
+                                            gas,
+                                        ) {
+                                            Ok(true) => break InnerExit::Cancelled,
+                                            Ok(false) => {}
+                                            Err(err) => break InnerExit::Error(err),
+                                        }
                                     }
                                     gas -= 10;
                                     sp += 2;
@@ -3522,9 +4203,16 @@ impl<'a> VM<'a> {
 
             let op_result = match exit {
                 InnerExit::Cancelled => {
+                    // Rewind past the fetched opcode so `pc` points at the exact pre-jump
+                    // instruction boundary (matching TCO `check_cancelled_cold` / `op_cancelled`).
+                    self.current_call_frame.pc = final_pc.saturating_sub(1);
                     return Err(VMError::from(InternalError::Custom(
                         "execution cancelled".to_string(),
                     )));
+                }
+                InnerExit::Error(err) => {
+                    self.current_call_frame.pc = final_pc.saturating_sub(1);
+                    return Err(err);
                 }
                 InnerExit::Stop => OpcodeResult::Halt,
                 InnerExit::SlowOp(opcode) =>
@@ -3561,14 +4249,15 @@ impl<'a> VM<'a> {
     ) -> Result<ContextResult, VMError> {
         let mut error = OnceCell::<VMError>::new();
 
-        #[cfg(feature = "perf_opcode_timings")]
-        let mut timings = crate::timings::OPCODE_TIMINGS.lock().expect("poison");
-
         // Copy the `&'static` table pointer once; it doesn't borrow `self`, so dispatch can still
         // pass `self` mutably to the handler without reloading the pointer each iteration.
         let opcode_table = self.opcode_table;
 
         loop {
+            // Re-check backing memory borrow state and bounds before each canonical opcode
+            // (matching `run_dispatch_fast` and `run_dispatch_tco` after slow ops / callbacks).
+            self.current_call_frame.memory.refresh_cached_base()?;
+
             // Capture pc BEFORE advance_pc() — this is the address of the current opcode.
             let pc_of_current_op = self.current_call_frame.pc;
             let opcode = self.current_call_frame.next_opcode();
@@ -3597,6 +4286,9 @@ impl<'a> VM<'a> {
             #[cfg(feature = "perf_opcode_timings")]
             {
                 let time = opcode_time_start.elapsed();
+                let mut timings = crate::timings::OPCODE_TIMINGS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 timings.update(opcode, time);
             }
 
@@ -3904,6 +4596,128 @@ impl<'a> VM<'a> {
             .finalize_step(gas_cost, refund_after, err_str.as_deref());
     }
 
+    /// Returns `true` if any `Rc` or `Weak` clone of `self.current_call_frame.memory.buffer`
+    /// exists outside `self`.
+    ///
+    /// Taking `&mut self` guarantees no other reference to `self` can exist while the caller runs
+    /// (preventing a callback from cloning `self.current_call_frame.memory` after this check).
+    /// Because `Rc::strong_count` and `Rc::weak_count` cannot be forged in safe Rust, returning
+    /// `false` proves no external callback can hold a handle to the backing buffer or mutate it
+    /// while a slice is borrowed — allowing zero-copy `KECCAK256` on zkVM guests and normal custom
+    /// providers without extra scratch allocations.
+    #[inline]
+    pub(crate) fn has_external_memory_clones(&mut self) -> bool {
+        let buffer = std::rc::Rc::clone(&self.current_call_frame.memory.buffer);
+        // Subtract 1 for the local `buffer` clone we just created to avoid holding an active
+        // borrow into `self.current_call_frame` while scanning frames.
+        self.has_external_memory_clones_for_buffer(&buffer, 1)
+    }
+
+    /// Returns `true` if any `Rc` or `Weak` clone of `buffer` exists outside `self` (plus
+    /// `extra_owned` uniquely owned local handles held by the caller).
+    ///
+    /// Taking `&mut self` guarantees no other `&VM` or `&mut VM` reference exists while the caller
+    /// runs, so no callback can clone a frame's `Memory` after this check returns `false`.
+    #[inline]
+    fn has_external_memory_clones_for_buffer(
+        &mut self,
+        buffer: &std::rc::Rc<core::cell::RefCell<Vec<u8>>>,
+        extra_owned: usize,
+    ) -> bool {
+        use std::rc::Rc;
+        if Rc::weak_count(buffer) != 0 {
+            return true;
+        }
+        let mut owned = extra_owned;
+        let mut count_frame = |frame: &CallFrame| {
+            if Rc::ptr_eq(&frame.memory.buffer, buffer) {
+                owned = owned.saturating_add(1);
+            }
+            if let CallData::CallerMemory(view) = &frame.calldata
+                && Rc::ptr_eq(&view.buffer, buffer)
+            {
+                owned = owned.saturating_add(1);
+            }
+        };
+        count_frame(&self.current_call_frame);
+        for frame in &self.call_frames {
+            count_frame(frame);
+        }
+        Rc::strong_count(buffer) != owned
+    }
+
+    /// Exclusive-borrow (`&mut self`) entry point used by EVM `CALL`/`STATICCALL`/`DELEGATECALL`
+    /// precompile dispatch.
+    ///
+    /// Taking `calldata` by value alongside `&mut self` proves at compile time that no callback
+    /// can share `calldata` via an outer `Rc` or reentrantly borrow `&VM` and clone `Memory`. When
+    /// no external `Memory` clone exists (covering all zkVM guests and normal EVM execution),
+    /// precompiles execute directly from caller memory with zero scratch allocation. When an
+    /// external clone does exist, delegates to [`Self::execute_precompile`] to capture caller
+    /// memory before any callback runs.
+    pub(crate) fn execute_precompile_exclusive(
+        &mut self,
+        code_address: Address,
+        calldata: CallData,
+        gas_limit: u64,
+        gas_remaining: &mut u64,
+    ) -> Result<ContextResult, VMError> {
+        let precompile_address = self.effective_precompile_address(code_address);
+        let is_execute = self.env.config.fork >= Fork::LStar
+            && precompile_address == precompiles::EXECUTE.address;
+
+        let cache_maybe_eligible = !is_execute
+            && precompiles::is_table_precompile(precompile_address)
+            && precompiles::precompile_cache_eligible_input(precompile_address, calldata.len());
+
+        // O(1) callback-free fast paths (`Owned`, `IDENTITY`, and cache-ineligible native calls
+        // that invoke neither `Database::precompile_cache()` nor custom `Crypto`) OR
+        // exclusive-borrow zero-copy when no external `Memory` clone exists. Note:
+        // `(dyn Crypto)::is_native_keccak256()` is a sealed inherent pointer-identity check
+        // against the process-wide `NativeCrypto` singleton — it runs zero user code and returns
+        // `true` iff `self.crypto` is `NativeCrypto`. Checking
+        // `has_external_memory_clones_for_buffer` when a callback may run guarantees neither
+        // `Database::precompile_cache()` nor a custom provider can mutate/truncate a retained
+        // clone before `calldata` is captured; in normal execution no external clone exists so
+        // this stays zero-copy with no scratch allocation.
+        let can_zero_copy = match &calldata {
+            CallData::Owned(_) => true,
+            CallData::CallerMemory(_)
+                if precompile_address == precompiles::IDENTITY.address
+                    || (self.crypto.is_native_keccak256()
+                        && !is_execute
+                        && !cache_maybe_eligible) =>
+            {
+                true
+            }
+            CallData::CallerMemory(view) => {
+                // `calldata` is owned by value on our stack (+1 strong ref to `view.buffer`).
+                !self.has_external_memory_clones_for_buffer(&view.buffer, 1)
+            }
+        };
+        if can_zero_copy {
+            let precompile_cache = if !cache_maybe_eligible {
+                None
+            } else {
+                self.db.store.precompile_cache()
+            };
+            let output = calldata.with_slice(|input| {
+                precompiles::execute_precompile(
+                    precompile_address,
+                    input,
+                    gas_remaining,
+                    self.env.config.fork,
+                    precompile_cache,
+                    self.crypto,
+                    self.stateless_validator,
+                )
+            })?;
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
+
+        self.execute_precompile(code_address, &calldata, gas_limit, gas_remaining)
+    }
+
     /// Executes the precompile at `code_address` (a relocation destination resolves to the
     /// precompile it hosts) and handles the output that it returns, generating a report.
     /// The precompile reads `calldata` in place, even when it is a range of caller memory.
@@ -3915,17 +4729,322 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
-        let output = calldata.with_slice(|input| {
-            precompiles::execute_precompile(
-                precompile_address,
-                input,
-                gas_remaining,
-                self.env.config.fork,
-                self.db.store.precompile_cache(),
-                self.crypto,
-                self.stateless_validator,
-            )
-        })?;
+        let is_execute = self.env.config.fork >= Fork::LStar
+            && precompile_address == precompiles::EXECUTE.address;
+
+        // Fast O(1) zero-copy paths that never invoke any user callback before or during
+        // `CallData::CallerMemory` capture:
+        // 1. Owned calldata (not backed by caller `Memory`).
+        // 2. Callback-free `IDENTITY` precompile (no `Database::precompile_cache`, no `Crypto`).
+        // 3. Cache-ineligible calls on the sealed `NativeCrypto` singleton (`is_native_keccak256()`
+        //    is an inherent pointer-identity check on `dyn Crypto + '_` that runs zero user code).
+        let len = calldata.len();
+        let cache_maybe_eligible = !is_execute
+            && precompiles::is_table_precompile(precompile_address)
+            && precompiles::precompile_cache_eligible_input(precompile_address, len);
+        if !matches!(calldata, CallData::CallerMemory(_))
+            || precompile_address == precompiles::IDENTITY.address
+            || (self.crypto.is_native_keccak256() && !is_execute && !cache_maybe_eligible)
+        {
+            let precompile_cache = if !cache_maybe_eligible {
+                None
+            } else {
+                self.db.store.precompile_cache()
+            };
+            let output = calldata.with_slice(|input| {
+                precompiles::execute_precompile(
+                    precompile_address,
+                    input,
+                    gas_remaining,
+                    self.env.config.fork,
+                    precompile_cache,
+                    self.crypto,
+                    self.stateless_validator,
+                )
+            })?;
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
+
+        // Remaining cases are `CallData::CallerMemory` where a callback (`StatelessValidator`,
+        // `Database::precompile_cache`, `Crypto::is_native_crypto`, or a custom `Crypto` backend)
+        // may run. Because `execute_precompile` takes `&self`, a callback could hold an externally
+        // retained `Memory` clone or reentrantly borrow `&VM` and clone `Memory`, so ALWAYS capture
+        // or decode the caller-memory bytes FIRST (with zero callbacks) and release the
+        // `CallData::CallerMemory` borrow BEFORE invoking any callback.
+        if is_execute {
+            let output = match self.stateless_validator {
+                None => Err(VMError::from(InternalError::Custom(
+                    "EXECUTE precompile requires a StatelessValidator but none was provided"
+                        .to_string(),
+                ))),
+                Some(validator) => match calldata.with_slice(|src| {
+                    crate::execute_precompile::decode_and_charge(src, gas_remaining)
+                })? {
+                    Ok(decoded) => crate::execute_precompile::verify_decoded(validator, &decoded),
+                    Err(err) => Err(err),
+                },
+            };
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
+
+        // Large (`> PRECOMPILE_CACHE_MAX_INPUT_BYTES`, hence `!cache_maybe_eligible`) BLS12
+        // `G1MSM`/`G2MSM`/`PAIRING_CHECK` calls already decode into owned coordinates/pairs before
+        // invoking `Crypto`: decode directly under the caller-memory borrow (zero callbacks),
+        // release it, and evaluate on the owned pairs with zero raw-byte scratch allocation.
+        if !cache_maybe_eligible
+            && (precompile_address == precompiles::BLS12_G1MSM.address
+                || precompile_address == precompiles::BLS12_G2MSM.address
+                || precompile_address == precompiles::BLS12_PAIRING_CHECK.address)
+        {
+            #[cfg(feature = "perf_opcode_timings")]
+            let precompile_time_start = std::time::Instant::now();
+
+            let output = if precompile_address == precompiles::BLS12_G1MSM.address {
+                match calldata
+                    .with_slice(|src| precompiles::decode_bls12_g1msm(src, gas_remaining))?
+                {
+                    Ok(pairs) => precompiles::eval_bls12_g1msm(&pairs, self.crypto),
+                    Err(err) => Err(err),
+                }
+            } else if precompile_address == precompiles::BLS12_G2MSM.address {
+                match calldata
+                    .with_slice(|src| precompiles::decode_bls12_g2msm(src, gas_remaining))?
+                {
+                    Ok(pairs) => precompiles::eval_bls12_g2msm(&pairs, self.crypto),
+                    Err(err) => Err(err),
+                }
+            } else {
+                match calldata
+                    .with_slice(|src| precompiles::decode_bls12_pairing_check(src, gas_remaining))?
+                {
+                    Ok(pairs) => precompiles::eval_bls12_pairing_check(&pairs, self.crypto),
+                    Err(err) => Err(err),
+                }
+            };
+
+            #[cfg(feature = "perf_opcode_timings")]
+            {
+                let time = precompile_time_start.elapsed();
+                let mut timings = crate::timings::PRECOMPILES_TIMINGS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                timings.update(precompile_address, time);
+            }
+
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
+
+        // Pure-Rust pre-check (zero callbacks): opt into the borrowed path (with `cache = None`)
+        // ONLY for invalid addresses, callback-free `IDENTITY`, and known precompiles that fail
+        // length, MODEXP header, or gas validation (or exit early without invoking `Crypto`). Any
+        // unknown/future table entry defaults to snapshotting `Some(len)` so callbacks never run
+        // before capture or under a live caller-memory borrow.
+        let avail_gas = *gas_remaining;
+        let snapshot_len = if !precompiles::is_table_precompile(precompile_address) {
+            None
+        } else {
+            match precompile_address {
+                a if a == precompiles::IDENTITY.address => None,
+                a if a == precompiles::SHA2_256.address => crate::gas_cost::sha2_256(len)
+                    .ok()
+                    .filter(|&c| c <= avail_gas)
+                    .map(|_| len),
+                a if a == precompiles::RIPEMD_160.address => crate::gas_cost::ripemd_160(len)
+                    .ok()
+                    .filter(|&c| c <= avail_gas)
+                    .map(|_| len),
+                a if a == precompiles::MODEXP.address => calldata.with_slice(|src| {
+                    precompiles::modexp_snapshot_len(src, avail_gas, self.env.config.fork)
+                })?,
+                a if a == precompiles::ECPAIRING.address => (len.is_multiple_of(192)
+                    && crate::gas_cost::ecpairing(len / 192).is_ok_and(|c| c <= avail_gas))
+                .then_some(len),
+                a if a == precompiles::BLAKE2F.address => {
+                    if len == 213 {
+                        let rounds = calldata.with_slice(|src| {
+                            src.first_chunk::<4>().map(|b| u32::from_be_bytes(*b))
+                        })?;
+                        rounds.filter(|&r| u64::from(r) <= avail_gas).map(|_| len)
+                    } else {
+                        None
+                    }
+                }
+                a if a == precompiles::POINT_EVALUATION.address => (len == 192
+                    && crate::gas_cost::POINT_EVALUATION_COST <= avail_gas)
+                    .then_some(len),
+                a if a == precompiles::P256VERIFY.address => {
+                    (len == 160 && crate::gas_cost::P256_VERIFY_COST <= avail_gas).then_some(len)
+                }
+                a if a == precompiles::ECRECOVER.address => {
+                    (crate::gas_cost::ECRECOVER_COST <= avail_gas).then_some(len.min(128))
+                }
+                a if a == precompiles::ECADD.address => {
+                    (crate::gas_cost::ECADD_COST <= avail_gas).then_some(len.min(128))
+                }
+                a if a == precompiles::ECMUL.address => {
+                    (crate::gas_cost::ECMUL_COST <= avail_gas).then_some(len.min(96))
+                }
+                a if a == precompiles::BLS12_G1ADD.address => (len == 256
+                    && crate::gas_cost::BLS12_381_G1ADD_COST <= avail_gas)
+                    .then_some(len),
+                a if a == precompiles::BLS12_G2ADD.address => (len == 512
+                    && crate::gas_cost::BLS12_381_G2ADD_COST <= avail_gas)
+                    .then_some(len),
+                a if a == precompiles::BLS12_G1MSM.address => (len > 0
+                    && len.is_multiple_of(160)
+                    && crate::gas_cost::bls12_msm(
+                        len / 160,
+                        &crate::gas_cost::BLS12_381_G1_K_DISCOUNT,
+                        crate::gas_cost::G1_MUL_COST,
+                    )
+                    .is_ok_and(|c| c <= avail_gas))
+                .then_some(len),
+                a if a == precompiles::BLS12_G2MSM.address => (len > 0
+                    && len.is_multiple_of(288)
+                    && crate::gas_cost::bls12_msm(
+                        len / 288,
+                        &crate::gas_cost::BLS12_381_G2_K_DISCOUNT,
+                        crate::gas_cost::G2_MUL_COST,
+                    )
+                    .is_ok_and(|c| c <= avail_gas))
+                .then_some(len),
+                a if a == precompiles::BLS12_PAIRING_CHECK.address => (len > 0
+                    && len.is_multiple_of(384)
+                    && crate::gas_cost::bls12_pairing_check(len / 384)
+                        .is_ok_and(|c| c <= avail_gas))
+                .then_some(len),
+                a if a == precompiles::BLS12_MAP_FP_TO_G1.address => (len == 64
+                    && crate::gas_cost::BLS12_381_MAP_FP_TO_G1_COST <= avail_gas)
+                    .then_some(len),
+                a if a == precompiles::BLS12_MAP_FP2_TO_G2.address => (len == 128
+                    && crate::gas_cost::BLS12_381_MAP_FP2_TO_G2_COST <= avail_gas)
+                    .then_some(len),
+                _ => Some(len),
+            }
+        };
+        let output = if let Some(prefix_len) = snapshot_len {
+            // Capture caller memory BEFORE calling `Database::precompile_cache()` or
+            // `Crypto::is_native_crypto()` so neither callback can mutate or truncate caller
+            // memory before lookup/execution. When `cache_maybe_eligible`, `len <= 4 KiB` so we
+            // snapshot the full original input to preserve the exact cache key.
+            let copy_len = if cache_maybe_eligible {
+                len
+            } else {
+                prefix_len
+            };
+            const STACK_BUF_LEN: usize = 256;
+            if copy_len <= STACK_BUF_LEN {
+                let mut stack_buf = [0u8; STACK_BUF_LEN];
+                calldata.with_slice(|src| {
+                    if let (Some(dst), Some(prefix)) =
+                        (stack_buf.get_mut(..copy_len), src.get(..copy_len))
+                    {
+                        dst.copy_from_slice(prefix);
+                    }
+                })?;
+                let snapshot = stack_buf.get(..copy_len).unwrap_or(&[]);
+                if cache_maybe_eligible {
+                    precompiles::execute_precompile(
+                        precompile_address,
+                        snapshot,
+                        gas_remaining,
+                        self.env.config.fork,
+                        self.db.store.precompile_cache(),
+                        self.crypto,
+                        self.stateless_validator,
+                    )
+                } else {
+                    precompiles::execute_precompile_with_checked_cache(
+                        precompile_address,
+                        snapshot,
+                        gas_remaining,
+                        self.env.config.fork,
+                        None,
+                        self.crypto,
+                        self.stateless_validator,
+                    )
+                }
+            } else {
+                struct ScratchRestore<'a> {
+                    slot: &'a std::sync::Mutex<Vec<u8>>,
+                    buf: Vec<u8>,
+                }
+                impl Drop for ScratchRestore<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        let guard = match self.slot.try_lock() {
+                            Ok(slot) => Some(slot),
+                            Err(std::sync::TryLockError::Poisoned(e)) => {
+                                self.slot.clear_poison();
+                                Some(e.into_inner())
+                            }
+                            Err(std::sync::TryLockError::WouldBlock) => None,
+                        };
+                        if let Some(mut slot) = guard
+                            && self.buf.capacity() >= slot.capacity()
+                        {
+                            *slot = core::mem::take(&mut self.buf);
+                        }
+                    }
+                }
+                let mut scratch = ScratchRestore {
+                    slot: &self.substate.keccak_scratch,
+                    buf: match self.substate.keccak_scratch.try_lock() {
+                        Ok(mut slot) => core::mem::take(&mut *slot),
+                        Err(std::sync::TryLockError::Poisoned(e)) => {
+                            self.substate.keccak_scratch.clear_poison();
+                            core::mem::take(&mut *e.into_inner())
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+                    },
+                };
+                scratch.buf.clear();
+                if copy_len > scratch.buf.capacity() && scratch.buf.try_reserve(copy_len).is_err() {
+                    scratch.buf.reserve_exact(copy_len);
+                }
+                calldata.with_slice(|src| {
+                    if let Some(prefix) = src.get(..copy_len) {
+                        scratch.buf.extend_from_slice(prefix);
+                    }
+                })?;
+                if cache_maybe_eligible {
+                    precompiles::execute_precompile(
+                        precompile_address,
+                        &scratch.buf,
+                        gas_remaining,
+                        self.env.config.fork,
+                        self.db.store.precompile_cache(),
+                        self.crypto,
+                        self.stateless_validator,
+                    )
+                } else {
+                    precompiles::execute_precompile_with_checked_cache(
+                        precompile_address,
+                        &scratch.buf,
+                        gas_remaining,
+                        self.env.config.fork,
+                        None,
+                        self.crypto,
+                        self.stateless_validator,
+                    )
+                }
+            }
+        } else {
+            // Borrowed callback-free path (invalid address, OOG, bad length, or pure-Rust early
+            // exit such as `MODEXP` with `mod_size == 0`): never invokes `precompile_cache()`,
+            // `is_native_crypto()`, or any `Crypto` backend.
+            calldata.with_slice(|input| {
+                precompiles::execute_precompile_with_checked_cache(
+                    precompile_address,
+                    input,
+                    gas_remaining,
+                    self.env.config.fork,
+                    None,
+                    self.crypto,
+                    self.stateless_validator,
+                )
+            })?
+        };
         Self::handle_precompile_result(output, gas_limit, *gas_remaining)
     }
 
@@ -4010,28 +5129,48 @@ impl<'a> VM<'a> {
         Ok(report)
     }
 
-    fn prepare_execution(&mut self) -> Result<(), VMError> {
-        match mem::replace(&mut self.hooks, VmHooks::Empty) {
+    /// Runs a closure with `self.hooks` temporarily extracted, unconditionally restoring
+    /// `self.hooks` on `Ok`, `Err`, and panic unwind so a panicking hook can never leave
+    /// `VmHooks::Empty` installed.
+    fn with_hooks<R>(&mut self, f: impl FnOnce(&mut Self, &mut VmHooks) -> R) -> R {
+        struct HooksRestoreGuard<'a, 'b> {
+            vm: &'a mut VM<'b>,
+            hooks: Option<VmHooks>,
+        }
+        impl Drop for HooksRestoreGuard<'_, '_> {
+            fn drop(&mut self) {
+                if let Some(hooks) = self.hooks.take() {
+                    self.vm.hooks = hooks;
+                }
+            }
+        }
+
+        let hooks = mem::replace(&mut self.hooks, VmHooks::Empty);
+        let mut guard = HooksRestoreGuard {
+            vm: self,
+            hooks: Some(hooks),
+        };
+        let hooks_ref = guard
+            .hooks
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("hooks guard initialized with Some"));
+        f(guard.vm, hooks_ref)
+    }
+
+    pub(crate) fn prepare_execution(&mut self) -> Result<(), VMError> {
+        match &self.hooks {
             VmHooks::Empty => Ok(()),
-            VmHooks::L1 => {
-                self.hooks = VmHooks::L1;
-                DefaultHook.prepare_execution(self)
-            }
-            VmHooks::L1WithBackup(mut backup) => {
-                let res = DefaultHook
-                    .prepare_execution(self)
-                    .and_then(|()| backup.prepare_execution(self));
-                self.hooks = VmHooks::L1WithBackup(backup);
-                res
-            }
-            VmHooks::L2(mut pair) => {
-                let res = pair
+            VmHooks::L1 => DefaultHook.prepare_execution(self),
+            VmHooks::L1WithBackup(_) | VmHooks::L2(_) => self.with_hooks(|vm, hooks| match hooks {
+                VmHooks::L1WithBackup(backup) => DefaultHook
+                    .prepare_execution(vm)
+                    .and_then(|()| backup.prepare_execution(vm)),
+                VmHooks::L2(pair) => pair
                     .0
-                    .prepare_execution(self)
-                    .and_then(|()| pair.1.prepare_execution(self));
-                self.hooks = VmHooks::L2(pair);
-                res
-            }
+                    .prepare_execution(vm)
+                    .and_then(|()| pair.1.prepare_execution(vm)),
+                _ => Ok(()),
+            }),
         }
     }
 
@@ -4039,32 +5178,28 @@ impl<'a> VM<'a> {
         &mut self,
         mut ctx_result: ContextResult,
     ) -> Result<ExecutionReport, VMError> {
-        match mem::replace(&mut self.hooks, VmHooks::Empty) {
+        // Run settlement hooks first while `state_journal` is still intact, deferring
+        // `BackupHook::finalize_execution` (which clears `state_journal`) until AFTER
+        // `tracer.exit_context` so any fallible step in finalization still rolls back completely.
+        match &self.hooks {
             VmHooks::Empty => {}
-            VmHooks::L1 => {
-                self.hooks = VmHooks::L1;
+            VmHooks::L1 | VmHooks::L1WithBackup(_) => {
                 DefaultHook.finalize_execution(self, &mut ctx_result)?;
             }
-            VmHooks::L1WithBackup(mut backup) => {
-                let res = DefaultHook
-                    .finalize_execution(self, &mut ctx_result)
-                    .and_then(|()| backup.finalize_execution(self, &mut ctx_result));
-                self.hooks = VmHooks::L1WithBackup(backup);
-                res?;
-            }
-            VmHooks::L2(mut pair) => {
-                let res = pair
-                    .0
-                    .finalize_execution(self, &mut ctx_result)
-                    .and_then(|()| pair.1.finalize_execution(self, &mut ctx_result));
-                self.hooks = VmHooks::L2(pair);
-                res?;
+            VmHooks::L2(_) => {
+                self.with_hooks(|vm, hooks| {
+                    if let VmHooks::L2(pair) = hooks {
+                        pair.0.finalize_execution(vm, &mut ctx_result)
+                    } else {
+                        Ok(())
+                    }
+                })?;
             }
         }
 
-        self.tracer.exit_context(&ctx_result, true)?;
-
-        // Struct-log end-of-tx capture: record final output, gas used, and revert error.
+        // Struct-log end-of-tx capture: record final output, gas used, and revert error BEFORE
+        // `tracer.exit_context` and `BackupHook::finalize_execution` so any unwind while replacing
+        // `opcode_tracer.output` still sees intact call-tracer and state-journal rollback state.
         // gas matches geth's `executionResult.Gas` which is post-refund (`receipt.GasUsed`).
         if self.opcode_tracer.active {
             self.opcode_tracer.output = ctx_result.output.clone();
@@ -4075,14 +5210,6 @@ impl<'a> VM<'a> {
             };
         }
 
-        // Only include logs if transaction succeeded. When a transaction reverts,
-        // no logs should be emitted (including EIP-7708 Transfer logs).
-        let logs = if ctx_result.is_success() {
-            self.substate.take_logs()
-        } else {
-            Vec::new()
-        };
-
         // EIP-8037: `state_gas_used` is already net (signed; credits decrement it
         // inline), so `tx_state_gas = intrinsic_state_gas + state_gas_used` exactly
         // (EELS `fork.py::process_transaction`, which no longer carries a separate
@@ -4090,6 +5217,17 @@ impl<'a> VM<'a> {
         // inline refunds exceed gross charges.
         let net_state_gas_used: u64 =
             u64::try_from(self.state_gas_used.max(0)).map_err(|_| InternalError::Overflow)?;
+
+        // Final fallible settlement step before infallible report/backup commit.
+        self.tracer.exit_context(&ctx_result, true)?;
+
+        // Only include logs if transaction succeeded. When a transaction reverts,
+        // no logs should be emitted (including EIP-7708 Transfer logs).
+        let logs = if ctx_result.is_success() {
+            self.substate.take_logs()
+        } else {
+            Vec::new()
+        };
 
         let report = ExecutionReport {
             result: ctx_result.result.clone(),
@@ -4102,6 +5240,20 @@ impl<'a> VM<'a> {
             payer_address: None,
             frame_results: None,
         };
+
+        // Run `BackupHook::finalize_execution` (which snapshots `state_journal` into
+        // `db.tx_backup` and clears `state_journal`) as the very last step before returning
+        // `Ok(report)` so no earlier error or unwind can ever observe a cleared journal. Reset
+        // the root frame's journal checkpoint afterward so it never retains nonzero offsets past
+        // the cleared journal.
+        if matches!(self.hooks, VmHooks::L1WithBackup(_) | VmHooks::L2(_)) {
+            self.with_hooks(|vm, hooks| match hooks {
+                VmHooks::L1WithBackup(backup) => backup.finalize_execution(vm, &mut ctx_result),
+                VmHooks::L2(pair) => pair.1.finalize_execution(vm, &mut ctx_result),
+                _ => Ok(()),
+            })?;
+            self.current_call_frame.journal_checkpoint = StateJournalCheckpoint::default();
+        }
 
         Ok(report)
     }
@@ -4288,6 +5440,13 @@ impl Substate {
         if self.logs.capacity() > 64 {
             self.logs.shrink_to(0);
         }
+        // Keep `keccak_scratch` capacity across transactions in the block so bump-allocated
+        // zkVM guests reuse the single buffer instead of re-allocating per transaction.
+        self.keccak_scratch.clear_poison();
+        self.keccak_scratch
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Resets a pooled `Substate` to the exact initial state produced by [`Substate::initialize`].
@@ -4405,6 +5564,14 @@ impl<'a> VM<'a> {
             validation_observer: ValidationObserver::disabled(),
             frame_tx_context: None,
             cancel_check: None,
+            speculative: false,
+            #[cfg(all(
+                feature = "nightly-tco",
+                not(feature = "perf_opcode_timings"),
+                not(target_os = "zkvm"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            tco_cache: TcoSlotCache::default(),
         }
     }
 

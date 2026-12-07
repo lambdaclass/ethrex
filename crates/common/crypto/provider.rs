@@ -194,6 +194,24 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         false
     }
 
+    /// Whether this provider is [`crate::NativeCrypto`] (or 100% semantically identical across
+    /// every `Crypto` primitive, including hashing, signature recovery, and all precompiles) on
+    /// both host and zkVM targets. Defaults to `false` so custom or mock providers neither reuse
+    /// per-transaction memoization cells across providers nor capture/replay speculative `WarmedTx`
+    /// execution results produced under a different crypto provider.
+    fn is_native_crypto(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider guarantees `NativeCrypto`-equivalent `keccak256` AND `recover_signer`
+    /// (including equivalent deterministic error results) on non-zkVM host builds, so it may safely
+    /// share the process-level transaction hash, sender, and EIP-7702 authority caches. Defaults to
+    /// `false` so custom, mock, or zkVM providers neither bypass their own crypto nor poison cached
+    /// entries for `NativeCrypto`.
+    fn uses_global_recovery_cache(&self) -> bool {
+        false
+    }
+
     /// Batched Keccak-256 hash for multiple independent inputs.
     ///
     /// Computes `outputs[i] = keccak256(inputs[i])` for every `i`. Callers must pass
@@ -508,6 +526,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
 
     /// Verify blob KZG proof. Used by blob transaction validation.
     #[cfg(feature = "c-kzg")]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -527,6 +546,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     }
 
     #[cfg(not(feature = "c-kzg"))]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -665,6 +685,22 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             let _ = fp2;
             Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
         }
+    }
+}
+
+impl dyn Crypto + '_ {
+    /// Returns `true` iff this trait object refers to one of the process-wide native singletons
+    /// returned by [`crate::native_crypto`] (on targets with 8-bit atomics) or (with `std`)
+    /// `native_crypto_arc`. On `no_std` targets without 8-bit atomics this conservatively returns
+    /// `false`.
+    ///
+    /// Compares only the thin data pointer against private, non-zero-sized, interior-mutable
+    /// singleton allocations, so this check runs no user code, does not require `Crypto: 'static`
+    /// (borrowed providers remain supported), does not depend on vtable pointer identity, and
+    /// cannot be forged or forwarded by wrapper providers in safe Rust.
+    #[inline]
+    pub fn is_native_keccak256(&self) -> bool {
+        crate::native::is_native_crypto_ref(self)
     }
 }
 

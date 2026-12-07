@@ -110,13 +110,25 @@ impl TypedRpcHandler for GetBlockByNumberRequest {
 }
 
 impl RawRpcHandler for GetBlockByNumberRequest {
+    /// A block named by number or as the latest, canonical and kept serialized, is answered
+    /// from memory before any await; any other is resolved, read and built in a boxed
+    /// future, so a kept block is answered without allocating that future.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested block with number: {}", self.block);
-        let number = self.block.resolve_block_number(&context.storage).await?;
-        let Some(hash) = canonical_hash_at(&context.storage, number).await? else {
-            return Ok(null_output());
-        };
-        serialized_block(&context, hash, self.hydrated).await
+        if let Some(number) = self.block.number_in_memory(&context.storage)
+            && let Some(hash) = context.storage.get_canonical_block_hash_sync(number)?
+            && let Some(block) = context.result_cache.cached_block(&hash, self.hydrated)
+        {
+            return Ok(RpcOutput::Raw(block));
+        }
+        Box::pin(async move {
+            let number = self.block.resolve_block_number(&context.storage).await?;
+            let Some(hash) = canonical_hash_at(&context.storage, number).await? else {
+                return Ok(null_output());
+            };
+            serialized_block(&context, hash, self.hydrated).await
+        })
+        .await
     }
 }
 
@@ -153,9 +165,18 @@ impl TypedRpcHandler for GetBlockByHashRequest {
 }
 
 impl RawRpcHandler for GetBlockByHashRequest {
+    /// A block kept serialized is answered from memory before any await; any other is read
+    /// and built in a boxed future, so a kept block is answered without allocating that
+    /// future.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         debug!("Requested block with hash: {:#x}", self.block);
-        serialized_block(&context, self.block, self.hydrated).await
+        if let Some(block) = context
+            .result_cache
+            .cached_block(&self.block, self.hydrated)
+        {
+            return Ok(RpcOutput::Raw(block));
+        }
+        Box::pin(serialized_block(&context, self.block, self.hydrated)).await
     }
 }
 
@@ -360,17 +381,35 @@ impl TypedRpcHandler for GetBlockReceiptsRequest {
 }
 
 impl RawRpcHandler for GetBlockReceiptsRequest {
+    /// The receipts of a block named by hash, by number or as the latest, kept serialized,
+    /// are answered from memory before any await; any others are resolved, read and built
+    /// in a boxed future, so kept receipts are answered without allocating that future.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
-        let storage = &context.storage;
         debug!("Requested receipts for block: {}", self.block);
-        let Some(hash) = block_hash_of(storage, &self.block).await? else {
-            return Ok(null_output());
+        let kept_hash = match &self.block {
+            BlockIdentifierOrHash::Hash(hash) => Some(*hash),
+            BlockIdentifierOrHash::Identifier(id) => match id.number_in_memory(&context.storage) {
+                Some(number) => context.storage.get_canonical_block_hash_sync(number)?,
+                None => None,
+            },
         };
-        let receipts = context
-            .result_cache
-            .block_receipts(hash, serialize_block_receipts(&context, hash))
-            .await?;
-        Ok(receipts.map_or_else(null_output, |receipts| RpcOutput::Raw(receipts.all())))
+        if let Some(receipts) =
+            kept_hash.and_then(|hash| context.result_cache.cached_receipts(&hash))
+        {
+            return Ok(RpcOutput::Raw(receipts.all()));
+        }
+        Box::pin(async move {
+            let storage = &context.storage;
+            let Some(hash) = block_hash_of(storage, &self.block).await? else {
+                return Ok(null_output());
+            };
+            let receipts = context
+                .result_cache
+                .block_receipts(hash, serialize_block_receipts(&context, hash))
+                .await?;
+            Ok(receipts.map_or_else(null_output, |receipts| RpcOutput::Raw(receipts.all())))
+        })
+        .await
     }
 }
 
@@ -434,7 +473,7 @@ impl RpcHandler for GetRawBlockRequest {
         };
         let block = Block::new(header, body).encode_to_vec();
 
-        serde_json::to_value(format!("0x{}", &hex::encode(block)))
+        serde_json::to_value(format!("0x{}", hex::encode(block)))
             .map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -796,11 +835,20 @@ fn block_receipts_json(
         receipts,
         blob_base_fee,
         true,
-        |receipt| serde_json::to_vec(&receipt).map_err(|error| RpcErr::Internal(error.to_string())),
+        serialize_receipt,
     )?;
     Ok(BlockReceiptsRead::Built(Arc::new(
         BlockReceiptsJson::from_serialized(&receipts),
     )))
+}
+
+/// `receipt` serialized, into a buffer sized for a typical receipt with its logs up front,
+/// rather than one grown from empty as it is written.
+fn serialize_receipt(receipt: RpcReceipt) -> Result<Vec<u8>, RpcErr> {
+    let mut json = Vec::with_capacity(768 + receipt.logs.len() * 384);
+    serde_json::to_writer(&mut json, &receipt)
+        .map_err(|error| RpcErr::Internal(error.to_string()))?;
+    Ok(json)
 }
 
 /// Runs a result build on a blocking thread once a build permit is free, or right here when
@@ -1808,5 +1856,159 @@ mod tests {
             }
         }
         assert!(context.result_cache.cached_receipts(&block_one).is_none());
+    }
+
+    /// A transaction's receipt asked for alone SHALL be kept with its location and answered
+    /// from them again, without reading the location index, the block or its receipts;
+    /// once a reorg takes the block off the canonical chain the kept location SHALL never be
+    /// served: the receipt and the transaction are answered from the new canonical block,
+    /// or `null` when no canonical block holds them, and the location is forgotten.
+    #[tokio::test]
+    async fn a_kept_transaction_location_is_never_served_after_a_reorg() {
+        use crate::eth::transaction::resolve_tx_location_cached;
+        use ethrex_storage::api::tables::{BODIES, TRANSACTION_LOCATIONS};
+        use serde_json::json;
+
+        let store = setup_store().await;
+        let first = canonical_block(&store, 3).await;
+        let context = crate::test_utils::context_without_p2p(store.clone());
+        let tx_hashes: Vec<H256> = first
+            .body
+            .transactions
+            .iter()
+            .map(|tx| tx.hash(&NativeCrypto))
+            .collect();
+        let param = |hash: &H256| json!([format!("{hash:#x}")]);
+
+        let mut receipts = Vec::new();
+        let mut transactions = Vec::new();
+        for (index, tx_hash) in tx_hashes.iter().enumerate() {
+            receipts.push(
+                raw(&context, "eth_getTransactionReceipt", param(tx_hash))
+                    .await
+                    .unwrap(),
+            );
+            transactions.push(
+                raw(&context, "eth_getTransactionByHash", param(tx_hash))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                context.result_cache.cached_tx_location(tx_hash),
+                Some((1, first.hash(), index as u64))
+            );
+        }
+        assert_eq!(context.result_cache.kept_tx_receipts(), tx_hashes.len());
+        assert!(
+            context
+                .result_cache
+                .cached_receipts(&first.hash())
+                .is_none()
+        );
+
+        // Served from memory: neither the location index nor the body is read again.
+        for tx_hash in &tx_hashes {
+            store
+                .delete(TRANSACTION_LOCATIONS, tx_hash.as_bytes().to_vec())
+                .unwrap();
+        }
+        store.delete(BODIES, first.hash().encode_to_vec()).unwrap();
+        for (index, tx_hash) in tx_hashes.iter().enumerate() {
+            let receipt = raw(&context, "eth_getTransactionReceipt", param(tx_hash));
+            assert_eq!(receipt.await.unwrap(), receipts[index], "{index}");
+            let transaction = raw(&context, "eth_getTransactionByHash", param(tx_hash));
+            assert_eq!(transaction.await.unwrap(), transactions[index], "{index}");
+        }
+        assert!(
+            context
+                .result_cache
+                .cached_receipts(&first.hash())
+                .is_none()
+        );
+        store
+            .add_block_body(first.hash(), first.body.clone())
+            .await
+            .unwrap();
+        store
+            .add_transaction_locations(
+                tx_hashes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, tx_hash)| (*tx_hash, 1, first.hash(), index as u64))
+                    .collect(),
+            )
+            .await
+            .unwrap();
+
+        // A sibling holding the same transactions becomes canonical at the same height.
+        let sibling = Block::new(
+            BlockHeader {
+                timestamp: first.header.timestamp + 1,
+                hash: Default::default(),
+                ..first.header.clone()
+            },
+            first.body.clone(),
+        );
+        let sibling_hash = sibling.hash();
+        let block_receipts = store.get_receipts_for_block(&first.hash()).await.unwrap();
+        store.add_block(sibling.clone()).await.unwrap();
+        store
+            .add_receipts(sibling_hash, block_receipts)
+            .await
+            .unwrap();
+        store
+            .forkchoice_update(vec![], 1, sibling_hash, None, None)
+            .await
+            .unwrap();
+        for (index, tx_hash) in tx_hashes.iter().enumerate() {
+            let receipt = raw(&context, "eth_getTransactionReceipt", param(tx_hash))
+                .await
+                .unwrap();
+            let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+            assert_eq!(receipt["blockHash"], json!(format!("{sibling_hash:#x}")));
+            let transaction = raw(&context, "eth_getTransactionByHash", param(tx_hash))
+                .await
+                .unwrap();
+            let transaction: Value = serde_json::from_slice(&transaction).unwrap();
+            assert_eq!(
+                transaction["blockHash"],
+                json!(format!("{sibling_hash:#x}"))
+            );
+            assert_eq!(
+                context.result_cache.cached_tx_location(tx_hash),
+                Some((1, sibling_hash, index as u64))
+            );
+        }
+
+        // An empty sibling becomes canonical: no canonical block holds the transactions.
+        let empty = Block::new(
+            BlockHeader {
+                timestamp: first.header.timestamp + 2,
+                hash: Default::default(),
+                ..first.header.clone()
+            },
+            BlockBody::default(),
+        );
+        let empty_hash = empty.hash();
+        store.add_block(empty).await.unwrap();
+        store
+            .forkchoice_update(vec![], 1, empty_hash, None, None)
+            .await
+            .unwrap();
+        for tx_hash in &tx_hashes {
+            for method in ["eth_getTransactionReceipt", "eth_getTransactionByHash"] {
+                assert_eq!(
+                    raw(&context, method, param(tx_hash)).await.unwrap(),
+                    "null",
+                    "{method}"
+                );
+            }
+            assert!(context.result_cache.cached_tx_location(tx_hash).is_none());
+            assert!(
+                resolve_tx_location_cached(&store, &context.result_cache, *tx_hash)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

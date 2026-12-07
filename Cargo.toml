@@ -90,7 +90,7 @@ ethrex-p2p = { path = "./crates/networking/p2p", version = "33.0.0" }
 ethrex-rpc = { path = "./crates/networking/rpc", version = "33.0.0" }
 ethrex-storage = { path = "./crates/storage", version = "33.0.0" }
 ethrex-vm = { path = "./crates/vm", version = "33.0.0", default-features = false }
-ethrex-levm = { path = "./crates/vm/levm", version = "33.0.0" }
+ethrex-levm = { path = "./crates/vm/levm", version = "33.0.0", default-features = false }
 ethrex-trie = { path = "./crates/common/trie", version = "33.0.0" }
 ethrex-rlp = { path = "./crates/common/rlp", version = "33.0.0" }
 ethrex-crypto = { path = "./crates/common/crypto", version = "33.0.0", default-features = false }

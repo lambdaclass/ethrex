@@ -84,6 +84,16 @@ impl BlockIdentifier {
         }
     }
 
+    /// The number [`Self::resolve_block_number`] gives, when known without reading the
+    /// database: a number's own, or the latest block's.
+    pub fn number_in_memory(&self, storage: &Store) -> Option<BlockNumber> {
+        match self {
+            BlockIdentifier::Number(number) => Some(*number),
+            BlockIdentifier::Tag(BlockTag::Latest) => storage.get_latest_block_number().ok(),
+            BlockIdentifier::Tag(_) => None,
+        }
+    }
+
     /// Parses the raw JSON-RPC param at `arg_index`.
     pub fn parse_param(param: &RawValue, arg_index: u64) -> Result<Self, RpcErr> {
         check_block_identifier_param_len(param, arg_index)?;

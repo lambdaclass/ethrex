@@ -11,6 +11,17 @@ use ethrex_common::{
     types::Log,
 };
 
+/// Snapshot of [`LevmCallTracer`] stack depth and parent frame entry counts so an aborted or
+/// unwinding frame can roll back both open contexts and child calls/logs already appended to the
+/// enclosing frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallTracerCheckpoint {
+    depth: usize,
+    parent_calls_len: usize,
+    parent_logs_len: usize,
+    next_log_index: u64,
+}
+
 /// Geth's callTracer (https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers)
 /// Use `LevmCallTracer::disabled()` when tracing is not wanted.
 #[derive(Debug, Default)]
@@ -96,16 +107,16 @@ impl LevmCallTracer {
         error: Option<String>,
         revert_reason: Option<String>,
     ) -> Result<(), InternalError> {
-        let mut callframe = self.callframes.pop().ok_or(InternalError::CallFrame)?;
+        let callframe = self.callframes.last_mut().ok_or(InternalError::CallFrame)?;
+        process_output(callframe, gas_used, output, error, revert_reason);
 
-        process_output(&mut callframe, gas_used, output, error, revert_reason);
-
-        // Append executed callframe to parent callframe if appropriate.
-        if let Some(parent_callframe) = self.callframes.last_mut() {
-            parent_callframe.calls.push(callframe);
-        } else {
-            self.callframes.push(callframe);
-        };
+        // Append executed child callframe to its parent; top-level frame stays in place.
+        if self.callframes.len() > 1
+            && let Some(finished) = self.callframes.pop()
+            && let Some(parent_callframe) = self.callframes.last_mut()
+        {
+            parent_callframe.calls.push(finished);
+        }
         Ok(())
     }
 
@@ -211,6 +222,40 @@ impl LevmCallTracer {
 
         callframe.logs.push(log);
         Ok(())
+    }
+
+    /// Current call-frame nesting depth recorded by the tracer.
+    #[inline]
+    pub(crate) fn depth(&self) -> usize {
+        self.callframes.len()
+    }
+
+    /// Captures the current tracer stack depth and parent frame entry counts so an aborted or
+    /// unwinding frame can roll back both open contexts and already-appended child traces.
+    #[inline]
+    pub(crate) fn checkpoint(&self) -> CallTracerCheckpoint {
+        let (parent_calls_len, parent_logs_len) = self
+            .callframes
+            .last()
+            .map_or((0, 0), |frame| (frame.calls.len(), frame.logs.len()));
+        CallTracerCheckpoint {
+            depth: self.callframes.len(),
+            parent_calls_len,
+            parent_logs_len,
+            next_log_index: self.next_log_index,
+        }
+    }
+
+    /// Rolls the tracer stack back to `checkpoint`, removing both abandoned nested contexts and
+    /// any calls/logs appended to the enclosing frame since the checkpoint was taken.
+    #[inline]
+    pub(crate) fn rollback(&mut self, checkpoint: CallTracerCheckpoint) {
+        self.callframes.truncate(checkpoint.depth);
+        if let Some(parent) = self.callframes.last_mut() {
+            parent.calls.truncate(checkpoint.parent_calls_len);
+            parent.logs.truncate(checkpoint.parent_logs_len);
+        }
+        self.next_log_index = checkpoint.next_log_index;
     }
 
     fn current_callframe_mut(&mut self) -> Result<&mut CallTraceFrame, InternalError> {

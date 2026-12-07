@@ -6,7 +6,7 @@ use crate::{
 };
 
 use bytes::Bytes;
-use ethrex_common::types::{Code, Fork};
+use ethrex_common::types::Fork;
 
 impl<'a> VM<'a> {
     pub fn handle_precompile_result(
@@ -80,8 +80,10 @@ impl<'a> VM<'a> {
 
             // Set bytecode to the newly created contract.
             let contract_address = self.current_call_frame.to;
-            let code = self.current_call_frame.output.clone();
-            self.update_account_bytecode(contract_address, Code::from_bytecode(code, self.crypto))?;
+            let code_obj = self
+                .db
+                .build_deployed_code(&self.current_call_frame.output, self.crypto);
+            self.update_account_bytecode(contract_address, code_obj)?;
         }
 
         #[expect(clippy::as_conversions, reason = "remaining gas conversion")]

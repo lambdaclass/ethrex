@@ -12,8 +12,8 @@ use ethrex_blockchain::mempool::{
 };
 use ethrex_blockchain::{Blockchain, BlockchainOptions};
 use ethrex_common::constants::POST_OSAKA_GAS_LIMIT_CAP;
+use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_crypto::NativeCrypto;
-use rustc_hash::FxHashMap;
 
 use ethrex_common::types::{
     APPROVE_EXECUTION_AND_PAYMENT, AuthorizationTuple, BYTES_PER_BLOB, BlobsBundle, Block,
@@ -581,7 +581,7 @@ fn test_filter_mempool_transactions() {
     let txs = mempool.filter_transactions_with_filter_fn(&filter).unwrap();
     assert_eq!(
         txs,
-        FxHashMap::from_iter([(blob_tx.sender(), vec![blob_tx])])
+        SeededHashMap::from_iter([(blob_tx.sender(), vec![blob_tx])])
     );
 }
 

@@ -54,6 +54,16 @@ impl RpcHandler for NewPayloadV1Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_with_ingress(context, None).await
+    }
+}
+
+impl NewPayloadV1Request {
+    pub(crate) async fn handle_with_ingress(
+        &self,
+        context: RpcApiContext,
+        ingress_at: Option<std::time::Instant>,
+    ) -> Result<Value, RpcErr> {
         validate_execution_payload_v1(&self.payload)?;
         let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
@@ -79,6 +89,7 @@ impl RpcHandler for NewPayloadV1Request {
             context,
             None,
             false,
+            ingress_at,
         )
         .await?;
         serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
@@ -97,6 +108,16 @@ impl RpcHandler for NewPayloadV2Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_with_ingress(context, None).await
+    }
+}
+
+impl NewPayloadV2Request {
+    pub(crate) async fn handle_with_ingress(
+        &self,
+        context: RpcApiContext,
+        ingress_at: Option<std::time::Instant>,
+    ) -> Result<Value, RpcErr> {
         let chain_config = &context.storage.get_chain_config();
         if chain_config.is_shanghai_activated(self.payload.timestamp) {
             validate_execution_payload_v2(&self.payload)?;
@@ -128,6 +149,7 @@ impl RpcHandler for NewPayloadV2Request {
             context,
             None,
             false,
+            ingress_at,
         )
         .await?;
         serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
@@ -172,6 +194,16 @@ impl RpcHandler for NewPayloadV3Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        self.handle_with_ingress(context, None).await
+    }
+}
+
+impl NewPayloadV3Request {
+    pub(crate) async fn handle_with_ingress(
+        &self,
+        context: RpcApiContext,
+        ingress_at: Option<std::time::Instant>,
+    ) -> Result<Value, RpcErr> {
         let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
@@ -199,6 +231,7 @@ impl RpcHandler for NewPayloadV3Request {
             &self.expected_blob_versioned_hashes,
             None,
             false,
+            ingress_at,
         )
         .await?;
         serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
@@ -247,11 +280,19 @@ impl RpcHandler for NewPayloadV4Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_with_witness(context, false).await
+        self.handle_with_witness(context, false, None).await
     }
 }
 
 impl NewPayloadV4Request {
+    pub(crate) async fn handle_with_ingress(
+        &self,
+        context: RpcApiContext,
+        ingress_at: Option<std::time::Instant>,
+    ) -> Result<Value, RpcErr> {
+        self.handle_with_witness(context, false, ingress_at).await
+    }
+
     /// Shared body of `engine_newPayloadV4` and `engine_newPayloadWithWitnessV4`.
     /// The two differ only in whether the execution collects a witness, so every
     /// structural and fork check lives here once; `make_witness` is the only
@@ -260,6 +301,7 @@ impl NewPayloadV4Request {
         &self,
         context: RpcApiContext,
         make_witness: bool,
+        ingress_at: Option<std::time::Instant>,
     ) -> Result<Value, RpcErr> {
         // EIP-7928 / Amsterdam: V4 payloads MUST NOT include the BAL field — that
         // field belongs to V5. Per engine-API spec, structurally-invalid payloads
@@ -330,6 +372,7 @@ impl NewPayloadV4Request {
             &self.expected_blob_versioned_hashes,
             None,
             make_witness,
+            ingress_at,
         )
         .await?;
         serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
@@ -363,7 +406,17 @@ impl RpcHandler for NewPayloadWithWitnessV4Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.0.handle_with_witness(context, true).await
+        self.0.handle_with_witness(context, true, None).await
+    }
+}
+
+impl NewPayloadWithWitnessV4Request {
+    pub(crate) async fn handle_with_ingress(
+        &self,
+        context: RpcApiContext,
+        ingress_at: Option<std::time::Instant>,
+    ) -> Result<Value, RpcErr> {
+        self.0.handle_with_witness(context, true, ingress_at).await
     }
 }
 
@@ -498,15 +551,24 @@ impl RpcHandler for NewPayloadV5Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_with_witness(context, false).await
+        self.handle_with_witness(context, false, None).await
     }
 }
 
 impl NewPayloadV5Request {
+    pub(crate) async fn handle_with_ingress(
+        &self,
+        context: RpcApiContext,
+        ingress_at: Option<std::time::Instant>,
+    ) -> Result<Value, RpcErr> {
+        self.handle_with_witness(context, false, ingress_at).await
+    }
+
     async fn handle_with_witness(
         &self,
         context: RpcApiContext,
         make_witness: bool,
+        ingress_at: Option<std::time::Instant>,
     ) -> Result<Value, RpcErr> {
         // Must precede every other check: a present-but-undecodable BAL answers
         // `{status: INVALID, latestValidHash: null}` (engine spec, amsterdam.md
@@ -564,6 +626,7 @@ impl NewPayloadV5Request {
             &self.expected_blob_versioned_hashes,
             bal,
             make_witness,
+            ingress_at,
         )
         .await?;
         serde_json::to_value(payload_status).map_err(|error| RpcErr::Internal(error.to_string()))
@@ -681,6 +744,7 @@ async fn new_payload_v5_from_body(
     body: &str,
     ranges: Option<&[Range<usize>]>,
     context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<Value, RpcErr> {
     let params = ranges
         .map(|ranges| {
@@ -696,7 +760,9 @@ async fn new_payload_v5_from_body(
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
-    NewPayloadV5Request::parse(&params)?.handle(context).await
+    NewPayloadV5Request::parse(&params)?
+        .handle_with_ingress(context, ingress_at)
+        .await
 }
 
 /// Fast path for single `engine_newPayloadV5` HTTP requests on Auth-RPC.
@@ -711,22 +777,36 @@ async fn new_payload_v5_from_body(
 /// Only well-formed requests take it (see [`well_formed_new_payload_v5`]); any other
 /// request, and one with a transaction that does not decode, is answered by
 /// [`NewPayloadV5Request`] from the same text, so every answer is the standard handler's.
+#[cfg(any(test, feature = "test-utils"))]
+static V5_RAW_FAST_PATH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn v5_raw_fast_path_hits() -> u64 {
+    V5_RAW_FAST_PATH_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) async fn handle_new_payload_v5_raw_json(
     body: String,
     param_ranges: Option<Vec<Range<usize>>>,
     body_permit: tokio::sync::OwnedSemaphorePermit,
     context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<RpcOutput, RpcErr> {
     let Some(ranges) = param_ranges else {
-        return Box::pin(new_payload_v5_from_body(&body, None, context))
+        return Box::pin(new_payload_v5_from_body(&body, None, context, ingress_at))
             .await
             .map(RpcOutput::Value);
     };
     let (block, claimed_header, block_access_list, expected_blob_versioned_hashes) = {
         let Some(parts) = well_formed_new_payload_v5(&body, &ranges) else {
-            return Box::pin(new_payload_v5_from_body(&body, Some(&ranges), context))
-                .await
-                .map(RpcOutput::Value);
+            return Box::pin(new_payload_v5_from_body(
+                &body,
+                Some(&ranges),
+                context,
+                ingress_at,
+            ))
+            .await
+            .map(RpcOutput::Value);
         };
         let claimed_hash = parts.payload.block_hash;
         let block_number = parts.payload.block_number;
@@ -738,9 +818,14 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         let Ok((transactions, transactions_root)) =
             decode_hex_transactions_with_root(&parts.payload.transactions)
         else {
-            return Box::pin(new_payload_v5_from_body(&body, Some(&ranges), context))
-                .await
-                .map(RpcOutput::Value);
+            return Box::pin(new_payload_v5_from_body(
+                &body,
+                Some(&ranges),
+                context,
+                ingress_at,
+            ))
+            .await
+            .map(RpcOutput::Value);
         };
 
         debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
@@ -776,6 +861,9 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
     check_new_payload_v5_fork(&block, &context)?;
     reject_header_without_block_access_list_hash(&block, claimed_hash)?;
 
+    #[cfg(any(test, feature = "test-utils"))]
+    V5_RAW_FAST_PATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
     let payload_status = handle_new_payload_v4(
         claimed_hash,
         PayloadBackup::RawJsonSlice {
@@ -789,6 +877,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         &expected_blob_versioned_hashes,
         Some(block_access_list),
         false,
+        ingress_at,
     )
     .await?;
     // Written with the keys in the order a JSON tree writes them, as the standard handler
@@ -818,7 +907,17 @@ impl RpcHandler for NewPayloadWithWitnessV5Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.0.handle_with_witness(context, true).await
+        self.0.handle_with_witness(context, true, None).await
+    }
+}
+
+impl NewPayloadWithWitnessV5Request {
+    pub(crate) async fn handle_with_ingress(
+        &self,
+        context: RpcApiContext,
+        ingress_at: Option<std::time::Instant>,
+    ) -> Result<Value, RpcErr> {
+        self.0.handle_with_witness(context, true, ingress_at).await
     }
 }
 
@@ -1551,6 +1650,7 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
     param_ranges: Option<Vec<Range<usize>>>,
     body_permit: tokio::sync::OwnedSemaphorePermit,
     context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<Vec<u8>, RpcErr> {
     let ranges = param_ranges.ok_or_else(|| RpcErr::BadParams("No params provided".to_owned()))?;
     let expected_params = if is_v4 { 4 } else { 3 };
@@ -1691,12 +1791,14 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
         &expected_blob_versioned_hashes,
         None,
         false,
+        ingress_at,
     )
     .await?;
 
     serialize_payload_status_raw_json(&id, &status)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_new_payload_v1_v2(
     claimed_block_hash: H256,
     payload_backup: PayloadBackup,
@@ -1705,6 +1807,7 @@ async fn handle_new_payload_v1_v2(
     context: RpcApiContext,
     bal: Option<BlockAccessList>,
     make_witness: bool,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<PayloadStatus, RpcErr> {
     let Some(syncer) = &context.syncer else {
         return Err(RpcErr::Internal(
@@ -1738,6 +1841,7 @@ async fn handle_new_payload_v1_v2(
         latest_valid_hash,
         bal,
         make_witness,
+        ingress_at,
     )
     .await?;
     Ok(payload_status)
@@ -1753,6 +1857,7 @@ async fn handle_new_payload_v3(
     expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<PayloadStatus, RpcErr> {
     // V3 specific: validate blob hashes without allocating a temporary `Vec<H256>`.
     let actual_hashes = block
@@ -1778,6 +1883,7 @@ async fn handle_new_payload_v3(
         context,
         bal,
         make_witness,
+        ingress_at,
     )
     .await
 }
@@ -1792,6 +1898,7 @@ async fn handle_new_payload_v4(
     expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<PayloadStatus, RpcErr> {
     if let Some(bal) = &bal {
         if let Err(err) = bal.validate_ordering() {
@@ -1810,6 +1917,7 @@ async fn handle_new_payload_v4(
         expected_blob_versioned_hashes,
         bal,
         make_witness,
+        ingress_at,
     )
     .await
 }
@@ -1929,26 +2037,46 @@ fn validate_block_hash(block_hash: H256, block: &Block) -> Result<(), RpcErr> {
     Ok(())
 }
 
-/// Queues `block` for the block executor thread, returning the channel its result
-/// arrives on.
+type ExecutionResultReceiver = oneshot::Receiver<Result<Option<ExecutionWitness>, ChainError>>;
+
+/// Queues `block` for the block executor thread, returning the result channel and the
+/// exact enqueue timestamp captured immediately before the channel send (when telemetry
+/// is active).
+#[allow(clippy::too_many_arguments)]
 fn enqueue_block(
     ctx: &RpcApiContext,
     block: Block,
     bal: Option<BlockAccessList>,
     make_witness: bool,
     parent_header: Option<BlockHeader>,
-) -> Result<oneshot::Receiver<Result<Option<ExecutionWitness>, ChainError>>, ChainError> {
+    ingress_at: Option<std::time::Instant>,
+    pre_enqueue_trie_wait: std::time::Duration,
+) -> Result<(ExecutionResultReceiver, Option<std::time::Instant>), ChainError> {
     let (notify_send, notify_recv) = oneshot::channel();
+    let enqueued_at = ctx
+        .blockchain
+        .telemetry_active()
+        .then(std::time::Instant::now);
     ctx.block_worker_channel
-        .send((notify_send, block, bal, make_witness, parent_header))
+        .send((
+            notify_send,
+            block,
+            bal,
+            make_witness,
+            parent_header,
+            enqueued_at,
+            ingress_at,
+            pre_enqueue_trie_wait,
+        ))
         .map_err(|e| {
             ChainError::Custom(format!(
                 "failed to send block execution request to worker: {e}"
             ))
         })?;
-    Ok(notify_recv)
+    Ok((notify_recv, enqueued_at))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_execute_payload(
     payload_backup: PayloadBackup,
     block: Block,
@@ -1957,6 +2085,7 @@ async fn try_execute_payload(
     latest_valid_hash: H256,
     bal: Option<BlockAccessList>,
     make_witness: bool,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<PayloadStatus, RpcErr> {
     let Some(syncer) = &context.syncer else {
         return Err(RpcErr::Internal(
@@ -1978,6 +2107,22 @@ async fn try_execute_payload(
     // Set when the block is re-executed only to rebuild evicted state for a block we had
     // already accepted: one on our canonical chain, at or below our head.
     let mut reexecuting_canonical_block = false;
+    // Accumulate thread-local `PendingTrieRoots` wait strictly across each synchronous
+    // state-reachability check (never across `.await` points where the task could migrate
+    // threads or share a worker with unrelated tasks). Only read when perf logs are enabled.
+    let perf_logs_enabled = context.blockchain.options.perf_logs_enabled;
+    let mut pre_enqueue_trie_wait_us: u64 = 0;
+    let mut measure_trie_wait =
+        |f: &mut dyn FnMut() -> Result<bool, RpcErr>| -> Result<bool, RpcErr> {
+            let before = perf_logs_enabled.then(ethrex_storage::thread_trie_root_wait_us);
+            let res = f();
+            if let Some(before) = before {
+                pre_enqueue_trie_wait_us = pre_enqueue_trie_wait_us.saturating_add(
+                    ethrex_storage::thread_trie_root_wait_us().saturating_sub(before),
+                );
+            }
+            res
+        };
     // Fast path: if we already have this block's header AND its state is reachable,
     // we know it has been fully validated previously and can reply VALID (with a
     // witness if requested) without re-execution.
@@ -1994,9 +2139,21 @@ async fn try_execute_payload(
     // reachable so the re-execution can succeed. This rebuilds the layer and
     // prevents subsequent FCUs from looping back into `reorg_apply_deep`.
     if let Some(known_header) = claimed_header.into_header(block_hash, storage)? {
-        let state_materialized = storage.is_state_in_layer_cache(known_header.state_root)?
-            || storage.has_state_root(known_header.state_root)?;
-        if state_materialized {
+        let is_canonical = storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
+        let state_materialized = measure_trie_wait(&mut || {
+            storage
+                .has_state_root(known_header.state_root)
+                .map_err(Into::into)
+        })?;
+        // State availability alone does not prove *this* block hash was executed and validated:
+        // a stashed ACCEPTED payload can declare `EMPTY_TRIE_HASH` or a state root already
+        // materialized by another block. Require `is_block_validated` (not stashed-only, and
+        // either canonical or recorded in `TrieLayerCache::validated_blocks` for `block_hash`)
+        // before taking the VALID fast path.
+        let block_validated = storage
+            .is_block_validated_async(block_number, block_hash, known_header.state_root)
+            .await?;
+        if state_materialized && block_validated {
             return payload_status_for_existing_block(
                 &block,
                 &context.storage,
@@ -2005,28 +2162,54 @@ async fn try_execute_payload(
             )
             .await;
         }
-        // Header known but our state was evicted. Only re-execute when we can:
-        // the parent state must be reachable (cache, disk, or overlay-backed)
-        // for execution to make progress. Otherwise preserve the legacy
-        // snap-sync fast-path and reply VALID without re-execution.
+        // Header known but this block's state was evicted or never validated. Only
+        // re-execute when we can: the parent must itself be validated AND extendable
+        // (reaching the current disk root or active deep-reorg overlay) for execution
+        // to produce a valid, extendable child layer. Otherwise preserve the legacy
+        // snap-sync fast-path ONLY for canonical blocks (reply VALID without re-execution);
+        // for a non-canonical block whose parent state is still unavailable, ensure its
+        // body is stashed (e.g. a resumed snap-sync header that lacked a body) and return
+        // ACCEPTED rather than claiming VALID without ever executing.
         let parent_reachable = match storage.get_block_header_by_hash(block.header.parent_hash)? {
             Some(parent) => {
-                storage.is_state_in_layer_cache(parent.state_root)?
-                    || storage.has_state_root(parent.state_root)?
+                measure_trie_wait(&mut || {
+                    storage
+                        .can_extend_state_root(parent.state_root)
+                        .map_err(Into::into)
+                })? && storage
+                    .is_block_validated_async(
+                        parent.number,
+                        block.header.parent_hash,
+                        parent.state_root,
+                    )
+                    .await?
             }
             None => false,
         };
         if !parent_reachable {
-            return payload_status_for_existing_block(
-                &block,
-                &context.storage,
-                &context.blockchain,
-                make_witness,
-            )
-            .await;
+            if is_canonical {
+                return payload_status_for_existing_block(
+                    &block,
+                    &context.storage,
+                    &context.blockchain,
+                    make_witness,
+                )
+                .await;
+            }
+            if storage.get_block_body_by_hash(block_hash).await?.is_none()
+                || !storage.is_block_stashed_accepted_async(block_hash).await?
+            {
+                stash_accepted_block(
+                    context.block_worker_channel.classifier_gate(),
+                    storage,
+                    block,
+                )
+                .await?;
+            }
+            return Ok(PayloadStatus::accepted());
         }
-        reexecuting_canonical_block = block_number <= storage.get_latest_block_number()?
-            && storage.get_canonical_block_hash_sync(block_number)? == Some(block_hash);
+        reexecuting_canonical_block =
+            is_canonical && block_number <= storage.get_latest_block_number()?;
         // Fall through ; execution below will rebuild the layer.
     }
 
@@ -2055,25 +2238,41 @@ async fn try_execute_payload(
     // returns `ChainError::ParentNotFound` and stashes the block; handled
     // below as `SYNCING`, preserving existing behavior.
     let parent_header = storage.get_block_header_by_hash(block.header.parent_hash)?;
-    if let Some(parent_header) = &parent_header {
-        let parent_state = parent_header.state_root;
-        let in_cache = storage.is_state_in_layer_cache(parent_state)?;
-        let on_disk = !in_cache && storage.has_state_root(parent_state)?;
-        if !in_cache && !on_disk {
-            debug!(
-                %block_hash,
-                %block_number,
-                parent_hash = %block.header.parent_hash,
-                "Parent state not materialized; stashing payload as ACCEPTED"
-            );
-            stash_accepted_block(
-                context.block_worker_channel.classifier_gate(),
-                storage,
-                block,
-            )
-            .await?;
-            return Ok(PayloadStatus::accepted());
-        }
+    let parent_can_extend = match &parent_header {
+        Some(parent_header) => measure_trie_wait(&mut || {
+            storage
+                .can_extend_state_root(parent_header.state_root)
+                .map_err(Into::into)
+        })?,
+        None => true,
+    };
+    let pre_enqueue_trie_wait = std::time::Duration::from_micros(pre_enqueue_trie_wait_us);
+    let parent_missing_state = if let Some(parent_header) = &parent_header {
+        !parent_can_extend
+            || !storage
+                .is_block_validated_async(
+                    parent_header.number,
+                    block.header.parent_hash,
+                    parent_header.state_root,
+                )
+                .await?
+    } else {
+        false
+    };
+    if parent_missing_state {
+        debug!(
+            %block_hash,
+            %block_number,
+            parent_hash = %block.header.parent_hash,
+            "Parent state not materialized; stashing payload as ACCEPTED"
+        );
+        stash_accepted_block(
+            context.block_worker_channel.classifier_gate(),
+            storage,
+            block,
+        )
+        .await?;
+        return Ok(PayloadStatus::accepted());
     }
 
     // Execute and store the block, unless a request for it is already doing so: a
@@ -2085,7 +2284,7 @@ async fn try_execute_payload(
         block.header.block_access_list_hash,
     );
     let in_flight_payloads = context.block_worker_channel.in_flight();
-    let mut payload_backup = Some(payload_backup);
+    let payload_backup = Arc::new(payload_backup);
     let outcome = match in_flight_payloads.join_or_start(block_hash, || {
         // Reserve a classifier slot *before* sending the block to `block_executor` so once
         // Auth-RPC closes its classifier gate on shutdown, no late connection task can
@@ -2098,24 +2297,45 @@ async fn try_execute_payload(
                     "Auth-RPC server is shutting down; refusing new payload execution".to_string(),
                 )
             })?;
-        let execution_result = enqueue_block(context, block, bal, make_witness, parent_header)?;
-        Ok::<_, ChainError>((classifier_token, force_cancel, execution_result))
+        let (execution_result, enqueued_at) = enqueue_block(
+            context,
+            block,
+            bal,
+            make_witness,
+            parent_header,
+            ingress_at,
+            pre_enqueue_trie_wait,
+        )?;
+        Ok::<_, ChainError>((
+            classifier_token,
+            force_cancel,
+            execution_result,
+            enqueued_at,
+        ))
     }) {
         Ok(Role::Follower { outcome }) => outcome,
         Ok(Role::Leader {
             outcome,
             completion,
-            enqueued: (classifier_token, force_cancel, execution_result),
+            enqueued: (classifier_token, force_cancel, execution_result, enqueued_at),
         }) => {
+            // Publish pre-enqueue latency only after the payload is admitted to the executor,
+            // and outside `in_flight_payloads`'s mutex.
+            if ethrex_blockchain::BLOCK_METRICS_ENABLED
+                && let (Some(ingress_at), Some(enqueued_at)) = (ingress_at, enqueued_at)
+            {
+                ethrex_metrics::blocks::METRICS_BLOCKS.observe_newpayload_pre_enqueue_ms(
+                    enqueued_at
+                        .saturating_duration_since(ingress_at)
+                        .as_secs_f64()
+                        * 1000.0,
+                );
+            }
             debug!(%block_hash, %block_number, "Executing payload");
-            let Some(payload) = payload_backup.take() else {
-                return Err(RpcErr::Internal("missing payload backup".to_string()));
-            };
             let execution = PayloadExecution {
                 storage: context.storage.clone(),
-                blockchain: context.blockchain.clone(),
                 syncer: syncer.clone(),
-                payload,
+                payload: Arc::clone(&payload_backup),
                 block_hash,
                 block_number,
                 latest_valid_hash,
@@ -2160,18 +2380,21 @@ async fn try_execute_payload(
     if !make_witness {
         status.witness = None;
     } else if status.status == PayloadValidationStatus::Valid && status.witness.is_none() {
-        // The execution this request joined didn't collect a witness.
-        let Some(backup) = payload_backup.as_ref() else {
-            return Err(RpcErr::Internal("missing payload backup".to_string()));
-        };
-        let block = backup.rebuild_block(
+        // Either a follower joined a non-witness execution, or a witness leader hit a canonical
+        // re-execution whose parent state disappeared mid-flight. Both leader and follower retain
+        // `Arc<PayloadBackup>`, so even a header-only canonical block can be rebuilt directly from
+        // the incoming request.
+        let block = payload_backup.rebuild_block(
             parent_beacon_block_root,
             requests_hash,
             block_access_list_hash,
         )?;
-        status =
-            payload_status_for_existing_block(&block, &context.storage, &context.blockchain, true)
-                .await?;
+        match witness_for_existing_block_or_syncing(&block, &context.storage, &context.blockchain)
+            .await?
+        {
+            Some(witness) => status.witness = Some(witness),
+            None => return Ok(PayloadStatus::syncing()),
+        }
     }
     Ok(status)
 }
@@ -2192,7 +2415,10 @@ pub(crate) async fn stash_accepted_block(
     let stash_storage = storage.clone();
     tokio::spawn(async move {
         let _write_token = write_token;
-        stash_storage.add_block(block).await
+        // Persist header/body AND durable ACCEPTED marker atomically, after updating the
+        // in-memory set so no concurrent reader can observe the header without seeing its
+        // unexecuted status (and restarts retain the marker until execution flushes it).
+        stash_storage.stash_accepted_block(block).await
     })
     .await
     .map_err(|e| RpcErr::Internal(format!("payload stash task failed: {e}")))??;
@@ -2204,11 +2430,10 @@ pub(crate) async fn stash_accepted_block(
 /// open, which would keep the executor alive while a cancelled request's block runs.
 struct PayloadExecution {
     storage: Store,
-    blockchain: Arc<Blockchain>,
     syncer: Arc<SyncManager>,
     /// Without its block access list (or kept as a zero-copy raw JSON slice), for
     /// rebuilding the block only on rare error paths.
-    payload: PayloadBackup,
+    payload: Arc<PayloadBackup>,
     block_hash: H256,
     block_number: BlockNumber,
     latest_valid_hash: H256,
@@ -2227,7 +2452,6 @@ async fn classify_execution(
 ) -> Result<PayloadStatus, RpcErr> {
     let PayloadExecution {
         storage,
-        blockchain,
         syncer,
         payload,
         block_hash,
@@ -2256,11 +2480,35 @@ async fn classify_execution(
             syncer.sync_to_head(block_hash);
             Ok(PayloadStatus::syncing())
         }
-        // Parent block is present but its state isn't available yet (e.g. state
-        // regeneration after a restart hasn't reached the CL head). This is a
-        // SYNCING condition, not an error and not INVALID: trigger a sync and
-        // report SYNCING so the CL keeps the (valid) block.
+        // Parent block is present but its state isn't available yet (e.g. evicted between the
+        // pre-execution reachability check and the worker's snapshot pin, or state regeneration
+        // after a restart hasn't reached the CL head). Never mark the block INVALID:
+        // - If re-executing an already-canonical block, answer VALID as on the fast path.
+        // - If the parent header IS present, stash the block in HEADERS+BODIES and return
+        //   ACCEPTED (matching the pre-execution stash path so a subsequent FCU can replay it
+        //   locally via deep-reorg without losing the block body).
+        // - Otherwise trigger sync and report SYNCING.
         Err(ChainError::ParentStateNotFound) => {
+            if reexecuting_canonical_block {
+                // Return VALID without touching witness storage inside the shared classifier so
+                // neither a witness cache miss nor a witness read/decode failure can fail plain
+                // `newPayload` followers; witness callers resolve their witness in their own
+                // `try_execute_payload` handler above.
+                return Ok(PayloadStatus::valid_with_hash(block_hash));
+            }
+            if storage
+                .get_block_header_by_hash(latest_valid_hash)?
+                .is_some()
+            {
+                debug!(
+                    %block_hash,
+                    %block_number,
+                    parent_hash = %latest_valid_hash,
+                    "Parent state unavailable at execution pin; stashing payload as ACCEPTED"
+                );
+                storage.stash_accepted_block(rebuild_bad_block()?).await?;
+                return Ok(PayloadStatus::accepted());
+            }
             debug!(%block_hash, "Parent state not found, returning SYNCING and triggering sync");
             syncer.sync_to_head(block_hash);
             Ok(PayloadStatus::syncing())
@@ -2268,19 +2516,14 @@ async fn classify_execution(
         // A block already on our canonical chain was validated when it joined it, so a
         // failed re-execution means the parent state we rebuilt for it is wrong, not that
         // the block is. Recording it as bad would make us reject our own canonical chain
-        // and everything built on it. Answer as for any known block whose state we
-        // cannot rebuild, as the fast path above does.
+        // and everything built on it. Return VALID without reading witness storage inside the
+        // shared classifier so plain `newPayload` followers are never affected by witness cache
+        // errors or missing parent state; witness callers resolve their witness per-request above.
         Err(error @ (ChainError::InvalidBlock(_) | ChainError::EvmError(_)))
             if reexecuting_canonical_block =>
         {
             error!(%block_hash, %block_number, "Re-executing a canonical block failed, keeping it: {error}");
-            payload_status_for_existing_block(
-                &rebuild_bad_block()?,
-                &storage,
-                &blockchain,
-                make_witness,
-            )
-            .await
+            Ok(PayloadStatus::valid_with_hash(block_hash))
         }
         Err(ChainError::InvalidBlock(error)) => {
             warn!(%block_hash, %block_number, "Error executing block: {error}");
@@ -2336,30 +2579,65 @@ async fn payload_status_for_existing_block(
     let mut status = PayloadStatus::valid_with_hash(block_hash);
 
     if make_witness {
-        status.witness = Some(witness_for_existing_block(block, storage, blockchain).await?);
+        match witness_for_existing_block_or_syncing(block, storage, blockchain).await? {
+            Some(witness) => status.witness = Some(witness),
+            None => return Ok(PayloadStatus::syncing()),
+        }
     }
 
     Ok(status)
 }
 
-async fn witness_for_existing_block(
+/// Returns `Ok(Some(encoded_witness))` for an already-known block (serving a cached witness or
+/// generating one), or `Ok(None)` when a cache miss cannot be regenerated because the parent's
+/// state root is unavailable/pruned (callers translate `Ok(None)` to `PayloadStatus::syncing()`).
+/// Storage/decode failures always propagate as `Err(RpcErr::Internal(..))`.
+async fn witness_for_existing_block_or_syncing(
     block: &Block,
     storage: &Store,
     blockchain: &Blockchain,
-) -> Result<Bytes, RpcErr> {
+) -> Result<Option<Bytes>, RpcErr> {
     let block_hash = block.hash();
     if let Some(json_bytes) = storage.get_witness_json_bytes(block.header.number, block_hash)? {
         let rpc_witness = serde_json::from_slice(&json_bytes).map_err(|error| {
             RpcErr::Internal(format!("Failed to parse cached witness: {error}"))
         })?;
-        return encode_rpc_witness_for_engine_rpc(rpc_witness);
+        return encode_rpc_witness_for_engine_rpc(rpc_witness).map(Some);
     }
 
-    let witness = blockchain
+    let parent_state_available = || -> Result<bool, RpcErr> {
+        Ok(
+            match storage.get_block_header_by_hash(block.header.parent_hash)? {
+                Some(parent) => storage.has_state_root(parent.state_root)?,
+                None => false,
+            },
+        )
+    };
+    if !parent_state_available()? {
+        return Ok(None);
+    }
+
+    match blockchain
         .generate_witness_for_blocks(std::slice::from_ref(block))
         .await
-        .map_err(|error| RpcErr::Internal(format!("Failed to build execution witness: {error}")))?;
-    encode_witness_for_engine_rpc(witness)
+    {
+        Ok(witness) => encode_witness_for_engine_rpc(witness).map(Some),
+        Err(
+            error @ (ChainError::ParentStateNotFound
+            | ChainError::TrieError(_)
+            | ChainError::EvmError(_)),
+        ) => {
+            if !parent_state_available()? {
+                return Ok(None);
+            }
+            Err(RpcErr::Internal(format!(
+                "Failed to build execution witness: {error}"
+            )))
+        }
+        Err(error) => Err(RpcErr::Internal(format!(
+            "Failed to build execution witness: {error}"
+        ))),
+    }
 }
 
 fn encode_witness_for_engine_rpc(witness: ExecutionWitness) -> Result<Bytes, RpcErr> {
@@ -3245,6 +3523,7 @@ mod tests {
             axum::extract::State(RpcApiContext::clone(&ctx)),
             body.to_string(),
             permit,
+            Some(std::time::Instant::now()),
         )
         .await
         .unwrap();

@@ -4,10 +4,57 @@ use ethrex_common::{
     Address, H256, U256,
     types::{AccountState, ChainConfig, Code, CodeMetadata},
 };
+pub use ethrex_levm::db::StateRootProvenance;
+
+/// Backing-state `(storage_root, optional keccak(address))` hint certified by a [`VmDatabase`]
+/// for [`VmDatabase::get_storage_slot_with_root`].
+pub type VmStorageRootHint = (H256, Option<H256>);
+
+/// An optional [`AccountState`] paired with its optional certified [`VmStorageRootHint`].
+pub type VmAccountStateWithRootHint = (Option<AccountState>, Option<VmStorageRootHint>);
 
 pub trait VmDatabase: Send + Sync + DynClone {
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError>;
+    /// Like [`Self::get_account_state`], also returning an optional [`VmStorageRootHint`]
+    /// certified valid for [`Self::get_storage_slot_with_root`] at this database's state.
+    ///
+    /// Default returns `None` for the hint so overlay/override wrappers that synthesize
+    /// `AccountState` values (e.g. `OverlaidVmDatabase`, `ReplayedVmDatabase`,
+    /// `SimulationVmDatabase`) never pass synthetic storage roots into rooted storage lookups.
+    fn get_account_state_with_root_hint(
+        &self,
+        address: Address,
+    ) -> Result<VmAccountStateWithRootHint, EvmError> {
+        Ok((self.get_account_state(address)?, None))
+    }
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError>;
+    /// Reads a slot of an account whose storage root at this database's state the caller
+    /// already knows, with the account's hashed address when the caller has it, so a backend
+    /// can skip looking the account up again. Default: a plain [`Self::get_storage_slot`],
+    /// which ignores both; a wrapper that answers some reads itself, or records them, keeps
+    /// the default so those answers and records still apply.
+    fn get_storage_slot_with_root(
+        &self,
+        address: Address,
+        key: H256,
+        _storage_root: H256,
+        _hashed_address: Option<H256>,
+    ) -> Result<Option<U256>, EvmError> {
+        self.get_storage_slot(address, key)
+    }
+    /// The bytecode this database keeps in memory for `code_hash`, without a disk read.
+    /// Default: `None`; a wrapper that answers some reads itself, or records them, keeps it.
+    fn peek_account_code(&self, _code_hash: H256) -> Option<Code> {
+        None
+    }
+    /// Provenance of parent-block state reads served by this database.
+    ///
+    /// Default returns [`StateRootProvenance::Unverified`] so unknown, synthetic, and
+    /// state-mutating wrappers (e.g. overlays/overrides) are never trusted as canonical
+    /// parent-state hints for merkleization.
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        StateRootProvenance::Unverified
+    }
     fn get_block_hash(&self, block_number: u64) -> Result<H256, EvmError>;
     fn get_chain_config(&self) -> Result<ChainConfig, EvmError>;
     fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError>;
@@ -54,6 +101,37 @@ pub trait VmDatabase: Send + Sync + DynClone {
                 addresses.len(),
             ),
         ))
+    }
+
+    /// Like [`Self::get_account_states_batch`], also returning each account's optional certified
+    /// [`VmStorageRootHint`]. Default delegates to [`Self::get_account_states_batch`] with `None`
+    /// hints so backends overriding only the plain batch method keep batch I/O and never certify
+    /// synthetic storage roots.
+    fn get_account_states_batch_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<VmAccountStateWithRootHint>, EvmError> {
+        Ok(self
+            .get_account_states_batch(addresses)?
+            .into_iter()
+            .map(|opt| (opt, None))
+            .collect())
+    }
+
+    /// Like [`Self::get_account_states_batch_counted`], also returning each account's optional
+    /// certified [`VmStorageRootHint`].
+    fn get_account_states_batch_counted_with_root_hints(
+        &self,
+        addresses: &[Address],
+    ) -> Result<
+        (
+            Vec<VmAccountStateWithRootHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        EvmError,
+    > {
+        let (states, counts) = self.get_account_states_batch_counted(addresses)?;
+        Ok((states.into_iter().map(|opt| (opt, None)).collect(), counts))
     }
 
     /// Batch bytecode lookup, aligned to `code_hashes`. `None` means the hash is absent
