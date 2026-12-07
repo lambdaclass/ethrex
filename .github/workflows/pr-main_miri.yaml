@@ -15,6 +15,7 @@ on:
       - "crates/guest-program-v2/crates/primitives/**"
       - "crates/guest-program-v2/Cargo.toml"
       - "crates/guest-program-v2/Cargo.lock"
+      - "crates/vm/levm/**"
       - "Cargo.lock"
       - ".github/scripts/miri.sh"
       - ".github/workflows/pr-main_miri.yaml"
@@ -31,6 +32,7 @@ on:
       - "crates/guest-program-v2/crates/primitives/**"
       - "crates/guest-program-v2/Cargo.toml"
       - "crates/guest-program-v2/Cargo.lock"
+      - "crates/vm/levm/**"
       - "Cargo.lock"
       - ".github/scripts/miri.sh"
       - ".github/workflows/pr-main_miri.yaml"
@@ -60,8 +62,9 @@ jobs:
       fail-fast: false
       matrix:
         # Parallel jobs of about 6 minutes each from a cold cache. guest-keccak is
-        # guest-program-v2, a separate workspace with its own lockfile.
-        group: [trie, rlp-common, guest-keccak]
+        # guest-program-v2, a separate workspace with its own lockfile. levm is the
+        # LEVM memory module (cached base pointer).
+        group: [trie, rlp-common, guest-keccak, levm]
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0

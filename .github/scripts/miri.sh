@@ -7,15 +7,16 @@
 #   .github/scripts/miri.sh trie       # ethrex-trie only
 #   .github/scripts/miri.sh rlp-common # ethrex-rlp and ethrex-common only
 #   .github/scripts/miri.sh guest-keccak # guest-program-v2 crypto: the keccak sponge
+#   .github/scripts/miri.sh levm       # ethrex-levm memory: cached base pointer and growth
 #
-# CI runs the three groups as parallel jobs, so each stays well under 10 minutes.
+# CI runs the groups as parallel jobs, so each stays well under 10 minutes.
 #
 # Miri cannot call FFI or assembly. Under `cfg(miri)` ethrex-crypto's keccak uses the
 # portable tiny-keccak path instead of its assembly, so tries can be hashed.
 set -euo pipefail
 
 group="${1:-all}"
-case "$group" in all | trie | rlp-common | guest-keccak) ;; *) echo "unknown group: $group" >&2; exit 2 ;; esac
+case "$group" in all | trie | rlp-common | guest-keccak | levm) ;; *) echo "unknown group: $group" >&2; exit 2 ;; esac
 toolchain="${MIRI_TOOLCHAIN:-nightly-2026-11-30}"
 cd "$(dirname "$0")/../.."
 
@@ -88,4 +89,16 @@ run "-Zmiri-tree-borrows" --manifest-path "$guest_manifest" -p crypto --lib part
 run "" --manifest-path "$guest_manifest" -p crypto --lib parts::tests::miri_
 align="-Zmiri-tree-borrows -Zmiri-symbolic-alignment-check"
 run "$align" --manifest-path "$guest_manifest" -p crypto --lib parts::tests::miri_
+fi
+
+if want levm; then
+# ethrex-levm memory (memory.rs): the raw `cached_base` pointer into the call frames'
+# shared buffer, and its refreshes after every growth. memory::miri_growth_tests grows
+# memory past capacity through MSTORE, CALL return regions, a child frame's own growth,
+# RETURNDATACOPY, MCOPY and reverts, then reads and writes it through the cached fast
+# paths of the TCO, run_dispatch_fast and traced loops; a stale pointer is a
+# use-after-free only Miri sees. About a minute per run. The rest of the levm suite
+# (tco_dispatch.rs, vm.rs, ...) is not run here yet.
+run "$TB" -p ethrex-levm --lib memory::
+run "$SB" -p ethrex-levm --lib memory::
 fi
