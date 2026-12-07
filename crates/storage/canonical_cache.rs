@@ -130,30 +130,34 @@ impl CanonicalChainCache {
         }
     }
 
+    /// Begins a canonical table commit by acquiring `update_lock` and advancing `epoch` to an
+    /// odd value BEFORE the database write transaction commits. This ensures concurrent readers
+    /// never observe the committed database state alongside stale cached hashes or an old even
+    /// epoch. Call [`CanonicalCommitGuard::finish`] after `txn.commit()` succeeds; dropping the
+    /// guard without calling `finish` invalidates the cache and restores an even epoch.
+    pub(crate) fn begin_commit(&self) -> CanonicalCommitGuard<'_> {
+        let lock = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        CanonicalCommitGuard {
+            cache: self,
+            _lock: lock,
+            finished: false,
+        }
+    }
+
     /// Records a write to the canonical table that just committed: `inserted` are the
     /// `(number, hash)` pairs it wrote and `removed` the heights it deleted. Returns the
     /// settled even epoch it advanced to.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn committed(
         &self,
         inserted: impl IntoIterator<Item = (BlockNumber, BlockHash)>,
         removed: RangeInclusive<BlockNumber>,
     ) -> u64 {
-        let _guard = self
-            .update_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Transition to odd before mutating slots so concurrent readers see an in-progress update
-        // (and any in-flight `fill` from an earlier epoch is rejected).
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.remove(removed);
-        for (number, hash) in inserted {
-            *self
-                .slot(number)
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = (number, hash);
-        }
-        // Transition to the next even epoch only AFTER every slot reflects the committed DB state.
-        self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+        self.begin_commit().finish(inserted, removed)
     }
 
     /// Forgets the heights `numbers` after a write to the canonical table that may or may
@@ -235,7 +239,11 @@ impl CanonicalChainCache {
     /// not read or written them yet holds them.
     #[cfg(test)]
     pub(crate) fn forget_forkchoice(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.epoch.fetch_add(2, Ordering::SeqCst);
         self.safe.store(NUMBER_UNKNOWN, Ordering::SeqCst);
         self.finalized.store(NUMBER_UNKNOWN, Ordering::SeqCst);
     }
@@ -302,6 +310,59 @@ fn decode_number(raw: u64) -> KnownNumber {
         NUMBER_UNKNOWN => None,
         NUMBER_NONE => Some(None),
         number => Some(Some(number)),
+    }
+}
+
+/// RAII seqlock guard holding [`CanonicalChainCache::update_lock`] with an odd epoch across a
+/// canonical database write transaction so readers never observe committed DB rows alongside
+/// pre-update cached hashes or an old even epoch.
+pub(crate) struct CanonicalCommitGuard<'a> {
+    cache: &'a CanonicalChainCache,
+    _lock: std::sync::MutexGuard<'a, ()>,
+    finished: bool,
+}
+
+impl CanonicalCommitGuard<'_> {
+    pub(crate) fn finish(
+        mut self,
+        inserted: impl IntoIterator<Item = (BlockNumber, BlockHash)>,
+        removed: RangeInclusive<BlockNumber>,
+    ) -> u64 {
+        self.cache.remove(removed);
+        for (number, hash) in inserted {
+            *self
+                .cache
+                .slot(number)
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = (number, hash);
+        }
+        self.finished = true;
+        self.cache
+            .epoch
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    pub(crate) fn abort_invalidating(mut self, numbers: impl IntoIterator<Item = BlockNumber>) {
+        for number in numbers {
+            self.cache.remove(number..=number);
+        }
+        self.finished = true;
+        self.cache.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CanonicalCommitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            for slot in self.cache.hashes.iter() {
+                *slot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    (EMPTY_SLOT, BlockHash::zero());
+            }
+            self.cache.epoch.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 

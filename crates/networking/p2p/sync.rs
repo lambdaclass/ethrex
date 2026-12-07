@@ -216,6 +216,10 @@ pub struct Syncer {
     /// used during the syncing process
     datadir: PathBuf,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
+    /// Epoch span `(cycle_start_epoch, last_sync_committed_epoch)` of the most recent sync
+    /// cycle that durably advanced canonical state, stored on `Syncer` (protected by the
+    /// `SyncManager` mutex) so worker handoffs preserve sync's own epoch window across tasks.
+    last_sync_epoch_window: Option<(u64, u64)>,
 }
 
 impl Syncer {
@@ -236,6 +240,7 @@ impl Syncer {
             blockchain,
             datadir,
             diagnostics,
+            last_sync_epoch_window: None,
         }
     }
 
@@ -248,30 +253,51 @@ impl Syncer {
     /// [WARNING] Sync is done optimistically, so headers and bodies may be stored even if their data has not been fully synced if the sync is aborted halfway
     /// [WARNING] Sync is currenlty simplified and will not download bodies + receipts previous to the pivot during snap sync
     pub async fn start_sync(&mut self, sync_head: H256, store: Store) {
-        let _ = self.start_sync_for_epoch(sync_head, None, store).await;
+        self.start_sync_for_epoch(sync_head, None, store).await;
     }
 
-    /// Runs one sync cycle and returns the settled canonical epoch written by sync itself (if
-    /// this cycle committed any canonical state), or `None` if it made no canonical commits.
+    /// Runs one sync cycle for `sync_head`, carrying forward sync's own durable epoch window
+    /// (stored on `self`) so targets queued during a prior sync commit are not falsely treated
+    /// as superseded by sync's own progress, even across worker handoffs or recoverable errors.
     pub async fn start_sync_for_epoch(
         &mut self,
         sync_head: H256,
-        expected_canonical_epoch: Option<u64>,
+        target_set_epoch: Option<u64>,
         store: Store,
-    ) -> Option<u64> {
+    ) {
         let start_time = Instant::now();
-        match self
-            .sync_cycle(sync_head, expected_canonical_epoch, store)
-            .await
-        {
-            Ok(committed_epoch) => {
+        let cycle_start_epoch = store.canonical_epoch();
+        let effective_epoch = target_set_epoch.map(|set_epoch| match self.last_sync_epoch_window {
+            Some((win_start, win_end))
+                if set_epoch >= win_start
+                    && set_epoch <= win_end
+                    && cycle_start_epoch == win_end =>
+            {
+                win_end
+            }
+            _ => set_epoch,
+        });
+        let mut committed_by_sync: Option<u64> = None;
+        let result = self
+            .sync_cycle(sync_head, effective_epoch, &mut committed_by_sync, store)
+            .await;
+        // Record any durable canonical epoch sync itself committed — even if a later batch or
+        // post-commit step returned a recoverable error — so queued targets are never stranded.
+        self.last_sync_epoch_window = committed_by_sync.map(|end| {
+            let start = match self.last_sync_epoch_window {
+                Some((prev_start, prev_end)) if prev_end == cycle_start_epoch => prev_start,
+                _ => cycle_start_epoch,
+            };
+            (start, end)
+        });
+        match result {
+            Ok(()) => {
                 self.diagnostics.write().await.current_phase = "idle".to_string();
                 info!(
                     time_elapsed_s = start_time.elapsed().as_secs(),
                     %sync_head,
                     "Sync cycle finished successfully",
                 );
-                committed_epoch
             }
 
             // If the error is irrecoverable, we exit ethrex
@@ -312,7 +338,6 @@ impl Syncer {
                         );
                     }
                 }
-                None
             }
         }
     }
@@ -322,8 +347,9 @@ impl Syncer {
         &mut self,
         sync_head: H256,
         expected_canonical_epoch: Option<u64>,
+        committed_by_sync: &mut Option<u64>,
         store: Store,
-    ) -> Result<Option<u64>, SyncError> {
+    ) -> Result<(), SyncError> {
         // Take picture of the current sync mode, we will update the original value when we need to
         if self.snap_enabled.load(Ordering::Relaxed) {
             // Probe the sync head's block number before committing to snap sync.
@@ -356,13 +382,20 @@ impl Syncer {
                     self.cancel_token.clone(),
                     sync_head,
                     expected_canonical_epoch,
+                    committed_by_sync,
                     store,
                     &self.diagnostics,
                 )
                 .await;
             }
-            self.run_snap_cycle(sync_head, expected_canonical_epoch, store)
-                .await
+            self.run_snap_cycle(
+                sync_head,
+                expected_canonical_epoch,
+                false,
+                committed_by_sync,
+                store,
+            )
+            .await
         } else {
             let result = full::sync_cycle_full(
                 &mut self.peers,
@@ -370,6 +403,7 @@ impl Syncer {
                 self.cancel_token.clone(),
                 sync_head,
                 expected_canonical_epoch,
+                committed_by_sync,
                 store.clone(),
                 &self.diagnostics,
             )
@@ -408,8 +442,14 @@ impl Syncer {
                 "Full sync has no reachable state to resume from; switching to snap sync"
             );
             self.snap_enabled.store(true, Ordering::Relaxed);
-            self.run_snap_cycle(sync_head, expected_canonical_epoch, store)
-                .await
+            self.run_snap_cycle(
+                sync_head,
+                expected_canonical_epoch,
+                true,
+                committed_by_sync,
+                store,
+            )
+            .await
         }
     }
 
@@ -418,8 +458,10 @@ impl Syncer {
         &mut self,
         sync_head: H256,
         expected_canonical_epoch: Option<u64>,
+        state_recovery: bool,
+        committed_by_sync: &mut Option<u64>,
         store: Store,
-    ) -> Result<Option<u64>, SyncError> {
+    ) -> Result<(), SyncError> {
         METRICS.enable().await;
         // We validate that we have the folders that are being used empty, as we currently assume
         // they are. If they are not empty we empty the folder
@@ -431,6 +473,8 @@ impl Syncer {
             self.cancel_token.clone(),
             sync_head,
             expected_canonical_epoch,
+            state_recovery,
+            committed_by_sync,
             store,
             &self.datadir,
             &self.diagnostics,
@@ -599,6 +643,8 @@ pub enum SyncError {
         expected_parent: H256,
         actual_parent: H256,
     },
+    #[error("Sync cancelled")]
+    Cancelled,
 }
 
 impl SyncError {
@@ -664,7 +710,8 @@ impl SyncError {
             | SyncError::InvalidRangeReceived
             | SyncError::BlockNumber(_)
             | SyncError::NoBlocks
-            | SyncError::NoBlockHeaders => true,
+            | SyncError::NoBlockHeaders
+            | SyncError::Cancelled => true,
             // `sync_cycle` escalates this to snap sync before it can reach the
             // classifier, so reaching here means the escalation itself failed to run.
             // Retry rather than exit: killing the process does not restore the missing

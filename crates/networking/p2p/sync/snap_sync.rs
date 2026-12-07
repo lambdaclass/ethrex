@@ -67,21 +67,44 @@ impl SnapBlockSyncState {
         }
     }
 
-    /// Obtain the current head from where to start or resume block sync
-    pub async fn get_current_head(&self) -> Result<H256, SyncError> {
+    /// Obtain the current head from where to start or resume block sync, reconstructing any
+    /// previously downloaded non-canonical header suffix back into `self.block_hashes` so
+    /// checkpoint resume never leaves a canonicalization gap or an empty hash list.
+    pub async fn get_current_head(&mut self) -> Result<H256, SyncError> {
+        self.block_hashes.clear();
         if let Some(head) = self.store.get_header_download_checkpoint().await? {
-            // A checkpoint pointing at a header we never stored (a crash
-            // between the checkpoint write and the header write) would make
-            // every resume fail with the same recoverable error, retrying
-            // forever. Restart header download from the canonical head
-            // instead; the checkpoint is overwritten by the first stored
-            // batch.
-            if self.store.get_block_number(head).await?.is_some() {
+            let mut suffix_rev = Vec::new();
+            let mut cursor = head;
+            let mut complete = false;
+            loop {
+                if self.store.is_canonical_sync(cursor)? {
+                    complete = true;
+                    break;
+                }
+                let Some(header) = self.store.get_block_header_by_hash(cursor)? else {
+                    break;
+                };
+                if self.store.get_canonical_block_hash_sync(header.number)? == Some(cursor) {
+                    complete = true;
+                    break;
+                }
+                suffix_rev.push(cursor);
+                if header.number == 0 {
+                    break;
+                }
+                cursor = header.parent_hash;
+            }
+            if complete && !suffix_rev.is_empty() {
+                suffix_rev.reverse();
+                self.block_hashes = suffix_rev;
+                return Ok(head);
+            }
+            if complete && self.store.get_block_number(head).await?.is_some() {
                 return Ok(head);
             }
             warn!(
                 checkpoint = %head,
-                "Header download checkpoint has no stored header; restarting header download from the canonical head"
+                "Header download checkpoint is incomplete or missing stored ancestry; restarting header download from the canonical head"
             );
         }
         self.store
@@ -123,10 +146,12 @@ pub async fn sync_cycle_snap(
     cancel_token: tokio_util::sync::CancellationToken,
     sync_head: H256,
     expected_canonical_epoch: Option<u64>,
+    state_recovery: bool,
+    committed_by_sync: &mut Option<u64>,
     store: Store,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
-) -> Result<Option<u64>, SyncError> {
+) -> Result<(), SyncError> {
     // Decided again on every cycle, so a node started before the fork offers snap/2
     // once Amsterdam is active, and a cycle restarted from full sync withholds it.
     blockchain.set_state_sync_needs_trie_nodes(crate::sync_manager::state_sync_needs_trie_nodes(
@@ -163,136 +188,167 @@ pub async fn sync_cycle_snap(
 
     let mut attempts = 0;
 
-    loop {
-        // Prune dead/unresponsive peers periodically to allow replacements to be promoted
-        let _ = peers.peer_table.prune_table();
-
-        debug!("Requesting Block Headers from {current_head}");
-
-        let Some(mut block_headers) = peers
-            .request_block_headers(current_head_number, sync_head)
-            .await?
-        else {
-            if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
-                warn!(
-                    "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
-                );
-                return Ok(None);
+    if current_head == sync_head {
+        if block_sync_state.block_hashes.is_empty() {
+            block_sync_state.block_hashes.push(sync_head);
+        }
+    } else {
+        loop {
+            if cancel_token.is_cancelled() {
+                return Err(SyncError::Cancelled);
             }
-            attempts += 1;
+            // Prune dead/unresponsive peers periodically to allow replacements to be promoted
+            let _ = peers.peer_table.prune_table();
+
+            debug!("Requesting Block Headers from {current_head}");
+
+            let fetched = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                res = peers.request_block_headers(current_head_number, sync_head) => res?,
+            };
+            let Some(mut block_headers) = fetched else {
+                if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                    warn!(
+                        "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
+                    );
+                    return Ok(());
+                }
+                attempts += 1;
+                debug!(
+                    "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                continue;
+            };
+            // Reset failure counter on success so it tracks consecutive failures
+            attempts = 0;
+
+            debug!("Sync Log 1: In snap sync");
             debug!(
-                "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
+                "Sync Log 2: State block hashes len {}",
+                block_sync_state.block_hashes.len()
             );
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        };
-        // Reset failure counter on success so it tracks consecutive failures
-        attempts = 0;
 
-        debug!("Sync Log 1: In snap sync");
-        debug!(
-            "Sync Log 2: State block hashes len {}",
-            block_sync_state.block_hashes.len()
-        );
-
-        let (first_block_hash, first_block_number, first_block_parent_hash) =
-            match block_headers.first() {
-                Some(header) => (header.hash(), header.number, header.parent_hash),
+            let (first_block_hash, first_block_number, first_block_parent_hash) =
+                match block_headers.first() {
+                    Some(header) => (header.hash(), header.number, header.parent_hash),
+                    None => continue,
+                };
+            let (last_block_hash, last_block_number) = match block_headers.last() {
+                Some(header) => (header.hash(), header.number),
                 None => continue,
             };
-        let (last_block_hash, last_block_number) = match block_headers.last() {
-            Some(header) => (header.hash(), header.number),
-            None => continue,
-        };
-        // TODO(#2126): This is just a temporary solution to avoid a bug where the sync would get stuck
-        // on a loop when the target head is not found, i.e. on a reorg with a side-chain.
-        if first_block_hash == last_block_hash
-            && first_block_hash == current_head
-            && current_head != sync_head
-        {
-            // There is no path to the sync head this goes back until it find a common ancerstor
-            warn!("Sync failed to find target block header, going back to the previous parent");
-            current_head = first_block_parent_hash;
-            continue;
-        }
+            // TODO(#2126): This is just a temporary solution to avoid a bug where the sync would get stuck
+            // on a loop when the target head is not found, i.e. on a reorg with a side-chain.
+            if first_block_hash == last_block_hash
+                && first_block_hash == current_head
+                && current_head != sync_head
+            {
+                // There is no path to the sync head this goes back until it find a common ancerstor
+                warn!("Sync failed to find target block header, going back to the previous parent");
+                current_head = first_block_parent_hash;
+                continue;
+            }
 
-        debug!(
-            "Received {} block headers| First Number: {} Last Number: {}",
-            block_headers.len(),
-            first_block_number,
-            last_block_number
-        );
-
-        // If we have a pending block from new_payload request
-        // attach it to the end if it matches the parent_hash of the latest received header
-        if let Some(ref block) = pending_block
-            && block.header.parent_hash == last_block_hash
-        {
-            block_headers.push(block.header.clone());
-        }
-
-        // Filter out everything after the sync_head
-        let mut sync_head_found = false;
-        if let Some(index) = block_headers
-            .iter()
-            .position(|header| header.hash() == sync_head)
-        {
-            sync_head_found = true;
-            block_headers.drain(index + 1..);
-        }
-
-        // Update current fetch head
-        current_head = last_block_hash;
-        current_head_number = last_block_number;
-
-        // If the sync head is not 0 we search to fullsync
-        let head_found = sync_head_found && store.get_latest_block_number()? > 0;
-        // Or the head is very close to 0. A pre-check in `sync.rs::sync_cycle`
-        // also gates on `< MIN_FULL_BLOCKS`; keep both — this one stays as a
-        // safety net for callers that enter `sync_cycle_snap` directly.
-        let head_close_to_0 = last_block_number < *MIN_FULL_BLOCKS;
-
-        if head_found || head_close_to_0 {
-            // Too few blocks for a snap sync, switching to full sync
-            info!("Sync head is found, switching to FullSync");
-            snap_enabled.store(false, Ordering::Relaxed);
-            blockchain.set_state_sync_needs_trie_nodes(false);
-            // Clear any snap header checkpoint written by earlier batches in this loop so
-            // `SyncManager` does not spin retrying snap sync after FullSync completes.
-            store.clear_snap_state().await?;
-            return super::full::sync_cycle_full(
-                peers,
-                blockchain,
-                cancel_token,
-                sync_head,
-                expected_canonical_epoch,
-                store.clone(),
-                diagnostics,
-            )
-            .await;
-        }
-
-        // Discard the first header as we already have it
-        if block_headers.len() > 1 {
-            let block_headers_iter = block_headers.into_iter().skip(1);
-
-            block_sync_state
-                .process_incoming_headers(block_headers_iter)
-                .await?;
-        }
-
-        // Update diagnostics with header progress
-        {
-            let mut diag = diagnostics.write().await;
-            diag.phase_progress.insert(
-                "headers_downloaded".to_string(),
-                block_sync_state.block_hashes.len() as u64,
+            debug!(
+                "Received {} block headers| First Number: {} Last Number: {}",
+                block_headers.len(),
+                first_block_number,
+                last_block_number
             );
-        }
 
-        if sync_head_found {
-            break;
-        };
+            // If we have a pending block from new_payload request
+            // attach it to the end if it matches the parent_hash of the latest received header
+            if let Some(ref block) = pending_block
+                && block.header.parent_hash == last_block_hash
+            {
+                block_headers.push(block.header.clone());
+            }
+
+            // Filter out everything after the sync_head
+            let mut sync_head_found = false;
+            if let Some(index) = block_headers
+                .iter()
+                .position(|header| header.hash() == sync_head)
+            {
+                sync_head_found = true;
+                block_headers.drain(index + 1..);
+            }
+
+            // Update current fetch head
+            current_head = last_block_hash;
+            current_head_number = last_block_number;
+
+            // If the sync head is not 0 and our local head actually has usable state on disk, we
+            // can hand off to FullSync. Never bounce back to FullSync during missing-state recovery
+            // (`state_recovery == true`) or when the local canonical head has no state on disk.
+            let local_head_number = store.get_latest_block_number()?;
+            let local_head_has_state = store
+                .get_block_header(local_head_number)?
+                .is_some_and(|hdr| store.has_state_root(hdr.state_root).unwrap_or(false));
+            let head_found =
+                !state_recovery && sync_head_found && local_head_number > 0 && local_head_has_state;
+            // Or the head is very close to 0. A pre-check in `sync.rs::sync_cycle`
+            // also gates on `< MIN_FULL_BLOCKS`; keep both — this one stays as a
+            // safety net for callers that enter `sync_cycle_snap` directly.
+            let head_close_to_0 =
+                !state_recovery && last_block_number < *MIN_FULL_BLOCKS && local_head_has_state;
+
+            if head_found || head_close_to_0 {
+                // Too few blocks for a snap sync, switching to full sync
+                info!("Sync head is found, switching to FullSync");
+                snap_enabled.store(false, Ordering::Relaxed);
+                blockchain.set_state_sync_needs_trie_nodes(false);
+                // Clear any snap header checkpoint written by earlier batches in this loop so
+                // `SyncManager` does not spin retrying snap sync after FullSync completes.
+                store.clear_snap_state().await?;
+                return super::full::sync_cycle_full(
+                    peers,
+                    blockchain,
+                    cancel_token,
+                    sync_head,
+                    expected_canonical_epoch,
+                    committed_by_sync,
+                    store.clone(),
+                    diagnostics,
+                )
+                .await;
+            }
+
+            // Discard the first header as we already have it
+            if block_headers.len() > 1 {
+                let block_headers_iter = block_headers.into_iter().skip(1);
+
+                block_sync_state
+                    .process_incoming_headers(block_headers_iter)
+                    .await?;
+            }
+
+            // Update diagnostics with header progress
+            {
+                let mut diag = diagnostics.write().await;
+                diag.phase_progress.insert(
+                    "headers_downloaded".to_string(),
+                    block_sync_state.block_hashes.len() as u64,
+                );
+            }
+
+            if sync_head_found {
+                break;
+            };
+        }
+        if block_sync_state.block_hashes.is_empty() && current_head == sync_head {
+            block_sync_state.block_hashes.push(sync_head);
+        }
+    }
+
+    if cancel_token.is_cancelled() {
+        return Err(SyncError::Cancelled);
     }
 
     snap_sync(
@@ -300,6 +356,8 @@ pub async fn sync_cycle_snap(
         &store,
         &mut block_sync_state,
         blockchain.clone(),
+        &cancel_token,
+        committed_by_sync,
         datadir,
         diagnostics,
     )
@@ -311,15 +369,18 @@ pub async fn sync_cycle_snap(
     // can be offered snap/2 again.
     blockchain.set_state_sync_needs_trie_nodes(false);
 
-    Ok(Some(store.canonical_epoch()))
+    Ok(())
 }
 
 /// Main snap sync logic - downloads state via snap protocol
+#[allow(clippy::too_many_arguments)]
 pub async fn snap_sync(
     peers: &mut PeerHandler,
     store: &Store,
     block_sync_state: &mut SnapBlockSyncState,
     blockchain: Arc<Blockchain>,
+    cancel_token: &tokio_util::sync::CancellationToken,
+    committed_by_sync: &mut Option<u64>,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
@@ -385,6 +446,8 @@ pub async fn snap_sync(
             blockchain,
             pivot_header,
             code_hash_collector,
+            cancel_token,
+            committed_by_sync,
             datadir,
             diagnostics,
         )
@@ -693,6 +756,8 @@ pub async fn snap_sync(
         block_sync_state,
         &pivot_header,
         code_hash_collector,
+        cancel_token,
+        committed_by_sync,
         datadir,
         diagnostics,
     )
@@ -714,6 +779,8 @@ async fn snap2_sync(
     blockchain: Arc<Blockchain>,
     pivot_header: BlockHeader,
     mut code_hash_collector: CodeHashCollector,
+    cancel_token: &tokio_util::sync::CancellationToken,
+    committed_by_sync: &mut Option<u64>,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
@@ -764,6 +831,8 @@ async fn snap2_sync(
         block_sync_state,
         &pivot_header,
         code_hash_collector,
+        cancel_token,
+        committed_by_sync,
         datadir,
         diagnostics,
     )
@@ -802,15 +871,21 @@ async fn discard_partial_state(flat: FlatState, datadir: &Path, err: SyncError) 
 ///
 /// Shared by snap/1 and snap/2: both arrive here with the state at `pivot_header`
 /// on disk, however they reconciled it.
+#[allow(clippy::too_many_arguments)]
 async fn finish_snap_sync(
     peers: &mut PeerHandler,
     store: &Store,
     block_sync_state: &SnapBlockSyncState,
     pivot_header: &BlockHeader,
     code_hash_collector: CodeHashCollector,
+    cancel_token: &tokio_util::sync::CancellationToken,
+    committed_by_sync: &mut Option<u64>,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
+    if cancel_token.is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
     // Finish code hash collection
     code_hash_collector.finish().await?;
 
@@ -882,7 +957,17 @@ async fn finish_snap_sync(
 
     debug_assert!(validate_bytecodes(store.clone(), pivot_header.state_root));
 
-    store_block_bodies(vec![pivot_header.clone()], peers.clone(), store.clone()).await?;
+    store_block_bodies(
+        vec![pivot_header.clone()],
+        peers.clone(),
+        store.clone(),
+        cancel_token,
+    )
+    .await?;
+
+    if cancel_token.is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
 
     let block = store
         .get_block_by_hash(pivot_header.hash())
@@ -890,9 +975,6 @@ async fn finish_snap_sync(
         .ok_or(SyncError::CorruptDB)?;
 
     store.add_block(block).await?;
-    // Snap sync replaced the disk state trie directly outside `commit_to_disk_inner`; reset the
-    // in-memory trie cache so `committed_disk_root` reflects the pivot state root on disk.
-    store.refresh_trie_cache_from_disk()?;
 
     let numbers_and_hashes = block_sync_state
         .block_hashes
@@ -902,15 +984,28 @@ async fn finish_snap_sync(
         .map(|(i, hash)| (pivot_header.number - i as u64, *hash))
         .collect::<Vec<_>>();
 
-    store
-        .forkchoice_update(
+    // Snap sync replaced the disk state trie directly outside `commit_to_disk_inner`.
+    // Atomically clear obsolete pre-snap deep-reorg marker/history, advance `flushed_upto` to at
+    // least the pivot, commit the canonical chain up to the pivot, and refresh the in-memory trie
+    // cache under `fcu_lock`. Capture the durable epoch inside `on_committed` so even a
+    // post-commit error preserves sync's durable epoch advance.
+    let durable_epoch = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let durable_epoch_hook = Arc::clone(&durable_epoch);
+    let commit_res = store
+        .commit_snap_pivot_forkchoice(
             numbers_and_hashes,
             pivot_header.number,
             pivot_header.hash(),
-            None,
-            None,
+            move |epoch| {
+                durable_epoch_hook.store(epoch, Ordering::Release);
+            },
         )
-        .await?;
+        .await;
+    let recorded_epoch = durable_epoch.load(Ordering::Acquire);
+    if recorded_epoch != u64::MAX {
+        *committed_by_sync = Some(recorded_epoch);
+    }
+    commit_res?;
 
     // Snap sync stores bodies only from the pivot onward; every block below the
     // pivot is headers-only. Record the true frontier — the lowest block with a
@@ -928,14 +1023,23 @@ async fn finish_snap_sync(
 }
 
 /// Fetches all block bodies for the given block headers via p2p and stores them
-pub async fn store_block_bodies(
+async fn store_block_bodies(
     mut block_headers: Vec<BlockHeader>,
     mut peers: PeerHandler,
     store: Store,
+    cancel_token: &tokio_util::sync::CancellationToken,
 ) -> Result<(), SyncError> {
     loop {
+        if cancel_token.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
         debug!("Requesting Block Bodies ");
-        if let Some(block_bodies) = peers.request_block_bodies(&block_headers).await? {
+        let fetched = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+            res = peers.request_block_bodies(&block_headers) => res?,
+        };
+        if let Some(block_bodies) = fetched {
             debug!(" Received {} Block Bodies", block_bodies.len());
             // Track which bodies we have already fetched
             let current_block_headers = block_headers.drain(..block_bodies.len());
@@ -1814,7 +1918,7 @@ mod block_sync_state_tests {
             .set_header_download_checkpoint(dangling)
             .await
             .expect("write checkpoint");
-        let state = SnapBlockSyncState::new(store.clone());
+        let mut state = SnapBlockSyncState::new(store.clone());
         let head = state.get_current_head().await.expect("resume head");
         let canonical = store
             .get_latest_canonical_block_hash()
@@ -1840,7 +1944,39 @@ mod block_sync_state_tests {
             .set_header_download_checkpoint(hash)
             .await
             .expect("write checkpoint");
-        let state = SnapBlockSyncState::new(store.clone());
+        let mut state = SnapBlockSyncState::new(store.clone());
         assert_eq!(state.get_current_head().await.expect("resume head"), hash);
+    }
+
+    #[tokio::test]
+    async fn resumed_non_canonical_checkpoint_reconstructs_full_suffix() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let genesis = store
+            .get_latest_canonical_block_hash()
+            .await
+            .expect("read canonical")
+            .expect("canonical genesis");
+        let h1 = BlockHeader {
+            parent_hash: genesis,
+            number: 1,
+            ..Default::default()
+        };
+        let h2 = BlockHeader {
+            parent_hash: h1.hash(),
+            number: 2,
+            ..Default::default()
+        };
+        let (hash1, hash2) = (h1.hash(), h2.hash());
+        store
+            .add_block_headers(vec![h1, h2])
+            .await
+            .expect("store headers");
+        store
+            .set_header_download_checkpoint(hash2)
+            .await
+            .expect("write checkpoint");
+        let mut state = SnapBlockSyncState::new(store.clone());
+        assert_eq!(state.get_current_head().await.expect("resume head"), hash2);
+        assert_eq!(state.block_hashes, vec![hash1, hash2]);
     }
 }

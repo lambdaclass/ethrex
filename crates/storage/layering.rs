@@ -1072,6 +1072,13 @@ impl TrieLayerCache {
     /// is_aggregate_batch)` in either `self.layers` or `self.alternate_layers`. Never falls back
     /// to an unmatched primary, so partial ancestry or sibling transitions can never be
     /// depth-flushed.
+    fn active_base_root(&self) -> Option<H256> {
+        self.overlay
+            .as_ref()
+            .map(|ov| ov.serves_root())
+            .or(self.committed_disk_root)
+    }
+
     pub(crate) fn get_commitable_by_depth_strict_ancestry<F>(
         &self,
         mut state_root: H256,
@@ -1087,36 +1094,61 @@ impl TrieLayerCache {
         }
         let mut counter = 0usize;
         let mut selected: Option<H256> = None;
+        let mut prev_block_number: Option<BlockNumber> = None;
         let max_steps = self.layers.len() + self.alternate_layers.len() + 1;
         for _ in 0..max_steps {
-            let matched_parent = if let Some(entry) = self.layers.get(&state_root)
+            let height_ok =
+                |num: BlockNumber| prev_block_number.is_none_or(|prev| prev == 0 || num < prev);
+            let matched = if let Some(entry) = self.layers.get(&state_root)
+                && height_ok(entry.layer.block_number)
                 && matches_branch(
                     entry.layer.block_number,
                     entry.layer.parent,
                     state_root,
                     entry.layer.is_aggregate_batch,
                 ) {
-                Some(entry.layer.parent)
+                Some((entry.layer.parent, entry.layer.block_number))
             } else {
-                self.alternate_layers.iter().find_map(|(&(_, r, _), l)| {
-                    (r == state_root
-                        && matches_branch(
-                            l.block_number,
-                            l.parent,
-                            state_root,
-                            l.is_aggregate_batch,
-                        ))
-                    .then_some(l.parent)
-                })
+                self.alternate_layers
+                    .iter()
+                    .filter(|&(&(_, r, num), l)| {
+                        r == state_root
+                            && height_ok(num)
+                            && matches_branch(
+                                l.block_number,
+                                l.parent,
+                                state_root,
+                                l.is_aggregate_batch,
+                            )
+                    })
+                    .max_by_key(|((_, _, num), _)| *num)
+                    .map(|(_, l)| (l.parent, l.block_number))
             };
-            let next_parent = matched_parent?;
+            let (next_parent, matched_num) = matched?;
             counter += 1;
             if counter >= threshold && selected.is_none() {
                 selected = Some(state_root);
             }
+            prev_block_number = Some(matched_num);
             state_root = next_parent;
+            let next_height_ok = |num: BlockNumber| matched_num == 0 || num < matched_num;
+            let has_older_matching_layer = |root: H256| {
+                self.layers.get(&root).is_some_and(|e| {
+                    next_height_ok(e.layer.block_number)
+                        && matches_branch(
+                            e.layer.block_number,
+                            e.layer.parent,
+                            root,
+                            e.layer.is_aggregate_batch,
+                        )
+                }) || self.alternate_layers.iter().any(|(&(_, r, num), l)| {
+                    r == root
+                        && next_height_ok(num)
+                        && matches_branch(l.block_number, l.parent, root, l.is_aggregate_batch)
+                })
+            };
             let reached_base = match stop_root {
-                Some(stop) => state_root == stop,
+                Some(stop) => state_root == stop && !has_older_matching_layer(stop),
                 None => {
                     #[cfg(any(test, feature = "testing"))]
                     let empty_ok = true;
@@ -1178,22 +1210,22 @@ impl TrieLayerCache {
             tracing::trace!("parent == state_root but key_values not empty");
             return;
         }
-        // Do not reinsert a layer whose post-state root is already committed on disk when no
-        // in-memory parent layer exists in this cache (e.g. a late re-execution of an
-        // already-flushed block after its layer was pruned).
-        let targets_committed_disk =
-            self.overlay.is_none() && self.committed_disk_root == Some(state_root);
-        if targets_committed_disk
+        // Do not reinsert a layer whose post-state root is already committed on disk (or at
+        // the active overlay pivot) when no in-memory parent layer exists in this cache (e.g. a
+        // late re-execution of an already-flushed block after its layer was pruned).
+        let targets_active_base = self.active_base_root() == Some(state_root);
+        if targets_active_base
             && !self.layers.contains_key(&parent)
             && !self.has_alternate_for_root(parent)
         {
             return;
         }
-        // Never insert a primary layer targeting `committed_disk_root` (for instance `R -> S -> R`
-        // returning to the state root already on disk): keep the transition in `alternate_layers`
-        // instead so `self.layers` never cycles back through the disk root while canonical commits
-        // can still walk the revisit transition by `(parent, state_root, block_number)`.
-        if targets_committed_disk || self.layers.contains_key(&state_root) {
+        // Never insert a primary layer targeting the active base root (either `committed_disk_root`
+        // or `overlay.serves_root()`, e.g. `R -> S -> R` returning to disk or overlay pivot): keep
+        // the transition in `alternate_layers` instead so `self.layers` never cycles back through
+        // the active base while canonical commits can still walk the revisit transition by
+        // `(parent, state_root, block_number)`.
+        if targets_active_base || self.layers.contains_key(&state_root) {
             if let Some(existing) = self.layers.get(&state_root)
                 && existing.layer.parent == parent
                 && existing.layer.block_number == block_number
@@ -1469,31 +1501,59 @@ impl TrieLayerCache {
         F: Fn(BlockNumber, H256, H256, bool) -> bool,
     {
         let mut current = root;
+        let mut prev_block_number: Option<BlockNumber> = None;
         for _ in 0..=self.layers.len() + self.alternate_layers.len() {
-            let Some(entry) = self.layers.get(&current) else {
+            let height_ok =
+                |num: BlockNumber| prev_block_number.is_none_or(|prev| prev == 0 || num < prev);
+            let step = if let Some(entry) = self.layers.get(&current)
+                && height_ok(entry.layer.block_number)
+                && matches_canonical(
+                    entry.layer.block_number,
+                    entry.layer.parent,
+                    current,
+                    entry.layer.is_aggregate_batch,
+                ) {
+                Some((entry.layer.parent, entry.layer.block_number))
+            } else if let Some(alt) = self
+                .alternate_layers
+                .iter()
+                .filter(|&(&(_, r, num), l)| {
+                    r == current
+                        && height_ok(num)
+                        && matches_canonical(
+                            l.block_number,
+                            l.parent,
+                            current,
+                            l.is_aggregate_batch,
+                        )
+                })
+                .max_by_key(|((_, _, num), _)| *num)
+                .map(|(_, l)| l)
+            {
+                Some((alt.parent, alt.block_number))
+            } else if let Some(entry) = self.layers.get(&current)
+                && height_ok(entry.layer.block_number)
+            {
+                Some((entry.layer.parent, entry.layer.block_number))
+            } else {
+                None
+            };
+            let Some((parent, cur_num)) = step else {
                 break;
             };
-            let parent = if matches_canonical(
-                entry.layer.block_number,
-                entry.layer.parent,
-                current,
-                entry.layer.is_aggregate_batch,
-            ) {
-                entry.layer.parent
-            } else if let Some(alt) = self.alternate_layers.iter().find_map(|(&(_, r, _), l)| {
-                (r == current
-                    && matches_canonical(l.block_number, l.parent, current, l.is_aggregate_batch))
-                .then_some(l)
-            }) {
-                alt.parent
-            } else {
-                entry.layer.parent
-            };
-            if !self.layers.contains_key(&parent)
-                && !self.alternate_layers.keys().any(|&(_, r, _)| r == parent)
-            {
+            let next_height_ok = |num: BlockNumber| cur_num == 0 || num < cur_num;
+            let parent_has_older_layer = self
+                .layers
+                .get(&parent)
+                .is_some_and(|e| next_height_ok(e.layer.block_number))
+                || self
+                    .alternate_layers
+                    .keys()
+                    .any(|&(_, r, num)| r == parent && next_height_ok(num));
+            if !parent_has_older_layer {
                 break;
             }
+            prev_block_number = Some(cur_num);
             current = parent;
         }
         current
@@ -1501,7 +1561,7 @@ impl TrieLayerCache {
 
     #[cfg(test)]
     pub fn commit(&mut self, state_root: H256) -> Option<Vec<CommittedLayer>> {
-        self.commit_with_canonical(state_root, |_, _, _, _| false)
+        self.commit_inner(state_root, false, |_, _, _, _| false)
     }
 
     /// Like [`Self::commit`], consulting `matches_canonical(block_number, parent_state_root,
@@ -1516,37 +1576,65 @@ impl TrieLayerCache {
     where
         F: Fn(BlockNumber, H256, H256, bool) -> bool,
     {
+        self.commit_inner(state_root, true, matches_canonical)
+    }
+
+    fn commit_inner<F>(
+        &mut self,
+        state_root: H256,
+        enforce_strict_heights: bool,
+        matches_canonical: F,
+    ) -> Option<Vec<CommittedLayer>>
+    where
+        F: Fn(BlockNumber, H256, H256, bool) -> bool,
+    {
         // Resolved chains hold the layers about to be removed: drop them first, so they do not
         // outlive the removal or make `Arc::unwrap_or_clone` below copy a layer.
         self.clear_chains();
         let mut layers_to_commit: Vec<(H256, TrieLayer)> = vec![];
         let mut replaced_primaries: Vec<Arc<TrieLayer>> = vec![];
         let mut current_state_root = state_root;
+        let mut prev_block_number: Option<BlockNumber> = None;
         let max_steps = self.layers.len() + self.alternate_layers.len() + 1;
         for _ in 0..max_steps {
+            let height_ok = |num: BlockNumber| {
+                !enforce_strict_heights
+                    || prev_block_number.is_none_or(|prev| prev == 0 || num < prev)
+            };
             let primary_opt = self.layers.remove(&current_state_root);
+            let primary_height_ok = primary_opt
+                .as_ref()
+                .is_some_and(|entry| height_ok(entry.layer.block_number));
             let primary_matches = primary_opt.as_ref().is_some_and(|entry| {
-                matches_canonical(
-                    entry.layer.block_number,
-                    entry.layer.parent,
-                    current_state_root,
-                    entry.layer.is_aggregate_batch,
-                )
+                height_ok(entry.layer.block_number)
+                    && matches_canonical(
+                        entry.layer.block_number,
+                        entry.layer.parent,
+                        current_state_root,
+                        entry.layer.is_aggregate_batch,
+                    )
             });
             let matching_alt_key = if primary_matches {
                 None
             } else {
                 self.alternate_layers
                     .iter()
-                    .find_map(|(&(alt_parent, r, alt_num), l)| {
-                        (r == current_state_root
-                            && matches_canonical(alt_num, alt_parent, r, l.is_aggregate_batch))
-                        .then_some((alt_parent, r, alt_num))
+                    .filter(|&(&(alt_parent, r, alt_num), l)| {
+                        r == current_state_root
+                            && height_ok(alt_num)
+                            && matches_canonical(alt_num, alt_parent, r, l.is_aggregate_batch)
                     })
+                    .max_by_key(|((_, _, alt_num), _)| *alt_num)
+                    .map(|(&key, _)| key)
             };
             let chosen_layer = if let Some(alt_key) = matching_alt_key {
                 if let Some(primary) = primary_opt {
-                    replaced_primaries.push(primary.layer);
+                    if primary_height_ok {
+                        replaced_primaries.push(primary.layer);
+                    } else {
+                        // Keep a newer-height primary targeting this root (e.g. a later revisit).
+                        self.layers.insert(current_state_root, primary);
+                    }
                 }
                 let alt_arc = self
                     .alternate_layers
@@ -1554,18 +1642,26 @@ impl TrieLayerCache {
                     .expect("alt_key was just found in alternate_layers");
                 Arc::unwrap_or_clone(alt_arc)
             } else if let Some(primary) = primary_opt {
-                Arc::unwrap_or_clone(primary.layer)
+                if primary_height_ok {
+                    Arc::unwrap_or_clone(primary.layer)
+                } else {
+                    self.layers.insert(current_state_root, primary);
+                    break;
+                }
             } else {
                 break;
             };
-            // Drop any other alternate transitions targeting this committed root and retire them.
-            self.alternate_layers.retain(|&(_, r, _), layer| {
-                let keep = r != current_state_root;
+            let chosen_num = chosen_layer.block_number;
+            // Drop any other alternate transitions targeting this committed root at or below
+            // `chosen_num` (preserving newer-height revisit transitions above `chosen_num`).
+            self.alternate_layers.retain(|&(_, r, alt_num), layer| {
+                let keep = r != current_state_root || (chosen_num > 0 && alt_num > chosen_num);
                 if !keep {
                     replaced_primaries.push(Arc::clone(layer));
                 }
                 keep
             });
+            prev_block_number = Some(chosen_num);
             let layer_root = current_state_root;
             current_state_root = chosen_layer.parent;
             layers_to_commit.push((layer_root, chosen_layer));

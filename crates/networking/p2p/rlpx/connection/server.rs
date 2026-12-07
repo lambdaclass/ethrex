@@ -265,11 +265,38 @@ impl PeerConnection {
             .outgoing_request(message, Arc::new(oneshot_tx))
             .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
 
+        // Ensure dropping this future before completion (e.g. via `tokio::select!` or task
+        // abort) still notifies the connection actor to remove the pending request entry.
+        struct CancelRequestGuard {
+            handle: ActorRef<PeerConnectionServer>,
+            id: u64,
+            armed: bool,
+        }
+        impl Drop for CancelRequestGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.handle.request_timeout(self.id);
+                }
+            }
+        }
+        let mut cancel_guard = CancelRequestGuard {
+            handle: self.handle.clone(),
+            id,
+            armed: true,
+        };
+
         // Wait for the response or timeout. This blocks the calling task (and not the ConnectionServer task)
         match tokio::time::timeout(timeout, oneshot_rx).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => Err(PeerConnectionError::RecvError(error.to_string())),
+            Ok(Ok(response)) => {
+                cancel_guard.armed = false;
+                Ok(response)
+            }
+            Ok(Err(error)) => {
+                cancel_guard.armed = false;
+                Err(PeerConnectionError::RecvError(error.to_string()))
+            }
             Err(_timeout) => {
+                cancel_guard.armed = false;
                 // Notify timeout on request id
                 self.handle
                     .request_timeout(id)

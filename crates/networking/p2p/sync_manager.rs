@@ -2,7 +2,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -65,9 +65,9 @@ pub struct SyncManager {
     /// canonical epoch when it was set, readable without a lock: `eth_syncing` and the sync
     /// cycle read it here, so a concurrent reader can never make them fail or skip a cycle.
     fcu_head: Arc<ArcSwap<(H256, u64, u64)>>,
-    /// Monotonic sequence counter incremented on every [`Self::set_head`] call so the sync
-    /// worker never misses a target queued while it is exiting.
-    fcu_head_seq: Arc<AtomicU64>,
+    /// Serializes `set_head` sequence allocation and `fcu_head` publication so concurrent
+    /// publishers can never overwrite a newer sequence with an older one.
+    fcu_head_write_lock: Arc<std::sync::Mutex<u64>>,
     store: Store,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
     /// The runtime the manager was created on. Sync cycles are spawned there whatever
@@ -178,9 +178,9 @@ impl SyncManager {
             ));
         }
         let initial_fcu_head = *last_fcu_head.lock().await;
-        let initial_epoch = settled_canonical_epoch(&store);
+        let initial_epoch = store.canonical_epoch();
         let fcu_head = Arc::new(ArcSwap::from_pointee((initial_fcu_head, 0, initial_epoch)));
-        let fcu_head_seq = Arc::new(AtomicU64::new(0));
+        let fcu_head_write_lock = Arc::new(std::sync::Mutex::new(0));
         let sync_manager = Self {
             snap_enabled,
             blockchain: blockchain_for_manager,
@@ -191,7 +191,7 @@ impl SyncManager {
             syncer,
             last_fcu_head,
             fcu_head,
-            fcu_head_seq,
+            fcu_head_write_lock,
             store: store.clone(),
             diagnostics,
             runtime: tokio::runtime::Handle::current(),
@@ -417,13 +417,16 @@ impl SyncManager {
 
     /// Updates the last fcu head. This may be used on the next sync cycle if needed
     fn set_head(&self, fcu_head: H256) {
-        let canonical_epoch = settled_canonical_epoch(&self.store);
-        let seq = self
-            .fcu_head_seq
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.fcu_head
-            .store(Arc::new((fcu_head, seq, canonical_epoch)));
+        {
+            let mut seq = self
+                .fcu_head_write_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *seq = seq.saturating_add(1);
+            let canonical_epoch = self.store.canonical_epoch();
+            self.fcu_head
+                .store(Arc::new((fcu_head, *seq, canonical_epoch)));
+        }
         // `eth_syncing` compares the head with this target.
         self.store.forget_synced();
         if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
@@ -450,7 +453,6 @@ impl SyncManager {
 
         self.runtime.spawn(async move {
             let mut heal_wait_done = false;
-            let mut prev_sync_window: Option<(u64, u64)> = None;
             'outer: loop {
                 // If we can't get hold of the syncer, then it means that there is an active sync in process
                 let Ok(mut syncer) = syncer_mutex.try_lock() else {
@@ -489,27 +491,12 @@ impl SyncManager {
                         continue;
                     }
                     heal_wait_done = true;
-                    // If the previous sync cycle itself committed canonical updates covering
-                    // `set_epoch` and no external FCU intervened since, carry the next target
-                    // forward to the previous cycle's ending epoch so sync's own progress never
-                    // falsely invalidates a target queued during that cycle.
-                    let current_epoch = settled_canonical_epoch(&store);
-                    let effective_epoch = match prev_sync_window {
-                        Some((win_start, win_end))
-                            if set_epoch >= win_start
-                                && set_epoch <= win_end
-                                && current_epoch == win_end =>
-                        {
-                            win_end
-                        }
-                        _ => set_epoch,
-                    };
-                    // Start the sync cycle
+                    // Start the sync cycle (`Syncer` tracks its own durable epoch window across
+                    // cycles and worker handoffs).
                     diagnostics.write().await.sync_cycles_started += 1;
-                    let sync_end_epoch = syncer
-                        .start_sync_for_epoch(sync_head, Some(effective_epoch), store.clone())
+                    syncer
+                        .start_sync_for_epoch(sync_head, Some(set_epoch), store.clone())
                         .await;
-                    prev_sync_window = sync_end_epoch.map(|end| (current_epoch, end));
                     // If a newer FCU target arrived while the sync cycle ran (for instance, a
                     // concurrent FCU updated canonical state and aborted a full-sync cycle early),
                     // immediately start another cycle for the latest unexecuted head rather than
@@ -517,7 +504,7 @@ impl SyncManager {
                     let (latest_head, latest_seq, _) = **fcu_head.load();
                     last_seen_seq = latest_seq;
                     if !latest_head.is_zero()
-                        && latest_seq != sync_seq
+                        && latest_seq > sync_seq
                         && !sync_head_executed(&store, latest_head).unwrap_or(false)
                     {
                         continue;
@@ -542,7 +529,7 @@ impl SyncManager {
                 drop(syncer);
                 let (after_head, after_seq, _) = **fcu_head.load();
                 if !after_head.is_zero()
-                    && after_seq != last_seen_seq
+                    && after_seq > last_seen_seq
                     && !sync_head_executed(&store, after_head).unwrap_or(false)
                 {
                     continue 'outer;
@@ -575,18 +562,6 @@ async fn was_recently_at_tip(store: &Store) -> bool {
         .unwrap_or_default()
         .as_secs();
     now.saturating_sub(header.timestamp) <= RECENT_TIP_MAX_AGE_SECS
-}
-
-/// Reads a settled (even) canonical epoch from `store`, spinning briefly only if a
-/// `CanonicalChainCache` seqlock slot update is currently mid-flight.
-fn settled_canonical_epoch(store: &Store) -> u64 {
-    loop {
-        let epoch = store.canonical_epoch();
-        if epoch.is_multiple_of(2) {
-            return epoch;
-        }
-        std::hint::spin_loop();
-    }
 }
 
 /// Polls for up to `NEWPAYLOAD_HEAL_WAIT` for the latest forkchoice head to become locally

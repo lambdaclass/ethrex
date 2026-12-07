@@ -171,15 +171,17 @@ pub fn first_resume_point_in_batch(
 /// # Returns
 ///
 /// Returns an error if the sync fails at any given step and aborts all active processes
+#[allow(clippy::too_many_arguments)]
 pub async fn sync_cycle_full(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,
     mut sync_head: H256,
     expected_canonical_epoch: Option<u64>,
+    committed_by_sync: &mut Option<u64>,
     store: Store,
     diagnostics: &Arc<RwLock<SyncDiagnostics>>,
-) -> Result<Option<u64>, SyncError> {
+) -> Result<(), SyncError> {
     let mut sync_epoch = expected_canonical_epoch.unwrap_or_else(|| store.canonical_epoch());
     if expected_canonical_epoch.is_some_and(|expected| expected != store.canonical_epoch()) {
         debug!(
@@ -188,9 +190,8 @@ pub async fn sync_cycle_full(
             ?sync_head,
             "Skipping full sync cycle: canonical epoch already advanced"
         );
-        return Ok(None);
+        return Ok(());
     }
-    let mut committed_by_sync: Option<u64> = None;
     let local_head = store.get_latest_block_number()?;
     let eth_capable_peers = peers.eth_capable_peer_count().await;
     info!(
@@ -211,7 +212,7 @@ pub async fn sync_cycle_full(
             ?fcu_head_hash,
             "Sync head already executed locally; nothing to sync"
         );
-        return Ok(None);
+        return Ok(());
     }
 
     // Check if the sync_head is a pending block, if so, gather all pending blocks belonging to its chain
@@ -245,7 +246,7 @@ pub async fn sync_cycle_full(
                 pending_blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
                 pending_blocks.last().ok_or(SyncError::NoBlocks)?.hash()
             );
-            let applied = add_blocks_in_batch(
+            let _ = add_blocks_in_batch(
                 blockchain.clone(),
                 cancel_token.clone(),
                 pending_blocks,
@@ -253,13 +254,11 @@ pub async fn sync_cycle_full(
                 store.clone(),
                 peers,
                 &mut sync_epoch,
+                committed_by_sync,
             )
             .await?;
-            if applied {
-                committed_by_sync = Some(sync_epoch);
-            }
             store.clear_fullsync_headers().await?;
-            return Ok(committed_by_sync);
+            return Ok(());
         }
     }
 
@@ -298,7 +297,7 @@ pub async fn sync_cycle_full(
                 ?fcu_head_hash,
                 "Sync head executed via engine_newPayload during header fetch; ending sync cycle"
             );
-            return Ok(None);
+            return Ok(());
         }
         let outcome = peers
             .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
@@ -318,7 +317,7 @@ pub async fn sync_cycle_full(
                         ?sync_head,
                         "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
                     );
-                    return Ok(None);
+                    return Ok(());
                 }
                 attempts += 1;
                 warn!(
@@ -487,7 +486,7 @@ pub async fn sync_cycle_full(
             ?fcu_head_hash,
             "Sync head executed via engine_newPayload during header fetch; ending sync cycle"
         );
-        return Ok(None);
+        return Ok(());
     }
     end_block_number += 1;
     start_block_number = start_block_number.max(1);
@@ -676,6 +675,7 @@ pub async fn sync_cycle_full(
             store.clone(),
             peers,
             &mut sync_epoch,
+            committed_by_sync,
         )
         .await?;
         if !applied {
@@ -685,7 +685,6 @@ pub async fn sync_cycle_full(
             superseded_by_fcu = true;
             break;
         }
-        committed_by_sync = Some(sync_epoch);
         if final_batch {
             reached_target = true;
         }
@@ -697,7 +696,7 @@ pub async fn sync_cycle_full(
     drop(body_rx);
     download_guard.shutdown().await?;
     if superseded_by_fcu {
-        return Ok(committed_by_sync);
+        return Ok(());
     }
 
     // Execute pending blocks, but only if the downloaded chain they build on was fully
@@ -734,10 +733,10 @@ pub async fn sync_cycle_full(
                 store.clone(),
                 peers,
                 &mut sync_epoch,
+                committed_by_sync,
             )
             .await?;
             if applied {
-                committed_by_sync = Some(sync_epoch);
                 reached_target = true;
             }
         }
@@ -761,9 +760,10 @@ pub async fn sync_cycle_full(
     }
 
     store.clear_fullsync_headers().await?;
-    Ok(committed_by_sync)
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn add_blocks_in_batch(
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,
@@ -772,6 +772,7 @@ async fn add_blocks_in_batch(
     store: Store,
     peers: &mut PeerHandler,
     sync_epoch: &mut u64,
+    committed_by_sync: &mut Option<u64>,
 ) -> Result<bool, SyncError> {
     let execution_start = Instant::now();
     // Copy some values for later
@@ -825,7 +826,7 @@ async fn add_blocks_in_batch(
         blocks,
         bals,
         final_batch,
-        cancel_token,
+        cancel_token.clone(),
         *sync_epoch,
     )
     .await
@@ -853,14 +854,20 @@ async fn add_blocks_in_batch(
         return Err(err.into());
     }
 
+    if cancel_token.is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
+
     // Invalidate any in-flight Engine FCU mempool maintenance sweep INSIDE `spawn_blocking`
-    // under `fcu_lock` ONLY AFTER both `expected_epoch` and canonical parent-linkage checks pass,
-    // and disarm immediately upon durable commit (before post-commit follow-up). This ensures:
-    // - A superseded FullSync batch never bumps the winning Engine FCU's maintenance generation.
-    // - Cancelling this async caller or a post-commit error can never restore old-branch sweeps
-    //   after the durable canonical commit has already landed.
+    // under `fcu_lock` ONLY AFTER cancellation, `expected_epoch`, and full chain-linkage checks
+    // pass, and disarm immediately upon durable commit (before post-commit follow-up). Also
+    // capture the durably committed epoch via `durable_epoch` so even a post-commit error never
+    // loses sync's durable epoch advance.
     let blockchain_for_hook = Arc::clone(&blockchain);
-    let Some(new_epoch) = store
+    let cancel_for_commit = cancel_token.clone();
+    let durable_epoch = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let durable_epoch_hook = Arc::clone(&durable_epoch);
+    let update_res = store
         .forkchoice_update_if_epoch_matches_with_hook(
             *sync_epoch,
             numbers_and_hashes,
@@ -868,11 +875,23 @@ async fn add_blocks_in_batch(
             last_block_hash,
             None,
             None,
+            move || !cancel_for_commit.is_cancelled(),
             move || blockchain_for_hook.invalidate_fcu_pool_maintenance_with_restore_guard(),
-            |guard| guard.disarm(),
+            move |guard, epoch| {
+                guard.disarm();
+                durable_epoch_hook.store(epoch, std::sync::atomic::Ordering::Release);
+            },
         )
-        .await?
-    else {
+        .await;
+    let recorded_durable = durable_epoch.load(std::sync::atomic::Ordering::Acquire);
+    if recorded_durable != u64::MAX {
+        *sync_epoch = recorded_durable;
+        *committed_by_sync = Some(recorded_durable);
+    }
+    let Some(new_epoch) = update_res? else {
+        if cancel_token.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
         warn!(
             expected_epoch = *sync_epoch,
             first_block_number,
@@ -883,6 +902,7 @@ async fn add_blocks_in_batch(
         return Ok(false);
     };
     *sync_epoch = new_epoch;
+    *committed_by_sync = Some(new_epoch);
 
     let execution_time: f64 = execution_start.elapsed().as_millis() as f64 / 1000.0;
     let blocks_per_second = blocks_len as f64 / execution_time;

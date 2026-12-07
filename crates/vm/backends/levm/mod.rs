@@ -326,10 +326,28 @@ pub fn check_minimum_block_work<'a>(
 pub struct CompletedGas {
     regular: AtomicU64,
     state: AtomicU64,
+    /// Upper bound on gas work spent by transactions that failed execution with a
+    /// non-DB error (for example a BAL-seeded transaction that executed through fee
+    /// finalization and then failed on balance overflow). Charged against
+    /// [`block_work_budget`] so repeated late failures cannot bypass the parallel
+    /// work cap.
+    failed: AtomicU64,
+}
+
+fn saturating_fetch_add(counter: &AtomicU64, delta: u64) {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(delta);
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 impl CompletedGas {
-    /// Rejects once the finished transactions exceed the gas limit in either dimension.
+    /// Rejects once the finished transactions exceed the gas limit in either dimension,
+    /// or once completed plus failed transaction work exceeds [`block_work_budget`].
     pub fn check(&self, block_gas_limit: u64) -> Result<(), EvmError> {
         let regular = self.regular.load(Ordering::Relaxed);
         let state = self.state.load(Ordering::Relaxed);
@@ -338,6 +356,18 @@ impl CompletedGas {
                 "Gas allowance exceeded: transactions completed during parallel execution \
                  used regular={regular} state={state}, over block_gas_limit={block_gas_limit}"
             )));
+        }
+        let failed = self.failed.load(Ordering::Relaxed);
+        if failed > 0 {
+            let total_work = regular.saturating_add(state).saturating_add(failed);
+            let budget = block_work_budget(block_gas_limit);
+            if total_work > budget {
+                return Err(EvmError::Transaction(format!(
+                    "Gas allowance exceeded: parallel execution work (regular={regular}, \
+                     state={state}, failed_upper_bound={failed}, total={total_work}) exceeded \
+                     block work budget {budget} (block_gas_limit={block_gas_limit})"
+                )));
+            }
         }
         Ok(())
     }
@@ -349,8 +379,15 @@ impl CompletedGas {
         state_gas: u64,
         block_gas_limit: u64,
     ) -> Result<(), EvmError> {
-        self.regular.fetch_add(regular_gas, Ordering::Relaxed);
-        self.state.fetch_add(state_gas, Ordering::Relaxed);
+        saturating_fetch_add(&self.regular, regular_gas);
+        saturating_fetch_add(&self.state, state_gas);
+        self.check(block_gas_limit)
+    }
+
+    /// Charges the gas limit of a transaction that failed execution with a non-DB
+    /// error against the parallel block work budget, then applies [`Self::check`].
+    pub fn record_failed(&self, tx_gas_limit: u64, block_gas_limit: u64) -> Result<(), EvmError> {
+        saturating_fetch_add(&self.failed, tx_gas_limit.max(1));
         self.check(block_gas_limit)
     }
 }
@@ -9887,13 +9924,18 @@ impl LEVM {
                         Err(err) => {
                             // Record non-DB execution errors without short-circuiting Rayon so a
                             // higher-index tx error never cancels a lower-index tx's DB read or
-                            // lower-index execution error.
-                            let mut held = earliest_exec_error
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner);
-                            if held.as_ref().is_none_or(|(failed, _)| tx_idx < *failed) {
-                                *held = Some((tx_idx, err));
+                            // lower-index execution error, while still charging the failed tx's
+                            // gas limit against the parallel block work budget so repeated late
+                            // failures cannot bypass `CompletedGas`.
+                            {
+                                let mut held = earliest_exec_error
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if held.as_ref().is_none_or(|(failed, _)| tx_idx < *failed) {
+                                    *held = Some((tx_idx, err));
+                                }
                             }
+                            completed_gas.record_failed(tx.gas_limit(), header.gas_limit)?;
                             return Ok(None);
                         }
                     };
@@ -10094,10 +10136,11 @@ impl LEVM {
             )
             .collect();
 
-        // The ONLY `Err` returned by the parallel worker is `CompletedGas` overflow, which
-        // sums strictly non-negative gas from error-free transactions and therefore proves the
-        // block unconditionally invalid (either gas overflow or fabricated BAL) regardless of
-        // worker scheduling or any other transaction's DB error.
+        // The ONLY `Err` returned by the parallel worker is `CompletedGas` overflow
+        // (completed gas exceeding the block gas limit, or completed + failed tx work
+        // exceeding `block_work_budget`), both of which sum strictly non-negative work
+        // from transactions that did not hit a DB error and therefore prove the block
+        // unconditionally invalid regardless of worker scheduling or other DB errors.
         let raw_results = exec_results?;
         if let Some(db_err) = earliest_bal_error.take_db_error() {
             return Err(db_err);
@@ -11032,15 +11075,15 @@ impl LEVM {
                         account.info.nonce,
                         account.info.code_hash,
                     );
-                    if pre != post {
-                        return Err(EvmError::Custom(format!(
+                    let mut acct_mismatch = (pre != post).then(|| {
+                        EvmError::Custom(format!(
                             "BAL validation failed for withdrawal: account {addr:?} was modified \
                          during withdrawal/request phase but is absent from BAL"
-                        )));
-                    }
-                    // Also check storage: if any slot differs from pre-state,
-                    // the account should have been in the BAL.
-                    return first_failure_by_key_prioritizing_db(
+                        ))
+                    });
+                    // Also check storage even if account info already mismatched so any
+                    // storage DB error takes priority over the non-DB mismatch.
+                    if let Err(err) = first_failure_by_key_prioritizing_db(
                         &account.storage,
                         |key_h256, &value| {
                             let pre_value =
@@ -11061,10 +11104,20 @@ impl LEVM {
                             }
                             Ok(())
                         },
-                    );
+                    ) {
+                        if err.is_db_error() {
+                            return Err(err);
+                        }
+                        acct_mismatch.get_or_insert(err);
+                    }
+                    return acct_mismatch.map_or(Ok(()), Err);
                 };
 
                 let acct = &bal.accounts()[bal_acct_idx];
+                // Keep the first non-DB mismatch on this account without returning early so
+                // subsequent account-state and storage DB reads still run and DB errors keep
+                // priority over BAL mismatches.
+                let mut acct_mismatch: Option<EvmError> = None;
 
                 // Balance: if BAL has no change at withdrawal_idx, the withdrawal
                 // phase must not have changed it relative to the last BAL entry.
@@ -11084,12 +11137,14 @@ impl LEVM {
                         }
                     };
                     if account.info.balance != seeded {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for withdrawal: account {addr:?} balance \
-                         changed during withdrawal/request phase ({}) but BAL has no \
-                         balance change at index {withdrawal_idx} (last_bal={seeded})",
-                            account.info.balance
-                        )));
+                        acct_mismatch.get_or_insert_with(|| {
+                            EvmError::Custom(format!(
+                                "BAL validation failed for withdrawal: account {addr:?} balance \
+                             changed during withdrawal/request phase ({}) but BAL has no \
+                             balance change at index {withdrawal_idx} (last_bal={seeded})",
+                                account.info.balance
+                            ))
+                        });
                     }
                 }
 
@@ -11110,12 +11165,14 @@ impl LEVM {
                         }
                     };
                     if account.info.nonce != seeded {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for withdrawal: account {addr:?} nonce \
-                         changed during withdrawal/request phase ({}) but BAL has no \
-                         nonce change at index {withdrawal_idx} (last_bal={seeded})",
-                            account.info.nonce
-                        )));
+                        acct_mismatch.get_or_insert_with(|| {
+                            EvmError::Custom(format!(
+                                "BAL validation failed for withdrawal: account {addr:?} nonce \
+                             changed during withdrawal/request phase ({}) but BAL has no \
+                             nonce change at index {withdrawal_idx} (last_bal={seeded})",
+                                account.info.nonce
+                            ))
+                        });
                     }
                 }
 
@@ -11137,69 +11194,82 @@ impl LEVM {
                         }
                     };
                     if account.info.code_hash != seeded_hash {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for withdrawal: account {addr:?} code \
-                         changed during withdrawal/request phase but BAL has no \
-                         code change at index {withdrawal_idx} \
-                         (actual={:?}, last_bal={seeded_hash:?})",
-                            account.info.code_hash
-                        )));
+                        acct_mismatch.get_or_insert_with(|| {
+                            EvmError::Custom(format!(
+                                "BAL validation failed for withdrawal: account {addr:?} code \
+                             changed during withdrawal/request phase but BAL has no \
+                             code change at index {withdrawal_idx} \
+                             (actual={:?}, last_bal={seeded_hash:?})",
+                                account.info.code_hash
+                            ))
+                        });
                     }
                 }
 
                 // Storage: for each slot in the withdrawal/request-phase state,
                 // verify the BAL has a corresponding entry or the value is unchanged.
-                first_failure_by_key_prioritizing_db(&account.storage, |key_h256, &value| {
-                    let slot_u256 = u256_from_big_endian_const(key_h256.0);
-                    let pos = acct
-                        .storage_changes
-                        .partition_point(|sc| sc.slot < slot_u256);
-                    if pos < acct.storage_changes.len()
-                        && acct.storage_changes[pos].slot == slot_u256
-                    {
-                        let sc = &acct.storage_changes[pos];
-                        if !has_exact_change_storage(&sc.slot_changes, withdrawal_idx) {
-                            // No BAL entry at withdrawal_idx; compare against
-                            // last BAL entry (the seeded value).
-                            let seeded = match sc.slot_changes.last() {
-                            Some(c) => c.post_value,
-                            None => db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                                EvmError::DB(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
-                                     storage {addr:?}[{slot_u256}]: {e}"
-                                ))
-                            })?,
-                        };
-                            if value != seeded {
+                if let Err(err) = first_failure_by_key_prioritizing_db(
+                    &account.storage,
+                    |key_h256, &value| {
+                        let slot_u256 = u256_from_big_endian_const(key_h256.0);
+                        let pos = acct
+                            .storage_changes
+                            .partition_point(|sc| sc.slot < slot_u256);
+                        if pos < acct.storage_changes.len()
+                            && acct.storage_changes[pos].slot == slot_u256
+                        {
+                            let sc = &acct.storage_changes[pos];
+                            if !has_exact_change_storage(&sc.slot_changes, withdrawal_idx) {
+                                // No BAL entry at withdrawal_idx; compare against
+                                // last BAL entry (the seeded value).
+                                let seeded = match sc.slot_changes.last() {
+                                    Some(c) => c.post_value,
+                                    None => {
+                                        db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
+                                            EvmError::DB(format!(
+                                                "BAL validation failed for withdrawal: db error reading \
+                                         storage {addr:?}[{slot_u256}]: {e}"
+                                            ))
+                                        })?
+                                    }
+                                };
+                                if value != seeded {
+                                    return Err(EvmError::Custom(format!(
+                                        "BAL validation failed for withdrawal: account {addr:?} \
+                                     storage slot {slot_u256} changed during withdrawal/request \
+                                     phase ({value}) but BAL has no change at index \
+                                     {withdrawal_idx} (last_bal={seeded})"
+                                    )));
+                                }
+                            }
+                        } else {
+                            // Slot not in BAL storage_changes at all: verify it
+                            // wasn't actually mutated during the withdrawal/request phase.
+                            let pre_value =
+                                db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
+                                    EvmError::DB(format!(
+                                        "BAL validation failed for withdrawal: db error reading \
+                                 storage {addr:?}[{slot_u256}]: {e}"
+                                    ))
+                                })?;
+                            if value != pre_value {
                                 return Err(EvmError::Custom(format!(
                                     "BAL validation failed for withdrawal: account {addr:?} \
                                  storage slot {slot_u256} changed during withdrawal/request \
-                                 phase ({value}) but BAL has no change at index \
-                                 {withdrawal_idx} (last_bal={seeded})"
+                                 phase ({value}) but slot is absent from BAL storage_changes \
+                                 (pre={pre_value})"
                                 )));
                             }
                         }
-                    } else {
-                        // Slot not in BAL storage_changes at all: verify it
-                        // wasn't actually mutated during the withdrawal/request phase.
-                        let pre_value =
-                            db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                                EvmError::DB(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
-                             storage {addr:?}[{slot_u256}]: {e}"
-                                ))
-                            })?;
-                        if value != pre_value {
-                            return Err(EvmError::Custom(format!(
-                                "BAL validation failed for withdrawal: account {addr:?} \
-                             storage slot {slot_u256} changed during withdrawal/request \
-                             phase ({value}) but slot is absent from BAL storage_changes \
-                             (pre={pre_value})"
-                            )));
-                        }
+                        Ok(())
+                    },
+                ) {
+                    if err.is_db_error() {
+                        return Err(err);
                     }
-                    Ok(())
-                })
+                    acct_mismatch.get_or_insert(err);
+                }
+                acct_mismatch.map_or(Ok(()), Err)
             },
         ) {
             if err.is_db_error() {
