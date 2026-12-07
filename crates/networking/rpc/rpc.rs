@@ -4297,9 +4297,7 @@ mod tests {
         let storage = Store::new("temp.db", EngineType::InMemory).expect("in-memory store");
         let context = default_context_with_storage(storage).await;
         let body = proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1]);
-        let Json(response) = handle_http_request(State(context.clone()), body)
-            .await
-            .unwrap();
+        let response = crate::test_utils::call_http(&context, body).await;
         let responses = response.as_array().expect("a batch gets an array");
         assert_eq!(responses.len(), 1, "{response}");
         assert_eq!(responses[0]["id"], 0, "{response}");

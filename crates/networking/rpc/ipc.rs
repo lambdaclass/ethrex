@@ -652,11 +652,16 @@ mod tests {
             "[{}]",
             vec![chain_id_request(9); crate::rpc::MAX_BATCH_SIZE + 1].join(",")
         );
-        let keys = vec![format!("\"0x{}\"", "00".repeat(32)); 1025].join(",");
-        let proof_batch = format!(
-            r#"[{{"jsonrpc":"2.0","id":3,"method":"eth_getProof","params":["0x{}",[{keys}],"latest"]}}]"#,
-            "00".repeat(20)
-        );
+        // Two calls within the key cap on their own, over it together. A call over the cap
+        // on its own is not counted: its parser answers it with -32602 under its id.
+        let proof_call = |id: u64, count: usize| {
+            let keys = vec![format!("\"0x{}\"", "00".repeat(32)); count].join(",");
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"eth_getProof","params":["0x{}",[{keys}],"latest"]}}"#,
+                "00".repeat(20)
+            )
+        };
+        let proof_batch = format!("[{},{}]", proof_call(3, 1024), proof_call(6, 1));
         let messages = [
             chain_id_request(1),
             r#"{"not":"a request"}"#.to_string(),
