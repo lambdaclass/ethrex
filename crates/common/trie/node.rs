@@ -195,15 +195,8 @@ pub enum NodeRef {
 }
 
 impl NodeRef {
-    /// Estimates the heap bytes retained by in-memory [`NodeRef::Node`] subtrees reachable from
-    /// `self`, stopping early and returning `None` as soon as the running total exceeds `budget`.
-    ///
-    /// Never performs database reads (`NodeRef::Hash` contributes 0 bytes) and uses an explicit
-    /// iterative stack so deep tries cannot overflow the call stack.
-    pub fn estimated_in_memory_bytes_bounded(&self, budget: usize) -> Option<usize> {
-        let NodeRef::Node(root, _) = self else {
-            return Some(0);
-        };
+    #[inline]
+    fn single_node_in_memory_bytes(node: &Node) -> Option<usize> {
         const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
         #[inline]
         fn alloc_bound(bytes: usize) -> usize {
@@ -220,48 +213,154 @@ impl NodeRef {
         }
         let arc_node_bytes =
             alloc_bound(ARC_HEADER_BYTES.saturating_add(core::mem::size_of::<Node>()));
-        if arc_node_bytes > budget {
+        match node {
+            Node::Branch(branch) => {
+                let box_branch_bytes = alloc_bound(core::mem::size_of::<BranchNode>());
+                arc_node_bytes
+                    .checked_add(box_branch_bytes)?
+                    .checked_add(alloc_bound(branch.value.capacity()))
+            }
+            Node::Extension(ext) => arc_node_bytes.checked_add(ext.prefix.heap_bytes()),
+            Node::Leaf(leaf) => arc_node_bytes
+                .checked_add(leaf.partial.heap_bytes())?
+                .checked_add(alloc_bound(leaf.value.capacity())),
+        }
+    }
+
+    /// O(1) lower bound on [`Self::estimated_in_memory_bytes_bounded`]: returns the heap bytes
+    /// retained by the root node itself (excluding descendants), or `Some(0)` for `NodeRef::Hash`.
+    /// Returns `None` on arithmetic overflow.
+    #[inline]
+    pub fn root_self_in_memory_bytes(&self) -> Option<usize> {
+        let NodeRef::Node(root, _) = self else {
+            return Some(0);
+        };
+        Self::single_node_in_memory_bytes(root.as_ref())
+    }
+
+    /// Estimates the heap bytes retained by in-memory [`NodeRef::Node`] subtrees reachable from
+    /// `self`, stopping early and returning `None` as soon as the running total exceeds `budget`.
+    ///
+    /// Never performs database reads (`NodeRef::Hash` contributes 0 bytes) and uses an explicit
+    /// iterative stack (inline for shallow tries, spilling to a `Vec` for deep ones) so deep
+    /// tries cannot overflow the call stack while small tries avoid heap allocation.
+    pub fn estimated_in_memory_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        self.estimated_in_memory_bytes_bounded_nodes(budget, usize::MAX)
+    }
+
+    /// Like [`Self::estimated_in_memory_bytes_bounded`], but also stops early and returns `None`
+    /// if the traversal visits more than `max_nodes` in-memory nodes so bounded-quantum workers
+    /// never spend unbounded time sizing an unusually large subtree.
+    pub fn estimated_in_memory_bytes_bounded_nodes(
+        &self,
+        budget: usize,
+        max_nodes: usize,
+    ) -> Option<usize> {
+        let NodeRef::Node(root, _) = self else {
+            return Some(0);
+        };
+        if max_nodes == 0 {
             return None;
         }
-        let box_branch_bytes = alloc_bound(core::mem::size_of::<BranchNode>());
-        let mut total = 0usize;
-        let mut stack: Vec<&Node> = Vec::with_capacity(64);
-        stack.push(root.as_ref());
-        while let Some(node) = stack.pop() {
+        let mut visited = 1usize;
+        let mut total = Self::single_node_in_memory_bytes(root.as_ref())?;
+        if total > budget {
+            return None;
+        }
+        if matches!(root.as_ref(), Node::Leaf(_)) {
+            return Some(total);
+        }
+        if let Node::Extension(ext) = root.as_ref()
+            && !matches!(ext.child, NodeRef::Node(_, _))
+        {
+            return Some(total);
+        }
+
+        let mut inline_stack: [Option<&Node>; 64] = [None; 64];
+        let mut inline_len = 0usize;
+        let mut spill_stack: Vec<&Node> = Vec::new();
+        #[inline]
+        fn push<'a>(
+            child: &'a Node,
+            inline_stack: &mut [Option<&'a Node>; 64],
+            inline_len: &mut usize,
+            spill_stack: &mut Vec<&'a Node>,
+        ) {
+            if let Some(slot) = inline_stack.get_mut(*inline_len) {
+                *slot = Some(child);
+                *inline_len += 1;
+            } else {
+                spill_stack.push(child);
+            }
+        }
+
+        match root.as_ref() {
+            Node::Branch(branch) => {
+                for child in &branch.choices {
+                    if let NodeRef::Node(child_node, _) = child {
+                        push(
+                            child_node.as_ref(),
+                            &mut inline_stack,
+                            &mut inline_len,
+                            &mut spill_stack,
+                        );
+                    }
+                }
+            }
+            Node::Extension(ext) => {
+                if let NodeRef::Node(child_node, _) = &ext.child {
+                    push(
+                        child_node.as_ref(),
+                        &mut inline_stack,
+                        &mut inline_len,
+                        &mut spill_stack,
+                    );
+                }
+            }
+            Node::Leaf(_) => {}
+        }
+
+        while let Some(node) = spill_stack.pop().or_else(|| {
+            if inline_len > 0 {
+                inline_len -= 1;
+                inline_stack.get_mut(inline_len).and_then(Option::take)
+            } else {
+                None
+            }
+        }) {
+            visited = visited.checked_add(1)?;
+            if visited > max_nodes {
+                return None;
+            }
+            let node_bytes = Self::single_node_in_memory_bytes(node)?;
+            total = total.checked_add(node_bytes)?;
+            if total > budget {
+                return None;
+            }
             match node {
                 Node::Branch(branch) => {
-                    let node_bytes = arc_node_bytes
-                        .checked_add(box_branch_bytes)?
-                        .checked_add(alloc_bound(branch.value.capacity()))?;
-                    total = total.checked_add(node_bytes)?;
-                    if total > budget {
-                        return None;
-                    }
                     for child in &branch.choices {
                         if let NodeRef::Node(child_node, _) = child {
-                            stack.push(child_node.as_ref());
+                            push(
+                                child_node.as_ref(),
+                                &mut inline_stack,
+                                &mut inline_len,
+                                &mut spill_stack,
+                            );
                         }
                     }
                 }
                 Node::Extension(ext) => {
-                    let node_bytes = arc_node_bytes.checked_add(ext.prefix.heap_bytes())?;
-                    total = total.checked_add(node_bytes)?;
-                    if total > budget {
-                        return None;
-                    }
                     if let NodeRef::Node(child_node, _) = &ext.child {
-                        stack.push(child_node.as_ref());
+                        push(
+                            child_node.as_ref(),
+                            &mut inline_stack,
+                            &mut inline_len,
+                            &mut spill_stack,
+                        );
                     }
                 }
-                Node::Leaf(leaf) => {
-                    let node_bytes = arc_node_bytes
-                        .checked_add(leaf.partial.heap_bytes())?
-                        .checked_add(alloc_bound(leaf.value.capacity()))?;
-                    total = total.checked_add(node_bytes)?;
-                    if total > budget {
-                        return None;
-                    }
-                }
+                Node::Leaf(_) => {}
             }
         }
         Some(total)

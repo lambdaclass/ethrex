@@ -10701,7 +10701,7 @@ impl LEVM {
                 &report,
             ));
 
-            let remaining_txs = block.body.transactions.len().saturating_sub(tx_idx + 1);
+            let remaining_txs = n_txs.saturating_sub(tx_idx + 1);
             let flush_threshold = if remaining_txs <= 16 { 4 } else { 8 };
             if (queue_length.load(Ordering::Relaxed) == 0 && tx_since_last_flush >= flush_threshold)
                 || tx_since_last_flush >= 24
@@ -16127,6 +16127,9 @@ impl LEVM {
         queue_length: &AtomicUsize,
     ) -> Result<(), EvmError> {
         let transitions = LEVM::get_state_transitions_tx(db)?;
+        if transitions.is_empty() {
+            return Ok(());
+        }
         db.store.record_block_writes(&transitions);
         // Increment before sending so the merkleizer consumer can never observe the message
         // and `fetch_sub(1)` before the producer increments `queue_length`.

@@ -402,6 +402,7 @@ struct DropQueueState {
     heavy_cap: usize,
     estimators_in_flight: usize,
     estimator_cap: usize,
+    reserved_bytes: usize,
     bytes_in_flight: usize,
     bytes_cap: usize,
 }
@@ -431,6 +432,7 @@ impl Drop for DropQueue {
 struct EstimatorReservationGuard<'a> {
     inner: &'a DropQueueInner,
     is_heavy: bool,
+    reserved_bytes: usize,
     armed: bool,
 }
 
@@ -445,6 +447,7 @@ impl Drop for EstimatorReservationGuard<'_> {
         if self.armed {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.estimators_in_flight = state.estimators_in_flight.saturating_sub(1);
+            state.reserved_bytes = state.reserved_bytes.saturating_sub(self.reserved_bytes);
             if self.is_heavy {
                 state.heavy_in_flight = state.heavy_in_flight.saturating_sub(1);
             }
@@ -574,6 +577,7 @@ impl DropQueue {
                 heavy_cap,
                 estimators_in_flight: 0,
                 estimator_cap: heavy_cap.max(1),
+                reserved_bytes: 0,
                 bytes_in_flight: 0,
                 bytes_cap,
             }),
@@ -642,6 +646,7 @@ impl DropQueue {
             bytes: charge,
             is_heavy: false,
         });
+        drop(state);
         self.inner.condvar.notify_one();
     }
 
@@ -694,6 +699,7 @@ impl DropQueue {
                 EstimatorReservationGuard {
                     inner: &self.inner,
                     is_heavy,
+                    reserved_bytes: 0,
                     armed: true,
                 },
             )
@@ -730,6 +736,7 @@ impl DropQueue {
                 bytes: charge,
                 is_heavy,
             });
+            drop(state);
             self.inner.condvar.notify_one();
         }
     }
@@ -824,35 +831,214 @@ impl DropQueue {
         );
     }
 
+    /// Offloads dropping an owned [`NodeRef`] whose exact in-memory heap byte size has already
+    /// been computed off-lock (for example, summed in parallel across committed shard subtrees).
+    /// Acquires `DROP_QUEUE` once in O(1) without re-walking the tree, falling back to inline
+    /// drop if the queue is closed, full, or out of byte budget.
     #[inline]
-    fn try_defer_merkle_garbage(&self, item: PendingWorkerDrop) -> Result<(), PendingWorkerDrop> {
+    fn defer_root_with_bytes(&self, root: NodeRef, charge: usize) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
         {
-            return Err(item);
+            drop(state);
+            drop(root);
+            return;
         }
-        let remaining = state.bytes_cap.saturating_sub(state.bytes_in_flight);
-        let box_overhead =
-            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<PendingWorkerDrop>());
-        if box_overhead > remaining {
-            return Err(item);
-        }
-        let Some(heap_bytes) = item.estimated_bytes_bounded(remaining - box_overhead) else {
-            return Err(item);
-        };
-        let charge = box_overhead.saturating_add(heap_bytes);
         let Some(next_bytes) = state.bytes_in_flight.checked_add(charge) else {
-            return Err(item);
+            drop(state);
+            drop(root);
+            return;
         };
         if next_bytes > state.bytes_cap {
-            return Err(item);
+            drop(state);
+            drop(root);
+            return;
         }
         state.bytes_in_flight = next_bytes;
+        state.queue.push_back(DropItem {
+            payload: DeferredDropPayload::TrieRoot(root),
+            bytes: charge,
+            is_heavy: false,
+        });
+        drop(state);
+        self.inner.condvar.notify_one();
+    }
+
+    /// Offloads dropping an owned [`NodeRef`] whose `Branch` children already have partial
+    /// precomputed byte sizes (`child_bytes[i] = Some(bytes)`), walking only the missing children
+    /// off-lock so completed shard work is never redone.
+    #[inline]
+    fn defer_root_with_partial_child_bytes(&self, root: NodeRef, child_bytes: [Option<usize>; 16]) {
+        self.defer_estimated_payload(
+            root,
+            0,
+            false,
+            move |root, budget| {
+                let NodeRef::Node(node, _) = root else {
+                    return Some(0);
+                };
+                let Node::Branch(branch) = node.as_ref() else {
+                    return root.estimated_in_memory_bytes_bounded(budget);
+                };
+                let mut total = root.root_self_in_memory_bytes()?;
+                if total > budget {
+                    return None;
+                }
+                for b in child_bytes.into_iter().flatten() {
+                    total = total.checked_add(b)?;
+                    if total > budget {
+                        return None;
+                    }
+                }
+                for (choice, known) in branch.choices.iter().zip(child_bytes) {
+                    if known.is_none() {
+                        let b = choice.estimated_in_memory_bytes_bounded(budget - total)?;
+                        total = total.checked_add(b)?;
+                    }
+                }
+                (total <= budget).then_some(total)
+            },
+            DeferredDropPayload::TrieRoot,
+        );
+    }
+
+    /// O(1) snapshot of the currently available byte budget if `DROP_QUEUE` is open and has a
+    /// free queue slot; returns `None` when closed or count-full so bounded-quantum workers can
+    /// skip pre-sizing when the queue cannot admit the item anyway.
+    #[inline]
+    fn available_budget_for_light(&self) -> Option<usize> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
+        {
+            return None;
+        }
+        Some(state.bytes_cap.saturating_sub(state.bytes_in_flight))
+    }
+
+    #[inline]
+    fn try_defer_merkle_garbage(
+        &self,
+        mut item: PendingWorkerDrop,
+    ) -> Result<(), (PendingWorkerDrop, DropRejectReason)> {
+        let box_overhead =
+            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<PendingWorkerDrop>());
+        // Fast O(1) path: `Buffer`, `PrefixSet`, single-leaf/hashed `TrieNodes`, and any item
+        // whose bounded size was already cached on a prior attempt never walk a trie or hold an
+        // estimator slot — compute `charge` before locking and acquire `DROP_QUEUE` once.
+        match item.fast_estimated_bytes() {
+            PendingDropFastBytes::Exact(heap_bytes) => {
+                let Some(charge) = box_overhead.checked_add(heap_bytes) else {
+                    return Err((item, DropRejectReason::OverBudget));
+                };
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed
+                    || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
+                {
+                    drop(state);
+                    return Err((item, DropRejectReason::QueueFullOrClosed));
+                }
+                let Some(next_bytes) = state.bytes_in_flight.checked_add(charge) else {
+                    drop(state);
+                    return Err((item, DropRejectReason::OverBudget));
+                };
+                if next_bytes > state.bytes_cap {
+                    drop(state);
+                    return Err((item, DropRejectReason::OverBudget));
+                }
+                state.bytes_in_flight = next_bytes;
+                state.queue.push_back(DropItem {
+                    payload: DeferredDropPayload::MerkleWorkerGarbage(Box::new(item)),
+                    bytes: charge,
+                    is_heavy: false,
+                });
+                drop(state);
+                self.inner.condvar.notify_one();
+                return Ok(());
+            }
+            PendingDropFastBytes::Overflow => return Err((item, DropRejectReason::OverBudget)),
+            PendingDropFastBytes::NeedsWalk => {}
+        }
+
+        // Off-lock bounded estimation path for uncached multi-node trie drops: reserve a pending
+        // queue slot and an exclusive byte slice (`reserved <= bytes_cap - bytes_in_flight -
+        // reserved_bytes`) under the lock so concurrent workers never collectively oversubscribe
+        // the remaining byte budget with speculative walks, then drop the lock, walk once and
+        // cache the result on `item`, and re-acquire solely to admit.
+        let min_rejected_budget = item.rejected_over_budget();
+        let (reserved, walk_budget, guard) = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed
+                || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
+            {
+                drop(state);
+                return Err((item, DropRejectReason::QueueFullOrClosed));
+            }
+            let total_remaining = state.bytes_cap.saturating_sub(state.bytes_in_flight);
+            if box_overhead > total_remaining
+                || min_rejected_budget.is_some_and(|prev| total_remaining - box_overhead <= prev)
+            {
+                drop(state);
+                return Err((item, DropRejectReason::OverBudget));
+            }
+            if state.estimators_in_flight >= state.estimator_cap {
+                drop(state);
+                return Err((item, DropRejectReason::EstimatorsBusy));
+            }
+            let unreserved = total_remaining.saturating_sub(state.reserved_bytes);
+            let remaining_slots = state.estimator_cap - state.estimators_in_flight;
+            let reserved = unreserved / remaining_slots;
+            if box_overhead > reserved
+                || min_rejected_budget.is_some_and(|prev| reserved - box_overhead <= prev)
+            {
+                let reason = if state.reserved_bytes > 0 {
+                    DropRejectReason::EstimatorsBusy
+                } else {
+                    DropRejectReason::OverBudget
+                };
+                drop(state);
+                return Err((item, reason));
+            }
+            state.estimators_in_flight += 1;
+            state.reserved_bytes = state.reserved_bytes.saturating_add(reserved);
+            (
+                reserved,
+                reserved - box_overhead,
+                EstimatorReservationGuard {
+                    inner: &self.inner,
+                    is_heavy: false,
+                    reserved_bytes: reserved,
+                    armed: true,
+                },
+            )
+        };
+        let Some(heap_bytes) = item.estimate_and_cache_bytes_bounded(walk_budget) else {
+            drop(guard);
+            return Err((item, DropRejectReason::OverBudget));
+        };
+        let Some(charge) = box_overhead.checked_add(heap_bytes) else {
+            drop(guard);
+            return Err((item, DropRejectReason::OverBudget));
+        };
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.disarm();
+        state.estimators_in_flight = state.estimators_in_flight.saturating_sub(1);
+        state.reserved_bytes = state.reserved_bytes.saturating_sub(reserved);
+        let next_bytes = state.bytes_in_flight.checked_add(charge);
+        if state.closed || state.queue.len() >= state.cap {
+            drop(state);
+            return Err((item, DropRejectReason::QueueFullOrClosed));
+        }
+        if next_bytes.is_none_or(|n| n > state.bytes_cap) {
+            drop(state);
+            return Err((item, DropRejectReason::OverBudget));
+        }
+        state.bytes_in_flight = next_bytes.unwrap_or(state.bytes_cap);
         state.queue.push_back(DropItem {
             payload: DeferredDropPayload::MerkleWorkerGarbage(Box::new(item)),
             bytes: charge,
             is_heavy: false,
         });
+        drop(state);
         self.inner.condvar.notify_one();
         Ok(())
     }
@@ -2646,6 +2832,10 @@ impl<T> SegmentedList<T> {
 struct CollectedStateMsg {
     index: u8,
     subroot: Box<BranchNode>,
+    /// Precomputed exact in-memory heap byte size of `subroot.choices[index]`, calculated in
+    /// parallel on the shard worker so the coordinator can enqueue the assembled state-trie root
+    /// onto `DROP_QUEUE` in O(1) without serially re-walking all 16 subtrees.
+    subroot_bytes: Option<usize>,
     state_node_chunks: std::collections::LinkedList<Vec<TrieNode>>,
     storage_nodes: SegmentedList<(H256, StorageNodeChunks)>,
     /// `(hashed address, storage root)` of every account whose storage this worker resolved,
@@ -4691,9 +4881,11 @@ impl Blockchain {
             let mut storage_roots = Vec::new();
             let mut hashed_prior_storage_roots = Vec::new();
             let mut prior_code_by_hashed: FxHashMap<H256, H256> = Default::default();
+            let mut shard_subroot_bytes: [Option<usize>; 16] = [None; 16];
             for CollectedStateMsg {
                 index,
-                subroot,
+                mut subroot,
+                subroot_bytes,
                 state_node_chunks,
                 storage_nodes,
                 storage_roots: worker_roots,
@@ -4710,7 +4902,8 @@ impl Blockchain {
                 storage_roots.extend(worker_roots.into_iter_flat());
                 hashed_prior_storage_roots.extend(worker_prior_roots.into_iter_flat());
                 prior_code_by_hashed.extend(worker_prior_codes);
-                root.choices[index as usize] = subroot.choices[index as usize].clone();
+                root.choices[index as usize] = std::mem::take(&mut subroot.choices[index as usize]);
+                shard_subroot_bytes[index as usize] = subroot_bytes;
             }
 
             let prior_storage_roots = if hashed_prior_storage_roots.is_empty() {
@@ -4728,12 +4921,28 @@ impl Blockchain {
                     .collect()
             };
 
+            let non_empty_choices = root.choices.iter().filter(|c| c.is_valid()).count();
             let collapsed = collapse_root_node(&trie_ctx, None, root)?;
             let state_trie_hash = if let Some(root) = collapsed {
                 let mut root = NodeRef::from(root);
                 let hash =
                     root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
-                defer_drop_root(root);
+                if non_empty_choices >= 2 {
+                    let all_known = shard_subroot_bytes
+                        .into_iter()
+                        .try_fold(0usize, |acc, opt| opt.and_then(|b| acc.checked_add(b)));
+                    if let Some(children_bytes) = all_known
+                        && let Some(root_bytes) = root
+                            .root_self_in_memory_bytes()
+                            .and_then(|self_b| self_b.checked_add(children_bytes))
+                    {
+                        DROP_QUEUE.defer_root_with_bytes(root, root_bytes);
+                    } else {
+                        DROP_QUEUE.defer_root_with_partial_child_bytes(root, shard_subroot_bytes);
+                    }
+                } else {
+                    defer_drop_root(root);
+                }
                 hash.finalize(&NativeCrypto)
             } else {
                 state_updates.push((Nibbles::default(), vec![RLP_NULL]));
@@ -8569,6 +8778,7 @@ struct PendingLocalCommit {
 struct PendingStateCommit {
     root: Box<BranchNode>,
     node_chunks: std::collections::LinkedList<Vec<TrieNode>>,
+    committed_trie_nodes: usize,
     trie_committed: bool,
     tombstones: std::collections::btree_set::IntoIter<H256>,
 }
@@ -8596,6 +8806,7 @@ impl PendingStateCommit {
         Ok(Self {
             root,
             node_chunks: std::collections::LinkedList::new(),
+            committed_trie_nodes: 0,
             trie_committed: false,
             tombstones: tombstones.into_iter(),
         })
@@ -8611,6 +8822,7 @@ impl PendingStateCommit {
                 &NativeCrypto,
             );
             if !chunk.is_empty() {
+                self.committed_trie_nodes = self.committed_trie_nodes.saturating_add(chunk.len());
                 self.node_chunks.push_back(chunk);
             }
             return self.trie_committed && self.tombstones.len() == 0;
@@ -8755,6 +8967,28 @@ struct PendingShardedFinalize {
 /// shielding workers from transient `DROP_SENDER` saturation.
 const SHARD_DROP_SPILL_CAP: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropRejectReason {
+    QueueFullOrClosed,
+    EstimatorsBusy,
+    OverBudget,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CachedDropSize {
+    Unknown,
+    Exact(usize),
+    /// Largest budget at which a bounded walk already proved this trie exceeds `budget`;
+    /// prevents repeated futile walks while the queue's available budget has not grown.
+    RejectedOver(usize),
+}
+
+enum PendingDropFastBytes {
+    Exact(usize),
+    Overflow,
+    NeedsWalk,
+}
+
 /// Bounded incremental worker-side drop item used ONLY when BOTH `DROP_SENDER` (`64` slots) AND
 /// the shard's `deferred_garbage` spill (`SHARD_DROP_SPILL_CAP = 8`) are full. Drained at most
 /// `STREAM_ROUTING_SLOT_QUANTUM` ops per claim (retrying `DROP_SENDER` first on every claim and
@@ -8762,7 +8996,12 @@ const SHARD_DROP_SPILL_CAP: usize = 8;
 /// bounded retained memory AND bounded per-claim worker work under sustained wipe bursts.
 enum PendingWorkerDrop {
     Buffer(ShardedStorageBuffer),
-    TrieNodes(Vec<NodeRef>, std::collections::BTreeSet<H256>),
+    TrieNodes {
+        root: NodeRef,
+        stack: Vec<NodeRef>,
+        tombstones: std::collections::BTreeSet<H256>,
+        size_cache: CachedDropSize,
+    },
     PrefixSet(
         std::collections::BTreeMap<H256, u64>,
         std::collections::BTreeMap<u64, H256>,
@@ -8772,37 +9011,75 @@ enum PendingWorkerDrop {
 impl PendingWorkerDrop {
     fn from_trie(mut trie: Trie) -> Self {
         let root = std::mem::take(&mut trie.root);
-        let stack = if root.is_valid() {
-            vec![root]
-        } else {
-            Vec::new()
-        };
-        Self::TrieNodes(stack, std::collections::BTreeSet::new())
+        // `trie` (including its backing `TrieDB` / `TrieReadContext` handle) drops inline here.
+        Self::TrieNodes {
+            root,
+            stack: Vec::new(),
+            tombstones: std::collections::BTreeSet::new(),
+            size_cache: CachedDropSize::Unknown,
+        }
     }
 
     fn from_storage_trie(mut st: ShardStorageTrie) -> Self {
         let root = std::mem::take(&mut st.trie.root);
-        let stack = if root.is_valid() {
-            vec![root]
-        } else {
-            Vec::new()
-        };
-        Self::TrieNodes(stack, st.tombstones)
+        Self::TrieNodes {
+            root,
+            stack: Vec::new(),
+            tombstones: st.tombstones,
+            size_cache: CachedDropSize::Unknown,
+        }
     }
 
     fn from_node_ref(root: NodeRef) -> Self {
-        let stack = if root.is_valid() {
-            vec![root]
-        } else {
-            Vec::new()
-        };
-        Self::TrieNodes(stack, std::collections::BTreeSet::new())
+        Self::TrieNodes {
+            root,
+            stack: Vec::new(),
+            tombstones: std::collections::BTreeSet::new(),
+            size_cache: CachedDropSize::Unknown,
+        }
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         match self {
             Self::Buffer(buf) => buf.final_slots.is_empty(),
-            Self::TrieNodes(stack, tombstones) => stack.is_empty() && tombstones.is_empty(),
+            Self::TrieNodes {
+                root,
+                stack,
+                tombstones,
+                ..
+            } => !root.is_valid() && stack.is_empty() && tombstones.is_empty(),
+            Self::PrefixSet(keys, seqs) => keys.is_empty() && seqs.is_empty(),
+        }
+    }
+
+    /// Returns `true` when dropping `self` inline is strictly O(1) (at most a single in-memory
+    /// trie node with zero in-memory children, and zero tombstones/entries), so offloading to
+    /// `DROP_QUEUE` would only add mutex, boxing, and wakeup overhead.
+    #[inline]
+    fn is_trivial_inline_drop(&self) -> bool {
+        match self {
+            Self::Buffer(buf) => buf.final_slots.is_empty(),
+            Self::TrieNodes {
+                root,
+                stack,
+                tombstones,
+                ..
+            } => {
+                stack.is_empty()
+                    && tombstones.is_empty()
+                    && match root {
+                        NodeRef::Hash(_) => true,
+                        NodeRef::Node(node, _) => match node.as_ref() {
+                            Node::Leaf(_) => true,
+                            Node::Extension(ext) => !matches!(ext.child, NodeRef::Node(_, _)),
+                            Node::Branch(branch) => branch
+                                .choices
+                                .iter()
+                                .all(|c| !matches!(c, NodeRef::Node(_, _))),
+                        },
+                    }
+            }
             Self::PrefixSet(keys, seqs) => keys.is_empty() && seqs.is_empty(),
         }
     }
@@ -8816,7 +9093,16 @@ impl PendingWorkerDrop {
                     ops += 1;
                 }
             }
-            Self::TrieNodes(stack, tombstones) => {
+            Self::TrieNodes {
+                root,
+                stack,
+                tombstones,
+                size_cache,
+            } => {
+                *size_cache = CachedDropSize::Unknown;
+                if ops < max_ops && root.is_valid() {
+                    stack.push(std::mem::take(root));
+                }
                 while ops < max_ops {
                     let Some(node_ref) = stack.pop() else {
                         break;
@@ -8860,24 +9146,110 @@ impl PendingWorkerDrop {
         self.is_empty()
     }
 
-    fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+    #[inline]
+    fn fast_estimated_bytes(&self) -> PendingDropFastBytes {
         match self {
             Self::Buffer(buf) => {
-                let btree_bytes = buf.final_slots.len().checked_mul(80)?;
-                let vec_bytes = buf
+                let Some(btree_bytes) = buf.final_slots.len().checked_mul(80) else {
+                    return PendingDropFastBytes::Overflow;
+                };
+                let Some(vec_bytes) = buf
                     .unprefetched_keys
                     .capacity()
-                    .checked_mul(core::mem::size_of::<H256>())?;
-                let total = btree_bytes.checked_add(vec_bytes)?;
-                (total <= budget).then_some(total)
+                    .checked_mul(core::mem::size_of::<H256>())
+                else {
+                    return PendingDropFastBytes::Overflow;
+                };
+                match btree_bytes.checked_add(vec_bytes) {
+                    Some(total) => PendingDropFastBytes::Exact(total),
+                    None => PendingDropFastBytes::Overflow,
+                }
             }
-            Self::TrieNodes(stack, tombstones) => {
+            Self::PrefixSet(keys, seqs) => {
+                let Some(k) = keys.len().checked_mul(56) else {
+                    return PendingDropFastBytes::Overflow;
+                };
+                let Some(s) = seqs.len().checked_mul(56) else {
+                    return PendingDropFastBytes::Overflow;
+                };
+                match k.checked_add(s) {
+                    Some(total) => PendingDropFastBytes::Exact(total),
+                    None => PendingDropFastBytes::Overflow,
+                }
+            }
+            Self::TrieNodes {
+                root,
+                stack,
+                tombstones,
+                size_cache,
+            } => {
+                if let CachedDropSize::Exact(cached) = *size_cache {
+                    return PendingDropFastBytes::Exact(cached);
+                }
+                if stack.is_empty() {
+                    let is_single_node = match root {
+                        NodeRef::Hash(_) => true,
+                        NodeRef::Node(node, _) => match node.as_ref() {
+                            Node::Leaf(_) => true,
+                            Node::Extension(ext) => !matches!(ext.child, NodeRef::Node(_, _)),
+                            Node::Branch(branch) => branch
+                                .choices
+                                .iter()
+                                .all(|c| !matches!(c, NodeRef::Node(_, _))),
+                        },
+                    };
+                    if is_single_node {
+                        let Some(stack_bytes) = stack
+                            .capacity()
+                            .checked_mul(core::mem::size_of::<NodeRef>())
+                        else {
+                            return PendingDropFastBytes::Overflow;
+                        };
+                        let Some(root_bytes) = root.root_self_in_memory_bytes() else {
+                            return PendingDropFastBytes::Overflow;
+                        };
+                        let Some(tomb_bytes) = tombstones.len().checked_mul(48) else {
+                            return PendingDropFastBytes::Overflow;
+                        };
+                        return match stack_bytes
+                            .checked_add(root_bytes)
+                            .and_then(|n| n.checked_add(tomb_bytes))
+                        {
+                            Some(total) => PendingDropFastBytes::Exact(total),
+                            None => PendingDropFastBytes::Overflow,
+                        };
+                    }
+                }
+                PendingDropFastBytes::NeedsWalk
+            }
+        }
+    }
+
+    fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        match self.fast_estimated_bytes() {
+            PendingDropFastBytes::Exact(total) => (total <= budget).then_some(total),
+            PendingDropFastBytes::Overflow => None,
+            PendingDropFastBytes::NeedsWalk => {
+                let Self::TrieNodes {
+                    root,
+                    stack,
+                    tombstones,
+                    ..
+                } = self
+                else {
+                    unreachable!("only TrieNodes can require a walk");
+                };
                 let mut used = stack
                     .capacity()
                     .checked_mul(core::mem::size_of::<NodeRef>())?
                     .checked_add(tombstones.len().checked_mul(48)?)?;
-                if used > budget {
+                let root_min = root.root_self_in_memory_bytes()?;
+                if used.checked_add(root_min).is_none_or(|n| n > budget) {
                     return None;
+                }
+                if root.is_valid() {
+                    let b = root.estimated_in_memory_bytes_bounded(budget - used)?;
+                    used = used.checked_add(b)?;
                 }
                 for node in stack {
                     let b = node.estimated_in_memory_bytes_bounded(budget - used)?;
@@ -8885,12 +9257,37 @@ impl PendingWorkerDrop {
                 }
                 (used <= budget).then_some(used)
             }
-            Self::PrefixSet(keys, seqs) => {
-                let total = keys
-                    .len()
-                    .checked_mul(56)?
-                    .checked_add(seqs.len().checked_mul(56)?)?;
-                (total <= budget).then_some(total)
+        }
+    }
+
+    #[inline]
+    fn rejected_over_budget(&self) -> Option<usize> {
+        match self {
+            Self::TrieNodes {
+                size_cache: CachedDropSize::RejectedOver(prev),
+                ..
+            } => Some(*prev),
+            Self::TrieNodes { .. } | Self::Buffer(_) | Self::PrefixSet(_, _) => None,
+        }
+    }
+
+    fn estimate_and_cache_bytes_bounded(&mut self, budget: usize) -> Option<usize> {
+        match self.estimated_bytes_bounded(budget) {
+            Some(bytes) => {
+                if let Self::TrieNodes { size_cache, .. } = self {
+                    *size_cache = CachedDropSize::Exact(bytes);
+                }
+                Some(bytes)
+            }
+            None => {
+                if let Self::TrieNodes { size_cache, .. } = self {
+                    let prev = match *size_cache {
+                        CachedDropSize::RejectedOver(p) => p,
+                        CachedDropSize::Unknown | CachedDropSize::Exact(_) => 0,
+                    };
+                    *size_cache = CachedDropSize::RejectedOver(prev.max(budget));
+                }
+                None
             }
         }
     }
@@ -8942,14 +9339,19 @@ impl DeferredMerkleShard {
 }
 
 /// Opportunistically flushes any prior spill in `deferred_garbage` back into `DROP_QUEUE`.
+/// Returns `Some(reason)` if draining stopped early on rejection, or `None` if all spilled items
+/// were accepted.
 #[inline]
-fn flush_deferred_garbage(deferred_garbage: &mut std::collections::LinkedList<PendingWorkerDrop>) {
+fn flush_deferred_garbage(
+    deferred_garbage: &mut std::collections::LinkedList<PendingWorkerDrop>,
+) -> Option<DropRejectReason> {
     while let Some(front) = deferred_garbage.pop_front() {
-        if let Err(item) = DROP_QUEUE.try_defer_merkle_garbage(front) {
+        if let Err((item, reason)) = DROP_QUEUE.try_defer_merkle_garbage(front) {
             deferred_garbage.push_front(item);
-            break;
+            return Some(reason);
         }
     }
+    None
 }
 
 /// Non-blocking worker drop helper for potentially-large pure-memory structures
@@ -8967,9 +9369,21 @@ fn defer_large_drop_or_increment(
     if item.is_empty() {
         return;
     }
-    flush_deferred_garbage(deferred_garbage);
+    if item.is_trivial_inline_drop() {
+        if !deferred_garbage.is_empty() && DROP_QUEUE.available_budget_for_light().is_some() {
+            flush_deferred_garbage(deferred_garbage);
+        }
+        return;
+    }
+    let flush_stop = if deferred_garbage.is_empty() {
+        None
+    } else {
+        flush_deferred_garbage(deferred_garbage)
+    };
     if deferred_garbage.len() < SHARD_DROP_SPILL_CAP {
-        if let Err(rejected) = DROP_QUEUE.try_defer_merkle_garbage(item) {
+        if flush_stop == Some(DropRejectReason::QueueFullOrClosed) {
+            deferred_garbage.push_back(item);
+        } else if let Err((rejected, _)) = DROP_QUEUE.try_defer_merkle_garbage(item) {
             deferred_garbage.push_back(rejected);
         }
     } else {
@@ -10033,7 +10447,7 @@ impl ShardState {
                 break;
             };
             if self.deferred_garbage.len() < SHARD_DROP_SPILL_CAP {
-                if let Err(rejected) = DROP_QUEUE.try_defer_merkle_garbage(front) {
+                if let Err((rejected, _)) = DROP_QUEUE.try_defer_merkle_garbage(front) {
                     self.deferred_garbage.push_back(rejected);
                 }
                 ops += 1;
@@ -10624,11 +11038,30 @@ impl ShardState {
             }
         };
         if commit.advance(self.index) {
+            // Pre-size this shard's committed state subtree within a bounded node quantum only
+            // when `DROP_QUEUE` is open with a free slot AND the shard's committed dirty node
+            // count does not already exceed the quantum (so oversized shards skip speculative
+            // worker walks in O(1) and are sized once on the coordinator's off-lock path).
+            const STATE_SUBROOT_PRESIZE_NODE_LIMIT: usize = STREAM_COMMIT_NODE_QUANTUM * 4;
+            let choice = &commit.root.choices[self.index as usize];
+            let subroot_bytes = if !matches!(choice, NodeRef::Node(..)) {
+                Some(0)
+            } else if commit.committed_trie_nodes <= STATE_SUBROOT_PRESIZE_NODE_LIMIT {
+                DROP_QUEUE.available_budget_for_light().and_then(|budget| {
+                    choice.estimated_in_memory_bytes_bounded_nodes(
+                        budget,
+                        STATE_SUBROOT_PRESIZE_NODE_LIMIT,
+                    )
+                })
+            } else {
+                None
+            };
             scheduler.store_collected(
                 self.index,
                 CollectedStateMsg {
                     index: self.index,
                     subroot: commit.root,
+                    subroot_bytes,
                     state_node_chunks: commit.node_chunks,
                     storage_nodes: std::mem::take(&mut self.storage_nodes),
                     storage_roots: std::mem::take(&mut self.storage_roots),
@@ -18518,6 +18951,145 @@ mod fcu_pool_maintenance_tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn try_defer_merkle_garbage_caches_bytes_off_lock_and_defer_root_with_bytes_enforces_caps() {
+        // Single-leaf trie is recognized as a strictly-O(1) trivial inline drop.
+        let mut leaf_trie = Trie::new_temp();
+        leaf_trie
+            .insert_untracked(vec![0x01; 32], vec![0xAA; 16])
+            .expect("leaf insert");
+        let leaf_drop = PendingWorkerDrop::from_trie(leaf_trie);
+        assert!(leaf_drop.is_trivial_inline_drop());
+
+        // Multi-node trie is non-trivial, requires a walk once, and caches its byte charge.
+        let mut multi_trie = Trie::new_temp();
+        for i in 0u8..16 {
+            multi_trie
+                .insert_untracked(vec![i; 32], vec![i; 24])
+                .expect("insert");
+        }
+        let expected_bytes = multi_trie
+            .root
+            .estimated_in_memory_bytes_bounded(usize::MAX)
+            .expect("multi trie bytes");
+        let mut drop_item = PendingWorkerDrop::from_trie(multi_trie);
+        assert!(!drop_item.is_trivial_inline_drop());
+        assert!(matches!(
+            drop_item.fast_estimated_bytes(),
+            PendingDropFastBytes::NeedsWalk
+        ));
+        assert_eq!(
+            drop_item.estimate_and_cache_bytes_bounded(usize::MAX),
+            Some(expected_bytes)
+        );
+        assert!(matches!(
+            drop_item.fast_estimated_bytes(),
+            PendingDropFastBytes::Exact(b) if b == expected_bytes
+        ));
+
+        // When admitted to a paused queue, `try_defer_merkle_garbage` charges exact bytes and
+        // rejects without leaking `estimators_in_flight` when full or over-budget.
+        let box_overhead =
+            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<PendingWorkerDrop>());
+        let paused = DropQueue::new_with_spawner(1, 2, box_overhead + expected_bytes, |_| Ok(()));
+        assert!(paused.try_defer_merkle_garbage(drop_item).is_ok());
+        assert_eq!(paused.bytes_in_flight(), box_overhead + expected_bytes);
+
+        let mut second_trie = Trie::new_temp();
+        for i in 0u8..4 {
+            second_trie
+                .insert_untracked(vec![i + 32; 32], vec![i; 16])
+                .expect("insert");
+        }
+        let second_item = PendingWorkerDrop::from_trie(second_trie);
+        let (rejected, reason) = paused
+            .try_defer_merkle_garbage(second_item)
+            .expect_err("full queue must reject");
+        assert_eq!(reason, DropRejectReason::QueueFullOrClosed);
+        assert_eq!(paused.bytes_in_flight(), box_overhead + expected_bytes);
+        drop(rejected);
+
+        // Exercise the off-lock estimator reservation + release path: submit an uncached
+        // multi-node item to a queue with a free slot (`cap = 2`, `estimator_cap = 1`) whose
+        // byte budget is 1 byte too small, verify rejection releases `estimators_in_flight`, and
+        // confirm a subsequent uncached item that fits can still reserve the estimator and admit.
+        let mut oversized_trie = Trie::new_temp();
+        for i in 0u8..12 {
+            oversized_trie
+                .insert_untracked(vec![i; 32], vec![i; 24])
+                .expect("insert");
+        }
+        let oversized_bytes = oversized_trie
+            .root
+            .estimated_in_memory_bytes_bounded(usize::MAX)
+            .expect("oversized bytes");
+        let tight_queue =
+            DropQueue::new_with_spawner(2, 1, box_overhead + oversized_bytes - 1, |_| Ok(()));
+        let (over_rejected, over_reason) = tight_queue
+            .try_defer_merkle_garbage(PendingWorkerDrop::from_trie(oversized_trie))
+            .expect_err("over-budget uncached trie must reject after off-lock estimation");
+        assert_eq!(over_reason, DropRejectReason::OverBudget);
+        assert_eq!(tight_queue.bytes_in_flight(), 0);
+        drop(over_rejected);
+
+        let mut small_multi = Trie::new_temp();
+        for i in 0u8..3 {
+            small_multi
+                .insert_untracked(vec![i + 64; 32], vec![i; 16])
+                .expect("insert");
+        }
+        let small_bytes = small_multi
+            .root
+            .estimated_in_memory_bytes_bounded(usize::MAX)
+            .expect("small multi bytes");
+        assert!(
+            tight_queue
+                .try_defer_merkle_garbage(PendingWorkerDrop::from_trie(small_multi))
+                .is_ok(),
+            "released estimator reservation must allow a subsequent uncached trie to admit"
+        );
+        assert_eq!(tight_queue.bytes_in_flight(), box_overhead + small_bytes);
+
+        // Verify retained capacity of an emptied `stack` (after `advance()` pops the last node
+        // while tombstones remain) is charged on the fast path.
+        let mut stack_item = PendingWorkerDrop::TrieNodes {
+            root: NodeRef::default(),
+            stack: Vec::with_capacity(8),
+            tombstones: std::iter::once(H256::from_low_u64_be(1)).collect(),
+            size_cache: CachedDropSize::Unknown,
+        };
+        let expected_stack_cap_bytes = 8 * core::mem::size_of::<NodeRef>() + 48;
+        assert!(matches!(
+            stack_item.fast_estimated_bytes(),
+            PendingDropFastBytes::Exact(b) if b == expected_stack_cap_bytes
+        ));
+        assert!(stack_item.advance(1));
+
+        // `defer_root_with_bytes` charges exact precomputed bytes and falls back inline when
+        // over cap without altering queue accounting.
+        let mut root_trie = Trie::new_temp();
+        for i in 0u8..8 {
+            root_trie
+                .insert_untracked(vec![i; 32], vec![i; 16])
+                .expect("insert");
+        }
+        let root_ref = std::mem::take(&mut root_trie.root);
+        let root_bytes = root_ref
+            .estimated_in_memory_bytes_bounded(usize::MAX)
+            .expect("root bytes");
+        let root_queue = DropQueue::new_with_spawner(2, 2, root_bytes, |_| Ok(()));
+        root_queue.defer_root_with_bytes(root_ref, root_bytes);
+        assert_eq!(root_queue.bytes_in_flight(), root_bytes);
+        // Second root exceeds remaining byte budget and drops inline cleanly.
+        let mut extra_trie = Trie::new_temp();
+        extra_trie
+            .insert_untracked(vec![0xFF; 32], vec![1; 16])
+            .expect("insert");
+        let extra_root = std::mem::take(&mut extra_trie.root);
+        root_queue.defer_root_with_bytes(extra_root, 1);
+        assert_eq!(root_queue.bytes_in_flight(), root_bytes);
     }
 
     #[test]
