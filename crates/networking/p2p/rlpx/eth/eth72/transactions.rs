@@ -396,12 +396,16 @@ impl PooledTransactions72 {
     }
 
     /// Stores transactions; blob txs are stored with commitments+proofs, blobs elided.
+    ///
+    /// Returns the hashes of any blob transactions skipped because the local KZG
+    /// verification queue was full.
     pub async fn handle(
         self,
         node: &Node,
         blockchain: &Blockchain,
         is_l2_mode: bool,
-    ) -> Result<(), MempoolError> {
+    ) -> Result<Vec<H256>, MempoolError> {
+        let mut overloaded = Vec::new();
         for tx in self.pooled_transactions {
             if let P2PTransaction::EIP4844TransactionWithBlobs(itx) = tx {
                 if is_l2_mode {
@@ -411,6 +415,8 @@ impl PooledTransactions72 {
                     );
                     continue;
                 }
+                let tx_hash = ethrex_common::types::Transaction::EIP4844Transaction(itx.tx.clone())
+                    .hash(&ethrex_crypto::NativeCrypto);
                 // Blobs are elided in eth/72; store commitments+proofs.
                 // Full KZG validation deferred until blobs are fetched via GetCells.
                 if let Err(e) = blockchain
@@ -419,6 +425,9 @@ impl PooledTransactions72 {
                 {
                     if matches!(e, MempoolError::BlobsBundleError(_)) {
                         return Err(e);
+                    }
+                    if matches!(e, MempoolError::KzgVerificationOverloaded) {
+                        overloaded.push(tx_hash);
                     }
                     debug!(
                         peer=%node,
@@ -441,7 +450,7 @@ impl PooledTransactions72 {
                 }
             }
         }
-        Ok(())
+        Ok(overloaded)
     }
 }
 
