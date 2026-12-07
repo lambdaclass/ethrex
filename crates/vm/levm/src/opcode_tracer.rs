@@ -23,6 +23,21 @@ pub struct OpcodeTracerConfig {
     pub limit: usize,
 }
 
+/// Snapshot of [`LevmOpcodeTracer`] state so an aborted or unwinding transaction can roll back
+/// partial opcode trace entries cleanly.
+#[derive(Debug, Clone)]
+pub(crate) struct OpcodeTracerCheckpoint {
+    logs_len: usize,
+    output: Vec<u8>,
+    output_ptr: usize,
+    output_len: usize,
+    error: Option<String>,
+    gas_used: u64,
+    last_opcode_gas_cost: Option<u64>,
+    last_step_index: Option<usize>,
+    cumulative_storage: Arc<BTreeMap<H256, H256>>,
+}
+
 /// Per-opcode (EIP-3155) tracer, emitted under the de-facto cross-client
 /// `structLogger` wrapper shape.
 ///
@@ -173,6 +188,58 @@ impl LevmOpcodeTracer {
         self.logs.push(log);
     }
 
+    /// Captures the current opcode-tracer state so an aborted transaction can roll back steps.
+    /// Copies non-empty `output` into a plain `Vec<u8>` (empty `Vec::new()` in the common case)
+    /// and records the original `(ptr, len)` identity so rollback skips overwriting an unchanged
+    /// pre-existing `Bytes` buffer.
+    #[inline]
+    pub(crate) fn checkpoint(&self) -> OpcodeTracerCheckpoint {
+        OpcodeTracerCheckpoint {
+            logs_len: self.logs.len(),
+            output: if self.output.is_empty() {
+                Vec::new()
+            } else {
+                self.output.to_vec()
+            },
+            output_ptr: self.output.as_ptr().addr(),
+            output_len: self.output.len(),
+            error: self.error.clone(),
+            gas_used: self.gas_used,
+            last_opcode_gas_cost: self.last_opcode_gas_cost,
+            last_step_index: self.last_step_index,
+            cumulative_storage: Arc::clone(&self.cumulative_storage),
+        }
+    }
+
+    /// Rolls the opcode tracer back to `checkpoint`, discarding steps from an aborted transaction.
+    #[inline]
+    pub(crate) fn rollback(&mut self, checkpoint: OpcodeTracerCheckpoint) {
+        self.logs.truncate(checkpoint.logs_len);
+        if (self.output.as_ptr().addr(), self.output.len())
+            != (checkpoint.output_ptr, checkpoint.output_len)
+            || self.output.as_ref() != checkpoint.output.as_slice()
+        {
+            self.output = Bytes::from(checkpoint.output);
+        }
+        self.error = checkpoint.error;
+        self.gas_used = checkpoint.gas_used;
+        self.last_opcode_gas_cost = checkpoint.last_opcode_gas_cost;
+        self.last_step_index = checkpoint.last_step_index;
+        self.cumulative_storage = checkpoint.cumulative_storage;
+    }
+
+    /// Removes the uncommitted pre-step entry captured for an instruction whose execution was
+    /// aborted and rewound (e.g., cooperative cancellation or callback panic unwind) so resuming
+    /// execution never leaves an incomplete or duplicate trace step.
+    #[inline]
+    pub(crate) fn rollback_last_step(&mut self) {
+        if let Some(idx) = self.last_step_index.take()
+            && idx.saturating_add(1) == self.logs.len()
+        {
+            self.logs.pop();
+        }
+    }
+
     /// Patches the entry recorded by the most recent `pre_step_capture` with the
     /// actual gas cost, the post-execution refund counter, and any step-level
     /// error string. Called immediately after the opcode handler returns.
@@ -187,7 +254,7 @@ impl LevmOpcodeTracer {
     /// Synthesized entries (e.g. fused JUMPDEST) push directly into `logs` without
     /// updating `last_step_index`, so this still patches the correct parent entry.
     pub fn finalize_step(&mut self, gas_cost: u64, refund_after: u64, error: Option<&str>) {
-        let Some(idx) = self.last_step_index else {
+        let Some(idx) = self.last_step_index.take() else {
             return;
         };
         if let Some(log) = self.logs.get_mut(idx) {

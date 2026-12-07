@@ -4185,6 +4185,7 @@ dependencies = [
  "bytes",
  "clap",
  "ethrex-common",
+ "ethrex-crypto",
  "ethrex-guest-program",
  "ethrex-rlp",
  "ethrex-vm",
