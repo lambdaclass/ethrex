@@ -73,9 +73,10 @@ async fn server_shutdown(
 ) {
     info!("Server shut down started...");
     let shutdown_started = std::time::Instant::now();
-    // Close warm-start and snap-serving admission and cancel all active work immediately
-    // (before Auth-RPC teardown) so blocking jobs unwind in parallel.
+    // Close warm-start, payload-builder, and snap-serving admission and cancel all active
+    // work immediately (before Auth-RPC teardown) so blocking jobs unwind in parallel.
     blockchain.begin_warm_start_shutdown();
+    blockchain.begin_payload_build_shutdown().await;
     p2p_context.begin_snap_serving_shutdown();
     // Stop feeding new blocks before draining, so the persist queue can't grow.
     cancel_token.cancel();
@@ -97,10 +98,19 @@ async fn server_shutdown(
     // buffered block-data tail and leaves the DB needing WAL recovery on next
     // start. In-memory trie diff-layers are intentionally left uncommitted and
     // re-executed on the next start (see `Store::shutdown`).
-    // Wait for all admitted blocking snap serving jobs to exit before flushing storage.
-    // Enforce the drain result at the flush boundary so `store.shutdown()` never overlaps
-    // live blocking storage readers.
-    let snap_drained = p2p_context.drain_snap_serving(Duration::from_secs(5)).await;
+    // Wait in parallel for all payload-builder workers and runtime-independent blocking
+    // closures, plus all admitted blocking snap serving jobs, to exit before flushing
+    // storage. Enforce both drain results at the flush boundary so `store.shutdown()`
+    // never overlaps live blocking storage readers/builders.
+    let (payload_drained, snap_drained) = tokio::join!(
+        blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
+        p2p_context.drain_snap_serving(Duration::from_secs(5)),
+    );
+    if !payload_drained {
+        tracing::error!(
+            "Active payload-building blocking work did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
+        );
+    }
     if !snap_drained {
         tracing::error!(
             "Active snap-serving blocking work did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
@@ -110,7 +120,7 @@ async fn server_shutdown(
     blockchain
         .drain_warm_start_db_reads(Duration::from_millis(500))
         .await;
-    let store_shutdown_ok = if snap_drained {
+    let store_shutdown_ok = if payload_drained && snap_drained {
         info!("Flushing database to disk...");
         match store.shutdown().await {
             Ok(()) => true,

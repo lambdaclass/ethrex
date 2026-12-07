@@ -454,7 +454,7 @@ pub async fn init_l2(
     let (committer_handle, block_producer_handle, l2_sequencer) = ethrex_l2::start_l2(
         store,
         rollup_store,
-        blockchain,
+        blockchain.clone(),
         opts.sequencer_opts.try_into()?,
         sequencer_cancellation_token.clone(),
         l2_url,
@@ -484,6 +484,14 @@ pub async fn init_l2(
     cancel_token.cancel();
     if let Some(ref p2p_ctx) = p2p_context {
         p2p_ctx.begin_snap_serving_shutdown();
+    }
+    if !blockchain
+        .cancel_and_drain_payload_builds(Duration::from_secs(5))
+        .await
+    {
+        tracing::error!(
+            "Active payload-building blocking work did not finish within L2 shutdown drain budget"
+        );
     }
     if let Some(ref p2p_ctx) = p2p_context
         && !p2p_ctx.drain_snap_serving(Duration::from_secs(5)).await
