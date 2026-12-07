@@ -2213,6 +2213,11 @@ pub struct Store {
     /// replacement state trie to disk. Rejects competing non-snap forkchoice updates and
     /// `remove_block` until snap sync commits its pivot or releases the guard.
     snap_state_replacement_active: Arc<std::sync::atomic::AtomicBool>,
+    /// Tracks in-flight direct snap trie writes (`write_storage_trie_nodes_batch` and
+    /// `BackendTrieDB::put_batch`) so `SnapStateReplacementGuard::drop` and
+    /// `commit_snap_pivot_forkchoice` wait until all detached blocking writes finish before
+    /// releasing snap replacement exclusivity.
+    in_flight_snap_writes: Arc<InFlightSnapWrites>,
     /// Lock-free flag set whenever a safe-commit flush was skipped during a commit pause or
     /// requested when a pause ends; drained by the persist worker once `commits_paused == 0`.
     pending_safe_commit: Arc<std::sync::atomic::AtomicBool>,
@@ -4805,8 +4810,18 @@ impl Store {
         &self,
         storage_trie_nodes: StorageUpdates,
     ) -> Result<(), StoreError> {
-        let mut txn = self.backend.begin_write()?;
+        // Acquire the in-flight permit synchronously BEFORE spawning the blocking task so
+        // cancelling this future and dropping `SnapStateReplacementGuard` waits for this
+        // blocking write to finish before releasing snap replacement exclusivity.
+        let permit = self.in_flight_snap_writes.begin_write();
+        let mark_snap_write = self.snap_state_replacement_active.load(Ordering::Acquire);
+        let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut txn = backend.begin_write()?;
+            if mark_snap_write {
+                txn.put(MISC_VALUES, SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY, &[1])?;
+            }
             for (address_hash, nodes) in storage_trie_nodes {
                 for (node_path, node_data) in nodes {
                     let key = apply_prefix(Some(address_hash), node_path);
@@ -5587,6 +5602,7 @@ impl Store {
             overlay_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             commits_paused: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             snap_state_replacement_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_flight_snap_writes: Arc::new(InFlightSnapWrites::default()),
             pending_safe_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
@@ -7613,6 +7629,11 @@ impl Store {
         reorg_marker: Option<&DeepReorgMarker>,
         snap_pivot: Option<BlockNumber>,
     ) -> Result<(ForkchoiceCommitOutcome, u64), StoreError> {
+        if snap_pivot.is_none() && self.snap_state_replacement_active.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "forkchoice_update rejected: snap state replacement in progress".to_string(),
+            ));
+        }
         if reorg_marker.is_none()
             && snap_pivot.is_none()
             && self.forkchoice_update_is_noop(
@@ -9345,10 +9366,13 @@ impl Store {
     /// Used for internal store operations
     pub fn open_direct_state_trie(&self, state_root: H256) -> Result<Trie, StoreError> {
         Ok(Trie::open(
-            Box::new(BackendTrieDB::new_for_accounts(
-                self.backend.clone(),
-                self.last_written()?,
-            )?),
+            Box::new(
+                BackendTrieDB::new_for_accounts(self.backend.clone(), self.last_written()?)?
+                    .with_snap_write_tracker(
+                        self.in_flight_snap_writes.clone(),
+                        self.snap_state_replacement_active.clone(),
+                    ),
+            ),
             state_root,
         ))
     }
@@ -9529,11 +9553,17 @@ impl Store {
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
         Ok(Trie::open(
-            Box::new(BackendTrieDB::new_for_account_storage(
-                self.backend.clone(),
-                account_hash,
-                self.last_written()?,
-            )?),
+            Box::new(
+                BackendTrieDB::new_for_account_storage(
+                    self.backend.clone(),
+                    account_hash,
+                    self.last_written()?,
+                )?
+                .with_snap_write_tracker(
+                    self.in_flight_snap_writes.clone(),
+                    self.snap_state_replacement_active.clone(),
+                ),
+            ),
             storage_root,
         ))
     }
@@ -10381,78 +10411,59 @@ impl Store {
     /// the state to re-execute from.
     pub fn recover_interrupted_deep_reorg(&self) -> Result<Option<DeepReorgMarker>, StoreError> {
         let read = self.backend.begin_read()?;
-        let snap_in_progress = read
+        let snap_mutated_disk = read
             .get(MISC_VALUES, SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?
             .is_some();
-        let Some(marker) = DeepReorgMarker::read(read.as_ref())? else {
+        if snap_mutated_disk {
+            // `SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY` is written atomically in the same DB
+            // transaction as a real snap trie mutation, so its presence proves the on-disk state
+            // trie was modified by an interrupted snap sync. Atomically clear any pre-snap
+            // deep-reorg marker, all obsolete pre-snap `STATE_HISTORY` reverse diffs, and the
+            // in-progress flag (even if no deep-reorg marker existed) so startup never attempts
+            // to unwind or recover against a modified disk trie.
+            warn!(
+                "Clearing pre-snap deep-reorg marker and state history after interrupted snap state replacement"
+            );
+            let history_range = match read.first_key(STATE_HISTORY)? {
+                Some(lowest) => {
+                    let lowest = state_history_key_number(&lowest)?;
+                    let highest = match read.last_key(STATE_HISTORY)? {
+                        Some(key) => state_history_key_number(&key)?,
+                        None => lowest,
+                    };
+                    Some((lowest, highest))
+                }
+                None => None,
+            };
             drop(read);
-            if snap_in_progress {
-                let mut tx = self.backend.begin_write()?;
-                tx.delete(MISC_VALUES, SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?;
-                tx.commit()?;
+            let mut tx = self.backend.begin_write()?;
+            tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
+            tx.delete(MISC_VALUES, SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?;
+            if let Some((lowest, highest)) = history_range {
+                if highest == u64::MAX {
+                    tx.delete_range(STATE_HISTORY, &lowest.to_be_bytes(), &highest.to_be_bytes())?;
+                    tx.delete(STATE_HISTORY, &highest.to_be_bytes())?;
+                } else {
+                    tx.delete_range(
+                        STATE_HISTORY,
+                        &lowest.to_be_bytes(),
+                        &(highest + 1).to_be_bytes(),
+                    )?;
+                }
             }
+            tx.commit()?;
+            return Ok(None);
+        }
+        let Some(marker) = DeepReorgMarker::read(read.as_ref())? else {
             return Ok(None);
         };
-        let hashes = match crate::reorg_marker::verify(read.as_ref(), &marker)? {
-            Ok(hashes) => hashes,
-            Err(why) if snap_in_progress => {
-                // Snap sync had already started writing a replacement state trie when the node
-                // stopped, so the pre-snap deep-reorg marker and rollback journal are obsolete.
-                // Clear them atomically so startup proceeds cleanly into snap recovery.
-                warn!(
-                    pivot = marker.pivot_number,
-                    reason = %why,
-                    "Clearing obsolete deep-reorg marker after interrupted snap state replacement"
-                );
-                let history_range = match read.first_key(STATE_HISTORY)? {
-                    Some(lowest) => {
-                        let lowest = state_history_key_number(&lowest)?;
-                        let highest = match read.last_key(STATE_HISTORY)? {
-                            Some(key) => state_history_key_number(&key)?,
-                            None => lowest,
-                        };
-                        Some((lowest, highest))
-                    }
-                    None => None,
-                };
-                drop(read);
-                let mut tx = self.backend.begin_write()?;
-                tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
-                tx.delete(MISC_VALUES, SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?;
-                if let Some((lowest, highest)) = history_range {
-                    if highest == u64::MAX {
-                        tx.delete_range(
-                            STATE_HISTORY,
-                            &lowest.to_be_bytes(),
-                            &highest.to_be_bytes(),
-                        )?;
-                        tx.delete(STATE_HISTORY, &highest.to_be_bytes())?;
-                    } else {
-                        tx.delete_range(
-                            STATE_HISTORY,
-                            &lowest.to_be_bytes(),
-                            &(highest + 1).to_be_bytes(),
-                        )?;
-                    }
-                }
-                tx.commit()?;
-                return Ok(None);
-            }
-            Err(why) => {
-                return Err(StoreError::Custom(format!(
-                    "interrupted deep reorg to pivot {} cannot be recovered: {why}",
-                    marker.pivot_number
-                )));
-            }
-        };
+        let hashes = crate::reorg_marker::verify(read.as_ref(), &marker)?.map_err(|why| {
+            StoreError::Custom(format!(
+                "interrupted deep reorg to pivot {} cannot be recovered: {why}",
+                marker.pivot_number
+            ))
+        })?;
         drop(read);
-        if snap_in_progress {
-            // The disk trie still matched the marker (crash occurred before snap wrote any trie
-            // nodes); clear the stale flag and recover the deep reorg normally.
-            let mut tx = self.backend.begin_write()?;
-            tx.delete(MISC_VALUES, SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?;
-            tx.commit()?;
-        }
         // Canonical hashes and `DEEP_REORG_MARKER_KEY` are already committed on disk at startup,
         // so reconciliation is armed immediately.
         self.install_overlay_for_reorg_inner(
@@ -10611,15 +10622,17 @@ impl Store {
             }
             let safe_commit_pause = store.pause_safe_commit_root()?;
             store.wait_for_persist_barrier_blocking()?;
-            let mut tx = store.backend.begin_write()?;
-            tx.put(MISC_VALUES, SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY, &[1])?;
-            tx.commit()?;
+            // Do not write `SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY` yet: it is written atomically
+            // inside the same DB transaction as the first real snap trie write (via
+            // `write_storage_trie_nodes_batch` or `BackendTrieDB::put_batch`) so a crash before
+            // disk mutation never interferes with deep-reorg marker verification.
             store
                 .snap_state_replacement_active
                 .store(true, Ordering::Release);
             Ok(Some(SnapStateReplacementGuard {
                 safe_commit_pause: Some(safe_commit_pause),
                 active: store.snap_state_replacement_active.clone(),
+                in_flight_snap_writes: store.in_flight_snap_writes.clone(),
                 completed: false,
             }))
         })
@@ -10629,8 +10642,9 @@ impl Store {
 
     /// Atomically installs a snap-sync pivot as the new canonical head while consuming the
     /// [`SnapStateReplacementGuard`] acquired before snap sync mutated the on-disk state trie:
-    /// 1. Under `fcu_lock`, verifies `should_proceed()` and `expected_epoch` (competing FCUs were
-    ///    blocked while `replacement_guard` was live).
+    /// 1. Verifies `replacement_guard` belongs to this `Store`, acquires `fcu_lock`, waits for
+    ///    any in-flight detached snap trie writes to finish, and checks `should_proceed()` and
+    ///    `expected_epoch` (competing FCUs were blocked while `replacement_guard` was live).
     /// 2. Under `block_flush_lock`, in a single durable write transaction, clears
     ///    `SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY`, any obsolete pre-snap `DEEP_REORG_MARKER_KEY`
     ///    and `STATE_HISTORY`, advances `FLUSHED_UPTO_KEY` to at least `pivot_number`, and commits
@@ -10656,9 +10670,19 @@ impl Store {
         P: FnOnce() -> bool + Send + 'static,
         F: FnOnce(u64) + Send + 'static,
     {
+        if !Arc::ptr_eq(
+            &replacement_guard.active,
+            &self.snap_state_replacement_active,
+        ) {
+            return Err(StoreError::Custom(
+                "commit_snap_pivot_forkchoice: replacement guard belongs to a different Store"
+                    .to_string(),
+            ));
+        }
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let _fcu_guard = store.fcu_lock.blocking_lock();
+            store.in_flight_snap_writes.wait_all();
             if !should_proceed() {
                 return Ok(None);
             }
@@ -11690,18 +11714,76 @@ fn collect_flat_storage_leaf_nibbles_with_overlay(
     Ok(out)
 }
 
+/// Tracks in-flight direct snap trie writes so `SnapStateReplacementGuard::drop` and
+/// `commit_snap_pivot_forkchoice` wait for any detached `spawn_blocking` writes to finish before
+/// releasing snap replacement exclusivity.
+#[derive(Debug, Default)]
+pub(crate) struct InFlightSnapWrites {
+    count: Mutex<usize>,
+    zero: std::sync::Condvar,
+}
+
+pub(crate) struct SnapWritePermit {
+    tracker: Arc<InFlightSnapWrites>,
+}
+
+impl InFlightSnapWrites {
+    pub(crate) fn begin_write(self: &Arc<Self>) -> SnapWritePermit {
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count += 1;
+        SnapWritePermit {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn wait_all(&self) {
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count > 0 {
+            count = self
+                .zero
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for SnapWritePermit {
+    fn drop(&mut self) {
+        let mut count = self
+            .tracker
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.tracker.zero.notify_all();
+        }
+    }
+}
+
 /// RAII guard returned by [`Store::begin_snap_state_replacement`]. Holds background trie commits
 /// paused and blocks competing non-snap forkchoice updates while snap sync replaces the on-disk
 /// state trie, until consumed by [`Store::commit_snap_pivot_forkchoice`] or dropped on abort.
 pub struct SnapStateReplacementGuard {
     safe_commit_pause: Option<SafeCommitPauseGuard>,
     active: Arc<std::sync::atomic::AtomicBool>,
+    in_flight_snap_writes: Arc<InFlightSnapWrites>,
     completed: bool,
 }
 
 impl Drop for SnapStateReplacementGuard {
     fn drop(&mut self) {
         if !self.completed {
+            // Wait for any detached blocking snap trie writes to finish BEFORE releasing
+            // `snap_state_replacement_active` so a second replacement or `remove_block` can never
+            // overlap with a still-running blocking write from a cancelled snap task.
+            self.in_flight_snap_writes.wait_all();
             self.active.store(false, Ordering::Release);
             if let Some(mut guard) = self.safe_commit_pause.take() {
                 // Disarm without restoring the pre-snap safe-commit root so background commits

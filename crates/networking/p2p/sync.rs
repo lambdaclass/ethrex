@@ -195,6 +195,18 @@ impl SyncDiagnostics {
     }
 }
 
+/// Outcome of one [`Syncer::start_sync_for_epoch`] cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncCycleOutcome {
+    /// Cycle finished (or hit a recoverable error that may retry on persisted snap state).
+    Completed,
+    /// Cycle stopped because the cancellation token fired.
+    Cancelled,
+    /// Cycle exhausted its header retry/rewind budget for the current target and should wait
+    /// until a newer forkchoice target arrives rather than spinning on the same target.
+    WaitForNewerHead,
+}
+
 /// Manager in charge the sync process
 #[derive(Debug)]
 pub struct Syncer {
@@ -266,14 +278,12 @@ impl Syncer {
     /// Runs one sync cycle for `sync_head`, carrying forward sync's own durable epoch window
     /// (stored on `self`) so targets queued during a prior sync commit are not falsely treated
     /// as superseded by sync's own progress, even across worker handoffs or recoverable errors.
-    ///
-    /// Returns `true` if the cycle stopped because `self.cancel_token` was cancelled.
     pub async fn start_sync_for_epoch(
         &mut self,
         sync_head: H256,
         target_set_epoch: Option<u64>,
         store: Store,
-    ) -> bool {
+    ) -> SyncCycleOutcome {
         let start_time = Instant::now();
         let cycle_start_epoch = store.canonical_epoch();
         let effective_epoch = target_set_epoch.map(|set_epoch| match self.last_sync_epoch_window {
@@ -316,8 +326,14 @@ impl Syncer {
                 }
             }
         }
-        let cancelled =
-            matches!(result, Err(SyncError::Cancelled)) || self.cancel_token.is_cancelled();
+        let outcome =
+            if matches!(result, Err(SyncError::Cancelled)) || self.cancel_token.is_cancelled() {
+                SyncCycleOutcome::Cancelled
+            } else if matches!(result, Err(SyncError::WaitingForNewerHead)) {
+                SyncCycleOutcome::WaitForNewerHead
+            } else {
+                SyncCycleOutcome::Completed
+            };
         match result {
             Ok(()) => {
                 self.diagnostics.write().await.current_phase = "idle".to_string();
@@ -325,6 +341,14 @@ impl Syncer {
                     time_elapsed_s = start_time.elapsed().as_secs(),
                     %sync_head,
                     "Sync cycle finished successfully",
+                );
+            }
+            Err(SyncError::WaitingForNewerHead) => {
+                self.diagnostics.write().await.current_phase = "idle".to_string();
+                info!(
+                    time_elapsed_s = start_time.elapsed().as_secs(),
+                    %sync_head,
+                    "Sync cycle paused after exhausting header retries; waiting for a newer forkchoice head",
                 );
             }
 
@@ -368,7 +392,7 @@ impl Syncer {
                 }
             }
         }
-        cancelled
+        outcome
     }
 
     /// Performs the sync cycle described in `start_sync`, returns an error if the sync fails at any given step and aborts all active processes
@@ -717,6 +741,8 @@ pub enum SyncError {
     },
     #[error("Sync cancelled")]
     Cancelled,
+    #[error("Exhausted header retries for current sync head; waiting for a newer head")]
+    WaitingForNewerHead,
 }
 
 impl SyncError {
@@ -783,7 +809,8 @@ impl SyncError {
             | SyncError::BlockNumber(_)
             | SyncError::NoBlocks
             | SyncError::NoBlockHeaders
-            | SyncError::Cancelled => true,
+            | SyncError::Cancelled
+            | SyncError::WaitingForNewerHead => true,
             // `sync_cycle` escalates this to snap sync before it can reach the
             // classifier, so reaching here means the escalation itself failed to run.
             // Retry rather than exit: killing the process does not restore the missing

@@ -25,6 +25,16 @@ pub struct BackendTrieDB {
     /// Storage trie address prefix (for storage tries)
     /// None for state tries, Some(address) for storage tries
     address_prefix: Option<H256>,
+    /// Optional snap-replacement write tracker attached by `Store::open_direct_*_trie`:
+    /// holds `(tracker, active_flag, opened_during_snap)` so `put_batch` atomically records
+    /// `SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY` alongside the first real snap trie write,
+    /// prevents `SnapStateReplacementGuard::drop` from returning mid-write, and rejects late
+    /// detached writes after a snap replacement was aborted.
+    snap_write_tracker: Option<(
+        Arc<crate::store::InFlightSnapWrites>,
+        Arc<std::sync::atomic::AtomicBool>,
+        bool,
+    )>,
 }
 
 impl BackendTrieDB {
@@ -51,6 +61,7 @@ impl BackendTrieDB {
             nodes_table: ACCOUNT_TRIE_NODES,
             fkv_table: ACCOUNT_FLATKEYVALUE,
             address_prefix: None,
+            snap_write_tracker: None,
         })
     }
 
@@ -77,6 +88,7 @@ impl BackendTrieDB {
             nodes_table: STORAGE_TRIE_NODES,
             fkv_table: STORAGE_FLATKEYVALUE,
             address_prefix: None,
+            snap_write_tracker: None,
         })
     }
 
@@ -105,7 +117,18 @@ impl BackendTrieDB {
             nodes_table: STORAGE_TRIE_NODES,
             fkv_table: STORAGE_FLATKEYVALUE,
             address_prefix: Some(address_prefix),
+            snap_write_tracker: None,
         })
+    }
+
+    pub(crate) fn with_snap_write_tracker(
+        mut self,
+        tracker: Arc<crate::store::InFlightSnapWrites>,
+        active: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let opened_during_snap = active.load(std::sync::atomic::Ordering::Acquire);
+        self.snap_write_tracker = Some((tracker, active, opened_during_snap));
+        self
     }
 
     fn make_key(&self, path: Nibbles) -> Vec<u8> {
@@ -449,9 +472,35 @@ impl TrieDB for BackendTrieDB {
     }
 
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+        let _snap_permit = self
+            .snap_write_tracker
+            .as_ref()
+            .map(|(tracker, _, _)| tracker.begin_write());
+        let mark_snap_write = match &self.snap_write_tracker {
+            Some((_, active, opened_during_snap)) => {
+                let is_active = active.load(std::sync::atomic::Ordering::Acquire);
+                if *opened_during_snap && !is_active {
+                    return Err(TrieError::DbError(anyhow::anyhow!(
+                        "Direct trie write rejected: snap state replacement is no longer active"
+                    )));
+                }
+                is_active
+            }
+            None => false,
+        };
         let mut tx = self.db.begin_write().map_err(|e| {
             TrieError::DbError(anyhow::anyhow!("Failed to begin write transaction: {}", e))
         })?;
+        if mark_snap_write {
+            tx.put(
+                crate::api::tables::MISC_VALUES,
+                crate::store::SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY,
+                &[1],
+            )
+            .map_err(|e| {
+                TrieError::DbError(anyhow::anyhow!("Failed to record snap write marker: {}", e))
+            })?;
+        }
         for (key, value) in key_values {
             let prefixed_key = self.make_key(key);
             let table = self.table_for_key(&prefixed_key);

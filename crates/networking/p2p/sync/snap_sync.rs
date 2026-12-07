@@ -186,7 +186,9 @@ pub async fn sync_cycle_snap(
         Err(e) => return Err(e.into()),
     };
 
+    const MAX_HEADER_REWINDS: u32 = 256;
     let mut attempts = 0;
+    let mut rewinds = 0u32;
 
     if current_head == sync_head {
         if block_sync_state.block_hashes.is_empty() {
@@ -212,7 +214,7 @@ pub async fn sync_cycle_snap(
                     warn!(
                         "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
                     );
-                    return Ok(());
+                    return Err(SyncError::WaitingForNewerHead);
                 }
                 attempts += 1;
                 debug!(
@@ -239,7 +241,7 @@ pub async fn sync_cycle_snap(
                             warn!(
                                 "Sync failed to receive non-empty headers after {attempts} attempts, aborting to wait for a newer sync head"
                             );
-                            return Ok(());
+                            return Err(SyncError::WaitingForNewerHead);
                         }
                         attempts += 1;
                         tokio::select! {
@@ -258,7 +260,7 @@ pub async fn sync_cycle_snap(
                     warn!(
                         "Sync received repeated non-contiguous header batches after {attempts} attempts, aborting to wait for a newer sync head"
                     );
-                    return Ok(());
+                    return Err(SyncError::WaitingForNewerHead);
                 }
                 attempts += 1;
                 warn!(
@@ -274,14 +276,25 @@ pub async fn sync_cycle_snap(
             if first_block_hash != current_head || first_block_number != current_head_number {
                 // Peer returned a header on a different fork at `current_head_number` (e.g. a
                 // reorg invalidated a resumed checkpoint). Rewind along our stored ancestry until
-                // we reach the common ancestor instead of splicing disconnected forks together.
+                // we reach the common ancestor instead of splicing disconnected forks together,
+                // while bounding total rewinds per cycle so forward/rewind oscillation cannot
+                // keep the worker stuck on a stale target indefinitely.
                 if let Some(local_hdr) = store.get_block_header_by_hash(current_head)?
                     && local_hdr.number > 0
                 {
+                    if rewinds >= MAX_HEADER_REWINDS {
+                        warn!(
+                            rewinds,
+                            "Snap sync header loop exceeded rewind budget; waiting for a newer sync head"
+                        );
+                        return Err(SyncError::WaitingForNewerHead);
+                    }
+                    rewinds += 1;
                     warn!(
                         expected = %current_head,
                         received = %first_block_hash,
                         number = current_head_number,
+                        rewinds,
                         "Header batch diverged from current snap sync head; rewinding to parent"
                     );
                     if block_sync_state.block_hashes.last() == Some(&current_head) {
@@ -298,7 +311,7 @@ pub async fn sync_cycle_snap(
                         received = %first_block_hash,
                         "Header batch did not match current snap sync head after {attempts} attempts, aborting to wait for a newer sync head"
                     );
-                    return Ok(());
+                    return Err(SyncError::WaitingForNewerHead);
                 }
                 attempts += 1;
                 warn!(
@@ -324,8 +337,17 @@ pub async fn sync_cycle_snap(
                 && current_head != sync_head
             {
                 if first_block_number > 0 {
+                    if rewinds >= MAX_HEADER_REWINDS {
+                        warn!(
+                            rewinds,
+                            "Snap sync header loop exceeded rewind budget on singleton responses; waiting for a newer sync head"
+                        );
+                        return Err(SyncError::WaitingForNewerHead);
+                    }
+                    rewinds += 1;
                     // There is no path to the sync head; walk back until a common ancestor.
                     warn!(
+                        rewinds,
                         "Sync failed to find target block header, going back to the previous parent"
                     );
                     if block_sync_state.block_hashes.last() == Some(&current_head) {
@@ -340,7 +362,7 @@ pub async fn sync_cycle_snap(
                     warn!(
                         "Sync only received genesis header for non-genesis sync_head after {attempts} attempts, aborting to wait for a newer sync head"
                     );
-                    return Ok(());
+                    return Err(SyncError::WaitingForNewerHead);
                 }
                 attempts += 1;
                 warn!(
@@ -1336,21 +1358,6 @@ pub async fn update_pivot(
     // shortened window (devnet runs that force pivot moves) from rejecting every
     // refresh; at the default `SNAP_LIMIT` the distance stays `PIVOT_DISTANCE`.
     let pivot_distance = PIVOT_DISTANCE.min(*SNAP_LIMIT as u64 / 2);
-    let fcu_head = peers
-        .latest_fcu_head
-        .try_lock()
-        .map(|head| *head)
-        .unwrap_or_default();
-    debug!(
-        "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",
-        block_number,
-        block_timestamp,
-        if fcu_head.is_zero() {
-            format!("number {new_pivot_block_number}")
-        } else {
-            format!("{pivot_distance} blocks below forkchoice head {fcu_head:?}")
-        }
-    );
 
     let mut rotation_count: u64 = 0;
     // Track peers that already failed this rotation so we try every eligible
@@ -1375,6 +1382,22 @@ pub async fn update_pivot(
             return Err(SyncError::PeerHandler(
                 crate::peer_handler::PeerHandlerError::BlockHeaders,
             ));
+        }
+
+        // Refresh `fcu_head` on every iteration via `.lock().await` so pivot updates never stick
+        // to a stale pre-rotation snapshot or fall back to zero when `set_head` is updating it.
+        let fcu_head = *peers.latest_fcu_head.lock().await;
+        if rotation_count == 0 && excluded_peers.is_empty() {
+            debug!(
+                "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",
+                block_number,
+                block_timestamp,
+                if fcu_head.is_zero() {
+                    format!("number {new_pivot_block_number}")
+                } else {
+                    format!("{pivot_distance} blocks below forkchoice head {fcu_head:?}")
+                }
+            );
         }
 
         // Exponential backoff: doubles each rotation, capped at MAX_RETRY_DELAY
@@ -1458,11 +1481,11 @@ pub async fn update_pivot(
         };
 
         match outcome {
-            Ok(Some(pivot)) if pivot.number < block_number => {
-                // The new pivot is behind the current one (e.g. the CL is still
-                // catching up); keep looking rather than moving the pivot back.
+            Ok(Some(pivot)) if pivot.number <= block_number => {
+                // The candidate pivot does not advance past the stale current pivot (e.g. the CL
+                // is still catching up); keep looking instead of returning the same stale pivot.
                 debug!(
-                    "update_pivot: new pivot {} is behind the current pivot {block_number}",
+                    "update_pivot: candidate pivot {} is not ahead of current pivot {block_number}",
                     pivot.number
                 );
                 excluded_peers.push(peer_id);
@@ -1470,57 +1493,46 @@ pub async fn update_pivot(
             Ok(Some(pivot)) => {
                 // Fetch and validate the contiguous header chain from the current pivot to the
                 // new pivot BEFORE accepting the update so a reorg or partial peer response never
-                // splices disconnected hashes into `block_sync_state.block_hashes`.
-                if pivot.number > block_number {
-                    let Some(block_headers) = peers
-                        .request_block_headers(block_number + 1, pivot.hash())
-                        .await?
-                    else {
-                        peers.peer_table.record_failure(peer_id)?;
-                        debug!(
-                            "update_pivot: failed to fetch connecting headers to new pivot {}, excluding peer {peer_id}",
-                            pivot.number
-                        );
-                        excluded_peers.push(peer_id);
-                        continue;
-                    };
-                    let old_pivot_hash = block_sync_state.block_hashes.last().copied();
-                    let links_old_pivot = block_headers.first().is_some_and(|first| {
-                        first.number == block_number + 1
-                            && old_pivot_hash.is_none_or(|old_h| first.parent_hash == old_h)
-                    });
-                    let contiguous = block_headers.windows(2).all(|w| {
-                        w[1].parent_hash == w[0].hash()
-                            && w[1].number == w[0].number.saturating_add(1)
-                    });
-                    let reaches_new_pivot = block_headers.last().is_some_and(|last| {
-                        last.number == pivot.number && last.hash() == pivot.hash()
-                    });
-                    if !links_old_pivot || !contiguous || !reaches_new_pivot {
-                        peers.peer_table.record_failure(peer_id)?;
-                        warn!(
-                            old_pivot = block_number,
-                            new_pivot = pivot.number,
-                            links_old_pivot,
-                            contiguous,
-                            reaches_new_pivot,
-                            "update_pivot: connecting header batch did not form a contiguous chain from old pivot to new pivot; rejecting pivot update from peer {peer_id}"
-                        );
-                        excluded_peers.push(peer_id);
-                        continue;
-                    }
-                    block_sync_state
-                        .process_incoming_headers(block_headers.into_iter())
-                        .await?;
-                } else if block_sync_state.block_hashes.last() != Some(&pivot.hash()) {
-                    peers.peer_table.record_failure(peer_id)?;
+                // splices disconnected hashes into `block_sync_state.block_hashes`. Because
+                // `request_block_headers` queries the general peer pool rather than `peer_id`
+                // directly, never penalize `peer_id`'s score if the connecting-header fetch fails.
+                let Some(block_headers) = peers
+                    .request_block_headers(block_number + 1, pivot.hash())
+                    .await?
+                else {
+                    debug!(
+                        "update_pivot: failed to fetch connecting headers to new pivot {} from peer pool; trying next peer",
+                        pivot.number
+                    );
+                    excluded_peers.push(peer_id);
+                    continue;
+                };
+                let old_pivot_hash = block_sync_state.block_hashes.last().copied();
+                let links_old_pivot = block_headers.first().is_some_and(|first| {
+                    first.number == block_number + 1
+                        && old_pivot_hash.is_none_or(|old_h| first.parent_hash == old_h)
+                });
+                let contiguous = block_headers.windows(2).all(|w| {
+                    w[1].parent_hash == w[0].hash() && w[1].number == w[0].number.saturating_add(1)
+                });
+                let reaches_new_pivot = block_headers
+                    .last()
+                    .is_some_and(|last| last.number == pivot.number && last.hash() == pivot.hash());
+                if !links_old_pivot || !contiguous || !reaches_new_pivot {
                     warn!(
-                        pivot = pivot.number,
-                        "update_pivot: same-height pivot hash diverged from current pivot; rejecting"
+                        old_pivot = block_number,
+                        new_pivot = pivot.number,
+                        links_old_pivot,
+                        contiguous,
+                        reaches_new_pivot,
+                        "update_pivot: connecting header batch did not form a contiguous chain from old pivot to new pivot; trying next peer"
                     );
                     excluded_peers.push(peer_id);
                     continue;
                 }
+                block_sync_state
+                    .process_incoming_headers(block_headers.into_iter())
+                    .await?;
 
                 peers.peer_table.record_success(peer_id)?;
                 #[cfg(feature = "metrics")]

@@ -10145,6 +10145,10 @@ impl LEVM {
             )
             .collect();
 
+        // Check `CompletedGas` FIRST after Rayon's join barrier so any proven gas-limit or
+        // work-budget overflow always takes precedence over a concurrent worker's DB error and
+        // relaxed counter updates from concurrent workers converge to the exact final sums.
+        completed_gas.check(header.gas_limit)?;
         // Workers short-circuit Rayon only on `CompletedGas` overflow (which proves the block
         // unconditionally invalid) or an infrastructure `EvmError::DB` failure.
         let raw_results = match exec_results {
@@ -10158,9 +10162,6 @@ impl LEVM {
                 return Err(err);
             }
         };
-        // Re-check `CompletedGas` after Rayon's join barrier so relaxed counter updates from
-        // concurrent successful and failing workers always converge to the exact final sums.
-        completed_gas.check(header.gas_limit)?;
         if let Some(db_err) = earliest_bal_error.take_db_error() {
             return Err(db_err);
         }

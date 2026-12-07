@@ -1776,8 +1776,16 @@ impl TrieLayerCache {
                     .keys()
                     .copied()
                     .find(|&(alt_parent, alt_root, _)| {
+                        // Guard against the NEW disk edge (`state_root`) and any active overlay
+                        // pivot — NOT the old `self.committed_disk_root` (which is being replaced
+                        // by `state_root` at the end of this commit, so a surviving revisit like
+                        // `B -> A` after committing `B` on top of `A` must be promoted).
+                        let is_overlay_pivot = self
+                            .overlay
+                            .as_ref()
+                            .is_some_and(|ov| ov.serves_root() == alt_root);
                         if alt_root == state_root
-                            || self.is_base_root(alt_root)
+                            || is_overlay_pivot
                             || self.chain_passes_through(alt_parent, alt_root)
                         {
                             return false;

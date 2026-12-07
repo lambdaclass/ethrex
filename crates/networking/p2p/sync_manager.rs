@@ -507,10 +507,10 @@ impl SyncManager {
                     // Start the sync cycle (`Syncer` tracks its own durable epoch window across
                     // cycles and worker handoffs).
                     diagnostics.write().await.sync_cycles_started += 1;
-                    let cancelled = syncer
+                    let outcome = syncer
                         .start_sync_for_epoch(sync_head, Some(set_epoch), store.clone())
                         .await;
-                    if cancelled {
+                    if outcome == crate::sync::SyncCycleOutcome::Cancelled {
                         // Cancellation requested (e.g. node shutdown): stop immediately instead of
                         // retrying on any persisted snap header checkpoint while holding `syncer`.
                         break 'outer;
@@ -526,6 +526,12 @@ impl SyncManager {
                         && !sync_head_executed(&store, latest_head).unwrap_or(false)
                     {
                         continue;
+                    }
+                    if outcome == crate::sync::SyncCycleOutcome::WaitForNewerHead {
+                        // The cycle exhausted its retry/rewind budget for this target and no
+                        // newer target arrived: leave the checkpoint intact and wait for the next
+                        // forkchoiceUpdate instead of spinning with a fresh budget.
+                        break;
                     }
                     // Continue to the next sync cycle if we have an ongoing snap sync (aka if snap
                     // sync is still enabled and snap sync checkpoints are still stored).
