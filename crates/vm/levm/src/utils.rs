@@ -862,7 +862,8 @@ impl<'a> VM<'a> {
             .authorization_list()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let speculative = self.speculative || self.cancel_check.is_some();
+        let speculative =
+            self.speculative || self.cancel_check.is_some() || self.cancel_atomic.is_some();
         // A long list's authorities are recovered in parallel up front; the loop below still
         // applies each authorization in order, exactly as when it recovers them one at a time.
         // Amsterdam charges an authorization's gas as it is applied, so the prepare region can
@@ -872,12 +873,21 @@ impl<'a> VM<'a> {
         let recovered = if amsterdam {
             None
         } else {
+            let combined_cancel = || {
+                self.cancel_atomic.is_some_and(|a| a.poll_with_progress())
+                    || self.cancel_check.is_some_and(|check| check())
+            };
+            let auth_cancel: Option<&(dyn Fn() -> bool + Sync)> = if self.cancel_atomic.is_some() {
+                Some(&combined_cancel)
+            } else {
+                self.cancel_check
+            };
             eip7702_recover_authorities_in_parallel(
                 auth_list,
                 self.env.chain_id,
                 self.crypto,
                 speculative,
-                self.cancel_check,
+                auth_cancel,
             )?
         };
         #[cfg(not(all(feature = "rayon", not(target_os = "zkvm"))))]
