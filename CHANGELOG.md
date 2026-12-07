@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-12-07
+
+- Keep `STORAGE_FLATKEYVALUE` reads enabled on upgraded legacy unversioned databases (`last_written == [0xff]` without `fkv_wipe_clean_version` and with no active deep-reorg marker) instead of falling back permanently to storage trie walks, while preserving `storage_flat_reads_wipe_safe()` accuracy, deep-reorg invalidation/clean rebuilds, unrecognized-version guards, and opt-in strict mode via `ETHREX_STRICT_FKV_WIPE_CLEAN=1`.
+
 ### 2026-12-06
 
 - Allow the publishing first transaction of a split heavy-sender group and prelaunched heavy tail transactions to trigger Wave-1 Tier-3 read-ahead, and raise same-sender chain lookahead from 3 to 5 follow-up transactions.
