@@ -962,6 +962,7 @@ struct AccountReadCheck {
 
 /// Pre-compiled per-account write entry carrying the before balance/nonce so `apply()` needs
 /// zero map lookups into read sets.
+#[derive(Clone)]
 struct AccountWrite {
     address: Address,
     before_balance: U256,
@@ -1027,11 +1028,13 @@ const OVERLAY_MAX_DEFERRED_PUBLISHES: usize = 8;
 const OVERLAY_MAX_DEFERRED_SLOTS: usize = 128;
 
 /// Maximum time canonical execution will wait for a single already-in-flight warmer worker on a
-/// multi-million-gas transaction before falling back to executing it directly.
+/// standard (`1.5M..3M` gas) or freshly-started transaction before falling back to executing it
+/// directly.
 const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// Cumulative cap across a single block on time Core 0 may spend waiting for in-flight warmer
-/// workers so multiple conflicting or slow speculative runs cannot stack stalls on warm blocks.
+/// Cumulative cap across a single block on time Core 0 may spend waiting for standard
+/// (`< 3 Mgas` or freshly-started) in-flight warmer workers so multiple conflicting or slow
+/// speculative runs cannot stack stalls on warm blocks.
 const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// Minimum transaction gas limit worth parking Core 0 on a condvar for an in-flight warmer run;
@@ -1041,6 +1044,27 @@ const IN_FLIGHT_WAIT_MIN_GAS: u64 = 1_500_000;
 /// Minimum worker head-start before Core 0 parks waiting; if a worker just started executing this
 /// slot, running directly on Core 0 avoids conflict risk and wastes less time.
 const IN_FLIGHT_MIN_ELAPSED: std::time::Duration = std::time::Duration::from_micros(300);
+
+/// Minimum transaction gas limit (`>= 3 Mgas`) eligible for progress-aware extended waiting when
+/// an in-flight worker already has a substantial head-start (`>= HEAVY_IN_FLIGHT_MIN_ELAPSED`).
+const HEAVY_IN_FLIGHT_WAIT_MIN_GAS: u64 = 3_000_000;
+
+/// Minimum worker head-start (`>= 3 ms`) before Core 0 grants an extended progress-aware wait on
+/// a heavy (`>= 3 Mgas`) transaction.
+const HEAVY_IN_FLIGHT_MIN_ELAPSED: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Maximum staleness of a worker's latest EVM jump progress sample for Core 0 to treat the
+/// worker as actively executing rather than stalled on a cold store read.
+const IN_FLIGHT_PROGRESS_FRESHNESS: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Hard per-transaction ceiling on progress-aware waiting for a single heavy (`>= 3 Mgas`) tx.
+/// Calibrated to TCO Core-0 speeds (~1.5–2.5 Ggas/s on warm CPU-bound txs) so Core 0 catches
+/// nearly-finished heavy workers without sitting idle longer than executing the tx directly.
+const HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Cumulative cap across a single block on time Core 0 may spend waiting for heavy (`>= 3 Mgas`)
+/// in-flight workers that already have a substantial head-start.
+const BLOCK_HEAVY_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// Block header environment under which a pre-slot mempool transaction was speculatively warmed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1247,16 +1271,102 @@ impl PrewarmDirtyKeys {
 /// Thread-safe entry- and byte-bounded map of pre-slot mempool-warmed transactions
 /// (`tx_hash -> WarmedTx`) handed from the inter-slot mempool prewarmer to
 /// `execute_block_pipeline`.
+///
+/// Checked [`WarmedTx`] captures may use up to the full [`Self::MAX_BYTES`] (32 MiB) budget and
+/// are never rejected or evicted by optional [`PrewarmDirtyKeys`] trie hints. Optional dirty hints
+/// are bounded separately to [`Self::MAX_DIRTY_HINT_BYTES`] (2 MiB) and share the overall
+/// [`Self::MAX_BYTES`] ceiling by shedding oldest optional hints whenever checked captures need
+/// the headroom.
 #[cfg(feature = "rayon")]
 pub struct PrewarmedTxMap {
     inner: Mutex<PrewarmedTxMapInner>,
+    /// Lock-free approximate byte counters used only to skip allocating optional
+    /// `PrewarmDirtyKeys` outside the lock when the hint cap or total map budget is already full;
+    /// exact admission is always enforced under `self.inner`.
+    tx_bytes_approx: AtomicUsize,
+    dirty_bytes_approx: AtomicUsize,
+    /// Set once any caller passes `track_dirty = true` (external read-cache backends such as
+    /// RocksDB) so `seed_from_prewarmed_with_trie_hints` never rebuilds trie hints for in-memory
+    /// backends that do not track dirty trie keys.
+    hints_enabled: AtomicBool,
+}
+
+#[cfg(feature = "rayon")]
+struct PrewarmedTxEntry {
+    warmed: Box<WarmedTx>,
+    dirty: Option<Arc<PrewarmDirtyKeys>>,
+    tx_bytes: usize,
+    dirty_bytes: usize,
+    /// Monotonic sequence assigned whenever `dirty` is attached (`0` when `dirty.is_none()`),
+    /// ensuring stale `dirty_order` records from earlier replacements can neither accumulate nor
+    /// evict a freshly replaced hint ahead of older hints.
+    dirty_seq: u64,
 }
 
 #[cfg(feature = "rayon")]
 #[derive(Default)]
 struct PrewarmedTxMapInner {
-    map: SeededHashMap<H256, (WarmedTx, Option<Arc<PrewarmDirtyKeys>>, usize)>,
-    total_bytes: usize,
+    map: SeededHashMap<H256, PrewarmedTxEntry>,
+    /// FIFO insertion order of `(dirty_seq, tx_hash)` for entries carrying `Some(PrewarmDirtyKeys)`
+    /// so optional dirty hints can be stripped in O(1) amortized time if checked `WarmedTx`
+    /// captures need headroom under `PrewarmedTxMap::MAX_PAYLOAD_BYTES`.
+    dirty_order: std::collections::VecDeque<(u64, H256)>,
+    next_dirty_seq: u64,
+    tx_bytes: usize,
+    dirty_bytes: usize,
+    /// Bytes reserved by concurrent `insert_returning_dirty` callers currently constructing
+    /// `PrewarmDirtyKeys` outside the mutex so parallel inserts can never transiently exceed
+    /// `PrewarmedTxMap::MAX_DIRTY_HINT_BYTES`.
+    reserved_dirty_bytes: usize,
+}
+
+#[cfg(feature = "rayon")]
+impl PrewarmedTxMapInner {
+    const DIRTY_ORDER_COMPACT_FLOOR: usize = 64;
+
+    #[inline]
+    fn dirty_order_bytes(&self) -> usize {
+        self.dirty_order
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u64, H256)>())
+    }
+
+    #[inline]
+    fn total_dirty_bytes(&self) -> usize {
+        self.dirty_bytes
+            .saturating_add(self.dirty_order_bytes())
+            .saturating_add(self.reserved_dirty_bytes)
+    }
+
+    fn compact_dirty_order(&mut self) {
+        if self.dirty_bytes == 0 {
+            self.dirty_order.clear();
+            self.dirty_order.shrink_to_fit();
+            return;
+        }
+        let compact_threshold = self
+            .map
+            .len()
+            .saturating_mul(2)
+            .max(Self::DIRTY_ORDER_COMPACT_FLOOR);
+        if self.dirty_order.len() > compact_threshold {
+            let PrewarmedTxMapInner {
+                map, dirty_order, ..
+            } = self;
+            dirty_order.retain(|(seq, k)| {
+                map.get(k)
+                    .is_some_and(|e| e.dirty.is_some() && e.dirty_seq == *seq)
+            });
+            if dirty_order.capacity()
+                > dirty_order
+                    .len()
+                    .saturating_mul(2)
+                    .max(Self::DIRTY_ORDER_COMPACT_FLOOR)
+            {
+                dirty_order.shrink_to_fit();
+            }
+        }
+    }
 }
 
 #[cfg(feature = "rayon")]
@@ -1269,11 +1379,29 @@ impl Default for PrewarmedTxMap {
 #[cfg(feature = "rayon")]
 impl PrewarmedTxMap {
     const MAX_ENTRIES: usize = 4_096;
+    /// Total 32 MiB memory ceiling across captured [`WarmedTx`] payloads, worst-case hash-table
+    /// bucket reservation for `MAX_ENTRIES`, and optional [`PrewarmDirtyKeys`] hints.
     const MAX_BYTES: usize = 32 * 1024 * 1024;
+    /// Worst-case hashbrown bucket table allocation for `MAX_ENTRIES` boxed entries (`16384`
+    /// buckets, including tombstone-induced growth and control bytes). Combined with shrinking
+    /// whenever capacity exceeds `MAX_ENTRIES * 2`, reserving this up front guarantees
+    /// `tx_bytes + total_dirty_bytes + hash_table <= MAX_BYTES` without depending on
+    /// `HashMap::capacity()` fluctuations after removals.
+    const MAX_MAP_TABLE_BYTES: usize =
+        (Self::MAX_ENTRIES * 4) * (std::mem::size_of::<(H256, PrewarmedTxEntry)>() + 1);
+    /// Remaining payload + hint byte budget after reserving `MAX_MAP_TABLE_BYTES`.
+    const MAX_PAYLOAD_BYTES: usize = Self::MAX_BYTES - Self::MAX_MAP_TABLE_BYTES;
+    /// Hard separate cap on optional [`PrewarmDirtyKeys`] trie hints (including `dirty_order`
+    /// FIFO backing allocation) so hint metadata stays tiny and never crowds out replayable
+    /// [`WarmedTx`] captures.
+    const MAX_DIRTY_HINT_BYTES: usize = 2 * 1024 * 1024;
 
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(PrewarmedTxMapInner::default()),
+            tx_bytes_approx: AtomicUsize::new(0),
+            dirty_bytes_approx: AtomicUsize::new(0),
+            hints_enabled: AtomicBool::new(false),
         }
     }
 
@@ -1285,73 +1413,344 @@ impl PrewarmedTxMap {
             .contains_key(tx_hash)
     }
 
+    #[inline]
+    fn sync_approx(&self, inner: &PrewarmedTxMapInner) {
+        self.tx_bytes_approx
+            .store(inner.tx_bytes, Ordering::Relaxed);
+        self.dirty_bytes_approx
+            .store(inner.total_dirty_bytes(), Ordering::Relaxed);
+    }
+
+    /// Strips oldest optional [`PrewarmDirtyKeys`] hints from `inner` until
+    /// `next_tx_bytes + inner.total_dirty_bytes() <= Self::MAX_PAYLOAD_BYTES`, pushing stripped
+    /// `Arc`s into `stripped` so their deallocation happens strictly outside `self.inner`.
+    fn strip_dirty_to_fit(
+        inner: &mut PrewarmedTxMapInner,
+        next_tx_bytes: usize,
+        stripped: &mut Vec<Arc<PrewarmDirtyKeys>>,
+    ) {
+        let max_dirty_allowed = Self::MAX_PAYLOAD_BYTES.saturating_sub(next_tx_bytes);
+        // Compact and shrink stale `dirty_order` capacity first so dead FIFO capacity never
+        // causes unnecessary eviction of live hints.
+        if !inner.dirty_order.is_empty() {
+            let PrewarmedTxMapInner {
+                map, dirty_order, ..
+            } = inner;
+            dirty_order.retain(|(seq, k)| {
+                map.get(k)
+                    .is_some_and(|e| e.dirty.is_some() && e.dirty_seq == *seq)
+            });
+            dirty_order.shrink_to_fit();
+        }
+        while inner.total_dirty_bytes() > max_dirty_allowed {
+            let Some((seq, key)) = inner.dirty_order.pop_front() else {
+                break;
+            };
+            if let Some(entry) = inner.map.get_mut(&key)
+                && entry.dirty_seq == seq
+                && let Some(dirty) = entry.dirty.take()
+            {
+                inner.dirty_bytes = inner.dirty_bytes.saturating_sub(entry.dirty_bytes);
+                entry.dirty_bytes = 0;
+                entry.dirty_seq = 0;
+                stripped.push(dirty);
+            }
+            if inner.dirty_bytes == 0 {
+                inner.dirty_order.clear();
+                inner.dirty_order.shrink_to_fit();
+                break;
+            }
+            if inner.dirty_bytes <= max_dirty_allowed
+                && inner.total_dirty_bytes() > max_dirty_allowed
+            {
+                inner.dirty_order.shrink_to_fit();
+            }
+        }
+        // Defensive fallback in case `dirty_order` ever drained while `dirty_bytes` remained high.
+        if inner.total_dirty_bytes() > max_dirty_allowed {
+            let order_bytes = inner.dirty_order_bytes();
+            for entry in inner.map.values_mut() {
+                if inner.dirty_bytes.saturating_add(order_bytes) <= max_dirty_allowed {
+                    break;
+                }
+                if let Some(dirty) = entry.dirty.take() {
+                    inner.dirty_bytes = inner.dirty_bytes.saturating_sub(entry.dirty_bytes);
+                    entry.dirty_bytes = 0;
+                    entry.dirty_seq = 0;
+                    stripped.push(dirty);
+                }
+            }
+        }
+        if inner.dirty_bytes == 0 {
+            inner.dirty_order.clear();
+            inner.dirty_order.shrink_to_fit();
+        } else if inner.total_dirty_bytes() > max_dirty_allowed {
+            inner.dirty_order.shrink_to_fit();
+        }
+    }
+
     /// Inserts a captured pre-slot transaction into the map. When `track_dirty` is `true`
-    /// (backends with an external read cache such as RocksDB), builds an immutable
-    /// `Arc<PrewarmDirtyKeys>` owned solely by `self` and returns a `Weak<PrewarmDirtyKeys>`
-    /// handle so idle-slot coverage marking runs completely lock-free without ever re-locking
-    /// `self.inner` and without retaining replaced or evicted summaries outside `Self::MAX_BYTES`.
-    /// Checks entry and byte admission before allocating the dirty summary and drops any replaced
-    /// or rejected capture strictly outside `self.inner`.
+    /// (backends with an external read cache such as RocksDB) and the separate
+    /// [`Self::MAX_DIRTY_HINT_BYTES`] budget and total [`Self::MAX_PAYLOAD_BYTES`] ceiling have
+    /// room, builds an immutable `Arc<PrewarmDirtyKeys>` owned solely by `self` and returns a
+    /// `Weak<PrewarmDirtyKeys>` handle so idle-slot coverage marking runs completely lock-free
+    /// without ever re-locking `self.inner`.
+    ///
+    /// Optional dirty hints never evict or reject a checked [`WarmedTx`] capture: if a checked
+    /// capture fits within `Self::MAX_PAYLOAD_BYTES`, oldest optional dirty hints are shed (and
+    /// dropped strictly outside `self.inner`) to preserve the total 32 MiB memory bound.
     pub fn insert_returning_dirty(
         &self,
         tx_hash: H256,
         warmed: WarmedTx,
         track_dirty: bool,
     ) -> Option<std::sync::Weak<PrewarmDirtyKeys>> {
+        let tx_bytes = warmed.estimated_bytes();
+        if tx_bytes > Self::MAX_PAYLOAD_BYTES {
+            return None;
+        }
+        if track_dirty {
+            self.hints_enabled.store(true, Ordering::Relaxed);
+        }
         let dirty_bytes = if track_dirty {
             PrewarmDirtyKeys::estimate_bytes_for(&warmed)
         } else {
             0
         };
-        let entry_bytes = warmed.estimated_bytes().saturating_add(dirty_bytes);
-        if entry_bytes > Self::MAX_BYTES {
-            return None;
+        let order_entry_bytes = std::mem::size_of::<(u64, H256)>();
+        struct DirtyReserveGuard<'a> {
+            map: &'a PrewarmedTxMap,
+            reserved: usize,
         }
-        // Quick admission pre-check before copying dirty keys into `PrewarmDirtyKeys`.
-        let can_fit = {
-            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, _, old_bytes)) = inner.map.get(&tx_hash) {
-                inner
-                    .total_bytes
-                    .saturating_sub(*old_bytes)
-                    .saturating_add(entry_bytes)
-                    <= Self::MAX_BYTES
+        impl DirtyReserveGuard<'_> {
+            fn take(&mut self) -> usize {
+                std::mem::take(&mut self.reserved)
+            }
+        }
+        impl Drop for DirtyReserveGuard<'_> {
+            fn drop(&mut self) {
+                if self.reserved > 0 {
+                    let mut inner = self
+                        .map
+                        .inner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    inner.reserved_dirty_bytes =
+                        inner.reserved_dirty_bytes.saturating_sub(self.reserved);
+                    self.reserved = 0;
+                    self.map.sync_approx(&inner);
+                }
+            }
+        }
+
+        // Phase 1 (short lock, zero allocation): reject entries that cannot fit under `MAX_ENTRIES`
+        // or `MAX_PAYLOAD_BYTES` (accounting for outstanding reservations) before building optional
+        // dirty hints, and reserve dirty-hint capacity so concurrent workers can never transiently
+        // exceed `MAX_DIRTY_HINT_BYTES` or `MAX_PAYLOAD_BYTES`. For replacements near the 2 MiB
+        // hint cap, detach and drop the old hint BEFORE allocating its successor so both hints are
+        // never live simultaneously.
+        let mut pre_dropped_old_dirty: Option<Arc<PrewarmDirtyKeys>> = None;
+        let mut reserve_guard = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let existing = inner.map.get(&tx_hash).map(|e| (e.tx_bytes, e.dirty_bytes));
+            let next_tx_bytes = match existing {
+                Some((old_tx_bytes, _)) => inner
+                    .tx_bytes
+                    .saturating_sub(old_tx_bytes)
+                    .saturating_add(tx_bytes),
+                None => inner.tx_bytes.saturating_add(tx_bytes),
+            };
+            let can_admit_tx = if existing.is_some() {
+                next_tx_bytes.saturating_add(inner.reserved_dirty_bytes) <= Self::MAX_PAYLOAD_BYTES
             } else {
                 inner.map.len() < Self::MAX_ENTRIES
-                    && inner.total_bytes.saturating_add(entry_bytes) <= Self::MAX_BYTES
+                    && next_tx_bytes.saturating_add(inner.reserved_dirty_bytes)
+                        <= Self::MAX_PAYLOAD_BYTES
+            };
+            if !can_admit_tx {
+                drop(inner);
+                drop(warmed);
+                return None;
+            }
+            let reserved = if track_dirty && dirty_bytes > 0 {
+                let projected_order_bytes =
+                    if inner.dirty_order.len() < inner.dirty_order.capacity() {
+                        inner.dirty_order_bytes()
+                    } else {
+                        inner
+                            .dirty_order
+                            .capacity()
+                            .saturating_mul(2)
+                            .max(4)
+                            .saturating_mul(order_entry_bytes)
+                    };
+                let live_projected_dirty = inner
+                    .dirty_bytes
+                    .saturating_add(inner.reserved_dirty_bytes)
+                    .saturating_add(dirty_bytes)
+                    .saturating_add(projected_order_bytes);
+                let fits_live = live_projected_dirty <= Self::MAX_DIRTY_HINT_BYTES
+                    && next_tx_bytes.saturating_add(live_projected_dirty)
+                        <= Self::MAX_PAYLOAD_BYTES;
+                if fits_live {
+                    inner.reserved_dirty_bytes =
+                        inner.reserved_dirty_bytes.saturating_add(dirty_bytes);
+                    self.sync_approx(&inner);
+                    dirty_bytes
+                } else if let Some((_, old_dirty_bytes)) = existing
+                    && old_dirty_bytes > 0
+                {
+                    let rep_projected_dirty = inner
+                        .dirty_bytes
+                        .saturating_sub(old_dirty_bytes)
+                        .saturating_add(inner.reserved_dirty_bytes)
+                        .saturating_add(dirty_bytes)
+                        .saturating_add(projected_order_bytes);
+                    if rep_projected_dirty <= Self::MAX_DIRTY_HINT_BYTES
+                        && next_tx_bytes.saturating_add(rep_projected_dirty)
+                            <= Self::MAX_PAYLOAD_BYTES
+                    {
+                        let freed = if let Some(entry) = inner.map.get_mut(&tx_hash) {
+                            pre_dropped_old_dirty = entry.dirty.take();
+                            let d = entry.dirty_bytes;
+                            entry.dirty_bytes = 0;
+                            entry.dirty_seq = 0;
+                            d
+                        } else {
+                            0
+                        };
+                        inner.dirty_bytes = inner.dirty_bytes.saturating_sub(freed);
+                        inner.reserved_dirty_bytes =
+                            inner.reserved_dirty_bytes.saturating_add(dirty_bytes);
+                        self.sync_approx(&inner);
+                        dirty_bytes
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            DirtyReserveGuard {
+                map: self,
+                reserved,
             }
         };
-        if !can_fit {
-            return None;
-        }
-        let dirty = track_dirty.then(|| Arc::new(PrewarmDirtyKeys::from_warmed(&warmed)));
+        drop(pre_dropped_old_dirty);
+
+        let mut dirty_candidate =
+            (reserve_guard.reserved > 0).then(|| Arc::new(PrewarmDirtyKeys::from_warmed(&warmed)));
+
+        let mut stripped: Vec<Arc<PrewarmDirtyKeys>> = Vec::new();
         let (handle, displaced) = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((_, _, old_bytes)) = inner.map.get(&tx_hash) {
-                let next_bytes = inner
-                    .total_bytes
-                    .saturating_sub(*old_bytes)
-                    .saturating_add(entry_bytes);
-                if next_bytes > Self::MAX_BYTES {
-                    (None, Some((warmed, dirty, entry_bytes)))
-                } else {
-                    let handle = dirty.as_ref().map(Arc::downgrade);
-                    inner.total_bytes = next_bytes;
-                    let old = inner.map.insert(tx_hash, (warmed, dirty, entry_bytes));
-                    (handle, old)
-                }
-            } else if inner.map.len() < Self::MAX_ENTRIES
-                && inner.total_bytes.saturating_add(entry_bytes) <= Self::MAX_BYTES
-            {
-                let handle = dirty.as_ref().map(Arc::downgrade);
-                inner.total_bytes = inner.total_bytes.saturating_add(entry_bytes);
-                let old = inner.map.insert(tx_hash, (warmed, dirty, entry_bytes));
-                (handle, old)
+            let released = reserve_guard.take();
+            if released > 0 {
+                inner.reserved_dirty_bytes = inner.reserved_dirty_bytes.saturating_sub(released);
+            }
+            let existing = inner.map.get(&tx_hash).map(|e| e.tx_bytes);
+            let next_tx_bytes = match existing {
+                Some(old_tx_bytes) => inner
+                    .tx_bytes
+                    .saturating_sub(old_tx_bytes)
+                    .saturating_add(tx_bytes),
+                None => inner.tx_bytes.saturating_add(tx_bytes),
+            };
+            let can_admit_tx = if existing.is_some() {
+                next_tx_bytes.saturating_add(inner.reserved_dirty_bytes) <= Self::MAX_PAYLOAD_BYTES
             } else {
-                (None, Some((warmed, dirty, entry_bytes)))
+                inner.map.len() < Self::MAX_ENTRIES
+                    && next_tx_bytes.saturating_add(inner.reserved_dirty_bytes)
+                        <= Self::MAX_PAYLOAD_BYTES
+            };
+            if !can_admit_tx {
+                self.sync_approx(&inner);
+                (
+                    None,
+                    Some(PrewarmedTxEntry {
+                        warmed: Box::new(warmed),
+                        dirty: dirty_candidate.take(),
+                        tx_bytes,
+                        dirty_bytes: 0,
+                        dirty_seq: 0,
+                    }),
+                )
+            } else {
+                let old = inner.map.remove(&tx_hash);
+                if let Some(ref prev) = old {
+                    inner.tx_bytes = inner.tx_bytes.saturating_sub(prev.tx_bytes);
+                    inner.dirty_bytes = inner.dirty_bytes.saturating_sub(prev.dirty_bytes);
+                }
+                inner.compact_dirty_order();
+                if next_tx_bytes.saturating_add(inner.total_dirty_bytes()) > Self::MAX_PAYLOAD_BYTES
+                {
+                    Self::strip_dirty_to_fit(&mut inner, next_tx_bytes, &mut stripped);
+                }
+                let projected_order_bytes =
+                    if inner.dirty_order.len() < inner.dirty_order.capacity() {
+                        inner.dirty_order_bytes()
+                    } else {
+                        inner
+                            .dirty_order
+                            .capacity()
+                            .saturating_mul(2)
+                            .max(4)
+                            .saturating_mul(order_entry_bytes)
+                    };
+                let projected_dirty_bytes = inner
+                    .dirty_bytes
+                    .saturating_add(inner.reserved_dirty_bytes)
+                    .saturating_add(dirty_bytes)
+                    .saturating_add(projected_order_bytes);
+                let can_attach_dirty = dirty_candidate.is_some()
+                    && projected_dirty_bytes <= Self::MAX_DIRTY_HINT_BYTES
+                    && next_tx_bytes.saturating_add(projected_dirty_bytes)
+                        <= Self::MAX_PAYLOAD_BYTES;
+                let (dirty, attached_dirty_bytes, dirty_seq, handle) = if can_attach_dirty {
+                    let arc = dirty_candidate.take().expect("checked is_some");
+                    let weak = Arc::downgrade(&arc);
+                    inner.next_dirty_seq = inner.next_dirty_seq.wrapping_add(1).max(1);
+                    let seq = inner.next_dirty_seq;
+                    inner.dirty_bytes = inner.dirty_bytes.saturating_add(dirty_bytes);
+                    inner.dirty_order.push_back((seq, tx_hash));
+                    (Some(arc), dirty_bytes, seq, Some(weak))
+                } else {
+                    if let Some(unused) = dirty_candidate.take() {
+                        stripped.push(unused);
+                    }
+                    (None, 0, 0, None)
+                };
+                inner.tx_bytes = next_tx_bytes;
+                inner.map.insert(
+                    tx_hash,
+                    PrewarmedTxEntry {
+                        warmed: Box::new(warmed),
+                        dirty,
+                        tx_bytes,
+                        dirty_bytes: attached_dirty_bytes,
+                        dirty_seq,
+                    },
+                );
+                inner.compact_dirty_order();
+                if inner.map.capacity() > Self::MAX_ENTRIES * 2 {
+                    inner.map.shrink_to(Self::MAX_ENTRIES);
+                }
+                // Defensive check in case `VecDeque::push_back` grew capacity more than estimated:
+                // shed oldest optional dirty hints so total accounted bytes stay within caps.
+                if inner.tx_bytes.saturating_add(inner.total_dirty_bytes())
+                    > Self::MAX_PAYLOAD_BYTES
+                {
+                    let cur_tx_bytes = inner.tx_bytes;
+                    Self::strip_dirty_to_fit(&mut inner, cur_tx_bytes, &mut stripped);
+                }
+                self.sync_approx(&inner);
+                (handle, old)
             }
         };
         drop(displaced);
+        drop(stripped);
         handle
     }
 
@@ -1360,10 +1759,25 @@ impl PrewarmedTxMap {
     }
 
     pub fn take(&self, tx_hash: &H256) -> Option<WarmedTx> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.map.remove(tx_hash).map(|(warmed, _, bytes)| {
-            inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
-            warmed
+        let removed = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let removed = inner.map.remove(tx_hash);
+            if let Some(ref entry) = removed {
+                inner.tx_bytes = inner.tx_bytes.saturating_sub(entry.tx_bytes);
+                inner.dirty_bytes = inner.dirty_bytes.saturating_sub(entry.dirty_bytes);
+                if inner.map.is_empty() {
+                    inner.map.shrink_to_fit();
+                } else if inner.map.capacity() > Self::MAX_ENTRIES * 2 {
+                    inner.map.shrink_to(Self::MAX_ENTRIES);
+                }
+                inner.compact_dirty_order();
+                self.sync_approx(&inner);
+            }
+            removed
+        };
+        removed.map(|entry| {
+            drop(entry.dirty);
+            *entry.warmed
         })
     }
 
@@ -1390,9 +1804,9 @@ pub struct WarmedTx {
     /// once per contract instead of once per slot.
     slot_reads: AccountSlotReads,
     /// Accounts the transaction changed, with pre-captured before balance/nonce.
-    accounts: Vec<AccountWrite>,
+    accounts: Arc<[AccountWrite]>,
     /// Slots the transaction changed, sorted by `(address, key)` with pre- and post-values.
-    slots: Vec<SlotWrite>,
+    slots: Arc<[SlotWrite]>,
     /// Code the transaction deployed.
     codes: Vec<Code>,
     /// What the transaction added to the coinbase's balance (its fee and any transfer).
@@ -1599,12 +2013,38 @@ impl WarmedTx {
         reads.accounts.remove(&coinbase);
         let mut accounts = Vec::new();
         let mut codes = Vec::new();
+        let mut clean_ephemeral_destroyed: SeededHashSet<Address> = SeededHashSet::default();
         for (idx, (address, before)) in reads.accounts.iter().enumerate() {
             if idx & 63 == 0 && should_stop() {
                 return None;
             }
             let after = db.current_accounts_state.get(address)?;
-            if destroyed(&before.status) || destroyed(&after.status) {
+            if destroyed(&before.status) {
+                return None;
+            }
+            if destroyed(&after.status) {
+                // Clean ephemeral same-tx CREATE/CREATE2 + SELFDESTRUCT (pre-Cancun and Cancun+
+                // EIP-6780, pre-Amsterdam): the account did not exist before this tx and ends the
+                // tx completely wiped (`AccountStatus::Destroyed`, empty info, `!exists`,
+                // `!has_storage`, empty storage map). `get_state_transitions_tx` emits zero
+                // `AccountUpdate`s for such accounts (`!removed && !acc_info_updated &&
+                // !storage_updated && !removed_storage`), so recording a strict pre-state
+                // non-existence check with zero writes is consensus-equivalent. Note: EIP-8246
+                // (Amsterdam+) marks destroyed accounts `DestroyedModified` and preserves balance,
+                // so `after.status == AccountStatus::Destroyed` rejects it safely.
+                if *address != sender
+                    && !before.exists
+                    && before.info == ethrex_common::types::AccountInfo::default()
+                    && !before.has_storage
+                    && after.status == AccountStatus::Destroyed
+                    && after.is_empty()
+                    && !after.exists
+                    && !after.has_storage
+                    && after.storage.is_empty()
+                {
+                    clean_ephemeral_destroyed.insert(*address);
+                    continue;
+                }
                 return None;
             }
             let after = AccountSnapshot::of(after);
@@ -1621,10 +2061,25 @@ impl WarmedTx {
                 after,
             });
         }
+        // Force exact balance & nonce checks on every clean ephemeral destroyed address so
+        // `holds()` and `is_stale_with_log()` strictly require non-existence + zero pre-state.
+        for &addr in &clean_ephemeral_destroyed {
+            reads.balances.insert(addr);
+            reads.nonces.insert(addr);
+        }
         let mut slots = Vec::new();
         for (idx, (&(address, key), &before)) in reads.slots.iter().enumerate() {
             if idx & 63 == 0 && should_stop() {
                 return None;
+            }
+            if clean_ephemeral_destroyed.contains(&address) {
+                // An account that did not exist before this tx must have zero pre-tx storage;
+                // emit zero writes after `delete_self_destruct_accounts` wipes `after.storage`
+                // while keeping `(address, key) -> 0` in `slot_reads` as a read guard.
+                if !before.is_zero() {
+                    return None;
+                }
+                continue;
             }
             let after = *db.current_accounts_state.get(&address)?.storage.get(&key)?;
             if after != before {
@@ -1668,8 +2123,8 @@ impl WarmedTx {
             sender_nonce,
             account_reads,
             slot_reads,
-            accounts,
-            slots,
+            accounts: accounts.into(),
+            slots: slots.into(),
             codes,
             coinbase_credit,
             coinbase_touch,
@@ -1916,8 +2371,9 @@ impl WarmedTx {
         let mut bytes = std::mem::size_of::<Self>()
             + 64
             + self.account_reads.capacity() * std::mem::size_of::<AccountReadCheck>()
-            + self.accounts.capacity() * std::mem::size_of::<AccountWrite>()
-            + self.slots.capacity() * std::mem::size_of::<SlotWrite>()
+            + self.accounts.len() * std::mem::size_of::<AccountWrite>()
+            + self.slots.len() * std::mem::size_of::<SlotWrite>()
+            + 32
             + self.cold_checked_addresses.capacity() * std::mem::size_of::<Address>()
             + self.slot_reads.capacity() * std::mem::size_of::<(Address, Vec<(H256, U256)>)>()
             + self.codes.capacity() * std::mem::size_of::<Code>()
@@ -2257,11 +2713,11 @@ impl WarmedTx {
     ) -> Result<(ExecutionReport, Option<Bloom>), EvmError> {
         #[cfg(feature = "rayon")]
         let mut overlay_state = overlay;
-        for write in self.accounts {
+        for write in self.accounts.iter() {
             let address = write.address;
             let before = write.before_balance;
             let before_nonce = write.before_nonce;
-            let after = write.after;
+            let after = &write.after;
             let account = db.get_account_mut(address)?;
             // The transaction's change to the balance, on top of the balance execution has.
             let balance = if after.info.balance >= before {
@@ -2478,10 +2934,17 @@ struct OverlayLog {
     /// Commit IDs at which each address's storage was cleared by destruction, kept in
     /// ascending order so point-in-time snapshots always see the latest clear `<= snap_id`.
     cleared_storage: SeededHashMap<Address, Vec<usize>>,
+    /// Latest commit ID at which any storage slot of `Address` was modified in `slots`, used for
+    /// O(1) target-contract conflict checks before granting extended in-flight waits.
+    contract_last_slot_cid: SeededHashMap<Address, usize>,
 }
 
 #[cfg(feature = "rayon")]
 impl OverlayLog {
+    #[inline]
+    fn latest_contract_slot_cid(&self, address: Address) -> Option<usize> {
+        self.contract_last_slot_cid.get(&address).copied()
+    }
     #[inline]
     fn latest_account(&self, address: Address, max_cid: usize) -> Option<OverlayAccount> {
         let history = self.accounts.get(&address)?;
@@ -2521,6 +2984,9 @@ impl OverlayLog {
 struct CommittedOverlay {
     log: std::sync::RwLock<OverlayLog>,
     commit_id: AtomicUsize,
+    /// Exclusive transaction index (`tx_idx + 1`) through which all canonical writes have been
+    /// flushed out of Core 0's deferred overlay buffers into `log`.
+    published_through_tx: AtomicUsize,
     has_codes: AtomicBool,
     has_clears: AtomicBool,
     waiters: AtomicUsize,
@@ -2535,6 +3001,7 @@ impl Default for CommittedOverlay {
         Self {
             log: std::sync::RwLock::new(OverlayLog::default()),
             commit_id: AtomicUsize::new(0),
+            published_through_tx: AtomicUsize::new(0),
             has_codes: AtomicBool::new(false),
             has_clears: AtomicBool::new(false),
             waiters: AtomicUsize::new(0),
@@ -2607,6 +3074,7 @@ impl CommittedOverlay {
             }
         }
         for (key, val) in slots {
+            log.contract_last_slot_cid.insert(key.0, cid);
             let entry = log.slots.entry(key).or_default();
             if let Some(last) = entry.last_mut()
                 && last.0 == cid
@@ -4718,7 +5186,16 @@ struct WarmedSlot {
     tx: Option<WarmedTx>,
     in_flight: bool,
     in_flight_started: Option<std::time::Instant>,
+    /// Overlay commit ID against which the current in-flight worker started (`0` = parent store,
+    /// `usize::MAX` = multi-tx same-sender chain running on a local `GeneralizedDatabase`).
     #[cfg(feature = "rayon")]
+    in_flight_base_cid: usize,
+    /// Sender nonce observed by the in-flight worker before executing this tx, when known in O(1).
+    #[cfg(feature = "rayon")]
+    in_flight_sender_nonce: Option<u64>,
+    /// Set when the in-flight run has been invalidated or revoked so Core 0 wakes immediately
+    /// instead of waiting out its timeout.
+    in_flight_invalidated: bool,
     generation: u32,
     #[cfg(feature = "rayon")]
     checked_cid: usize,
@@ -4745,8 +5222,31 @@ struct WarmedSlotEntry {
     /// its sender (see [`WarmedTxs::read_ahead_chain`]), so no other read-ahead does so again.
     #[cfg(feature = "rayon")]
     chain_claimed: AtomicBool,
+    /// Generation-tagged microsecond timestamp packed as `(generation << 32) | ts_us_u32`
+    /// (`0` = no progress reported yet). Tagging with `slot.generation` prevents a revoked worker
+    /// from ever reporting progress for a replacement claim on the same slot.
+    in_flight_last_progress_us: AtomicU64,
     #[cfg(test)]
     waiters: AtomicUsize,
+}
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn pack_progress_sample(generation: u32, ts_us: u64) -> u64 {
+    let ts_u32 = u32::try_from(ts_us).unwrap_or(u32::MAX).max(1);
+    (u64::from(generation) << 32) | u64::from(ts_u32)
+}
+
+#[inline]
+fn unpack_progress_sample(packed: u64, expected_generation: u32) -> u64 {
+    if packed == 0 {
+        return 0;
+    }
+    let gen_u32 = u32::try_from(packed >> 32).unwrap_or(0);
+    if gen_u32 != expected_generation {
+        return 0;
+    }
+    packed & u64::from(u32::MAX)
 }
 
 /// Panic-safe generation-guarded lease that marks a transaction slot `in_flight` while a warmer
@@ -4763,6 +5263,44 @@ struct InFlightGuard<'a> {
 
 #[cfg(feature = "rayon")]
 impl<'a> InFlightGuard<'a> {
+    /// Records active EVM execution progress for the slot owned by this guard (sampled every 64
+    /// jump checks so hot-path overhead stays negligible, and tagged with `self.generation` so a
+    /// revoked worker can never report progress for a replacement claim).
+    #[inline]
+    fn sample_progress(&self) {
+        thread_local! {
+            static SAMPLE_CTR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let n = SAMPLE_CTR.with(|c| {
+            let next = c.get().wrapping_add(1);
+            c.set(next);
+            next
+        });
+        if (n & 63) == 0
+            && let Some(entry) = self.results.slots.get(self.position)
+        {
+            let new_packed =
+                pack_progress_sample(self.generation, self.results.progress_timestamp_us());
+            let new_ts = new_packed & 0xffff_ffff;
+            let expected_gen = u64::from(self.generation);
+            let mut cur = entry.in_flight_last_progress_us.load(Ordering::Relaxed);
+            // CAS-guarded by both `self.generation` and monotonic timestamp advance so neither a
+            // revoked worker nor a delayed parallel EIP-7702 recovery worker can move progress
+            // backward or overwrite a replacement claim's timestamp.
+            while (cur >> 32) == expected_gen && (cur & 0xffff_ffff) < new_ts {
+                match entry.in_flight_last_progress_us.compare_exchange_weak(
+                    cur,
+                    new_packed,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
     fn finish(self, warmed: Option<WarmedTx>) {
         self.finish_if_not_aborted(warmed, None);
     }
@@ -4775,10 +5313,18 @@ impl<'a> InFlightGuard<'a> {
         if let Some(entry) = self.results.slots.get(self.position) {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.generation != self.generation {
+                #[cfg(test)]
+                self.results
+                    .test_stale_prelaunch_rejected
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
             slot.in_flight = false;
             slot.in_flight_started = None;
+            slot.in_flight_base_cid = 0;
+            slot.in_flight_sender_nonce = None;
+            slot.in_flight_invalidated = false;
+            entry.in_flight_last_progress_us.store(0, Ordering::Relaxed);
             entry.in_flight.store(false, Ordering::Release);
             let aborted = abort.is_some_and(|flag| flag.load(Ordering::Acquire));
             if !aborted && let Some(warmed) = warmed {
@@ -4803,19 +5349,33 @@ impl Drop for InFlightGuard<'_> {
             if slot.generation == self.generation {
                 slot.in_flight = false;
                 slot.in_flight_started = None;
+                slot.in_flight_base_cid = 0;
+                slot.in_flight_sender_nonce = None;
+                slot.in_flight_invalidated = false;
+                entry.in_flight_last_progress_us.store(0, Ordering::Relaxed);
                 entry.in_flight.store(false, Ordering::Release);
                 let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
                     && slot.rewarm_count < MAX_CONFLICT_REWARMS;
                 entry.ready_for_wave2.store(ready, Ordering::Release);
                 entry.cvar.notify_all();
+            } else {
+                #[cfg(test)]
+                self.results
+                    .test_stale_prelaunch_rejected
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 }
 
+#[cfg(feature = "rayon")]
+type UnhintedSeededView = (Arc<[AccountWrite]>, Arc<[SlotWrite]>, U256);
+
 /// One slot per transaction of a block, filled by the warmer and taken by execution.
 pub struct WarmedTxs {
     slots: Box<[WarmedSlotEntry]>,
+    /// Monotonic epoch used to encode lock-free microsecond progress timestamps on each slot.
+    created_at: std::time::Instant,
     /// How many of the block's transactions execution has finished.
     executed: AtomicUsize,
     /// Live committed intra-block state published by execution so idle warmer cores can
@@ -4834,8 +5394,38 @@ pub struct WarmedTxs {
     /// transition only after both warming and execution have completed.
     #[cfg(feature = "rayon")]
     pending_sampler: std::sync::Mutex<Option<BlockReadSampler<'static>>>,
-    /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend in [`Self::take_or_wait`].
+    /// Immutable write views for seeded captures whose optional idle [`PrewarmDirtyKeys`] hint
+    /// was omitted or stripped under `PrewarmedTxMap`'s 2 MiB hint cap. Recorded with zero data
+    /// copying during payload seeding (`Arc::clone` only) and scanned lock-free on the background
+    /// warmer thread inside [`Self::collect_seeded_unwarmed_trie_keys`] under the single shared
+    /// trie-prefetch budget so Core 0's `try_lock` never contends with trie prefetch.
+    #[cfg(feature = "rayon")]
+    unhinted_seeded_views: std::sync::Mutex<Vec<UnhintedSeededView>>,
+    #[cfg(feature = "rayon")]
+    has_unhinted_seeded: AtomicBool,
+    /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend in [`Self::take_or_wait`]
+    /// on standard (`< 3 Mgas` or freshly-started) transactions.
     wait_budget_ns_left: AtomicU64,
+    /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend waiting for heavy
+    /// (`>= 3 Mgas`) in-flight workers that already have a `>= 3 ms` head-start.
+    heavy_wait_budget_ns_left: AtomicU64,
+    /// Test-only override for `HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET` (ms; `0` uses the production cap)
+    /// so condvar wakeup and mid-wait stall tests can use generous deadlines immune to scheduler
+    /// jitter.
+    #[cfg(test)]
+    test_heavy_wait_cap_ms: AtomicU64,
+    #[cfg(test)]
+    test_prelaunch_limit_override: AtomicUsize,
+    #[cfg(test)]
+    test_prelaunch_launched: AtomicUsize,
+    #[cfg(test)]
+    test_prelaunch_cont_or_handoff: AtomicUsize,
+    #[cfg(test)]
+    test_prelaunch_revoked: AtomicUsize,
+    #[cfg(test)]
+    test_hold_prelaunch_pos: AtomicUsize,
+    #[cfg(test)]
+    test_stale_prelaunch_rejected: AtomicUsize,
 }
 
 impl WarmedTxs {
@@ -4846,11 +5436,16 @@ impl WarmedTxs {
             slots: (0..transactions)
                 .map(|_| WarmedSlotEntry::default())
                 .collect(),
+            created_at: std::time::Instant::now(),
             executed: AtomicUsize::new(0),
             #[cfg(feature = "rayon")]
             read_ahead: Arc::new(ReadAhead::new(overlay.clone())),
             #[cfg(feature = "rayon")]
             pending_sampler: std::sync::Mutex::new(None),
+            #[cfg(feature = "rayon")]
+            unhinted_seeded_views: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "rayon")]
+            has_unhinted_seeded: AtomicBool::new(false),
             #[cfg(feature = "rayon")]
             overlay,
             #[cfg(feature = "rayon")]
@@ -4858,6 +5453,23 @@ impl WarmedTxs {
             wait_budget_ns_left: AtomicU64::new(
                 u64::try_from(BLOCK_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
             ),
+            heavy_wait_budget_ns_left: AtomicU64::new(
+                u64::try_from(BLOCK_HEAVY_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
+            ),
+            #[cfg(test)]
+            test_heavy_wait_cap_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            test_prelaunch_limit_override: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_prelaunch_launched: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_prelaunch_cont_or_handoff: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_prelaunch_revoked: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_hold_prelaunch_pos: AtomicUsize::new(usize::MAX),
+            #[cfg(test)]
+            test_stale_prelaunch_rejected: AtomicUsize::new(0),
         }
     }
 
@@ -4970,13 +5582,15 @@ impl WarmedTxs {
                         ))?
                         .checked_add(alloc_size_bound(
                             tx.accounts
-                                .capacity()
-                                .saturating_mul(core::mem::size_of::<AccountWrite>()),
+                                .len()
+                                .saturating_mul(core::mem::size_of::<AccountWrite>())
+                                .saturating_add(2 * core::mem::size_of::<usize>()),
                         ))?
                         .checked_add(alloc_size_bound(
                             tx.slots
-                                .capacity()
-                                .saturating_mul(core::mem::size_of::<SlotWrite>()),
+                                .len()
+                                .saturating_mul(core::mem::size_of::<SlotWrite>())
+                                .saturating_add(2 * core::mem::size_of::<usize>()),
                         ))?
                         .checked_add(alloc_size_bound(
                             tx.codes
@@ -5152,7 +5766,7 @@ impl WarmedTxs {
         prewarmed: &PrewarmedTxMap,
         crypto: &dyn Crypto,
     ) -> usize {
-        self.seed_from_prewarmed_with_trie_hints(txs, header, chain_config, prewarmed, crypto)
+        self.seed_from_prewarmed_inner(txs, header, chain_config, prewarmed, crypto, false)
             .0
     }
 
@@ -5167,6 +5781,21 @@ impl WarmedTxs {
         chain_config: &ethrex_common::types::ChainConfig,
         prewarmed: &PrewarmedTxMap,
         crypto: &dyn Crypto,
+    ) -> (usize, Vec<Arc<PrewarmDirtyKeys>>) {
+        let track_unhinted =
+            prewarmed.hints_enabled.load(Ordering::Relaxed) && should_speculative_trie_prefetch();
+        self.seed_from_prewarmed_inner(txs, header, chain_config, prewarmed, crypto, track_unhinted)
+    }
+
+    #[cfg(feature = "rayon")]
+    fn seed_from_prewarmed_inner(
+        &self,
+        txs: &[Transaction],
+        header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+        prewarmed: &PrewarmedTxMap,
+        crypto: &dyn Crypto,
+        track_unhinted: bool,
     ) -> (usize, Vec<Arc<PrewarmDirtyKeys>>) {
         if !crypto.is_native_crypto() || txs.is_empty() || prewarmed.is_empty() {
             return (0, Vec::new());
@@ -5196,22 +5825,29 @@ impl WarmedTxs {
             }
             for (offset, tx_hash) in chunk.iter().enumerate() {
                 let pos = base + offset;
-                if let Some((warmed, dirty, bytes)) = inner.map.remove(tx_hash) {
-                    inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
-                    matched.push((pos, &txs[pos], warmed, dirty));
+                if let Some(entry) = inner.map.remove(tx_hash) {
+                    inner.tx_bytes = inner.tx_bytes.saturating_sub(entry.tx_bytes);
+                    inner.dirty_bytes = inner.dirty_bytes.saturating_sub(entry.dirty_bytes);
+                    matched.push((pos, &txs[pos], *entry.warmed, entry.dirty));
                     if inner.map.is_empty() {
+                        inner.map.shrink_to_fit();
                         break;
                     }
                 }
             }
+            inner.compact_dirty_order();
+            prewarmed.sync_approx(&inner);
             if inner.map.is_empty() {
                 break;
             }
         }
         // Install matched captures and probe `GLOBAL_SIGNER_CACHE` strictly outside
-        // `prewarmed.inner`.
+        // `prewarmed.inner`. Never rebuild missing `PrewarmDirtyKeys` synchronously on the
+        // `engine_newPayload` path: only record unhinted views when speculative trie prefetch is
+        // enabled, so warm `< 24`-CPU hosts never retain extra `Arc` clones past consumption.
         let mut seeded = 0usize;
         let mut hints = Vec::with_capacity(matched.len());
+        let mut unhinted_views = Vec::new();
         for (pos, tx, warmed, dirty) in matched {
             if tx.cached_sender().is_none() {
                 tx.seed_sender_from_global_cache_verified(crypto);
@@ -5221,20 +5857,65 @@ impl WarmedTxs {
             {
                 let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
                 if slot.tx.is_none() && !slot.in_flight {
+                    let unhinted_view = if dirty.is_none() && track_unhinted {
+                        Some((
+                            Arc::clone(&warmed.accounts),
+                            Arc::clone(&warmed.slots),
+                            warmed.coinbase_credit,
+                        ))
+                    } else {
+                        None
+                    };
                     slot.tx = Some(warmed);
                     entry.ready_for_wave2.store(true, Ordering::Release);
                     seeded += 1;
-                    if let Some(dirty) = dirty {
-                        hints.push(dirty);
+                    if let Some(hint) = dirty {
+                        hints.push(hint);
+                    } else if let Some(view) = unhinted_view {
+                        unhinted_views.push(view);
                     }
                 }
             }
         }
+        if !unhinted_views.is_empty() {
+            let mut dst = self
+                .unhinted_seeded_views
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            dst.extend(unhinted_views);
+            self.has_unhinted_seeded.store(true, Ordering::Release);
+        }
         (seeded, hints)
     }
 
+    /// Returns `true` when there are pre-built seeded trie hints or unhinted seeded captures
+    /// awaiting lazy in-block trie-prefetch fallback on the background warmer thread.
+    #[cfg(feature = "rayon")]
+    pub fn has_seeded_trie_work(&self, hints: &[Arc<PrewarmDirtyKeys>]) -> bool {
+        !hints.is_empty() || self.has_unhinted_seeded.load(Ordering::Acquire)
+    }
+
+    /// Releases any retained unhinted seeded capture views immediately when the warmer skips
+    /// speculative trie prefetch so those `Arc` write arrays are never held for the rest of the
+    /// block after Core 0 consumes the captures.
+    #[cfg(feature = "rayon")]
+    pub fn clear_seeded_unwarmed_trie_views(&self) {
+        if !self.has_unhinted_seeded.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let dropped = {
+            let mut guard = self
+                .unhinted_seeded_views
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        drop(dropped);
+    }
+
     /// Collects bounded unwarmed dirty trie keys from immutable seeded [`PrewarmDirtyKeys`]
-    /// handles on the warmer thread (off the `engine_newPayload` startup critical path and with
+    /// handles — plus any hintless seeded capture views recorded in `unhinted_seeded_views` — on
+    /// the background warmer thread (off the `engine_newPayload` startup critical path and with
     /// ZERO lock acquisitions on `PrewarmedTxMap` or `entry.slot`, so Core 0's `try_lock` never
     /// sees contention), honoring `sink.remaining_budget()`, `MAX_SPECULATIVE_WRITE_VISITS`, and
     /// `should_stop`. Keeps early replayed captures eligible since the streaming merkleizer still
@@ -5248,7 +5929,11 @@ impl WarmedTxs {
         should_stop: &(dyn Fn() -> bool + Sync),
     ) -> (Vec<(Address, H256)>, Vec<Address>) {
         let (init_slots, init_accounts) = sink.remaining_budget();
-        if hints.is_empty() || (init_slots == 0 && init_accounts == 0) || should_stop() {
+        if !self.has_seeded_trie_work(hints)
+            || (init_slots == 0 && init_accounts == 0)
+            || should_stop()
+        {
+            self.clear_seeded_unwarmed_trie_views();
             return (Vec::new(), Vec::new());
         }
         let mut slots_out: SeededHashSet<(Address, H256)> = SeededHashSet::default();
@@ -5277,6 +5962,82 @@ impl WarmedTxs {
                     &mut visited,
                     should_stop,
                 );
+            }
+        }
+        if self.has_unhinted_seeded.swap(false, Ordering::AcqRel) {
+            let views = {
+                let mut guard = self
+                    .unhinted_seeded_views
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            for (accounts, slots, coinbase_credit) in views {
+                if should_stop() || visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                    break;
+                }
+                let (rem_s, rem_a) = sink.remaining_budget();
+                if slots_out.len() >= rem_s && accounts_out.len() >= rem_a {
+                    break;
+                }
+                if !coinbase_credit.is_zero() && accounts_out.len() < rem_a {
+                    accounts_out.insert(coinbase);
+                }
+                for acct in accounts.iter() {
+                    if visited >= MAX_SPECULATIVE_WRITE_VISITS
+                        || (visited & 63 == 0 && should_stop())
+                    {
+                        break;
+                    }
+                    visited += 1;
+                    let (_, cur_rem_a) = sink.remaining_budget();
+                    if accounts_out.len() >= cur_rem_a {
+                        break;
+                    }
+                    accounts_out.insert(acct.address);
+                }
+                let mut prev_slot_addr: Option<Address> = None;
+                let mut idx = 0usize;
+                let mut step = 0usize;
+                let (mut max_slots, mut max_accounts) = sink.remaining_budget();
+                while idx < slots.len() {
+                    if step & 63 == 0 {
+                        if should_stop() || visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                            break;
+                        }
+                        let (rs, ra) = sink.remaining_budget();
+                        max_slots = max_slots.min(rs);
+                        max_accounts = max_accounts.min(ra);
+                    }
+                    if (slots_out.len() >= max_slots && accounts_out.len() >= max_accounts)
+                        || visited >= MAX_SPECULATIVE_WRITE_VISITS
+                    {
+                        break;
+                    }
+                    let s = &slots[idx];
+                    visited += 1;
+                    step += 1;
+                    if prev_slot_addr != Some(s.address) {
+                        prev_slot_addr = Some(s.address);
+                        // Storage-only writes still update the contract's storage root in the
+                        // account trie, so include `s.address` under the account budget too.
+                        if accounts_out.len() < max_accounts {
+                            accounts_out.insert(s.address);
+                        }
+                    }
+                    if slots_out.len() < max_slots {
+                        slots_out.insert((s.address, s.key));
+                        idx += 1;
+                    } else {
+                        // Slot cap reached: skip the rest of this contract's sorted slots in
+                        // O(log N) so a wide storage writer cannot burn the visit budget while
+                        // account capacity remains.
+                        let addr = s.address;
+                        let rest = &slots[idx..];
+                        let skip = rest.partition_point(|slot| slot.address == addr);
+                        idx += skip.max(1);
+                    }
+                }
             }
         }
         (
@@ -5389,6 +6150,14 @@ impl WarmedTxs {
         discovered
     }
 
+    #[cfg(all(test, feature = "rayon"))]
+    fn has_capture(&self, position: usize) -> bool {
+        self.slots.get(position).is_some_and(|entry| {
+            let slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.tx.is_some()
+        })
+    }
+
     #[cfg(feature = "rayon")]
     fn mark_needs_overlay_warm(&self, position: usize) {
         if let Some(entry) = self.slots.get(position) {
@@ -5407,24 +6176,85 @@ impl WarmedTxs {
             .is_some_and(|entry| entry.in_flight.load(Ordering::Acquire))
     }
 
-    #[cfg(feature = "rayon")]
+    #[cfg(all(test, feature = "rayon"))]
     fn try_begin_in_flight(&self, position: usize) -> Option<InFlightGuard<'_>> {
+        self.try_begin_in_flight_with_meta(position, 0, None, None)
+    }
+
+    #[cfg(feature = "rayon")]
+    fn try_begin_in_flight_with_meta(
+        &self,
+        position: usize,
+        base_cid: usize,
+        sender_nonce: Option<u64>,
+        abort_flag: Option<&AtomicBool>,
+    ) -> Option<InFlightGuard<'_>> {
         let entry = self.slots.get(position)?;
         let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.in_flight || slot.tx.is_some() {
+        if slot.in_flight
+            || slot.tx.is_some()
+            || abort_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             return None;
         }
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
         slot.in_flight_started = Some(std::time::Instant::now());
+        slot.in_flight_base_cid = base_cid;
+        slot.in_flight_sender_nonce = sender_nonce;
+        slot.in_flight_invalidated = false;
+        entry
+            .in_flight_last_progress_us
+            .store(u64::from(slot.generation) << 32, Ordering::Release);
         entry.in_flight.store(true, Ordering::Release);
         entry.ready_for_wave2.store(false, Ordering::Release);
+        #[cfg(test)]
+        if self.test_hold_prelaunch_pos.load(Ordering::Relaxed) == position {
+            entry.cvar.notify_all();
+        }
         Some(InFlightGuard {
             results: self,
             position,
             generation: slot.generation,
             completed: false,
         })
+    }
+
+    #[inline]
+    fn progress_timestamp_us(&self) -> u64 {
+        u64::try_from(self.created_at.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
+    /// Revokes any current in-flight worker on `position`, releasing slot ownership immediately
+    /// via a generation bump so Wave 1 can claim the slot and publish the correct nonce chain
+    /// while the revoked worker's stale-generation `InFlightGuard` becomes a no-op, and wakes
+    /// Core 0 immediately if it is parked waiting on that slot. Returns `true` iff an active
+    /// in-flight claim was revoked.
+    #[cfg(feature = "rayon")]
+    fn invalidate_in_flight(&self, position: usize) -> bool {
+        if let Some(entry) = self.slots.get(position) {
+            let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.in_flight {
+                slot.generation = slot.generation.wrapping_add(1);
+                slot.in_flight = false;
+                slot.in_flight_started = None;
+                slot.in_flight_base_cid = 0;
+                slot.in_flight_sender_nonce = None;
+                slot.in_flight_invalidated = true;
+                entry
+                    .in_flight_last_progress_us
+                    .store(u64::from(slot.generation) << 32, Ordering::Release);
+                entry.in_flight.store(false, Ordering::Release);
+                let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
+                    && slot.rewarm_count < MAX_CONFLICT_REWARMS;
+                entry.ready_for_wave2.store(ready, Ordering::Release);
+                entry.cvar.notify_all();
+                return true;
+            }
+        }
+        false
     }
 
     /// Atomically checks whether `slots[position]` holds a `WarmedTx` that is stale relative to
@@ -5482,6 +6312,12 @@ impl WarmedTxs {
             slot.generation = slot.generation.wrapping_add(1);
             slot.in_flight = true;
             slot.in_flight_started = Some(std::time::Instant::now());
+            slot.in_flight_base_cid = cid;
+            slot.in_flight_sender_nonce = known_nonce.or(Some(tx_nonce));
+            slot.in_flight_invalidated = false;
+            entry
+                .in_flight_last_progress_us
+                .store(u64::from(slot.generation) << 32, Ordering::Release);
             entry.in_flight.store(true, Ordering::Release);
             slot.rewarm_count = slot.rewarm_count.saturating_add(1);
             entry.ready_for_wave2.store(false, Ordering::Release);
@@ -5505,6 +6341,12 @@ impl WarmedTxs {
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
         slot.in_flight_started = Some(std::time::Instant::now());
+        slot.in_flight_base_cid = cid;
+        slot.in_flight_sender_nonce = known_nonce.or(Some(tx_nonce));
+        slot.in_flight_invalidated = false;
+        entry
+            .in_flight_last_progress_us
+            .store(u64::from(slot.generation) << 32, Ordering::Release);
         entry.in_flight.store(true, Ordering::Release);
         slot.rewarm_count = slot.rewarm_count.saturating_add(1);
         entry.ready_for_wave2.store(false, Ordering::Release);
@@ -5566,31 +6408,212 @@ impl WarmedTxs {
         taken
     }
 
-    /// Computes the gas-proportional per-transaction wait timeout for `tx_gas_limit` under the
-    /// remaining block-wide wait budget, returning `None` when Core 0 should not park waiting.
-    fn wait_timeout_for(&self, tx_gas_limit: u64) -> Option<std::time::Duration> {
-        if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS {
+    /// Computes the progress-aware wait timeout `(timeout, uses_heavy_budget)` for an in-flight
+    /// worker that has already been executing for `elapsed`.
+    ///
+    /// - Heavy transactions (`>= 3 Mgas`) whose worker already has a substantial head-start
+    ///   (`>= 3 ms`), has reported active EVM execution progress (`has_progress`), and has no
+    ///   post-snapshot storage write on its target contract (`!target_slot_conflict`) scale
+    ///   conservatively with worker progress (`elapsed / 2`, capped by `min(gas/4000 µs, 2 ms)`)
+    ///   under the dedicated heavy block budget (`3 ms`) so Core 0 catches nearly-finished heavy
+    ///   workers without idling longer than executing the tx directly on TCO Core 0.
+    /// - Standard (`1.5M..3M` gas), freshly-started (`< 3 ms`), stalled (`!has_progress`), or
+    ///   target-conflicted transactions remain capped at the 1 ms per-tx / 1 ms per-block budget
+    ///   so normal or conflicting blocks never stall.
+    fn wait_budget_for_elapsed(
+        &self,
+        tx_gas_limit: u64,
+        elapsed: std::time::Duration,
+        has_progress: bool,
+        target_slot_conflict: bool,
+    ) -> Option<(std::time::Duration, bool)> {
+        if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS || elapsed < IN_FLIGHT_MIN_ELAPSED {
             return None;
+        }
+        if tx_gas_limit >= HEAVY_IN_FLIGHT_WAIT_MIN_GAS
+            && elapsed >= HEAVY_IN_FLIGHT_MIN_ELAPSED
+            && has_progress
+            && !target_slot_conflict
+        {
+            let heavy_ns = self.heavy_wait_budget_ns_left.load(Ordering::Relaxed);
+            if heavy_ns > 0 {
+                #[cfg(test)]
+                let max_heavy_cap = {
+                    let override_ms = self.test_heavy_wait_cap_ms.load(Ordering::Relaxed);
+                    if override_ms > 0 {
+                        std::time::Duration::from_millis(override_ms)
+                    } else {
+                        HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET
+                    }
+                };
+                #[cfg(not(test))]
+                let max_heavy_cap = HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET;
+                let gas_cap =
+                    std::time::Duration::from_micros(tx_gas_limit / 4_000).min(max_heavy_cap);
+                let heavy_progress_cap = elapsed / 2;
+                let timeout = gas_cap
+                    .min(heavy_progress_cap)
+                    .min(std::time::Duration::from_nanos(heavy_ns));
+                if !timeout.is_zero() {
+                    return Some((timeout, true));
+                }
+            }
         }
         let budget_ns = self.wait_budget_ns_left.load(Ordering::Relaxed);
         if budget_ns == 0 {
             return None;
         }
-        // At the admission threshold this allows 750 µs. All eligible transactions
-        // share the remaining block budget, including those whose result fails validation.
+        let progress_cap = elapsed
+            .saturating_mul(2)
+            .saturating_add(std::time::Duration::from_micros(500));
         let gas_cap =
             std::time::Duration::from_micros(tx_gas_limit / 2_000).min(IN_FLIGHT_WAIT_MAX_BUDGET);
-        Some(gas_cap.min(std::time::Duration::from_nanos(budget_ns)))
+        let timeout = gas_cap
+            .min(progress_cap)
+            .min(std::time::Duration::from_nanos(budget_ns));
+        (!timeout.is_zero()).then_some((timeout, false))
     }
 
-    /// Takes the warmed transaction at `position`, waiting up to the gas-proportional budget
-    /// (bounded by worker progress and the block-wide [`BLOCK_IN_FLIGHT_WAIT_BUDGET`]) when a
-    /// warmer worker is already well into executing a heavy transaction.
-    fn take_or_wait(&self, position: usize, tx_gas_limit: u64) -> Option<WarmedTx> {
-        let Some(timeout) = self.wait_timeout_for(tx_gas_limit) else {
-            return self.take_now(position);
+    /// Cheap O(1) conflict heuristic: returns `true` if the worker's overlay revision is unknown
+    /// (`usize::MAX`, e.g. continuation tx) while earlier transactions have committed, or if an
+    /// earlier transaction committed after `in_flight_base_cid` wrote any storage slot on `tx_to`,
+    /// keeping Core 0 on the short 1 ms budget instead of risking a wasted extended wait.
+    #[cfg(feature = "rayon")]
+    fn has_overlay_target_slot_conflict(&self, slot: &WarmedSlot, tx_to: Option<Address>) -> bool {
+        let cur_cid = self.overlay.commit_id.load(Ordering::Acquire);
+        if slot.in_flight_base_cid == usize::MAX {
+            return cur_cid > 0;
+        }
+        let Some(target) = tx_to else {
+            return false;
         };
-        self.take_or_wait_inner(position, timeout, true)
+        if cur_cid <= slot.in_flight_base_cid {
+            return false;
+        }
+        let Ok(log) = self.overlay.log.try_read() else {
+            return true;
+        };
+        log.latest_contract_slot_cid(target)
+            .is_some_and(|slot_cid| slot_cid > slot.in_flight_base_cid)
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    fn has_overlay_target_slot_conflict(
+        &self,
+        _slot: &WarmedSlot,
+        _tx_to: Option<Address>,
+    ) -> bool {
+        false
+    }
+
+    /// Checks in O(1) (without blocking on overlay writes or hitting disk) whether an in-flight
+    /// worker on `slot` is already known to be invalidated by earlier canonical transactions in
+    /// `db` or `overlay`.
+    fn is_in_flight_stale_for(
+        &self,
+        slot: &WarmedSlot,
+        tx_sender: Address,
+        tx_nonce: u64,
+        tx_to: Option<Address>,
+        db: &GeneralizedDatabase,
+    ) -> bool {
+        if slot.in_flight_invalidated {
+            return true;
+        }
+        let is_destroyed = |status: &AccountStatus| {
+            matches!(
+                status,
+                AccountStatus::Destroyed | AccountStatus::DestroyedModified
+            )
+        };
+        if let Some(acct) = db
+            .current_accounts_state
+            .get(&tx_sender)
+            .or_else(|| db.initial_accounts_state.get(&tx_sender))
+            && (acct.info.nonce != tx_nonce || is_destroyed(&acct.status))
+        {
+            return true;
+        }
+        if let Some(target) = tx_to
+            && let Some(acct) = db
+                .current_accounts_state
+                .get(&target)
+                .or_else(|| db.initial_accounts_state.get(&target))
+            && is_destroyed(&acct.status)
+        {
+            return true;
+        }
+        #[cfg(feature = "rayon")]
+        {
+            if let Some(worker_nonce) = slot.in_flight_sender_nonce
+                && worker_nonce != tx_nonce
+            {
+                return true;
+            }
+            if slot.in_flight_base_cid != usize::MAX {
+                let cur_cid = self.overlay.commit_id.load(Ordering::Acquire);
+                if cur_cid > slot.in_flight_base_cid
+                    && let Ok(log) = self.overlay.log.try_read()
+                {
+                    if let Some(sender_acct) = log.latest_account(tx_sender, cur_cid)
+                        && (sender_acct.nonce != tx_nonce || sender_acct.destroyed)
+                    {
+                        return true;
+                    }
+                    if let Some(target) = tx_to
+                        && let Some(target_acct) = log.latest_account(target, cur_cid)
+                        && target_acct.destroyed
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Takes the warmed transaction at `position`, waiting up to the progress-aware budget when a
+    /// warmer worker is already well into executing a heavy transaction and has not been
+    /// invalidated by earlier transactions in `db` or `overlay`.
+    ///
+    /// `deferred_target_slot_conflict` is evaluated lazily only when an in-flight heavy worker
+    /// actually qualifies for the extended budget, avoiding scanning Core 0's deferred overlay
+    /// buffer on ordinary transactions.
+    #[allow(clippy::too_many_arguments)]
+    fn take_or_wait_for(
+        &self,
+        position: usize,
+        tx_gas_limit: u64,
+        tx_sender: Address,
+        tx_nonce: u64,
+        tx_to: Option<Address>,
+        db: &GeneralizedDatabase,
+        deferred_target_slot_conflict: &dyn Fn() -> bool,
+    ) -> Option<WarmedTx> {
+        if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS {
+            return self.take_now(position);
+        }
+        self.take_or_wait_inner(
+            position,
+            Some(tx_gas_limit),
+            None,
+            Some((
+                tx_sender,
+                tx_nonce,
+                tx_to,
+                db,
+                deferred_target_slot_conflict,
+            )),
+        )
+    }
+
+    /// Convenience wrapper for tests without canonical `db` context.
+    #[cfg(test)]
+    fn take_or_wait(&self, position: usize, tx_gas_limit: u64) -> Option<WarmedTx> {
+        if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS {
+            return self.take_now(position);
+        }
+        self.take_or_wait_inner(position, Some(tx_gas_limit), None, None)
     }
 
     #[cfg(test)]
@@ -5599,14 +6622,22 @@ impl WarmedTxs {
         position: usize,
         timeout: std::time::Duration,
     ) -> Option<WarmedTx> {
-        self.take_or_wait_inner(position, timeout, false)
+        self.take_or_wait_inner(position, None, Some(timeout), None)
     }
 
+    #[allow(clippy::type_complexity)]
     fn take_or_wait_inner(
         &self,
         position: usize,
-        timeout: std::time::Duration,
-        respect_progress: bool,
+        tx_gas_limit: Option<u64>,
+        fixed_timeout: Option<std::time::Duration>,
+        validity_ctx: Option<(
+            Address,
+            u64,
+            Option<Address>,
+            &GeneralizedDatabase,
+            &dyn Fn() -> bool,
+        )>,
     ) -> Option<WarmedTx> {
         #[cfg(feature = "rayon")]
         if rayon::current_thread_index().is_some() {
@@ -5618,57 +6649,111 @@ impl WarmedTxs {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return None,
         };
+        let freshness_us =
+            u64::try_from(IN_FLIGHT_PROGRESS_FRESHNESS.as_micros()).unwrap_or(u64::MAX);
         let mut wait_start: Option<std::time::Instant> = None;
         let mut deadline: Option<std::time::Instant> = None;
+        let mut wait_generation: Option<u32> = None;
+        let mut used_heavy_budget = false;
         while slot.tx.is_none() && slot.in_flight {
+            if slot.in_flight_invalidated
+                || wait_generation.is_some_and(|gen_id| gen_id != slot.generation)
+            {
+                break;
+            }
+            if let Some((tx_sender, tx_nonce, tx_to, db, _)) = validity_ctx
+                && self.is_in_flight_stale_for(&slot, tx_sender, tx_nonce, tx_to, db)
+            {
+                break;
+            }
             let now = std::time::Instant::now();
-            let effective_timeout = if respect_progress {
-                match slot.in_flight_started {
-                    Some(started) => {
-                        let elapsed = now.saturating_duration_since(started);
-                        if elapsed < IN_FLIGHT_MIN_ELAPSED {
-                            break;
-                        }
-                        timeout.min(
-                            elapsed
-                                .saturating_mul(2)
-                                .saturating_add(std::time::Duration::from_micros(500)),
-                        )
+            let last_prog_us = unpack_progress_sample(
+                entry.in_flight_last_progress_us.load(Ordering::Relaxed),
+                slot.generation,
+            );
+            let prog_age_us = self.progress_timestamp_us().saturating_sub(last_prog_us);
+            let has_progress = last_prog_us > 0 && prog_age_us <= freshness_us;
+            let dl = match deadline {
+                Some(dl) => {
+                    // Re-check progress freshness on every wake so a heavy worker that stalls on a
+                    // cold read mid-wait releases Core 0 promptly instead of holding the full
+                    // 25 ms heavy deadline.
+                    if used_heavy_budget && !has_progress {
+                        break;
                     }
-                    None => timeout,
+                    dl
                 }
-            } else {
-                timeout
+                None => {
+                    let (effective_timeout, is_heavy) = if let Some(timeout) = fixed_timeout {
+                        (timeout, false)
+                    } else {
+                        let gas = tx_gas_limit.unwrap_or(0);
+                        let Some(started) = slot.in_flight_started else {
+                            break;
+                        };
+                        let elapsed = now.saturating_duration_since(started);
+                        let target_slot_conflict = gas >= HEAVY_IN_FLIGHT_WAIT_MIN_GAS
+                            && elapsed >= HEAVY_IN_FLIGHT_MIN_ELAPSED
+                            && has_progress
+                            && validity_ctx.is_some_and(|(_, _, tx_to, _, deferred_conflict)| {
+                                self.has_overlay_target_slot_conflict(&slot, tx_to)
+                                    || deferred_conflict()
+                            });
+                        let Some((timeout, is_heavy)) = self.wait_budget_for_elapsed(
+                            gas,
+                            elapsed,
+                            has_progress,
+                            target_slot_conflict,
+                        ) else {
+                            break;
+                        };
+                        (timeout, is_heavy)
+                    };
+                    used_heavy_budget = is_heavy;
+                    wait_start = Some(now);
+                    wait_generation = Some(slot.generation);
+                    let dl = now + effective_timeout;
+                    deadline = Some(dl);
+                    dl
+                }
             };
-            let _ = wait_start.get_or_insert(now);
-            let dl = *deadline.get_or_insert(now + effective_timeout);
             let Some(remaining) = dl.checked_duration_since(now) else {
                 break;
             };
             if remaining.is_zero() {
                 break;
             }
+            let wait_step = if used_heavy_budget {
+                let until_stale =
+                    std::time::Duration::from_micros(freshness_us.saturating_sub(prog_age_us) + 1);
+                remaining.min(until_stale)
+            } else {
+                remaining
+            };
             #[cfg(test)]
             entry.waiters.fetch_add(1, Ordering::Release);
             let (next, wait_res) = entry
                 .cvar
-                .wait_timeout(slot, remaining)
+                .wait_timeout(slot, wait_step)
                 .unwrap_or_else(PoisonError::into_inner);
             slot = next;
-            if wait_res.timed_out() {
+            if wait_res.timed_out() && !used_heavy_budget {
                 break;
             }
         }
         if let Some(started) = wait_start {
             let waited_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            // Deduct actual waited time from the block-wide wait budget (saturating at 0).
-            // `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
+            // Deduct actual waited time from the corresponding block-wide wait budget (saturating
+            // at 0). `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
+            let budget = if used_heavy_budget {
+                &self.heavy_wait_budget_ns_left
+            } else {
+                &self.wait_budget_ns_left
+            };
             #[allow(deprecated)]
-            let _ = self.wait_budget_ns_left.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |left| Some(left.saturating_sub(waited_ns)),
-            );
+            let _ = budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(waited_ns))
+            });
         }
         #[cfg(feature = "rayon")]
         entry.ready_for_wave2.store(false, Ordering::Release);
@@ -6229,26 +7314,402 @@ const WAVE2_LOOKAHEAD_WINDOW: usize = 128;
 #[cfg(feature = "rayon")]
 const TAIL_MONSTER_PRELAUNCH_MIN_GAS: u64 = 4_000_000;
 
-/// Upper bound on tail signature recoveries inspected while selecting a pre-launch monster so
+/// Upper bound on tail signature recoveries inspected while selecting pre-launch monsters so
 /// adversarial blocks full of high-gas head-sender transactions never stall tail recovery.
 #[cfg(feature = "rayon")]
-const MAX_TAIL_MONSTER_SCAN_RECOVERIES: usize = 8;
+const MAX_TAIL_MONSTER_SCAN_RECOVERIES: usize = 12;
 
-/// Selects the highest-gas-limit tail transaction with gas limit at least
-/// [`TAIL_MONSTER_PRELAUNCH_MIN_GAS`] (tie-broken by earliest position) whose recovered sender is
-/// not in `head_senders`. Inspects at most [`MAX_TAIL_MONSTER_SCAN_RECOVERIES`] candidates and
-/// respects `should_stop`. Transactions whose sender fails recovery are skipped here so the normal
-/// full-tail recovery path surfaces the exact consensus error.
+/// Maximum number of same-sender suffix transactions handed off to a pre-launched tail-monster
+/// worker (either queued while `Running` or spawned from `CompletedWithDb`) so a long non-split
+/// sender group stays on the ordinary grouped Wave-1 path instead of monopolizing a prelaunch lane.
 #[cfg(feature = "rayon")]
-fn select_tail_monster_prelaunch<'a>(
+const MAX_PRELAUNCH_CONT_TXS: usize = 3;
+
+/// Outcome of coordinating a multi-tx tail sender whose first tail tx is `mpos` with its
+/// pre-launched worker.
+#[cfg(feature = "rayon")]
+enum PrelaunchLeadDisposition<'a> {
+    /// Suffix was queued onto the still-running prelaunch worker; Wave 1 skips the group.
+    QueuedOnWorker,
+    /// Prelaunch finished `mpos` cleanly and handed off its warm DB for `suffix_unit`; Wave 1
+    /// skips the group.
+    DeferredContinuation(WarmUnit<'a>, Box<GeneralizedDatabase>),
+    /// Full group triggered the existing heavy-sender split policy; `mpos` stays with prelaunch
+    /// and Wave 1 receives split units for `unit.txs[1..]`.
+    SplitSuffix,
+    /// Group stays on the ordinary grouped Wave-1 capture path (`revoke_in_flight == true` iff
+    /// a still-running prelaunch worker was aborted and its in-flight slot must be invalidated).
+    KeepGroupedInWave1 { revoke_in_flight: bool },
+}
+
+/// Coordinates exclusive ownership of a multi-tx tail sender whose first tail tx is `mpos`,
+/// applying the exact same [`MAX_PRELAUNCH_CONT_TXS`] cap to both `Running` and `CompletedWithDb`
+/// states so thread completion order never changes whether a long non-split group uses Wave 1.
+#[cfg(feature = "rayon")]
+fn coordinate_prelaunch_lead_sender<'a>(
+    unit: &WarmUnit<'a>,
+    block_gas_limit: u64,
+    ctrl: &TailPrelaunchControl<'a>,
+) -> PrelaunchLeadDisposition<'a> {
+    let has_monster_tx = unit
+        .txs
+        .iter()
+        .any(|tx| tx.gas_limit() >= WARM_SPLIT_MONSTER_TX_GAS);
+    let triggers_split = unit.gas_limit() > block_gas_limit / 2 || has_monster_tx;
+    let fits_prelaunch_cont = !triggers_split && unit.txs.len() <= 1 + MAX_PRELAUNCH_CONT_TXS;
+    let mut state = ctrl.cont.lock().unwrap_or_else(PoisonError::into_inner);
+    if fits_prelaunch_cont {
+        match &mut *state {
+            PrelaunchContState::Running { queued, sealed } => {
+                *sealed = true;
+                queued.extend(
+                    unit.txs[1..]
+                        .iter()
+                        .copied()
+                        .zip(unit.positions[1..].iter().copied()),
+                );
+                PrelaunchLeadDisposition::QueuedOnWorker
+            }
+            PrelaunchContState::CompletedWithDb(_) => {
+                let prev = std::mem::replace(&mut *state, PrelaunchContState::Finished);
+                drop(state);
+                if let PrelaunchContState::CompletedWithDb(warm_db) = prev
+                    && unit.positions.len() > 1
+                {
+                    let suffix_unit = WarmUnit {
+                        sender: unit.sender,
+                        txs: unit.txs[1..].to_vec(),
+                        positions: unit.positions[1..].to_vec(),
+                        split: false,
+                        prior_head_sender: false,
+                    };
+                    PrelaunchLeadDisposition::DeferredContinuation(suffix_unit, warm_db)
+                } else {
+                    PrelaunchLeadDisposition::KeepGroupedInWave1 {
+                        revoke_in_flight: false,
+                    }
+                }
+            }
+            PrelaunchContState::Finished => PrelaunchLeadDisposition::KeepGroupedInWave1 {
+                revoke_in_flight: false,
+            },
+        }
+    } else if triggers_split {
+        match &mut *state {
+            PrelaunchContState::Running { sealed, .. } => *sealed = true,
+            PrelaunchContState::CompletedWithDb(_) => *state = PrelaunchContState::Finished,
+            PrelaunchContState::Finished => {}
+        }
+        PrelaunchLeadDisposition::SplitSuffix
+    } else {
+        let mut revoke_in_flight = false;
+        match &mut *state {
+            PrelaunchContState::Running { sealed, .. } => {
+                *sealed = true;
+                ctrl.abort.store(true, Ordering::Release);
+                revoke_in_flight = true;
+            }
+            PrelaunchContState::CompletedWithDb(_) => {
+                *state = PrelaunchContState::Finished;
+            }
+            PrelaunchContState::Finished => {}
+        }
+        PrelaunchLeadDisposition::KeepGroupedInWave1 { revoke_in_flight }
+    }
+}
+
+/// Hard ceiling on parallel tail-monster prelaunch workers alongside head warming.
+#[cfg(feature = "rayon")]
+const MAX_TAIL_MONSTER_PRELAUNCHES: usize = 2;
+
+/// Maximum number of top `>= 4 Mgas` distinct-sender tail units to pre-launch alongside head
+/// warming on a host with `fast_cpus` fast CPUs and `pool_threads` Rayon worker threads.
+#[cfg(feature = "rayon")]
+fn tail_monster_prelaunch_limit(fast_cpus: usize, pool_threads: usize) -> usize {
+    if pool_threads < 4 {
+        return 0;
+    }
+    (fast_cpus / 3)
+        .min(pool_threads / 3)
+        .clamp(1, MAX_TAIL_MONSTER_PRELAUNCHES)
+}
+
+/// Shared continuation state for a pre-launched tail-monster worker so a multi-tx monster sender's
+/// remaining tail transactions can run sequentially on the same warm `GeneralizedDatabase` in
+/// exact nonce order once full-tail sender recovery completes, without aborting or discarding
+/// finished work.
+#[cfg(feature = "rayon")]
+enum PrelaunchContState<'a> {
+    Running {
+        queued: Vec<(&'a Transaction, usize)>,
+        sealed: bool,
+    },
+    /// Worker completed `mpos` cleanly before tail sender recovery sealed this sender; holds the
+    /// warm post-`mpos` DB so `raw_tail_units` can immediately execute any same-sender suffix on
+    /// this exact state without stranding adjacent transactions behind Wave 2's exclusion window.
+    CompletedWithDb(Box<GeneralizedDatabase>),
+    Finished,
+}
+
+#[cfg(feature = "rayon")]
+struct TailPrelaunchControl<'a> {
+    abort: Arc<AtomicBool>,
+    cont: Mutex<PrelaunchContState<'a>>,
+}
+
+/// Thin `Database` wrapper for pre-launched tail-monster workers that aborts reads immediately
+/// once `abort` is set (even inside straight-line bytecode between EVM jump checkpoints) so a
+/// revoked prelaunch worker never keeps reading storage alongside Wave 1.
+#[cfg(feature = "rayon")]
+struct AbortableStore {
+    inner: Arc<dyn Database>,
+    abort: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "rayon")]
+impl AbortableStore {
+    fn wrap(inner: Arc<dyn Database>, abort: Arc<AtomicBool>) -> Arc<dyn Database> {
+        Arc::new(Self { inner, abort })
+    }
+
+    #[inline]
+    fn check_aborted(&self) -> Result<(), ethrex_levm::errors::DatabaseError> {
+        if self.abort.load(Ordering::Acquire) {
+            return Err(ethrex_levm::errors::DatabaseError::Custom(
+                "prelaunch worker revoked".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Database for AbortableStore {
+    fn has_synthetic_accounts(&self) -> bool {
+        self.inner.has_synthetic_accounts()
+    }
+
+    fn get_account_state(
+        &self,
+        address: Address,
+    ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError> {
+        self.check_aborted()?;
+        self.inner.get_account_state(address)
+    }
+
+    fn get_account_state_with_root_hint(
+        &self,
+        address: Address,
+    ) -> Result<
+        (
+            ethrex_common::types::AccountState,
+            Option<ethrex_levm::db::StorageRootHint>,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner.get_account_state_with_root_hint(address)
+    }
+
+    fn get_storage_value(
+        &self,
+        address: Address,
+        key: H256,
+    ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+        self.check_aborted()?;
+        self.inner.get_storage_value(address, key)
+    }
+
+    fn get_storage_value_with_root(
+        &self,
+        address: Address,
+        key: H256,
+        storage_root: H256,
+        hashed_address: Option<H256>,
+    ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+        self.check_aborted()?;
+        self.inner
+            .get_storage_value_with_root(address, key, storage_root, hashed_address)
+    }
+
+    fn get_block_hash(
+        &self,
+        block_number: u64,
+    ) -> Result<H256, ethrex_levm::errors::DatabaseError> {
+        self.check_aborted()?;
+        self.inner.get_block_hash(block_number)
+    }
+
+    fn get_chain_config(
+        &self,
+    ) -> Result<ethrex_common::types::ChainConfig, ethrex_levm::errors::DatabaseError> {
+        self.inner.get_chain_config()
+    }
+
+    fn get_account_code(
+        &self,
+        code_hash: H256,
+    ) -> Result<Code, ethrex_levm::errors::DatabaseError> {
+        self.check_aborted()?;
+        self.inner.get_account_code(code_hash)
+    }
+
+    fn get_code_metadata(
+        &self,
+        code_hash: H256,
+    ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError> {
+        self.check_aborted()?;
+        self.inner.get_code_metadata(code_hash)
+    }
+
+    fn precompile_cache(&self) -> Option<&ethrex_levm::precompiles::PrecompileCache> {
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.precompile_cache()
+    }
+
+    fn cached_account_state(&self, address: Address) -> Option<ethrex_common::types::AccountState> {
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.cached_account_state(address)
+    }
+
+    fn cached_account_state_with_residency(
+        &self,
+        address: Address,
+    ) -> Option<(ethrex_common::types::AccountState, bool)> {
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.cached_account_state_with_residency(address)
+    }
+
+    fn cached_storage_value(&self, address: Address, key: H256) -> Option<U256> {
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.cached_storage_value(address, key)
+    }
+
+    fn cached_storage_value_with_residency(
+        &self,
+        address: Address,
+        key: H256,
+    ) -> Option<(U256, bool)> {
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.cached_storage_value_with_residency(address, key)
+    }
+
+    fn cached_account_code(&self, code_hash: H256) -> Option<Code> {
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.cached_account_code(code_hash)
+    }
+
+    fn cached_code_metadata(&self, code_hash: H256) -> Option<ethrex_common::types::CodeMetadata> {
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.cached_code_metadata(code_hash)
+    }
+
+    fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
+        if self.abort.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inner.peek_account_code(code_hash)
+    }
+}
+
+/// Panic-safe guard over a dequeued prelaunch batch so a mid-batch panic, early return, or
+/// overtake still marks every unprocessed position ahead of execution `needs_overlay_warm` for
+/// Wave 2 instead of silently dropping transactions already relinquished by Wave 1.
+#[cfg(feature = "rayon")]
+struct MarkBatchRemainderOnDrop<'a> {
+    batch: &'a [(&'a Transaction, usize)],
+    next_idx: usize,
+    keep_results: bool,
+    results: &'a WarmedTxs,
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for MarkBatchRemainderOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.keep_results || self.next_idx >= self.batch.len() {
+            return;
+        }
+        let exec_pos = self.results.executed.load(Ordering::Relaxed);
+        for &(_, pos) in &self.batch[self.next_idx..] {
+            if pos >= exec_pos {
+                self.results.mark_needs_overlay_warm(pos);
+            }
+        }
+    }
+}
+
+/// Panic-safe guard that marks a tail-prelaunch worker's continuation `Finished` on early exit or
+/// panic and forwards any unprocessed suffix positions still ahead of execution to Wave 2
+/// (`needs_overlay_warm`) so overtakes or panics never silently drop transactions. Preserves
+/// `CompletedWithDb` when the worker explicitly parks its warm post-`mpos` DB for `raw_tail_units`.
+#[cfg(feature = "rayon")]
+struct FinishPrelaunchContOnDrop<'c, 't> {
+    cont: Option<&'c Mutex<PrelaunchContState<'t>>>,
+    results: &'c WarmedTxs,
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for FinishPrelaunchContOnDrop<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(cont) = self.cont {
+            let remaining = {
+                let mut state = cont.lock().unwrap_or_else(PoisonError::into_inner);
+                match &mut *state {
+                    PrelaunchContState::Running { queued, .. } => {
+                        let leftover = std::mem::take(queued);
+                        *state = PrelaunchContState::Finished;
+                        leftover
+                    }
+                    PrelaunchContState::CompletedWithDb(_) | PrelaunchContState::Finished => {
+                        Vec::new()
+                    }
+                }
+            };
+            let exec_pos = self.results.executed.load(Ordering::Relaxed);
+            for (_, pos) in remaining {
+                if pos >= exec_pos {
+                    self.results.mark_needs_overlay_warm(pos);
+                }
+            }
+        }
+    }
+}
+
+/// Selects up to `max_units` distinct-sender tail transactions with gas limit at least
+/// [`TAIL_MONSTER_PRELAUNCH_MIN_GAS`] (ranked by highest gas limit, tie-broken by earliest
+/// position) whose recovered sender is not in `head_senders`.
+///
+/// When the same non-head sender has multiple high-gas candidates inside the scanned top-K set,
+/// picks that sender's **earliest** position so the pre-launched worker starts at the head of
+/// the sender's nonce chain instead of failing with `NonceMismatch`. Inspects at most
+/// [`MAX_TAIL_MONSTER_SCAN_RECOVERIES`] candidates and respects `should_stop`. Transactions whose
+/// sender fails recovery are skipped here so full-tail recovery surfaces the exact consensus error.
+#[cfg(feature = "rayon")]
+fn select_tail_monster_prelaunches<'a>(
     tail_txs: &'a [Transaction],
     tail_offset: usize,
     head_senders: &FxHashSet<Address>,
+    max_units: usize,
     crypto: &dyn Crypto,
+    skip_pos: &dyn Fn(usize) -> bool,
     should_stop: &dyn Fn() -> bool,
-) -> Option<WarmUnit<'a>> {
-    if should_stop() {
-        return None;
+) -> Vec<WarmUnit<'a>> {
+    if max_units == 0 || should_stop() {
+        return Vec::new();
     }
     // Keep only the top MAX_TAIL_MONSTER_SCAN_RECOVERIES candidates in bounded space so large
     // blocks never allocate or sort an unbounded vector before full-tail recovery starts.
@@ -6256,13 +7717,17 @@ fn select_tail_monster_prelaunch<'a>(
         Vec::with_capacity(MAX_TAIL_MONSTER_SCAN_RECOVERIES + 1);
     for (offset, tx) in tail_txs.iter().enumerate() {
         if should_stop() {
-            return None;
+            return Vec::new();
         }
         let gas = tx.gas_limit();
         if gas < TAIL_MONSTER_PRELAUNCH_MIN_GAS {
             continue;
         }
-        let entry = (gas, tail_offset + offset, tx);
+        let abs_pos = tail_offset + offset;
+        if skip_pos(abs_pos) {
+            continue;
+        }
+        let entry = (gas, abs_pos, tx);
         let pos_idx = top.partition_point(|&(g, p, _)| {
             (std::cmp::Reverse(g), p) < (std::cmp::Reverse(entry.0), entry.1)
         });
@@ -6274,23 +7739,63 @@ fn select_tail_monster_prelaunch<'a>(
         }
     }
 
+    // Track each distinct non-head sender in priority order (ranked by highest gas candidate,
+    // tie-broken by earliest position) while choosing that sender's earliest candidate position
+    // among the scanned top-K so a multi-tx monster sender starts at the head of its nonce chain.
+    let mut chosen: Vec<(Address, usize, &'a Transaction)> = Vec::with_capacity(max_units);
     for (_, pos, tx) in top {
         if should_stop() {
-            return None;
+            return Vec::new();
         }
-        if let Ok(sender) = tx.sender(crypto)
-            && !head_senders.contains(&sender)
+        let Ok(sender) = tx.sender(crypto) else {
+            continue;
+        };
+        if head_senders.contains(&sender) {
+            continue;
+        }
+        if let Some((_, existing_pos, existing_tx)) =
+            chosen.iter_mut().find(|(s, _, _)| *s == sender)
         {
-            return Some(WarmUnit {
-                sender,
-                txs: vec![tx],
-                positions: vec![pos],
-                split: false,
-                prior_head_sender: false,
-            });
+            if pos < *existing_pos {
+                *existing_pos = pos;
+                *existing_tx = tx;
+            }
+        } else if chosen.len() < max_units {
+            chosen.push((sender, pos, tx));
         }
     }
-    None
+
+    chosen
+        .into_iter()
+        .map(|(sender, pos, tx)| WarmUnit {
+            sender,
+            txs: vec![tx],
+            positions: vec![pos],
+            split: false,
+            prior_head_sender: false,
+        })
+        .collect()
+}
+
+#[cfg(all(test, feature = "rayon"))]
+fn select_tail_monster_prelaunch<'a>(
+    tail_txs: &'a [Transaction],
+    tail_offset: usize,
+    head_senders: &FxHashSet<Address>,
+    crypto: &dyn Crypto,
+    should_stop: &dyn Fn() -> bool,
+) -> Option<WarmUnit<'a>> {
+    select_tail_monster_prelaunches(
+        tail_txs,
+        tail_offset,
+        head_senders,
+        1,
+        crypto,
+        &|_| false,
+        should_stop,
+    )
+    .into_iter()
+    .next()
 }
 
 /// Shared sizing helper for the Wave-2 conflict re-warm pool and Wave-1's core reservation.
@@ -8933,7 +10438,31 @@ impl LEVM {
                     && crypto.is_native_crypto()
                     && !matches!(tx, Transaction::FrameTransaction(_))
             });
-            let warmed_tx = reusable.and_then(|warmed| warmed.take_or_wait(tx_idx, tx.gas_limit()));
+            let tx_to = match tx.to() {
+                ethrex_common::types::TxKind::Call(addr) => Some(addr),
+                ethrex_common::types::TxKind::Create => None,
+            };
+            #[cfg(feature = "rayon")]
+            let deferred_target_slot_conflict = || {
+                tx_to.is_some_and(|target| {
+                    overlay_slots_buf
+                        .iter()
+                        .any(|((addr, _), _)| *addr == target)
+                })
+            };
+            #[cfg(not(feature = "rayon"))]
+            let deferred_target_slot_conflict = || false;
+            let warmed_tx = reusable.and_then(|warmed| {
+                warmed.take_or_wait_for(
+                    tx_idx,
+                    tx.gas_limit(),
+                    tx_sender,
+                    tx.nonce(),
+                    tx_to,
+                    db,
+                    &deferred_target_slot_conflict,
+                )
+            });
             let (report, precomputed_bloom) = match warmed_tx {
                 Some(warmed_tx)
                     if warmed_tx.holds(
@@ -9129,6 +10658,16 @@ impl LEVM {
 
             if let Some(warmed) = warmed {
                 let next_executed = tx_idx + 1;
+                #[cfg(feature = "rayon")]
+                if overlay_accts_buf.is_empty()
+                    && overlay_slots_buf.is_empty()
+                    && overlay_codes_buf.is_empty()
+                {
+                    warmed
+                        .overlay
+                        .published_through_tx
+                        .store(next_executed, Ordering::Release);
+                }
                 warmed.executed.store(next_executed, Ordering::Release);
                 #[cfg(feature = "rayon")]
                 warmed
@@ -11580,36 +13119,47 @@ impl LEVM {
             let head_workers = (rayon::current_num_threads() / 3)
                 .clamp(1, 3)
                 .min(head_units.len());
-            let tail_monster_abort = AtomicBool::new(false);
 
             let warm_prelaunch_unit =
                 |unit: &WarmUnit<'_>,
                  keep_results: bool,
                  allow_upfront: bool,
-                 extra_abort: Option<&AtomicBool>,
+                 extra_abort: Option<&Arc<AtomicBool>>,
+                 continuation: Option<&Mutex<PrelaunchContState<'_>>>,
+                 initial_db: Option<(Box<GeneralizedDatabase>, usize)>,
                  store_ref: &Arc<dyn Database>,
                  stack_pool: &mut Vec<Stack>,
                  memory_pool: &mut Vec<Memory>,
                  initcode_pool: &mut Vec<InitcodeBuffer>,
                  substate_pool: &mut Option<Substate>| {
+                    let _cont_guard = FinishPrelaunchContOnDrop {
+                        cont: continuation,
+                        results,
+                    };
+                    let extra_abort_ref = extra_abort.map(Arc::as_ref);
+                    let store_ref_owned = extra_abort
+                        .map(|flag| AbortableStore::wrap(store_ref.clone(), flag.clone()));
+                    let store_ref = store_ref_owned.as_ref().unwrap_or(store_ref);
                     let aborted = || {
                         head_stopped()
-                            || extra_abort.is_some_and(|flag| flag.load(Ordering::Acquire))
+                            || extra_abort_ref.is_some_and(|flag| flag.load(Ordering::Acquire))
                     };
-                    if aborted() || results.passed(unit) {
-                        return;
-                    }
-                    let exec_pos = results.executed.load(Ordering::Relaxed);
-                    if unit
-                        .positions
-                        .iter()
-                        .all(|&pos| pos < exec_pos || results.has_warmed(pos))
-                    {
-                        return;
+                    if initial_db.is_none() {
+                        if aborted() || results.passed(unit) {
+                            return;
+                        }
+                        let exec_pos = results.executed.load(Ordering::Relaxed);
+                        if unit
+                            .positions
+                            .iter()
+                            .all(|&pos| pos < exec_pos || results.has_warmed(pos))
+                        {
+                            return;
+                        }
                     }
                     // After an up-front discovery the run neither starts nor keeps
                     // reading once execution has reached the transaction.
-                    let (rounds, upfront) = if allow_upfront {
+                    let (rounds, upfront) = if allow_upfront && initial_db.is_none() {
                         head_upfront(unit)
                     } else {
                         (0, false)
@@ -11624,199 +13174,418 @@ impl LEVM {
                                     .read_ahead
                                     .is_core0_active_or_past(unit.first_position()))
                     };
-                    let (run_store, used_overlay): (Arc<dyn Database>, bool) = if upfront {
-                        let outcome = Self::discover_heavy_tx_up_front(
-                            results,
-                            unit,
-                            rounds,
-                            store_ref,
-                            &discovery_gas,
-                            &|| aborted() || results.passed(unit),
-                            &mut |view: Arc<DiscoveryDb>, stopped: &(dyn Fn() -> bool + Sync)| {
-                                let mut db = GeneralizedDatabase::new(WarmingStore::wrap(
-                                    view,
-                                    Some(results),
-                                ));
-                                Self::run_tx_in_block_with_cancel(
-                                    unit.txs[0],
-                                    unit.sender,
-                                    &block.header,
-                                    &mut db,
-                                    vm_type,
-                                    base_blob_fee_per_gas,
-                                    &mut Vec::new(),
-                                    &mut Vec::new(),
-                                    &mut Vec::new(),
-                                    &mut None,
-                                    true,
-                                    true,
-                                    crypto,
-                                    evm_config,
-                                    chain_id,
-                                    None,
-                                    Some(stopped),
-                                )
-                            },
-                        );
-                        let run_store = (outcome == UpfrontOutcome::Done)
-                            .then(|| {
-                                WarmingStore::until_reached(
-                                    store_ref.clone(),
-                                    results,
-                                    unit.first_position(),
-                                )
-                            })
-                            .flatten();
-                        let Some(run_store) = run_store else {
-                            return;
-                        };
-                        (run_store, false)
-                    } else if !allow_upfront && unit.txs.len() == 1 && !unit.split {
-                        // Mirror Wave-1's singleton overlay path so tail monsters launched after
-                        // earlier transactions have committed read the latest overlay snapshot.
-                        let cid = results.overlay.commit_id.load(Ordering::Acquire);
-                        if cid > 1 {
-                            (
-                                Arc::new(OverlayDb::new(
-                                    store_ref.clone(),
-                                    results.overlay.clone(),
-                                    cid,
-                                )),
-                                true,
-                            )
-                        } else {
-                            (store_ref.clone(), false)
-                        }
+                    let (mut db, mut tx_in_unit_idx, used_overlay, base_cid): (
+                        GeneralizedDatabase,
+                        usize,
+                        bool,
+                        usize,
+                    ) = if let Some((warm_db, start_idx)) = initial_db {
+                        (*warm_db, start_idx, false, usize::MAX)
                     } else {
-                        (store_ref.clone(), false)
+                        let (run_store, used_overlay, base_cid): (Arc<dyn Database>, bool, usize) =
+                            if upfront {
+                                let outcome = Self::discover_heavy_tx_up_front(
+                                    results,
+                                    unit,
+                                    rounds,
+                                    store_ref,
+                                    &discovery_gas,
+                                    &|| aborted() || results.passed(unit),
+                                    &mut |view: Arc<DiscoveryDb>,
+                                          stopped: &(dyn Fn() -> bool + Sync)| {
+                                        let mut db = GeneralizedDatabase::new(WarmingStore::wrap(
+                                            view,
+                                            Some(results),
+                                        ));
+                                        Self::run_tx_in_block_with_cancel(
+                                            unit.txs[0],
+                                            unit.sender,
+                                            &block.header,
+                                            &mut db,
+                                            vm_type,
+                                            base_blob_fee_per_gas,
+                                            &mut Vec::new(),
+                                            &mut Vec::new(),
+                                            &mut Vec::new(),
+                                            &mut None,
+                                            true,
+                                            true,
+                                            crypto,
+                                            evm_config,
+                                            chain_id,
+                                            None,
+                                            Some(stopped),
+                                        )
+                                    },
+                                );
+                                let run_store = (outcome == UpfrontOutcome::Done)
+                                    .then(|| {
+                                        WarmingStore::until_reached(
+                                            store_ref.clone(),
+                                            results,
+                                            unit.first_position(),
+                                        )
+                                    })
+                                    .flatten();
+                                let Some(run_store) = run_store else {
+                                    return;
+                                };
+                                (run_store, false, 0)
+                            } else if !allow_upfront && unit.txs.len() == 1 && !unit.split {
+                                // Mirror Wave-1's singleton overlay path so tail monsters launched
+                                // after earlier transactions have committed read the latest overlay
+                                // snapshot.
+                                let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                                if cid > 1 {
+                                    (
+                                        Arc::new(OverlayDb::new(
+                                            store_ref.clone(),
+                                            results.overlay.clone(),
+                                            cid,
+                                        )),
+                                        true,
+                                        cid,
+                                    )
+                                } else {
+                                    (store_ref.clone(), false, 0)
+                                }
+                            } else {
+                                (store_ref.clone(), false, 0)
+                            };
+                        (
+                            GeneralizedDatabase::new(run_store),
+                            0usize,
+                            used_overlay,
+                            base_cid,
+                        )
                     };
-                    let mut db = GeneralizedDatabase::new(run_store);
-                    for (tx_in_unit_idx, (tx, &position)) in
-                        unit.txs.iter().zip(&unit.positions).enumerate()
-                    {
-                        if aborted() {
-                            break;
-                        }
-                        let _ = tx.hash(crypto);
-                        if !keep_results {
-                            let _wave1_unchecked_watch = ReadAheadWatch::start_wave1(results, None);
-                            let _ = Self::run_tx_in_block_with_cancel(
-                                tx,
-                                unit.sender,
-                                &block.header,
-                                &mut db,
-                                vm_type,
-                                base_blob_fee_per_gas,
-                                stack_pool,
-                                memory_pool,
-                                initcode_pool,
-                                substate_pool,
-                                true,
-                                unit.split,
-                                crypto,
-                                evm_config,
-                                chain_id,
-                                None,
-                                Some(&unit_stopped),
-                            );
-                            continue;
-                        }
-                        let in_flight = results.try_begin_in_flight(position);
-                        let trigger_position = wave1_read_ahead_trigger(
-                            allow_upfront,
-                            unit.split,
-                            tx.gas_limit(),
-                            in_flight.is_some(),
-                            position,
-                        );
-                        let _wave1_ra_watch =
-                            ReadAheadWatch::start_wave1(results, trigger_position);
-                        let coinbase_before = coinbase_balance(&mut db, block.header.coinbase).ok();
-                        db.tx_reads = Some(TxReads::default());
-                        let result = Self::run_tx_in_block_with_cancel(
-                            tx,
-                            unit.sender,
-                            &block.header,
-                            &mut db,
-                            vm_type,
-                            base_blob_fee_per_gas,
-                            stack_pool,
-                            memory_pool,
-                            initcode_pool,
-                            substate_pool,
-                            false,
-                            false,
-                            crypto,
-                            evm_config,
-                            chain_id,
-                            None,
-                            Some(&unit_stopped),
-                        );
-                        match result {
-                            Ok(Ok(report)) => {
-                                if extra_abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                                    drop(in_flight);
-                                    db.tx_reads = None;
+                    let mut chain_valid = true;
+                    let mut rebase_through_tx = 0usize;
+                    let run_batch =
+                        |batch: &[(&Transaction, usize)],
+                         db: &mut GeneralizedDatabase,
+                         tx_in_unit_idx: &mut usize,
+                         chain_valid: &mut bool,
+                         rebase_through_tx: &mut usize,
+                         stack_pool: &mut Vec<Stack>,
+                         memory_pool: &mut Vec<Memory>,
+                         initcode_pool: &mut Vec<InitcodeBuffer>,
+                         substate_pool: &mut Option<Substate>| {
+                            let mut batch_guard = MarkBatchRemainderOnDrop {
+                                batch,
+                                next_idx: 0,
+                                keep_results,
+                                results,
+                            };
+                            for (batch_idx, &(tx, position)) in batch.iter().enumerate() {
+                                if aborted() {
+                                    if head_stopped() {
+                                        // Whole block warming stopped; no Wave-2 handoff needed.
+                                        batch_guard.next_idx = batch.len();
+                                    }
                                     break;
                                 }
-                                let base_is_parent_store = !used_overlay && tx_in_unit_idx == 0;
-                                let captured = coinbase_before.and_then(|cb| {
-                                    WarmedTx::capture(
-                                        &mut db,
-                                        report,
-                                        unit.sender,
-                                        block.header.coinbase,
-                                        cb,
-                                        base_is_parent_store,
-                                        None,
-                                        crypto,
-                                    )
-                                });
-                                if let Some(guard) = in_flight {
-                                    guard.finish_if_not_aborted(captured, extra_abort);
+                                let cur_idx = *tx_in_unit_idx;
+                                *tx_in_unit_idx += 1;
+                                let exec_pos = results.executed.load(Ordering::Relaxed);
+                                if exec_pos > position {
+                                    // Core 0 already executed past this tx: mark the chain
+                                    // invalid for checked capture, record the skipped tx index so
+                                    // `db` rebases onto committed overlay state (and stays armed
+                                    // until the overlay has actually flushed through `position + 1`
+                                    // rather than clearing while writes are still buffered), and
+                                    // advance past `batch_idx`.
+                                    batch_guard.next_idx = batch_idx + 1;
+                                    *chain_valid = false;
+                                    *rebase_through_tx = (*rebase_through_tx).max(position + 1);
+                                    continue;
                                 }
-                                db.tx_reads = None;
-                            }
-                            Ok(Err(VMError::TxValidation(err)))
-                                if matches!(
-                                    err.as_ref(),
-                                    TxValidationError::InsufficientAccountFunds
-                                        | TxValidationError::NonceMismatch { .. }
-                                ) =>
-                            {
-                                drop(in_flight);
-                                results.mark_needs_overlay_warm(position);
-                                db.tx_reads = None;
-                                let _wave1_unchecked_watch =
-                                    ReadAheadWatch::start_wave1(results, None);
-                                // Skip both balance and nonce validation on this storage-warming
-                                // fallback (results are never captured) so transactions whose
-                                // sender was both funded and nonce-bumped by an earlier tx
-                                // (e.g. EIP-7702) still warm contract storage.
-                                let _ = Self::run_tx_in_block_with_cancel(
+                                let _ = tx.hash(crypto);
+                                if !keep_results || !*chain_valid {
+                                    if *rebase_through_tx > 0 {
+                                        let published_through = results
+                                            .overlay
+                                            .published_through_tx
+                                            .load(Ordering::Acquire);
+                                        let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                                        if cid > 0 {
+                                            *db =
+                                                GeneralizedDatabase::new(Arc::new(OverlayDb::new(
+                                                    store_ref.clone(),
+                                                    results.overlay.clone(),
+                                                    cid,
+                                                )));
+                                        }
+                                        if published_through >= *rebase_through_tx {
+                                            *rebase_through_tx = 0;
+                                        }
+                                    }
+                                    if keep_results {
+                                        results.mark_needs_overlay_warm(position);
+                                    }
+                                    batch_guard.next_idx = batch_idx + 1;
+                                    let _wave1_unchecked_watch =
+                                        ReadAheadWatch::start_wave1(results, None);
+                                    let _ = Self::run_tx_in_block_with_cancel(
+                                        tx,
+                                        unit.sender,
+                                        &block.header,
+                                        db,
+                                        vm_type,
+                                        base_blob_fee_per_gas,
+                                        stack_pool,
+                                        memory_pool,
+                                        initcode_pool,
+                                        substate_pool,
+                                        true,
+                                        unit.split || !*chain_valid,
+                                        crypto,
+                                        evm_config,
+                                        chain_id,
+                                        None,
+                                        Some(&unit_stopped),
+                                    );
+                                    continue;
+                                }
+                                let worker_sender_nonce = db
+                                    .current_accounts_state
+                                    .get(&unit.sender)
+                                    .map(|a| a.info.nonce)
+                                    .or_else(|| {
+                                        if cur_idx == 0 && !used_overlay {
+                                            store_ref
+                                                .cached_account_state(unit.sender)
+                                                .map(|a| a.nonce)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                let slot_base_cid =
+                                    if cur_idx == 0 { base_cid } else { usize::MAX };
+                                let in_flight = results.try_begin_in_flight_with_meta(
+                                    position,
+                                    slot_base_cid,
+                                    worker_sender_nonce,
+                                    extra_abort_ref,
+                                );
+                                #[cfg(test)]
+                                if let Some(ref guard) = in_flight
+                                    && extra_abort.is_some()
+                                    && results.test_hold_prelaunch_pos.load(Ordering::Relaxed)
+                                        == position
+                                    && let Some(entry) = results.slots.get(position)
+                                {
+                                    let deadline = std::time::Instant::now()
+                                        + std::time::Duration::from_secs(5);
+                                    let mut slot =
+                                        entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                                    while slot.generation == guard.generation && !head_stopped() {
+                                        let Some(rem) = deadline
+                                            .checked_duration_since(std::time::Instant::now())
+                                        else {
+                                            break;
+                                        };
+                                        let (next_slot, res) = entry
+                                            .cvar
+                                            .wait_timeout(slot, rem)
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        slot = next_slot;
+                                        if res.timed_out() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if in_flight.is_none()
+                                    && extra_abort.is_some_and(|flag| flag.load(Ordering::Acquire))
+                                {
+                                    break;
+                                }
+                                let trigger_position = wave1_read_ahead_trigger(
+                                    allow_upfront,
+                                    unit.split,
+                                    tx.gas_limit(),
+                                    in_flight.is_some(),
+                                    position,
+                                );
+                                let _wave1_ra_watch =
+                                    ReadAheadWatch::start_wave1(results, trigger_position);
+                                let coinbase_before =
+                                    coinbase_balance(db, block.header.coinbase).ok();
+                                db.tx_reads = Some(TxReads::default());
+                                let tx_stopped = || {
+                                    if unit_stopped() {
+                                        return true;
+                                    }
+                                    if let Some(ref guard) = in_flight {
+                                        guard.sample_progress();
+                                    }
+                                    false
+                                };
+                                let result = Self::run_tx_in_block_with_cancel(
                                     tx,
                                     unit.sender,
                                     &block.header,
-                                    &mut db,
+                                    db,
                                     vm_type,
                                     base_blob_fee_per_gas,
                                     stack_pool,
                                     memory_pool,
                                     initcode_pool,
                                     substate_pool,
-                                    true,
-                                    true,
+                                    false,
+                                    false,
                                     crypto,
                                     evm_config,
                                     chain_id,
                                     None,
-                                    Some(&unit_stopped),
+                                    Some(&tx_stopped),
                                 );
+                                match result {
+                                    Ok(Ok(report)) => {
+                                        if extra_abort
+                                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                                        {
+                                            drop(in_flight);
+                                            db.tx_reads = None;
+                                            break;
+                                        }
+                                        let base_is_parent_store = !used_overlay && cur_idx == 0;
+                                        let captured = coinbase_before.and_then(|cb| {
+                                            WarmedTx::capture(
+                                                db,
+                                                report,
+                                                unit.sender,
+                                                block.header.coinbase,
+                                                cb,
+                                                base_is_parent_store,
+                                                None,
+                                                crypto,
+                                            )
+                                        });
+                                        if let Some(guard) = in_flight {
+                                            guard.finish_if_not_aborted(captured, extra_abort_ref);
+                                        }
+                                        db.tx_reads = None;
+                                        batch_guard.next_idx = batch_idx + 1;
+                                    }
+                                    Ok(Err(VMError::TxValidation(err)))
+                                        if matches!(
+                                            err.as_ref(),
+                                            TxValidationError::InsufficientAccountFunds
+                                                | TxValidationError::NonceMismatch { .. }
+                                        ) =>
+                                    {
+                                        drop(in_flight);
+                                        results.mark_needs_overlay_warm(position);
+                                        db.tx_reads = None;
+                                        *chain_valid = false;
+                                        batch_guard.next_idx = batch_idx + 1;
+                                        let _wave1_unchecked_watch =
+                                            ReadAheadWatch::start_wave1(results, None);
+                                        // Skip both balance and nonce validation on this
+                                        // storage-warming fallback (results are never captured) so
+                                        // transactions whose sender was both funded and nonce-bumped
+                                        // by an earlier tx (e.g. EIP-7702) still warm contract
+                                        // storage.
+                                        let _ = Self::run_tx_in_block_with_cancel(
+                                            tx,
+                                            unit.sender,
+                                            &block.header,
+                                            db,
+                                            vm_type,
+                                            base_blob_fee_per_gas,
+                                            stack_pool,
+                                            memory_pool,
+                                            initcode_pool,
+                                            substate_pool,
+                                            true,
+                                            true,
+                                            crypto,
+                                            evm_config,
+                                            chain_id,
+                                            None,
+                                            Some(&unit_stopped),
+                                        );
+                                    }
+                                    _ => {
+                                        drop(in_flight);
+                                        db.tx_reads = None;
+                                        *chain_valid = false;
+                                        batch_guard.next_idx = batch_idx + 1;
+                                    }
+                                }
                             }
-                            _ => {
-                                drop(in_flight);
-                                db.tx_reads = None;
+                        };
+                    let initial_batch: Vec<(&Transaction, usize)> = unit
+                        .txs
+                        .iter()
+                        .copied()
+                        .zip(unit.positions.iter().copied())
+                        .collect();
+                    run_batch(
+                        &initial_batch,
+                        &mut db,
+                        &mut tx_in_unit_idx,
+                        &mut chain_valid,
+                        &mut rebase_through_tx,
+                        stack_pool,
+                        memory_pool,
+                        initcode_pool,
+                        substate_pool,
+                    );
+                    if let Some(cont) = continuation {
+                        let mut writes_streamed = false;
+                        loop {
+                            // Stream speculative writes outside `cont` mutex before attempting to
+                            // park `db` so tail grouping is never blocked behind a DB scan or sink.
+                            if !writes_streamed
+                                && let Some(writes) = writes
+                                && !aborted()
+                            {
+                                let mut visited = 0usize;
+                                stream_speculative_writes_to_sink(
+                                    &db,
+                                    writes,
+                                    &mut visited,
+                                    &aborted,
+                                );
+                                writes_streamed = true;
                             }
+                            let next_batch = {
+                                let mut state = cont.lock().unwrap_or_else(PoisonError::into_inner);
+                                match &mut *state {
+                                    PrelaunchContState::Running { queued, .. }
+                                        if !queued.is_empty() && !aborted() =>
+                                    {
+                                        std::mem::take(queued)
+                                    }
+                                    PrelaunchContState::Running { sealed: false, .. }
+                                        if keep_results && chain_valid && !aborted() =>
+                                    {
+                                        *state = PrelaunchContState::CompletedWithDb(Box::new(db));
+                                        return;
+                                    }
+                                    state => {
+                                        *state = PrelaunchContState::Finished;
+                                        break;
+                                    }
+                                }
+                            };
+                            writes_streamed = false;
+                            run_batch(
+                                &next_batch,
+                                &mut db,
+                                &mut tx_in_unit_idx,
+                                &mut chain_valid,
+                                &mut rebase_through_tx,
+                                stack_pool,
+                                memory_pool,
+                                initcode_pool,
+                                substate_pool,
+                            );
+                        }
+                        if writes_streamed {
+                            return;
                         }
                     }
                     if let Some(writes) = writes
@@ -11866,6 +13635,8 @@ impl LEVM {
                                     keep_results,
                                     true,
                                     None,
+                                    None,
+                                    None,
                                     &head_store_ref,
                                     &mut stack_pool,
                                     &mut memory_pool,
@@ -11892,28 +13663,62 @@ impl LEVM {
 
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> Result<(), EvmError> {
-                        // Dedicate one independent worker to pre-launch the largest multi-Mgas tail
-                        // monster alongside `head_workers` + full-tail sender recovery so it finishes
-                        // warming before Core 0 reaches it without displacing `0..32` head transactions
-                        // or queuing other tail monsters behind it.
-                        let tail_monster = if rayon::current_num_threads() >= 4 {
-                            select_tail_monster_prelaunch(
-                                &txs[HEAD_PRE_RECOVER_TXS..],
-                                HEAD_PRE_RECOVER_TXS,
-                                &head_senders,
-                                crypto,
-                                &head_stopped,
-                            )
-                        } else {
-                            None
+                        // Dedicate up to `min(3, fast_cpus / 3)` independent workers to pre-launch
+                        // the largest distinct-sender `>= 4 Mgas` tail units alongside
+                        // `head_workers` + full-tail sender recovery so heavy tail blocks overlap
+                        // multiple monsters immediately without displacing `0..32` head txs.
+                        #[cfg(test)]
+                        let prelaunch_limit = {
+                            let ov = results
+                                .test_prelaunch_limit_override
+                                .load(Ordering::Relaxed);
+                            if ov > 0 {
+                                ov
+                            } else {
+                                tail_monster_prelaunch_limit(
+                                    ethrex_common::utils::effective_fast_cpus(),
+                                    rayon::current_num_threads(),
+                                )
+                            }
                         };
-                        let prelaunch_pos = tail_monster.as_ref().map(WarmUnit::first_position);
-                        if let Some(unit) = tail_monster {
+                        #[cfg(not(test))]
+                        let prelaunch_limit = tail_monster_prelaunch_limit(
+                            ethrex_common::utils::effective_fast_cpus(),
+                            rayon::current_num_threads(),
+                        );
+                        let tail_monsters = select_tail_monster_prelaunches(
+                            &txs[HEAD_PRE_RECOVER_TXS..],
+                            HEAD_PRE_RECOVER_TXS,
+                            &head_senders,
+                            prelaunch_limit,
+                            crypto,
+                            &|pos| results.has_warmed(pos),
+                            &head_stopped,
+                        );
+                        #[cfg(test)]
+                        results
+                            .test_prelaunch_launched
+                            .fetch_add(tail_monsters.len(), Ordering::Relaxed);
+                        let mut prelaunch_controls: Vec<(
+                            Address,
+                            usize,
+                            Arc<TailPrelaunchControl<'_>>,
+                        )> = Vec::with_capacity(tail_monsters.len());
+                        for unit in tail_monsters {
+                            let sender = unit.sender;
+                            let mpos = unit.first_position();
+                            let ctrl = Arc::new(TailPrelaunchControl {
+                                abort: Arc::new(AtomicBool::new(false)),
+                                cont: Mutex::new(PrelaunchContState::Running {
+                                    queued: Vec::new(),
+                                    sealed: false,
+                                }),
+                            });
+                            prelaunch_controls.push((sender, mpos, ctrl.clone()));
                             prelaunch_remaining.fetch_add(1, Ordering::AcqRel);
                             let prelaunch_remaining_ref = &prelaunch_remaining;
                             let head_store_ref = head_store.clone();
                             let warm_fn = &warm_prelaunch_unit;
-                            let abort_ref = &tail_monster_abort;
                             outer_scope.spawn(move |_| {
                                 let _prelaunch_guard = DecrOnDrop(prelaunch_remaining_ref);
                                 let run_monster = std::panic::AssertUnwindSafe(|| {
@@ -11925,7 +13730,9 @@ impl LEVM {
                                         &unit,
                                         true,
                                         false,
-                                        Some(abort_ref),
+                                        Some(&ctrl.abort),
+                                        Some(&ctrl.cont),
+                                        None,
                                         &head_store_ref,
                                         &mut stack_pool,
                                         &mut memory_pool,
@@ -11934,7 +13741,7 @@ impl LEVM {
                                     );
                                     if let Some(writes) = writes
                                         && !head_stopped()
-                                        && !abort_ref.load(Ordering::Acquire)
+                                        && !ctrl.abort.load(Ordering::Acquire)
                                     {
                                         writes.on_event(WarmWritesEvent::Flush);
                                     }
@@ -11969,12 +13776,22 @@ impl LEVM {
                             HEAD_PRE_RECOVER_TXS,
                         );
                         // Coordinate exclusive ownership with Wave-1:
-                        // - A singleton pre-launched monster is removed from `raw_tail_units` so Wave-1
-                        //   never duplicates its up-front discovery or execution.
-                        // - If its sender turns out to have multiple tail transactions, abort the
-                        //   pre-launch worker so Wave-1 owns the whole sender group in strict nonce order
-                        //   and mark the pre-launched position for Wave-2 overlay re-warming in case
-                        //   Wave-1 observes the in-flight claim during the abort handoff.
+                        // - Singleton pre-launched monster (`unit.positions == [mpos]`): Wave-1
+                        //   skips it so the pre-launched worker owns it exclusively.
+                        // - Multi-tx monster sender whose first tail tx IS `mpos`: never abort or
+                        //   discard the pre-launched worker! Hand the remaining suffix `[1..]` to
+                        //   the worker's continuation so it runs the full nonce chain cleanly on
+                        //   its warm `GeneralizedDatabase` (or, if it already finished `mpos`,
+                        //   keep `mpos`'s finished capture and hand only `[1..]` to Wave-1/Wave-2
+                        //   with `prior_head_sender = true`).
+                        // - Multi-tx sender with an earlier light tail tx before `mpos`: abort
+                        //   ONLY that pre-launch worker, invalidate its in-flight slot so Core 0
+                        //   never waits on it, and let Wave-1 own the full sender group in order.
+                        let mut deferred_continuations: Vec<(
+                            WarmUnit<'_>,
+                            Box<GeneralizedDatabase>,
+                        )> = Vec::new();
+                        let mut forced_split_units: Vec<WarmUnit<'_>> = Vec::new();
                         raw_tail_units.retain_mut(|unit| {
                             if head_senders.contains(&unit.sender) {
                                 unit.prior_head_sender = true;
@@ -11983,21 +13800,167 @@ impl LEVM {
                                 }
                                 return true;
                             }
-                            if let Some(mpos) = prelaunch_pos {
+                            if let Some((_, mpos, ctrl)) = prelaunch_controls
+                                .iter()
+                                .find(|(s, _, _)| *s == unit.sender)
+                            {
+                                let mpos = *mpos;
                                 if unit.positions.len() == 1 && unit.positions[0] == mpos {
                                     return false;
                                 }
+                                if unit.positions[0] == mpos {
+                                    match coordinate_prelaunch_lead_sender(
+                                        unit,
+                                        block.header.gas_limit,
+                                        ctrl,
+                                    ) {
+                                        PrelaunchLeadDisposition::QueuedOnWorker => {
+                                            #[cfg(test)]
+                                            results
+                                                .test_prelaunch_cont_or_handoff
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            return false;
+                                        }
+                                        PrelaunchLeadDisposition::DeferredContinuation(
+                                            suffix_unit,
+                                            warm_db,
+                                        ) => {
+                                            deferred_continuations.push((suffix_unit, warm_db));
+                                            #[cfg(test)]
+                                            results
+                                                .test_prelaunch_cont_or_handoff
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            return false;
+                                        }
+                                        PrelaunchLeadDisposition::SplitSuffix => {
+                                            // Carry the split decision directly to every suffix
+                                            // transaction while preserving any running/finished
+                                            // `mpos` capture.
+                                            for (&tx, &pos) in
+                                                unit.txs[1..].iter().zip(&unit.positions[1..])
+                                            {
+                                                results.mark_needs_overlay_warm(pos);
+                                                forced_split_units.push(WarmUnit {
+                                                    sender: unit.sender,
+                                                    txs: vec![tx],
+                                                    positions: vec![pos],
+                                                    split: true,
+                                                    prior_head_sender: true,
+                                                });
+                                            }
+                                            return false;
+                                        }
+                                        PrelaunchLeadDisposition::KeepGroupedInWave1 {
+                                            revoke_in_flight,
+                                        } => {
+                                            if revoke_in_flight {
+                                                let _ = results.invalidate_in_flight(mpos);
+                                            }
+                                            return true;
+                                        }
+                                    }
+                                }
                                 if unit.positions.contains(&mpos) {
-                                    tail_monster_abort.store(true, Ordering::Release);
+                                    #[cfg(test)]
+                                    if results.test_hold_prelaunch_pos.load(Ordering::Relaxed)
+                                        == mpos
+                                        && let Some(entry) = results.slots.get(mpos)
+                                    {
+                                        let deadline = std::time::Instant::now()
+                                            + std::time::Duration::from_secs(5);
+                                        let mut slot = entry
+                                            .slot
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        while !slot.in_flight && !head_stopped() {
+                                            let Some(rem) = deadline
+                                                .checked_duration_since(std::time::Instant::now())
+                                            else {
+                                                break;
+                                            };
+                                            let (next_slot, res) = entry
+                                                .cvar
+                                                .wait_timeout(slot, rem)
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            slot = next_slot;
+                                            if res.timed_out() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    ctrl.abort.store(true, Ordering::Release);
+                                    let was_in_flight = results.invalidate_in_flight(mpos);
                                     results.mark_needs_overlay_warm(mpos);
+                                    #[cfg(test)]
+                                    if was_in_flight {
+                                        results
+                                            .test_prelaunch_revoked
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    #[cfg(not(test))]
+                                    let _ = was_in_flight;
                                 }
                             }
                             true
                         });
-                        let tail_units = split_warm_monster_sender_groups(
+                        // Seal all remaining prelaunch controls and drop any unclaimed parked DBs
+                        // (e.g. singleton or revoked monsters) immediately instead of retaining
+                        // them for the rest of the block.
+                        for (_, _, ctrl) in &prelaunch_controls {
+                            let mut state =
+                                ctrl.cont.lock().unwrap_or_else(PoisonError::into_inner);
+                            match &mut *state {
+                                PrelaunchContState::Running { sealed, .. } => *sealed = true,
+                                PrelaunchContState::CompletedWithDb(_) => {
+                                    *state = PrelaunchContState::Finished;
+                                }
+                                PrelaunchContState::Finished => {}
+                            }
+                        }
+                        for (suffix_unit, warm_db) in deferred_continuations {
+                            prelaunch_remaining.fetch_add(1, Ordering::AcqRel);
+                            let prelaunch_remaining_ref = &prelaunch_remaining;
+                            let head_store_ref = head_store.clone();
+                            let warm_fn = &warm_prelaunch_unit;
+                            outer_scope.spawn(move |_| {
+                                let _prelaunch_guard = DecrOnDrop(prelaunch_remaining_ref);
+                                let run_suffix = std::panic::AssertUnwindSafe(|| {
+                                    let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
+                                    let mut memory_pool = Vec::with_capacity(1);
+                                    let mut initcode_pool = Vec::new();
+                                    let mut substate_pool: Option<Substate> = None;
+                                    warm_fn(
+                                        &suffix_unit,
+                                        true,
+                                        false,
+                                        None,
+                                        None,
+                                        Some((warm_db, 1)),
+                                        &head_store_ref,
+                                        &mut stack_pool,
+                                        &mut memory_pool,
+                                        &mut initcode_pool,
+                                        &mut substate_pool,
+                                    );
+                                    if let Some(writes) = writes
+                                        && !head_stopped()
+                                    {
+                                        writes.on_event(WarmWritesEvent::Flush);
+                                    }
+                                });
+                                if let Err(payload) = std::panic::catch_unwind(run_suffix) {
+                                    dispose_panic_payload(payload);
+                                }
+                            });
+                        }
+                        let mut tail_units = split_warm_monster_sender_groups(
                             raw_tail_units,
                             block.header.gas_limit,
                         );
+                        if !forced_split_units.is_empty() {
+                            tail_units.extend(forced_split_units);
+                            tail_units.sort_by_key(WarmUnit::first_position);
+                        }
 
                         Self::warm_units_discovering(
                             tail_units,
@@ -12506,6 +14469,40 @@ impl LEVM {
         max_workers: Option<usize>,
         writes: Option<&dyn WarmWritesSink>,
     ) -> Result<(), EvmError> {
+        Self::warm_txs_capturing_with_writes_and_dirty_hints(
+            txs_with_sender,
+            header,
+            store,
+            vm_type,
+            crypto,
+            should_stop,
+            vm_should_stop,
+            captured,
+            max_workers,
+            writes,
+            writes.is_some(),
+        )
+    }
+
+    /// Like [`Self::warm_txs_capturing_with_writes`], decoupling whether bounded
+    /// [`PrewarmDirtyKeys`] hints are retained on `captured` (`track_dirty`) from whether an
+    /// active idle trie-sweep sink (`writes`) is attached, so quiet-window or cap-exhausted passes
+    /// still retain fallback hints for `seed_from_prewarmed_with_trie_hints`.
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn warm_txs_capturing_with_writes_and_dirty_hints(
+        txs_with_sender: &[(&Transaction, Address)],
+        header: &BlockHeader,
+        store: Arc<dyn Database>,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+        should_stop: &(dyn Fn() -> bool + Sync),
+        vm_should_stop: &(dyn Fn() -> bool + Sync),
+        captured: Option<&PrewarmedTxMap>,
+        max_workers: Option<usize>,
+        writes: Option<&dyn WarmWritesSink>,
+        track_dirty: bool,
+    ) -> Result<(), EvmError> {
         Self::warm_units(
             group_by_sender(txs_with_sender),
             header,
@@ -12517,6 +14514,7 @@ impl LEVM {
             captured,
             max_workers,
             writes,
+            track_dirty,
         )
     }
 
@@ -12766,7 +14764,8 @@ impl LEVM {
             let mut run = |db: &mut GeneralizedDatabase,
                            disable_nonce_check: bool,
                            publish: bool,
-                           using_parent_store: bool| {
+                           using_parent_store: bool,
+                           run_base_cid: usize| {
                 let mut warmed = Vec::new();
                 let mut gas_used = 0_u64;
                 let mut completed = true;
@@ -12786,7 +14785,30 @@ impl LEVM {
                         // The balance check stays on: turning it off also skips charging the
                         // sender, which would leave its balance wrong.
                         let in_flight = if publish {
-                            results.and_then(|results| results.try_begin_in_flight(position))
+                            let worker_sender_nonce = db
+                                .current_accounts_state
+                                .get(&unit.sender)
+                                .map(|a| a.info.nonce)
+                                .or_else(|| {
+                                    if tx_in_unit_idx == 0 && run_base_cid == 0 {
+                                        store.cached_account_state(unit.sender).map(|a| a.nonce)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            let slot_base_cid = if tx_in_unit_idx == 0 {
+                                run_base_cid
+                            } else {
+                                usize::MAX
+                            };
+                            results.and_then(|results| {
+                                results.try_begin_in_flight_with_meta(
+                                    position,
+                                    slot_base_cid,
+                                    worker_sender_nonce,
+                                    None,
+                                )
+                            })
                         } else {
                             None
                         };
@@ -12826,6 +14848,12 @@ impl LEVM {
                         });
                         let coinbase_before = coinbase_balance(db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
+                        let wave1_stopped = || {
+                            if let Some(ref guard) = in_flight {
+                                guard.sample_progress();
+                            }
+                            run_stopped()
+                        };
                         let result = Self::run_tx_in_block_with_cancel(
                             tx,
                             unit.sender,
@@ -12843,7 +14871,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
-                            Some(&run_stopped),
+                            Some(&wave1_stopped),
                         );
                         match result {
                             Ok(Ok(report)) => {
@@ -13000,7 +15028,7 @@ impl LEVM {
                 let view = Arc::new(DiscoveryDb::new(store.clone()));
                 let mut db = GeneralizedDatabase::new(WarmingStore::wrap(view.clone(), results));
                 // Absent answers can leave the sender's nonce wrong.
-                let (warmed, pass_gas, completed) = run(&mut db, true, false, true);
+                let (warmed, pass_gas, completed) = run(&mut db, true, false, true, 0);
                 let (probe_disk_reads, probe_total_reads) = probe_backend_scope.take();
                 drop(probe_backend_scope);
                 if probe_total_reads > 0 {
@@ -13079,30 +15107,32 @@ impl LEVM {
             // Only read through `OverlayDb` once user transactions have committed (`cid > 1`),
             // avoiding `overlay.log.read()` contention on Core 0 when only `prepare_block`
             // system contracts (`cid == 1`) have published.
-            let (base_store, using_parent_store): (Arc<dyn Database>, bool) = if let Some(cid) =
-                prior_overlay_cid
-                && let Some(results) = results
-            {
-                (
-                    Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
-                    false,
-                )
-            } else if let Some(results) = results
-                && unit.txs.len() == 1
-                && !unit.split
-            {
-                let cid = results.overlay.commit_id.load(Ordering::Acquire);
-                if cid > 1 {
+            let (base_store, using_parent_store, run_base_cid): (Arc<dyn Database>, bool, usize) =
+                if let Some(cid) = prior_overlay_cid
+                    && let Some(results) = results
+                {
                     (
                         Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
-                        true,
+                        false,
+                        cid,
                     )
+                } else if let Some(results) = results
+                    && unit.txs.len() == 1
+                    && !unit.split
+                {
+                    let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                    if cid > 1 {
+                        (
+                            Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
+                            true,
+                            cid,
+                        )
+                    } else {
+                        (store.clone(), true, 0)
+                    }
                 } else {
-                    (store.clone(), true)
-                }
-            } else {
-                (store.clone(), true)
-            };
+                    (store.clone(), true, 0)
+                };
             // After an up-front discovery the run neither starts nor keeps reading once execution
             // has reached the transaction, which it may have done since the discovery ended:
             // execution would be running it beside the run. The guard sits outside the overlay,
@@ -13119,7 +15149,13 @@ impl LEVM {
             let mut db = GeneralizedDatabase::new(run_store);
             let disable_nonce_check =
                 prior_overlay_cid.is_none() && (unit.split || unit.prior_head_sender);
-            let _ = run(&mut db, disable_nonce_check, true, using_parent_store);
+            let _ = run(
+                &mut db,
+                disable_nonce_check,
+                true,
+                using_parent_store,
+                run_base_cid,
+            );
             if let Some(writes) = writes
                 && !stopped()
             {
@@ -13538,6 +15574,10 @@ impl LEVM {
                         let mut db = GeneralizedDatabase::new(overlay_db);
                         let coinbase_before = coinbase_balance(&mut db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
+                        let wave2_stopped = || {
+                            guard.sample_progress();
+                            stopped()
+                        };
                         let result = Self::run_tx_in_block_with_cancel(
                             tx,
                             tx_sender,
@@ -13555,7 +15595,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
-                            Some(&stopped),
+                            Some(&wave2_stopped),
                         );
                         let captured = match result {
                             Ok(Ok(report)) => coinbase_before.and_then(|cb| {
@@ -13763,6 +15803,7 @@ impl LEVM {
         captured: Option<&PrewarmedTxMap>,
         max_workers: Option<usize>,
         writes: Option<&dyn WarmWritesSink>,
+        track_dirty: bool,
     ) -> Result<(), EvmError> {
         if units.is_empty() {
             return Ok(());
@@ -13889,8 +15930,9 @@ impl LEVM {
                                     if let Some(handle) = map.insert_returning_dirty(
                                         tx.hash(crypto),
                                         warmed,
-                                        writes.is_some(),
-                                    ) {
+                                        track_dirty,
+                                    ) && writes.is_some()
+                                    {
                                         captured_dirty_handles.push(handle);
                                     }
                                 } else {
@@ -16787,18 +18829,18 @@ mod reuse_tests {
             sender_nonce,
             account_reads,
             slot_reads,
-            accounts: vec![AccountWrite {
+            accounts: Arc::from([AccountWrite {
                 address: sender(),
                 before_balance: U256::from(100),
                 before_nonce: 4,
                 after: snapshot(5, 90),
-            }],
-            slots: vec![SlotWrite {
+            }]),
+            slots: Arc::from([SlotWrite {
                 address: pool(),
                 key: key(),
                 before: U256::from(5),
                 after: U256::from(6),
-            }],
+            }]),
             codes: Vec::new(),
             coinbase_credit: U256::from(3),
             coinbase_touch: None,
@@ -16922,12 +18964,14 @@ mod reuse_tests {
             db.get_account(pool()).unwrap().clone()
         });
         credited.info.balance = U256::from(130);
-        warmed.accounts.push(AccountWrite {
+        let mut accts = warmed.accounts.to_vec();
+        accts.push(AccountWrite {
             address: pool(),
             before_balance: U256::from(100),
             before_nonce: 4,
             after: credited,
         });
+        warmed.accounts = accts.into();
         let mut db = db();
         db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
 
@@ -16984,12 +19028,14 @@ mod reuse_tests {
         let mut w = warmed();
         let mut credited = snapshot(4, 130);
         credited.info.nonce = 4;
-        w.accounts.push(AccountWrite {
+        let mut accts = w.accounts.to_vec();
+        accts.push(AccountWrite {
             address: pool(),
             before_balance: U256::from(100),
             before_nonce: 4,
             after: credited,
         });
+        w.accounts = accts.into();
         let mut db = with_pool_nonce(5);
         db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
         assert!(holds_check(&w, &db, &tx(4), &h, false));
@@ -17564,35 +19610,45 @@ mod reuse_tests {
         // fresh positive block wait budget, while heavy txs scale linearly with gas and respect
         // both per-tx and block caps.
         let fresh = WarmedTxs::new(2);
+        let std_elapsed = std::time::Duration::from_millis(2);
         assert_eq!(
             fresh.wait_budget_ns_left.load(Ordering::Relaxed),
             1_000_000,
             "fresh block wait budget should start at 1 ms"
         );
-        assert_eq!(fresh.wait_timeout_for(21_000), None);
-        assert_eq!(fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS - 1), None);
         assert_eq!(
-            fresh.wait_timeout_for(IN_FLIGHT_WAIT_MIN_GAS),
-            Some(std::time::Duration::from_micros(750))
+            fresh.wait_budget_for_elapsed(21_000, std_elapsed, false, false),
+            None
         );
         assert_eq!(
-            fresh.wait_timeout_for(2_000_000),
-            Some(std::time::Duration::from_millis(1))
+            fresh.wait_budget_for_elapsed(IN_FLIGHT_WAIT_MIN_GAS - 1, std_elapsed, false, false),
+            None
         );
         assert_eq!(
-            fresh.wait_timeout_for(30_000_000),
-            Some(IN_FLIGHT_WAIT_MAX_BUDGET)
+            fresh.wait_budget_for_elapsed(IN_FLIGHT_WAIT_MIN_GAS, std_elapsed, false, false),
+            Some((std::time::Duration::from_micros(750), false))
+        );
+        assert_eq!(
+            fresh.wait_budget_for_elapsed(2_000_000, std_elapsed, false, false),
+            Some((std::time::Duration::from_millis(1), false))
+        );
+        assert_eq!(
+            fresh.wait_budget_for_elapsed(30_000_000, std_elapsed, false, false),
+            Some((IN_FLIGHT_WAIT_MAX_BUDGET, false))
         );
         fresh.wait_budget_ns_left.store(250_000, Ordering::Relaxed);
         assert_eq!(
-            fresh.wait_timeout_for(8_000_000),
-            Some(std::time::Duration::from_micros(250))
+            fresh.wait_budget_for_elapsed(8_000_000, std_elapsed, false, false),
+            Some((std::time::Duration::from_micros(250), false))
         );
         fresh.wait_budget_ns_left.store(0, Ordering::Relaxed);
-        assert_eq!(fresh.wait_timeout_for(8_000_000), None);
+        assert_eq!(
+            fresh.wait_budget_for_elapsed(8_000_000, std_elapsed, false, false),
+            None
+        );
 
-        // Case 5b: a full 1 ms timeout on one slot exhausts the shared 1 ms block budget so a
-        // second eligible slot in the same block never parks on its condvar.
+        // Case 5b: a full 1 ms timeout on one standard (< 3 Mgas) slot exhausts the shared 1 ms
+        // standard block budget so a second standard slot in the same block never parks.
         let shared = WarmedTxs::new(2);
         let _guard_s0 = shared.try_begin_in_flight(0).unwrap();
         let _guard_s1 = shared.try_begin_in_flight(1).unwrap();
@@ -17603,12 +19659,458 @@ mod reuse_tests {
             shared.slots[0].slot.lock().unwrap().in_flight_started = Some(past);
             shared.slots[1].slot.lock().unwrap().in_flight_started = Some(past);
         }
-        assert!(shared.take_or_wait(0, 8_000_000).is_none());
+        assert!(shared.take_or_wait(0, 2_000_000).is_none());
         assert!(shared.slots[0].waiters.load(Ordering::Acquire) >= 1);
         assert_eq!(shared.wait_budget_ns_left.load(Ordering::Relaxed), 0);
-        assert_eq!(shared.wait_timeout_for(8_000_000), None);
-        assert!(shared.take_or_wait(1, 8_000_000).is_none());
+        assert_eq!(
+            shared.wait_budget_for_elapsed(2_000_000, std_elapsed, false, false),
+            None
+        );
+        assert!(shared.take_or_wait(1, 2_000_000).is_none());
         assert_eq!(shared.slots[1].waiters.load(Ordering::Acquire), 0);
+
+        // Case 5c: heavy (>= 3 Mgas) progress-aware wait budget scales with worker head-start
+        // once elapsed >= 3 ms AND the worker has reported active EVM progress AND no earlier tx
+        // modified the target contract's storage after `base_cid`. Freshly-started (< 3 ms),
+        // stalled (zero progress), or target-conflicted runs stay on the 1 ms short cap.
+        let heavy_slots = WarmedTxs::new(2);
+        assert_eq!(
+            heavy_slots.wait_budget_for_elapsed(
+                8_000_000,
+                std::time::Duration::from_millis(1),
+                true,
+                false,
+            ),
+            Some((std::time::Duration::from_millis(1), false))
+        );
+        assert_eq!(
+            heavy_slots.wait_budget_for_elapsed(
+                8_000_000,
+                std::time::Duration::from_millis(10),
+                false, // stalled on disk read, zero EVM progress
+                false,
+            ),
+            Some((std::time::Duration::from_millis(1), false))
+        );
+        assert_eq!(
+            heavy_slots.wait_budget_for_elapsed(
+                8_000_000,
+                std::time::Duration::from_millis(10),
+                true,
+                true, // earlier tx wrote storage on target contract
+            ),
+            Some((std::time::Duration::from_millis(1), false))
+        );
+        assert_eq!(
+            heavy_slots.wait_budget_for_elapsed(
+                6_000_000,
+                std::time::Duration::from_millis(4),
+                true,
+                false,
+            ),
+            Some((std::time::Duration::from_micros(1_500), true))
+        );
+        assert_eq!(
+            heavy_slots.wait_budget_for_elapsed(
+                8_000_000,
+                std::time::Duration::from_millis(3),
+                true,
+                false,
+            ),
+            Some((std::time::Duration::from_micros(1_500), true))
+        );
+        assert_eq!(
+            heavy_slots.wait_budget_for_elapsed(
+                30_000_000,
+                std::time::Duration::from_millis(10),
+                true,
+                false,
+            ),
+            Some((HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET, true))
+        );
+        // A heavy worker with active progress finishing in ~3 ms (past the old 1 ms cap) is caught
+        // and reused via progress-aware waiting. Use a 5 s test-only heavy wait cap and pinned
+        // progress timestamp so scheduler pauses cannot spuriously expire the deadline or 2 ms
+        // freshness window, while still exercising `sample_progress()` directly beforehand and
+        // testing real 2 ms freshness expiration in the mid-wait stall case below.
+        let heavy_guard = heavy_slots.try_begin_in_flight(0).unwrap();
+        for _ in 0..64 {
+            heavy_guard.sample_progress();
+        }
+        assert!(
+            unpack_progress_sample(
+                heavy_slots.slots[0]
+                    .in_flight_last_progress_us
+                    .load(Ordering::Relaxed),
+                heavy_guard.generation,
+            ) > 0,
+            "sample_progress should record a generation-tagged non-zero microsecond timestamp"
+        );
+        // Verify a stale-generation sample is completely ignored for a newer generation.
+        assert_eq!(
+            unpack_progress_sample(
+                pack_progress_sample(heavy_guard.generation.wrapping_sub(1), 123_456),
+                heavy_guard.generation,
+            ),
+            0,
+            "stale-generation progress sample must be ignored"
+        );
+        heavy_slots
+            .test_heavy_wait_cap_ms
+            .store(5_000, Ordering::Relaxed);
+        heavy_slots
+            .heavy_wait_budget_ns_left
+            .store(10_000_000_000, Ordering::Relaxed);
+        {
+            let past = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(12))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut slot = heavy_slots.slots[0].slot.lock().unwrap();
+            slot.in_flight_started = Some(past);
+            heavy_slots.slots[0].in_flight_last_progress_us.store(
+                pack_progress_sample(
+                    slot.generation,
+                    heavy_slots
+                        .progress_timestamp_us()
+                        .saturating_add(30_000_000),
+                ),
+                Ordering::Relaxed,
+            );
+        }
+        let heavy_catch_budget_before = heavy_slots
+            .heavy_wait_budget_ns_left
+            .load(Ordering::Relaxed);
+        let heavy_reader_done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let res = heavy_slots.take_or_wait(0, 5_000_000_000);
+                heavy_reader_done.store(true, Ordering::Release);
+                res
+            });
+            let wait_started = std::time::Instant::now();
+            while heavy_slots.slots[0].waiters.load(Ordering::Acquire) == 0
+                && !heavy_reader_done.load(Ordering::Acquire)
+                && !reader.is_finished()
+                && wait_started.elapsed() < std::time::Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            if reader.is_finished() {
+                drop(heavy_guard);
+                let _ = reader.join().unwrap();
+                panic!("heavy reader exited before parking on condvar");
+            }
+            assert!(
+                heavy_slots.slots[0].waiters.load(Ordering::Acquire) > 0
+                    && !heavy_reader_done.load(Ordering::Acquire),
+                "heavy reader must park in condvar wait before publication"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            heavy_guard.finish(Some(warmed()));
+            assert!(reader.join().unwrap().is_some());
+        });
+        assert!(
+            heavy_slots
+                .heavy_wait_budget_ns_left
+                .load(Ordering::Relaxed)
+                < heavy_catch_budget_before,
+            "heavy progress-aware catch should charge the heavy wait budget"
+        );
+        // A heavy worker that reports progress initially but then stalls mid-wait without further
+        // progress refreshes releases Core 0 once `IN_FLIGHT_PROGRESS_FRESHNESS` (2 ms) elapses,
+        // instead of holding Core 0 for the full 5 s heavy deadline. Pin progress ahead until the
+        // reader enters the heavy condvar wait (`waiters > 0`), then flip progress stale so this
+        // test deterministically enters the heavy budget path and proves heavy budget was charged
+        // while the standard 1 ms budget stayed untouched.
+        let mid_stall_slots = WarmedTxs::new(1);
+        mid_stall_slots
+            .test_heavy_wait_cap_ms
+            .store(5_000, Ordering::Relaxed);
+        mid_stall_slots
+            .heavy_wait_budget_ns_left
+            .store(10_000_000_000, Ordering::Relaxed);
+        let _mid_stall_guard = mid_stall_slots.try_begin_in_flight(0).unwrap();
+        let mid_stall_gen = {
+            let past = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(12))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut slot = mid_stall_slots.slots[0].slot.lock().unwrap();
+            slot.in_flight_started = Some(past);
+            mid_stall_slots.slots[0].in_flight_last_progress_us.store(
+                pack_progress_sample(
+                    slot.generation,
+                    mid_stall_slots
+                        .progress_timestamp_us()
+                        .saturating_add(30_000_000),
+                ),
+                Ordering::Relaxed,
+            );
+            slot.generation
+        };
+        let mid_heavy_before = mid_stall_slots
+            .heavy_wait_budget_ns_left
+            .load(Ordering::Relaxed);
+        let mid_std_before = mid_stall_slots.wait_budget_ns_left.load(Ordering::Relaxed);
+        let mid_reader_done = AtomicBool::new(false);
+        let mid_stall_elapsed = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let res = mid_stall_slots.take_or_wait(0, 5_000_000_000);
+                mid_reader_done.store(true, Ordering::Release);
+                res
+            });
+            let wait_started = std::time::Instant::now();
+            while mid_stall_slots.slots[0].waiters.load(Ordering::Acquire) == 0
+                && !mid_reader_done.load(Ordering::Acquire)
+                && !reader.is_finished()
+                && wait_started.elapsed() < std::time::Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            if reader.is_finished() {
+                drop(_mid_stall_guard);
+                let _ = reader.join().unwrap();
+                panic!("mid-wait stall reader exited before parking on condvar");
+            }
+            assert!(
+                mid_stall_slots.slots[0].waiters.load(Ordering::Acquire) > 0
+                    && !mid_reader_done.load(Ordering::Acquire),
+                "mid-wait stall reader must park in condvar wait before progress expires"
+            );
+            let stall_start = std::time::Instant::now();
+            mid_stall_slots.slots[0]
+                .in_flight_last_progress_us
+                .store(pack_progress_sample(mid_stall_gen, 1), Ordering::Relaxed);
+            assert!(reader.join().unwrap().is_none());
+            stall_start.elapsed()
+        });
+        assert!(
+            mid_stall_elapsed < std::time::Duration::from_secs(1),
+            "mid-wait stall should bail out near 2 ms instead of waiting out the 5 s heavy cap"
+        );
+        assert!(
+            mid_stall_slots
+                .heavy_wait_budget_ns_left
+                .load(Ordering::Relaxed)
+                < mid_heavy_before,
+            "mid-wait stall test must have entered and charged the heavy wait budget"
+        );
+        assert_eq!(
+            mid_stall_slots.wait_budget_ns_left.load(Ordering::Relaxed),
+            mid_std_before,
+            "mid-wait stall test must not have fallen back to the standard 1 ms budget"
+        );
+        // A stale progress sample older than `IN_FLIGHT_PROGRESS_FRESHNESS` (worker sampled once
+        // then blocked on a cold store read) falls back to the short 1 ms budget instead of
+        // consuming the extended heavy budget.
+        let stalled_slots = WarmedTxs::new(1);
+        let _stalled_guard = stalled_slots.try_begin_in_flight(0).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        {
+            let past = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(10))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut slot = stalled_slots.slots[0].slot.lock().unwrap();
+            slot.in_flight_started = Some(past);
+            stalled_slots.slots[0]
+                .in_flight_last_progress_us
+                .store(pack_progress_sample(slot.generation, 1), Ordering::Relaxed);
+        }
+        let heavy_budget_before = stalled_slots
+            .heavy_wait_budget_ns_left
+            .load(Ordering::Relaxed);
+        assert!(stalled_slots.take_or_wait(0, 15_000_000).is_none());
+        assert_eq!(
+            stalled_slots
+                .heavy_wait_budget_ns_left
+                .load(Ordering::Relaxed),
+            heavy_budget_before,
+            "stalled worker with stale progress timestamp must not consume heavy wait budget"
+        );
+        assert_eq!(stalled_slots.wait_budget_ns_left.load(Ordering::Relaxed), 0);
+        // Verify overlay target-contract slot conflict detection downgrades extended waits, and
+        // unknown overlay revision (`usize::MAX`) conservatively reports conflict once overlay
+        // commits exist.
+        let conflict_slots = WarmedTxs::new(2);
+        let _c_guard = conflict_slots
+            .try_begin_in_flight_with_meta(0, 0, Some(4), None)
+            .unwrap();
+        let _c_guard_unknown = conflict_slots
+            .try_begin_in_flight_with_meta(1, usize::MAX, Some(4), None)
+            .unwrap();
+        conflict_slots
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(99))], &[]);
+        {
+            let slot = conflict_slots.slots[0].slot.lock().unwrap();
+            assert!(conflict_slots.has_overlay_target_slot_conflict(&slot, Some(pool())));
+            assert!(
+                !conflict_slots.has_overlay_target_slot_conflict(
+                    &slot,
+                    Some(Address::from_low_u64_be(0xbeef))
+                )
+            );
+            let slot_unknown = conflict_slots.slots[1].slot.lock().unwrap();
+            assert!(conflict_slots.has_overlay_target_slot_conflict(
+                &slot_unknown,
+                Some(Address::from_low_u64_be(0xbeef))
+            ));
+        }
+
+        // Case 5d: invalidated in-flight workers (mismatched sender nonce in db/meta, or explicit
+        // `invalidate_in_flight`) bail out / wake Core 0 immediately instead of stalling.
+        let inv_slots = WarmedTxs::new(2);
+        let _inv_guard0 = inv_slots
+            .try_begin_in_flight_with_meta(0, 0, Some(3), None)
+            .unwrap();
+        {
+            let past = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(10))
+                .unwrap_or_else(std::time::Instant::now);
+            inv_slots.slots[0].slot.lock().unwrap().in_flight_started = Some(past);
+        }
+        let d_check = db();
+        let deferred_evals = AtomicUsize::new(0);
+        let no_deferred_conflict = || {
+            deferred_evals.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        assert!(
+            inv_slots
+                .take_or_wait_for(
+                    0,
+                    15_000_000,
+                    sender(),
+                    4,
+                    Some(pool()),
+                    &d_check,
+                    &no_deferred_conflict,
+                )
+                .is_none()
+        );
+        assert_eq!(inv_slots.slots[0].waiters.load(Ordering::Acquire), 0);
+        assert_eq!(
+            deferred_evals.load(Ordering::Relaxed),
+            0,
+            "deferred slot conflict scan must not run when waiter bails before heavy-budget check"
+        );
+        // A deferred (not-yet-flushed) overlay slot write on `tx_to` also downgrades a heavy
+        // waiter to the short 1 ms budget without spending the heavy block wait budget. Pin
+        // progress ahead so freshness cannot expire and assert the waiter parked and spent the
+        // standard 1 ms budget while leaving the heavy budget untouched.
+        let def_conflict_slots = WarmedTxs::new(1);
+        let _def_guard = def_conflict_slots
+            .try_begin_in_flight_with_meta(0, 0, Some(0), None)
+            .unwrap();
+        {
+            let past = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(20))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut slot = def_conflict_slots.slots[0].slot.lock().unwrap();
+            slot.in_flight_started = Some(past);
+            def_conflict_slots.slots[0]
+                .in_flight_last_progress_us
+                .store(
+                    pack_progress_sample(
+                        slot.generation,
+                        def_conflict_slots
+                            .progress_timestamp_us()
+                            .saturating_add(30_000_000),
+                    ),
+                    Ordering::Relaxed,
+                );
+        }
+        let def_heavy_before = def_conflict_slots
+            .heavy_wait_budget_ns_left
+            .load(Ordering::Relaxed);
+        let def_std_before = def_conflict_slots
+            .wait_budget_ns_left
+            .load(Ordering::Relaxed);
+        assert!(
+            def_conflict_slots
+                .take_or_wait_for(0, 25_000_000, sender(), 0, Some(pool()), &d_check, &|| true,)
+                .is_none()
+        );
+        assert!(
+            def_conflict_slots.slots[0].waiters.load(Ordering::Acquire) > 0,
+            "deferred target slot conflict waiter should park under the 1 ms standard budget"
+        );
+        assert_eq!(
+            def_conflict_slots
+                .heavy_wait_budget_ns_left
+                .load(Ordering::Relaxed),
+            def_heavy_before,
+            "deferred target slot conflict must fall back to the 1 ms budget"
+        );
+        assert!(
+            def_conflict_slots
+                .wait_budget_ns_left
+                .load(Ordering::Relaxed)
+                < def_std_before,
+            "deferred target slot conflict must charge the standard 1 ms wait budget"
+        );
+        // Active waiter wakes immediately upon `invalidate_in_flight`'s condvar notification:
+        // test against a single 5 s `take_or_wait_timeout` (no 2 ms freshness polling) so this
+        // fails if `notify_all()` is removed, and guard the wait-for-park loop with `reader_done`
+        // so an unexpected early exit can never spin forever.
+        let _inv_guard1 = inv_slots
+            .try_begin_in_flight_with_meta(1, 0, Some(4), None)
+            .unwrap();
+        let reader_done = AtomicBool::new(false);
+        let wake_elapsed = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let res = inv_slots.take_or_wait_timeout(1, std::time::Duration::from_secs(5));
+                reader_done.store(true, Ordering::Release);
+                res
+            });
+            let wait_started = std::time::Instant::now();
+            while inv_slots.slots[1].waiters.load(Ordering::Acquire) == 0
+                && !reader_done.load(Ordering::Acquire)
+                && !reader.is_finished()
+                && wait_started.elapsed() < std::time::Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            if reader.is_finished() {
+                inv_slots.invalidate_in_flight(1);
+                let _ = reader.join().unwrap();
+                panic!("reader exited before parking on condvar");
+            }
+            assert!(
+                inv_slots.slots[1].waiters.load(Ordering::Acquire) > 0
+                    && !reader_done.load(Ordering::Acquire),
+                "reader must be parked in condvar wait before invalidate_in_flight"
+            );
+            let wake_start = std::time::Instant::now();
+            inv_slots.invalidate_in_flight(1);
+            assert!(reader.join().unwrap().is_none());
+            wake_start.elapsed()
+        });
+        assert!(
+            wake_elapsed < std::time::Duration::from_secs(1),
+            "invalidate_in_flight must wake parked Core 0 via condvar notification well before 5 s"
+        );
+        // Verify CAS-guarded `sample_progress`: a revoked guard cannot overwrite a replacement
+        // guard's progress sample on the same slot.
+        let _replacement_guard = inv_slots
+            .try_begin_in_flight_with_meta(1, 0, Some(4), None)
+            .expect("slot 1 immediately re-claimable after invalidate_in_flight");
+        for _ in 0..64 {
+            _replacement_guard.sample_progress();
+        }
+        let replacement_sample = inv_slots.slots[1]
+            .in_flight_last_progress_us
+            .load(Ordering::Relaxed);
+        assert!(unpack_progress_sample(replacement_sample, _replacement_guard.generation) > 0);
+        for _ in 0..64 {
+            _inv_guard1.sample_progress();
+        }
+        assert_eq!(
+            inv_slots.slots[1]
+                .in_flight_last_progress_us
+                .load(Ordering::Relaxed),
+            replacement_sample,
+            "revoked guard must never overwrite replacement guard's progress sample"
+        );
 
         // Case 6: freshly-started in-flight slot (< IN_FLIGHT_MIN_ELAPSED) bails out immediately
         // without blocking Core 0 or consuming block wait budget. Pin `in_flight_started` ahead
@@ -17628,6 +20130,1022 @@ mod reuse_tests {
             fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed),
             before_budget
         );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn prewarmed_tx_map_decouples_dirty_hints_from_capture_budget() {
+        let map = PrewarmedTxMap::new();
+        // Helper creating a `WarmedTx` with a controllable number of dirty slot writes and/or
+        // log payload bytes so we can test both the 2 MiB dirty-hint cap and the 32 MiB total cap.
+        let make_sized = |num_slots: usize, log_bytes: usize| -> WarmedTx {
+            let mut w = warmed();
+            w.slots = (0..num_slots)
+                .map(|i| SlotWrite {
+                    address: pool(),
+                    key: H256::from_low_u64_be(i as u64 + 1),
+                    before: U256::zero(),
+                    after: U256::from(1),
+                })
+                .collect();
+            if log_bytes > 0 {
+                w.report.logs.push(ethrex_common::types::Log {
+                    address: pool(),
+                    topics: Vec::new(),
+                    data: Bytes::from(vec![0xabu8; log_bytes]),
+                });
+            }
+            w
+        };
+
+        // 1. Fill optional dirty hints past `MAX_DIRTY_HINT_BYTES` (2 MiB): dirty hints stop
+        // attaching, while checked `WarmedTx` captures STILL get admitted!
+        let mut dirty_handles = Vec::new();
+        let mut omitted_dirty_count = 0usize;
+        for i in 0u64..12 {
+            let h = H256::from_low_u64_be(i + 1);
+            // ~5,000 slots => ~260 KiB of PrewarmDirtyKeys per entry.
+            let w = make_sized(5_000, 0);
+            let handle = map.insert_returning_dirty(h, w, true);
+            assert!(
+                map.contains(&h),
+                "WarmedTx capture must never be rejected by dirty hint cap"
+            );
+            if let Some(weak) = handle {
+                dirty_handles.push(weak);
+            } else {
+                omitted_dirty_count += 1;
+            }
+            let inner = map.inner.lock().unwrap();
+            assert!(inner.dirty_bytes <= PrewarmedTxMap::MAX_DIRTY_HINT_BYTES);
+            assert!(inner.tx_bytes + inner.dirty_bytes <= PrewarmedTxMap::MAX_BYTES);
+        }
+        assert!(
+            !dirty_handles.is_empty() && omitted_dirty_count > 0,
+            "expected first entries to get dirty hints and later ones to omit hints while admitting WarmedTx"
+        );
+
+        // 2. Now insert large checked `WarmedTx` captures pushing `tx_bytes` above 30 MiB (toward
+        // the full 32 MiB budget). Optional dirty hints MUST be stripped to preserve the 32 MiB
+        // total bound without ever rejecting checked `WarmedTx` captures!
+        let large_chunk = 3_900_000; // ~3.72 MiB each (6x pushes tx_bytes close to MAX_PAYLOAD_BYTES)
+        let mut large_hashes = Vec::new();
+        for j in 0u64..6 {
+            let h = H256::from_low_u64_be(1_000 + j);
+            let w = make_sized(0, large_chunk);
+            let _ = map.insert_returning_dirty(h, w, true);
+            assert!(
+                map.contains(&h),
+                "checked WarmedTx fitting within 32 MiB must be admitted by shedding dirty hints"
+            );
+            large_hashes.push(h);
+            let inner = map.inner.lock().unwrap();
+            assert!(inner.dirty_bytes <= PrewarmedTxMap::MAX_DIRTY_HINT_BYTES);
+            assert!(inner.tx_bytes + inner.dirty_bytes <= PrewarmedTxMap::MAX_BYTES);
+        }
+        // Verify oldest dirty handles were shed to make room for checked `WarmedTx` captures.
+        assert!(
+            dirty_handles.iter().any(|w| w.upgrade().is_none()),
+            "expected oldest optional dirty hints to be shed when checked captures need 32 MiB headroom"
+        );
+        // 2b. Regression test for unhinted fallback after a capture's dirty hint was dropped under
+        // the 2 MiB hint cap: seed a hintless storage-only capture spanning a wide contract (many
+        // slots) plus a second contract, then verify `collect_seeded_unwarmed_trie_keys` surfaces
+        // the storage key and BOTH contract accounts within a tight `(1 slot, 8 accounts)` budget
+        // without burning the visit cap on the wide contract's remaining sorted slots.
+        {
+            struct CapSink(usize, usize);
+            impl WarmWritesSink for CapSink {
+                fn on_event(&self, _: WarmWritesEvent) {}
+                fn remaining_budget(&self) -> (usize, usize) {
+                    (self.0, self.1)
+                }
+            }
+            let fallback_map = PrewarmedTxMap::new();
+            // Saturate the 2 MiB dirty-hint budget so the next capture is admitted without a hint.
+            for k in 0u64..10 {
+                let _ = fallback_map.insert_returning_dirty(
+                    H256::from_low_u64_be(5_000 + k),
+                    make_sized(5_000, 0),
+                    true,
+                );
+            }
+            let wide_contract = Address::from_low_u64_be(0x7001);
+            let second_contract = Address::from_low_u64_be(0x7002);
+            let mut tx_slots: Vec<SlotWrite> = (0u64..9_000)
+                .map(|idx| SlotWrite {
+                    address: wide_contract,
+                    key: H256::from_low_u64_be(idx + 1),
+                    before: U256::zero(),
+                    after: U256::from(idx + 1),
+                })
+                .collect();
+            tx_slots.push(SlotWrite {
+                address: second_contract,
+                key: H256::from_low_u64_be(1),
+                before: U256::zero(),
+                after: U256::from(1),
+            });
+            let mut hintless_tx = make_sized(0, 0);
+            hintless_tx.slots = Arc::from(tx_slots);
+            let cfg = ChainConfig {
+                chain_id: 1,
+                cancun_time: Some(0),
+                ..Default::default()
+            };
+            let hdr = header();
+            let evm_cfg = EVMConfig::new_from_chain_config(&cfg, &hdr);
+            let blob_fee = get_base_fee_per_blob_gas(hdr.excess_blob_gas, &evm_cfg).unwrap();
+            hintless_tx.prewarm_env = Some(PrewarmHeaderEnv::from_header(&hdr, blob_fee));
+            let tx_obj = tx(0);
+            let tx_h = tx_obj.hash(&NativeCrypto);
+            let dropped_hint = fallback_map.insert_returning_dirty(tx_h, hintless_tx, true);
+            assert!(
+                dropped_hint.is_none(),
+                "dirty hint must be omitted once the 2 MiB hint cap is saturated"
+            );
+            assert!(
+                fallback_map.contains(&tx_h),
+                "checked WarmedTx must still be admitted even when its dirty hint was omitted"
+            );
+            let seeded_slots = WarmedTxs::new(1);
+            let (n_seeded, hints) = seeded_slots.seed_from_prewarmed_inner(
+                std::slice::from_ref(&tx_obj),
+                &hdr,
+                &cfg,
+                &fallback_map,
+                &NativeCrypto,
+                true,
+            );
+            assert_eq!(n_seeded, 1);
+            assert!(hints.is_empty());
+            assert!(seeded_slots.has_seeded_trie_work(&hints));
+            let (collected_slots, collected_accounts) = seeded_slots
+                .collect_seeded_unwarmed_trie_keys(
+                    &hints,
+                    header().coinbase,
+                    &CapSink(1, 8),
+                    &|| false,
+                );
+            assert_eq!(collected_slots.len(), 1);
+            assert_eq!(collected_slots[0].0, wide_contract);
+            assert!(
+                collected_accounts.contains(&wide_contract),
+                "unhinted storage-only fallback must surface the wide contract account"
+            );
+            assert!(
+                collected_accounts.contains(&second_contract),
+                "slot-cap skip must advance past wide contract's 9,000 sorted slots to surface second contract"
+            );
+        }
+        // Taking all entries restores both byte counters cleanly to zero.
+        for i in 0u64..12 {
+            assert!(map.take(&H256::from_low_u64_be(i + 1)).is_some());
+        }
+        for h in large_hashes {
+            assert!(map.take(&h).is_some());
+        }
+        let inner = map.inner.lock().unwrap();
+        assert_eq!(inner.tx_bytes, 0);
+        assert_eq!(inner.dirty_bytes, 0);
+        assert!(inner.dirty_order.is_empty());
+        drop(inner);
+
+        // 3. Replacing an existing entry near the 2 MiB dirty-hint cap preserves its dirty hint
+        // (freed old bytes count toward replacement fit), and repeated replacements keep
+        // `dirty_order` bounded without letting stale entries evict a freshly replaced hint.
+        let mut pinned = Vec::new();
+        for i in 0u64..8 {
+            let h = H256::from_low_u64_be(2_000 + i);
+            let w = make_sized(4_500, 0); // ~234 KiB dirty each; 8 * 234 KiB ~ 1.87 MiB (< 2 MiB)
+            let weak = map
+                .insert_returning_dirty(h, w, true)
+                .expect("should fit under 2 MiB dirty cap");
+            pinned.push((h, weak));
+        }
+        // Adding a NEW 234 KiB dirty key would exceed 2 MiB, but REPLACING `pinned[0]` MUST keep
+        // its dirty hint because removing the old 234 KiB frees room!
+        let replaced_weak = map
+            .insert_returning_dirty(pinned[0].0, make_sized(4_500, 0), true)
+            .expect("same-size replacement near 2 MiB cap must retain its dirty hint");
+        assert!(pinned[0].1.upgrade().is_none());
+        assert!(replaced_weak.upgrade().is_some());
+        // Repeatedly replace `pinned[0]` past the `DIRTY_ORDER_COMPACT_FLOOR` (64) threshold;
+        // `dirty_order` compacts and shrinks to live entries only, its capacity is budgeted inside
+        // `total_dirty_bytes()`, and stale sequence records never evict `replaced_weak` ahead of
+        // genuinely older `pinned[1]`.
+        let mut latest_weak = replaced_weak;
+        for _ in 0..160 {
+            latest_weak = map
+                .insert_returning_dirty(pinned[0].0, make_sized(4_500, 0), true)
+                .expect("repeated replacement retains dirty hint");
+        }
+        {
+            let inner = map.inner.lock().unwrap();
+            assert!(
+                inner.dirty_order.len() <= PrewarmedTxMapInner::DIRTY_ORDER_COMPACT_FLOOR,
+                "dirty_order should compact stale records (len={})",
+                inner.dirty_order.len()
+            );
+            assert!(
+                inner.total_dirty_bytes() <= PrewarmedTxMap::MAX_DIRTY_HINT_BYTES,
+                "dirty_bytes + dirty_order allocation must stay within MAX_DIRTY_HINT_BYTES"
+            );
+            assert!(
+                inner
+                    .tx_bytes
+                    .saturating_add(inner.total_dirty_bytes())
+                    .saturating_add(PrewarmedTxMap::MAX_MAP_TABLE_BYTES)
+                    <= PrewarmedTxMap::MAX_BYTES,
+                "tx_bytes + total_dirty_bytes + worst-case map table must stay within MAX_BYTES"
+            );
+        }
+        // Trigger stripping of one dirty hint by pushing `tx_bytes` close to 32 MiB: `pinned[1]`
+        // (oldest live hint) must be stripped BEFORE `latest_weak` (`pinned[0]`, newest live hint)!
+        for j in 0u64..7 {
+            let _ = map.insert_returning_dirty(
+                H256::from_low_u64_be(3_000 + j),
+                make_sized(0, 4 * 1024 * 1024),
+                false,
+            );
+        }
+        let _ = map.insert_returning_dirty(
+            H256::from_low_u64_be(3_999),
+            make_sized(0, 2_500_000),
+            false,
+        );
+        assert!(
+            pinned[1].1.upgrade().is_none(),
+            "oldest live dirty hint (pinned[1]) must be stripped before newer replaced hint"
+        );
+        assert!(
+            latest_weak.upgrade().is_some(),
+            "freshly replaced hint must NOT be evicted early by stale dirty_order records"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn ephemeral_create_selfdestruct_capture_and_differential_across_forks() {
+        use ethrex_common::types::{
+            AccountUpdate, BlockHeader, ChainConfig, EIP1559Transaction, Fork, TxKind,
+        };
+        use ethrex_levm::db::Database;
+        use std::collections::BTreeMap;
+
+        struct MapDb {
+            accounts: FxHashMap<Address, AccountState>,
+            storage: FxHashMap<(Address, H256), U256>,
+            codes: FxHashMap<H256, Code>,
+            chain_config: ChainConfig,
+        }
+        impl Database for MapDb {
+            fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(self.accounts.get(&address).cloned().unwrap_or_default())
+            }
+            fn get_storage_value(&self, addr: Address, key: H256) -> Result<U256, DatabaseError> {
+                Ok(self
+                    .storage
+                    .get(&(addr, key))
+                    .copied()
+                    .unwrap_or_else(U256::zero))
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(self.chain_config)
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(self.codes.get(&code_hash).cloned().unwrap_or_default())
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                let len = self
+                    .codes
+                    .get(&code_hash)
+                    .map(|c| c.code().len() as u64)
+                    .unwrap_or(0);
+                Ok(CodeMetadata { length: len })
+            }
+        }
+
+        // Helper: build an initcode that writes slot 1 = 0x42, then SELFDESTRUCTs to either
+        // `beneficiary` (`Some(addr)`) or itself (`None`, using ADDRESS = 0x30).
+        let build_selfdestruct_initcode = |beneficiary: Option<Address>| -> Vec<u8> {
+            let mut ic = vec![
+                0x60, 0x42, // PUSH1 0x42
+                0x60, 0x01, // PUSH1 0x01
+                0x55, // SSTORE(1, 0x42)
+            ];
+            match beneficiary {
+                Some(addr) => {
+                    ic.push(0x73); // PUSH20 beneficiary
+                    ic.extend_from_slice(addr.as_bytes());
+                }
+                None => {
+                    ic.push(0x30); // ADDRESS (self-transfer)
+                }
+            }
+            ic.push(0xff); // SELFDESTRUCT
+            ic
+        };
+
+        // Helper: build a factory bytecode that loads `initcode` into memory and runs CREATE or
+        // CREATE2 (with optional second colliding CREATE2 and post-selfdestruct CALL{value}).
+        let build_factory_code = |initcode: &[u8],
+                                  use_create2: bool,
+                                  value_wei: u8,
+                                  extra_collide_and_send: bool|
+         -> Vec<u8> {
+            assert!(initcode.len() <= 32);
+            let mut padded = [0u8; 32];
+            padded[..initcode.len()].copy_from_slice(initcode);
+            let mut code = Vec::new();
+            // PUSH32 padded_initcode, PUSH1 0, MSTORE
+            code.push(0x7f);
+            code.extend_from_slice(&padded);
+            code.extend_from_slice(&[0x60, 0x00, 0x52]);
+            if use_create2 {
+                // CREATE2(value, offset=0, size=len, salt=0x07) -> addr
+                code.extend_from_slice(&[
+                    0x60,
+                    0x07, // salt
+                    0x60,
+                    initcode.len() as u8, // size
+                    0x60,
+                    0x00, // offset
+                    0x60,
+                    value_wei, // value
+                    0xf5,      // CREATE2
+                ]);
+            } else {
+                // CREATE(value, offset=0, size=len) -> addr
+                code.extend_from_slice(&[
+                    0x60,
+                    initcode.len() as u8, // size
+                    0x60,
+                    0x00, // offset
+                    0x60,
+                    value_wei, // value
+                    0xf0,      // CREATE
+                ]);
+            }
+            if extra_collide_and_send && use_create2 {
+                // Store first CREATE2 address at mem[0x40], run colliding second CREATE2 with
+                // identical salt and store its result (must be 0 per EIP-684) at mem[0x60], then
+                // CALL{value: 5 wei}(addr) to send ETH after SELFDESTRUCT, and RETURN both 32B
+                // CREATE2 results (`mem[0x40..0x80]`).
+                code.extend_from_slice(&[
+                    0x80, // DUP1 (addr1)
+                    0x60,
+                    0x40,
+                    0x52, // MSTORE(0x40, addr1)
+                    0x60,
+                    0x07,
+                    0x60,
+                    initcode.len() as u8,
+                    0x60,
+                    0x00,
+                    0x60,
+                    0x00,
+                    0xf5, // CREATE2 -> addr2 (must be 0)
+                    0x60,
+                    0x60,
+                    0x52, // MSTORE(0x60, addr2)
+                    // CALL(gas=10000, addr1, value=5, 0, 0, 0, 0)
+                    0x60,
+                    0x00,
+                    0x60,
+                    0x00,
+                    0x60,
+                    0x00,
+                    0x60,
+                    0x00,
+                    0x60,
+                    0x05,
+                    0x85,
+                    0x61,
+                    0x27,
+                    0x10,
+                    0xf1,
+                    0x50,
+                    0x50, // POP addr1
+                    0x60,
+                    0x40, // size = 64
+                    0x60,
+                    0x40, // offset = 0x40
+                    0xf3, // RETURN
+                ]);
+                return code;
+            }
+            code.push(0x50); // POP addr
+            code.push(0x00); // STOP
+            code
+        };
+
+        let compute_create2_addr = |deployer: Address, salt: u8, initcode: &[u8]| -> Address {
+            let mut salt_bytes = [0u8; 32];
+            salt_bytes[31] = salt;
+            let init_hash = ethrex_common::utils::keccak(initcode);
+            let mut pre = Vec::with_capacity(85);
+            pre.push(0xff);
+            pre.extend_from_slice(deployer.as_bytes());
+            pre.extend_from_slice(&salt_bytes);
+            pre.extend_from_slice(init_hash.as_bytes());
+            let h = ethrex_common::utils::keccak(&pre);
+            Address::from_slice(&h.as_bytes()[12..])
+        };
+
+        let normalize_updates = |updates: Vec<AccountUpdate>| -> BTreeMap<Address, AccountUpdate> {
+            let mut map = BTreeMap::new();
+            for u in updates {
+                map.insert(u.address, u);
+            }
+            map
+        };
+
+        let sender_addr = Address::from_low_u64_be(0x1001);
+        let beneficiary_addr = Address::from_low_u64_be(0x2002);
+        let coinbase_addr = Address::from_low_u64_be(0x3003);
+        let factory_create = Address::from_low_u64_be(0x4001);
+        let factory_create2_self = Address::from_low_u64_be(0x4002);
+        let factory_create2_cb = Address::from_low_u64_be(0x4003);
+        let factory_nested = Address::from_low_u64_be(0x4004);
+        let factory_preexisting = Address::from_low_u64_be(0x4005);
+        // Contract ALREADY deployed in an earlier tx (with pre-existing balance + storage slot 0)
+        // that executes `SELFDESTRUCT(beneficiary)` — directly exercising EIP-6780's core fork
+        // boundary (deleted in Shanghai, code+storage retained with balance swept in Cancun+).
+        let predeployed_sd_contract = Address::from_low_u64_be(0x4006);
+        let predeployed_slot0 = H256::zero();
+        let predeployed_slot0_val = U256::from(0xdead_beef_u64);
+        let code_predeployed_sd = Code::from_bytecode(
+            Bytes::from({
+                let mut c = vec![0x73]; // PUSH20 beneficiary
+                c.extend_from_slice(beneficiary_addr.as_bytes());
+                c.push(0xff); // SELFDESTRUCT
+                c
+            }),
+            &NativeCrypto,
+        );
+
+        let ic_beneficiary = build_selfdestruct_initcode(Some(beneficiary_addr));
+        let ic_self = build_selfdestruct_initcode(None);
+        let ic_cb = build_selfdestruct_initcode(Some(coinbase_addr));
+
+        let code_create = Code::from_bytecode(
+            Bytes::from(build_factory_code(&ic_beneficiary, false, 77, false)),
+            &NativeCrypto,
+        );
+        let code_c2_self = Code::from_bytecode(
+            Bytes::from(build_factory_code(&ic_self, true, 55, false)),
+            &NativeCrypto,
+        );
+        let code_c2_cb = Code::from_bytecode(
+            Bytes::from(build_factory_code(&ic_cb, true, 33, false)),
+            &NativeCrypto,
+        );
+        let code_nested = Code::from_bytecode(
+            Bytes::from(build_factory_code(&ic_beneficiary, true, 25, true)),
+            &NativeCrypto,
+        );
+        let code_preexisting = Code::from_bytecode(
+            Bytes::from(build_factory_code(&ic_beneficiary, true, 10, false)),
+            &NativeCrypto,
+        );
+        let preexisting_ephemeral =
+            compute_create2_addr(factory_preexisting, 0x07, &ic_beneficiary);
+        let c2_self_ephemeral = compute_create2_addr(factory_create2_self, 0x07, &ic_self);
+        let nested_ephemeral = compute_create2_addr(factory_nested, 0x07, &ic_beneficiary);
+
+        let make_fork_config = |fork: Fork| -> (ChainConfig, BlockHeader) {
+            let mut cfg = ChainConfig {
+                chain_id: 1,
+                homestead_block: Some(0),
+                eip150_block: Some(0),
+                eip155_block: Some(0),
+                eip158_block: Some(0),
+                byzantium_block: Some(0),
+                constantinople_block: Some(0),
+                petersburg_block: Some(0),
+                istanbul_block: Some(0),
+                berlin_block: Some(0),
+                london_block: Some(0),
+                merge_netsplit_block: Some(0),
+                shanghai_time: Some(0),
+                ..Default::default()
+            };
+            if fork >= Fork::Cancun {
+                cfg.cancun_time = Some(0);
+            }
+            if fork >= Fork::Prague {
+                cfg.prague_time = Some(0);
+            }
+            if fork >= Fork::Osaka {
+                cfg.osaka_time = Some(0);
+            }
+            if fork >= Fork::Amsterdam {
+                cfg.amsterdam_time = Some(0);
+            }
+            let mut hdr = header();
+            hdr.coinbase = coinbase_addr;
+            hdr.timestamp = 1_700_000_000;
+            hdr.gas_limit = 30_000_000;
+            hdr.base_fee_per_gas = Some(1);
+            if fork >= Fork::Cancun {
+                hdr.excess_blob_gas = Some(0);
+                hdr.blob_gas_used = Some(0);
+            } else {
+                hdr.excess_blob_gas = None;
+                hdr.blob_gas_used = None;
+            }
+            (cfg, hdr)
+        };
+
+        let make_db = |cfg: ChainConfig| -> Arc<MapDb> {
+            let mut accounts = FxHashMap::default();
+            let mut storage = FxHashMap::default();
+            let mut codes = FxHashMap::default();
+            accounts.insert(
+                sender_addr,
+                AccountState {
+                    nonce: 0,
+                    balance: U256::from(10_000_000_000u64),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+            );
+            accounts.insert(
+                beneficiary_addr,
+                AccountState {
+                    nonce: 0,
+                    balance: U256::from(1_000u64),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+            );
+            accounts.insert(
+                coinbase_addr,
+                AccountState {
+                    nonce: 0,
+                    balance: U256::from(5_000u64),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+            );
+            // Pre-fund the target address for the pre-existing-balance test!
+            accounts.insert(
+                preexisting_ephemeral,
+                AccountState {
+                    nonce: 0,
+                    balance: U256::from(1u64),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: *EMPTY_KECCAK_HASH,
+                },
+            );
+            for (addr, code) in [
+                (factory_create, code_create.clone()),
+                (factory_create2_self, code_c2_self.clone()),
+                (factory_create2_cb, code_c2_cb.clone()),
+                (factory_nested, code_nested.clone()),
+                (factory_preexisting, code_preexisting.clone()),
+                (predeployed_sd_contract, code_predeployed_sd.clone()),
+            ] {
+                let storage_root = if addr == predeployed_sd_contract {
+                    H256::from_low_u64_be(0x9999)
+                } else {
+                    *EMPTY_TRIE_HASH
+                };
+                accounts.insert(
+                    addr,
+                    AccountState {
+                        nonce: 1,
+                        balance: U256::from(1_000_000u64),
+                        storage_root,
+                        code_hash: code.hash,
+                    },
+                );
+                codes.insert(code.hash, code);
+            }
+            storage.insert(
+                (predeployed_sd_contract, predeployed_slot0),
+                predeployed_slot0_val,
+            );
+            Arc::new(MapDb {
+                accounts,
+                storage,
+                codes,
+                chain_config: cfg,
+            })
+        };
+
+        let make_tx = |to: Address| -> Transaction {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 2,
+                max_fee_per_gas: 10,
+                gas_limit: 5_000_000,
+                to: TxKind::Call(to),
+                ..Default::default()
+            })
+        };
+
+        for fork in [
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+        ] {
+            let (cfg, hdr) = make_fork_config(fork);
+            let evm_cfg = EVMConfig::new_from_chain_config(&cfg, &hdr);
+            let blob_fee = get_base_fee_per_blob_gas(hdr.excess_blob_gas, &evm_cfg).unwrap();
+            let store = make_db(cfg);
+
+            // Clean ephemeral cases MUST capture & replay bit-identically on Shanghai..=Osaka,
+            // and MUST be rejected safely on Amsterdam (EIP-8246 DestroyedModified).
+            for target in [
+                factory_create,
+                factory_create2_self,
+                factory_create2_cb,
+                factory_nested,
+            ] {
+                let tx = make_tx(target);
+
+                // 1. Canonical execution baseline
+                let mut canonical_db = GeneralizedDatabase::new(store.clone());
+                let canonical_report = LEVM::execute_tx_in_block(
+                    &tx,
+                    sender_addr,
+                    &hdr,
+                    &mut canonical_db,
+                    VMType::L1,
+                    blob_fee,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut None,
+                    false,
+                    false,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                )
+                .unwrap();
+                assert!(
+                    canonical_report.is_success(),
+                    "expected factory tx to succeed on {fork:?} for {target:?}, got {:?}",
+                    canonical_report.result
+                );
+                let canonical_updates =
+                    normalize_updates(canonical_db.get_state_transitions_tx().unwrap());
+
+                // 2. Speculative warm + capture
+                let mut warm_db = GeneralizedDatabase::new(store.clone());
+                let cb_before = coinbase_balance(&mut warm_db, coinbase_addr).unwrap();
+                warm_db.tx_reads = Some(TxReads::default());
+                let warm_report = LEVM::execute_tx_in_block(
+                    &tx,
+                    sender_addr,
+                    &hdr,
+                    &mut warm_db,
+                    VMType::L1,
+                    blob_fee,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut None,
+                    false,
+                    false,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                )
+                .unwrap();
+                let captured = WarmedTx::capture(
+                    &mut warm_db,
+                    warm_report,
+                    sender_addr,
+                    coinbase_addr,
+                    cb_before,
+                    true,
+                    None,
+                    &NativeCrypto,
+                );
+
+                if target == factory_nested {
+                    assert_eq!(
+                        canonical_report.output.len(),
+                        64,
+                        "nested factory must return both CREATE2 results on {fork:?}"
+                    );
+                    assert_eq!(
+                        Address::from_slice(&canonical_report.output[12..32]),
+                        nested_ephemeral,
+                        "first CREATE2 must succeed and return nested_ephemeral on {fork:?}"
+                    );
+                    assert_eq!(
+                        &canonical_report.output[32..64],
+                        &[0u8; 32],
+                        "second colliding CREATE2 must return 0 per EIP-684 on {fork:?}"
+                    );
+                }
+                if fork >= Fork::Amsterdam {
+                    assert!(
+                        captured.is_none(),
+                        "Amsterdam EIP-8246 DestroyedModified must be rejected by capture for {target:?}"
+                    );
+                    // Verify Amsterdam EIP-8246 canonical state directly: SELFDESTRUCT preserves
+                    // balance on self-destruct (no ETH burn) while clearing nonce, code, and
+                    // storage, whereas beneficiary transfers leave the ephemeral account empty.
+                    if target == factory_create2_self {
+                        let self_u = canonical_updates.get(&c2_self_ephemeral).expect(
+                            "Amsterdam EIP-8246 must preserve balance on same-tx SELFDESTRUCT(self)",
+                        );
+                        assert!(!self_u.removed);
+                        let info = self_u.info.as_ref().expect("preserved balance info");
+                        assert_eq!(info.balance, U256::from(55u64));
+                        assert_eq!(info.nonce, 0);
+                        assert_eq!(info.code_hash, *EMPTY_KECCAK_HASH);
+                        assert!(self_u.added_storage.is_empty());
+                    } else if target == factory_create {
+                        let ben_u = canonical_updates
+                            .get(&beneficiary_addr)
+                            .expect("beneficiary update");
+                        assert_eq!(ben_u.info.as_ref().unwrap().balance, U256::from(1_077u64));
+                    } else if target == factory_create2_cb {
+                        let cb_u = canonical_updates
+                            .get(&coinbase_addr)
+                            .expect("coinbase update");
+                        assert_eq!(
+                            cb_u.info.as_ref().unwrap().balance,
+                            U256::from(5_033u64) + U256::from(canonical_report.gas_used) * 2
+                        );
+                    }
+                    continue;
+                }
+
+                // Verify fork-specific pre-Amsterdam (Shanghai..Osaka) canonical state directly:
+                // same-tx SELFDESTRUCT(self) burns ETH and wipes the ephemeral account completely,
+                // while beneficiary/coinbase transfers credit the exact expected wei.
+                if target == factory_create2_self {
+                    assert!(
+                        !canonical_updates.contains_key(&c2_self_ephemeral),
+                        "pre-Amsterdam same-tx SELFDESTRUCT(self) must burn balance and emit zero account update on {fork:?}"
+                    );
+                } else if target == factory_create {
+                    let ben_u = canonical_updates
+                        .get(&beneficiary_addr)
+                        .expect("beneficiary update");
+                    assert_eq!(ben_u.info.as_ref().unwrap().balance, U256::from(1_077u64));
+                } else if target == factory_create2_cb {
+                    let cb_u = canonical_updates
+                        .get(&coinbase_addr)
+                        .expect("coinbase update");
+                    assert_eq!(
+                        cb_u.info.as_ref().unwrap().balance,
+                        U256::from(5_033u64) + U256::from(canonical_report.gas_used) * 2
+                    );
+                }
+
+                let warmed_tx = captured.unwrap_or_else(|| {
+                    panic!(
+                        "expected clean ephemeral CREATE+SELFDESTRUCT capture to succeed on {fork:?} for {target:?}"
+                    )
+                });
+                // Verify ephemeral address has zero account/slot writes and strict read check.
+                if target == factory_create2_self {
+                    assert!(
+                        !warmed_tx
+                            .accounts
+                            .iter()
+                            .any(|w| w.address == c2_self_ephemeral),
+                        "ephemeral destroyed address must emit zero account writes"
+                    );
+                    assert!(
+                        !warmed_tx
+                            .slots
+                            .iter()
+                            .any(|s| s.address == c2_self_ephemeral),
+                        "ephemeral destroyed address must emit zero slot writes"
+                    );
+                    let read_check = warmed_tx
+                        .account_reads
+                        .iter()
+                        .find(|r| r.address == c2_self_ephemeral)
+                        .expect("ephemeral address must have a strict read check");
+                    assert!(read_check.exact_balance && read_check.exact_nonce);
+                    assert!(!read_check.before.exists);
+                }
+
+                // 3. Replay on fresh DB and verify bit-identical report & state transitions.
+                let mut replay_db = GeneralizedDatabase::new(store.clone());
+                assert!(
+                    warmed_tx
+                        .holds(&replay_db, &tx, &hdr, blob_fee, true)
+                        .unwrap(),
+                    "holds() must succeed on unmodified parent state ({fork:?}, {target:?})"
+                );
+
+                // Conflict invalidation check on CREATE2 self-destruct: if an earlier tx funded
+                // `c2_self_ephemeral` with 1 wei, `holds()` MUST return false!
+                if target == factory_create2_self {
+                    let mut conflicted_db = GeneralizedDatabase::new(store.clone());
+                    let funded = conflicted_db.get_account_mut(c2_self_ephemeral).unwrap();
+                    funded.info.balance = U256::from(1);
+                    funded.exists = true;
+                    assert!(
+                        !warmed_tx
+                            .holds(&conflicted_db, &tx, &hdr, blob_fee, true)
+                            .unwrap(),
+                        "funding ephemeral CREATE2 address before replay must invalidate holds()"
+                    );
+                }
+
+                let (replay_report, _) = warmed_tx
+                    .apply(&mut replay_db, coinbase_addr, None)
+                    .unwrap();
+                let replay_updates =
+                    normalize_updates(replay_db.get_state_transitions_tx().unwrap());
+
+                assert_eq!(replay_report.result, canonical_report.result);
+                assert_eq!(replay_report.gas_used, canonical_report.gas_used);
+                assert_eq!(replay_report.gas_refunded, canonical_report.gas_refunded);
+                assert_eq!(replay_report.logs, canonical_report.logs);
+                assert_eq!(
+                    replay_updates, canonical_updates,
+                    "state transitions diverged on {fork:?} for {target:?}"
+                );
+            }
+
+            // Pre-existing account with 1 wei balance executing SELFDESTRUCT MUST NOT capture!
+            let tx_pre = make_tx(factory_preexisting);
+            let mut warm_db = GeneralizedDatabase::new(store.clone());
+            let cb_before = coinbase_balance(&mut warm_db, coinbase_addr).unwrap();
+            warm_db.tx_reads = Some(TxReads::default());
+            let report_pre = LEVM::execute_tx_in_block(
+                &tx_pre,
+                sender_addr,
+                &hdr,
+                &mut warm_db,
+                VMType::L1,
+                blob_fee,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut None,
+                false,
+                false,
+                &NativeCrypto,
+                evm_cfg,
+                1,
+                None,
+            )
+            .unwrap();
+            let cap_pre = WarmedTx::capture(
+                &mut warm_db,
+                report_pre,
+                sender_addr,
+                coinbase_addr,
+                cb_before,
+                true,
+                None,
+                &NativeCrypto,
+            );
+            assert!(
+                cap_pre.is_none(),
+                "pre-existing funded address destroyed by SELFDESTRUCT must NOT capture on {fork:?}"
+            );
+
+            // Core EIP-6780 fork boundary: calling a contract ALREADY deployed in an earlier tx
+            // that executes `SELFDESTRUCT(beneficiary)`.
+            // - Shanghai: contract is deleted (`removed = true`, code & storage gone); capture
+            //   rejects `Destroyed` pre-existing account cleanly.
+            // - Cancun/Prague/Osaka: EIP-6780 retains code, nonce, and storage (`slot 0 ==
+            //   0xdead_beef`) while sweeping balance to `beneficiary`; capture succeeds and
+            //   warmed replay matches canonical execution bit-for-bit.
+            // - Amsterdam: EIP-6780 retains code/nonce/storage identically to canonical execution.
+            let tx_predep = make_tx(predeployed_sd_contract);
+            let mut canon_predep_db = GeneralizedDatabase::new(store.clone());
+            let canon_predep_rep = LEVM::execute_tx_in_block(
+                &tx_predep,
+                sender_addr,
+                &hdr,
+                &mut canon_predep_db,
+                VMType::L1,
+                blob_fee,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut None,
+                false,
+                false,
+                &NativeCrypto,
+                evm_cfg,
+                1,
+                None,
+            )
+            .unwrap();
+            assert!(canon_predep_rep.is_success());
+            let canon_predep_slot0 = canon_predep_db
+                .storage_value(predeployed_sd_contract, predeployed_slot0)
+                .unwrap();
+            let canon_predep_updates =
+                normalize_updates(canon_predep_db.get_state_transitions_tx().unwrap());
+            let predep_update = canon_predep_updates
+                .get(&predeployed_sd_contract)
+                .expect("predeployed contract update must exist");
+            if fork < Fork::Cancun {
+                assert!(
+                    predep_update.removed && predep_update.removed_storage,
+                    "Shanghai must delete pre-existing contract and its storage on SELFDESTRUCT"
+                );
+            } else {
+                assert!(
+                    !predep_update.removed && !predep_update.removed_storage,
+                    "Cancun+ (EIP-6780) must retain pre-existing contract and storage on SELFDESTRUCT ({fork:?})"
+                );
+                assert_eq!(
+                    canon_predep_slot0, predeployed_slot0_val,
+                    "Cancun+ (EIP-6780) must retain pre-existing storage ({fork:?})"
+                );
+                assert_eq!(
+                    predep_update.info.as_ref().map(|i| i.code_hash),
+                    Some(code_predeployed_sd.hash),
+                    "Cancun+ (EIP-6780) must retain pre-existing bytecode ({fork:?})"
+                );
+                assert_eq!(
+                    predep_update.info.as_ref().map(|i| i.balance),
+                    Some(U256::zero()),
+                    "Cancun+ (EIP-6780) must sweep contract balance to beneficiary ({fork:?})"
+                );
+            }
+            let mut warm_predep_db = GeneralizedDatabase::new(store.clone());
+            let cb_before = coinbase_balance(&mut warm_predep_db, coinbase_addr).unwrap();
+            warm_predep_db.tx_reads = Some(TxReads::default());
+            let warm_predep_rep = LEVM::execute_tx_in_block(
+                &tx_predep,
+                sender_addr,
+                &hdr,
+                &mut warm_predep_db,
+                VMType::L1,
+                blob_fee,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut None,
+                false,
+                false,
+                &NativeCrypto,
+                evm_cfg,
+                1,
+                None,
+            )
+            .unwrap();
+            let cap_predep = WarmedTx::capture(
+                &mut warm_predep_db,
+                warm_predep_rep,
+                sender_addr,
+                coinbase_addr,
+                cb_before,
+                true,
+                None,
+                &NativeCrypto,
+            );
+            if fork < Fork::Cancun {
+                assert!(
+                    cap_predep.is_none(),
+                    "Shanghai deletion of pre-existing contract must NOT capture"
+                );
+            } else {
+                let w = cap_predep.expect(
+                    "Cancun+ EIP-6780 non-deleting SELFDESTRUCT of pre-existing contract should capture",
+                );
+                let mut replay_predep_db = GeneralizedDatabase::new(store.clone());
+                assert!(
+                    w.holds(&replay_predep_db, &tx_predep, &hdr, blob_fee, true)
+                        .unwrap()
+                );
+                let (rep_replay, _) = w.apply(&mut replay_predep_db, coinbase_addr, None).unwrap();
+                assert_eq!(rep_replay.result, canon_predep_rep.result);
+                assert_eq!(rep_replay.gas_used, canon_predep_rep.gas_used);
+                assert_eq!(rep_replay.gas_refunded, canon_predep_rep.gas_refunded);
+                assert_eq!(
+                    replay_predep_db
+                        .storage_value(predeployed_sd_contract, predeployed_slot0)
+                        .unwrap(),
+                    predeployed_slot0_val
+                );
+                let replay_predep_updates =
+                    normalize_updates(replay_predep_db.get_state_transitions_tx().unwrap());
+                assert_eq!(
+                    replay_predep_updates, canon_predep_updates,
+                    "warmed replay of pre-existing contract SELFDESTRUCT diverged on {fork:?}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "rayon")]
@@ -21631,13 +25149,473 @@ mod read_ahead_retry_tests {
     }
 
     #[test]
+    fn select_tail_monster_prelaunches_multi_monster_and_nonce_chain() {
+        // 1. Worker limit sizing scales safely with `fast_cpus / 3` and `pool_threads / 3`.
+        assert_eq!(tail_monster_prelaunch_limit(16, 3), 0);
+        assert_eq!(tail_monster_prelaunch_limit(4, 4), 1);
+        assert_eq!(tail_monster_prelaunch_limit(6, 6), 2);
+        assert_eq!(tail_monster_prelaunch_limit(16, 16), 2);
+        assert_eq!(tail_monster_prelaunch_limit(32, 32), 2);
+
+        // 2. Multi-monster selection picks up to `max_units` distinct non-head senders, and when
+        // one non-head sender has multiple `>= 4 Mgas` txs in the tail, picks that sender's
+        // EARLIEST position (head of its nonce chain) instead of duplicating the sender.
+        let sign_with_nonce = |key: u8, nonce: u64, gas_limit: u64| -> (Transaction, Address) {
+            use ethrex_rlp::encode::PayloadRLPEncode;
+            use k256::ecdsa::SigningKey;
+            let tx = ethrex_common::types::EIP1559Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 10,
+                gas_limit,
+                to: ethrex_common::types::TxKind::Call(Address::from_low_u64_be(0xdead)),
+                ..Default::default()
+            };
+            let mut payload = vec![0x02u8];
+            tx.encode_payload(&mut payload);
+            let signing_key = SigningKey::from_bytes(&[key; 32].into()).unwrap();
+            let (sig, rec) = signing_key
+                .sign_prehash_recoverable(&ethrex_common::utils::keccak(&payload).0)
+                .unwrap();
+            let bytes = sig.to_bytes();
+            let signed =
+                Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+                    signature_r: U256::from_big_endian(&bytes[..32]),
+                    signature_s: U256::from_big_endian(&bytes[32..]),
+                    signature_y_parity: rec.to_byte().into(),
+                    ..tx
+                });
+            let sender = signed.sender(&NativeCrypto).unwrap();
+            (signed, sender)
+        };
+
+        let (a_early, sender_a) = sign_with_nonce(10, 0, 5_000_000);
+        let (a_late_bigger, _) = sign_with_nonce(10, 1, 9_000_000);
+        let (b_tx, sender_b) = sign_with_nonce(11, 0, 7_000_000);
+        let (c_tx, sender_c) = sign_with_nonce(12, 0, 6_000_000);
+        let (d_tx, _sender_d) = sign_with_nonce(13, 0, 4_500_000);
+        let tail_txs = [a_early, b_tx, a_late_bigger, c_tx, d_tx];
+        let head_senders = FxHashSet::default();
+
+        let units = select_tail_monster_prelaunches(
+            &tail_txs,
+            32,
+            &head_senders,
+            3,
+            &NativeCrypto,
+            &|_| false,
+            &|| false,
+        );
+        assert_eq!(units.len(), 3);
+        // Sender A ranked first (9M candidate), and starts at its EARLIEST position (32, nonce 0)!
+        assert_eq!(units[0].sender, sender_a);
+        assert_eq!(units[0].positions, vec![32]);
+        // Sender B ranked second (7M, pos 33), Sender C third (6M, pos 35).
+        assert_eq!(units[1].sender, sender_b);
+        assert_eq!(units[1].positions, vec![33]);
+        assert_eq!(units[2].sender, sender_c);
+        assert_eq!(units[2].positions, vec![35]);
+
+        // 3. End-to-end warm-store block execution with 32 head txs + multi-tx monster sender A
+        // (pos 33 & 34, 5M gas each) + singleton monster sender B (pos 35, 6M gas) + earlier-light
+        // sender C (pos 32 = 21k gas, pos 36 = 5M gas): verifies multi-tx monster continuation runs
+        // cleanly without aborting and every tx's warmed replay matches canonical execution.
+        on_a_warm_store(|| {
+            struct MultiSenderStore;
+            impl Database for MultiSenderStore {
+                fn get_account_state(
+                    &self,
+                    address: Address,
+                ) -> Result<AccountState, DatabaseError> {
+                    if address == Address::from_low_u64_be(0xdead) {
+                        Ok(AccountState::default())
+                    } else {
+                        Ok(AccountState {
+                            nonce: 0,
+                            balance: U256::from(10_000_000_000_000u64),
+                            storage_root: *EMPTY_TRIE_HASH,
+                            code_hash: *EMPTY_KECCAK_HASH,
+                        })
+                    }
+                }
+                fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                    Ok(U256::zero())
+                }
+                fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                    Ok(H256::zero())
+                }
+                fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                    Ok(chain_config())
+                }
+                fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                    Ok(Code::default())
+                }
+                fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+                    Ok(CodeMetadata { length: 0 })
+                }
+            }
+
+            let mut txs = Vec::with_capacity(38);
+            // 32 head txs (keys 20..52)
+            for k in 20u8..52u8 {
+                txs.push(sign_with_nonce(k, 0, 21_000).0);
+            }
+            // Tail pos 32: sender C light tx (nonce 0)
+            txs.push(sign_with_nonce(62, 0, 21_000).0);
+            // Tail pos 33 & 34: multi-tx monster sender A (nonce 0 & 1, 5M gas each)
+            txs.push(sign_with_nonce(60, 0, 5_000_000).0);
+            txs.push(sign_with_nonce(60, 1, 5_000_000).0);
+            // Tail pos 35: singleton monster sender B (6M gas)
+            txs.push(sign_with_nonce(61, 0, 6_000_000).0);
+            // Tail pos 36: sender C monster tx (nonce 1, 5M gas, preceded by light pos 32!)
+            txs.push(sign_with_nonce(62, 1, 5_000_000).0);
+
+            let mut hdr = header();
+            hdr.gas_limit = 60_000_000;
+            hdr.base_fee_per_gas = Some(1);
+            let block = Block {
+                header: hdr,
+                body: ethrex_common::types::BlockBody {
+                    transactions: txs,
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            };
+            let store: Arc<dyn Database> = Arc::new(MultiSenderStore);
+            let warmed = WarmedTxs::new(block.body.transactions.len());
+            let cancelled = AtomicBool::new(false);
+            let target_positions = [32usize, 33, 34, 35, 36];
+            let mut db_replay = GeneralizedDatabase::new(store.clone());
+            let mut db_canon = GeneralizedDatabase::new(store.clone());
+            let mut replayed_positions = vec![false; block.body.transactions.len()];
+            let mut tx_idx_ok = 0usize;
+            // Use a dedicated 9-thread Rayon pool and override `prelaunch_limit = 3` so ALL THREE
+            // tail monsters (singleton B, multi-tx monster A, and earlier-light sender C) are
+            // deterministically pre-launched, continued/handed off, and revoked even on a 1-CPU
+            // runner. Always cancel and join the background warmer before asserting so a timeout
+            // can never hang the scope.
+            warmed
+                .test_prelaunch_limit_override
+                .store(3, Ordering::Relaxed);
+            // Deterministically synchronize on sender C's prelaunch worker claiming tail pos 36
+            // before `raw_tail_units` triggers revocation so this test always exercises the real
+            // in-flight ownership race and verifies the stale guard cannot clobber Wave 1.
+            warmed.test_hold_prelaunch_pos.store(36, Ordering::Relaxed);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(9)
+                .build()
+                .expect("9-thread test pool");
+            let captures_ready = std::thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            store.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&warmed),
+                            true,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    });
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while (0..block.body.transactions.len()).any(|pos| !warmed.has_capture(pos))
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let ready: Vec<bool> = target_positions
+                    .iter()
+                    .map(|&pos| warmed.has_capture(pos))
+                    .collect();
+                cancelled.store(true, Ordering::Release);
+                warmed.finish();
+                handle.join().unwrap();
+                ready
+            });
+            assert_eq!(
+                warmed.test_prelaunch_launched.load(Ordering::Relaxed),
+                3,
+                "expected all 3 tail monsters (B, A, C) to be pre-launched"
+            );
+            assert!(
+                warmed
+                    .test_prelaunch_cont_or_handoff
+                    .load(Ordering::Relaxed)
+                    >= 1,
+                "expected multi-tx monster sender A to exercise continuation or CompletedWithDb handoff"
+            );
+            assert_eq!(
+                warmed.test_prelaunch_revoked.load(Ordering::Relaxed),
+                1,
+                "expected earlier-light sender C active in-flight prelaunch to be revoked and re-captured by Wave 1"
+            );
+            assert!(
+                warmed.test_stale_prelaunch_rejected.load(Ordering::Relaxed) >= 1,
+                "expected revoked prelaunch worker's stale InFlightGuard to be rejected without clobbering Wave 1"
+            );
+            for (&pos, &ready) in target_positions.iter().zip(&captures_ready) {
+                assert!(ready, "expected published capture at tail pos {pos}");
+            }
+            for (i, tx) in block.body.transactions.iter().enumerate() {
+                let s_addr = tx.sender(&NativeCrypto).unwrap();
+                let evm_cfg = EVMConfig::new_from_chain_config(&chain_config(), &block.header);
+                let blob_fee =
+                    get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_cfg).unwrap();
+                let canon_rep = LEVM::execute_tx_in_block(
+                    tx,
+                    s_addr,
+                    &block.header,
+                    &mut db_canon,
+                    VMType::L1,
+                    blob_fee,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut None,
+                    false,
+                    false,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                )
+                .unwrap();
+                if let Some(w) = warmed.take(i)
+                    && w.holds(&db_replay, tx, &block.header, blob_fee, true)
+                        .unwrap()
+                {
+                    let (rep, _) = w
+                        .apply(&mut db_replay, block.header.coinbase, None)
+                        .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                    assert_eq!(rep.result, canon_rep.result);
+                    replayed_positions[i] = true;
+                    tx_idx_ok += 1;
+                } else {
+                    let rep = LEVM::execute_tx_in_block(
+                        tx,
+                        s_addr,
+                        &block.header,
+                        &mut db_replay,
+                        VMType::L1,
+                        blob_fee,
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                        &mut None,
+                        false,
+                        false,
+                        &NativeCrypto,
+                        evm_cfg,
+                        1,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                }
+            }
+            for pos in target_positions {
+                assert!(
+                    replayed_positions[pos],
+                    "expected tail tx at pos {pos} to be captured and replayed"
+                );
+            }
+            assert_eq!(
+                tx_idx_ok,
+                block.body.transactions.len(),
+                "expected all 37 txs (including multi-tx monster chain) to replay cleanly"
+            );
+            let mut u_replay = db_replay.get_state_transitions().unwrap();
+            let mut u_canon = db_canon.get_state_transitions().unwrap();
+            u_replay.sort_by_key(|u| u.address);
+            u_canon.sort_by_key(|u| u.address);
+            assert_eq!(u_replay, u_canon);
+        });
+
+        // 4. Verify early-return / overtake handoff safety AND `CompletedWithDb` preservation:
+        // (a) If a prelaunch worker exits early while `Running`, any queued suffix positions still
+        // ahead of execution are marked `needs_overlay_warm` (ready for Wave 2) instead of dropped.
+        let overtaken_results = WarmedTxs::new(40);
+        overtaken_results.executed.store(34, Ordering::Release);
+        let cont = Mutex::new(PrelaunchContState::Running {
+            queued: vec![
+                (&tail_txs[0], 33), // already passed by execution
+                (&tail_txs[1], 35), // still ahead of execution -> must be marked for Wave 2!
+                (&tail_txs[2], 36), // still ahead of execution -> must be marked for Wave 2!
+            ],
+            sealed: true,
+        });
+        {
+            let _guard = FinishPrelaunchContOnDrop {
+                cont: Some(&cont),
+                results: &overtaken_results,
+            };
+        }
+        assert!(matches!(
+            *cont.lock().unwrap(),
+            PrelaunchContState::Finished
+        ));
+        assert!(
+            !overtaken_results.slots[33]
+                .slot
+                .lock()
+                .unwrap()
+                .needs_overlay_warm
+        );
+        assert!(
+            overtaken_results.slots[35]
+                .slot
+                .lock()
+                .unwrap()
+                .needs_overlay_warm
+        );
+        assert!(
+            overtaken_results.slots[36]
+                .slot
+                .lock()
+                .unwrap()
+                .needs_overlay_warm
+        );
+        // (b) When a prelaunch worker finishes `mpos` cleanly before `raw_tail_units` seals it and
+        // parks `CompletedWithDb`, `FinishPrelaunchContOnDrop` preserves the parked warm DB so
+        // `raw_tail_units` can claim it and run the adjacent suffix immediately.
+        struct DummyDb;
+        impl Database for DummyDb {
+            fn get_account_state(&self, _: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(chain_config())
+            }
+            fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+        let parked_cont = Mutex::new(PrelaunchContState::CompletedWithDb(Box::new(
+            GeneralizedDatabase::new(Arc::new(DummyDb)),
+        )));
+        {
+            let _guard = FinishPrelaunchContOnDrop {
+                cont: Some(&parked_cont),
+                results: &overtaken_results,
+            };
+        }
+        assert!(matches!(
+            *parked_cont.lock().unwrap(),
+            PrelaunchContState::CompletedWithDb(_)
+        ));
+        // (c) Verify `MAX_PRELAUNCH_CONT_TXS` (3) is enforced identically across BOTH `Running`
+        // and `CompletedWithDb` orderings for a below-threshold 5-tx sender group (`[5M, 21k*4]`,
+        // total < 30M and all txs < 8M): neither ordering hands >3 suffix txs to a prelaunch lane
+        // or turns them into unchecked `SplitSuffix` warmups; both keep the group in Wave 1 (and
+        // `Running` revokes the active prelaunch worker while `CompletedWithDb` drops its parked
+        // DB cleanly).
+        let long_chain_txs: Vec<Transaction> = (0..5u64)
+            .map(|n| sign_with_nonce(77, n, if n == 0 { 5_000_000 } else { 21_000 }).0)
+            .collect();
+        let long_chain_unit = WarmUnit {
+            sender: long_chain_txs[0].sender(&NativeCrypto).unwrap(),
+            txs: long_chain_txs.iter().collect(),
+            positions: vec![40, 41, 42, 43, 44],
+            split: false,
+            prior_head_sender: false,
+        };
+        let running_ctrl = TailPrelaunchControl {
+            abort: Arc::new(AtomicBool::new(false)),
+            cont: Mutex::new(PrelaunchContState::Running {
+                queued: Vec::new(),
+                sealed: false,
+            }),
+        };
+        assert!(matches!(
+            coordinate_prelaunch_lead_sender(&long_chain_unit, 60_000_000, &running_ctrl),
+            PrelaunchLeadDisposition::KeepGroupedInWave1 {
+                revoke_in_flight: true
+            }
+        ));
+        assert!(running_ctrl.abort.load(Ordering::Acquire));
+        let completed_ctrl = TailPrelaunchControl {
+            abort: Arc::new(AtomicBool::new(false)),
+            cont: Mutex::new(PrelaunchContState::CompletedWithDb(Box::new(
+                GeneralizedDatabase::new(Arc::new(DummyDb)),
+            ))),
+        };
+        assert!(matches!(
+            coordinate_prelaunch_lead_sender(&long_chain_unit, 60_000_000, &completed_ctrl),
+            PrelaunchLeadDisposition::KeepGroupedInWave1 {
+                revoke_in_flight: false
+            }
+        ));
+        assert!(matches!(
+            *completed_ctrl.cont.lock().unwrap(),
+            PrelaunchContState::Finished
+        ));
+
+        // 5. Verify panic-after-dequeue safety: once a suffix batch has been taken out of
+        // `PrelaunchContState`, a panic during execution of an earlier item in that batch still
+        // marks the panicked item and all remaining suffix positions ahead of execution for Wave 2.
+        let panic_results = WarmedTxs::new(40);
+        panic_results.executed.store(35, Ordering::Release);
+        let dequeued_batch = vec![(&tail_txs[0], 34), (&tail_txs[1], 36), (&tail_txs[2], 37)];
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut batch_guard = MarkBatchRemainderOnDrop {
+                batch: &dequeued_batch,
+                next_idx: 0,
+                keep_results: true,
+                results: &panic_results,
+            };
+            // Mark first item done (idx 0 -> next_idx = 1), then simulate a panic on idx 1.
+            batch_guard.next_idx = 1;
+            panic!("simulated mid-batch worker panic");
+        }));
+        assert!(panic_res.is_err());
+        assert!(
+            !panic_results.slots[34]
+                .slot
+                .lock()
+                .unwrap()
+                .needs_overlay_warm
+        );
+        assert!(
+            panic_results.slots[36]
+                .slot
+                .lock()
+                .unwrap()
+                .needs_overlay_warm
+        );
+        assert!(
+            panic_results.slots[37]
+                .slot
+                .lock()
+                .unwrap()
+                .needs_overlay_warm
+        );
+    }
+
+    #[test]
     fn in_flight_finish_if_not_aborted_preserves_overlay_rewarm_marker() {
         let make_dummy_tx = || WarmedTx {
             sender_nonce: Some(0),
             account_reads: Vec::new(),
             slot_reads: Vec::new(),
-            accounts: Vec::new(),
-            slots: Vec::new(),
+            accounts: Arc::from([]),
+            slots: Arc::from([]),
             codes: Vec::new(),
             coinbase_credit: U256::zero(),
             coinbase_touch: None,
@@ -21697,6 +25675,80 @@ mod read_ahead_retry_tests {
             );
             assert!(warmed.slots[2].ready_for_wave2.load(Ordering::Acquire));
         }
+
+        // Ordering 3: revocation before try_begin_in_flight_with_meta prevents a revoked tail
+        // worker from claiming the slot under the mutex, AND `invalidate_in_flight` releases an
+        // active revoked claim via generation bump so Wave 1 can immediately claim and publish
+        // without the revoked guard clobbering it on exit.
+        let abort3 = AtomicBool::new(true);
+        warmed.invalidate_in_flight(3);
+        assert!(
+            warmed
+                .try_begin_in_flight_with_meta(3, 0, None, Some(&abort3))
+                .is_none(),
+            "revoked worker must not acquire in-flight ownership"
+        );
+        assert!(!warmed.is_in_flight(3));
+        let stale_guard = warmed
+            .try_begin_in_flight_with_meta(3, 0, Some(0), None)
+            .expect("slot 3 initially claimable");
+        warmed.invalidate_in_flight(3);
+        assert!(!warmed.is_in_flight(3));
+        let wave1_guard = warmed
+            .try_begin_in_flight_with_meta(3, 0, Some(1), None)
+            .expect("Wave 1 must immediately re-claim slot after invalidate_in_flight");
+        wave1_guard.finish(Some(make_dummy_tx()));
+        // Late drop/finish of the stale revoked guard must be a no-op and preserve Wave 1's tx.
+        stale_guard.finish_if_not_aborted(None, Some(&abort3));
+        assert!(warmed.has_capture(3));
+
+        // Ordering 4: live two-thread synchronized race where a prelaunch worker actively holds
+        // the slot when tail grouping revokes it and Wave 1 claims + publishes the replacement.
+        // Uses bounded `sync_channel` handshakes (no `Barrier`) so a failed assertion drops the
+        // sender and unblocks the worker immediately instead of deadlocking the scope.
+        let live_warmed = WarmedTxs::new(2);
+        let live_abort = AtomicBool::new(false);
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let live_warmed_ref = &live_warmed;
+        let live_abort_ref = &live_abort;
+        std::thread::scope(|s| {
+            let revoked_worker = s.spawn(move || {
+                let guard = live_warmed_ref
+                    .try_begin_in_flight_with_meta(0, 0, Some(0), Some(live_abort_ref))
+                    .expect("prelaunch worker claims slot 0");
+                let _ = claimed_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                let mut stale_tx = make_dummy_tx();
+                stale_tx.report.gas_used = 99_999;
+                guard.finish_if_not_aborted(Some(stale_tx), Some(live_abort_ref));
+            });
+            claimed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker must claim slot 0");
+            live_abort.store(true, Ordering::Release);
+            live_warmed.invalidate_in_flight(0);
+            live_warmed.mark_needs_overlay_warm(0);
+            let w1_guard = live_warmed.try_begin_in_flight_with_meta(0, 0, Some(1), None);
+            let claimed_ok = if let Some(guard) = w1_guard {
+                let mut w1_tx = make_dummy_tx();
+                w1_tx.report.gas_used = 21_000;
+                guard.finish(Some(w1_tx));
+                true
+            } else {
+                false
+            };
+            let _ = release_tx.send(());
+            revoked_worker.join().unwrap();
+            assert!(
+                claimed_ok,
+                "Wave 1 must claim slot 0 immediately while revoked worker is still live"
+            );
+        });
+        let final_tx = live_warmed
+            .take(0)
+            .expect("Wave 1 capture must survive live revoked worker exit");
+        assert_eq!(final_tx.report.gas_used, 21_000);
     }
 
     #[derive(Debug)]

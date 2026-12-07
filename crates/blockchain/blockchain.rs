@@ -2561,9 +2561,9 @@ impl Blockchain {
                                             )
                                         });
                                         if let Some(ref batch) = trie_batch
-                                            && !seeded_trie_hints.is_empty()
                                             && ethrex_vm::backends::levm::should_speculative_trie_prefetch()
                                             && let Some(warmed) = warmed
+                                            && warmed.has_seeded_trie_work(&seeded_trie_hints)
                                         {
                                             let (slots, accounts) = warmed
                                                 .collect_seeded_unwarmed_trie_keys(
@@ -2573,6 +2573,8 @@ impl Blockchain {
                                                     &|| cancelled_ref.load(Ordering::Acquire),
                                                 );
                                             batch.record_and_flush_seeded(slots, accounts);
+                                        } else if let Some(warmed) = warmed {
+                                            warmed.clear_seeded_unwarmed_trie_views();
                                         }
                                         let writes_sink: Option<
                                             &dyn ethrex_vm::backends::levm::WarmWritesSink,
