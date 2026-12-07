@@ -195,11 +195,16 @@ async fn apply_fork_choice_with_hook(
         }
 
         // Find blocks that will be part of the new canonical chain.
-        let Some(new_canonical_blocks) =
-            find_link_with_canonical_chain(store, &head, head_is_canonical).await?
-        else {
-            return Err(InvalidForkChoice::UnlinkedHead);
-        };
+        let new_canonical_blocks =
+            match find_link_with_canonical_chain(store, &head, head_is_canonical).await? {
+                CanonicalLinkOutcome::Linked(branch) => branch,
+                CanonicalLinkOutcome::MissingAncestor(missing_hash) => {
+                    return Err(InvalidForkChoice::MissingOrCorruptBody(missing_hash));
+                }
+                CanonicalLinkOutcome::Unlinked => {
+                    return Err(InvalidForkChoice::UnlinkedHead);
+                }
+            };
         (head_is_canonical, new_canonical_blocks)
     };
 
@@ -317,7 +322,7 @@ async fn apply_fork_choice_with_hook(
     }
     let maintenance_guard =
         before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_with_restore_guard);
-    let mut guards = FcuCommitGuards {
+    let guards = FcuCommitGuards {
         maintenance_guard,
         safe_commit_pause,
         fcu_guard,
@@ -327,6 +332,10 @@ async fn apply_fork_choice_with_hook(
     let safe_num = safe_res.map(|h| h.number);
     let finalized_num = finalized_res.map(|h| h.number);
     let commit_res = tokio::task::spawn_blocking(move || {
+        // Force capture of the entire `guards` struct (disabling Rust 2021+ disjoint field
+        // capture) so all fields drop strictly in struct declaration order even if Tokio drops
+        // the queued task before it starts.
+        let mut guards = guards;
         let head_number = commit_head.number;
         let outcome = commit_store.forkchoice_update_commit_durable_sync(
             &guards.fcu_guard,
@@ -456,16 +465,22 @@ fn check_order(
 // - Ok(Some([])): the block is already canonical.
 // - Ok(Some(branch)): the "branch" is a sequence of blocks that connects the ancestor and the
 //   descendant.
+enum CanonicalLinkOutcome {
+    Linked(Vec<(BlockNumber, BlockHash)>),
+    MissingAncestor(BlockHash),
+    Unlinked,
+}
+
 async fn find_link_with_canonical_chain(
     store: &Store,
     block_header: &BlockHeader,
     block_is_canonical: bool,
-) -> Result<Option<Vec<(BlockNumber, BlockHash)>>, StoreError> {
+) -> Result<CanonicalLinkOutcome, StoreError> {
     let mut block_number = block_header.number;
     let mut branch = Vec::new();
 
     if block_is_canonical {
-        return Ok(Some(branch));
+        return Ok(CanonicalLinkOutcome::Linked(branch));
     }
 
     let genesis_number = store.get_earliest_block_number().await?;
@@ -478,12 +493,12 @@ async fn find_link_with_canonical_chain(
         // Check that the parent exists.
         let parent_header = match store.get_block_header_by_hash(parent_hash) {
             Ok(Some(header)) => header,
-            Ok(None) => return Ok(None),
+            Ok(None) => return Ok(CanonicalLinkOutcome::MissingAncestor(parent_hash)),
             Err(error) => return Err(error),
         };
 
         if is_canonical(store, block_number, parent_hash)? {
-            return Ok(Some(branch));
+            return Ok(CanonicalLinkOutcome::Linked(branch));
         } else {
             branch.push((block_number, parent_hash));
         }
@@ -491,7 +506,7 @@ async fn find_link_with_canonical_chain(
         header = parent_header;
     }
 
-    Ok(None)
+    Ok(CanonicalLinkOutcome::Unlinked)
 }
 
 // ===========================================================================
@@ -660,9 +675,16 @@ async fn reorg_apply_deep(
     // Branch is head's non-canonical ancestors, in descending order. The
     // deepest entry's `(number-1)` is the pivot. Head itself is NOT in the
     // branch and must be appended to the replay list below.
-    let new_canonical_blocks = find_link_with_canonical_chain(store, &head, head_is_canonical)
-        .await?
-        .ok_or(InvalidForkChoice::UnlinkedHead)?;
+    let new_canonical_blocks =
+        match find_link_with_canonical_chain(store, &head, head_is_canonical).await? {
+            CanonicalLinkOutcome::Linked(branch) => branch,
+            CanonicalLinkOutcome::MissingAncestor(missing_hash) => {
+                return Err(InvalidForkChoice::MissingOrCorruptBody(missing_hash));
+            }
+            CanonicalLinkOutcome::Unlinked => {
+                return Err(InvalidForkChoice::UnlinkedHead);
+            }
+        };
 
     let pivot_number = match new_canonical_blocks.last() {
         Some((n, _)) => n.saturating_sub(1),
@@ -971,7 +993,7 @@ async fn reorg_apply_deep(
         _reorg_guard: crate::ReorgGuard,
     }
     let maintenance_guard = blockchain.invalidate_fcu_pool_maintenance_with_restore_guard();
-    let mut guards = ReorgCommitGuards {
+    let guards = ReorgCommitGuards {
         abort_guard,
         maintenance_guard,
         safe_commit_pause: Some(safe_commit_pause),
@@ -984,6 +1006,10 @@ async fn reorg_apply_deep(
     let finalized_num = finalized_res.map(|h| h.number);
     let has_reorg_marker = reorg_marker.is_some();
     let commit_res = tokio::task::spawn_blocking(move || {
+        // Force capture of the entire `guards` struct (disabling Rust 2021+ disjoint field
+        // capture) so all fields drop strictly in struct declaration order even if Tokio drops
+        // the queued task before it starts.
+        let mut guards = guards;
         let head_number = commit_head.number;
         let outcome = commit_store.forkchoice_update_commit_durable_sync(
             &guards.fcu_guard,
@@ -1114,7 +1140,7 @@ async fn verify_branch_validated_and_pinnable_async(
                         block_number = num,
                         "Branch block not found although it was just retrieved from the DB"
                     );
-                    return Err(InvalidForkChoice::UnlinkedHead);
+                    return Err(InvalidForkChoice::MissingOrCorruptBody(hash));
                 };
                 let rem = remaining();
                 if rem.is_zero() {
@@ -1251,8 +1277,8 @@ fn run_reorg_replay(
         // `MissingOrCorruptBody(block_hash)` for targeted peer refetch while other DB I/O errors
         // still propagate as `InvalidForkChoice::StoreError`.
         let Some(header) = store.get_block_header_by_hash(block_hash)? else {
-            warn!(%number, %block_hash, "deep-reorg: side-chain block header missing; requesting sync");
-            return Err(InvalidForkChoice::Syncing);
+            warn!(%number, %block_hash, "deep-reorg: side-chain block header missing; requesting header+body refetch");
+            return Err(InvalidForkChoice::MissingOrCorruptBody(block_hash));
         };
         let body = match handle.block_on(store.get_block_body_by_hash(block_hash)) {
             Ok(Some(body)) => body,

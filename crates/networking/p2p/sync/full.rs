@@ -163,11 +163,12 @@ pub async fn sync_cycle_full(
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,
     mut sync_head: H256,
+    expected_canonical_epoch: Option<u64>,
     store: Store,
     diagnostics: &Arc<RwLock<SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
     let local_head = store.get_latest_block_number()?;
-    let mut sync_epoch = store.canonical_epoch();
+    let mut sync_epoch = expected_canonical_epoch.unwrap_or_else(|| store.canonical_epoch());
     let eth_capable_peers = peers.eth_capable_peer_count().await;
     info!(
         local_head,
@@ -584,6 +585,7 @@ pub async fn sync_cycle_full(
     // returns without sending the final batch), it stays false so we don't falsely report
     // catching up to the consensus head below.
     let mut reached_target = false;
+    let mut superseded_by_fcu = false;
     while let Some(result) = body_rx.recv().await {
         let (blocks, final_batch) = result?;
         debug!(
@@ -592,7 +594,7 @@ pub async fn sync_cycle_full(
             blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
             blocks.last().ok_or(SyncError::NoBlocks)?.hash()
         );
-        add_blocks_in_batch(
+        let applied = add_blocks_in_batch(
             blockchain.clone(),
             cancel_token.clone(),
             blocks,
@@ -602,13 +604,25 @@ pub async fn sync_cycle_full(
             &mut sync_epoch,
         )
         .await?;
+        if !applied {
+            // A concurrent Engine FCU superseded this FullSync cycle's canonical epoch: abort the
+            // remaining batches immediately so SyncManager can immediately re-evaluate the latest
+            // target without falsely reporting `reached_target`.
+            superseded_by_fcu = true;
+            break;
+        }
         if final_batch {
             reached_target = true;
         }
     }
 
-    // Ensure the download task completes and propagate any panics
+    // Drop the receiver before awaiting `download_task` so an early break on epoch supersession
+    // lets the producer exit promptly instead of deadlocking on a full bounded channel.
+    drop(body_rx);
     download_task.await?;
+    if superseded_by_fcu {
+        return Ok(());
+    }
 
     // Execute pending blocks, but only if the downloaded chain they build on was fully
     // executed first. The oldest pending block's parent is the rewound `sync_head`, i.e. the
@@ -636,7 +650,7 @@ pub async fn sync_cycle_full(
                 pending_blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
                 pending_blocks.last().ok_or(SyncError::NoBlocks)?.hash()
             );
-            add_blocks_in_batch(
+            let applied = add_blocks_in_batch(
                 blockchain.clone(),
                 cancel_token.clone(),
                 pending_blocks,
@@ -646,7 +660,9 @@ pub async fn sync_cycle_full(
                 &mut sync_epoch,
             )
             .await?;
-            reached_target = true;
+            if applied {
+                reached_target = true;
+            }
         }
     }
 
@@ -679,7 +695,7 @@ async fn add_blocks_in_batch(
     store: Store,
     peers: &mut PeerHandler,
     sync_epoch: &mut u64,
-) -> Result<(), SyncError> {
+) -> Result<bool, SyncError> {
     let execution_start = Instant::now();
     // Copy some values for later
     let blocks_len = blocks.len();
@@ -760,6 +776,10 @@ async fn add_blocks_in_batch(
         return Err(err.into());
     }
 
+    // Invalidate any in-flight Engine FCU mempool maintenance sweep before updating canonical
+    // state so a superseded Engine sweep cannot evict transactions using old-branch nonces;
+    // restored automatically if this batch is superseded or fails.
+    let mut maintenance_guard = blockchain.invalidate_fcu_pool_maintenance_with_restore_guard();
     let Some(new_epoch) = store
         .forkchoice_update_if_epoch_matches(
             *sync_epoch,
@@ -778,8 +798,9 @@ async fn add_blocks_in_batch(
             %last_block_hash,
             "FullSync batch superseded by a concurrent forkchoice update; skipping canonical head update"
         );
-        return Ok(());
+        return Ok(false);
     };
+    maintenance_guard.disarm();
     *sync_epoch = new_epoch;
 
     let execution_time: f64 = execution_start.elapsed().as_millis() as f64 / 1000.0;
@@ -795,7 +816,7 @@ async fn add_blocks_in_batch(
         last_block_number,
         last_block_hash
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Executes the given blocks and stores them.

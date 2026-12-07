@@ -683,6 +683,10 @@ impl TrieLayerCache {
         self.reorg_generation = reorg_generation;
     }
 
+    pub(crate) fn set_committed_disk_root(&mut self, root: H256) {
+        self.committed_disk_root = Some(root);
+    }
+
     /// Installs an overlay on this cache. Subsequent reads that miss the layer chain
     /// will consult the overlay before falling through to disk. Replaces any
     /// previously-installed overlay.
@@ -1176,6 +1180,18 @@ impl TrieLayerCache {
             // this should not happen there. L2 can legitimately keep the same root on empty blocks
             // because it has no system contract calls.
             tracing::trace!("parent == state_root but key_values not empty");
+            return;
+        }
+        // Do not reinsert a layer whose post-state root is already committed on disk when no
+        // in-memory parent layer exists in this cache (e.g. a late re-execution of an
+        // already-flushed block after its layer was pruned). Re-inserting it would cause
+        // `chain_passes_through` and `get_commitable_by_depth_strict_ancestry` to walk past
+        // the committed disk root.
+        if self.overlay.is_none()
+            && self.committed_disk_root == Some(state_root)
+            && !self.layers.contains_key(&parent)
+            && !self.has_alternate_for_root(parent)
+        {
             return;
         }
         if let Some(existing) = self.layers.get(&state_root) {

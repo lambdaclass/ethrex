@@ -378,16 +378,30 @@ impl EarliestBalError {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether an earlier transaction's DB error (or, when no DB error is held, an earlier
-    /// transaction's BAL mismatch) is already recorded.
+    /// Whether an earlier transaction's error is already recorded.
     pub fn precedes(&self, tx_idx: usize) -> bool {
         let held = self.held();
-        if let Some((failed_db, _)) = held.db_error {
-            return failed_db < tx_idx;
-        }
-        held.mismatch
+        held.db_error
             .as_ref()
-            .is_some_and(|(failed, _)| *failed < tx_idx)
+            .is_some_and(|(failed_db, _)| *failed_db < tx_idx)
+            || held
+                .mismatch
+                .as_ref()
+                .is_some_and(|(failed_mismatch, _)| *failed_mismatch < tx_idx)
+    }
+
+    /// Whether an earlier transaction's database error is already recorded.
+    ///
+    /// Parallel BAL execution uses this rather than [`Self::precedes`] so a lower-index BAL
+    /// mismatch never prunes a later transaction whose execution or validation observes a
+    /// backing-store `EvmError::DB` (infrastructure failure), which takes priority
+    /// deterministically regardless of worker scheduling.
+    #[cfg(feature = "rayon")]
+    pub(crate) fn precedes_db_error(&self, tx_idx: usize) -> bool {
+        let held = self.held();
+        held.db_error
+            .as_ref()
+            .is_some_and(|(failed_db, _)| *failed_db < tx_idx)
     }
 
     /// Holds `err` as transaction `tx_idx`'s error. Database errors are stored separately so a
@@ -539,21 +553,29 @@ impl IsDbError for BalValidationError {
 }
 
 /// Like [`first_failure_by_key`], but prioritizes database errors over lower-key BAL mismatches
-/// across both passes so an observed backing-store failure is never shadowed by a deterministic
-/// key-ordered mismatch.
+/// across both passes while preserving the lowest-key DB error observed in either pass (even if
+/// a transient DB error seen in pass 1 does not reproduce on retry in pass 2).
 #[cfg(feature = "rayon")]
 fn first_failure_by_key_prioritizing_db<K: Ord, V, S, E: IsDbError>(
     map: &std::collections::HashMap<K, V, S>,
     mut check: impl FnMut(&K, &V) -> Result<(), E>,
 ) -> Result<(), E> {
-    let first_err = match map.iter().try_for_each(|(key, value)| check(key, value)) {
+    let (first_key, first_err) = match map
+        .iter()
+        .try_for_each(|(key, value)| check(key, value).map_err(|err| (key, err)))
+    {
         Ok(()) => return Ok(()),
-        Err(err) => err,
+        Err(pair) => pair,
     };
     let mut entries: Vec<(&K, &V)> = map.iter().collect();
     entries.sort_unstable_by_key(|(a, _)| *a);
     let mut first_non_db: Option<E> = None;
     for (key, value) in entries {
+        if first_err.is_db_error() && key > first_key {
+            // Every key strictly less than `first_key` has been checked without a DB error, so
+            // `first_err` (observed at `first_key` in pass 1) is the lowest-key DB error.
+            return Err(first_err);
+        }
         if let Err(err) = check(key, value) {
             if err.is_db_error() {
                 return Err(err);
@@ -9774,7 +9796,7 @@ impl LEVM {
         // with parallel worker VMs so they never miss in the parent store before BAL checks run.
         let system_codes = Arc::new(db.codes.clone());
 
-        let exec_results: Result<Vec<TxExecResult>, EvmError> = tx_order
+        let exec_results: Result<Vec<Option<TxExecResult>>, EvmError> = tx_order
             .into_par_iter()
             .map_init(
                 || {
@@ -9787,7 +9809,10 @@ impl LEVM {
                 },
                 |(stack_pool, memory_pool, initcode_pool, substate_pool),
                  tx_idx|
-                 -> Result<TxExecResult, EvmError> {
+                 -> Result<Option<TxExecResult>, EvmError> {
+                    if earliest_bal_error.precedes_db_error(tx_idx) {
+                        return Ok(None);
+                    }
                     completed_gas.check(header.gas_limit)?;
                     let (tx, sender) = &txs_with_sender[tx_idx];
                     // Small capacity hint — per-tx DBs materialize only touched accounts via lazy_bal cursor.
@@ -9849,11 +9874,12 @@ impl LEVM {
                     ) {
                         Ok(report) => report,
                         Err(EvmError::DB(msg)) => {
-                            // Record execution-time DB errors in the shared DB slot so Rayon's
-                            // Result collector cannot discard them in favor of another worker's
-                            // transaction or gas-limit error.
-                            earliest_bal_error.record(tx_idx, EvmError::DB(msg.clone()));
-                            return Err(EvmError::DB(msg));
+                            // Record execution-time DB errors in the shared DB slot and return
+                            // `Ok(None)` (instead of short-circuiting Rayon's `Result` collector)
+                            // so lower-index transactions still run and deterministic lowest-index
+                            // DB error reporting does not depend on worker scheduling.
+                            earliest_bal_error.record(tx_idx, EvmError::DB(msg));
+                            return Ok(None);
                         }
                         Err(err) => return Err(err),
                     };
@@ -9955,7 +9981,7 @@ impl LEVM {
                     // current_state / codes during the validation closure, then drop
                     // them before returning so they don't cross the rayon boundary.
                     let deferred_bal_err: Option<EvmError> = (|| -> Result<(), EvmError> {
-                        if earliest_bal_error.precedes(tx_idx) {
+                        if earliest_bal_error.precedes_db_error(tx_idx) {
                             return Ok(());
                         }
                         let bal_idx = u32::try_from(tx_idx + 1).unwrap_or(u32::MAX);
@@ -10042,19 +10068,19 @@ impl LEVM {
                     // checklist is reduced by everything ethrex legitimately accessed.
                     tracked.extend(shadow_touched.iter().copied());
 
-                    Ok((
+                    Ok(Some((
                         tx_idx,
                         tx.tx_type(),
                         report,
                         tracked,
                         reads_satisfied,
                         destroyed,
-                    ))
+                    )))
                 },
             )
             .collect();
 
-        let mut exec_results = match exec_results {
+        let raw_results = match exec_results {
             Ok(res) => res,
             Err(err) => {
                 // Any backing-store failure observed during parallel execution or BAL validation
@@ -10069,6 +10095,7 @@ impl LEVM {
         if let Some(db_err) = earliest_bal_error.take_db_error() {
             return Err(db_err);
         }
+        let mut exec_results: Vec<TxExecResult> = raw_results.into_iter().flatten().collect();
 
         // Required, not defensive: transactions are dispatched in `tx_order`
         // (highest gas limit first), and the indexed parallel iterator collects
@@ -11183,9 +11210,9 @@ impl LEVM {
 
         // Ensure every pre-block code change installed by `prepare_block` (e.g. Hegota
         // activation verifier) is declared at index 0 of the supplied BAL BEFORE parallel
-        // transaction dispatch, so a missing pre-exec code change is rejected deterministically
-        // as a BAL mismatch rather than surfacing as a store lookup miss during execution.
-        for (&addr, actual) in &db.current_accounts_state {
+        // transaction dispatch, prioritizing DB errors over BAL mismatches in deterministic
+        // address order.
+        first_failure_by_key_prioritizing_db(&db.current_accounts_state, |&addr, actual| {
             if actual.info.code_hash != pre_account(addr)?.2 {
                 let bal_code_hash = index
                     .addr_to_idx
@@ -11207,7 +11234,8 @@ impl LEVM {
                     )));
                 }
             }
-        }
+            Ok(())
+        })?;
 
         let Some(active_accounts) = index.tx_to_accounts.get(&PRE_BLOCK_BAL_INDEX) else {
             return Ok(());

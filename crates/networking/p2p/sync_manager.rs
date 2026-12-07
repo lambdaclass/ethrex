@@ -61,9 +61,10 @@ pub struct SyncManager {
     syncer: Arc<Mutex<Syncer>>,
     /// Shared with the peer handler, where snap sync reads it to place its pivot.
     last_fcu_head: Arc<Mutex<H256>>,
-    /// The same head, readable without a lock: `eth_syncing` and the sync cycle read it
-    /// here, so a concurrent reader can never make them fail or skip a cycle.
-    fcu_head: Arc<ArcSwap<H256>>,
+    /// The same head together with the store's canonical epoch when it was set, readable
+    /// without a lock: `eth_syncing` and the sync cycle read it here, so a concurrent reader
+    /// can never make them fail or skip a cycle.
+    fcu_head: Arc<ArcSwap<(H256, u64)>>,
     store: Store,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
     /// The runtime the manager was created on. Sync cycles are spawned there whatever
@@ -173,7 +174,11 @@ impl SyncManager {
                 backfill_cancel,
             ));
         }
-        let fcu_head = Arc::new(ArcSwap::from_pointee(*last_fcu_head.lock().await));
+        let initial_fcu_head = *last_fcu_head.lock().await;
+        let fcu_head = Arc::new(ArcSwap::from_pointee((
+            initial_fcu_head,
+            store.canonical_epoch(),
+        )));
         let sync_manager = Self {
             snap_enabled,
             blockchain: blockchain_for_manager,
@@ -206,24 +211,11 @@ impl SyncManager {
         }
     }
 
-    /// Refetches a single missing or corrupted stored block body for `block_hash` from peers,
-    /// verifies it against the locally stored header's body commitments (`validate_block_body`),
-    /// and replaces the stored body on success. Also triggers [`Self::sync_to_head`] if
-    /// `fcu_head` is not yet locally executed.
+    /// Refetches a single missing or corrupted stored block (header if missing, plus body)
+    /// for `block_hash` from peers, verifies the body commitments against the header
+    /// (`validate_block_body`), and stores the verified block on success. Also triggers
+    /// [`Self::sync_to_head`] if `fcu_head` is not yet locally executed.
     pub fn refetch_block_body(&self, block_hash: H256, fcu_head: H256) {
-        let local_header = match self.store.get_block_header_by_hash(block_hash) {
-            Ok(Some(header)) => header,
-            Ok(None) => {
-                warn!(%block_hash, "body refetch: header missing locally; falling back to general sync");
-                self.sync_to_head(fcu_head);
-                return;
-            }
-            Err(err) => {
-                warn!(%block_hash, error = %err, "body refetch: failed to read local header; falling back to general sync");
-                self.sync_to_head(fcu_head);
-                return;
-            }
-        };
         let should_spawn = {
             let mut in_flight = self
                 .body_refetch_in_flight
@@ -255,13 +247,47 @@ impl SyncManager {
             let store = self.store.clone();
             self.runtime.spawn(async move {
                 let _clear = clear_guard;
+                let header = match store.get_block_header_by_hash(block_hash) {
+                    Ok(Some(header)) => header,
+                    Ok(None) => {
+                        match peers
+                            .request_block_headers_from_hash(
+                                block_hash,
+                                crate::peer_handler::BlockRequestOrder::NewToOld,
+                            )
+                            .await
+                        {
+                            Ok(crate::peer_handler::HeaderFetchOutcome::Headers(headers)) => {
+                                match headers.into_iter().find(|h| h.hash() == block_hash) {
+                                    Some(header) => header,
+                                    None => {
+                                        warn!(%block_hash, "body refetch: peer response did not include requested header");
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(outcome) => {
+                                warn!(%block_hash, reason = outcome.failure_reason(), "body refetch: failed to fetch missing header from peer");
+                                return;
+                            }
+                            Err(err) => {
+                                warn!(%block_hash, error = %err, "body refetch: peer header request failed");
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(%block_hash, error = %err, "body refetch: failed to read local header");
+                        return;
+                    }
+                };
                 match peers
-                    .request_block_bodies(std::slice::from_ref(&local_header))
+                    .request_block_bodies(std::slice::from_ref(&header))
                     .await
                 {
                     Ok(Some(mut bodies)) if bodies.len() == 1 => {
                         let body = bodies.remove(0);
-                        let mut block = ethrex_common::types::Block::new(local_header, body);
+                        let mut block = ethrex_common::types::Block::new(header, body);
                         ethrex_blockchain::normalize_legacy_withdrawals(&mut block);
                         if let Err(err) = ethrex_common::types::validate_block_body(
                             &block.header,
@@ -276,9 +302,9 @@ impl SyncManager {
                             return;
                         }
                         if let Err(err) = store.add_block(block).await {
-                            warn!(%block_hash, error = %err, "body refetch: failed to persist verified block body");
+                            warn!(%block_hash, error = %err, "body refetch: failed to persist verified block");
                         } else {
-                            info!(%block_hash, "body refetch: replaced missing/corrupted block body from peer");
+                            info!(%block_hash, "body refetch: replaced missing/corrupted block from peer");
                         }
                     }
                     Ok(_) => {
@@ -364,7 +390,8 @@ impl SyncManager {
 
     /// Updates the last fcu head. This may be used on the next sync cycle if needed
     fn set_head(&self, fcu_head: H256) {
-        self.fcu_head.store(Arc::new(fcu_head));
+        let canonical_epoch = self.store.canonical_epoch();
+        self.fcu_head.store(Arc::new((fcu_head, canonical_epoch)));
         // `eth_syncing` compares the head with this target.
         self.store.forget_synced();
         if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
@@ -395,7 +422,7 @@ impl SyncManager {
             };
             let mut heal_wait_done = false;
             loop {
-                let sync_head = **fcu_head.load();
+                let (sync_head, sync_epoch) = **fcu_head.load();
                 // No forkchoice head yet (e.g. right after a node restart, before the
                 // first forkchoiceUpdate). Return and release the syncer lock instead
                 // of spinning here while holding it: while this task is alive `is_active()`
@@ -427,7 +454,20 @@ impl SyncManager {
                 heal_wait_done = true;
                 // Start the sync cycle
                 diagnostics.write().await.sync_cycles_started += 1;
-                syncer.start_sync(sync_head, store.clone()).await;
+                syncer
+                    .start_sync_for_epoch(sync_head, Some(sync_epoch), store.clone())
+                    .await;
+                // If a newer FCU head or epoch arrived while the sync cycle ran (for instance,
+                // a concurrent FCU updated canonical state and aborted a full-sync cycle early),
+                // immediately start another cycle for the latest unexecuted head rather than
+                // exiting idle until the next FCU arrives.
+                let (latest_head, latest_epoch) = **fcu_head.load();
+                if !latest_head.is_zero()
+                    && (latest_head != sync_head || latest_epoch != sync_epoch)
+                    && !sync_head_executed(&store, latest_head).unwrap_or(false)
+                {
+                    continue;
+                }
                 // Continue to the next sync cycle if we have an ongoing snap sync (aka if we still have snap sync checkpoints stored)
                 if store
                     .get_header_download_checkpoint()
@@ -444,7 +484,7 @@ impl SyncManager {
 
     /// The head hash of the last forkchoice update, or zero before the first one.
     pub fn get_last_fcu_head(&self) -> H256 {
-        **self.fcu_head.load()
+        self.fcu_head.load().0
     }
 }
 
@@ -471,10 +511,10 @@ async fn was_recently_at_tip(store: &Store) -> bool {
 /// executed (delivered via `engine_newPayload`). Returns true if it did, in which case a
 /// sync cycle would be wasted work. Re-reads the head on every poll so newer FCUs arriving
 /// during the wait are accounted for.
-async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<H256>) -> bool {
+async fn wait_for_newpayload_heal(store: &Store, fcu_head: &ArcSwap<(H256, u64)>) -> bool {
     let deadline = tokio::time::Instant::now() + NEWPAYLOAD_HEAL_WAIT;
     while tokio::time::Instant::now() < deadline {
-        let head = **fcu_head.load();
+        let (head, _) = **fcu_head.load();
         if !head.is_zero() {
             match sync_head_executed(store, head) {
                 Ok(true) => {

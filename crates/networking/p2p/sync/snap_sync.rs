@@ -115,11 +115,13 @@ impl SnapBlockSyncState {
 }
 
 /// Performs snap sync cycle - fetches state via snap protocol while downloading blocks in parallel
+#[allow(clippy::too_many_arguments)]
 pub async fn sync_cycle_snap(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
     snap_enabled: &std::sync::atomic::AtomicBool,
     sync_head: H256,
+    expected_canonical_epoch: Option<u64>,
     store: Store,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
@@ -259,6 +261,7 @@ pub async fn sync_cycle_snap(
                 blockchain,
                 tokio_util::sync::CancellationToken::new(),
                 sync_head,
+                expected_canonical_epoch,
                 store.clone(),
                 diagnostics,
             )

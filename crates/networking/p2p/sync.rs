@@ -248,8 +248,20 @@ impl Syncer {
     /// [WARNING] Sync is done optimistically, so headers and bodies may be stored even if their data has not been fully synced if the sync is aborted halfway
     /// [WARNING] Sync is currenlty simplified and will not download bodies + receipts previous to the pivot during snap sync
     pub async fn start_sync(&mut self, sync_head: H256, store: Store) {
+        self.start_sync_for_epoch(sync_head, None, store).await;
+    }
+
+    pub async fn start_sync_for_epoch(
+        &mut self,
+        sync_head: H256,
+        expected_canonical_epoch: Option<u64>,
+        store: Store,
+    ) {
         let start_time = Instant::now();
-        match self.sync_cycle(sync_head, store).await {
+        match self
+            .sync_cycle(sync_head, expected_canonical_epoch, store)
+            .await
+        {
             Ok(()) => {
                 self.diagnostics.write().await.current_phase = "idle".to_string();
                 info!(
@@ -302,7 +314,12 @@ impl Syncer {
     }
 
     /// Performs the sync cycle described in `start_sync`, returns an error if the sync fails at any given step and aborts all active processes
-    async fn sync_cycle(&mut self, sync_head: H256, store: Store) -> Result<(), SyncError> {
+    async fn sync_cycle(
+        &mut self,
+        sync_head: H256,
+        expected_canonical_epoch: Option<u64>,
+        store: Store,
+    ) -> Result<(), SyncError> {
         // Take picture of the current sync mode, we will update the original value when we need to
         if self.snap_enabled.load(Ordering::Relaxed) {
             // Probe the sync head's block number before committing to snap sync.
@@ -334,18 +351,21 @@ impl Syncer {
                     self.blockchain.clone(),
                     self.cancel_token.clone(),
                     sync_head,
+                    expected_canonical_epoch,
                     store,
                     &self.diagnostics,
                 )
                 .await;
             }
-            self.run_snap_cycle(sync_head, store).await
+            self.run_snap_cycle(sync_head, expected_canonical_epoch, store)
+                .await
         } else {
             let result = full::sync_cycle_full(
                 &mut self.peers,
                 self.blockchain.clone(),
                 self.cancel_token.clone(),
                 sync_head,
+                expected_canonical_epoch,
                 store.clone(),
                 &self.diagnostics,
             )
@@ -384,12 +404,18 @@ impl Syncer {
                 "Full sync has no reachable state to resume from; switching to snap sync"
             );
             self.snap_enabled.store(true, Ordering::Relaxed);
-            self.run_snap_cycle(sync_head, store).await
+            self.run_snap_cycle(sync_head, expected_canonical_epoch, store)
+                .await
         }
     }
 
     /// Runs one snap-sync cycle, enabling snap metrics for its duration.
-    async fn run_snap_cycle(&mut self, sync_head: H256, store: Store) -> Result<(), SyncError> {
+    async fn run_snap_cycle(
+        &mut self,
+        sync_head: H256,
+        expected_canonical_epoch: Option<u64>,
+        store: Store,
+    ) -> Result<(), SyncError> {
         METRICS.enable().await;
         // We validate that we have the folders that are being used empty, as we currently assume
         // they are. If they are not empty we empty the folder
@@ -399,6 +425,7 @@ impl Syncer {
             self.blockchain.clone(),
             &self.snap_enabled,
             sync_head,
+            expected_canonical_epoch,
             store,
             &self.datadir,
             &self.diagnostics,

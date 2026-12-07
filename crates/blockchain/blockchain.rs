@@ -492,15 +492,62 @@ struct FcuPoolMaintenance {
     state: Arc<std::sync::Mutex<FcuMaintenanceState>>,
 }
 
-pub(crate) struct FcuMaintenanceRestoreGuard {
+pub struct FcuMaintenanceRestoreGuard {
     state: Arc<std::sync::Mutex<FcuMaintenanceState>>,
     expected_generation: u64,
     pending: Option<FcuMaintenanceWork>,
 }
 
 impl FcuMaintenanceRestoreGuard {
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.pending = None;
+    }
+}
+
+struct FcuMaintenanceWorkerGuard {
+    blockchain: Arc<Blockchain>,
+    started: bool,
+    disarmed: bool,
+}
+
+impl FcuMaintenanceWorkerGuard {
+    fn new(blockchain: Arc<Blockchain>) -> Self {
+        Self {
+            blockchain,
+            started: false,
+            disarmed: false,
+        }
+    }
+}
+
+impl Drop for FcuMaintenanceWorkerGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let restart = {
+                let mut state = self
+                    .blockchain
+                    .fcu_maintenance
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.active = None;
+                if self.started
+                    && state.pending.is_some()
+                    && let Ok(handle) = tokio::runtime::Handle::try_current()
+                {
+                    // Keep `state.running = true` and spawn a replacement worker to drain
+                    // newer pending work that arrived before this worker panicked.
+                    Some((handle, Arc::clone(&self.blockchain)))
+                } else {
+                    state.running = false;
+                    None
+                }
+            };
+            if let Some((handle, blockchain)) = restart {
+                let guard = FcuMaintenanceWorkerGuard::new(Arc::clone(&blockchain));
+                handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop(guard));
+            }
+        }
     }
 }
 
@@ -531,7 +578,8 @@ impl Drop for FcuMaintenanceRestoreGuard {
                 }
             };
             if let Some((handle, blockchain)) = restart {
-                handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+                let guard = FcuMaintenanceWorkerGuard::new(Arc::clone(&blockchain));
+                handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop(guard));
             }
         }
     }
@@ -5448,7 +5496,7 @@ impl Blockchain {
         generation
     }
 
-    pub(crate) fn invalidate_fcu_pool_maintenance_with_restore_guard(
+    pub fn invalidate_fcu_pool_maintenance_with_restore_guard(
         &self,
     ) -> FcuMaintenanceRestoreGuard {
         let (expected_generation, prev_pending) =
@@ -5521,7 +5569,8 @@ impl Blockchain {
             }
         };
         if let Some((handle, blockchain)) = restart {
-            handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+            let guard = FcuMaintenanceWorkerGuard::new(Arc::clone(&blockchain));
+            handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop(guard));
         }
     }
 
@@ -5558,7 +5607,7 @@ impl Blockchain {
         generation: u64,
         work: FcuMaintenanceWork,
     ) {
-        let should_spawn = {
+        let spawn_handle = {
             let mut state = self
                 .fcu_maintenance
                 .state
@@ -5570,15 +5619,18 @@ impl Blockchain {
             state.owner = Some(Arc::downgrade(self));
             state.pending = Some((generation, work));
             if state.running {
-                false
-            } else {
+                None
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 state.running = true;
-                true
+                Some(handle)
+            } else {
+                None
             }
         };
-        if should_spawn {
+        if let Some(handle) = spawn_handle {
             let blockchain = Arc::clone(self);
-            tokio::task::spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+            let guard = FcuMaintenanceWorkerGuard::new(Arc::clone(&blockchain));
+            handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop(guard));
         }
     }
 
@@ -5590,43 +5642,8 @@ impl Blockchain {
             .generation
     }
 
-    fn run_fcu_pool_maintenance_loop(self: Arc<Self>) {
-        struct RunningPanicGuard<'a> {
-            state: &'a std::sync::Mutex<FcuMaintenanceState>,
-            disarmed: bool,
-        }
-        impl Drop for RunningPanicGuard<'_> {
-            fn drop(&mut self) {
-                if !self.disarmed {
-                    let restart = {
-                        let mut state = self
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        state.active = None;
-                        if state.pending.is_some()
-                            && let Some(blockchain) =
-                                state.owner.as_ref().and_then(std::sync::Weak::upgrade)
-                            && let Ok(handle) = tokio::runtime::Handle::try_current()
-                        {
-                            // Keep `state.running = true` and spawn a replacement worker to drain
-                            // newer pending work that arrived before this worker panicked.
-                            Some((handle, blockchain))
-                        } else {
-                            state.running = false;
-                            None
-                        }
-                    };
-                    if let Some((handle, blockchain)) = restart {
-                        handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
-                    }
-                }
-            }
-        }
-        let mut guard = RunningPanicGuard {
-            state: &self.fcu_maintenance.state,
-            disarmed: false,
-        };
+    fn run_fcu_pool_maintenance_loop(self: Arc<Self>, mut guard: FcuMaintenanceWorkerGuard) {
+        guard.started = true;
 
         loop {
             let next = {
