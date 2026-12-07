@@ -17,6 +17,14 @@
 //! the worker from taking its copy-on-write snapshot of the old cache between the second
 //! rendezvous and the swap, and publishing it after. #7754 closes it with a persist gate
 //! that the worker holds while it handles a message and that every cache swap takes.
+//!
+//! U2 and U4 test that store-level guarantee: they hand the worker its message directly,
+//! without the callers' own serialization. In the node, the live deep reorg holds the
+//! forkchoice lock across the install and a forkchoice update queues its commit under
+//! the same lock, so the live U2 interleaving also needs a caller that installs without
+//! that lock or a commit already queued past it; U4 needs a block past `newPayload`'s
+//! deep-reorg guard. Both show that `install_overlay_for_reorg`'s own claim, that a
+//! rendezvous before the swap makes it safe, does not hold.
 
 use super::*;
 use crate::api::tables::STATE_HISTORY;
@@ -144,34 +152,47 @@ async fn reorg_known_bugs_u1_side_fork_below_disk_layer_does_not_read_canonical_
         .unwrap();
     store.rendezvous_persist_worker("u1").unwrap();
 
-    // Preconditions: disk is at A2, and B1's layer outlived the commit.
+    // Precondition: disk is at A2. B1's layer outlives the commit today (its id is newer
+    // than the committed layers'); a fix may instead drop it, and then both reads must
+    // report B1's state unavailable.
     assert_eq!(
         disk_state_root(store.backend.begin_read().unwrap().as_ref()).unwrap(),
         a2_root,
         "the forkchoice update must have committed A1 and A2"
     );
-    assert!(
-        store.is_state_in_layer_cache(b1.state_root).unwrap(),
-        "B1's layer must still be cached for this scenario"
-    );
 
-    let wrong = U256::from(102);
-    match store.get_account_state_by_root(b1.state_root, w) {
-        Err(_) => {}
-        Ok(state) => assert_ne!(
-            state.map(|s| s.balance),
-            Some(wrong),
-            "get_account_state_by_root at B1 returned A2's balance from disk"
-        ),
+    // Each read must give w's balance at B1 (genesis, 1) or report the state unavailable.
+    // Missing w, a decode error or A2's balance (102) is wrong. Both readers are checked
+    // before failing, so the message names every one that is wrong.
+    fn judge(reader: &str, read: Result<Option<U256>, StoreError>) -> Option<String> {
+        match read {
+            Ok(Some(balance)) if balance == U256::from(1) => None,
+            Err(StoreError::RLPDecode(e)) => Some(format!("{reader}: decode error {e}")),
+            Err(_) => None,
+            Ok(other) => Some(format!("{reader} at B1 returned w = {other:?}, expected 1")),
+        }
     }
-    match store.get_account_info_by_hash(b1.hash(), w) {
-        Err(_) => {}
-        Ok(info) => assert_ne!(
-            info.map(|i| i.balance),
-            Some(wrong),
-            "get_account_info_by_hash at B1 returned A2's balance from disk"
+    let wrong: Vec<String> = [
+        judge(
+            "get_account_state_by_root",
+            store
+                .get_account_state_by_root(b1.state_root, w)
+                .map(|s| s.map(|s| s.balance)),
         ),
-    }
+        judge(
+            "get_account_info_by_hash",
+            store
+                .get_account_info_by_hash(b1.hash(), w)
+                .map(|i| i.map(|i| i.balance)),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(
+        wrong.is_empty(),
+        "reads at B1 return disk's canonical state: {wrong:?}"
+    );
 }
 
 /// Journal entries for blocks 10 and 11 of an old chain above pivot root `0x09`, enough for
@@ -269,12 +290,11 @@ fn reorg_known_bugs_u4_block_layer_install_does_not_drop_a_concurrent_overlay() 
         let delay = install * (round % 100) / 80;
         let sender = {
             let store = store.clone();
+            // Built before the delay, so the delay alone sets when it is sent.
+            let job = block_job(u64::from(round), 2_000);
             std::thread::spawn(move || {
                 spin_for(delay);
-                send(
-                    &store,
-                    PersistMessage::Block(block_job(u64::from(round), 2_000)),
-                );
+                send(&store, PersistMessage::Block(job));
             })
         };
         store.install_overlay_for_reorg(11, 10, |_| None).unwrap();
@@ -337,6 +357,7 @@ fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_over
 
     const ROUNDS: u32 = 5_000;
     let mut lost = 0u32;
+    let mut reconciled = 0u32;
     for round in 0..ROUNDS {
         // Overlay A, and T, the first new-chain block on it, as a layer.
         write_overlay_journal(&backend, pivot_a, 10);
@@ -369,7 +390,23 @@ fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_over
         if !overlay_installed(&store) {
             lost += 1;
         }
+        // A reconciliation journals T over A's entry for block 10. Commit errors are only
+        // logged, so count the rounds where it ran: if none did, nothing raced.
+        let entry = store
+            .backend
+            .begin_read()
+            .unwrap()
+            .get(STATE_HISTORY, &10u64.to_be_bytes())
+            .unwrap()
+            .map(|bytes| JournalEntry::decode(&bytes).unwrap());
+        if entry.is_none_or(|entry| entry.block_hash != H256::from_low_u64_be(10)) {
+            reconciled += 1;
+        }
     }
+    assert!(
+        reconciled > 0,
+        "no round's commit reconciled overlay A, so no round could race the install"
+    );
     assert_eq!(
         lost, 0,
         "{lost} of {ROUNDS} overlay installs were overwritten by a concurrent forkchoice \
