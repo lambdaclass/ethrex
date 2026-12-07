@@ -2,7 +2,7 @@ use ethrex_common::U256 as CoreU256;
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::{AccountState, Code, CodeMetadata};
 use ethrex_common::{Address as CoreAddress, H256 as CoreH256};
-use ethrex_levm::db::{AccountStateWithHint, Database as LevmDatabase};
+use ethrex_levm::db::{AccountStateWithHint, Database as LevmDatabase, StateRootProvenance};
 
 use crate::VmDatabase;
 use crate::db::DynVmDatabase;
@@ -33,6 +33,10 @@ impl DatabaseLogger {
 impl LevmDatabase for DatabaseLogger {
     fn has_synthetic_accounts(&self) -> bool {
         self.store.as_ref().has_synthetic_accounts()
+    }
+
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        self.store.as_ref().state_root_provenance()
     }
 
     fn get_account_state(&self, address: CoreAddress) -> Result<AccountState, DatabaseError> {
@@ -171,6 +175,10 @@ impl LevmDatabase for DynVmDatabase {
             .unwrap_or_default();
 
         Ok(acc_state)
+    }
+
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        <dyn VmDatabase>::state_root_provenance(self.as_ref())
     }
 
     fn get_account_state_with_root_hint(

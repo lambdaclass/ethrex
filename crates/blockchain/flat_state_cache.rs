@@ -1179,12 +1179,18 @@ impl FlatStateCache {
         }
     }
 
-    fn view(self: &Arc<Self>, fills: bool, overlay: Option<ForkOverlay>) -> Arc<FlatStateView> {
+    fn view(
+        self: &Arc<Self>,
+        fills: bool,
+        overlay: Option<ForkOverlay>,
+        state_root: Option<H256>,
+    ) -> Arc<FlatStateView> {
         Arc::new(FlatStateView {
             cache: Arc::clone(self),
             epoch: self.epoch.load(Ordering::Acquire),
             fills: AtomicBool::new(fills),
             overlay,
+            state_root,
         })
     }
 
@@ -1222,11 +1228,49 @@ impl FlatStateCache {
         fills: bool,
         parent_is_canonical: impl FnOnce() -> bool,
     ) -> (Option<Arc<FlatStateView>>, u64) {
+        self.attach_with_generation_inner(parent_hash, None, fork, fills, parent_is_canonical)
+    }
+
+    /// Like [`Self::attach_with_generation`], certifying `parent_state_root` on the returned
+    /// [`FlatStateView`] (matching `parent_hash`'s header) so downstream merkleization can
+    /// verify provenance against the pinned backing DB.
+    pub fn attach_with_generation_and_root(
+        self: &Arc<Self>,
+        parent_hash: H256,
+        parent_state_root: H256,
+        fork: Fork,
+        fills: bool,
+        parent_is_canonical: impl FnOnce() -> bool,
+    ) -> (Option<Arc<FlatStateView>>, u64) {
+        self.attach_with_generation_inner(
+            parent_hash,
+            Some(parent_state_root),
+            fork,
+            fills,
+            parent_is_canonical,
+        )
+    }
+
+    fn attach_with_generation_inner(
+        self: &Arc<Self>,
+        parent_hash: H256,
+        parent_state_root: Option<H256>,
+        fork: Fork,
+        fills: bool,
+        parent_is_canonical: impl FnOnce() -> bool,
+    ) -> (Option<Arc<FlatStateView>>, u64) {
         if !self.is_enabled() {
             return (None, self.generation());
         }
         let mut control = self.control();
-        let view = self.attach_locked(&mut control, parent_hash, fork, fills, parent_is_canonical);
+        let view = self.attach_locked(
+            &mut control,
+            parent_hash,
+            parent_state_root,
+            fork,
+            fills,
+            parent_is_canonical,
+        );
         (view, self.generation())
     }
 
@@ -1234,6 +1278,7 @@ impl FlatStateCache {
         self: &Arc<Self>,
         control: &mut Control,
         parent_hash: H256,
+        parent_state_root: Option<H256>,
         fork: Fork,
         fills: bool,
         parent_is_canonical: impl FnOnce() -> bool,
@@ -1244,20 +1289,20 @@ impl FlatStateCache {
             fork,
         };
         match control.tip {
-            Some(tip) if tip == parent => return Some(self.view(fills, None)),
+            Some(tip) if tip == parent => return Some(self.view(fills, None, parent_state_root)),
             Some(tip) if tip.hash == parent_hash => {
                 self.clear_locked(control);
                 self.adopt(control, parent);
-                return Some(self.view(fills, None));
+                return Some(self.view(fills, None, parent_state_root));
             }
             None => {
                 self.adopt(control, parent);
-                return Some(self.view(fills, None));
+                return Some(self.view(fills, None, parent_state_root));
             }
             Some(_) => {}
         }
         if let Some(overlay) = self.overlay_for(control, parent_hash) {
-            return Some(self.view(false, Some(overlay)));
+            return Some(self.view(false, Some(overlay), parent_state_root));
         }
         if let Some((depth, branch)) = self.branch_to(control, parent_hash) {
             for _ in 0..depth {
@@ -1267,13 +1312,13 @@ impl FlatStateCache {
                 self.apply_block(control, changes);
             }
             if control.tip == Some(parent) {
-                return Some(self.view(fills, None));
+                return Some(self.view(fills, None, parent_state_root));
             }
         }
         if parent_is_canonical() {
             self.clear_locked(control);
             self.adopt(control, parent);
-            return Some(self.view(fills, None));
+            return Some(self.view(fills, None, parent_state_root));
         }
         None
     }
@@ -1281,6 +1326,25 @@ impl FlatStateCache {
     /// A reading and filling view if the cache is at `parent_hash` under `fork`, after applying
     /// the queued blocks; never moves the cache otherwise.
     pub fn view_at(self: &Arc<Self>, parent_hash: H256, fork: Fork) -> Option<Arc<FlatStateView>> {
+        self.view_at_inner(parent_hash, None, fork)
+    }
+
+    /// Like [`Self::view_at`], certifying `parent_state_root` on the returned [`FlatStateView`].
+    pub fn view_at_with_root(
+        self: &Arc<Self>,
+        parent_hash: H256,
+        parent_state_root: H256,
+        fork: Fork,
+    ) -> Option<Arc<FlatStateView>> {
+        self.view_at_inner(parent_hash, Some(parent_state_root), fork)
+    }
+
+    fn view_at_inner(
+        self: &Arc<Self>,
+        parent_hash: H256,
+        parent_state_root: Option<H256>,
+        fork: Fork,
+    ) -> Option<Arc<FlatStateView>> {
         if !self.is_enabled() {
             return None;
         }
@@ -1291,7 +1355,7 @@ impl FlatStateCache {
                 hash: parent_hash,
                 fork,
             }))
-        .then(|| self.view(true, None))
+        .then(|| self.view(true, None, parent_state_root))
     }
 
     /// Whether `view` still reads the cache's current state.
@@ -2105,6 +2169,7 @@ pub struct FlatStateView {
     epoch: u64,
     fills: AtomicBool,
     overlay: Option<ForkOverlay>,
+    state_root: Option<H256>,
 }
 
 impl fmt::Debug for FlatStateView {
@@ -2203,6 +2268,10 @@ impl FlatStateLayer for FlatStateView {
         if self.overlay.is_none() && self.fills.load(Ordering::Relaxed) {
             self.cache.fill_slot(self.epoch, address, key, value);
         }
+    }
+
+    fn state_root(&self) -> Option<H256> {
+        self.state_root
     }
 }
 

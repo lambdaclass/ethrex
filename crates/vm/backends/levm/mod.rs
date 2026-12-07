@@ -7810,6 +7810,25 @@ fn wave2_pool_threads(fast_cpus: usize) -> usize {
 
 /// Disposes a panic payload safely without letting a panicking destructor (or chain of panicking
 /// destructors) unwind across a Rayon scope or block-pipeline join boundary.
+/// Monotone `false -> true` signal raised as soon as Wave-1 warming completes, so concurrent
+/// merkleization can immediately transition from warming to post-warm overlap without polling.
+pub trait Wave1DoneSignal: Send + Sync {
+    fn signal(&self);
+    fn is_done(&self) -> bool;
+}
+
+impl Wave1DoneSignal for std::sync::atomic::AtomicBool {
+    #[inline]
+    fn signal(&self) {
+        self.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn is_done(&self) -> bool {
+        self.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 pub fn dispose_panic_payload(mut payload: Box<dyn std::any::Any + Send + 'static>) {
     for _ in 0..8 {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload))) {
@@ -13015,7 +13034,7 @@ impl LEVM {
         discovery: bool,
         // Signaled as soon as Wave-1 warming completes so concurrent merkleizers can start
         // flushing storage tries immediately while spare cores run Wave-2 conflict re-warming.
-        wave1_done: Option<&AtomicBool>,
+        wave1_done: Option<&dyn Wave1DoneSignal>,
         // Optional caller-owned classifier sampler shared with sequential execution when `results`
         // is `None` (committed by the caller only after both warming and execution finish).
         external_sampler: Option<&ColdBlockSampler>,
@@ -13106,7 +13125,7 @@ impl LEVM {
             let base_blob_fee_per_gas =
                 get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
             if let Some(done) = wave1_done {
-                done.store(true, Ordering::Release);
+                done.signal();
             }
 
             let head_next = AtomicUsize::new(0);
@@ -14179,7 +14198,7 @@ impl LEVM {
                 let auth_stop = || {
                     should_stop()
                         || cold_wave1_done.load(Ordering::Acquire)
-                        || wave1_done.is_some_and(|d| d.load(Ordering::Acquire))
+                        || wave1_done.is_some_and(|d| d.is_done())
                 };
 
                 let (_, warmed) = rayon::join(
@@ -14645,7 +14664,7 @@ impl LEVM {
         cold: bool,
         sampler: &BlockReadSampler<'_>,
         discovery_gas: &DiscoveryGas,
-        wave1_done: Option<&AtomicBool>,
+        wave1_done: Option<&dyn Wave1DoneSignal>,
         wave1_boundary_done: Option<&AtomicBool>,
         eip7702_helper: Option<Eip7702WarmHelper<'_>>,
     ) -> Result<(), EvmError> {
@@ -14672,7 +14691,7 @@ impl LEVM {
         // concurrent merkleizer immediately to flush storage tries in parallel with execution
         // instead of dumping all storage flushes into the post-exec drain.
         if !discover && let Some(done) = wave1_done {
-            done.store(true, Ordering::Release);
+            done.signal();
         }
         // Only overlap speculative trie-path prefetch with execution when reads are cold (`discover`)
         // or the host has >= 24 fast CPUs with spare cores (`warm_store_trie_prefetch_enabled`).
@@ -15393,7 +15412,7 @@ impl LEVM {
                     writes.on_event(WarmWritesEvent::Flush);
                 }
                 if let Some(done) = wave1_done {
-                    done.store(true, Ordering::Release);
+                    done.signal();
                 }
             }
         };
@@ -15482,7 +15501,7 @@ impl LEVM {
             }
             // Release the global Rayon pool immediately for the concurrent merkleizer.
             if let Some(done) = wave1_done {
-                done.store(true, Ordering::Release);
+                done.signal();
             }
             if let Some(done) = wave1_boundary_done {
                 done.store(true, Ordering::Release);
