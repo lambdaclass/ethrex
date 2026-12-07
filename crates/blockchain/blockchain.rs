@@ -130,7 +130,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 use std::sync::OnceLock;
-use std::sync::mpsc::{Sender, SyncSender, sync_channel};
+use std::sync::mpsc::Sender;
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -325,23 +325,586 @@ pub fn kzg_verify_limiter() -> &'static KzgVerifyLimiter {
 /// preventing unbounded memory growth under sustained burst load.
 const DROP_QUEUE_CAP: usize = 64;
 
-/// Background thread for dropping large tree structures off the critical path.
-/// Accepts any `Send` value and drops it on a dedicated thread, avoiding
-/// recursive deallocation costs (~500us for state trie roots) on hot paths.
-static DROP_SENDER: LazyLock<SyncSender<Box<dyn Send>>> = LazyLock::new(|| {
-    let (tx, rx) = sync_channel::<Box<dyn Send>>(DROP_QUEUE_CAP);
-    std::thread::Builder::new()
-        .name("drop_thread".to_string())
-        .spawn(move || for _ in rx {})
-        .expect("failed to spawn drop thread");
-    tx
+/// Maximum pending heavy per-block cache bundles (VM account/storage maps, `CachingDatabase`
+/// maps, `WarmedTxs`, synthesized BAL account tables) allowed in flight on the drop thread
+/// before falling back to synchronous drop on the calling thread.
+const MAX_PENDING_HEAVY_DROPS: usize = 4;
+
+/// Maximum estimated heap bytes allowed in flight on the background drop queue across all
+/// deferred drops (both heavy per-block bundles and trie roots/path sets) before falling back
+/// to synchronous drop on the calling thread.
+///
+/// Caps estimated in-flight memory retention (for example, a prewarmer cache with a large
+/// bytecode budget or a burst of large trie roots) while leaving ample headroom for normal
+/// blocks (~2-10 MiB).
+const MAX_PENDING_DROP_BYTES: usize = 64 * 1024 * 1024;
+
+/// Pure-memory pipeline cache bundle offloaded to [`DROP_QUEUE`] after all backing database,
+/// snapshot, and flat-state handles have been dropped synchronously on the caller's thread.
+struct PipelineDropBundle {
+    vm_caches: ethrex_vm::backends::DeferredDatabaseCaches,
+    block_cache_caches: Option<ethrex_vm::backends::DeferredCachingDatabaseCaches>,
+    warmed: Option<ethrex_vm::backends::levm::WarmedTxs>,
+}
+
+/// Closed set of pure-memory payloads accepted by [`DROP_QUEUE`].
+///
+/// Using a concrete enum instead of a generic `Box<dyn Send>` in production restricts deferred
+/// drops to known pure-memory payloads whose extraction helpers (`into_caches_for_drop`,
+/// `into_nodes_for_drop`) release `Database`, `FlatStateLayer`, `TrieDB`, and
+/// `Weak<dyn Database>` handles inline on the caller's thread (`WarmedTxs` carries only a `usize`
+/// cache identity and no database handles).
+enum DeferredDropPayload {
+    PipelineCaches(Box<PipelineDropBundle>),
+    BalSynthesisAccounts(Vec<(Address, H256, BalSynthesisItem)>),
+    TrieRoot(NodeRef),
+    TrieNodes(Box<ethrex_trie::DeferredTrieNodes>),
+    #[cfg(test)]
+    Test(Box<dyn Send>),
+}
+
+struct DropItem {
+    payload: DeferredDropPayload,
+    bytes: usize,
+    is_heavy: bool,
+}
+
+struct DropQueueState {
+    queue: std::collections::VecDeque<DropItem>,
+    /// Set when worker spawn fails, worker exits, or chained destructor panics force a
+    /// `mem::forget` fallback on a panic payload. Guarded by the same mutex as `queue` so
+    /// disabling and admission are strictly serialized (zero check-to-enqueue race).
+    closed: bool,
+    /// Set when `DropQueue` itself drops so test worker threads drain and exit cleanly.
+    shutdown: bool,
+    cap: usize,
+    heavy_in_flight: usize,
+    heavy_cap: usize,
+    estimators_in_flight: usize,
+    estimator_cap: usize,
+    bytes_in_flight: usize,
+    bytes_cap: usize,
+}
+
+struct DropQueueInner {
+    state: std::sync::Mutex<DropQueueState>,
+    condvar: std::sync::Condvar,
+}
+
+struct DropQueue {
+    inner: Arc<DropQueueInner>,
+}
+
+impl Drop for DropQueue {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.shutdown = true;
+        self.inner.condvar.notify_all();
+    }
+}
+
+/// RAII guard for an off-lock estimator slot (and optional heavy-drop slot) held while computing
+/// a bounded heap estimate off-lock. Releases its reservations on early return, panic, or
+/// rejected admission; on accepted admission, the estimator slot is released under the lock while
+/// any heavy-drop slot transfers to the queued [`DropItem`].
+struct EstimatorReservationGuard<'a> {
+    inner: &'a DropQueueInner,
+    is_heavy: bool,
+    armed: bool,
+}
+
+impl EstimatorReservationGuard<'_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for EstimatorReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.estimators_in_flight = state.estimators_in_flight.saturating_sub(1);
+            if self.is_heavy {
+                state.heavy_in_flight = state.heavy_in_flight.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Drops a caught panic payload while containing any recursive panics from its `Drop` impl.
+/// Returns `true` if the payload was disposed cleanly, or `false` if chained panics forced a
+/// `mem::forget` fallback to avoid aborting the process.
+fn dispose_panic_payload_bounded(mut payload: Box<dyn std::any::Any + Send>) -> bool {
+    const MAX_ATTEMPTS: usize = 8;
+    for _ in 0..MAX_ATTEMPTS {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload))) {
+            Ok(()) => return true,
+            Err(next) => payload = next,
+        }
+    }
+    std::mem::forget(payload);
+    false
+}
+
+/// Drops `val` on the background drop worker while containing any panicking destructor without
+/// invoking external logging/tracing subscribers (which could themselves panic or allocate).
+/// Returns `true` unless chained destructor panics forced a `mem::forget` fallback.
+fn drop_panic_safe<T>(val: T) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(val))) {
+        Ok(()) => true,
+        Err(payload) => dispose_panic_payload_bounded(payload),
+    }
+}
+
+fn run_drop_worker(inner: Arc<DropQueueInner>) {
+    // Ensure abnormal worker exit closes the queue under the mutex so producers immediately fall
+    // back inline instead of queueing into an orphaned buffer.
+    struct WorkerExitGuard<'a>(&'a DropQueueInner);
+    impl Drop for WorkerExitGuard<'_> {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.shutdown = true;
+        }
+    }
+    let _exit_guard = WorkerExitGuard(&inner);
+
+    loop {
+        let item = {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(item) = state.queue.pop_front() {
+                    break Some(item);
+                }
+                if state.shutdown {
+                    break None;
+                }
+                state = inner.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(item) = item else {
+            return;
+        };
+        let DropItem {
+            payload,
+            bytes,
+            is_heavy,
+        } = item;
+        // Drop `payload` (including freeing any boxed bundle and disposing of any caught panic
+        // payload) OUTSIDE the queue mutex while `heavy_in_flight` and `bytes_in_flight` stay
+        // charged. Each component of `PipelineCaches` drops inside its own unwind boundary so
+        // independent fields can never trigger a double-panic abort.
+        let disposed = match payload {
+            DeferredDropPayload::PipelineCaches(bundle) => {
+                let PipelineDropBundle {
+                    vm_caches,
+                    block_cache_caches,
+                    warmed,
+                } = *bundle;
+                drop_panic_safe(vm_caches)
+                    & drop_panic_safe(block_cache_caches)
+                    & drop_panic_safe(warmed)
+            }
+            DeferredDropPayload::BalSynthesisAccounts(accounts) => drop_panic_safe(accounts),
+            DeferredDropPayload::TrieRoot(root) => drop_panic_safe(root),
+            DeferredDropPayload::TrieNodes(nodes) => drop_panic_safe(nodes),
+            #[cfg(test)]
+            DeferredDropPayload::Test(test_payload) => drop_panic_safe(test_payload),
+        };
+        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if is_heavy {
+            state.heavy_in_flight = state.heavy_in_flight.saturating_sub(1);
+        }
+        if disposed {
+            state.bytes_in_flight = state.bytes_in_flight.saturating_sub(bytes);
+        } else {
+            // Chained destructor panics forced `mem::forget` on the panic payload: permanently
+            // close the queue and shut down the worker once remaining items drain so the thread
+            // does not stay parked forever while retaining the item's byte charge.
+            state.closed = true;
+            state.shutdown = true;
+        }
+    }
+}
+
+impl DropQueue {
+    fn new(cap: usize, heavy_cap: usize, bytes_cap: usize) -> Self {
+        Self::new_with_spawner(cap, heavy_cap, bytes_cap, |inner| {
+            std::thread::Builder::new()
+                .name("drop_thread".to_string())
+                .spawn(move || run_drop_worker(inner))
+                .map(|_| ())
+        })
+    }
+
+    fn new_with_spawner<F>(cap: usize, heavy_cap: usize, bytes_cap: usize, spawn: F) -> Self
+    where
+        F: FnOnce(Arc<DropQueueInner>) -> std::io::Result<()>,
+    {
+        let inner = Arc::new(DropQueueInner {
+            state: std::sync::Mutex::new(DropQueueState {
+                queue: std::collections::VecDeque::with_capacity(cap),
+                closed: false,
+                shutdown: false,
+                cap,
+                heavy_in_flight: 0,
+                heavy_cap,
+                estimators_in_flight: 0,
+                estimator_cap: heavy_cap.max(1),
+                bytes_in_flight: 0,
+                bytes_cap,
+            }),
+            condvar: std::sync::Condvar::new(),
+        });
+        if spawn(Arc::clone(&inner)).is_err() {
+            // Mark closed/shutdown without invoking any external tracing subscriber inside
+            // `DROP_QUEUE`'s `LazyLock` initialization (avoiding any reentrant init deadlock).
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.shutdown = true;
+        }
+        Self { inner }
+    }
+
+    #[cfg(test)]
+    fn heavy_in_flight(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .heavy_in_flight
+    }
+
+    #[cfg(test)]
+    fn bytes_in_flight(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes_in_flight
+    }
+
+    #[cfg(test)]
+    fn is_closed(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn enqueue_light_payload(&self, payload: DeferredDropPayload, charge: usize) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
+        {
+            drop(state);
+            drop(payload);
+            return;
+        }
+        let Some(next_bytes) = state.bytes_in_flight.checked_add(charge) else {
+            drop(state);
+            drop(payload);
+            return;
+        };
+        if next_bytes > state.bytes_cap {
+            drop(state);
+            drop(payload);
+            return;
+        }
+        state.bytes_in_flight = next_bytes;
+        state.queue.push_back(DropItem {
+            payload,
+            bytes: charge,
+            is_heavy: false,
+        });
+        self.inner.condvar.notify_one();
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn defer_with_bytes<T: Send + 'static>(&self, val: T, heap_bytes: usize) {
+        let charge = ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<T>())
+            .saturating_add(heap_bytes);
+        self.enqueue_light_payload(DeferredDropPayload::Test(Box::new(val)), charge);
+    }
+
+    #[inline]
+    fn defer_estimated_payload<T, F, M>(
+        &self,
+        val: T,
+        box_overhead: usize,
+        is_heavy: bool,
+        estimate_heap_bytes_bounded: F,
+        wrap: M,
+    ) where
+        F: FnOnce(&T, usize) -> Option<usize>,
+        M: FnOnce(T) -> DeferredDropPayload,
+    {
+        let (remaining, guard) = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Each in-flight estimator reserves a pending queue slot (`queue.len() +
+            // estimators_in_flight <= cap`) so concurrent producers never walk payloads for a
+            // slot another estimator is already sizing to fill.
+            if state.closed
+                || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
+                || state.estimators_in_flight >= state.estimator_cap
+                || (is_heavy && state.heavy_in_flight >= state.heavy_cap)
+            {
+                drop(state);
+                drop(val);
+                return;
+            }
+            let remaining = state.bytes_cap.saturating_sub(state.bytes_in_flight);
+            if box_overhead > remaining {
+                drop(state);
+                drop(val);
+                return;
+            }
+            state.estimators_in_flight += 1;
+            if is_heavy {
+                state.heavy_in_flight += 1;
+            }
+            (
+                remaining - box_overhead,
+                EstimatorReservationGuard {
+                    inner: &self.inner,
+                    is_heavy,
+                    armed: true,
+                },
+            )
+        };
+        // Compute the bounded heap estimate OFF-LOCK so concurrent drops and worker completions
+        // are never blocked by cache/trie walks, and short-circuit early on over-budget.
+        let Some(heap_bytes) = estimate_heap_bytes_bounded(&val, remaining) else {
+            drop(guard);
+            drop(val);
+            return;
+        };
+        let charge = box_overhead.saturating_add(heap_bytes);
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Transfer the pending slot reservation out of `estimators_in_flight` under the lock
+            // before admitting into `queue` (preserving `queue.len() + estimators_in_flight <= cap`).
+            guard.disarm();
+            state.estimators_in_flight = state.estimators_in_flight.saturating_sub(1);
+            let next_bytes = state.bytes_in_flight.checked_add(charge);
+            if state.closed
+                || state.queue.len() >= state.cap
+                || next_bytes.is_none_or(|n| n > state.bytes_cap)
+            {
+                if is_heavy {
+                    state.heavy_in_flight = state.heavy_in_flight.saturating_sub(1);
+                }
+                drop(state);
+                drop(val);
+                return;
+            }
+            state.bytes_in_flight = next_bytes.unwrap_or(state.bytes_cap);
+            state.queue.push_back(DropItem {
+                payload: wrap(val),
+                bytes: charge,
+                is_heavy,
+            });
+            self.inner.condvar.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn defer_heavy_with<T: Send + 'static, F: FnOnce(&T, usize) -> Option<usize>>(
+        &self,
+        val: T,
+        estimate_heap_bytes_bounded: F,
+    ) {
+        let box_overhead = ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<T>());
+        self.defer_estimated_payload(val, box_overhead, true, estimate_heap_bytes_bounded, |v| {
+            DeferredDropPayload::Test(Box::new(v))
+        });
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn defer_heavy_with_bytes<T: Send + 'static>(&self, val: T, heap_bytes: usize) {
+        self.defer_heavy_with(val, |_, budget| {
+            (heap_bytes <= budget).then_some(heap_bytes)
+        });
+    }
+
+    #[inline]
+    fn defer_pipeline_bundle(&self, bundle: PipelineDropBundle) {
+        let box_overhead =
+            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<PipelineDropBundle>());
+        self.defer_estimated_payload(
+            bundle,
+            box_overhead,
+            true,
+            |bundle, budget| {
+                // Fast O(1) pre-check: reject bundles whose combined backing tables plus the
+                // atomic precompile-cache `used_bytes` lower bound already exceed `budget` before
+                // walking any per-entry maps or warmed slots.
+                let fixed_vm = bundle.vm_caches.fixed_table_bytes()?;
+                let (fixed_bc, min_entries_bc) = match &bundle.block_cache_caches {
+                    Some(c) => (c.fixed_table_bytes()?, c.min_entries_bytes()),
+                    None => (0, 0),
+                };
+                let fixed_warmed = match &bundle.warmed {
+                    Some(w) => w.fixed_table_bytes()?,
+                    None => 0,
+                };
+                let fixed_total = fixed_vm.checked_add(fixed_bc)?.checked_add(fixed_warmed)?;
+                let min_total = fixed_total.checked_add(min_entries_bc)?;
+                if min_total > budget {
+                    return None;
+                }
+                let mut used = fixed_total;
+                let vm_entries = bundle
+                    .vm_caches
+                    .estimated_entries_bytes_bounded(budget - min_total)?;
+                used = used.checked_add(vm_entries)?;
+                if let Some(c) = &bundle.block_cache_caches {
+                    let bc_entries = c.estimated_entries_bytes_bounded(budget - used)?;
+                    used = used.checked_add(bc_entries)?;
+                }
+                if let Some(w) = &bundle.warmed {
+                    let warmed_entries = w.estimated_entries_bytes_bounded(budget - used)?;
+                    used = used.checked_add(warmed_entries)?;
+                }
+                (used <= budget).then_some(used)
+            },
+            |bundle| DeferredDropPayload::PipelineCaches(Box::new(bundle)),
+        );
+    }
+
+    #[inline]
+    fn defer_bal_synthesis_accounts(&self, accounts: Vec<(Address, H256, BalSynthesisItem)>) {
+        // `Vec` is stored inline inside `DeferredDropPayload::BalSynthesisAccounts` (no extra box).
+        self.defer_estimated_payload(
+            accounts,
+            0,
+            true,
+            bal_synthesis_accounts_estimated_bytes_bounded,
+            DeferredDropPayload::BalSynthesisAccounts,
+        );
+    }
+
+    #[inline]
+    fn defer_root(&self, root: NodeRef) {
+        // `NodeRef` is stored inline inside `DeferredDropPayload::TrieRoot` (no extra box).
+        self.defer_estimated_payload(
+            root,
+            0,
+            false,
+            NodeRef::estimated_in_memory_bytes_bounded,
+            DeferredDropPayload::TrieRoot,
+        );
+    }
+
+    #[inline]
+    fn defer_trie(&self, trie: Trie) {
+        // Always release `TrieDB` synchronously on the caller's thread, even if we drop inline.
+        let deferred = trie.into_nodes_for_drop();
+        let overhead = ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<
+            ethrex_trie::DeferredTrieNodes,
+        >());
+        self.defer_estimated_payload(
+            deferred,
+            overhead,
+            false,
+            ethrex_trie::DeferredTrieNodes::estimated_bytes_bounded,
+            |d| DeferredDropPayload::TrieNodes(Box::new(d)),
+        );
+    }
+}
+
+/// Background thread for dropping large pure-memory structures off the critical path.
+/// Accepts only the closed [`DeferredDropPayload`] variants and drops them on a dedicated thread,
+/// avoiding recursive deallocation costs (~500us for state trie roots and VM cache maps) on hot
+/// paths while guaranteeing no storage/snapshot handles can enter the queue.
+static DROP_QUEUE: LazyLock<DropQueue> = LazyLock::new(|| {
+    DropQueue::new(
+        DROP_QUEUE_CAP,
+        MAX_PENDING_HEAVY_DROPS,
+        MAX_PENDING_DROP_BYTES,
+    )
 });
 
-/// Offloads dropping `val` to [`DROP_SENDER`] when queue capacity is available, falling back
-/// to synchronous drop on the calling thread when the drop queue is full.
+/// Offloads dropping synthesized BAL accounts to [`DROP_QUEUE`] subject to
+/// [`MAX_PENDING_HEAVY_DROPS`], [`MAX_PENDING_DROP_BYTES`], and [`DROP_QUEUE_CAP`].
 #[inline]
-fn defer_drop<T: Send + 'static>(val: T) {
-    let _ = DROP_SENDER.try_send(Box::new(val));
+fn defer_drop_bal_synthesis_accounts(accounts: Vec<(Address, H256, BalSynthesisItem)>) {
+    DROP_QUEUE.defer_bal_synthesis_accounts(accounts);
+}
+
+/// Offloads dropping an owned in-memory trie [`NodeRef`] to [`DROP_QUEUE`] after bounding its
+/// resident in-memory node bytes against the remaining queue budget.
+#[inline]
+fn defer_drop_root(root: NodeRef) {
+    DROP_QUEUE.defer_root(root);
+}
+
+/// Drops a [`Trie`]'s backing [`ethrex_trie::TrieDB`] synchronously on the calling thread and
+/// offloads only its owned in-memory nodes and path sets to [`DROP_QUEUE`] if within the byte
+/// budget.
+#[inline]
+fn defer_drop_trie(trie: Trie) {
+    DROP_QUEUE.defer_trie(trie);
+}
+
+/// Releases all backing database, snapshot, and flat-state handles held by the block pipeline
+/// synchronously on the caller's thread and offloads only the owned pure-memory maps to `queue`.
+fn teardown_pipeline_caches(
+    mut vm: Evm,
+    original_store: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    block_cache: Arc<CachingDatabase>,
+    warmed_owned: Option<ethrex_vm::backends::levm::WarmedTxs>,
+    queue: &DropQueue,
+) {
+    vm.db.store = original_store;
+    let vm_caches = vm.into_caches_for_drop();
+    let block_cache_caches = match Arc::try_unwrap(block_cache) {
+        Ok(owned) => Some(owned.into_caches_for_drop()),
+        Err(shared) => {
+            drop(shared);
+            None
+        }
+    };
+    queue.defer_pipeline_bundle(PipelineDropBundle {
+        vm_caches,
+        block_cache_caches,
+        warmed: warmed_owned,
+    });
+}
+
+fn bal_synthesis_accounts_estimated_bytes_bounded(
+    accounts: &Vec<(Address, H256, BalSynthesisItem)>,
+    budget: usize,
+) -> Option<usize> {
+    let mut total = ethrex_vm::backends::alloc_size_bound(
+        accounts
+            .capacity()
+            .saturating_mul(core::mem::size_of::<(Address, H256, BalSynthesisItem)>()),
+    );
+    if total > budget {
+        return None;
+    }
+    for (_, _, item) in accounts {
+        total = total
+            .checked_add(ethrex_vm::backends::hash_map_table_bytes::<H256, U256>(
+                item.added_storage.capacity(),
+            ))?
+            .checked_add(
+                item.code
+                    .as_ref()
+                    .map_or(0, ethrex_vm::backends::code_heap_bytes),
+            )?;
+        if total > budget {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 // Result type for execute_block_pipeline
@@ -1561,7 +2124,7 @@ impl Blockchain {
         block: &Block,
         parent_header: &BlockHeader,
         parent_trie_ctx: TrieReadContext,
-        vm: &mut Evm,
+        mut vm: Evm,
         bal: Option<Arc<BlockAccessList>>,
         collect_witness: bool,
         body_check: BodyCheck,
@@ -2338,11 +2901,14 @@ impl Blockchain {
                 Ok((execution_result, merkleization_result, warmer_duration))
             },
         )?;
-        // Offload dropping `WarmedTxs` (hundreds of tx read/write sets + overlay maps) off the
-        // `engine_newPayload` critical path.
-        if let Some(warmed_owned) = warmed_owned {
-            defer_drop(warmed_owned);
-        }
+        // Release all backing database, snapshot, and flat-state handles synchronously on this
+        // thread BEFORE propagating execution/merkleization errors, and offload only the owned
+        // pure-memory maps to the bounded background drop queue.
+        #[cfg(not(feature = "rayon"))]
+        drop(caching_store);
+        drop(flat_view);
+        teardown_pipeline_caches(vm, original_store, block_cache, warmed_owned, &DROP_QUEUE);
+
         let (
             account_updates_list,
             streaming_witness,
@@ -2354,9 +2920,6 @@ impl Blockchain {
         ) = merkleization_result?;
         let (execution_result, produced_bal, exec_end_instant) = execution_result?;
 
-        vm.db.store = original_store;
-        #[cfg(not(feature = "rayon"))]
-        drop(caching_store);
         // What the block changed, for the flat state cache once the block is stored.
         // `prior_storage_roots` came straight from the parent state trie during merkleization,
         // so it cannot be lost to mid-block flat-cache eviction and adds no witness reads.
@@ -2375,8 +2938,6 @@ impl Blockchain {
                 prior_storage_roots,
             }
         });
-        // The per-block maps can be large: free them off the critical path.
-        defer_drop(block_cache);
 
         // Witness collection forces the streaming merkleizer (synthesized
         // updates are disabled above), so the streaming witness is the only
@@ -2821,7 +3382,7 @@ impl Blockchain {
                 let mut root = NodeRef::from(root);
                 let hash =
                     root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
-                defer_drop(root);
+                defer_drop_root(root);
                 hash.finalize(&NativeCrypto)
             } else {
                 state_updates.push((Nibbles::default(), vec![RLP_NULL]));
@@ -2929,7 +3490,7 @@ impl Blockchain {
         // Batch-hash addresses via SIMD Keccak-256. Bytecode updates are collected in
         // Stage C from the shard workers' existing parent state-trie reads so no extra
         // serial parent-account lookups are issued.
-        let accounts: Vec<(Address, H256, BalSynthesisItem)> = prepared
+        let mut accounts: Vec<(Address, H256, BalSynthesisItem)> = prepared
             .into_iter()
             .map(|(addr, item)| (addr, keccak(addr), item))
             .collect();
@@ -3265,11 +3826,11 @@ impl Blockchain {
             state_updates.extend(state_nodes);
             root.choices[i] = subroot.choices[i].clone();
             for idx in shard_code_indices {
-                let (_, _, item) = &accounts[idx];
+                let (_, _, item) = &mut accounts[idx];
                 if let Some(ch) = item.code_hash
-                    && let Some(ref code) = item.code
+                    && let Some(code) = item.code.take()
                 {
-                    code_updates.push((ch, code.clone()));
+                    code_updates.push((ch, code));
                 }
             }
         }
@@ -3279,12 +3840,14 @@ impl Blockchain {
             let mut root = NodeRef::from(root);
             let hash =
                 root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
-            defer_drop(root);
+            defer_drop_root(root);
             hash.finalize(&NativeCrypto)
         } else {
             state_updates.push((Nibbles::default(), vec![RLP_NULL]));
             *EMPTY_TRIE_HASH
         };
+        // Offload dropping synthesized per-account storage maps off the merkleization thread.
+        defer_drop_bal_synthesis_accounts(accounts);
 
         Ok((
             AccountUpdatesList {
@@ -4259,7 +4822,7 @@ impl Blockchain {
         let parent_trie_ctx = parent_state_view.trie_read_context();
         let witness_trie_ctx = collect_witness.then(|| parent_trie_ctx.clone());
 
-        let (mut vm, logger) = if collect_witness {
+        let (vm, logger) = if collect_witness {
             // If witness pre-generation is enabled, we wrap the db with a logger
             // to track state access (block hashes, storage keys, codes) during execution
             // avoiding the need to re-execute the block later.
@@ -4312,7 +4875,7 @@ impl Blockchain {
                 &block,
                 &parent_header,
                 parent_trie_ctx,
-                &mut vm,
+                vm,
                 bal,
                 collect_witness,
                 body_check,
@@ -4347,6 +4910,9 @@ impl Blockchain {
                 &logger,
                 witness_trie_ctx.as_ref(),
             )?;
+            // Release the witness logger's pinned storage snapshot before checking extendability
+            // or persisting the witness/block.
+            drop(logger);
             // Re-check parent extendability after witness generation before persisting any
             // artifact or staging the block.
             if !self.storage.can_extend_state_root(parent_state_root)? {
@@ -4593,18 +5159,6 @@ impl Blockchain {
         // Helper for percentage
         let pct = |ms: f64| (ms / total_ms * 100.0).round() as u64;
 
-        // Format output
-        let header = format!(
-            "[METRIC] BLOCK {} {:#x} | {:.3} Ggas/s | {:.2} ms | {} txs | {:.0} Mgas ({}%)",
-            block_number,
-            block_hash,
-            throughput,
-            total_ms,
-            transactions_count,
-            as_mgas,
-            (gas_used as f64 / gas_limit as f64 * 100.0).round() as u64
-        );
-
         let bottleneck_marker = |name: &str| {
             if name == bottleneck {
                 " << BOTTLENECK"
@@ -4624,7 +5178,16 @@ impl Blockchain {
             .as_secs_f64()
             * 1000.0;
 
-        info!("{}", header);
+        info!(
+            "[METRIC] BLOCK {} {:#x} | {:.3} Ggas/s | {:.2} ms | {} txs | {:.0} Mgas ({}%)",
+            block_number,
+            block_hash,
+            throughput,
+            total_ms,
+            transactions_count,
+            as_mgas,
+            (gas_used as f64 / gas_limit as f64 * 100.0).round() as u64
+        );
         info!(
             "  |- validate: {:>7.2} ms  ({:>2}%){}",
             validate_ms,
@@ -6531,7 +7094,7 @@ fn collect_local_storage_tries_batch(
             nodes.push((Nibbles::default(), vec![RLP_NULL]));
         }
         trie.drain_pending_removals(&mut nodes);
-        defer_drop(trie);
+        defer_drop_trie(trie);
         results.push((prefix, root_hash, nodes));
     }
     results
@@ -6912,7 +7475,7 @@ fn handle_subtrie_inner(
                         // Already promoted to sharded: wipe locally and broadcast DeleteStorage.
                         storage_buffer.remove(&prefix);
                         if let Some(prev) = storage_tries.insert(prefix, Trie::new_temp()) {
-                            defer_drop(prev);
+                            defer_drop_trie(prev);
                         }
                         for (i, tx) in senders.iter().enumerate() {
                             if i as u8 != index {
@@ -6935,7 +7498,7 @@ fn handle_subtrie_inner(
                             },
                         ) && let Some(prev_trie) = prev.trie
                         {
-                            defer_drop(prev_trie);
+                            defer_drop_trie(prev_trie);
                         }
                     }
                     if removed {
@@ -7004,14 +7567,14 @@ fn handle_subtrie_inner(
                             dirty_local_accounts.remove(&prefix);
                             if let Some(local) = local_accounts.remove(&prefix) {
                                 if let Some(prev_trie) = local.trie {
-                                    defer_drop(prev_trie);
+                                    defer_drop_trie(prev_trie);
                                 }
                                 if local.wiped {
                                     storage_buffer.remove(&prefix);
                                     if let Some(prev) =
                                         storage_tries.insert(prefix, Trie::new_temp())
                                     {
-                                        defer_drop(prev);
+                                        defer_drop_trie(prev);
                                     }
                                     for (i, tx) in senders.iter().enumerate() {
                                         if i as u8 != index {
@@ -7128,7 +7691,7 @@ fn handle_subtrie_inner(
                 // Reset wipes any buffered slots for this trie (see ProcessAccount).
                 storage_buffer.remove(&prefix);
                 if let Some(prev) = storage_tries.insert(prefix, Trie::new_temp()) {
-                    defer_drop(prev);
+                    defer_drop_trie(prev);
                 }
             }
             WorkerRequest::FinishRouting => {
@@ -7211,7 +7774,7 @@ fn handle_subtrie_inner(
                                 &mut state.nodes,
                                 &NativeCrypto,
                             );
-                            defer_drop(root);
+                            defer_drop_root(root);
                             hash.finalize(&NativeCrypto)
                         } else {
                             state.nodes.push((Nibbles::default(), vec![RLP_NULL]));
@@ -7450,7 +8013,7 @@ fn collect_tries_batch(
     let mut results = Vec::with_capacity(prepared.len());
     for ((prefix, root, mut trie), mut nodes) in prepared.into_iter().zip(all_nodes) {
         trie.drain_pending_removals_for_shard(index, &mut nodes);
-        defer_drop(trie);
+        defer_drop_trie(trie);
         results.push((prefix, root, nodes));
     }
     Ok(results)
@@ -7476,8 +8039,8 @@ fn collect_trie(index: u8, mut trie: Trie) -> Result<(Box<BranchNode>, Vec<TrieN
         &NativeCrypto,
     );
     trie.drain_pending_removals_for_shard(index, &mut nodes);
-    // Offload dropping the `Trie` (dirty set, DB wrapper) off `merkle_drain`.
-    defer_drop(trie);
+    // Drop `TrieDB` inline and offload only the pure-memory dirty set / nodes off `merkle_drain`.
+    defer_drop_trie(trie);
     Ok((root, nodes))
 }
 
@@ -7670,7 +8233,7 @@ fn compute_sharded_storage_root_with_ctx(
 
     let mut root_ref = NodeRef::from(root_node);
     let root_hash = root_ref.commit(Nibbles::default(), &mut nodes, &NativeCrypto);
-    defer_drop(root_ref);
+    defer_drop_root(root_ref);
 
     Ok((root_hash.finalize(&NativeCrypto), nodes))
 }
@@ -10867,5 +11430,476 @@ mod fcu_pool_maintenance_tests {
             Some((restored, FcuMaintenanceWork::DeferredHash(hash)))
                 if restored == taken_generation && hash == head
         ));
+    }
+
+    #[test]
+    fn drop_queue_falls_back_inline_on_spawn_failure() {
+        let queue = DropQueue::new_with_spawner(4, 2, 1024, |_inner| {
+            Err(std::io::Error::other("simulated thread spawn failure"))
+        });
+        assert!(queue.is_closed());
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let light = Arc::new(AtomicBool::new(false));
+        let heavy = Arc::new(AtomicBool::new(false));
+        let estimator_called = Arc::new(AtomicBool::new(false));
+        queue.defer_with_bytes(DropFlag(Arc::clone(&light)), 64);
+        queue.defer_heavy_with(DropFlag(Arc::clone(&heavy)), |_, _| {
+            estimator_called.store(true, Ordering::SeqCst);
+            Some(64)
+        });
+        assert!(light.load(Ordering::SeqCst));
+        assert!(heavy.load(Ordering::SeqCst));
+        assert!(
+            !estimator_called.load(Ordering::SeqCst),
+            "closed queue must skip sizing walk on heavy fallback"
+        );
+        assert_eq!(queue.heavy_in_flight(), 0);
+        assert_eq!(queue.bytes_in_flight(), 0);
+    }
+
+    #[test]
+    fn drop_queue_heavy_and_byte_caps_enforced_and_held_through_drop() {
+        use std::sync::mpsc::{SyncSender, sync_channel};
+        let queue = DropQueue::new(8, 1, 1024);
+        let submitter_tid = std::thread::current().id();
+        let (entered_tx, entered_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        let first_done = Arc::new(AtomicBool::new(false));
+        let second_inline = Arc::new(AtomicBool::new(false));
+        let oversized_inline = Arc::new(AtomicBool::new(false));
+
+        struct BlockingDrop {
+            submitter_tid: std::thread::ThreadId,
+            entered_tx: SyncSender<()>,
+            release_rx: std::sync::mpsc::Receiver<()>,
+            done: Arc<AtomicBool>,
+        }
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                assert_ne!(
+                    std::thread::current().id(),
+                    self.submitter_tid,
+                    "blocking test payload unexpectedly fell back inline"
+                );
+                let _ = self.entered_tx.send(());
+                let _ = self.release_rx.recv_timeout(Duration::from_secs(5));
+                self.done.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct InlineDrop(Arc<AtomicBool>);
+        impl Drop for InlineDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Oversized payload (> bytes_cap) must drop synchronously even on a light path.
+        queue.defer_with_bytes(InlineDrop(Arc::clone(&oversized_inline)), 2048);
+        assert!(oversized_inline.load(Ordering::SeqCst));
+        assert_eq!(queue.bytes_in_flight(), 0);
+
+        let first_charge =
+            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<BlockingDrop>()) + 600;
+        queue.defer_heavy_with_bytes(
+            BlockingDrop {
+                submitter_tid,
+                entered_tx,
+                release_rx,
+                done: Arc::clone(&first_done),
+            },
+            600,
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker did not enter BlockingDrop::drop in time");
+        assert_eq!(
+            queue.heavy_in_flight(),
+            1,
+            "heavy permit must stay held while payload Drop::drop is executing"
+        );
+        assert_eq!(
+            queue.bytes_in_flight(),
+            first_charge,
+            "byte reservation must include boxed payload layout and stay held through Drop::drop"
+        );
+
+        // Second heavy item exceeds heavy_cap=1 and must drop synchronously without leaking bytes.
+        queue.defer_heavy_with_bytes(InlineDrop(Arc::clone(&second_inline)), 100);
+        assert!(
+            second_inline.load(Ordering::SeqCst),
+            "over-cap heavy drop must fall back synchronously"
+        );
+        assert_eq!(queue.heavy_in_flight(), 1);
+        assert_eq!(queue.bytes_in_flight(), first_charge);
+
+        // Light item that would exceed remaining bytes_cap must drop inline.
+        let light_over_bytes = Arc::new(AtomicBool::new(false));
+        queue.defer_with_bytes(InlineDrop(Arc::clone(&light_over_bytes)), 500);
+        assert!(light_over_bytes.load(Ordering::SeqCst));
+        assert_eq!(queue.bytes_in_flight(), first_charge);
+
+        // Byte-rejected heavy drop must release its heavy permit BEFORE running inline Drop::drop.
+        let permit_observed_during_inline = Arc::new(AtomicUsize::new(usize::MAX));
+        struct ObservePermitOnDrop {
+            inner: Arc<DropQueueInner>,
+            observed: Arc<AtomicUsize>,
+        }
+        impl Drop for ObservePermitOnDrop {
+            fn drop(&mut self) {
+                self.observed.store(
+                    self.inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .heavy_in_flight,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+        let permit_check_queue = DropQueue::new(4, 1, 256);
+        permit_check_queue.defer_heavy_with_bytes(
+            ObservePermitOnDrop {
+                inner: Arc::clone(&permit_check_queue.inner),
+                observed: Arc::clone(&permit_observed_during_inline),
+            },
+            1024,
+        );
+        assert_eq!(
+            permit_observed_during_inline.load(Ordering::SeqCst),
+            0,
+            "byte-rejected heavy drop must release its heavy permit before inline destruction"
+        );
+
+        // Unblock the worker and wait for both permit and byte reservation to return to 0.
+        release_tx
+            .send(())
+            .expect("release channel receiver dropped");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.heavy_in_flight() != 0 || queue.bytes_in_flight() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for drop permit and byte budget release"
+            );
+            std::thread::yield_now();
+        }
+        assert!(first_done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn drop_queue_full_and_disconnected_channels_drop_inline_and_refund_permits() {
+        // Queue with cap=1 and no worker thread so the first item fills the queue.
+        let queue = DropQueue::new_with_spawner(1, 4, 4096, |_inner| Ok(()));
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Fill the single queue slot with a lightweight item.
+        let queued = Arc::new(AtomicBool::new(false));
+        let light_charge =
+            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<DropFlag>()) + 128;
+        queue.defer_with_bytes(DropFlag(Arc::clone(&queued)), 128);
+        assert!(!queued.load(Ordering::SeqCst));
+        assert_eq!(queue.bytes_in_flight(), light_charge);
+
+        // Queue is now full even though heavy permits and bytes remain: must skip sizing walk,
+        // drop inline, and leave permits/bytes unchanged.
+        let full_rejected = Arc::new(AtomicBool::new(false));
+        let full_estimator_called = Arc::new(AtomicBool::new(false));
+        queue.defer_heavy_with(DropFlag(Arc::clone(&full_rejected)), |_, _| {
+            full_estimator_called.store(true, Ordering::SeqCst);
+            Some(256)
+        });
+        assert!(full_rejected.load(Ordering::SeqCst));
+        assert!(
+            !full_estimator_called.load(Ordering::SeqCst),
+            "full queue must short-circuit before running heavy estimator"
+        );
+        assert_eq!(queue.heavy_in_flight(), 0);
+        assert_eq!(queue.bytes_in_flight(), light_charge);
+
+        // Closing the queue (simulating worker exit / un-disposable panic) must reject future
+        // drops before running the estimator.
+        {
+            let mut state = queue.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.queue.clear();
+            state.bytes_in_flight = 0;
+        }
+        assert!(queued.load(Ordering::SeqCst));
+        assert_eq!(queue.bytes_in_flight(), 0);
+        let closed_rejected = Arc::new(AtomicBool::new(false));
+        let closed_estimator_called = Arc::new(AtomicBool::new(false));
+        queue.defer_heavy_with(DropFlag(Arc::clone(&closed_rejected)), |_, _| {
+            closed_estimator_called.store(true, Ordering::SeqCst);
+            Some(256)
+        });
+        assert!(closed_rejected.load(Ordering::SeqCst));
+        assert!(!closed_estimator_called.load(Ordering::SeqCst));
+        assert_eq!(queue.heavy_in_flight(), 0);
+        assert_eq!(queue.bytes_in_flight(), 0);
+    }
+
+    #[test]
+    fn drop_queue_contains_panicking_destructor_and_continues_processing() {
+        use std::sync::mpsc::{SyncSender, sync_channel};
+        let queue = DropQueue::new(8, 2, 4096);
+        let submitter_tid = std::thread::current().id();
+        let (tid_tx, tid_rx) = sync_channel::<std::thread::ThreadId>(4);
+
+        struct ReportTid(SyncSender<std::thread::ThreadId>);
+        impl Drop for ReportTid {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+
+        struct PanickingDrop;
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                panic!("simulated panicking destructor");
+            }
+        }
+
+        // First establish the worker thread's identity.
+        queue.defer_with_bytes(ReportTid(tid_tx.clone()), 64);
+        let worker_tid = tid_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drop worker did not run initial probe");
+        assert_ne!(worker_tid, submitter_tid);
+
+        // Submit a panicking destructor that moves owned state into its panic payload, and verify
+        // that both heavy and byte permits stay held until the panic payload itself is disposed.
+        let payload_heavy_observed = Arc::new(AtomicUsize::new(0));
+        let payload_bytes_observed = Arc::new(AtomicUsize::new(0));
+        struct PanicPayloadObserver {
+            inner: Arc<DropQueueInner>,
+            observed_heavy: Arc<AtomicUsize>,
+            observed_bytes: Arc<AtomicUsize>,
+        }
+        impl Drop for PanicPayloadObserver {
+            fn drop(&mut self) {
+                let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.observed_heavy
+                    .store(state.heavy_in_flight, Ordering::SeqCst);
+                self.observed_bytes
+                    .store(state.bytes_in_flight, Ordering::SeqCst);
+            }
+        }
+        struct PanicMovingPayload(Option<PanicPayloadObserver>);
+        impl Drop for PanicMovingPayload {
+            fn drop(&mut self) {
+                if let Some(observer) = self.0.take() {
+                    std::panic::panic_any(observer);
+                }
+            }
+        }
+        queue.defer_heavy_with_bytes(
+            PanicMovingPayload(Some(PanicPayloadObserver {
+                inner: Arc::clone(&queue.inner),
+                observed_heavy: Arc::clone(&payload_heavy_observed),
+                observed_bytes: Arc::clone(&payload_bytes_observed),
+            })),
+            512,
+        );
+        queue.defer_heavy_with_bytes(ReportTid(tid_tx.clone()), 256);
+        let after_panic_tid = tid_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drop worker must stay alive and process subsequent items after a panic");
+        assert_eq!(
+            after_panic_tid, worker_tid,
+            "post-panic item must run on the surviving drop worker thread, not inline"
+        );
+        assert!(
+            payload_heavy_observed.load(Ordering::SeqCst) >= 1,
+            "heavy permit must stay held while disposing caught panic payload"
+        );
+        assert!(
+            payload_bytes_observed.load(Ordering::SeqCst) >= 512,
+            "byte permit must stay held while disposing caught panic payload"
+        );
+
+        // Submit one more item AFTER receiving `after_panic_tid` so a receiver-drain drop on
+        // worker exit could not possibly satisfy this check.
+        queue.defer_with_bytes(ReportTid(tid_tx), 64);
+        let third_tid = tid_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drop worker receive loop must still be alive after post-panic item");
+        assert_eq!(third_tid, worker_tid);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.heavy_in_flight() != 0 || queue.bytes_in_flight() != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Inline fallback on a full queue uses the same unwind policy as all other inline
+        // fallbacks while leaving both heavy permit and byte reservation unchanged.
+        let full_queue = DropQueue::new_with_spawner(1, 2, 4096, |_inner| Ok(()));
+        let expected_remaining =
+            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<usize>()) + 64;
+        full_queue.defer_with_bytes(42usize, 64);
+        let full_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            full_queue.defer_heavy_with_bytes(PanickingDrop, 512);
+        }));
+        assert!(full_unwind.is_err());
+        assert_eq!(full_queue.heavy_in_flight(), 0);
+        assert_eq!(full_queue.bytes_in_flight(), expected_remaining);
+    }
+
+    #[test]
+    fn deferred_teardown_releases_snapshots_while_drop_worker_blocked() {
+        use ethrex_trie::{Nibbles, TrieDB, TrieError};
+        use ethrex_vm::backends::LevmDatabase;
+        use std::sync::mpsc::{SyncSender, sync_channel};
+
+        struct SentinelDb {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for SentinelDb {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl LevmDatabase for SentinelDb {
+            fn get_account_state(
+                &self,
+                _address: Address,
+            ) -> Result<AccountState, ethrex_vm::backends::errors::DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, ethrex_vm::backends::errors::DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(
+                &self,
+                _block_number: u64,
+            ) -> Result<H256, ethrex_vm::backends::errors::DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(
+                &self,
+            ) -> Result<ethrex_common::types::ChainConfig, ethrex_vm::backends::errors::DatabaseError>
+            {
+                Ok(ethrex_common::types::ChainConfig::default())
+            }
+            fn get_account_code(
+                &self,
+                _code_hash: H256,
+            ) -> Result<ethrex_common::types::Code, ethrex_vm::backends::errors::DatabaseError>
+            {
+                Ok(ethrex_common::types::Code::default())
+            }
+            fn get_code_metadata(
+                &self,
+                _code_hash: H256,
+            ) -> Result<
+                ethrex_common::types::CodeMetadata,
+                ethrex_vm::backends::errors::DatabaseError,
+            > {
+                Ok(ethrex_common::types::CodeMetadata { length: 0 })
+            }
+        }
+
+        struct SentinelTrieDb {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for SentinelTrieDb {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl TrieDB for SentinelTrieDb {
+            fn get(&self, _key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(None)
+            }
+            fn put_batch(&self, _key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+
+        struct Blocker {
+            submitter_tid: std::thread::ThreadId,
+            entered_tx: SyncSender<()>,
+            release_rx: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for Blocker {
+            fn drop(&mut self) {
+                assert_ne!(std::thread::current().id(), self.submitter_tid);
+                let _ = self.entered_tx.send(());
+                let _ = self.release_rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        let queue = DropQueue::new(8, 2, MAX_PENDING_DROP_BYTES);
+        let submitter_tid = std::thread::current().id();
+        let (entered_tx, entered_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
+        queue.defer_with_bytes(
+            Blocker {
+                submitter_tid,
+                entered_tx,
+                release_rx,
+            },
+            64,
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drop worker did not block in time");
+
+        let db_dropped = Arc::new(AtomicBool::new(false));
+        let trie_db_dropped = Arc::new(AtomicBool::new(false));
+        let base_db = Arc::new(SentinelDb {
+            dropped: Arc::clone(&db_dropped),
+        });
+        let mut vm = Evm::new_from_db_for_l1(base_db, ethrex_crypto::native_crypto_arc());
+        let original_store = vm.db.store.clone();
+        let block_cache = Arc::new(CachingDatabase::new(original_store.clone(), false));
+        let caching_store: Arc<dyn LevmDatabase> = Arc::new(block_cache.direct_flat_view());
+        vm.db.store = caching_store;
+
+        let mut trie = Trie::new(Box::new(SentinelTrieDb {
+            dropped: Arc::clone(&trie_db_dropped),
+        }));
+        trie.insert(vec![0xaa, 0xbb], vec![0x11; 40])
+            .expect("in-memory trie insert failed");
+
+        // Exercise the exact production teardown helpers while the drop worker is blocked.
+        teardown_pipeline_caches(vm, original_store, block_cache, None, &queue);
+        queue.defer_trie(trie);
+
+        assert!(
+            db_dropped.load(Ordering::SeqCst),
+            "backing VM/CachingDatabase store must drop synchronously while drop worker is blocked"
+        );
+        assert!(
+            trie_db_dropped.load(Ordering::SeqCst),
+            "backing TrieDB must drop synchronously while drop worker is blocked"
+        );
+        assert_eq!(queue.heavy_in_flight(), 1);
+
+        release_tx
+            .send(())
+            .expect("release channel receiver dropped");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.heavy_in_flight() != 0 || queue.bytes_in_flight() != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
     }
 }

@@ -52,7 +52,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 
 use ethrex_common::constants::EMPTY_TRIE_HASH;
@@ -305,6 +305,41 @@ fn batched_slice_bytes(updates: &[AccountUpdate]) -> usize {
         .saturating_add(updates_payload_bytes(updates))
 }
 
+/// O(1) lower bound on [`changes_bytes`] covering only the outer headers, root vectors, and
+/// top-level change buffer capacity so oversized blocks can be rejected without walking entries.
+fn changes_outer_lower_bound(changes: &InternalBlockStateChanges) -> usize {
+    let outer_body = match &changes.changes {
+        InternalStateChanges::Updates(updates) => updates
+            .capacity()
+            .saturating_mul(size_of::<AccountUpdate>()),
+        InternalStateChanges::BatchedUpdates(batches) => batches
+            .capacity()
+            .saturating_mul(size_of::<Arc<[AccountUpdate]>>()),
+        InternalStateChanges::AccessList(bal) => ARC_HEADER_BYTES
+            .saturating_add(size_of::<BlockAccessList>())
+            .saturating_add(
+                bal.accounts_capacity()
+                    .saturating_mul(size_of::<AccountChanges>()),
+            ),
+    };
+    outer_body
+        .saturating_add(ARC_HEADER_BYTES)
+        .saturating_add(size_of::<InternalBlockStateChanges>())
+        .saturating_add(size_of::<SizedChanges>())
+        .saturating_add(
+            changes
+                .storage_roots
+                .capacity()
+                .saturating_mul(size_of::<(H256, H256)>()),
+        )
+        .saturating_add(
+            changes
+                .prior_storage_roots
+                .capacity()
+                .saturating_mul(size_of::<(Address, H256)>()),
+        )
+}
+
 /// What a block's changes take in memory, roughly: what the queue and the recent blocks
 /// count against their byte caps. Vectors and maps count by their allocated capacity, spare
 /// room included, and bytecode by its length. A pure function of the changes, which never
@@ -376,11 +411,11 @@ fn changes_bytes(changes: &InternalBlockStateChanges) -> usize {
                 ),
             ),
     };
-    // Include the outer `Arc<InternalBlockStateChanges>` refcount header and its pointer slot
-    // inside `Control::queue` / `Control::known`.
+    // Include the outer `Arc<InternalBlockStateChanges>` refcount header and its `SizedChanges`
+    // slot inside `Control::queue` / `Control::known`.
     body.saturating_add(ARC_HEADER_BYTES)
         .saturating_add(size_of::<InternalBlockStateChanges>())
-        .saturating_add(size_of::<Arc<InternalBlockStateChanges>>())
+        .saturating_add(size_of::<SizedChanges>())
         .saturating_add(
             changes
                 .storage_roots
@@ -828,16 +863,34 @@ struct ForkOverlay {
     gens: SeededHashMap<Address, u32>,
 }
 
+/// A block's state changes paired with their immutable [`changes_bytes`] charge, computed once
+/// before acquiring [`FlatStateCache::control`] so neither enqueueing nor draining/evicting
+/// walks the change set under the mutex.
+#[derive(Debug)]
+struct SizedChanges {
+    changes: Arc<InternalBlockStateChanges>,
+    bytes: usize,
+}
+
+impl std::ops::Deref for SizedChanges {
+    type Target = InternalBlockStateChanges;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.changes
+    }
+}
+
 #[derive(Default)]
 struct Control {
     tip: Option<Tip>,
     ring: VecDeque<UndoBlock>,
     ring_bytes: usize,
     /// Recent blocks' changes, applied or not, newest last.
-    known: VecDeque<Arc<InternalBlockStateChanges>>,
+    known: VecDeque<SizedChanges>,
     /// [`changes_bytes`] summed over `known`.
     known_bytes: usize,
-    queue: VecDeque<Arc<InternalBlockStateChanges>>,
+    queue: VecDeque<SizedChanges>,
     /// [`changes_bytes`] summed over `queue`.
     queue_bytes: usize,
 }
@@ -904,6 +957,10 @@ pub struct FlatStateCache {
     /// Whether a worker is scheduled to apply the queue. Kept out of `control`, so a worker
     /// that panics can clear it on its way out without taking the lock.
     worker_running: AtomicBool,
+    /// Mirrors of `control.queue.len()` and `control.queue_bytes`, updated under `control`, so
+    /// `enqueue_internal` can skip off-lock byte sizing when the queue is already full.
+    queue_len: AtomicUsize,
+    queue_bytes: AtomicUsize,
     wipes: RwLock<SeededHashMap<Address, u32>>,
     /// Whether `wipes` may hold any entry, so slot reads skip its lock while it is empty.
     has_wipes: AtomicBool,
@@ -948,6 +1005,8 @@ impl FlatStateCache {
             epoch: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             worker_running: AtomicBool::new(false),
+            queue_len: AtomicUsize::new(0),
+            queue_bytes: AtomicUsize::new(0),
             wipes: RwLock::new(SeededHashMap::default()),
             has_wipes: AtomicBool::new(false),
             next_wipe_gen: AtomicU32::new(1),
@@ -1255,7 +1314,58 @@ impl FlatStateCache {
         if !self.is_enabled() {
             return;
         }
-        if !self.push_queued(&mut self.control(), changes) {
+        // Fast unlocked checks before walking the change set. Generation only advances
+        // monotonically, and `outer_bytes > MAX_QUEUED_BYTES` can never fit in any queue.
+        if changes.generation != self.generation.load(Ordering::Acquire) {
+            debug!("Dropping a block's changes taken before the flat state cache was emptied");
+            return;
+        }
+        let outer_bytes = changes_outer_lower_bound(&changes);
+        if outer_bytes > MAX_QUEUED_BYTES {
+            debug!("Flat state cache queue full, dropping a block's changes");
+            return;
+        }
+        // If the unlocked queue counters suggest the queue is already full, confirm against live
+        // state under `self.control()` (which also waits for any active drain and recovers
+        // poison) using only O(1) checks before doing an O(changes) sizing walk.
+        let remaining_hint =
+            MAX_QUEUED_BYTES.saturating_sub(self.queue_bytes.load(Ordering::Acquire));
+        if self.queue_len.load(Ordering::Acquire) >= MAX_QUEUED || outer_bytes > remaining_hint {
+            let pre_rejected = {
+                let control = self.control();
+                if changes.generation != self.generation.load(Ordering::Acquire) {
+                    Some("Dropping a block's changes taken before the flat state cache was emptied")
+                } else if control.queue.len() >= MAX_QUEUED
+                    || control.queue_bytes.saturating_add(outer_bytes) > MAX_QUEUED_BYTES
+                {
+                    Some("Flat state cache queue full, dropping a block's changes")
+                } else {
+                    None
+                }
+            };
+            if let Some(msg) = pre_rejected {
+                drop(changes);
+                debug!("{msg}");
+                return;
+            }
+        }
+        // Compute the immutable byte charge before acquiring `self.control()` so the mutex is
+        // never held across O(changes) sizing walks. Only reject blocks that exceed the full cap
+        // on their own here; `push_queued_sized` checks the live remaining budget under the lock
+        // so a worker draining during sizing never causes a false drop.
+        let bytes = changes_bytes(&changes);
+        if bytes > MAX_QUEUED_BYTES {
+            debug!("Flat state cache queue full, dropping a block's changes");
+            return;
+        }
+        let mut pending = Some(changes);
+        let rejected_msg = {
+            let mut control = self.control();
+            self.push_queued_sized(&mut control, &mut pending, bytes)
+        };
+        if let Some(msg) = rejected_msg {
+            drop(pending);
+            debug!("{msg}");
             return;
         }
         if self.worker_running.swap(true, Ordering::AcqRel) {
@@ -1273,28 +1383,52 @@ impl FlatStateCache {
         self.run_queue();
     }
 
+    /// Queues pre-measured `pending` unless it was taken before the cache was last emptied, or
+    /// the queue is full by count or by bytes. Takes from `pending` and boxes into `Arc` only
+    /// once admission succeeds, returning `Some(reason)` on rejection while leaving `pending`
+    /// intact so callers drop and log off-lock.
+    fn push_queued_sized(
+        &self,
+        control: &mut Control,
+        pending: &mut Option<InternalBlockStateChanges>,
+        bytes: usize,
+    ) -> Option<&'static str> {
+        let generation = pending.as_ref()?.generation;
+        if generation != self.generation.load(Ordering::Acquire) {
+            return Some(
+                "Dropping a block's changes taken before the flat state cache was emptied",
+            );
+        }
+        if control.queue.len() >= MAX_QUEUED
+            || control.queue_bytes.saturating_add(bytes) > MAX_QUEUED_BYTES
+        {
+            return Some("Flat state cache queue full, dropping a block's changes");
+        }
+        let changes = pending.take()?;
+        control.queue_bytes = control.queue_bytes.saturating_add(bytes);
+        control.queue.push_back(SizedChanges {
+            changes: Arc::new(changes),
+            bytes,
+        });
+        self.queue_len.store(control.queue.len(), Ordering::Release);
+        self.queue_bytes
+            .store(control.queue_bytes, Ordering::Release);
+        None
+    }
+
     /// Queues `changes` unless they were taken before the cache was last emptied, or the queue
     /// is full by count or by bytes. Returns whether they were queued.
+    #[cfg(test)]
     fn push_queued(
         &self,
         control: &mut Control,
         changes: impl Into<InternalBlockStateChanges>,
     ) -> bool {
         let changes = changes.into();
-        if changes.generation != self.generation.load(Ordering::Acquire) {
-            debug!("Dropping a block's changes taken before the flat state cache was emptied");
-            return false;
-        }
         let bytes = changes_bytes(&changes);
-        if control.queue.len() >= MAX_QUEUED
-            || control.queue_bytes.saturating_add(bytes) > MAX_QUEUED_BYTES
-        {
-            debug!("Flat state cache queue full, dropping a block's changes");
-            return false;
-        }
-        control.queue_bytes = control.queue_bytes.saturating_add(bytes);
-        control.queue.push_back(Arc::new(changes));
-        true
+        let mut pending = Some(changes);
+        self.push_queued_sized(control, &mut pending, bytes)
+            .is_none()
     }
 
     fn run_queue(&self) {
@@ -1318,37 +1452,46 @@ impl FlatStateCache {
     /// changes for a later move to its branch. An empty cache takes the first block's parent
     /// as its state.
     fn drain_queue(&self, control: &mut Control) {
-        while let Some(changes) = control.queue.pop_front() {
-            control.queue_bytes = control.queue_bytes.saturating_sub(changes_bytes(&changes));
+        while let Some(entry) = control.queue.pop_front() {
+            control.queue_bytes = control.queue_bytes.saturating_sub(entry.bytes);
+            self.queue_len.store(control.queue.len(), Ordering::Release);
+            self.queue_bytes
+                .store(control.queue_bytes, Ordering::Release);
             match control.tip {
-                Some(tip) if tip.hash == changes.parent_hash => {
-                    self.apply_block(control, &changes);
+                Some(tip) if tip.hash == entry.changes.parent_hash => {
+                    self.apply_block(control, &entry.changes);
                 }
                 None => {
                     let parent = Tip {
-                        hash: changes.parent_hash,
-                        fork: changes.fork,
+                        hash: entry.changes.parent_hash,
+                        fork: entry.changes.fork,
                     };
                     self.adopt(control, parent);
-                    self.apply_block(control, &changes);
+                    self.apply_block(control, &entry.changes);
                 }
                 Some(_) => {}
             }
-            Self::remember(control, changes);
+            Self::remember_sized(control, entry);
         }
     }
 
     /// Keeps a block's changes for a later move to its branch, dropping the oldest past
     /// [`KNOWN_BLOCKS`] blocks or [`KNOWN_MAX_BYTES`].
-    fn remember(control: &mut Control, changes: Arc<InternalBlockStateChanges>) {
-        control.known_bytes = control.known_bytes.saturating_add(changes_bytes(&changes));
-        control.known.push_back(changes);
+    fn remember_sized(control: &mut Control, entry: SizedChanges) {
+        control.known_bytes = control.known_bytes.saturating_add(entry.bytes);
+        control.known.push_back(entry);
         while control.known.len() > KNOWN_BLOCKS || control.known_bytes > KNOWN_MAX_BYTES {
             let Some(oldest) = control.known.pop_front() else {
                 break;
             };
-            control.known_bytes = control.known_bytes.saturating_sub(changes_bytes(&oldest));
+            control.known_bytes = control.known_bytes.saturating_sub(oldest.bytes);
         }
+    }
+
+    #[cfg(test)]
+    fn remember(control: &mut Control, changes: Arc<InternalBlockStateChanges>) {
+        let bytes = changes_bytes(&changes);
+        Self::remember_sized(control, SizedChanges { changes, bytes });
     }
 
     /// Applies the queued blocks now, waiting for any being applied.
@@ -1382,6 +1525,8 @@ impl FlatStateCache {
         control.known_bytes = 0;
         let freed_queue = std::mem::take(&mut control.queue);
         control.queue_bytes = 0;
+        self.queue_len.store(0, Ordering::Release);
+        self.queue_bytes.store(0, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         odd.finish();
         drop(freed_queue);
@@ -1877,13 +2022,13 @@ impl FlatStateCache {
             {
                 return Some((position.saturating_add(1), branch));
             }
-            let changes = control
+            let entry = control
                 .known
                 .iter()
                 .rev()
                 .find(|changes| changes.block_hash == cursor)?;
-            cursor = changes.parent_hash;
-            branch.push(Arc::clone(changes));
+            cursor = entry.parent_hash;
+            branch.push(Arc::clone(&entry.changes));
         }
         None
     }
@@ -1950,7 +2095,7 @@ impl FlatStateCache {
             .known
             .iter()
             .find(|changes| changes.block_hash == block_hash)
-            .cloned()
+            .map(|entry| Arc::clone(&entry.changes))
     }
 }
 
@@ -3202,9 +3347,7 @@ mod tests {
         };
         assert_eq!(
             changes_bytes(&empty_block),
-            ARC_HEADER_BYTES
-                + size_of::<InternalBlockStateChanges>()
-                + size_of::<Arc<InternalBlockStateChanges>>()
+            ARC_HEADER_BYTES + size_of::<InternalBlockStateChanges>() + size_of::<SizedChanges>()
         );
         let mut control = cache.control();
         assert!(cache.push_queued(&mut control, sparse_block));
@@ -3558,5 +3701,95 @@ mod tests {
             panic_slab.peek(linear_probe(&fresh), fresh.key()),
             Some(fresh)
         );
+    }
+
+    #[test]
+    fn sized_changes_accounting_and_generation_race() {
+        let cache = FlatStateCache::new(
+            FlatStateCacheBudget {
+                account_bytes: 1 << 20,
+                slot_bytes: 1 << 20,
+            },
+            false,
+        );
+        let gen0 = cache.generation();
+        let make_block = |n: u64, generation: u64| InternalBlockStateChanges {
+            parent_hash: hash(n - 1),
+            block_hash: hash(n),
+            fork: FORK,
+            generation,
+            changes: InternalStateChanges::Updates(vec![AccountUpdate {
+                address: address(n),
+                info: Some(AccountInfo {
+                    nonce: n,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            storage_roots: Vec::new(),
+            prior_storage_roots: Vec::new(),
+        };
+
+        let b1 = make_block(1, gen0);
+        let b1_bytes = changes_bytes(&b1);
+        assert!(changes_outer_lower_bound(&b1) <= b1_bytes);
+
+        {
+            let mut control = cache.control();
+            let mut pending = Some(b1);
+            assert!(
+                cache
+                    .push_queued_sized(&mut control, &mut pending, b1_bytes)
+                    .is_none()
+            );
+            assert!(pending.is_none());
+            assert_eq!(control.queue.len(), 1);
+            assert_eq!(control.queue_bytes, b1_bytes);
+            assert_eq!(cache.queue_len.load(Ordering::Acquire), 1);
+            assert_eq!(cache.queue_bytes.load(Ordering::Acquire), b1_bytes);
+
+            cache.drain_queue(&mut control);
+            assert_eq!(control.queue.len(), 0);
+            assert_eq!(control.queue_bytes, 0);
+            assert_eq!(cache.queue_len.load(Ordering::Acquire), 0);
+            assert_eq!(cache.queue_bytes.load(Ordering::Acquire), 0);
+            assert_eq!(control.known.len(), 1);
+            assert_eq!(control.known_bytes, b1_bytes);
+
+            for n in 2..=(KNOWN_BLOCKS as u64 + 2) {
+                let b = make_block(n, gen0);
+                let b_bytes = changes_bytes(&b);
+                let mut pending = Some(b);
+                assert!(
+                    cache
+                        .push_queued_sized(&mut control, &mut pending, b_bytes)
+                        .is_none()
+                );
+            }
+            cache.drain_queue(&mut control);
+            assert_eq!(control.known.len(), KNOWN_BLOCKS);
+        }
+
+        // Measure before a concurrent `clear()`, then attempt to enqueue under the lock:
+        // the locked generation check must reject and leave `pending` intact without allocating
+        // an `Arc`.
+        let gen1 = cache.generation();
+        let stale = make_block(2, gen1);
+        let stale_bytes = changes_bytes(&stale);
+        cache.clear();
+        assert_ne!(cache.generation(), gen1);
+        let mut pending = Some(stale);
+        let mut control = cache.control();
+        assert!(
+            cache
+                .push_queued_sized(&mut control, &mut pending, stale_bytes)
+                .is_some(),
+            "stale entry measured before clear() must be rejected under control lock"
+        );
+        assert_eq!(pending.as_ref().map(|c| c.block_hash), Some(hash(2)));
+        assert_eq!(control.queue.len(), 0);
+        assert_eq!(control.queue_bytes, 0);
+        drop(control);
+        drop(pending);
     }
 }
