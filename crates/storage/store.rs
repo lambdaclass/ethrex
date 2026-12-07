@@ -2759,7 +2759,6 @@ impl Store {
             bad_blocks.encode_to_vec(),
         )
         .await
-        .map(|_| ())
     }
 
     /// Returns the recent bad blocks seen by the client, sorted by descending
