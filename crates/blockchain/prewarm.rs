@@ -551,13 +551,9 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);
     let remaining = Duration::from_secs(deadline).saturating_sub(now_since_epoch);
-    let deadline_instant = Instant::now().checked_add(remaining);
-    let sweep_policy = PrewarmTrieSweepPolicy::for_host(
-        ethrex_common::utils::effective_fast_cpus(),
-        ethrex_storage::detected_memory_limit_bytes(),
-    );
-    let sweep_remaining = remaining.saturating_sub(sweep_policy.quiet_before_deadline);
-    let sweep_deadline = Instant::now().checked_add(sweep_remaining);
+    let now = Instant::now();
+    let sweep_policy = PrewarmTrieSweepPolicy::default();
+    let (deadline_instant, sweep_deadline) = sweep_policy.deadlines(now, remaining);
     let deadline_reached =
         move || deadline_instant.map_or_else(|| unix_now() >= deadline, |dl| Instant::now() >= dl);
     // End the slot once its cache holds as much bytecode as the node's code cache is
@@ -835,8 +831,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     );
 }
 
-/// Slot-wide caps on deduplicated dirty keys prefetched by the inter-slot mempool prewarmer
-/// on unconstrained hosts before prefix expansion.
+/// Per-slot state for deduplicating, budgeting, sweeping, and retrying dirty trie-node prefetches
+/// discovered by the inter-slot mempool prewarmer.
 #[cfg(feature = "rayon")]
 struct PrewarmTrieSweepState {
     policy: PrewarmTrieSweepPolicy,
@@ -1220,48 +1216,35 @@ impl PrewarmTrieSweepState {
 }
 
 /// Slot-wide caps on deduplicated dirty keys prefetched by the inter-slot mempool prewarmer
-/// on unconstrained hosts before prefix expansion.
+/// before prefix expansion.
 #[cfg(feature = "rayon")]
-const MAX_PREWARM_TRIE_SLOTS: usize = 2_048;
+const MAX_PREWARM_TRIE_SLOTS: usize = 4_096;
 #[cfg(feature = "rayon")]
-const MAX_PREWARM_TRIE_ACCOUNTS: usize = 1_024;
-
-/// Tighter slot-wide caps on constrained-RAM (`<= 32 GiB`) or low-core (`<= 12` fast CPUs) hosts
-/// so idle RocksDB trie-prefix sweeps never churn the smaller `HyperClockCache` before
-/// `engine_newPayload` arrives.
-#[cfg(feature = "rayon")]
-const CONSTRAINED_PREWARM_TRIE_SLOTS: usize = 512;
-#[cfg(feature = "rayon")]
-const CONSTRAINED_PREWARM_TRIE_ACCOUNTS: usize = 256;
+const MAX_PREWARM_TRIE_ACCOUNTS: usize = 2_048;
 
 /// Chunk sizes for cancellable inter-slot trie-node prefetch batches (slots and accounts are
 /// prefetched in separate chunks so a failure in one table never unmarks healthy keys in the
 /// other), plus finer retry chunk sizes and slot-wide retry limits / backoff.
 #[cfg(feature = "rayon")]
-const PREWARM_TRIE_CHUNK_SLOTS: usize = 64;
+const PREWARM_TRIE_CHUNK_SLOTS: usize = 128;
 #[cfg(feature = "rayon")]
-const PREWARM_TRIE_CHUNK_ACCOUNTS: usize = 32;
-#[cfg(feature = "rayon")]
-const CONSTRAINED_PREWARM_TRIE_CHUNK_SLOTS: usize = 32;
-#[cfg(feature = "rayon")]
-const CONSTRAINED_PREWARM_TRIE_CHUNK_ACCOUNTS: usize = 32;
+const PREWARM_TRIE_CHUNK_ACCOUNTS: usize = 64;
 #[cfg(feature = "rayon")]
 const PREWARM_TRIE_RETRY_CHUNK_SLOTS: usize = 16;
 #[cfg(feature = "rayon")]
 const PREWARM_TRIE_RETRY_CHUNK_ACCOUNTS: usize = 16;
 #[cfg(feature = "rayon")]
-const MAX_PREWARM_TRIE_RETRIES_PER_SLOT: u32 = 2;
-#[cfg(feature = "rayon")]
-const CONSTRAINED_PREWARM_TRIE_RETRIES_PER_SLOT: u32 = 1;
+const MAX_PREWARM_TRIE_RETRIES_PER_SLOT: u32 = 3;
 #[cfg(feature = "rayon")]
 const PREWARM_TRIE_RETRY_BASE_COOLDOWN: Duration = Duration::from_secs(1);
 
-/// Host-aware throttling and cache-budget policy for raw RocksDB idle trie-prefix sweeps.
+/// Slot-wide budget and scheduling policy for raw RocksDB inter-slot trie-prefix sweeps.
 ///
-/// Prevents rapid 250ms mempool-delta sweeps from polluting `HyperClockCache` or leaving large
-/// in-flight `MultiGet` batches running when `engine_newPayload` arrives, with tighter caps,
-/// finer cancellation chunks, and a wider pre-payload quiet window on constrained-RAM / low-core
-/// hosts.
+/// Uses the full `4_096`-slot / `2_048`-account budget with `128`/`64` cancellable chunks and
+/// zero inter-sweep cooldown or pre-deadline quiet window across all hosts. Hosts below
+/// `WARM_STORE_TRIE_PREFETCH_MIN_FAST_CPUS` have no in-block trie-prefetch fallback on warm
+/// stores during `engine_newPayload`, so throttling or stopping inter-slot sweeps early leaves
+/// late-arriving dirty trie branches cold on NVMe during `merkle_drain`.
 #[cfg(feature = "rayon")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PrewarmTrieSweepPolicy {
@@ -1276,30 +1259,24 @@ struct PrewarmTrieSweepPolicy {
 
 #[cfg(feature = "rayon")]
 impl PrewarmTrieSweepPolicy {
-    fn for_host(fast_cpus: usize, memory_limit: Option<usize>) -> Self {
-        let constrained = fast_cpus <= 12
-            || memory_limit
-                .is_some_and(|limit| limit <= ethrex_storage::CONSTRAINED_MEMORY_MAX_BYTES);
-        if constrained {
-            Self {
-                max_slots: CONSTRAINED_PREWARM_TRIE_SLOTS,
-                max_accounts: CONSTRAINED_PREWARM_TRIE_ACCOUNTS,
-                slot_chunk_size: CONSTRAINED_PREWARM_TRIE_CHUNK_SLOTS,
-                acct_chunk_size: CONSTRAINED_PREWARM_TRIE_CHUNK_ACCOUNTS,
-                min_sweep_interval: Duration::from_secs(2),
-                quiet_before_deadline: Duration::from_secs(2),
-                max_retries: CONSTRAINED_PREWARM_TRIE_RETRIES_PER_SLOT,
-            }
-        } else {
-            Self {
-                max_slots: MAX_PREWARM_TRIE_SLOTS,
-                max_accounts: MAX_PREWARM_TRIE_ACCOUNTS,
-                slot_chunk_size: PREWARM_TRIE_CHUNK_SLOTS,
-                acct_chunk_size: PREWARM_TRIE_CHUNK_ACCOUNTS,
-                min_sweep_interval: Duration::from_secs(1),
-                quiet_before_deadline: Duration::from_secs(1),
-                max_retries: MAX_PREWARM_TRIE_RETRIES_PER_SLOT,
-            }
+    fn deadlines(self, now: Instant, remaining: Duration) -> (Option<Instant>, Option<Instant>) {
+        let deadline = now.checked_add(remaining);
+        let sweep_deadline = now.checked_add(remaining.saturating_sub(self.quiet_before_deadline));
+        (deadline, sweep_deadline)
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Default for PrewarmTrieSweepPolicy {
+    fn default() -> Self {
+        Self {
+            max_slots: MAX_PREWARM_TRIE_SLOTS,
+            max_accounts: MAX_PREWARM_TRIE_ACCOUNTS,
+            slot_chunk_size: PREWARM_TRIE_CHUNK_SLOTS,
+            acct_chunk_size: PREWARM_TRIE_CHUNK_ACCOUNTS,
+            min_sweep_interval: Duration::ZERO,
+            quiet_before_deadline: Duration::ZERO,
+            max_retries: MAX_PREWARM_TRIE_RETRIES_PER_SLOT,
         }
     }
 }
@@ -1973,45 +1950,22 @@ mod tests {
 
     #[cfg(feature = "rayon")]
     #[test]
-    fn prewarm_trie_sweep_policy_bounds_constrained_and_unconstrained_hosts() {
-        const GIB: usize = 1024 * 1024 * 1024;
-        // SIGMA-like low-core / constrained-RAM host (6 threads, 32 GiB).
-        let sigma = PrewarmTrieSweepPolicy::for_host(6, Some(32 * GIB));
-        assert_eq!(sigma.max_slots, CONSTRAINED_PREWARM_TRIE_SLOTS);
-        assert_eq!(sigma.max_accounts, CONSTRAINED_PREWARM_TRIE_ACCOUNTS);
-        assert_eq!(sigma.slot_chunk_size, CONSTRAINED_PREWARM_TRIE_CHUNK_SLOTS);
-        assert_eq!(
-            sigma.acct_chunk_size,
-            CONSTRAINED_PREWARM_TRIE_CHUNK_ACCOUNTS
-        );
-        assert_eq!(sigma.min_sweep_interval, Duration::from_secs(2));
-        assert_eq!(sigma.quiet_before_deadline, Duration::from_secs(2));
-        assert_eq!(sigma.max_retries, CONSTRAINED_PREWARM_TRIE_RETRIES_PER_SLOT);
+    fn prewarm_trie_sweep_policy_defaults_and_scheduling() {
+        let default_policy = PrewarmTrieSweepPolicy::default();
+        assert_eq!(default_policy.max_slots, 4_096);
+        assert_eq!(default_policy.max_accounts, 2_048);
+        assert_eq!(default_policy.slot_chunk_size, 128);
+        assert_eq!(default_policy.acct_chunk_size, 64);
+        assert_eq!(default_policy.min_sweep_interval, Duration::ZERO);
+        assert_eq!(default_policy.quiet_before_deadline, Duration::ZERO);
+        assert_eq!(default_policy.max_retries, 3);
 
-        // Constrained RAM alone (even on 24 CPUs) still selects the constrained policy.
-        let low_ram = PrewarmTrieSweepPolicy::for_host(24, Some(16 * GIB));
-        assert_eq!(low_ram, sigma);
-
-        // Low CPU alone (even with 64 GiB RAM) still selects the constrained policy.
-        let low_cpu = PrewarmTrieSweepPolicy::for_host(12, Some(64 * GIB));
-        assert_eq!(low_cpu, sigma);
-
-        // Unconstrained high-core / high-RAM server (e.g. UTILITY: 32 CPUs, 64 GiB).
-        let utility = PrewarmTrieSweepPolicy::for_host(32, Some(64 * GIB));
-        assert_eq!(utility.max_slots, MAX_PREWARM_TRIE_SLOTS);
-        assert_eq!(utility.max_accounts, MAX_PREWARM_TRIE_ACCOUNTS);
-        assert_eq!(utility.slot_chunk_size, PREWARM_TRIE_CHUNK_SLOTS);
-        assert_eq!(utility.acct_chunk_size, PREWARM_TRIE_CHUNK_ACCOUNTS);
-        assert_eq!(utility.min_sweep_interval, Duration::from_secs(1));
-        assert_eq!(utility.quiet_before_deadline, Duration::from_secs(1));
-        assert_eq!(utility.max_retries, MAX_PREWARM_TRIE_RETRIES_PER_SLOT);
-
-        // Constrained caps are strictly enforced by `filter_unwalked_dirty_trie_keys_capped`.
+        // Full caps are strictly enforced by `filter_unwalked_dirty_trie_keys_capped`.
         let c = Address::from_low_u64_be(0x300);
-        let many_slots: Vec<(Address, H256)> = (0..(CONSTRAINED_PREWARM_TRIE_SLOTS + 64))
+        let many_slots: Vec<(Address, H256)> = (0..(MAX_PREWARM_TRIE_SLOTS + 64))
             .map(|i| (c, H256::from_low_u64_be(i as u64 + 1)))
             .collect();
-        let many_accts: Vec<Address> = (0..(CONSTRAINED_PREWARM_TRIE_ACCOUNTS + 64))
+        let many_accts: Vec<Address> = (0..(MAX_PREWARM_TRIE_ACCOUNTS + 64))
             .map(|i| Address::from_low_u64_be(i as u64 + 1000))
             .collect();
         let empty_s = SeededHashSet::default();
@@ -2021,16 +1975,68 @@ mod tests {
             many_accts,
             &empty_s,
             &empty_a,
-            sigma.max_slots,
-            sigma.max_accounts,
+            default_policy.max_slots,
+            default_policy.max_accounts,
         );
-        assert_eq!(capped_s.len(), CONSTRAINED_PREWARM_TRIE_SLOTS);
-        assert_eq!(capped_a.len(), CONSTRAINED_PREWARM_TRIE_ACCOUNTS);
+        assert_eq!(capped_s.len(), MAX_PREWARM_TRIE_SLOTS);
+        assert_eq!(capped_a.len(), MAX_PREWARM_TRIE_ACCOUNTS);
         assert!(trunc);
+
+        // Default policy flushes consecutive 250ms mempool deltas immediately with zero cooldown
+        // and full 128/64 chunk sizes.
+        use ethrex_vm::backends::levm::{WarmWritesEvent, WarmWritesSink};
+        let never_stop = || false;
+        let t_default = Instant::now();
+        let mut default_sched = PrewarmTrieSweepState::new(default_policy);
+        let d_slot1 = (c, H256::from_low_u64_be(10));
+        let d_slot2 = (c, H256::from_low_u64_be(11));
+        let d_acct1 = Address::from_low_u64_be(0x310);
+        let d_acct2 = Address::from_low_u64_be(0x311);
+        for (idx, (slot, acct, ts)) in [
+            (d_slot1, d_acct1, t_default),
+            (d_slot2, d_acct2, t_default + Duration::from_millis(250)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let buf = {
+                let sink = default_sched.make_pass_sink(true);
+                sink.on_event(WarmWritesEvent::Batch {
+                    slots: vec![slot],
+                    accounts: vec![acct],
+                });
+                sink.take_keys().unwrap()
+            };
+            default_sched.ingest_pass_keys(buf, &never_stop, &never_stop);
+            let mut ran = false;
+            default_sched.try_flush_pending(
+                ts,
+                &never_stop,
+                &never_stop,
+                |slots, accounts, s_chunk, a_chunk, walked_s, walked_a| {
+                    ran = true;
+                    assert_eq!(slots, &[slot]);
+                    assert_eq!(accounts, &[acct]);
+                    assert_eq!(s_chunk, PREWARM_TRIE_CHUNK_SLOTS);
+                    assert_eq!(a_chunk, PREWARM_TRIE_CHUNK_ACCOUNTS);
+                    walked_s.extend(slots.iter().copied());
+                    walked_a.extend(accounts.iter().copied());
+                    (1, true, ts + Duration::from_millis(5))
+                },
+            );
+            assert!(
+                ran,
+                "default policy must flush mempool delta {} without cooldown",
+                idx + 1
+            );
+        }
+        assert!(default_sched.walked_slots.contains(&d_slot1));
+        assert!(default_sched.walked_slots.contains(&d_slot2));
+        assert!(default_sched.walked_accounts.contains(&d_acct1));
+        assert!(default_sched.walked_accounts.contains(&d_acct2));
 
         // `PassDirtyTrieSink` filters already-pending keys as well as walked keys so repeated
         // delta keys do not consume remaining pass budget and crowd out brand-new keys.
-        use ethrex_vm::backends::levm::{WarmWritesEvent, WarmWritesSink};
         let mut walked_s = SeededHashSet::default();
         let mut walked_a = SeededHashSet::default();
         let mut pending_s = SeededHashSet::default();
@@ -2074,7 +2080,6 @@ mod tests {
         let failed_acct = Address::from_low_u64_be(0x401);
         let fresh_acct = Address::from_low_u64_be(0x402);
         let t0 = Instant::now();
-        let never_stop = || false;
 
         // Pass 1: ingest initial delta and fail a SLOW first sweep (`ok = false`, finishing
         // 5 s after `t0` — longer than the 2 s cooldown/backoff). Both `last_sweep_at` and
@@ -2188,5 +2193,225 @@ mod tests {
         assert!(zero_keys.slots.is_empty());
         assert!(zero_keys.accounts.is_empty());
         assert_eq!(zero_keys.captured_handles.len(), 1);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn prewarm_trie_sweep_default_policy_deadline_and_three_retry_backoff() {
+        use ethrex_vm::backends::levm::{WarmWritesEvent, WarmWritesSink};
+
+        let policy = PrewarmTrieSweepPolicy::default();
+        let t0 = Instant::now();
+        let remaining = Duration::from_secs(11);
+        let (deadline, sweep_deadline) = policy.deadlines(t0, remaining);
+        assert_eq!(
+            deadline,
+            Some(t0 + remaining),
+            "pass deadline must equal now + remaining"
+        );
+        assert_eq!(
+            sweep_deadline, deadline,
+            "default policy must not apply an extra quiet window before the pass deadline"
+        );
+        let dl = deadline.unwrap();
+
+        // Late mempool delta arriving 100ms before the pass deadline is still admitted and
+        // flushed; once the deadline passes, a pending key queued before expiry is not flushed
+        // and stays unmarked.
+        let c = Address::from_low_u64_be(0x500);
+        let late_slot = (c, H256::from_low_u64_be(1));
+        let post_deadline_slot = (c, H256::from_low_u64_be(2));
+        let late_acct = Address::from_low_u64_be(0x501);
+        let mut late_sched = PrewarmTrieSweepState::new(policy);
+        let before_dl = dl - Duration::from_millis(100);
+        let stop_before_dl = || before_dl >= dl;
+        let late_buf = {
+            let sink = late_sched.make_pass_sink(!stop_before_dl());
+            sink.on_event(WarmWritesEvent::Batch {
+                slots: vec![late_slot],
+                accounts: vec![late_acct],
+            });
+            sink.take_keys().unwrap()
+        };
+        late_sched.ingest_pass_keys(late_buf, &stop_before_dl, &stop_before_dl);
+        let mut late_flushed = false;
+        late_sched.try_flush_pending(
+            before_dl,
+            &stop_before_dl,
+            &stop_before_dl,
+            |slots, accounts, _, _, walked_s, walked_a| {
+                late_flushed = true;
+                walked_s.extend(slots.iter().copied());
+                walked_a.extend(accounts.iter().copied());
+                (1, true, before_dl + Duration::from_millis(10))
+            },
+        );
+        assert!(late_flushed);
+        assert!(late_sched.walked_slots.contains(&late_slot));
+
+        // Queue a fresh key just before the deadline, then attempt to flush at `dl` (expired):
+        // `pending_slots` is non-empty so `try_flush_pending` must honor `sweep_should_stop()`,
+        // skip the sweep, and leave the key unmarked.
+        let queued_before_dl_buf = {
+            let sink = late_sched.make_pass_sink(!stop_before_dl());
+            sink.on_event(WarmWritesEvent::Batch {
+                slots: vec![post_deadline_slot],
+                accounts: vec![],
+            });
+            sink.take_keys().unwrap()
+        };
+        late_sched.ingest_pass_keys(queued_before_dl_buf, &stop_before_dl, &stop_before_dl);
+        assert!(late_sched.pending_slots.contains(&post_deadline_slot));
+        let stop_at_dl = || dl >= sweep_deadline.unwrap();
+        assert!(stop_at_dl());
+        late_sched.try_flush_pending(dl, &stop_at_dl, &stop_at_dl, |_, _, _, _, _, _| {
+            panic!("expired deadline must not start another sweep chunk");
+        });
+        assert!(!late_sched.walked_slots.contains(&post_deadline_slot));
+
+        // Persistent + partial failure test under the default 3-retry policy:
+        // verifies 1s -> 2s -> 4s completion-anchored backoff, partial progress pruning, no 4th
+        // retry, and no re-admission of persistently failing keys from later mempool deltas.
+        let never_stop = || false;
+        let mut sched = PrewarmTrieSweepState::new(policy);
+        let s_partial = (c, H256::from_low_u64_be(10));
+        let s_perm_fail = (c, H256::from_low_u64_be(11));
+        let a_perm_fail = Address::from_low_u64_be(0x502);
+
+        let initial_buf = {
+            let sink = sched.make_pass_sink(true);
+            sink.on_event(WarmWritesEvent::Batch {
+                slots: vec![s_partial, s_perm_fail],
+                accounts: vec![a_perm_fail],
+            });
+            sink.take_keys().unwrap()
+        };
+        sched.ingest_pass_keys(initial_buf, &never_stop, &never_stop);
+        let t_initial_done = t0 + Duration::from_millis(50);
+        sched.try_flush_pending(t0, &never_stop, &never_stop, |_, _, _, _, _, _| {
+            (0, false, t_initial_done)
+        });
+        assert_eq!(sched.retry_attempts, 0);
+        assert_eq!(
+            sched.next_retry_at,
+            Some(t_initial_done + Duration::from_secs(1))
+        );
+
+        // Before 1s backoff: retry must not fire.
+        sched.try_flush_retry(
+            t_initial_done + Duration::from_millis(999),
+            &never_stop,
+            &never_stop,
+            |_, _, _, _, _, _| panic!("retry 1 must wait full 1s backoff"),
+        );
+
+        // Retry 1 (at +1s): partially succeeds on `s_partial`, fails on `s_perm_fail` / `a_perm_fail`
+        // -> schedules retry 2 with 2s completion-anchored backoff.
+        let t_r1 = t_initial_done + Duration::from_secs(1);
+        let t_r1_done = t_r1 + Duration::from_millis(200);
+        let mut r1_ran = false;
+        sched.try_flush_retry(
+            t_r1,
+            &never_stop,
+            &never_stop,
+            |slots, accounts, _, _, walked_s, _| {
+                r1_ran = true;
+                assert!(slots.contains(&s_partial) && slots.contains(&s_perm_fail));
+                assert_eq!(accounts, &[a_perm_fail]);
+                walked_s.insert(s_partial);
+                (1, false, t_r1_done)
+            },
+        );
+        assert!(r1_ran);
+        assert_eq!(sched.retry_attempts, 1);
+        assert!(sched.walked_slots.contains(&s_partial));
+        assert_eq!(sched.retry_slots, vec![s_perm_fail]);
+        assert_eq!(
+            sched.next_retry_at,
+            Some(t_r1_done + Duration::from_secs(2))
+        );
+
+        // Before 2s completion-anchored backoff: retry 2 must not fire.
+        sched.try_flush_retry(
+            t_r1_done + Duration::from_millis(1_999),
+            &never_stop,
+            &never_stop,
+            |_, _, _, _, _, _| panic!("retry 2 must wait full 2s completion-anchored backoff"),
+        );
+
+        // Retry 2 (at +2s): fails again -> schedules retry 3 with 4s completion-anchored backoff.
+        let t_r2 = t_r1_done + Duration::from_secs(2);
+        let t_r2_done = t_r2 + Duration::from_millis(150);
+        let mut r2_ran = false;
+        sched.try_flush_retry(
+            t_r2,
+            &never_stop,
+            &never_stop,
+            |slots, accounts, _, _, _, _| {
+                r2_ran = true;
+                assert_eq!(slots, &[s_perm_fail]);
+                assert_eq!(accounts, &[a_perm_fail]);
+                (0, false, t_r2_done)
+            },
+        );
+        assert!(r2_ran);
+        assert_eq!(sched.retry_attempts, 2);
+        assert_eq!(
+            sched.next_retry_at,
+            Some(t_r2_done + Duration::from_secs(4))
+        );
+
+        // Before 4s completion-anchored backoff: retry 3 must not fire.
+        sched.try_flush_retry(
+            t_r2_done + Duration::from_millis(3_999),
+            &never_stop,
+            &never_stop,
+            |_, _, _, _, _, _| panic!("retry 3 must wait full 4s completion-anchored backoff"),
+        );
+
+        // Retry 3 (at +4s): final allowed retry fails -> clears retry queues and `next_retry_at`.
+        let t_r3 = t_r2_done + Duration::from_secs(4);
+        let t_r3_done = t_r3 + Duration::from_millis(100);
+        let mut r3_ran = false;
+        sched.try_flush_retry(
+            t_r3,
+            &never_stop,
+            &never_stop,
+            |slots, accounts, _, _, _, _| {
+                r3_ran = true;
+                assert_eq!(slots, &[s_perm_fail]);
+                assert_eq!(accounts, &[a_perm_fail]);
+                (0, false, t_r3_done)
+            },
+        );
+        assert!(r3_ran);
+        assert_eq!(sched.retry_attempts, 3);
+        assert!(sched.retry_slots.is_empty());
+        assert!(sched.retry_accounts.is_empty());
+        assert!(sched.next_retry_at.is_none());
+
+        // No 4th retry fires even much later.
+        sched.try_flush_retry(
+            t_r3_done + Duration::from_secs(30),
+            &never_stop,
+            &never_stop,
+            |_, _, _, _, _, _| panic!("must not execute a 4th retry beyond max_retries=3"),
+        );
+
+        // A later mempool delta repeating the permanently failing keys must not re-admit them
+        // into `pending_*` because they remain recorded in `attempted_*`.
+        let repeat_buf = {
+            let sink = sched.make_pass_sink(true);
+            sink.on_event(WarmWritesEvent::Batch {
+                slots: vec![s_perm_fail],
+                accounts: vec![a_perm_fail],
+            });
+            sink.take_keys().unwrap()
+        };
+        assert!(repeat_buf.slots.is_empty());
+        assert!(repeat_buf.accounts.is_empty());
+        sched.ingest_pass_keys(repeat_buf, &never_stop, &never_stop);
+        assert!(sched.pending_slots.is_empty());
+        assert!(sched.pending_accounts.is_empty());
     }
 }
