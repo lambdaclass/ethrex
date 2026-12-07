@@ -72,6 +72,9 @@ pub struct SyncManager {
     syncer: Arc<Mutex<Syncer>>,
     /// Shared with the peer handler, where snap sync reads it to place its pivot.
     last_fcu_head: Arc<Mutex<H256>>,
+    /// Lock-free mirror on `PeerHandler` updated synchronously under `fcu_head_write_lock` so
+    /// `update_pivot` immediately observes new forkchoice heads without racing deferred writes.
+    synced_fcu_head: Arc<arc_swap::ArcSwapOption<H256>>,
     /// The same head together with a monotonic target sequence number and the store's settled
     /// canonical epoch when it was set, readable without a lock: `eth_syncing` and the sync
     /// cycle read it here, so a concurrent reader can never make them fail or skip a cycle.
@@ -155,6 +158,7 @@ impl SyncManager {
         let blockchain_for_manager = blockchain.clone();
         // Shared with every clone of the peer handler so snap sync can pivot onto it.
         let last_fcu_head = peer_handler.latest_fcu_head.clone();
+        let synced_fcu_head = peer_handler.synced_fcu_head.clone();
         let manager_peers = peer_handler.clone();
         let syncer = Arc::new(Mutex::new(Syncer::new(
             peer_handler,
@@ -201,6 +205,7 @@ impl SyncManager {
             )),
             syncer,
             last_fcu_head,
+            synced_fcu_head,
             fcu_head,
             fcu_head_write_lock,
             store: store.clone(),
@@ -445,6 +450,7 @@ impl SyncManager {
                 state.seq = state.seq.saturating_add(1);
                 self.fcu_head
                     .store(Arc::new((fcu_head, state.seq, canonical_epoch)));
+                self.synced_fcu_head.store(Some(Arc::new(fcu_head)));
                 // Update the snap-pivot head under the same lock so an older publisher cannot
                 // resume later and overwrite `last_fcu_head` with a stale head. If a reader
                 // momentarily holds `last_fcu_head`, spawn an ordered follow-up that copies the
@@ -496,8 +502,19 @@ impl SyncManager {
                 };
                 let mut last_seen_seq;
                 loop {
-                    let (sync_head, sync_seq, set_epoch) = **fcu_head.load();
+                    let (sync_head, sync_seq, set_epoch, cycle_start_epoch, is_exhausted) = {
+                        let state = fcu_head_write_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let current_epoch = store.canonical_epoch();
+                        let (h, s, e) = **fcu_head.load();
+                        let exhausted = state.exhausted_head == Some((h, current_epoch));
+                        (h, s, e, current_epoch, exhausted)
+                    };
                     last_seen_seq = sync_seq;
+                    if is_exhausted {
+                        break;
+                    }
                     // No forkchoice head yet (e.g. right after a node restart, before the
                     // first forkchoiceUpdate). Return and release the syncer lock instead
                     // of spinning here while holding it: while this task is alive `is_active()`
@@ -540,23 +557,30 @@ impl SyncManager {
                     }
                     if outcome == crate::sync::SyncCycleOutcome::WaitForNewerHead {
                         // Atomically check under `fcu_head_write_lock` whether a *different* head
-                        // arrived while this cycle ran. If `latest_head` is still `sync_head`
-                        // (even if duplicate FCUs bumped `seq`), record `sync_head` as exhausted
-                        // so duplicate FCUs cannot immediately retry or restart the worker.
-                        let (latest_head, latest_seq) = {
+                        // arrived or local canonical state advanced while this cycle ran. Never
+                        // mark a newer canonical epoch exhausted: record exhaustion only for
+                        // `cycle_start_epoch`, and immediately retry if a newer FCU arrived
+                        // alongside an epoch advance or with a different head.
+                        let retry_candidate = {
                             let mut state = fcu_head_write_lock
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let current_epoch = store.canonical_epoch();
                             let (latest_head, latest_seq, _) = **fcu_head.load();
                             last_seen_seq = latest_seq;
-                            if latest_head == sync_head {
-                                state.exhausted_head = Some((sync_head, store.canonical_epoch()));
-                                break;
+                            if latest_head == sync_head && current_epoch == cycle_start_epoch {
+                                state.exhausted_head = Some((sync_head, cycle_start_epoch));
+                                None
+                            } else if !latest_head.is_zero() && latest_seq > sync_seq {
+                                Some(latest_head)
+                            } else {
+                                if latest_head == sync_head {
+                                    state.exhausted_head = Some((sync_head, cycle_start_epoch));
+                                }
+                                None
                             }
-                            (latest_head, latest_seq)
                         };
-                        if !latest_head.is_zero()
-                            && latest_seq > sync_seq
+                        if let Some(latest_head) = retry_candidate
                             && !sync_head_executed(&store, latest_head).unwrap_or(false)
                         {
                             continue;

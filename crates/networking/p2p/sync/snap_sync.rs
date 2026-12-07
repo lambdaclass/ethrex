@@ -1431,7 +1431,7 @@ pub async fn update_pivot(
 
         // Read `fcu_head` AFTER any rotation/no-peer sleep and right before sending the header
         // request so a forkchoice update during backoff immediately supersedes the old branch.
-        let fcu_head = *peers.latest_fcu_head.lock().await;
+        let fcu_head = peers.current_fcu_head().await;
         if rotation_count == 0 && excluded_peers.is_empty() {
             debug!(
                 "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",

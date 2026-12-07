@@ -123,8 +123,8 @@ impl BackendTrieDB {
     pub(crate) fn with_snap_replacement(
         mut self,
         state: Arc<crate::store::SnapReplacementState>,
+        session: crate::store::DirectTrieSession,
     ) -> Self {
-        let session = state.capture_write_session();
         self.snap_replacement = Some((state, session));
         self
     }

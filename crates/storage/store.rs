@@ -1829,11 +1829,6 @@ pub(crate) const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
 /// `STATE_HISTORY` entries are obsolete and must be cleared.
 pub(crate) const SNAP_STATE_TRIE_MUTATED_KEY: &[u8] = b"snap_state_trie_mutated";
 
-/// Legacy pre-mutation flag written by older binaries before snap sync mutated the state trie.
-/// Never written by this binary; deleted on pivot commit or clean startup recovery so upgraded
-/// databases never mistake a pre-mutation crash for a mutated state trie.
-const LEGACY_SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY: &[u8] = b"snap_state_replacement_in_progress";
-
 /// Single key under which the bounded list of bad blocks is stored in `BAD_BLOCKS`.
 const BAD_BLOCKS_KEY: &[u8] = b"bad_blocks";
 
@@ -2831,9 +2826,10 @@ impl Store {
 
     /// Remove canonical block
     pub async fn remove_block(&self, block_number: BlockNumber) -> Result<(), StoreError> {
+        let fcu_guard = self.fcu_lock.clone().lock_owned().await;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _fcu_guard = store.fcu_lock.blocking_lock();
+            let _fcu_guard = fcu_guard;
             if store.snap_replacement.is_active() {
                 return Err(StoreError::Custom(
                     "remove_block rejected: snap state replacement in progress".to_string(),
@@ -4340,7 +4336,6 @@ impl Store {
             // same transaction as the canonical head update so restarts never clamp below the new
             // snap pivot.
             txn.delete(MISC_VALUES, SNAP_STATE_TRIE_MUTATED_KEY)?;
-            txn.delete(MISC_VALUES, LEGACY_SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?;
             txn.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
             let read_for_snap = db.begin_read()?;
             let current_flushed = match read_for_snap.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
@@ -4816,6 +4811,9 @@ impl Store {
         {
             return Ok(());
         }
+        let has_put = storage_trie_nodes
+            .iter()
+            .any(|(_, nodes)| nodes.iter().any(|(_, data)| !data.is_empty()));
         // Capture the direct-trie session before spawning, but acquire the in-flight permit
         // inside the blocking task so a queued task never blocks `begin_drain_and_wait` on a
         // 1-thread blocking pool. If the replacement closes admission before this task executes,
@@ -4827,6 +4825,26 @@ impl Store {
             let (_permit, mark_snap_write) = snap_replacement
                 .try_enter_write(session)
                 .map_err(|msg| StoreError::Custom(msg.to_string()))?;
+            if !has_put {
+                // Delete-only batch: skip opening a write transaction (and avoid persisting
+                // `SNAP_STATE_TRIE_MUTATED_KEY`) if none of the target keys exist on disk.
+                let mut any_existing = false;
+                {
+                    let read = backend.begin_read()?;
+                    'check_existing: for (address_hash, nodes) in &storage_trie_nodes {
+                        for (node_path, _) in nodes {
+                            let key = apply_prefix(Some(*address_hash), node_path.clone());
+                            if read.get(STORAGE_TRIE_NODES, key.as_ref())?.is_some() {
+                                any_existing = true;
+                                break 'check_existing;
+                            }
+                        }
+                    }
+                }
+                if !any_existing {
+                    return Ok(());
+                }
+            }
             let mut txn = backend.begin_write()?;
             if mark_snap_write {
                 txn.put(MISC_VALUES, SNAP_STATE_TRIE_MUTATED_KEY, &[1])?;
@@ -9373,10 +9391,14 @@ impl Store {
     /// Doesn't check if the state root is valid
     /// Used for internal store operations
     pub fn open_direct_state_trie(&self, state_root: H256) -> Result<Trie, StoreError> {
+        // Capture the snap-replacement session BEFORE acquiring the backend read view so a pivot
+        // commit between those steps cannot tag a pre-pivot snapshot with the post-pivot `NonSnap`
+        // generation.
+        let session = self.snap_replacement.capture_write_session();
         Ok(Trie::open(
             Box::new(
                 BackendTrieDB::new_for_accounts(self.backend.clone(), self.last_written()?)?
-                    .with_snap_replacement(self.snap_replacement.clone()),
+                    .with_snap_replacement(self.snap_replacement.clone(), session),
             ),
             state_root,
         ))
@@ -9557,6 +9579,10 @@ impl Store {
         account_hash: H256,
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
+        // Capture the snap-replacement session BEFORE acquiring the backend read view so a pivot
+        // commit between those steps cannot tag a pre-pivot snapshot with the post-pivot `NonSnap`
+        // generation.
+        let session = self.snap_replacement.capture_write_session();
         Ok(Trie::open(
             Box::new(
                 BackendTrieDB::new_for_account_storage(
@@ -9564,7 +9590,7 @@ impl Store {
                     account_hash,
                     self.last_written()?,
                 )?
-                .with_snap_replacement(self.snap_replacement.clone()),
+                .with_snap_replacement(self.snap_replacement.clone(), session),
             ),
             storage_root,
         ))
@@ -10416,16 +10442,13 @@ impl Store {
         let snap_mutated_disk = read
             .get(MISC_VALUES, SNAP_STATE_TRIE_MUTATED_KEY)?
             .is_some();
-        let has_legacy_snap_flag = read
-            .get(MISC_VALUES, LEGACY_SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?
-            .is_some();
         if snap_mutated_disk {
             // `SNAP_STATE_TRIE_MUTATED_KEY` is written atomically in the same DB transaction as a
-            // non-empty snap trie mutation, so its presence proves the on-disk state trie was
-            // modified by an interrupted snap sync. Atomically clear any pre-snap deep-reorg
-            // marker, all obsolete pre-snap `STATE_HISTORY` reverse diffs, and the snap markers
-            // (even if no deep-reorg marker existed) so startup never attempts to unwind or
-            // recover against a modified disk trie.
+            // real snap trie mutation, so its presence proves the on-disk state trie was modified
+            // by an interrupted snap sync. Atomically clear any pre-snap deep-reorg marker, all
+            // obsolete pre-snap `STATE_HISTORY` reverse diffs, and the snap mutation flag (even if
+            // no deep-reorg marker existed) so startup never attempts to unwind or recover against
+            // a modified disk trie.
             warn!(
                 "Clearing pre-snap deep-reorg marker and state history after interrupted snap state replacement"
             );
@@ -10444,7 +10467,6 @@ impl Store {
             let mut tx = self.backend.begin_write()?;
             tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
             tx.delete(MISC_VALUES, SNAP_STATE_TRIE_MUTATED_KEY)?;
-            tx.delete(MISC_VALUES, LEGACY_SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?;
             if let Some((lowest, highest)) = history_range {
                 if highest == u64::MAX {
                     tx.delete_range(STATE_HISTORY, &lowest.to_be_bytes(), &highest.to_be_bytes())?;
@@ -10461,12 +10483,6 @@ impl Store {
             return Ok(None);
         }
         let Some(marker) = DeepReorgMarker::read(read.as_ref())? else {
-            drop(read);
-            if has_legacy_snap_flag {
-                let mut tx = self.backend.begin_write()?;
-                tx.delete(MISC_VALUES, LEGACY_SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?;
-                tx.commit()?;
-            }
             return Ok(None);
         };
         let hashes = crate::reorg_marker::verify(read.as_ref(), &marker)?.map_err(|why| {
@@ -10476,11 +10492,6 @@ impl Store {
             ))
         })?;
         drop(read);
-        if has_legacy_snap_flag {
-            let mut tx = self.backend.begin_write()?;
-            tx.delete(MISC_VALUES, LEGACY_SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY)?;
-            tx.commit()?;
-        }
         // Canonical hashes and `DEEP_REORG_MARKER_KEY` are already committed on disk at startup,
         // so reconciliation is armed immediately.
         self.install_overlay_for_reorg_inner(
@@ -10621,9 +10632,10 @@ impl Store {
     where
         P: FnOnce() -> bool + Send + 'static,
     {
+        let fcu_guard = self.fcu_lock.clone().lock_owned().await;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _fcu_guard = store.fcu_lock.blocking_lock();
+            let _fcu_guard = fcu_guard;
             if !should_proceed() {
                 return Ok(None);
             }
@@ -10646,7 +10658,7 @@ impl Store {
             };
             Ok(Some(SnapStateReplacementGuard {
                 safe_commit_pause: Some(safe_commit_pause),
-                state: store.snap_replacement.clone(),
+                state: store.snap_replacement,
                 generation,
                 completed: false,
             }))
@@ -10662,9 +10674,8 @@ impl Store {
     ///    `should_proceed()` and `expected_epoch` (competing FCUs were blocked while
     ///    `replacement_guard` was live).
     /// 2. Under `block_flush_lock`, in a single durable write transaction, clears
-    ///    `SNAP_STATE_TRIE_MUTATED_KEY`, any legacy snap flag, any obsolete pre-snap
-    ///    `DEEP_REORG_MARKER_KEY` and `STATE_HISTORY`, advances `FLUSHED_UPTO_KEY` to at least
-    ///    `pivot_number`, and commits the canonical chain up to `(pivot_number, pivot_hash)`, then
+    ///    `SNAP_STATE_TRIE_MUTATED_KEY`, any obsolete pre-snap `DEEP_REORG_MARKER_KEY` and
+    ///    `STATE_HISTORY`, advances `FLUSHED_UPTO_KEY` to at least `pivot_number`, and commits the canonical chain up to `(pivot_number, pivot_hash)`, then
     ///    raises the in-memory `block_data_buffer` flush marker before releasing `block_flush_lock`.
     /// 3. Invokes `on_committed(committed_epoch)` with the exact epoch returned by the durable
     ///    commit immediately afterward so callers never lose the new epoch even if a subsequent
@@ -10692,9 +10703,10 @@ impl Store {
                     .to_string(),
             ));
         }
+        let fcu_guard = self.fcu_lock.clone().lock_owned().await;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _fcu_guard = store.fcu_lock.blocking_lock();
+            let _fcu_guard = fcu_guard;
             // Bind `replacement_guard` after `_fcu_guard` so any early return or error drops
             // `replacement_guard` (releasing snap replacement exclusivity) BEFORE `_fcu_guard`.
             let mut replacement_guard = replacement_guard;
@@ -11802,19 +11814,19 @@ impl SnapReplacementState {
         if inner.generation % 2 != 0 {
             return None;
         }
+        // Advance to an odd generation with `accepting = false` BEFORE waiting for `in_flight == 0`
+        // so new non-snap direct writes are immediately rejected and cannot starve replacement.
+        inner.generation = inner
+            .generation
+            .checked_add(1)
+            .expect("snap replacement generation overflow");
+        inner.accepting = false;
         while inner.in_flight > 0 {
             inner = self
                 .zero_in_flight
                 .wait(inner)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        if inner.generation % 2 != 0 {
-            return None;
-        }
-        inner.generation = inner
-            .generation
-            .checked_add(1)
-            .expect("snap replacement generation overflow");
         inner.accepting = true;
         Some(inner.generation)
     }

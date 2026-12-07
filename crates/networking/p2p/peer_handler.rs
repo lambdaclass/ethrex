@@ -59,6 +59,11 @@ pub struct PeerHandler {
     /// guessing a block number that any peer — including one on a different chain with
     /// the same history (e.g. a shadowfork's parent network) — may answer.
     pub latest_fcu_head: Arc<tokio::sync::Mutex<H256>>,
+    /// Lock-free mirror updated synchronously by `SyncManager::set_head` so `update_pivot`
+    /// always sees the latest forkchoice head immediately after backoff sleeps without racing
+    /// any deferred async update to `latest_fcu_head`. Starts `None` so callers that only
+    /// populate `latest_fcu_head` directly still fall back to reading it.
+    pub(crate) synced_fcu_head: Arc<arc_swap::ArcSwapOption<H256>>,
 }
 
 pub enum BlockRequestOrder {
@@ -163,6 +168,17 @@ impl PeerHandler {
             peer_table,
             initiator,
             latest_fcu_head: Arc::new(tokio::sync::Mutex::new(H256::zero())),
+            synced_fcu_head: Arc::new(arc_swap::ArcSwapOption::empty()),
+        }
+    }
+
+    /// Returns the most recent forkchoice head, preferring the lock-free `SyncManager` mirror
+    /// when populated and falling back to `latest_fcu_head` for standalone callers/tests.
+    pub(crate) async fn current_fcu_head(&self) -> H256 {
+        if let Some(head) = self.synced_fcu_head.load_full() {
+            *head
+        } else {
+            *self.latest_fcu_head.lock().await
         }
     }
 
