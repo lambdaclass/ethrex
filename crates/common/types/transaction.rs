@@ -1774,8 +1774,16 @@ impl Transaction {
     }
 
     fn compute_hash(&self, crypto: &dyn Crypto) -> H256 {
-        if let Transaction::PrivilegedL2Transaction(tx) = self {
-            return tx.get_privileged_hash().unwrap_or_default();
+        match self {
+            Transaction::PrivilegedL2Transaction(tx) => {
+                return tx.get_privileged_hash().unwrap_or_default();
+            }
+            // A stripped proof frame keeps no digest of its proof, so the hash of
+            // such a transaction is not reconstructed here.
+            Transaction::FrameTransaction(tx) if !tx.has_stripped_proofs() => {
+                return tx.compute_tx_hash();
+            }
+            _ => {}
         }
         H256(crypto.keccak256(&self.encode_canonical_to_vec()))
     }
@@ -2667,6 +2675,25 @@ impl FrameTransaction {
             .encode_field(&elided_frames)
             .encode_field(&(self.max_fee, self.max_priority_fee_per_gas))
             .encode_field(&self.blob_versioned_hashes)
+            .finish();
+        keccak(&buf)
+    }
+
+    /// Transaction hash (EIP-8141): `keccak(FRAME_TX_TYPE || rlp([sig_hash, witness_hash]))`.
+    /// `witness_hash` is the keccak256 of the digests of the proofs, in frame order.
+    /// Replacing a proof changes the hash, even where the signature hash elides it.
+    pub fn compute_tx_hash(&self) -> H256 {
+        let proof_digests: Vec<u8> = self
+            .frames
+            .iter()
+            .filter(|frame| frame.is_proof())
+            .flat_map(|frame| keccak(frame.proof_bytes()).0)
+            .collect();
+        let witness_hash = keccak(&proof_digests);
+        let mut buf = vec![TxType::Frame as u8];
+        Encoder::new(&mut buf)
+            .encode_field(&self.compute_sig_hash())
+            .encode_field(&witness_hash)
             .finish();
         keccak(&buf)
     }
@@ -7397,6 +7424,83 @@ mod tests {
             ),
             "0x85491419534ff4a654a8110b88b5fecdca27905a9edff95e70842cee62c6af27",
         );
+    }
+
+    /// A stripped proof frame keeps no digest of its proof, so a stripped
+    /// transaction is hashed by its encoding, not by the EIP-8141 rule.
+    #[test]
+    fn stripped_frame_tx_hashes_its_encoding() {
+        let mut frame_tx = golden_frame_tx(0, [0u8; 32], &[0x01u8; 65]);
+        frame_tx.frames[0].data.truncate(PROOF_CLAIM_LENGTH);
+        frame_tx.stripped_proofs.insert(0, 65);
+        let tx = Transaction::FrameTransaction(frame_tx.clone());
+        let encoding_hash = keccak(tx.encode_canonical_to_vec());
+        assert_eq!(tx.hash(&NativeCrypto), encoding_hash);
+        assert_ne!(frame_tx.compute_tx_hash(), encoding_hash);
+    }
+
+    /// The transaction hash vectors of EIP-8250
+    /// (`assets/eip-8250/transaction-hash-vectors.json`), whose payload carries
+    /// `nonce_keys` and `nonce_seq`: name, raw transaction, signature hash and
+    /// transaction hash.
+    #[test]
+    fn frame_tx_hash_matches_the_eip_vectors() {
+        let vectors = [
+            (
+                "legacy-domain-no-proofs",
+                "06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+                "0xafa279cff409f933fc1c7551c08bf7ec5f7cc35124f6d8ac62ccb7aa8578aa8d",
+                "0x4a9d8f6d79d68cce3718e08df2317e39e5422098d54fbd4faa4fa37102d415a0",
+            ),
+            (
+                "single-key-empty-proof",
+                "06f8c101c18080941111111111111111111111111111111111111111f896f85f0380942222222222222222222222222222222222222222c4821f408080b84000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+                "0xe7b84d0a615813ac5d4ca299b29082184f81ff739c44d4116268c90804ec3072",
+                "0x93a8ede615cb8a257722c3a3e6ce51e587c196d579e41c47c266acfa1b81a568",
+            ),
+            (
+                "mixed",
+                "06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610308942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+                "0xd48ef7b3f3422020bebc450d5be1d502d64b51cece9a60d1e8e3b35741b92a10",
+                "0xb3a14f3d9732521eb4cf7471baa3253154b404b7b8fcb053a80bcf54aab339e5",
+            ),
+            (
+                "different-keys",
+                "06f9016801e27fa0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610308942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+                "0xecb4881ca0fea1e55d00ab6348a58bfe67578c3db7842535bf6a01c04e73dde5",
+                "0xe853c63415eec8afbe57c1574d6ab7ee03e47522f378c55d2492f3cd208a38ab",
+            ),
+            (
+                "single-use",
+                "06f9017101e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff88ffffffffffffffff941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610308942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+                "0xd3aa8e1b7190ffd358c2abc23e7c6dfff6b0b52a00f675757fdc5caa52e2ae30",
+                "0xfe2a9fd39e26c6797ee8c26564628f11f27cc64e63aa5fefea791b283f9cb208",
+            ),
+            (
+                "replace-uncommitted",
+                "06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000002f8610308942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+                "0xd48ef7b3f3422020bebc450d5be1d502d64b51cece9a60d1e8e3b35741b92a10",
+                "0x64c77e34a5d719f697a6af8861db67871bce473c134e2af225a7345f0685cccd",
+            ),
+            (
+                "replace-committed",
+                "06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610308942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030001d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+                "0x9d307b03eb9dd06358d46cf8fdfb9dd3bb3f97f70b87c722f8cb3677ad7c1a30",
+                "0x2b4ab7bd6e8363cc689fc1c30bc4ed7fa104bd14423d6a07c1de6d8cf1b34801",
+            ),
+        ];
+        for (name, raw, sig_hash, tx_hash) in vectors {
+            let tx = Transaction::decode_canonical(&hex::decode(raw).unwrap()).unwrap();
+            let Transaction::FrameTransaction(frame_tx) = &tx else {
+                panic!("{name}: not a frame transaction");
+            };
+            assert_eq!(
+                format!("{:#x}", frame_tx.compute_sig_hash()),
+                sig_hash,
+                "{name}"
+            );
+            assert_eq!(format!("{:#x}", tx.hash(&NativeCrypto)), tx_hash, "{name}");
+        }
     }
 
     #[test]
