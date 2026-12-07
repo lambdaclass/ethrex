@@ -63,11 +63,12 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TryRecvError, sync_channel},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 use tracing::{debug, error, info, warn};
 
@@ -2117,6 +2118,226 @@ impl TrieCommitMarker {
     }
 }
 
+std::thread_local! {
+    /// Cumulative microseconds the calling thread has blocked in
+    /// `PendingTrieRoots::wait_until_ready`, isolating per-block and per-request correlation
+    /// from unrelated concurrent RPC readers.
+    static THREAD_TRIE_ROOT_WAIT_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Cumulative microseconds the calling thread has blocked waiting for an in-flight trie
+/// diff-layer to install. Read before and after a synchronous import or pre-enqueue check
+/// to obtain the exact thread-local wait without cross-thread pollution.
+#[inline]
+pub fn thread_trie_root_wait_us() -> u64 {
+    THREAD_TRIE_ROOT_WAIT_US.with(std::cell::Cell::get)
+}
+
+/// Dependency-free function-pointer hooks installed once on [`PersistStats`] so the persist
+/// worker and pending-root gate can publish every completion and every wait directly to
+/// Prometheus histograms without loss, duplication, locks, or allocations.
+#[derive(Clone, Copy)]
+pub struct PersistTelemetryHooks {
+    /// Invoked on the persist worker thread when a `PersistMessage::Block` finishes.
+    pub on_block_persisted: fn(persist: Duration, queue_wait: Duration),
+    /// Invoked immediately when a reader finishes waiting on an in-flight trie diff-layer.
+    pub on_trie_root_wait: fn(waited: Duration),
+}
+
+impl Debug for PersistTelemetryHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistTelemetryHooks").finish()
+    }
+}
+
+/// Coherent lock-free snapshot of [`PersistStats`] captured at a point in time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PersistStatsSnapshot {
+    /// Submitted `Block` persist jobs not yet finished by the worker (including any job
+    /// currently awaiting bounded-channel admission, queued in the channel, or running).
+    pub backlog: usize,
+    /// Monotonically increasing count of finished `Block` messages.
+    pub completed_blocks: u64,
+    /// Duration the worker spent on its most recently finished `Block` message.
+    pub last_block_persist: Duration,
+    /// Total handoff wait from submission (including any bounded-channel backpressure)
+    /// until the worker began its most recently finished `Block` message.
+    pub last_block_queue_wait: Duration,
+}
+
+/// Live atomic counters of the persist worker. Block import reads them to tell whether a
+/// block started while earlier blocks were still being persisted in the background, and
+/// installed [`PersistTelemetryHooks`] observe every completed persist job and every
+/// pending-trie-root wait directly at the source.
+///
+/// Tracking is opt-in via [`Self::enable_telemetry`] or [`Self::install_hooks`]; when both
+/// Prometheus metrics and performance logs are disabled, storage paths skip clock reads,
+/// backlog atomics, completion seqlock updates, and thread-local wait accounting.
+#[derive(Debug, Default)]
+pub struct PersistStats {
+    /// Set once by [`Self::enable_telemetry`] or [`Self::install_hooks`] when a telemetry
+    /// consumer (Prometheus metrics or performance logs) is active.
+    enabled: AtomicBool,
+    /// Single-writer seqlock sequence incremented by the persist worker around completion
+    /// publication (even = stable, odd = update in progress) so [`Self::try_snapshot`] never
+    /// pairs `backlog`/`completed_blocks` from one completion with timings from another.
+    completion_seq: AtomicU64,
+    /// Submitted `Block` messages not yet finished by the persist worker (awaiting bounded
+    /// channel admission, queued in the channel, or currently running).
+    backlog: AtomicUsize,
+    /// Packed `(persist_us: u32) << 32 | (queue_wait_us: u32)` for the most recently finished
+    /// `Block` message (saturating at `u32::MAX` ≈ 71.5 min) so readers observe a coherent pair
+    /// in one atomic load without locks.
+    last_block_timings: AtomicU64,
+    /// Monotonically increasing count of finished `Block` messages; stored with `Release` after
+    /// `last_block_timings` so an `Acquire` load guarantees visibility of the latest timings.
+    completed_blocks: AtomicU64,
+    /// Optional lock-free telemetry hooks installed once at node/blockchain initialization.
+    hooks: OnceLock<PersistTelemetryHooks>,
+}
+
+impl PersistStats {
+    /// Enables persistence timing, backlog tracking, and pending-root wait accounting on
+    /// this `Store`. Safe to call multiple times.
+    pub fn enable_telemetry(&self) {
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    /// Whether persistence telemetry is enabled on this `Store`.
+    #[inline]
+    pub fn is_telemetry_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Installs lock-free telemetry hooks on this `Store`'s persist stats and enables
+    /// persistence telemetry. Subsequent calls still ensure telemetry is enabled; hooks use
+    /// `OnceLock` semantics.
+    pub fn install_hooks(&self, hooks: PersistTelemetryHooks) {
+        let _ = self.hooks.set(hooks);
+        self.enable_telemetry();
+    }
+
+    /// Submitted `Block` jobs not yet finished by the worker (awaiting channel admission,
+    /// queued, or running).
+    pub fn backlog(&self) -> usize {
+        self.backlog.load(Ordering::Acquire)
+    }
+
+    /// How long the worker spent on the most recently finished block.
+    pub fn last_block_persist(&self) -> Duration {
+        let packed = self.last_block_timings.load(Ordering::Relaxed);
+        Duration::from_micros(packed >> 32)
+    }
+
+    /// How long the most recently finished block waited from submission (including any
+    /// bounded-channel backpressure) until worker pickup.
+    pub fn last_block_queue_wait(&self) -> Duration {
+        let packed = self.last_block_timings.load(Ordering::Relaxed);
+        Duration::from_micros(packed & u64::from(u32::MAX))
+    }
+
+    /// Total `Block` messages completed by the persist worker so far.
+    pub fn completed_blocks(&self) -> u64 {
+        self.completed_blocks.load(Ordering::Acquire)
+    }
+
+    /// Attempts to read a coherent lock-free snapshot of the persist worker's live counters
+    /// using the single-writer completion seqlock with bounded retries. Returns `None` if a
+    /// completion publication stays in progress across all retry attempts (so callers never
+    /// spin indefinitely behind a descheduled persist worker).
+    pub fn try_snapshot(&self) -> Option<PersistStatsSnapshot> {
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 64;
+        for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let seq1 = self.completion_seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let backlog = self.backlog.load(Ordering::Relaxed);
+            let completed_blocks = self.completed_blocks.load(Ordering::Relaxed);
+            let packed = self.last_block_timings.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = self.completion_seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return Some(PersistStatsSnapshot {
+                    backlog,
+                    completed_blocks,
+                    last_block_persist: Duration::from_micros(packed >> 32),
+                    last_block_queue_wait: Duration::from_micros(packed & u64::from(u32::MAX)),
+                });
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    fn enqueued(&self) {
+        self.backlog.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Undoes [`Self::enqueued`] for a message that never reached the worker.
+    fn not_sent(&self) {
+        self.backlog.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn record_trie_root_wait(&self, waited: Duration) {
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        THREAD_TRIE_ROOT_WAIT_US.with(|cell| cell.set(cell.get().saturating_add(us)));
+        if let Some(hooks) = self.hooks.get() {
+            (hooks.on_trie_root_wait)(waited);
+        }
+    }
+
+    /// Marks one `Block` message as finished when the returned guard drops, on every exit
+    /// path of the worker's handling, and records both submission-to-pickup wait and
+    /// persist duration. Called exclusively by the single persist worker thread.
+    fn start_block(&self, enqueued_at: Instant) -> PersistBlockGuard<'_> {
+        let started = Instant::now();
+        let queue_wait = started.saturating_duration_since(enqueued_at);
+        PersistBlockGuard {
+            stats: self,
+            started,
+            queue_wait,
+        }
+    }
+
+    /// Publishes one completed block's timings and counters under the single-writer seqlock
+    /// and notifies any installed completion hook outside the seqlock window.
+    fn publish_completion(&self, persist: Duration, queue_wait: Duration) {
+        let persist_us = u32::try_from(persist.as_micros()).unwrap_or(u32::MAX);
+        let queue_wait_us = u32::try_from(queue_wait.as_micros()).unwrap_or(u32::MAX);
+        let packed = (u64::from(persist_us) << 32) | u64::from(queue_wait_us);
+        // Single-writer seqlock publication: mark odd + Release fence before updating the
+        // completion fields, then mark even with Release so `try_snapshot()` never observes
+        // a torn combination of `backlog`, `completed_blocks`, and `last_block_timings`.
+        let seq = self.completion_seq.load(Ordering::Relaxed);
+        self.completion_seq
+            .store(seq.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.last_block_timings.store(packed, Ordering::Relaxed);
+        self.completed_blocks.fetch_add(1, Ordering::Release);
+        self.backlog.fetch_sub(1, Ordering::Release);
+        self.completion_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
+        if let Some(hooks) = self.hooks.get() {
+            (hooks.on_block_persisted)(persist, queue_wait);
+        }
+    }
+}
+
+struct PersistBlockGuard<'a> {
+    stats: &'a PersistStats,
+    started: Instant,
+    queue_wait: Duration,
+}
+
+impl Drop for PersistBlockGuard<'_> {
+    fn drop(&mut self) {
+        let persist = self.started.elapsed();
+        self.stats.publish_completion(persist, self.queue_wait);
+    }
+}
+
 /// Main storage interface for the ethrex client.
 ///
 /// `Store` is `Clone` and thread-safe; all clones share the same backend and
@@ -2162,6 +2383,8 @@ pub struct Store {
     /// worker; drained on the next `apply_updates`, `Ping`, or `Shutdown` so live-path
     /// disk failures are never silently dropped.
     last_flush_error: Arc<Mutex<Option<StoreError>>>,
+    /// Backlog and timing of the persist worker, for metrics.
+    persist_stats: Arc<PersistStats>,
     /// Roots whose trie diff-layer is being built but not yet installed in
     /// `trie_cache`. Trie opens block on these so a just-added block's state is
     /// never read as stale before its layer lands.
@@ -4949,6 +5172,11 @@ impl Store {
         ))
     }
 
+    /// Backlog and timing of the background persist worker.
+    pub fn persist_stats(&self) -> &PersistStats {
+        &self.persist_stats
+    }
+
     /// Single path for all updates: stage block data and hand the trie diff + disk flush to
     /// the SINGLE persist worker. `commit_depth` selects the commit gate; `wait_for_flush`
     /// selects whether the caller blocks for the flush ack (`true`) or stages inline and
@@ -5028,7 +5256,7 @@ impl Store {
                 return Err(e);
             }
 
-            if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
+            let mut job = Box::new(BlockPersist {
                 blocks: Vec::new(),
                 codes: Vec::new(),
                 blocks_already_staged: true,
@@ -5040,8 +5268,18 @@ impl Store {
                 wait_for_flush: false,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
+                enqueued_at: None,
                 ack: None,
-            }))) {
+            });
+            let tracked = self.persist_stats.is_telemetry_enabled();
+            if tracked {
+                job.enqueued_at = Some(Instant::now());
+                self.persist_stats.enqueued();
+            }
+            if let Err(e) = tx.send(PersistMessage::Block(job)) {
+                if tracked {
+                    self.persist_stats.not_sent();
+                }
                 let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
                     b.rollback_staged(&staged_entries);
                 });
@@ -5061,7 +5299,7 @@ impl Store {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
             self.pending_trie_roots.register(last_state_root)?;
-            if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
+            let mut job = Box::new(BlockPersist {
                 blocks: blocks_with_receipts,
                 codes: code_updates,
                 blocks_already_staged: false,
@@ -5073,8 +5311,18 @@ impl Store {
                 wait_for_flush: true,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
+                enqueued_at: None,
                 ack: Some(ack_tx),
-            }))) {
+            });
+            let tracked = self.persist_stats.is_telemetry_enabled();
+            if tracked {
+                job.enqueued_at = Some(Instant::now());
+                self.persist_stats.enqueued();
+            }
+            if let Err(e) = tx.send(PersistMessage::Block(job)) {
+                if tracked {
+                    self.persist_stats.not_sent();
+                }
                 self.pending_trie_roots.clear(last_state_root);
                 return Err(StoreError::Custom(format!(
                     "failed to send block persist: {e}"
@@ -5310,6 +5558,7 @@ impl Store {
             block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
             persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
             last_flush_error: Arc::new(Mutex::new(None)),
+            persist_stats: Arc::default(),
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
             last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
             fkv_complete: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete)),
@@ -5387,11 +5636,13 @@ impl Store {
         let persist_stashed_accepted = store.stashed_accepted_blocks.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
+        let persist_stats = store.persist_stats.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = persist_rx;
             loop {
                 match rx.recv() {
                     Ok(PersistMessage::Block(bp)) => {
+                        let mut finished = bp.enqueued_at.map(|at| persist_stats.start_block(at));
                         let bp = *bp;
                         if !bp.blocks_already_staged {
                             let staged = mutate_block_buffer(&persist_buffer, move |b| {
@@ -5402,6 +5653,7 @@ impl Store {
                             });
                             if let Err(e) = staged {
                                 persist_pending_roots.clear(bp.child_state_root);
+                                drop(finished.take());
                                 if let Some(ack) = bp.ack {
                                     let _ = ack.send(Err(e));
                                 } else {
@@ -5426,6 +5678,7 @@ impl Store {
                             Ok(needs_clear) => needs_clear,
                             Err(err) => {
                                 error!("persist worker trie phase-1 failed: {err}");
+                                drop(finished.take());
                                 if let Some(ack) = bp.ack {
                                     let _ = ack.send(Err(err));
                                 } else {
@@ -5464,6 +5717,10 @@ impl Store {
                                 bp.wait_for_flush,
                             )
                         });
+                        // Publish completion timings & decremented backlog *before* sending
+                        // the flush ACK so waking callers observe the updated snapshot and
+                        // post-ACK descheduling is never charged to persist duration.
+                        drop(finished.take());
                         // ACK-AFTER-FLUSH: fold in any prior deferred error. Live path
                         // (`ack: None`): stash any failure for the next caller/ping/shutdown.
                         if let Some(ack) = bp.ack {
@@ -5506,6 +5763,8 @@ impl Store {
                         while let Ok(msg) = rx.try_recv() {
                             match msg {
                                 PersistMessage::Block(bp) => {
+                                    let mut finished =
+                                        bp.enqueued_at.map(|at| persist_stats.start_block(at));
                                     let bp = *bp;
                                     if !bp.blocks_already_staged {
                                         let staged =
@@ -5521,6 +5780,7 @@ impl Store {
                                             });
                                         if let Err(e) = staged {
                                             persist_pending_roots.clear(bp.child_state_root);
+                                            drop(finished.take());
                                             if let Some(block_ack) = bp.ack {
                                                 let _ = block_ack.send(Err(e));
                                             } else {
@@ -5545,11 +5805,13 @@ impl Store {
                                             if needs_clear {
                                                 shutdown_durable_clears.push(bp.block_hash);
                                             }
+                                            drop(finished.take());
                                             if let Some(block_ack) = bp.ack {
                                                 let _ = block_ack.send(Ok(()));
                                             }
                                         }
                                         Err(err) => {
+                                            drop(finished.take());
                                             if let Some(block_ack) = bp.ack {
                                                 let _ = block_ack.send(Err(err));
                                             } else {
@@ -8278,8 +8540,20 @@ impl Store {
     /// taking it at trie-open time guarantees the snapshot contains the layer, so
     /// a just-added block's state is never read as stale. Roots that are not
     /// pending (already installed, historical/committed, genesis) never block.
+    fn wait_for_pending_trie_root(&self, state_root: H256) -> Result<(), StoreError> {
+        // Defer checking `is_telemetry_enabled()` until a reader has confirmed it must wait
+        // so the zero-pending fast path adds zero extra atomic loads.
+        if let Some(waited) = self
+            .pending_trie_roots
+            .wait_until_ready(state_root, || self.persist_stats.is_telemetry_enabled())?
+        {
+            self.persist_stats.record_trie_root_wait(waited);
+        }
+        Ok(())
+    }
+
     fn gated_snapshot(&self, state_root: H256) -> Result<Arc<TrieLayerCache>, StoreError> {
-        self.pending_trie_roots.wait_until_ready(state_root)?;
+        self.wait_for_pending_trie_root(state_root)?;
         Ok(self
             .trie_cache
             .read()
@@ -8364,7 +8638,7 @@ impl Store {
     /// empty-account store remain readable), and isolates with [`EmptyReadView`] when disk holds
     /// a non-empty state root.
     fn bind_empty_state_snapshot(&self) -> Result<FlatReadView, StoreError> {
-        self.pending_trie_roots.wait_until_ready(EMPTY_TRIE_HASH)?;
+        self.wait_for_pending_trie_root(EMPTY_TRIE_HASH)?;
         let mut attempts = 0u32;
         loop {
             let start = self.trie_commits.marker();
@@ -9482,7 +9756,7 @@ impl Store {
         err_on_unreachable: bool,
     ) -> Result<Option<FlatReadView>, StoreError> {
         // A root whose layer is still being built is read once the layer is in the cache.
-        self.pending_trie_roots.wait_until_ready(state_root)?;
+        self.wait_for_pending_trie_root(state_root)?;
         let mut attempts = 0u32;
         loop {
             let start = self.trie_commits.marker();
@@ -9859,6 +10133,9 @@ struct BlockPersist {
     block_number: BlockNumber,
     /// Hash of the block whose layer this update represents (see `block_number`).
     block_hash: H256,
+    /// When this persist job was submitted to `tx.send(...)`, stamped after heap allocation
+    /// to measure submission-to-pickup wait (including any bounded-channel backpressure).
+    enqueued_at: Option<Instant>,
     ack: Option<std::sync::mpsc::SyncSender<Result<(), StoreError>>>,
 }
 
@@ -10003,6 +10280,9 @@ struct PendingTrieRoots {
     count: AtomicUsize,
     roots: Mutex<HashSet<H256>>,
     ready: Condvar,
+    /// Number of threads currently inside the condvar wait loop (for deterministic tests).
+    #[cfg(test)]
+    waiting_threads: AtomicUsize,
 }
 
 impl PendingTrieRoots {
@@ -10032,16 +10312,38 @@ impl PendingTrieRoots {
     }
 
     /// Block until `root` is no longer in-flight (its layer is installed). Returns
-    /// immediately on the fast path when nothing is pending.
-    fn wait_until_ready(&self, root: H256) -> Result<(), StoreError> {
+    /// `Ok(None)` immediately on the fast path when nothing is pending or `root` is not
+    /// pending (without calling `record_wait`), or when `record_wait()` returns `false`.
+    /// Returns `Ok(Some(elapsed))` only when `record_wait()` is `true` and the caller
+    /// actually waited on the condvar.
+    fn wait_until_ready(
+        &self,
+        root: H256,
+        record_wait: impl FnOnce() -> bool,
+    ) -> Result<Option<Duration>, StoreError> {
         if self.count.load(Ordering::Acquire) == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
-        while roots.contains(&root) {
-            roots = self.ready.wait(roots).map_err(|_| StoreError::LockError)?;
+        if !roots.contains(&root) {
+            return Ok(None);
         }
-        Ok(())
+        let started = record_wait().then(Instant::now);
+        #[cfg(test)]
+        self.waiting_threads.fetch_add(1, Ordering::Release);
+        while roots.contains(&root) {
+            roots = match self.ready.wait(roots) {
+                Ok(guard) => guard,
+                Err(_) => {
+                    #[cfg(test)]
+                    self.waiting_threads.fetch_sub(1, Ordering::Release);
+                    return Err(StoreError::LockError);
+                }
+            };
+        }
+        #[cfg(test)]
+        self.waiting_threads.fetch_sub(1, Ordering::Release);
+        Ok(started.map(|s| s.elapsed()))
     }
 }
 
@@ -21597,6 +21899,291 @@ mod canonical_cache_tests {
                 .await
                 .unwrap(),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn persist_stats_tracks_multiple_completions_hooks_and_thread_local_trie_wait() {
+        static BLOCK_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static TRIE_WAIT_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        let stats = Arc::new(PersistStats::default());
+        // Disabled by default until a telemetry consumer enables or installs hooks.
+        assert!(!stats.is_telemetry_enabled());
+        stats.install_hooks(PersistTelemetryHooks {
+            on_block_persisted: |_persist, _queue_wait| {
+                BLOCK_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+            on_trie_root_wait: |_waited| {
+                TRIE_WAIT_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+        });
+        assert!(stats.is_telemetry_enabled());
+        assert_eq!(stats.backlog(), 0);
+        assert_eq!(stats.completed_blocks(), 0);
+        assert_eq!(stats.last_block_persist(), Duration::ZERO);
+        assert_eq!(stats.last_block_queue_wait(), Duration::ZERO);
+
+        // Enqueue 4, roll back 1 unsent, then complete all 3 consecutively without reading
+        // in between: hooks must observe every single completion (0 lost, 0 duplicated).
+        let block_calls_before = BLOCK_HOOK_CALLS.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            stats.enqueued();
+        }
+        assert_eq!(stats.backlog(), 4);
+        stats.not_sent();
+        assert_eq!(stats.backlog(), 3);
+
+        for i in 0..3 {
+            let enqueued_at = Instant::now()
+                .checked_sub(Duration::from_millis(2 + i))
+                .unwrap_or_else(Instant::now);
+            let _guard = stats.start_block(enqueued_at);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let snap = stats.try_snapshot().expect("stable snapshot");
+        assert_eq!(snap.backlog, 0);
+        assert_eq!(snap.completed_blocks, 3);
+        assert_eq!(
+            BLOCK_HOOK_CALLS.load(Ordering::Relaxed) - block_calls_before,
+            3
+        );
+        assert!(snap.last_block_persist >= Duration::from_millis(1));
+        assert!(snap.last_block_queue_wait >= Duration::from_millis(3));
+
+        // Bounded seqlock retry: if a writer is paused at an odd sequence, `try_snapshot`
+        // must return `None` promptly rather than spinning indefinitely. Run on a helper
+        // thread with a timed receive so any regression fails fast instead of hanging.
+        let paused_stats = Arc::new(PersistStats::default());
+        paused_stats.completion_seq.store(1, Ordering::Release);
+        let (snap_tx, snap_rx) = std::sync::mpsc::sync_channel(1);
+        let paused_clone = Arc::clone(&paused_stats);
+        let snap_thread = std::thread::spawn(move || {
+            let _ = snap_tx.send(paused_clone.try_snapshot());
+        });
+        assert_eq!(
+            snap_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("try_snapshot must finish within bounded retries"),
+            None
+        );
+        snap_thread.join().expect("join bounded-retry thread");
+
+        // Disabled-telemetry production Store wiring: a fresh Store with telemetry disabled
+        // must leave persist counters at zero across a real `apply_updates` submission and
+        // leave TLS wait time untouched across a real `wait_for_pending_trie_root` wait.
+        let disabled_store =
+            Store::new("disabled-telemetry", EngineType::InMemory).expect("disabled store");
+        assert!(!disabled_store.persist_stats().is_telemetry_enabled());
+        let empty_block = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let batch = UpdateBatch {
+            account_updates: Vec::new(),
+            storage_updates: Vec::new(),
+            blocks: vec![empty_block],
+            receipts: Vec::new(),
+            code_updates: Vec::new(),
+            commit_depth: None,
+            wait_for_flush: true,
+        };
+        disabled_store
+            .apply_updates(batch, Some(EMPTY_TRIE_HASH))
+            .expect("apply_updates with telemetry disabled");
+        let disabled_snap = disabled_store
+            .persist_stats()
+            .try_snapshot()
+            .expect("disabled snapshot");
+        assert_eq!(disabled_snap.backlog, 0);
+        assert_eq!(disabled_snap.completed_blocks, 0);
+        assert_eq!(disabled_snap.last_block_persist, Duration::ZERO);
+        assert_eq!(disabled_snap.last_block_queue_wait, Duration::ZERO);
+
+        let disabled_root = H256::repeat_byte(0x99);
+        disabled_store
+            .pending_trie_roots
+            .register(disabled_root)
+            .expect("register disabled store root");
+        let disabled_store_waiter = disabled_store.clone();
+        let disabled_waiter = std::thread::spawn(move || {
+            let before = thread_trie_root_wait_us();
+            disabled_store_waiter
+                .wait_for_pending_trie_root(disabled_root)
+                .expect("wait_for_pending_trie_root with telemetry disabled");
+            thread_trie_root_wait_us().saturating_sub(before)
+        });
+        let handshake_deadline = Instant::now() + Duration::from_secs(5);
+        while disabled_store
+            .pending_trie_roots
+            .waiting_threads
+            .load(Ordering::Acquire)
+            == 0
+        {
+            assert!(
+                Instant::now() < handshake_deadline,
+                "disabled waiter thread did not enter condvar wait within 5s"
+            );
+            std::thread::yield_now();
+        }
+        disabled_store.pending_trie_roots.clear(disabled_root);
+        let disabled_tls_delta = disabled_waiter.join().expect("join disabled waiter");
+        assert_eq!(disabled_tls_delta, 0);
+
+        // Fast path returns None without waiting or evaluating the telemetry check.
+        let pending = PendingTrieRoots::default();
+        let root = H256::repeat_byte(0x42);
+        assert_eq!(
+            pending
+                .wait_until_ready(root, || panic!(
+                    "fast path must not evaluate telemetry check"
+                ))
+                .expect("fast path wait"),
+            None
+        );
+
+        // Enabled wait path exercised through the production `Store::wait_for_pending_trie_root`
+        // entry point: synchronizes with a bounded handshake deadline, fires the installed
+        // `on_trie_root_wait` hook once with the real wait duration, and increments
+        // `thread_trie_root_wait_us()` only on the waiting thread.
+        static ENABLED_TRIE_WAIT_LAST_US: AtomicU64 = AtomicU64::new(0);
+        let enabled_store = Store::new("persist-stats-enabled", EngineType::InMemory)
+            .expect("enabled in-memory store");
+        enabled_store
+            .persist_stats()
+            .install_hooks(PersistTelemetryHooks {
+                on_block_persisted: |_, _| {},
+                on_trie_root_wait: |waited| {
+                    TRIE_WAIT_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+                    ENABLED_TRIE_WAIT_LAST_US.store(
+                        u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                },
+            });
+        enabled_store
+            .pending_trie_roots
+            .register(root)
+            .expect("register pending root on enabled store");
+        let main_wait_before = thread_trie_root_wait_us();
+        let trie_hook_before = TRIE_WAIT_HOOK_CALLS.load(Ordering::Relaxed);
+        let enabled_store_waiter = enabled_store.clone();
+        let waiter = std::thread::spawn(move || {
+            let before = thread_trie_root_wait_us();
+            enabled_store_waiter
+                .wait_for_pending_trie_root(root)
+                .expect("enabled slow path wait through Store");
+            thread_trie_root_wait_us().saturating_sub(before)
+        });
+
+        // Wait deterministically (with a 5s bound) until the waiter is blocked on `ready.wait`.
+        let handshake_deadline = Instant::now() + Duration::from_secs(5);
+        while enabled_store
+            .pending_trie_roots
+            .waiting_threads
+            .load(Ordering::Acquire)
+            == 0
+        {
+            assert!(
+                Instant::now() < handshake_deadline,
+                "enabled waiter thread did not enter condvar wait within 5s"
+            );
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        enabled_store.pending_trie_roots.clear(root);
+
+        let waiter_delta_us = waiter.join().expect("join waiter thread");
+        assert!(waiter_delta_us >= 2_000);
+        assert!(ENABLED_TRIE_WAIT_LAST_US.load(Ordering::Relaxed) >= 2_000);
+        assert_eq!(
+            TRIE_WAIT_HOOK_CALLS.load(Ordering::Relaxed) - trie_hook_before,
+            1
+        );
+        // Main thread did not wait, so its thread-local counter is unaffected.
+        assert_eq!(thread_trie_root_wait_us(), main_wait_before);
+
+        // Concurrent snapshot coherence: require reader progress during active publication
+        // and verify each observed completion's exact `(backlog, completed_blocks, persist,
+        // queue_wait)` tuple matches that completion's unique timings.
+        let total = 200usize;
+        let coh_stats = Arc::new(PersistStats::default());
+        coh_stats.enable_telemetry();
+        for _ in 0..total {
+            coh_stats.enqueued();
+        }
+        let reader_ready = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let mid_flight_snapshots = Arc::new(AtomicUsize::new(0));
+        let reader_stats = Arc::clone(&coh_stats);
+        let reader_ready_flag = Arc::clone(&reader_ready);
+        let reader_done = Arc::clone(&done);
+        let reader_mid_flight = Arc::clone(&mid_flight_snapshots);
+        let reader = std::thread::spawn(move || {
+            reader_ready_flag.store(true, Ordering::Release);
+            while !reader_done.load(Ordering::Acquire) {
+                if let Some(s) = reader_stats.try_snapshot() {
+                    assert_eq!(s.backlog + s.completed_blocks as usize, total);
+                    let expected_persist = Duration::from_micros(s.completed_blocks * 100);
+                    let expected_queue_wait = if s.completed_blocks == 0 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_micros(s.completed_blocks * 100 + 7)
+                    };
+                    assert_eq!(s.last_block_persist, expected_persist);
+                    assert_eq!(s.last_block_queue_wait, expected_queue_wait);
+                    if s.completed_blocks > 0 && (s.completed_blocks as usize) < total {
+                        reader_mid_flight.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        });
+        let reader_deadline = Instant::now() + Duration::from_secs(5);
+        while !reader_ready.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < reader_deadline,
+                "coherence reader thread did not start within 5s"
+            );
+            std::thread::yield_now();
+        }
+        for k in 1..=total as u64 {
+            coh_stats.publish_completion(
+                Duration::from_micros(k * 100),
+                Duration::from_micros(k * 100 + 7),
+            );
+            // Pause briefly after the first completion until the reader observes at least
+            // one mid-flight snapshot so the test cannot pass without concurrent reads.
+            if k == 1 {
+                let observe_deadline = Instant::now() + Duration::from_secs(5);
+                while mid_flight_snapshots.load(Ordering::Acquire) == 0 {
+                    assert!(
+                        Instant::now() < observe_deadline,
+                        "reader did not observe a mid-flight snapshot within 5s"
+                    );
+                    std::thread::yield_now();
+                }
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+        reader.join().expect("join coherence reader");
+        assert!(mid_flight_snapshots.load(Ordering::Acquire) > 0);
+        let final_snap = coh_stats.try_snapshot().expect("final stable snapshot");
+        assert_eq!(final_snap.backlog, 0);
+        assert_eq!(final_snap.completed_blocks, total as u64);
+        assert_eq!(
+            final_snap.last_block_persist,
+            Duration::from_micros(total as u64 * 100)
+        );
+        assert_eq!(
+            final_snap.last_block_queue_wait,
+            Duration::from_micros(total as u64 * 100 + 7)
         );
     }
 }

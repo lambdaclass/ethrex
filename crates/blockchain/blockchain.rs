@@ -127,13 +127,13 @@ use mempool::{
 use payload::PayloadOrTask;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::mpsc::Sender;
 use std::sync::{
-    Arc, RwLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc::{Receiver, channel},
 };
 use std::time::{Duration, Instant};
@@ -912,10 +912,12 @@ type BlockExecutionPipelineResult = (
     BlockExecutionResult,
     AccountUpdatesList,
     Option<Vec<AccountUpdate>>,
-    Option<BlockAccessList>, // produced BAL (Some on Amsterdam+ blocks)
-    usize,                   // max queue length
-    [Instant; 7],            // timing instants
-    Duration,                // warmer duration
+    Option<BlockAccessList>,     // produced BAL (Some on Amsterdam+ blocks)
+    usize,                       // max queue length
+    [Instant; 6],                // timing instants
+    Option<(Instant, Instant)>,  // pure VM execution bounds (when telemetry is active)
+    Option<(Duration, Instant)>, // warmer duration and completion timestamp
+    u64,                         // merkleizer thread PendingTrieRoots wait (microseconds)
     Option<InternalBlockStateChanges>, // changes for the flat state cache, once the block is stored
 );
 
@@ -923,6 +925,7 @@ type AddBlockPipelineInnerResult = (
     Option<BlockAccessList>,
     Option<ExecutionWitness>,
     Result<(), ChainError>,
+    Option<DeferredBlockLogs>,
 );
 
 //TODO: Implement a struct Chain or BlockChain to encapsulate
@@ -1018,6 +1021,838 @@ pub struct Blockchain {
     /// (`remove_stale_txs` + EIP-8141 frame-tx revalidation), keeping full-pool scans off
     /// the synchronous `engine_forkchoiceUpdated` response path.
     fcu_maintenance: FcuPoolMaintenance,
+}
+
+/// Compile-time flag indicating whether block/payload Prometheus telemetry is enabled.
+///
+/// `ethrex-rpc` checks this constant so builds without the workspace `metrics` feature keep
+/// RPC-side and blockchain-side block telemetry consistently disabled.
+pub const BLOCK_METRICS_ENABLED: bool = cfg!(feature = "metrics");
+
+/// Installs lock-free `Store` persist/pending-root telemetry hooks and anchors the shared
+/// monotonic boot clock and `METRICS_BLOCKS` collectors when any telemetry consumer
+/// (Prometheus metrics or performance logs) is enabled. Leaves `Store` persistence
+/// telemetry disabled when both consumers are off so disabled builds pay zero storage
+/// clock/atomic/TLS overhead.
+fn init_block_telemetry(store: &Store, perf_logs_enabled: bool) {
+    let _ = ethrex_metrics::init_boot_instant();
+    if perf_logs_enabled {
+        store.persist_stats().enable_telemetry();
+    }
+    #[cfg(feature = "metrics")]
+    {
+        let _ = &*METRICS_BLOCKS;
+        store
+            .persist_stats()
+            .install_hooks(ethrex_storage::PersistTelemetryHooks {
+                on_block_persisted: |persist, queue_wait| {
+                    let persist_ms = persist.as_secs_f64() * 1000.0;
+                    let queue_wait_ms = queue_wait.as_secs_f64() * 1000.0;
+                    METRICS_BLOCKS.observe_persist_completion(persist_ms, queue_wait_ms);
+                },
+                on_trie_root_wait: |waited| {
+                    METRICS_BLOCKS.observe_persist_trie_root_wait_ms(waited.as_secs_f64() * 1000.0);
+                },
+            });
+    }
+}
+
+/// Timing context handed from `engine_newPayload` to the block import pipeline for
+/// per-block correlation without locks or heap allocations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PayloadTelemetry {
+    /// Whether this import originated from `engine_newPayload` (vs sync/replay pipeline).
+    pub is_payload: bool,
+    /// Monotonic Auth-RPC HTTP ingress timestamp (shared for restart-window consistency).
+    pub ingress_at: Option<Instant>,
+    /// Time spent from Auth-RPC HTTP ingress until the block was enqueued on the executor.
+    pub pre_enqueue: Option<Duration>,
+    /// Time spent waiting on the block executor channel before dequeue.
+    pub queue_wait: Option<Duration>,
+    /// Monotonic timestamp when `block_executor` dequeued the payload (covers prewarmer
+    /// cancellation, parent lookup, and VM state-view setup under the `setup` phase).
+    pub dequeued_at: Option<Instant>,
+    /// Coherent dequeue-time persist worker snapshot captured immediately adjacent to
+    /// `dequeued_at` (before queue-wait metric publication and prewarmer cancellation).
+    /// `None` if the bounded seqlock retry did not observe a stable snapshot.
+    pub persist_start: Option<ethrex_storage::PersistStatsSnapshot>,
+    /// Thread-local wait on `PendingTrieRoots` during pre-enqueue parent-state checks.
+    pub pre_enqueue_trie_wait: Duration,
+}
+
+/// Total pipeline duration threshold (ms) above which a block is always sampled in the
+/// structured correlation log.
+const TAIL_SAMPLE_THRESHOLD_MS: f64 = 50.0;
+/// Block executor queue wait threshold (ms) above which a block is always sampled.
+const QUEUE_WAIT_SAMPLE_THRESHOLD_MS: f64 = 5.0;
+/// Deterministic block-number stride for periodic correlation sampling so candidate and
+/// control nodes sample the exact same blocks for matched-block comparison.
+const CORRELATION_SAMPLE_STRIDE: u64 = 16;
+
+#[inline]
+fn correlation_sample_reason(
+    block_number: u64,
+    gas_used: u64,
+    total_ms: f64,
+    queue_wait_ms: Option<f64>,
+    persist_backlog: Option<usize>,
+    trie_root_wait_ms: f64,
+) -> Option<&'static str> {
+    if total_ms >= TAIL_SAMPLE_THRESHOLD_MS {
+        Some("tail")
+    } else if persist_backlog.is_some_and(|b| b > 0) || trie_root_wait_ms > 0.0 {
+        Some("persist_backlog")
+    } else if queue_wait_ms.is_some_and(|ms| ms >= QUEUE_WAIT_SAMPLE_THRESHOLD_MS) {
+        Some("queue_wait")
+    } else if gas_used >= ethrex_metrics::GAS_TIER_HEAVY_MIN {
+        Some("heavy_gas")
+    } else if block_number.is_multiple_of(CORRELATION_SAMPLE_STRIDE) {
+        Some("periodic")
+    } else {
+        None
+    }
+}
+
+/// Fixed-size `Copy` correlation record emitted via [`DeferredBlockLogs::emit`] off the
+/// `engine_newPayload` executor critical path.
+#[derive(Clone, Copy)]
+struct BlockCorrelationRecord {
+    sample_reason: &'static str,
+    source: ethrex_metrics::ImportSource,
+    block_number: u64,
+    block_hash: H256,
+    parent_hash: H256,
+    gas_used: u64,
+    parent_gas_used: u64,
+    restart_age_s: u64,
+    pre_enqueue_ms: Option<f64>,
+    queue_wait_ms: Option<f64>,
+    persist_backlog: Option<usize>,
+    persist_last_ms: Option<f64>,
+    persist_queue_wait_ms: Option<f64>,
+    trie_root_wait_ms: f64,
+    setup_ms: f64,
+    validate_ms: f64,
+    exec_ms: f64,
+    merkle_concurrent_ms: f64,
+    merkle_drain_ms: f64,
+    store_ms: f64,
+    total_ms: f64,
+}
+
+fn emit_correlation_record(record: BlockCorrelationRecord) {
+    let restart_window =
+        ethrex_metrics::RestartWindow::from_age_secs(record.restart_age_s).as_str();
+    info!(
+        target: "ethrex::telemetry::block",
+        sample_reason = record.sample_reason,
+        source = record.source.as_str(),
+        block_number = record.block_number,
+        block_hash = %record.block_hash,
+        parent_hash = %record.parent_hash,
+        gas_used = record.gas_used,
+        gas_tier = ethrex_metrics::GasTier::from_gas_used(record.gas_used).as_str(),
+        parent_gas_used = record.parent_gas_used,
+        parent_gas_tier = ethrex_metrics::GasTier::from_gas_used(record.parent_gas_used).as_str(),
+        restart_age_s = record.restart_age_s,
+        restart_window,
+        pre_enqueue_ms = record.pre_enqueue_ms,
+        queue_wait_ms = record.queue_wait_ms,
+        persist_backlog = record.persist_backlog,
+        persist_last_ms = record.persist_last_ms,
+        persist_queue_wait_ms = record.persist_queue_wait_ms,
+        trie_root_wait_ms = record.trie_root_wait_ms,
+        setup_ms = record.setup_ms,
+        validate_ms = record.validate_ms,
+        exec_ms = record.exec_ms,
+        merkle_concurrent_ms = record.merkle_concurrent_ms,
+        merkle_drain_ms = record.merkle_drain_ms,
+        store_ms = record.store_ms,
+        total_ms = record.total_ms,
+        "block_phase_correlation"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct DeferredPerfLogs {
+    gas_used: u64,
+    gas_limit: u64,
+    block_number: u64,
+    block_hash: H256,
+    transactions_count: usize,
+    merkle_queue_length: usize,
+    timings: PipelineTimings,
+    correlation: Option<BlockCorrelationRecord>,
+}
+
+impl DeferredPerfLogs {
+    fn emit(self) {
+        Blockchain::print_add_block_pipeline_logs(
+            self.gas_used,
+            self.gas_limit,
+            self.block_number,
+            self.block_hash,
+            self.transactions_count,
+            self.merkle_queue_length,
+            self.timings,
+        );
+        if let Some(record) = self.correlation {
+            emit_correlation_record(record);
+        }
+    }
+}
+
+/// Fixed-size `Copy` performance and correlation logs returned from block import so the
+/// Engine API executor can hand log emission off to [`DeferredLogWorker`] without ever
+/// formatting or blocking on stdout.
+#[derive(Clone, Copy)]
+pub struct DeferredBlockLogs {
+    perf_logs: Option<DeferredPerfLogs>,
+    first_amsterdam_block: Option<(u64, H256)>,
+}
+
+impl DeferredBlockLogs {
+    /// Emits the legacy block-pipeline performance log, optional sampled correlation
+    /// record, and first-Amsterdam activation banner (in that exact order).
+    pub fn emit(self) {
+        if let Some(perf) = self.perf_logs {
+            perf.emit();
+        }
+        if let Some((block_number, block_hash)) = self.first_amsterdam_block {
+            glamsterdam::log_once(block_number, block_hash);
+        }
+    }
+}
+
+struct DeferredLogQueueInner {
+    ring: VecDeque<(u64, DeferredPerfLogs)>,
+    capacity: usize,
+}
+
+struct DeferredLogQueue {
+    inner: Mutex<DeferredLogQueueInner>,
+    /// Monotonic enqueue sequence assigned to both ring entries and the one-time Amsterdam
+    /// banner so ordering stays exact even across forks with non-monotonic block heights.
+    next_seq: AtomicU64,
+    /// Single unified count of all pending + in-flight work units (queued/emitting perf logs,
+    /// newly latched/emitting Amsterdam banner, and unreported/emitting drop counts). Every
+    /// unit is added *before* becoming visible to the worker and subtracted *after* its
+    /// emission finishes, so `outstanding_work == 0` is an exact, race-free drained check.
+    outstanding_work: AtomicU64,
+    started: AtomicBool,
+    closed: AtomicBool,
+    abandoned: AtomicBool,
+    idle_notify: tokio::sync::Notify,
+    exit_state: (Mutex<bool>, Condvar),
+    dropped: AtomicU64,
+    /// Independent lossless slot `(enqueue_seq, block_number, block_hash)` for the one-time
+    /// first-Amsterdam activation banner so a full ring or momentary `try_lock` miss can
+    /// never permanently suppress it or reorder it ahead of earlier queued blocks.
+    amsterdam_banner: OnceLock<(u64, u64, H256)>,
+    amsterdam_banner_emitted: AtomicBool,
+    /// Worker thread handle used for `Thread::unpark()` wakeups. Because `park`/`unpark`
+    /// retains a pending wakeup permit, a banner, drop, or drain notification can never be
+    /// lost in the window between dropping `inner` and entering `std::thread::park()`.
+    worker_thread: OnceLock<std::thread::Thread>,
+    worker_active: AtomicBool,
+}
+
+impl DeferredLogQueue {
+    #[inline]
+    fn has_pending_banner(&self) -> bool {
+        self.amsterdam_banner.get().is_some()
+            && !self.amsterdam_banner_emitted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn banner_precedes_seq(&self, seq: u64) -> bool {
+        self.amsterdam_banner
+            .get()
+            .is_some_and(|&(banner_seq, _, _)| {
+                banner_seq < seq && !self.amsterdam_banner_emitted.load(Ordering::Acquire)
+            })
+    }
+
+    #[inline]
+    fn take_pending_banner(&self) -> Option<(u64, H256)> {
+        let &(_, block_number, block_hash) = self.amsterdam_banner.get()?;
+        if !self.amsterdam_banner_emitted.swap(true, Ordering::AcqRel) {
+            Some((block_number, block_hash))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn take_ready_banner(&self, perf_seq: Option<u64>) -> Option<(u64, H256)> {
+        let &(banner_seq, block_number, block_hash) = self.amsterdam_banner.get()?;
+        if perf_seq.is_some_and(|seq| seq < banner_seq) {
+            return None;
+        }
+        if !self.amsterdam_banner_emitted.swap(true, Ordering::AcqRel) {
+            Some((block_number, block_hash))
+        } else {
+            None
+        }
+    }
+
+    /// Latches the one-time Amsterdam banner on a banner-only submission, incrementing
+    /// `outstanding_work` *before* publishing into `OnceLock` so the worker can never
+    /// underflow `outstanding_work` and `is_drained()` never observes a false-idle window.
+    /// Never calls `idle_notify.notify_waiters()` on the producer thread (using lock-free
+    /// `wake_worker()` on any rare duplicate-race rollback instead).
+    #[inline]
+    fn latch_banner(&self, seq: u64, block_number: u64, block_hash: H256) {
+        if self.amsterdam_banner.get().is_some() {
+            return;
+        }
+        self.outstanding_work.fetch_add(1, Ordering::Release);
+        if self
+            .amsterdam_banner
+            .set((seq, block_number, block_hash))
+            .is_err()
+        {
+            self.outstanding_work.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Records a dropped performance log (with an optional accompanying Amsterdam banner),
+    /// reserving *all* work units in `outstanding_work` before publishing either the banner
+    /// or `dropped` so the worker can never finish one and hit `outstanding_work == 0`
+    /// before the other is published.
+    #[inline]
+    fn record_drop(&self, seq: u64, banner: Option<(u64, H256)>) {
+        let want_banner = banner.is_some() && self.amsterdam_banner.get().is_none();
+        let units = 1 + u64::from(want_banner);
+        self.outstanding_work.fetch_add(units, Ordering::Release);
+        if want_banner
+            && let Some((block_number, block_hash)) = banner
+            && self
+                .amsterdam_banner
+                .set((seq, block_number, block_hash))
+                .is_err()
+        {
+            self.outstanding_work.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.dropped.fetch_add(1, Ordering::Release);
+    }
+
+    /// Lock-free exact drained check over the single unified `outstanding_work` counter.
+    #[inline]
+    fn is_drained(&self) -> bool {
+        self.outstanding_work.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    fn wake_worker(&self) {
+        if let Some(thread) = self.worker_thread.get() {
+            thread.unpark();
+        }
+    }
+}
+
+struct DeferredLogWorkerExitGuard(Arc<DeferredLogQueue>);
+
+impl Drop for DeferredLogWorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.worker_active.store(false, Ordering::Release);
+        {
+            let mut exited = self
+                .0
+                .exit_state
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *exited = true;
+            self.0.exit_state.1.notify_all();
+        }
+        self.0.idle_notify.notify_waiters();
+    }
+}
+
+/// Cloneable handle allowing production shutdown (e.g. `BoundRpc::serve`) to drain
+/// accepted off-executor log records, drop warnings, and any pending activation banner up
+/// to a bounded deadline without blocking a Tokio worker or acquiring the queue mutex.
+#[derive(Clone)]
+pub struct DeferredLogDrainHandle {
+    queue: Arc<DeferredLogQueue>,
+}
+
+impl DeferredLogDrainHandle {
+    /// No-op handle for tests that construct a closed worker channel without a log worker.
+    pub fn noop() -> Self {
+        Self {
+            queue: Arc::new(DeferredLogQueue {
+                inner: Mutex::new(DeferredLogQueueInner {
+                    ring: VecDeque::new(),
+                    capacity: 0,
+                }),
+                next_seq: AtomicU64::new(1),
+                outstanding_work: AtomicU64::new(0),
+                started: AtomicBool::new(true),
+                closed: AtomicBool::new(true),
+                abandoned: AtomicBool::new(false),
+                idle_notify: tokio::sync::Notify::new(),
+                exit_state: (Mutex::new(true), Condvar::new()),
+                dropped: AtomicU64::new(0),
+                amsterdam_banner: OnceLock::new(),
+                amsterdam_banner_emitted: AtomicBool::new(false),
+                worker_thread: OnceLock::new(),
+                worker_active: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Waits up to `timeout` for all accepted log records, drop warnings, and any pending
+    /// Amsterdam banner to finish emitting. Returns `true` if the worker reached idle before
+    /// the deadline, or `false` if output remained stalled past `timeout`.
+    pub async fn drain_bounded(&self, timeout: Duration) -> bool {
+        self.drain_until(Instant::now() + timeout).await
+    }
+
+    /// Waits until `deadline` for all accepted log records, drop warnings, and any pending
+    /// Amsterdam banner to finish emitting on the background logger thread. Uses only atomic
+    /// reads and `tokio::sync::Notify` — never acquires `inner`, never spawns a blocking
+    /// task, never performs stdout I/O, and always returns by `deadline`.
+    pub async fn drain_until(&self, deadline: Instant) -> bool {
+        if self.queue.is_drained() {
+            return true;
+        }
+        if !self.queue.worker_active.load(Ordering::Acquire) {
+            return self.queue.is_drained();
+        }
+        // `unpark()` retains a wakeup permit, so even if the worker is between dropping
+        // `inner` and entering `std::thread::park()`, it will immediately wake and inspect
+        // `ring`, `amsterdam_banner`, and `dropped`.
+        self.queue.wake_worker();
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        loop {
+            let notified = self.queue.idle_notify.notified();
+            tokio::pin!(notified);
+            // Register waiter before re-checking atomic idle state so no notification can be
+            // missed between `is_drained()` and `.await`.
+            notified.as_mut().enable();
+            if self.queue.is_drained() {
+                return true;
+            }
+            if !self.queue.worker_active.load(Ordering::Acquire) {
+                return self.queue.is_drained();
+            }
+            if Instant::now() >= deadline {
+                let drained = self.queue.is_drained();
+                if !drained {
+                    self.queue.abandoned.store(true, Ordering::Release);
+                }
+                return drained;
+            }
+            self.queue.wake_worker();
+            if tokio::time::timeout_at(tokio_deadline, notified)
+                .await
+                .is_err()
+            {
+                let drained = self.queue.is_drained();
+                if !drained {
+                    self.queue.abandoned.store(true, Ordering::Release);
+                }
+                return drained;
+            }
+        }
+    }
+}
+
+/// Bounded, non-blocking off-executor log worker for [`DeferredBlockLogs`].
+///
+/// The producer (`block_executor`) uses `Mutex::try_lock()` into a preallocated `VecDeque`
+/// and `Thread::unpark()` wakeups so enqueue never spins, never allocates, never loses a
+/// wakeup permit, and never blocks behind a slow stdout consumer; if the worker is
+/// momentarily popping or the ring is full, performance/correlation logs are dropped and
+/// counted instead of stalling the next queued `engine_newPayload`, while the one-time
+/// Amsterdam activation banner is latched in an independent `OnceLock` slot ordered by
+/// monotonic enqueue sequence so it cannot be permanently suppressed or overtake earlier
+/// entries even across forks. Dropping the worker signals shutdown and performs a bounded
+/// wait before detaching so a stalled log sink can never hang `block_executor` exit;
+/// production shutdown also awaits [`DeferredLogDrainHandle::drain_until`].
+pub struct DeferredLogWorker {
+    queue: Arc<DeferredLogQueue>,
+    drop_join_timeout: Duration,
+}
+
+impl DeferredLogWorker {
+    /// Default preallocated ring capacity for off-executor block log emission.
+    pub const DEFAULT_CAPACITY: usize = 256;
+    /// Maximum time `Drop` waits for the logger thread to exit before detaching it so a
+    /// permanently stalled log sink cannot hang `block_executor` teardown.
+    const DEFAULT_DROP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Spawns the background log worker with a preallocated `capacity`-slot ring.
+    pub fn spawn(capacity: usize) -> std::io::Result<Self> {
+        Self::spawn_with_emitters(
+            capacity,
+            Self::DEFAULT_DROP_JOIN_TIMEOUT,
+            DeferredPerfLogs::emit,
+            glamsterdam::log_once,
+            |dropped| {
+                warn!(
+                    target: "ethrex::telemetry::block",
+                    dropped_logs = dropped,
+                    "Dropped deferred block telemetry logs while logger queue was full or busy"
+                );
+            },
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_emitters<FPerf, FBanner, FDropped>(
+        capacity: usize,
+        drop_join_timeout: Duration,
+        emit_perf: FPerf,
+        emit_banner: FBanner,
+        emit_dropped: FDropped,
+        #[cfg(test)] before_park_hook: Option<Box<dyn Fn() + Send + 'static>>,
+        #[cfg(test)] on_idle_lock_hook: Option<Box<dyn Fn() + Send + 'static>>,
+    ) -> std::io::Result<Self>
+    where
+        FPerf: Fn(DeferredPerfLogs) + Send + 'static,
+        FBanner: Fn(u64, H256) + Send + 'static,
+        FDropped: Fn(u64) + Send + 'static,
+    {
+        let queue = Arc::new(DeferredLogQueue {
+            inner: Mutex::new(DeferredLogQueueInner {
+                ring: VecDeque::with_capacity(capacity),
+                capacity,
+            }),
+            next_seq: AtomicU64::new(1),
+            outstanding_work: AtomicU64::new(0),
+            started: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            idle_notify: tokio::sync::Notify::new(),
+            exit_state: (Mutex::new(false), Condvar::new()),
+            dropped: AtomicU64::new(0),
+            amsterdam_banner: OnceLock::new(),
+            amsterdam_banner_emitted: AtomicBool::new(false),
+            worker_thread: OnceLock::new(),
+            worker_active: AtomicBool::new(true),
+        });
+        let bg_queue = Arc::clone(&queue);
+        let handle = std::thread::Builder::new()
+            .name("block_telemetry_logger".to_string())
+            .spawn(move || {
+                let _exit_guard = DeferredLogWorkerExitGuard(Arc::clone(&bg_queue));
+                let _ = bg_queue.worker_thread.set(std::thread::current());
+                loop {
+                    let (next_perf, next_banner, dropped) = {
+                        let mut guard = bg_queue.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let has_ring = !guard.ring.is_empty();
+                        let banner_first = guard
+                            .ring
+                            .front()
+                            .is_some_and(|&(front_seq, _)| bg_queue.banner_precedes_seq(front_seq));
+                        let has_banner = bg_queue.has_pending_banner();
+                        let has_dropped = bg_queue.dropped.load(Ordering::Acquire) > 0;
+
+                        if has_ring || has_banner || has_dropped {
+                            let (perf, banner) = if banner_first {
+                                (None, bg_queue.take_pending_banner())
+                            } else {
+                                let perf = guard.ring.pop_front();
+                                let banner =
+                                    bg_queue.take_ready_banner(perf.as_ref().map(|(seq, _)| *seq));
+                                (perf.map(|(_, p)| p), banner)
+                            };
+                            let dropped = if has_dropped {
+                                bg_queue.dropped.swap(0, Ordering::AcqRel)
+                            } else {
+                                0
+                            };
+                            (perf, banner, dropped)
+                        } else {
+                            #[cfg(test)]
+                            if let Some(hook) = &on_idle_lock_hook {
+                                hook();
+                            }
+                            let closed = bg_queue.closed.load(Ordering::Acquire);
+                            drop(guard);
+                            bg_queue.started.store(true, Ordering::Release);
+                            bg_queue.idle_notify.notify_waiters();
+                            if closed {
+                                break;
+                            }
+                            (None, None, 0)
+                        }
+                    };
+                    if next_perf.is_none() && next_banner.is_none() && dropped == 0 {
+                        #[cfg(test)]
+                        if let Some(hook) = &before_park_hook {
+                            hook();
+                        }
+                        std::thread::park();
+                        continue;
+                    }
+                    let completed =
+                        dropped + u64::from(next_perf.is_some()) + u64::from(next_banner.is_some());
+                    if dropped > 0 {
+                        emit_dropped(dropped);
+                    }
+                    if let Some(perf) = next_perf {
+                        emit_perf(perf);
+                    }
+                    if let Some((block_number, block_hash)) = next_banner {
+                        emit_banner(block_number, block_hash);
+                    }
+                    if bg_queue
+                        .outstanding_work
+                        .fetch_sub(completed, Ordering::AcqRel)
+                        == completed
+                    {
+                        bg_queue.idle_notify.notify_waiters();
+                    }
+                }
+            })?;
+        let _ = queue.worker_thread.set(handle.thread().clone());
+        // Detach `handle` immediately: `Drop` synchronizes on `exit_state` with a strict
+        // deadline and never calls untimed `JoinHandle::join()` (which can block indefinitely
+        // on stalled post-closure thread-local destructors).
+        drop(handle);
+        Ok(Self {
+            queue,
+            drop_join_timeout,
+        })
+    }
+
+    /// Returns a cloneable drain handle for bounded shutdown draining.
+    pub fn drain_handle(&self) -> DeferredLogDrainHandle {
+        DeferredLogDrainHandle {
+            queue: Arc::clone(&self.queue),
+        }
+    }
+
+    /// Non-blocking, zero-spin, zero-allocation handoff to the background log worker.
+    ///
+    /// Assigns a monotonic enqueue sequence to every non-empty payload so the one-time
+    /// Amsterdam activation banner preserves exact submission order even across forks with
+    /// non-monotonic block heights. When `perf_logs` is accepted into the ring, any
+    /// accompanying banner is latched under the same `inner` lock *after* pushing
+    /// `perf_logs`, guaranteeing the activation block's performance log prints before its
+    /// banner. On full-ring or busy-lock drops, the drop counter is incremented, any banner
+    /// is latched in its independent lossless slot, and the worker is woken via
+    /// `Thread::unpark()` so even a final drop right before idle is reported.
+    #[inline]
+    pub fn try_enqueue(&self, logs: DeferredBlockLogs) -> bool {
+        if logs.perf_logs.is_none() && logs.first_amsterdam_block.is_none() {
+            return false;
+        }
+        let seq = self.queue.next_seq.fetch_add(1, Ordering::Relaxed);
+        let Some(perf) = logs.perf_logs else {
+            if let Some((block_number, block_hash)) = logs.first_amsterdam_block {
+                self.queue.latch_banner(seq, block_number, block_hash);
+                self.queue.wake_worker();
+                return true;
+            }
+            return false;
+        };
+        match self.queue.inner.try_lock() {
+            Ok(mut guard) => {
+                if self.queue.closed.load(Ordering::Acquire) || guard.ring.len() >= guard.capacity {
+                    self.queue.record_drop(seq, logs.first_amsterdam_block);
+                    drop(guard);
+                    self.queue.wake_worker();
+                    false
+                } else {
+                    let want_banner = logs.first_amsterdam_block.is_some()
+                        && self.queue.amsterdam_banner.get().is_none();
+                    let units = 1 + u64::from(want_banner);
+                    self.queue
+                        .outstanding_work
+                        .fetch_add(units, Ordering::Release);
+                    guard.ring.push_back((seq, perf));
+                    if want_banner
+                        && let Some((block_number, block_hash)) = logs.first_amsterdam_block
+                        && self
+                            .queue
+                            .amsterdam_banner
+                            .set((seq, block_number, block_hash))
+                            .is_err()
+                    {
+                        self.queue.outstanding_work.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    drop(guard);
+                    self.queue.wake_worker();
+                    true
+                }
+            }
+            Err(_) => {
+                self.queue.record_drop(seq, logs.first_amsterdam_block);
+                self.queue.wake_worker();
+                false
+            }
+        }
+    }
+}
+
+impl Drop for DeferredLogWorker {
+    fn drop(&mut self) {
+        self.queue.closed.store(true, Ordering::Release);
+        self.queue.wake_worker();
+        if self.queue.abandoned.load(Ordering::Acquire) {
+            // Shutdown drain already timed out on a stalled log sink; skip waiting so
+            // `block_executor` does not block a second time on teardown.
+            return;
+        }
+        let deadline = Instant::now() + self.drop_join_timeout;
+        let mut guard = self
+            .queue
+            .exit_state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while !*guard {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (g, wait_res) = self
+                .queue
+                .exit_state
+                .1
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PipelineTimings {
+    setup_ms: f64,
+    validate_ms: f64,
+    exec_ms: f64,
+    merkle_concurrent_ms: f64,
+    merkle_drain_ms: f64,
+    #[cfg(feature = "metrics")]
+    merkle_total_ms: f64,
+    overlap_pct: f64,
+    store_ms: f64,
+    warmer_ms: f64,
+    warmer_early_ms: f64,
+    merkle_start_delay_ms: f64,
+    total_ms: f64,
+    throughput: f64,
+}
+
+impl PipelineTimings {
+    #[inline]
+    fn from_instants(
+        gas_used: u64,
+        setup_start: Instant,
+        warmer_timing: Option<(Duration, Instant)>,
+        [
+            start_instant,
+            block_validated_instant,
+            exec_merkle_start,
+            exec_start_instant,
+            vm_exec_end_instant,
+            merkle_start_instant,
+            exec_end_instant,
+            merkle_end_instant,
+            stored_instant,
+        ]: [Instant; 9],
+    ) -> Self {
+        let setup_ms = start_instant
+            .saturating_duration_since(setup_start)
+            .as_secs_f64()
+            * 1000.0;
+        let total_ms = stored_instant
+            .saturating_duration_since(setup_start)
+            .as_secs_f64()
+            * 1000.0;
+        let throughput = if total_ms > 0.0 {
+            (gas_used as f64 / 1e9) / (total_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let validate_ms = block_validated_instant
+            .saturating_duration_since(start_instant)
+            .as_secs_f64()
+            * 1000.0;
+        let exec_ms = exec_end_instant
+            .saturating_duration_since(exec_merkle_start)
+            .as_secs_f64()
+            * 1000.0;
+        // Pure merkle drain ends at `merkle_end_instant` (excluding warmer join/cleanup).
+        let merkle_drain_ms = merkle_end_instant
+            .saturating_duration_since(exec_end_instant)
+            .as_secs_f64()
+            * 1000.0;
+        // Post-exec/merkle finalization (warmer join/cleanup, witness/BAL encode, storage).
+        let post_exec_merkle_end = exec_end_instant.max(merkle_end_instant);
+        let store_ms = stored_instant
+            .saturating_duration_since(post_exec_merkle_end)
+            .as_secs_f64()
+            * 1000.0;
+        // Measure merkleizer wall-clock lifetime from `merkle_start_instant` and wall-clock
+        // overlap as the intersection of `[exec_start_instant, vm_exec_end_instant]` (pure VM
+        // execution) with `[merkle_start_instant, merkle_end_instant]` (which on the streaming
+        // path includes time waiting for streamed updates, matching `merkle_concurrent_ms` /
+        // `merkle_overlap_pct` help text). Neither pre-start BAL prefetch nor post-VM
+        // receipt/BAL checks inflate VM overlap.
+        let actual_merkle_ms = merkle_end_instant
+            .saturating_duration_since(merkle_start_instant)
+            .as_secs_f64()
+            * 1000.0;
+        #[cfg(feature = "metrics")]
+        let merkle_total_ms = actual_merkle_ms;
+        let overlap_start = merkle_start_instant.max(exec_start_instant);
+        let overlap_end = merkle_end_instant.min(vm_exec_end_instant);
+        let merkle_concurrent_ms = overlap_end
+            .saturating_duration_since(overlap_start)
+            .as_secs_f64()
+            * 1000.0;
+        let overlap_pct = if actual_merkle_ms > 0.0 {
+            (merkle_concurrent_ms / actual_merkle_ms) * 100.0
+        } else {
+            0.0
+        };
+        // Compare warmer completion directly against `exec_end_instant` so differing start
+        // instants never misclassify a late warmer as early.
+        let (warmer_ms, warmer_early_ms) = match warmer_timing {
+            Some((dur, warmer_end)) => {
+                let early_ms = if exec_end_instant >= warmer_end {
+                    exec_end_instant.duration_since(warmer_end).as_secs_f64() * 1000.0
+                } else {
+                    -(warmer_end.duration_since(exec_end_instant).as_secs_f64() * 1000.0)
+                };
+                (dur.as_secs_f64() * 1000.0, early_ms)
+            }
+            None => (0.0, 0.0),
+        };
+        let merkle_start_delay_ms = merkle_start_instant
+            .saturating_duration_since(exec_merkle_start)
+            .as_secs_f64()
+            * 1000.0;
+        Self {
+            setup_ms,
+            validate_ms,
+            exec_ms,
+            merkle_concurrent_ms,
+            merkle_drain_ms,
+            #[cfg(feature = "metrics")]
+            merkle_total_ms,
+            overlap_pct,
+            store_ms,
+            warmer_ms,
+            warmer_early_ms,
+            merkle_start_delay_ms,
+            total_ms,
+            throughput,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1804,6 +2639,7 @@ impl Blockchain {
             Mempool::new(blockchain_opts.max_mempool_size)
         };
         let flat_state_budget = store.flat_state_cache_budget();
+        init_block_telemetry(&store, blockchain_opts.perf_logs_enabled);
         Self {
             storage: store,
             mempool,
@@ -1830,6 +2666,13 @@ impl Blockchain {
     /// instance *does* merkleize, so laziness saves nothing.
     pub fn for_test_harness(store: Store) -> Self {
         let flat_state_budget = store.flat_state_cache_budget();
+        let options = BlockchainOptions {
+            // No test exercises prewarming, and its threads would outlive the
+            // test that created them.
+            mempool_prewarm_enabled: false,
+            ..Default::default()
+        };
+        init_block_telemetry(&store, options.perf_logs_enabled);
         Self {
             storage: store,
             mempool: Mempool::new(MAX_MEMPOOL_SIZE_DEFAULT),
@@ -1837,12 +2680,7 @@ impl Blockchain {
             snap_syncing: AtomicBool::new(false),
             reorg_in_progress: AtomicBool::new(false),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
-            options: BlockchainOptions {
-                // No test exercises prewarming, and its threads would outlive the
-                // test that created them.
-                mempool_prewarm_enabled: false,
-                ..Default::default()
-            },
+            options,
             merkle_pool: OnceLock::new(),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
@@ -1888,6 +2726,7 @@ impl Blockchain {
             ..BlockchainOptions::default()
         };
         let flat_state_budget = store.flat_state_cache_budget();
+        init_block_telemetry(&store, options.perf_logs_enabled);
         Self {
             storage: store,
             mempool: Mempool::new(MAX_MEMPOOL_SIZE_DEFAULT),
@@ -2147,8 +2986,6 @@ impl Blockchain {
                 "a block whose header was built from its body does not match that header"
             ),
         }
-        let block_validated_instant = Instant::now();
-
         // Everything the pipeline drives from a supplied BAL (synthesized trie updates, the
         // storage and trie-node prefetches, the warmer, the parallel executor's indices)
         // does work in proportion to the BAL's size rather than to gas. A BAL over the
@@ -2162,7 +2999,8 @@ impl Blockchain {
                 && validate_block_access_list_size(&block.header, &chain_config, bal).is_ok()
         });
 
-        let exec_merkle_start = Instant::now();
+        let block_validated_instant = Instant::now();
+        let exec_merkle_start = block_validated_instant;
         let queue_length = AtomicUsize::new(0);
         let queue_length_ref = &queue_length;
         let mut max_queue_length = 0;
@@ -2482,7 +3320,7 @@ impl Blockchain {
         let bal_cold_sampler_ref = bal_cold_sampler.as_ref();
 
         let block_cache_ref = block_cache.as_ref();
-        let (execution_result, merkleization_result, warmer_duration) = std::thread::scope(
+        let (execution_result, merkleization_result, warmer_timing) = std::thread::scope(
             |s| -> Result<_, ChainError> {
                 #[cfg(feature = "rayon")]
                 let vm_type = vm.vm_type;
@@ -2597,7 +3435,10 @@ impl Blockchain {
                                         }
                                     }
                                 })) {
-                                    Ok(()) => start.elapsed(),
+                                    Ok(()) => {
+                                        let end = Instant::now();
+                                        Some((end.saturating_duration_since(start), end))
+                                    }
                                     Err(payload) => {
                                         ethrex_vm::backends::levm::dispose_panic_payload(payload);
                                         if let Err(log_payload) = std::panic::catch_unwind(
@@ -2609,7 +3450,7 @@ impl Blockchain {
                                                 log_payload,
                                             );
                                         }
-                                        Duration::ZERO
+                                        None
                                     }
                                 }
                             })
@@ -2680,7 +3521,7 @@ impl Blockchain {
                 let parent_header_ref = &parent_header; // Avoid moving to thread
                 // Merkleizer returns (list, streaming witness or None on BAL path, resolved storage
                 // roots, prior storage roots of removed/cleared accounts, streamed update batches
-                // for flat state cache, merkle_start, merkle_end).
+                // for flat state cache, merkle_start, merkle_end, merkle_trie_wait_us).
                 type MerkleResult = Result<
                     (
                         AccountUpdatesList,
@@ -2690,6 +3531,7 @@ impl Blockchain {
                         Vec<Arc<[AccountUpdate]>>,
                         Instant,
                         Instant,
+                        u64,
                     ),
                     StoreError,
                 >;
@@ -2700,6 +3542,10 @@ impl Blockchain {
                     .spawn_scoped(s, move || -> MerkleResult {
                         #[cfg(feature = "rayon")]
                         let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_done);
+                        let merkle_trie_wait_before_us = self
+                            .options
+                            .perf_logs_enabled
+                            .then(ethrex_storage::thread_trie_root_wait_us);
                         let merkle_start_instant = Instant::now();
                         // Merkleizer behavior MUST match the channel-creation decision above:
                         // a channel is created whenever `runs_sequential` or `!optimistic_updates`,
@@ -2741,6 +3587,10 @@ impl Blockchain {
                             )?,
                         };
                         let merkle_end_instant = Instant::now();
+                        let merkle_trie_wait_us =
+                            merkle_trie_wait_before_us.map_or(0, |before| {
+                                ethrex_storage::thread_trie_root_wait_us().saturating_sub(before)
+                            });
                         Ok((
                             account_updates_list,
                             streaming_witness,
@@ -2749,6 +3599,7 @@ impl Blockchain {
                             flat_write_batches,
                             merkle_start_instant,
                             merkle_end_instant,
+                            merkle_trie_wait_us,
                         ))
                     })
                     .map_err(|e| {
@@ -2785,6 +3636,8 @@ impl Blockchain {
                         #[cfg(feature = "rayon")]
                         let bal_exec_scope = bal_cold_sampler_ref
                             .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
+                        let telemetry_active = self.telemetry_active();
+                        let exec_start_instant = telemetry_active.then(Instant::now);
                         let result = vm.execute_block_pipeline(
                             block,
                             tx,
@@ -2793,6 +3646,8 @@ impl Blockchain {
                             bal_parallel_exec_enabled,
                             warmed,
                         );
+                        let vm_exec_end_instant = telemetry_active.then(Instant::now);
+                        let vm_exec_bounds = exec_start_instant.zip(vm_exec_end_instant);
                         #[cfg(feature = "rayon")]
                         if let (Some(sampler), Some(scope)) = (bal_cold_sampler_ref, bal_exec_scope)
                         {
@@ -2861,7 +3716,12 @@ impl Blockchain {
                         }
 
                         let exec_end_instant = Instant::now();
-                        Ok((execution_result, produced_bal, exec_end_instant))
+                        Ok((
+                            execution_result,
+                            produced_bal,
+                            vm_exec_bounds,
+                            exec_end_instant,
+                        ))
                     }))
                     .unwrap_or_else(|payload| {
                         ethrex_vm::backends::levm::dispose_panic_payload(payload);
@@ -2876,22 +3736,20 @@ impl Blockchain {
                 #[cfg(feature = "rayon")]
                 trie_warm_done.store(true, Ordering::Release);
                 #[cfg(feature = "rayon")]
-                let warmer_duration = warm_handle
-                    .map(|handle| match handle.join() {
-                        Ok(duration) => duration,
-                        Err(payload) => {
-                            ethrex_vm::backends::levm::dispose_panic_payload(payload);
-                            if let Err(log_payload) =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    warn!("Warming thread panicked");
-                                }))
-                            {
-                                ethrex_vm::backends::levm::dispose_panic_payload(log_payload);
-                            }
-                            Duration::ZERO
+                let warmer_timing = warm_handle.and_then(|handle| match handle.join() {
+                    Ok(timing) => timing,
+                    Err(payload) => {
+                        ethrex_vm::backends::levm::dispose_panic_payload(payload);
+                        if let Err(log_payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                warn!("Warming thread panicked");
+                            }))
+                        {
+                            ethrex_vm::backends::levm::dispose_panic_payload(log_payload);
                         }
-                    })
-                    .unwrap_or(Duration::ZERO);
+                        None
+                    }
+                });
                 #[cfg(feature = "rayon")]
                 if let Some(warmed) = warmed {
                     warmed.finish_cold_classifier();
@@ -2899,8 +3757,8 @@ impl Blockchain {
                     sampler.finish();
                 }
                 #[cfg(not(feature = "rayon"))]
-                let warmer_duration = Duration::ZERO;
-                Ok((execution_result, merkleization_result, warmer_duration))
+                let warmer_timing = None;
+                Ok((execution_result, merkleization_result, warmer_timing))
             },
         )?;
         // Release all backing database, snapshot, and flat-state handles synchronously on this
@@ -2919,8 +3777,9 @@ impl Blockchain {
             flat_write_batches,
             merkle_start_instant,
             merkle_end_instant,
+            merkle_trie_wait_us,
         ) = merkleization_result?;
-        let (execution_result, produced_bal, exec_end_instant) = execution_result?;
+        let (execution_result, produced_bal, vm_exec_bounds, exec_end_instant) = execution_result?;
 
         // What the block changed, for the flat state cache once the block is stored.
         // `prior_storage_roots` came straight from the parent state trie during merkleization,
@@ -2946,8 +3805,6 @@ impl Blockchain {
         // possible source of accumulated updates.
         let accumulated_updates = streaming_witness;
 
-        let exec_merkle_end_instant = Instant::now();
-
         Ok((
             execution_result,
             account_updates_list,
@@ -2961,9 +3818,10 @@ impl Blockchain {
                 merkle_start_instant,
                 exec_end_instant,
                 merkle_end_instant,
-                exec_merkle_end_instant,
             ],
-            warmer_duration,
+            vm_exec_bounds,
+            warmer_timing,
+            merkle_trie_wait_us,
             flat_state_changes,
         ))
     }
@@ -4615,8 +5473,18 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<(), ChainError> {
-        let (_, _, result) =
-            self.add_block_pipeline_inner(block, bal, false, None, None, BodyCheck::Verify)?;
+        let (_, _, result, deferred_logs) = self.add_block_pipeline_inner(
+            block,
+            bal,
+            false,
+            None,
+            None,
+            BodyCheck::Verify,
+            PayloadTelemetry::default(),
+        )?;
+        if let Some(logs) = deferred_logs {
+            logs.emit();
+        }
         result
     }
 
@@ -4663,29 +5531,37 @@ impl Blockchain {
         body_check: BodyCheck,
     ) -> Result<Option<BlockAccessList>, ChainError> {
         let fallback_block = bal.as_ref().map(|_| block.clone());
-        let (produced_bal, _, result) = match self.add_block_pipeline_inner(
+        let (produced_bal, _, result, deferred_logs) = match self.add_block_pipeline_inner(
             block,
             bal,
             false,
             Some(commit_depth),
             None,
             body_check,
+            PayloadTelemetry::default(),
         ) {
             Ok(outcome) => outcome,
             Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
-                let (produced_bal, _, result) = self.add_block_pipeline_inner(
+                let (produced_bal, _, result, deferred_logs) = self.add_block_pipeline_inner(
                     fallback_block.expect("fallback block was checked above"),
                     None,
                     false,
                     Some(commit_depth),
                     None,
                     body_check,
+                    PayloadTelemetry::default(),
                 )?;
+                if let Some(logs) = deferred_logs {
+                    logs.emit();
+                }
                 result?;
                 return Ok(produced_bal);
             }
             Err(error) => return Err(error),
         };
+        if let Some(logs) = deferred_logs {
+            logs.emit();
+        }
         result?;
         Ok(produced_bal)
     }
@@ -4701,10 +5577,36 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        let (produced_bal, _, result) =
-            self.add_block_pipeline_inner(block, bal, false, None, None, BodyCheck::Verify)?;
+        let (produced_bal, _, result, deferred_logs) = self.add_block_pipeline_inner(
+            block,
+            bal,
+            false,
+            None,
+            None,
+            BodyCheck::Verify,
+            PayloadTelemetry::default(),
+        )?;
+        if let Some(logs) = deferred_logs {
+            logs.emit();
+        }
         result?;
         Ok(produced_bal)
+    }
+
+    /// Whether any block/payload telemetry consumer (Prometheus metrics or performance logs)
+    /// is enabled for this blockchain instance. Callers use this to skip extra clocks,
+    /// thread-local reads, and persist snapshots when neither consumer is active.
+    #[inline]
+    pub fn telemetry_active(&self) -> bool {
+        BLOCK_METRICS_ENABLED || self.options.perf_logs_enabled
+    }
+
+    /// Attempts a coherent bounded-retry lock-free snapshot of the storage persist worker's
+    /// live counters. Returns `None` if a completion update remained in progress across all
+    /// retry attempts.
+    #[inline]
+    pub fn try_persist_stats_snapshot(&self) -> Option<ethrex_storage::PersistStatsSnapshot> {
+        self.storage.persist_stats().try_snapshot()
     }
 
     /// Pipeline entry for `engine_newPayload`: the caller has already looked the
@@ -4729,21 +5631,65 @@ impl Blockchain {
         parent_header: Option<BlockHeader>,
         collect_witness: bool,
     ) -> Result<Option<ExecutionWitness>, ChainError> {
-        let (_, witness, result) = self.add_block_pipeline_inner(
+        let persist_start = self
+            .telemetry_active()
+            .then(|| self.try_persist_stats_snapshot())
+            .flatten();
+        let (result, deferred_logs) = self.add_block_pipeline_from_payload_with_telemetry(
+            block,
+            bal,
+            parent_header,
+            collect_witness,
+            PayloadTelemetry {
+                is_payload: true,
+                persist_start,
+                ..Default::default()
+            },
+        );
+        if let Some(logs) = deferred_logs {
+            logs.emit();
+        }
+        result
+    }
+
+    /// Same as [`Self::add_block_pipeline_from_payload`], carrying ingress/queue-wait timings
+    /// from the Engine API for zero-allocation per-block correlation telemetry, and returning
+    /// any deferred performance/correlation logs so the executor can emit them *after*
+    /// notifying the Auth-RPC caller.
+    pub fn add_block_pipeline_from_payload_with_telemetry(
+        &self,
+        block: Block,
+        bal: Option<Arc<BlockAccessList>>,
+        parent_header: Option<BlockHeader>,
+        collect_witness: bool,
+        mut telemetry: PayloadTelemetry,
+    ) -> (
+        Result<Option<ExecutionWitness>, ChainError>,
+        Option<DeferredBlockLogs>,
+    ) {
+        telemetry.is_payload = true;
+        let (_, witness, result, deferred_logs) = match self.add_block_pipeline_inner(
             block,
             bal,
             collect_witness,
             None,
             parent_header,
             BodyCheck::DerivedFromBody,
-        )?;
-        result?;
-        if !collect_witness {
-            return Ok(None);
+            telemetry,
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => return (Err(err), None),
+        };
+        if let Err(err) = result {
+            return (Err(err), deferred_logs);
         }
-        witness.map(Some).ok_or_else(|| {
+        if !collect_witness {
+            return (Ok(None), deferred_logs);
+        }
+        let witness_res = witness.map(Some).ok_or_else(|| {
             ChainError::Custom("Block executed with witness collection but produced none".into())
-        })
+        });
+        (witness_res, deferred_logs)
     }
 
     /// Same as [`add_block_pipeline`] but returns the execution witness produced
@@ -4753,8 +5699,18 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<ExecutionWitness, ChainError> {
-        let (_, witness, result) =
-            self.add_block_pipeline_inner(block, bal, true, None, None, BodyCheck::Verify)?;
+        let (_, witness, result, deferred_logs) = self.add_block_pipeline_inner(
+            block,
+            bal,
+            true,
+            None,
+            None,
+            BodyCheck::Verify,
+            PayloadTelemetry::default(),
+        )?;
+        if let Some(logs) = deferred_logs {
+            logs.emit();
+        }
         result?;
         witness.ok_or_else(|| {
             ChainError::WitnessGeneration(
@@ -4771,6 +5727,7 @@ impl Blockchain {
     ///   even when storage fails, so callers like `add_block_pipeline_bal` can
     ///   retrieve it. Note: if *execution* itself fails (outer `Result`), the
     ///   BAL is not available.
+    #[allow(clippy::too_many_arguments)]
     fn add_block_pipeline_inner(
         &self,
         block: Block,
@@ -4779,7 +5736,30 @@ impl Blockchain {
         commit_depth: Option<usize>,
         parent_header: Option<BlockHeader>,
         body_check: BodyCheck,
+        payload_telemetry: PayloadTelemetry,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
+        // Capture setup clock, thread-local trie-wait baseline, and persist backlog before
+        // touching parent state or executing — only when Prometheus metrics or performance
+        // logs are enabled so disabled builds incur zero extra clock/atomic/TLS reads.
+        let telemetry_active = self.telemetry_active();
+        let setup_start =
+            telemetry_active.then(|| payload_telemetry.dequeued_at.unwrap_or_else(Instant::now));
+        let import_trie_wait_before_us = self
+            .options
+            .perf_logs_enabled
+            .then(ethrex_storage::thread_trie_root_wait_us);
+        // For `engine_newPayload`, preserve the dequeue-time sample as-is (omitting backlog
+        // rather than re-sampling later if the bounded seqlock retry returned `None`).
+        let persist_start = if telemetry_active {
+            if payload_telemetry.is_payload {
+                payload_telemetry.persist_start
+            } else {
+                self.storage.persist_stats().try_snapshot()
+            }
+        } else {
+            None
+        };
+
         // Validate if it can be the new head and find the parent. The engine path has
         // already read the parent while deciding whether the block is executable, so
         // it hands it over rather than having it read again here; anything it passes
@@ -4799,6 +5779,8 @@ impl Blockchain {
         // Decided before execution because `parent_header` is moved below; the banner
         // itself is only logged once the block is stored.
         let parent_state_root = parent_header.state_root;
+        let parent_gas_used = parent_header.gas_used;
+        let parent_hash = parent_header.hash();
         let is_first_amsterdam_block = matches!(self.options.r#type, BlockchainType::L1)
             && !glamsterdam::shown()
             && glamsterdam::is_first_amsterdam_block(
@@ -4870,7 +5852,9 @@ impl Blockchain {
             produced_bal,
             merkle_queue_length,
             instants,
-            warmer_duration,
+            vm_exec_bounds,
+            warmer_timing,
+            merkle_trie_wait_us,
             flat_state_changes,
         ) = {
             self.execute_block_pipeline(
@@ -4973,33 +5957,155 @@ impl Blockchain {
             self.flat_state.enqueue_internal(changes);
         }
 
-        let stored = Instant::now();
-
-        let instants = std::array::from_fn(move |i| {
-            if i < instants.len() {
-                instants[i]
+        let perf_logs = if let Some(setup_start) = setup_start {
+            let stored = Instant::now();
+            let (exec_start_instant, vm_exec_end_instant) =
+                vm_exec_bounds.unwrap_or((instants[2], instants[4]));
+            let instants = [
+                instants[0],
+                instants[1],
+                instants[2],
+                exec_start_instant,
+                vm_exec_end_instant,
+                instants[3],
+                instants[4],
+                instants[5],
+                stored,
+            ];
+            let timings =
+                PipelineTimings::from_instants(gas_used, setup_start, warmer_timing, instants);
+            let source = if payload_telemetry.is_payload {
+                ethrex_metrics::ImportSource::NewPayload
             } else {
-                stored
+                ethrex_metrics::ImportSource::Pipeline
+            };
+
+            // Observe completed-import gauges and histograms only when storage succeeded so
+            // `block_phase_ms` and `block_total_by_gas_tier_ms` count the exact same
+            // population (and retries never double-count). `persist_backlog_at_block_start`
+            // is omitted when the bounded seqlock snapshot returned `None`.
+            if result.is_ok() {
+                metrics!(
+                    METRICS_BLOCKS.set_block_number(block_number);
+                    METRICS_BLOCKS.set_latest_gas_used(gas_used as f64);
+                    METRICS_BLOCKS.set_latest_block_gas_limit(gas_limit as f64);
+                    METRICS_BLOCKS.set_latest_gigagas(timings.throughput);
+                    METRICS_BLOCKS.set_transaction_count(transactions_count as i64);
+                    METRICS_BLOCKS.set_validate_ms(timings.validate_ms);
+                    METRICS_BLOCKS.set_execution_ms(timings.exec_ms);
+                    METRICS_BLOCKS.set_merkle_concurrent_ms(timings.merkle_concurrent_ms);
+                    METRICS_BLOCKS.set_merkle_drain_ms(timings.merkle_drain_ms);
+                    METRICS_BLOCKS.set_merkle_ms(timings.merkle_total_ms);
+                    METRICS_BLOCKS.observe_block_phases(
+                        source,
+                        timings.setup_ms,
+                        timings.validate_ms,
+                        timings.exec_ms,
+                        timings.merkle_drain_ms,
+                        timings.store_ms,
+                        timings.total_ms,
+                    );
+                    METRICS_BLOCKS.observe_block_total_by_gas_tier_ms(
+                        source,
+                        gas_used,
+                        timings.total_ms,
+                    );
+                    if let Some(snap) = persist_start {
+                        METRICS_BLOCKS.observe_persist_backlog_at_block_start(
+                            source,
+                            snap.backlog,
+                        );
+                    }
+                    METRICS_BLOCKS.set_merkle_overlap_pct(timings.overlap_pct);
+                    METRICS_BLOCKS.set_store_ms(timings.store_ms);
+                    METRICS_BLOCKS.set_warmer_ms(timings.warmer_ms);
+                    METRICS_BLOCKS.set_warmer_early_ms(timings.warmer_early_ms);
+                );
             }
-        });
 
-        if self.options.perf_logs_enabled {
-            Self::print_add_block_pipeline_logs(
-                gas_used,
-                gas_limit,
-                block_number,
-                block_hash,
-                transactions_count,
-                merkle_queue_length,
-                warmer_duration,
-                instants,
-            );
-        }
+            if self.options.perf_logs_enabled {
+                let correlation = if result.is_ok() {
+                    let import_trie_wait_us = ethrex_storage::thread_trie_root_wait_us()
+                        .saturating_sub(import_trie_wait_before_us.unwrap_or(0))
+                        .saturating_add(merkle_trie_wait_us);
+                    let trie_root_wait_ms = (import_trie_wait_us as f64 / 1000.0)
+                        + (payload_telemetry.pre_enqueue_trie_wait.as_secs_f64() * 1000.0);
+                    let queue_wait_ms = payload_telemetry
+                        .queue_wait
+                        .map(|d| d.as_secs_f64() * 1000.0);
+                    let persist_backlog = persist_start.map(|s| s.backlog);
+                    correlation_sample_reason(
+                        block_number,
+                        gas_used,
+                        timings.total_ms,
+                        queue_wait_ms,
+                        persist_backlog,
+                        trie_root_wait_ms,
+                    )
+                    .map(|sample_reason| {
+                        let pre_enqueue_ms = payload_telemetry
+                            .pre_enqueue
+                            .map(|d| d.as_secs_f64() * 1000.0);
+                        let persist_last_ms = persist_start
+                            .filter(|s| s.completed_blocks > 0)
+                            .map(|s| s.last_block_persist.as_secs_f64() * 1000.0);
+                        let persist_queue_wait_ms = persist_start
+                            .filter(|s| s.completed_blocks > 0)
+                            .map(|s| s.last_block_queue_wait.as_secs_f64() * 1000.0);
+                        let restart_age_s = ethrex_metrics::restart_age_secs_at(
+                            payload_telemetry.ingress_at.unwrap_or(setup_start),
+                        );
+                        BlockCorrelationRecord {
+                            sample_reason,
+                            source,
+                            block_number,
+                            block_hash,
+                            parent_hash,
+                            gas_used,
+                            parent_gas_used,
+                            restart_age_s,
+                            pre_enqueue_ms,
+                            queue_wait_ms,
+                            persist_backlog,
+                            persist_last_ms,
+                            persist_queue_wait_ms,
+                            trie_root_wait_ms,
+                            setup_ms: timings.setup_ms,
+                            validate_ms: timings.validate_ms,
+                            exec_ms: timings.exec_ms,
+                            merkle_concurrent_ms: timings.merkle_concurrent_ms,
+                            merkle_drain_ms: timings.merkle_drain_ms,
+                            store_ms: timings.store_ms,
+                            total_ms: timings.total_ms,
+                        }
+                    })
+                } else {
+                    None
+                };
+                Some(DeferredPerfLogs {
+                    gas_used,
+                    gas_limit,
+                    block_number,
+                    block_hash,
+                    transactions_count,
+                    merkle_queue_length,
+                    timings,
+                    correlation,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        // After the block's own performance log, so the banner follows the block it marks.
-        if is_first_amsterdam_block && result.is_ok() {
-            glamsterdam::log_once(block_number, block_hash);
-        }
+        let first_amsterdam_block =
+            (is_first_amsterdam_block && result.is_ok()).then_some((block_number, block_hash));
+        let deferred_logs =
+            (perf_logs.is_some() || first_amsterdam_block.is_some()).then_some(DeferredBlockLogs {
+                perf_logs,
+                first_amsterdam_block,
+            });
 
         metrics!(if let Some(bal_ref) = effective_bal {
             let account_count = bal_ref.accounts().len() as u64;
@@ -5012,7 +6118,7 @@ impl Blockchain {
             METRICS_BAL.slot_count.set(slot_count as i64);
         });
 
-        Ok((produced_bal, witness, result))
+        Ok((produced_bal, witness, result, deferred_logs))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5026,7 +6132,7 @@ impl Blockchain {
         merkleized: Instant,
         stored: Instant,
     ) {
-        let interval = stored.duration_since(since).as_millis() as f64;
+        let interval = stored.duration_since(since).as_secs_f64() * 1000.0;
         if interval != 0f64 {
             let as_gigas = gas_used as f64 / 10_f64.powf(9_f64);
             let throughput = as_gigas / interval * 1000_f64;
@@ -5053,7 +6159,7 @@ impl Blockchain {
             );
 
             fn percentage(init: Instant, end: Instant, total: f64) -> f64 {
-                (end.duration_since(init).as_millis() as f64 / total * 100.0).round()
+                (end.duration_since(init).as_secs_f64() * 1000.0 / total * 100.0).round()
             }
             let extra_log = if as_gigas > 0.0 {
                 format!(
@@ -5077,76 +6183,33 @@ impl Blockchain {
         block_hash: H256,
         transactions_count: usize,
         merkle_queue_length: usize,
-        warmer_duration: Duration,
-        [
-            start_instant,
-            block_validated_instant,
-            exec_merkle_start,
-            merkle_start_instant,
-            exec_end_instant,
-            merkle_end_instant,
-            exec_merkle_end_instant,
-            stored_instant,
-        ]: [Instant; 8],
+        timings: PipelineTimings,
     ) {
-        let total_ms = stored_instant.duration_since(start_instant).as_secs_f64() * 1000.0;
-        if total_ms == 0.0 {
+        if timings.total_ms == 0.0 {
             return;
         }
 
         let as_mgas = gas_used as f64 / 1e6;
-        let throughput = (gas_used as f64 / 1e9) / (total_ms / 1000.0);
-
-        // Calculate phase durations in ms
-        let validate_ms = block_validated_instant
-            .duration_since(start_instant)
-            .as_secs_f64()
-            * 1000.0;
-        let exec_ms = exec_end_instant
-            .duration_since(exec_merkle_start)
-            .as_secs_f64()
-            * 1000.0;
-        let store_ms = stored_instant
-            .duration_since(exec_merkle_end_instant)
-            .as_secs_f64()
-            * 1000.0;
-        let warmer_ms = warmer_duration.as_secs_f64() * 1000.0;
-
-        // Calculate merkle breakdown
-        // merkle_end_instant marks when merkle thread finished (may be before or after exec)
-        // exec_merkle_end_instant marks when both exec and merkle are done
-        let _merkle_total_ms = exec_merkle_end_instant
-            .duration_since(exec_merkle_start)
-            .as_secs_f64()
-            * 1000.0;
-
-        // Concurrent merkle time: the portion of merkle that ran while exec was running
-        let merkle_concurrent_ms = (merkle_end_instant
-            .duration_since(exec_merkle_start)
-            .as_secs_f64()
-            * 1000.0)
-            .min(exec_ms);
-
-        // Drain time: time spent finishing merkle after exec completed
-        let merkle_drain_ms = exec_merkle_end_instant
-            .saturating_duration_since(exec_end_instant)
-            .as_secs_f64()
-            * 1000.0;
-
-        // Overlap percentage: how much of merkle work was done concurrently
-        let actual_merkle_ms = merkle_concurrent_ms + merkle_drain_ms;
-        let overlap_pct = if actual_merkle_ms > 0.0 {
-            (merkle_concurrent_ms / actual_merkle_ms) * 100.0
-        } else {
-            0.0
-        };
-
-        // Calculate warmer effectiveness (positive = finished early)
-        let warmer_early_ms = exec_ms - warmer_ms;
+        let PipelineTimings {
+            setup_ms,
+            validate_ms,
+            exec_ms,
+            merkle_concurrent_ms,
+            merkle_drain_ms,
+            overlap_pct,
+            store_ms,
+            warmer_ms,
+            warmer_early_ms,
+            merkle_start_delay_ms,
+            total_ms,
+            throughput,
+            ..
+        } = timings;
 
         // Determine bottleneck (effective time for each phase)
         // For merkle, only count the drain time (concurrent time overlaps with exec)
         let phases = [
+            ("setup", setup_ms),
             ("validate", validate_ms),
             ("exec", exec_ms),
             ("merkle", merkle_drain_ms),
@@ -5160,6 +6223,11 @@ impl Blockchain {
 
         // Helper for percentage
         let pct = |ms: f64| (ms / total_ms * 100.0).round() as u64;
+        let gas_pct = if gas_limit > 0 {
+            (gas_used as f64 / gas_limit as f64 * 100.0).round() as u64
+        } else {
+            0
+        };
 
         let bottleneck_marker = |name: &str| {
             if name == bottleneck {
@@ -5175,20 +6243,15 @@ impl Blockchain {
             "after exec"
         };
 
-        let merkle_start_delay_ms = merkle_start_instant
-            .duration_since(exec_merkle_start)
-            .as_secs_f64()
-            * 1000.0;
-
         info!(
             "[METRIC] BLOCK {} {:#x} | {:.3} Ggas/s | {:.2} ms | {} txs | {:.0} Mgas ({}%)",
-            block_number,
-            block_hash,
-            throughput,
-            total_ms,
-            transactions_count,
-            as_mgas,
-            (gas_used as f64 / gas_limit as f64 * 100.0).round() as u64
+            block_number, block_hash, throughput, total_ms, transactions_count, as_mgas, gas_pct
+        );
+        info!(
+            "  |- setup:    {:>7.2} ms  ({:>2}%){}",
+            setup_ms,
+            pct(setup_ms),
+            bottleneck_marker("setup")
         );
         info!(
             "  |- validate: {:>7.2} ms  ({:>2}%){}",
@@ -5224,24 +6287,6 @@ impl Blockchain {
             warmer_ms,
             warmer_early_ms.abs(),
             warmer_relation,
-        );
-
-        // Set prometheus metrics
-        metrics!(
-            METRICS_BLOCKS.set_block_number(block_number);
-            METRICS_BLOCKS.set_latest_gas_used(gas_used as f64);
-            METRICS_BLOCKS.set_latest_block_gas_limit(gas_limit as f64);
-            METRICS_BLOCKS.set_latest_gigagas(throughput);
-            METRICS_BLOCKS.set_transaction_count(transactions_count as i64);
-            METRICS_BLOCKS.set_validate_ms(validate_ms);
-            METRICS_BLOCKS.set_execution_ms(exec_ms);
-            METRICS_BLOCKS.set_merkle_concurrent_ms(merkle_concurrent_ms);
-            METRICS_BLOCKS.set_merkle_drain_ms(merkle_drain_ms);
-            METRICS_BLOCKS.set_merkle_ms(_merkle_total_ms);
-            METRICS_BLOCKS.set_merkle_overlap_pct(overlap_pct);
-            METRICS_BLOCKS.set_store_ms(store_ms);
-            METRICS_BLOCKS.set_warmer_ms(warmer_ms);
-            METRICS_BLOCKS.set_warmer_early_ms(warmer_early_ms);
         );
     }
 
@@ -11903,5 +12948,926 @@ mod fcu_pool_maintenance_tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn correlation_sampling_prioritizes_tails_backlog_queue_heavy_and_periodic() {
+        assert_eq!(
+            correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), Some(0), 0.0),
+            None
+        );
+        assert_eq!(
+            correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), None, 0.0),
+            None
+        );
+        assert_eq!(
+            correlation_sample_reason(16, 10_000_000, 12.0, Some(0.2), Some(0), 0.0),
+            Some("periodic")
+        );
+        assert_eq!(
+            correlation_sample_reason(1, 35_000_000, 12.0, Some(0.2), Some(0), 0.0),
+            Some("heavy_gas")
+        );
+        assert_eq!(
+            correlation_sample_reason(1, 10_000_000, 12.0, Some(5.0), Some(0), 0.0),
+            Some("queue_wait")
+        );
+        assert_eq!(
+            correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), Some(1), 0.0),
+            Some("persist_backlog")
+        );
+        assert_eq!(
+            correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), None, 0.5),
+            Some("persist_backlog")
+        );
+        assert_eq!(
+            correlation_sample_reason(1, 40_000_000, 50.0, Some(10.0), Some(2), 1.0),
+            Some("tail")
+        );
+    }
+
+    #[test]
+    fn pipeline_timings_partitions_total_ms_and_uses_worker_start_and_end_timestamps() {
+        let base = Instant::now();
+        let setup_start = base;
+        let start = base + Duration::from_millis(10);
+        let validated = start + Duration::from_millis(2);
+        let exec_merkle_start = validated;
+        // 4ms of pre-start BAL prefetch / thread spawn before the merkle worker starts,
+        // and VM execution starts at +4ms too.
+        let exec_start = exec_merkle_start + Duration::from_millis(4);
+        let merkle_start = exec_merkle_start + Duration::from_millis(4);
+        // VM returns at +18ms; post-VM receipt/BAL checks finish at +20ms.
+        let vm_exec_end = exec_merkle_start + Duration::from_millis(18);
+        let exec_end = exec_merkle_start + Duration::from_millis(20);
+        // Merkle finishes 5ms after exec (14ms pure VM overlap, 21ms actual merkle).
+        let merkle_end = exec_end + Duration::from_millis(5);
+        // Warmer started 10ms after exec_merkle_start and ran 13ms -> finished 3ms LATE.
+        let warmer_end = exec_end + Duration::from_millis(3);
+        let stored = merkle_end + Duration::from_millis(7);
+
+        let t = PipelineTimings::from_instants(
+            30_000_000,
+            setup_start,
+            Some((Duration::from_millis(13), warmer_end)),
+            [
+                start,
+                validated,
+                exec_merkle_start,
+                exec_start,
+                vm_exec_end,
+                merkle_start,
+                exec_end,
+                merkle_end,
+                stored,
+            ],
+        );
+        assert!((t.setup_ms - 10.0).abs() < 0.01);
+        assert!((t.validate_ms - 2.0).abs() < 0.01);
+        assert!((t.exec_ms - 20.0).abs() < 0.01);
+        assert!((t.merkle_start_delay_ms - 4.0).abs() < 0.01);
+        assert!((t.merkle_concurrent_ms - 14.0).abs() < 0.01);
+        assert!((t.merkle_drain_ms - 5.0).abs() < 0.01);
+        assert!((t.store_ms - 7.0).abs() < 0.01);
+        assert!((t.warmer_ms - 13.0).abs() < 0.01);
+        // Warmer finished 3ms AFTER exec_end even though warmer_ms (13) < exec_ms (20).
+        assert!((t.warmer_early_ms - (-3.0)).abs() < 0.01);
+        // setup (10) + validate (2) + exec (20) + drain (5) + store (7) == 44 ms
+        assert!((t.total_ms - 44.0).abs() < 0.01);
+
+        // When merkle finishes *before* VM returns, merkle_drain_ms must be 0, overlap is
+        // 100%, post-exec cleanup/store goes to store_ms, and an early warmer reports +ms.
+        let early_merkle_end = exec_merkle_start + Duration::from_millis(15);
+        let early_warmer_end = exec_end - Duration::from_millis(4);
+        let stored_after_exec = exec_end + Duration::from_millis(6);
+        let t2 = PipelineTimings::from_instants(
+            30_000_000,
+            setup_start,
+            Some((Duration::from_millis(12), early_warmer_end)),
+            [
+                start,
+                validated,
+                exec_merkle_start,
+                exec_start,
+                vm_exec_end,
+                merkle_start,
+                exec_end,
+                early_merkle_end,
+                stored_after_exec,
+            ],
+        );
+        assert!((t2.merkle_concurrent_ms - 11.0).abs() < 0.01);
+        assert!((t2.merkle_drain_ms - 0.0).abs() < 0.01);
+        assert!((t2.overlap_pct - 100.0).abs() < 0.01);
+        assert!((t2.store_ms - 6.0).abs() < 0.01);
+        assert!((t2.warmer_early_ms - 4.0).abs() < 0.01);
+        assert!((t2.total_ms - 38.0).abs() < 0.01);
+        assert!(
+            ((t2.setup_ms + t2.validate_ms + t2.exec_ms + t2.merkle_drain_ms + t2.store_ms)
+                - t2.total_ms)
+                .abs()
+                < 0.01
+        );
+
+        // If the merkleizer runs and finishes *before* VM execution starts, overlap must be 0%.
+        let pre_vm_merkle_start = exec_merkle_start + Duration::from_millis(1);
+        let pre_vm_merkle_end = exec_merkle_start + Duration::from_millis(3);
+        let delayed_exec_start = exec_merkle_start + Duration::from_millis(5);
+        let t3 = PipelineTimings::from_instants(
+            30_000_000,
+            setup_start,
+            None,
+            [
+                start,
+                validated,
+                exec_merkle_start,
+                delayed_exec_start,
+                vm_exec_end,
+                pre_vm_merkle_start,
+                exec_end,
+                pre_vm_merkle_end,
+                stored_after_exec,
+            ],
+        );
+        assert!((t3.merkle_concurrent_ms - 0.0).abs() < 0.01);
+        assert!((t3.overlap_pct - 0.0).abs() < 0.01);
+
+        // If the merkleizer runs strictly *after* VM execution returns (during post-VM
+        // gas/receipt/BAL checks before `exec_end`), VM overlap must also be 0%.
+        let post_vm_merkle_start = vm_exec_end + Duration::from_millis(1);
+        let post_vm_merkle_end = exec_end;
+        let t4 = PipelineTimings::from_instants(
+            30_000_000,
+            setup_start,
+            None,
+            [
+                start,
+                validated,
+                exec_merkle_start,
+                exec_start,
+                vm_exec_end,
+                post_vm_merkle_start,
+                exec_end,
+                post_vm_merkle_end,
+                stored_after_exec,
+            ],
+        );
+        assert!((t4.merkle_concurrent_ms - 0.0).abs() < 0.01);
+        assert!((t4.overlap_pct - 0.0).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn telemetry_active_and_store_persist_telemetry_gate_consistently() {
+        let store_off = Store::new("", EngineType::InMemory).unwrap();
+        let bc_off = Blockchain::new(
+            store_off.clone(),
+            BlockchainOptions {
+                perf_logs_enabled: false,
+                mempool_prewarm_enabled: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(bc_off.telemetry_active(), BLOCK_METRICS_ENABLED);
+        assert_eq!(
+            store_off.persist_stats().is_telemetry_enabled(),
+            BLOCK_METRICS_ENABLED
+        );
+
+        // When telemetry is disabled (no `metrics` feature and `perf_logs_enabled = false`),
+        // a real block import through `add_block_pipeline` must leave persist stats at zero.
+        #[cfg(not(feature = "metrics"))]
+        {
+            use crate::payload::{BuildPayloadArgs, create_payload};
+            use ethrex_common::types::{DEFAULT_BUILDER_GAS_CEIL, Genesis};
+
+            let genesis_path = std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/genesis/execution-api.json"
+            ));
+            let genesis = Genesis::try_from(genesis_path).expect("load genesis");
+            let mut real_store = Store::new("disabled-import", EngineType::InMemory).unwrap();
+            real_store.add_initial_state(genesis).await.unwrap();
+            let real_bc = Blockchain::new(
+                real_store.clone(),
+                BlockchainOptions {
+                    perf_logs_enabled: false,
+                    mempool_prewarm_enabled: false,
+                    ..Default::default()
+                },
+            );
+            assert!(!real_bc.telemetry_active());
+            assert!(!real_store.persist_stats().is_telemetry_enabled());
+            let genesis_header = real_store.get_block_header(0).unwrap().unwrap();
+            let template = create_payload(
+                &BuildPayloadArgs {
+                    parent: genesis_header.hash(),
+                    timestamp: genesis_header.timestamp + 12,
+                    fee_recipient: Default::default(),
+                    random: H256::zero(),
+                    withdrawals: Some(Vec::new()),
+                    beacon_root: Some(H256::zero()),
+                    slot_number: None,
+                    version: 1,
+                    elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                    gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+                },
+                &real_store,
+                bytes::Bytes::new(),
+            )
+            .unwrap();
+            let built = real_bc.build_payload(template).unwrap();
+            real_bc.add_block_pipeline(built.payload, None).unwrap();
+            real_store.wait_for_persistence_idle().await.unwrap();
+            let snap = real_store.persist_stats().try_snapshot().unwrap();
+            assert_eq!(snap.backlog, 0);
+            assert_eq!(snap.completed_blocks, 0);
+            assert_eq!(snap.last_block_persist, Duration::ZERO);
+            assert_eq!(snap.last_block_queue_wait, Duration::ZERO);
+        }
+
+        let store_on = Store::new("", EngineType::InMemory).unwrap();
+        let bc_on = Blockchain::new(
+            store_on.clone(),
+            BlockchainOptions {
+                perf_logs_enabled: true,
+                mempool_prewarm_enabled: false,
+                ..Default::default()
+            },
+        );
+        assert!(bc_on.telemetry_active());
+        assert!(store_on.persist_stats().is_telemetry_enabled());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_log_worker_drops_on_busy_or_full_preserves_banner_and_drains_deterministically()
+     {
+        let base = Instant::now();
+        let timings = PipelineTimings::from_instants(0, base, None, [base; 9]);
+        let make_perf = |block_number| DeferredPerfLogs {
+            gas_used: 21_000,
+            gas_limit: 30_000_000,
+            block_number,
+            block_hash: H256::repeat_byte(block_number as u8),
+            transactions_count: 1,
+            merkle_queue_length: 0,
+            timings,
+            correlation: None,
+        };
+        async fn wait_started(queue: &DeferredLogQueue) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !queue.started.load(Ordering::Acquire) {
+                let notified = queue.idle_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if queue.started.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::timeout_at(deadline, notified)
+                    .await
+                    .expect("worker did not finish startup within 5s");
+            }
+        }
+
+        // 1. Fork/reorg sequence ordering + full/busy drops: queue block 101 *before*
+        // Amsterdam activation block 100 (lower height on another fork). Because ordering uses
+        // monotonic enqueue sequence rather than block height, the banner MUST NOT jump ahead
+        // of block 101 or block 100's own performance log.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let events = Arc::new(Mutex::new(Vec::<(&'static str, u64)>::new()));
+        let emitted_banners = Arc::new(Mutex::new(Vec::<(u64, H256)>::new()));
+        let dropped_reports = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let gate_bg = Arc::clone(&gate);
+        let entered_bg = Arc::clone(&first_entered);
+        let events_perf_bg = Arc::clone(&events);
+        let events_banner_bg = Arc::clone(&events);
+        let banners_bg = Arc::clone(&emitted_banners);
+        let dropped_bg = Arc::clone(&dropped_reports);
+
+        let worker = DeferredLogWorker::spawn_with_emitters(
+            2,
+            Duration::from_secs(2),
+            move |perf| {
+                events_perf_bg
+                    .lock()
+                    .unwrap()
+                    .push(("perf", perf.block_number));
+                if perf.block_number == 1 {
+                    {
+                        let mut entered = entered_bg.0.lock().unwrap();
+                        *entered = true;
+                        entered_bg.1.notify_all();
+                    }
+                    let mut open = gate_bg.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*open {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(!remaining.is_zero(), "test gate timed out");
+                        open = gate_bg.1.wait_timeout(open, remaining).unwrap().0;
+                    }
+                }
+            },
+            move |n, h| {
+                events_banner_bg.lock().unwrap().push(("banner", n));
+                banners_bg.lock().unwrap().push((n, h));
+            },
+            move |count| {
+                dropped_bg.lock().unwrap().push(count);
+            },
+            None,
+            None,
+        )
+        .expect("spawn deferred log worker");
+        let drain_handle = worker.drain_handle();
+        wait_started(&worker.queue).await;
+
+        assert!(worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(1)),
+            first_amsterdam_block: None,
+        }));
+        {
+            let mut entered = first_entered.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "worker did not start block 1 within 5s"
+                );
+                entered = first_entered.1.wait_timeout(entered, remaining).unwrap().0;
+            }
+        }
+
+        let banner_hash_100 = H256::repeat_byte(0xAA);
+        assert!(worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(101)),
+            first_amsterdam_block: None,
+        }));
+        assert!(worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(100)),
+            first_amsterdam_block: Some((100, banner_hash_100)),
+        }));
+        assert!(!worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(102)),
+            first_amsterdam_block: None,
+        }));
+        assert_eq!(worker.queue.dropped.load(Ordering::Relaxed), 1);
+
+        {
+            let _held = worker.queue.inner.lock().unwrap();
+            assert!(!worker.try_enqueue(DeferredBlockLogs {
+                perf_logs: Some(make_perf(103)),
+                first_amsterdam_block: None,
+            }));
+        }
+        assert_eq!(worker.queue.dropped.load(Ordering::Relaxed), 2);
+
+        {
+            let mut open = gate.0.lock().unwrap();
+            *open = true;
+            gate.1.notify_all();
+        }
+        assert!(drain_handle.drain_bounded(Duration::from_secs(5)).await);
+        // A final busy-lock drop when the worker is already idle (with no later record or
+        // banner) MUST still wake the worker and report the drop before drain completes.
+        {
+            let _held = worker.queue.inner.lock().unwrap();
+            assert!(!worker.try_enqueue(DeferredBlockLogs {
+                perf_logs: Some(make_perf(104)),
+                first_amsterdam_block: None,
+            }));
+        }
+        assert!(drain_handle.drain_bounded(Duration::from_secs(5)).await);
+        drop(worker);
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![("perf", 1), ("perf", 101), ("perf", 100), ("banner", 100)]
+        );
+        assert_eq!(
+            *emitted_banners.lock().unwrap(),
+            vec![(100, banner_hash_100)]
+        );
+        assert_eq!(dropped_reports.lock().unwrap().iter().sum::<u64>(), 3);
+
+        // 2. Full-ring banner survival with lower fork height: block 201 is queued, block 200
+        // (carrying the Amsterdam banner) is dropped by the full ring, yet its banner is
+        // emitted *after* block 201 (by enqueue sequence, not height).
+        let gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let events2 = Arc::new(Mutex::new(Vec::<(&'static str, u64)>::new()));
+        let g2_bg = Arc::clone(&gate2);
+        let e2_bg = Arc::clone(&entered2);
+        let ev2_perf = Arc::clone(&events2);
+        let ev2_banner = Arc::clone(&events2);
+        let worker2 = DeferredLogWorker::spawn_with_emitters(
+            1,
+            Duration::from_secs(2),
+            move |perf| {
+                ev2_perf.lock().unwrap().push(("perf", perf.block_number));
+                if perf.block_number == 202 {
+                    {
+                        let mut entered = e2_bg.0.lock().unwrap();
+                        *entered = true;
+                        e2_bg.1.notify_all();
+                    }
+                    let mut open = g2_bg.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*open {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(!remaining.is_zero(), "test gate 2 timed out");
+                        open = g2_bg.1.wait_timeout(open, remaining).unwrap().0;
+                    }
+                }
+            },
+            move |n, _| {
+                ev2_banner.lock().unwrap().push(("banner", n));
+            },
+            |_| {},
+            None,
+            None,
+        )
+        .expect("spawn deferred log worker 2");
+        let drain2 = worker2.drain_handle();
+        wait_started(&worker2.queue).await;
+        assert!(worker2.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(202)),
+            first_amsterdam_block: None,
+        }));
+        {
+            let mut entered = entered2.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "worker 2 did not start block 202");
+                entered = entered2.1.wait_timeout(entered, remaining).unwrap().0;
+            }
+        }
+        assert!(worker2.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(201)),
+            first_amsterdam_block: None,
+        }));
+        let banner_hash_200 = H256::repeat_byte(0xCC);
+        assert!(!worker2.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(200)),
+            first_amsterdam_block: Some((200, banner_hash_200)),
+        }));
+        assert_eq!(worker2.queue.dropped.load(Ordering::Relaxed), 1);
+        {
+            let mut open = gate2.0.lock().unwrap();
+            *open = true;
+            gate2.1.notify_all();
+        }
+        assert!(drain2.drain_bounded(Duration::from_secs(5)).await);
+        drop(worker2);
+        assert_eq!(
+            *events2.lock().unwrap(),
+            vec![("perf", 202), ("perf", 201), ("banner", 200)]
+        );
+
+        // 3. Interleaving test: pause the worker *after* dropping `inner` and *before* calling
+        // `std::thread::park()`, latch a banner during that window, then release the worker.
+        // Wait directly on `delivered_rx` *before* calling `drain_bounded` so a broken enqueue
+        // wakeup fails this test immediately instead of being masked by drain.
+        let before_park_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let before_park_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let (delivered_tx, delivered_rx) = std::sync::mpsc::sync_channel::<(u64, H256)>(1);
+
+        let bp_entered = Arc::clone(&before_park_entered);
+        let bp_release = Arc::clone(&before_park_release);
+        let bp_fired = Arc::clone(&hook_fired);
+
+        let race_worker = DeferredLogWorker::spawn_with_emitters(
+            2,
+            Duration::from_secs(2),
+            |_| {},
+            move |n, h| {
+                let _ = delivered_tx.send((n, h));
+            },
+            |_| {},
+            Some(Box::new(move || {
+                if !bp_fired.swap(true, Ordering::AcqRel) {
+                    {
+                        let mut entered = bp_entered.0.lock().unwrap();
+                        *entered = true;
+                        bp_entered.1.notify_all();
+                    }
+                    let mut release = bp_release.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*release {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(!remaining.is_zero(), "before_park release timed out");
+                        release = bp_release.1.wait_timeout(release, remaining).unwrap().0;
+                    }
+                }
+            })),
+            None,
+        )
+        .expect("spawn pre-park race worker");
+        let race_drain = race_worker.drain_handle();
+        {
+            let mut entered = before_park_entered.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "worker did not reach before_park hook"
+                );
+                entered = before_park_entered
+                    .1
+                    .wait_timeout(entered, remaining)
+                    .unwrap()
+                    .0;
+            }
+        }
+        let race_hash = H256::repeat_byte(0xBB);
+        assert!(race_worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: None,
+            first_amsterdam_block: Some((7, race_hash)),
+        }));
+        {
+            let mut release = before_park_release.0.lock().unwrap();
+            *release = true;
+            before_park_release.1.notify_all();
+        }
+        assert_eq!(
+            delivered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("enqueue unpark must wake worker before drain is called"),
+            (7, race_hash)
+        );
+        assert!(race_drain.drain_bounded(Duration::from_secs(5)).await);
+        drop(race_worker);
+
+        // 4. Stalled sink + held queue mutex: `drain_bounded` MUST return `false` by its
+        // deadline even while `inner` is held, and `Drop` MUST detach promptly instead of
+        // hanging `block_executor`.
+        let stall_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let stall_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let sg_bg = Arc::clone(&stall_gate);
+        let se_bg = Arc::clone(&stall_entered);
+        let stalled_worker = DeferredLogWorker::spawn_with_emitters(
+            2,
+            Duration::from_millis(50),
+            move |_| {
+                {
+                    let mut entered = se_bg.0.lock().unwrap();
+                    *entered = true;
+                    se_bg.1.notify_all();
+                }
+                let mut open = sg_bg.0.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*open {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    open = sg_bg.1.wait_timeout(open, remaining).unwrap().0;
+                }
+            },
+            |_, _| {},
+            |_| {},
+            None,
+            None,
+        )
+        .expect("spawn stalled worker");
+        let stalled_drain = stalled_worker.drain_handle();
+        wait_started(&stalled_worker.queue).await;
+        assert!(stalled_worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(99)),
+            first_amsterdam_block: None,
+        }));
+        {
+            let mut entered = stall_entered.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "stalled worker did not enter emitter");
+                entered = stall_entered.1.wait_timeout(entered, remaining).unwrap().0;
+            }
+        }
+        // Hold `inner` on another OS thread across the drain deadline to prove `drain_bounded`
+        // never attempts to lock `inner`.
+        let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (lock_release_tx, lock_release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let held_queue = Arc::clone(&stalled_worker.queue);
+        let lock_holder = std::thread::spawn(move || {
+            let _held_inner = held_queue.inner.lock().unwrap();
+            let _ = lock_acquired_tx.send(());
+            let _ = lock_release_rx.recv();
+        });
+        lock_acquired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("helper thread must acquire inner mutex");
+        let drain_start = Instant::now();
+        assert!(!stalled_drain.drain_bounded(Duration::from_millis(40)).await);
+        assert!(
+            drain_start.elapsed() < Duration::from_secs(1),
+            "drain_bounded exceeded deadline while inner mutex was held"
+        );
+        let _ = lock_release_tx.send(());
+        lock_holder.join().unwrap();
+        let drop_start = Instant::now();
+        drop(stalled_worker);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "Drop hung on a stalled log sink instead of detaching"
+        );
+        // Unblock the detached test thread cleanly before test exit.
+        {
+            let mut open = stall_gate.0.lock().unwrap();
+            *open = true;
+            stall_gate.1.notify_all();
+        }
+
+        // 5. Stalled sink *without* a prior `drain_bounded` timeout (`abandoned == false`):
+        // proves `Drop`'s own bounded `drop_join_timeout` path detaches cleanly rather than
+        // hanging `block_executor` teardown.
+        let stall_gate2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let stall_entered2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let sg2_bg = Arc::clone(&stall_gate2);
+        let se2_bg = Arc::clone(&stall_entered2);
+        let direct_drop_worker = DeferredLogWorker::spawn_with_emitters(
+            2,
+            Duration::from_millis(40),
+            move |_| {
+                {
+                    let mut entered = se2_bg.0.lock().unwrap();
+                    *entered = true;
+                    se2_bg.1.notify_all();
+                }
+                let mut open = sg2_bg.0.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*open {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    open = sg2_bg.1.wait_timeout(open, remaining).unwrap().0;
+                }
+            },
+            |_, _| {},
+            |_| {},
+            None,
+            None,
+        )
+        .expect("spawn direct-drop stalled worker");
+        wait_started(&direct_drop_worker.queue).await;
+        assert!(direct_drop_worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(100)),
+            first_amsterdam_block: None,
+        }));
+        {
+            let mut entered = stall_entered2.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "direct-drop stalled worker did not enter emitter"
+                );
+                entered = stall_entered2.1.wait_timeout(entered, remaining).unwrap().0;
+            }
+        }
+        assert!(
+            !direct_drop_worker.queue.abandoned.load(Ordering::Acquire),
+            "abandoned must be false to test Drop's bounded wait path directly"
+        );
+        let direct_drop_start = Instant::now();
+        drop(direct_drop_worker);
+        assert!(
+            direct_drop_start.elapsed() < Duration::from_secs(1),
+            "Drop without prior drain_bounded hung on a stalled log sink"
+        );
+        {
+            let mut open = stall_gate2.0.lock().unwrap();
+            *open = true;
+            stall_gate2.1.notify_all();
+        }
+
+        // 5b. Stalled post-closure TLS destructor: install a thread-local guard on the worker
+        // thread whose `Drop` blocks after the worker closure exits. Because `DeferredLogWorker`
+        // synchronizes strictly on `exit_state` and never calls untimed `JoinHandle::join()`,
+        // `drop(tls_worker)` MUST return promptly without blocking on the TLS destructor.
+        let tls_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let tls_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        struct StalledTlsGuard {
+            entered: Arc<(Mutex<bool>, Condvar)>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Drop for StalledTlsGuard {
+            fn drop(&mut self) {
+                {
+                    let mut entered = self.entered.0.lock().unwrap();
+                    *entered = true;
+                    self.entered.1.notify_all();
+                }
+                let mut open = self.gate.0.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*open {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    open = self.gate.1.wait_timeout(open, remaining).unwrap().0;
+                }
+            }
+        }
+        thread_local! {
+            static STALLED_TLS: std::cell::RefCell<Option<StalledTlsGuard>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let tls_entered_bg = Arc::clone(&tls_entered);
+        let tls_gate_bg = Arc::clone(&tls_gate);
+        let tls_worker = DeferredLogWorker::spawn_with_emitters(
+            2,
+            Duration::from_millis(50),
+            move |_| {
+                STALLED_TLS.with(|slot| {
+                    *slot.borrow_mut() = Some(StalledTlsGuard {
+                        entered: Arc::clone(&tls_entered_bg),
+                        gate: Arc::clone(&tls_gate_bg),
+                    });
+                });
+            },
+            |_, _| {},
+            |_| {},
+            None,
+            None,
+        )
+        .expect("spawn stalled-tls worker");
+        let tls_drain = tls_worker.drain_handle();
+        wait_started(&tls_worker.queue).await;
+        assert!(tls_worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(101)),
+            first_amsterdam_block: None,
+        }));
+        assert!(tls_drain.drain_bounded(Duration::from_secs(5)).await);
+        let tls_drop_start = Instant::now();
+        drop(tls_worker);
+        assert!(
+            tls_drop_start.elapsed() < Duration::from_secs(1),
+            "Drop blocked on post-closure TLS destructor"
+        );
+        // Confirm the TLS destructor actually ran on the worker thread, then release it cleanly.
+        {
+            let mut entered = tls_entered.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "TLS destructor did not run");
+                entered = tls_entered.1.wait_timeout(entered, remaining).unwrap().0;
+            }
+        }
+        {
+            let mut open = tls_gate.0.lock().unwrap();
+            *open = true;
+            tls_gate.1.notify_all();
+        }
+
+        // 6. Exact idle-transition busy-lock drop interleaving (on multi-thread runtime):
+        // After block 1 finishes, `on_idle_lock_hook` pauses the worker *inside* the `inner`
+        // mutex right after it observed `ring.is_empty() && !has_banner && dropped == 0`.
+        // The producer calls `try_enqueue(block 2)` directly against the worker's held `inner`
+        // lock, `drain_bounded` runs concurrently on the second Tokio worker thread, and the
+        // drop emitter itself is gated behind `drop_emit_gate` so we verify deterministically
+        // that `drain_task` stays pending until the drop emitter is explicitly released.
+        let idle_hook_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let idle_hook_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let drop_emit_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let drop_emit_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let perf1_emitted = Arc::new(AtomicBool::new(false));
+        let idle_hook_fired = Arc::new(AtomicBool::new(false));
+        let race_drop_counts = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let ih_entered = Arc::clone(&idle_hook_entered);
+        let ih_release = Arc::clone(&idle_hook_release);
+        let de_entered = Arc::clone(&drop_emit_entered);
+        let de_gate = Arc::clone(&drop_emit_gate);
+        let p1_bg = Arc::clone(&perf1_emitted);
+        let p1_hook = Arc::clone(&perf1_emitted);
+        let ih_fired = Arc::clone(&idle_hook_fired);
+        let rdc_bg = Arc::clone(&race_drop_counts);
+
+        let race_drop_worker = DeferredLogWorker::spawn_with_emitters(
+            2,
+            Duration::from_secs(2),
+            move |_| {
+                p1_bg.store(true, Ordering::Release);
+            },
+            |_, _| {},
+            move |count| {
+                {
+                    let mut entered = de_entered.0.lock().unwrap();
+                    *entered = true;
+                    de_entered.1.notify_all();
+                }
+                let mut open = de_gate.0.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*open {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero(), "drop_emit_gate timed out");
+                    open = de_gate.1.wait_timeout(open, remaining).unwrap().0;
+                }
+                rdc_bg.lock().unwrap().push(count);
+            },
+            None,
+            Some(Box::new(move || {
+                if p1_hook.load(Ordering::Acquire) && !ih_fired.swap(true, Ordering::AcqRel) {
+                    {
+                        let mut entered = ih_entered.0.lock().unwrap();
+                        *entered = true;
+                        ih_entered.1.notify_all();
+                    }
+                    let mut release = ih_release.0.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !*release {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(!remaining.is_zero(), "idle_lock_hook release timed out");
+                        release = ih_release.1.wait_timeout(release, remaining).unwrap().0;
+                    }
+                }
+            })),
+        )
+        .expect("spawn idle-transition drop race worker");
+        let race_drop_drain = race_drop_worker.drain_handle();
+        wait_started(&race_drop_worker.queue).await;
+        assert!(race_drop_worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(1)),
+            first_amsterdam_block: None,
+        }));
+        {
+            let mut entered = idle_hook_entered.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "worker did not reach on_idle_lock_hook after block 1"
+                );
+                entered = idle_hook_entered
+                    .1
+                    .wait_timeout(entered, remaining)
+                    .unwrap()
+                    .0;
+            }
+        }
+        assert!(!race_drop_worker.try_enqueue(DeferredBlockLogs {
+            perf_logs: Some(make_perf(2)),
+            first_amsterdam_block: None,
+        }));
+        let drain_fut = race_drop_drain.drain_bounded(Duration::from_secs(5));
+        tokio::pin!(drain_fut);
+        // Poll `drain_fut` directly *before* releasing `on_idle_lock_hook` so its waiter is
+        // registered on `idle_notify` when the worker's idle transition notifies.
+        let noop_waker = std::task::Waker::noop();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+        assert!(
+            std::future::Future::poll(drain_fut.as_mut(), &mut noop_cx).is_pending(),
+            "drain_bounded returned Ready while idle-transition busy-lock drop was pending"
+        );
+        {
+            let mut release = idle_hook_release.0.lock().unwrap();
+            *release = true;
+            idle_hook_release.1.notify_all();
+        }
+        // Wait until the worker wakes and pauses *inside* `emit_dropped(1)`.
+        {
+            let mut entered = drop_emit_entered.0.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "worker did not enter drop emitter");
+                entered = drop_emit_entered
+                    .1
+                    .wait_timeout(entered, remaining)
+                    .unwrap()
+                    .0;
+            }
+        }
+        // Poll `drain_fut` directly while `emit_dropped` is gated: MUST remain `Pending`.
+        assert!(
+            std::future::Future::poll(drain_fut.as_mut(), &mut noop_cx).is_pending(),
+            "drain_bounded returned Ready before the drop emitter finished"
+        );
+        {
+            let mut open = drop_emit_gate.0.lock().unwrap();
+            *open = true;
+            drop_emit_gate.1.notify_all();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), drain_fut)
+                .await
+                .expect("drain_bounded did not complete after releasing drop emitter")
+        );
+        assert_eq!(
+            race_drop_counts.lock().unwrap().iter().sum::<u64>(),
+            1,
+            "drop emitter count must equal 1"
+        );
+        drop(race_drop_worker);
     }
 }
