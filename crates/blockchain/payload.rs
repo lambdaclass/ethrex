@@ -59,10 +59,18 @@ pub struct PayloadBuildTask {
     cancel: CancellationToken,
 }
 
+static NEXT_FINISHING_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Debug)]
 pub enum PayloadOrTask {
-    Payload(Box<PayloadBuildResult>),
+    Payload(Arc<PayloadBuildResult>),
     Task(PayloadBuildTask),
+    /// Another `get_payload` caller is currently awaiting the build task's completion.
+    /// Waiters clone this watch receiver and await it outside `Blockchain::payloads` lock.
+    Finishing {
+        token: u64,
+        rx: tokio::sync::watch::Receiver<Option<Result<Arc<PayloadBuildResult>, String>>>,
+    },
 }
 
 impl PayloadBuildTask {
@@ -81,7 +89,15 @@ impl PayloadOrTask {
     pub async fn to_payload(self) -> Result<Self, ChainError> {
         Ok(match self {
             PayloadOrTask::Payload(_) => self,
-            PayloadOrTask::Task(task) => PayloadOrTask::Payload(Box::new(task.finish().await?)),
+            PayloadOrTask::Task(task) => PayloadOrTask::Payload(Arc::new(task.finish().await?)),
+            PayloadOrTask::Finishing { mut rx, .. } => loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res.map(PayloadOrTask::Payload).map_err(ChainError::Custom);
+                }
+                if rx.changed().await.is_err() {
+                    return Err(ChainError::UnknownPayload);
+                }
+            },
         })
     }
 }
@@ -420,21 +436,79 @@ impl From<PayloadBuildContext> for PayloadBuildResult {
 impl Blockchain {
     /// Attempts to fetch a payload given it's id. If the payload is still being built, it will be finished.
     /// Fails if there is no payload or active payload build task for the given id.
+    ///
+    /// Releases the `payloads` registry lock before awaiting build completion so concurrent
+    /// `engine_forkchoiceUpdated` calls with payload attributes are never blocked behind a
+    /// finishing `engine_getPayload`.
     pub async fn get_payload(&self, payload_id: u64) -> Result<PayloadBuildResult, ChainError> {
         let payloads = self.payloads.clone();
         tokio::spawn(async move {
-            let mut payloads = payloads.lock().await;
-            // Find the given payload and finish the active build process if needed
-            let idx = payloads
-                .iter()
-                .position(|(id, _)| id == &payload_id)
-                .ok_or(ChainError::UnknownPayload)?;
-            let finished_payload = (payload_id, payloads.remove(idx).1.to_payload().await?);
-            payloads.insert(idx, finished_payload);
-            // Return the held payload
-            match &payloads[idx].1 {
-                PayloadOrTask::Payload(payload) => Ok(*payload.clone()),
-                _ => unreachable!("we already converted the payload into a finished version"),
+            let (task_to_finish, notify_tx, my_token, mut waiter_rx) = {
+                let mut guard = payloads.lock().await;
+                let idx = guard
+                    .iter()
+                    .position(|(id, _)| id == &payload_id)
+                    .ok_or(ChainError::UnknownPayload)?;
+                match &guard[idx].1 {
+                    PayloadOrTask::Payload(payload) => return Ok((**payload).clone()),
+                    PayloadOrTask::Finishing { rx, .. } => (None, None, 0, Some(rx.clone())),
+                    PayloadOrTask::Task(_) => {
+                        let token =
+                            NEXT_FINISHING_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let (tx, rx) = tokio::sync::watch::channel(None);
+                        let prev = std::mem::replace(
+                            &mut guard[idx].1,
+                            PayloadOrTask::Finishing { token, rx },
+                        );
+                        let PayloadOrTask::Task(task) = prev else {
+                            unreachable!("matched PayloadOrTask::Task above")
+                        };
+                        (Some(task), Some(tx), token, None)
+                    }
+                }
+            };
+
+            if let Some(mut rx) = waiter_rx.take() {
+                loop {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res.map(|p| (*p).clone()).map_err(ChainError::Custom);
+                    }
+                    if rx.changed().await.is_err() {
+                        return Err(ChainError::UnknownPayload);
+                    }
+                }
+            }
+
+            let task = task_to_finish.expect("either waiter or task");
+            let tx = notify_tx.expect("notifier accompanies task");
+            match task.finish().await {
+                Ok(finished) => {
+                    let shared = Arc::new(finished);
+                    {
+                        let mut guard = payloads.lock().await;
+                        if let Some((_, entry)) = guard.iter_mut().find(|(id, entry)| {
+                            *id == payload_id
+                                && matches!(entry, PayloadOrTask::Finishing { token, .. } if *token == my_token)
+                        }) {
+                            *entry = PayloadOrTask::Payload(Arc::clone(&shared));
+                        }
+                    }
+                    let _ = tx.send(Some(Ok(Arc::clone(&shared))));
+                    Ok((*shared).clone())
+                }
+                Err(err) => {
+                    {
+                        let mut guard = payloads.lock().await;
+                        if let Some(idx) = guard.iter().position(|(id, entry)| {
+                            *id == payload_id
+                                && matches!(entry, PayloadOrTask::Finishing { token, .. } if *token == my_token)
+                        }) {
+                            guard.remove(idx);
+                        }
+                    }
+                    let _ = tx.send(Some(Err(err.to_string())));
+                    Err(err)
+                }
             }
         })
         .await

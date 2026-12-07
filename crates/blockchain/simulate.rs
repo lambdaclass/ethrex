@@ -8,7 +8,10 @@
 //! matches `eth_getBlockByHash` output.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use bytes::Bytes;
 use ethrex_common::{
@@ -85,6 +88,9 @@ pub struct SimulationRequest {
     /// Cumulative gas allowance across all simulated blocks: the node's RPC gas
     /// cap (`--rpc.gascap`), as geth's `RPCGasCap()`. `0` means no cap.
     pub gas_cap: u64,
+    /// Optional cooperative cancellation flag set when the RPC request times out,
+    /// checked at block and call boundaries so timed-out simulations stop burning CPU.
+    pub cancelled: Option<Arc<AtomicBool>>,
 }
 
 /// One simulated block plus its per-call results. `calls` and `senders` are
@@ -581,7 +587,21 @@ impl Blockchain {
         let mut parent = base;
         let mut results = Vec::with_capacity(blocks.len());
 
+        let cancelled = request.cancelled;
+        let check_cancelled = || -> Result<(), SimulationError> {
+            if cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err(SimulationError::Internal(
+                    "eth_simulateV1 timeout".to_string(),
+                ));
+            }
+            Ok(())
+        };
+
         for sanitized in blocks {
+            check_cancelled()?;
             let mut header =
                 make_sim_header(&parent, &sanitized, &chain_config, request.validation);
             let fork = chain_config.fork(header.timestamp);
@@ -641,6 +661,7 @@ impl Blockchain {
             let mut cumulative_gas_spent: u64 = 0;
 
             for (call_index, call) in sanitized.spec.calls.iter().enumerate() {
+                check_cancelled()?;
                 // Set before the transaction is built, so the nonce read below is
                 // attributed to this transaction rather than to the previous one.
                 if records_bal {
@@ -779,6 +800,7 @@ impl Blockchain {
                 overlay_mut.merge_update(update);
             }
 
+            check_cancelled()?;
             // The state root derives from the *cumulative* updates applied to
             // the base block's trie: storage tries must be opened at committed
             // roots, so incremental application on top of uncommitted roots is
@@ -791,6 +813,7 @@ impl Blockchain {
                 .ok_or_else(|| {
                     SimulationError::Internal("base block state not found".to_string())
                 })?;
+            check_cancelled()?;
             header.state_root = updates_list.state_trie_hash;
             header.transactions_root = compute_transactions_root(&transactions, &NativeCrypto);
             header.receipts_root = compute_receipts_root(&receipts, &NativeCrypto);

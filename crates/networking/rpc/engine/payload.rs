@@ -1168,12 +1168,14 @@ async fn validate_ancestors(
     block: &Block,
     context: &RpcApiContext,
 ) -> Result<Option<PayloadStatus>, RpcErr> {
-    // Check if the block has already been invalidated
-    if let Some(latest_valid_hash) = context
+    let block_hash = block.hash();
+    let (child_invalid, parent_invalid) = context
         .storage
-        .get_latest_valid_ancestor(block.hash())
-        .await?
-    {
+        .get_latest_valid_ancestors_pair(block_hash, block.header.parent_hash)
+        .await?;
+
+    // Check if the block has already been invalidated
+    if let Some(latest_valid_hash) = child_invalid {
         return Ok(Some(PayloadStatus::invalid_with(
             latest_valid_hash,
             "Header has been previously invalidated.".into(),
@@ -1181,15 +1183,11 @@ async fn validate_ancestors(
     }
 
     // Check if the parent block has already been invalidated
-    if let Some(latest_valid_hash) = context
-        .storage
-        .get_latest_valid_ancestor(block.header.parent_hash)
-        .await?
-    {
+    if let Some(latest_valid_hash) = parent_invalid {
         // Invalidate child too
         context
             .storage
-            .set_latest_valid_ancestor(block.header.hash(), latest_valid_hash)
+            .set_latest_valid_ancestor(block_hash, latest_valid_hash)
             .await?;
         return Ok(Some(PayloadStatus::invalid_with(
             latest_valid_hash,
@@ -1322,7 +1320,7 @@ fn get_block_from_payload(
     let block_number = payload.block_number;
     debug!(%block_hash, %block_number, "Received new payload");
 
-    payload.clone().into_block(
+    payload.to_block(
         parent_beacon_block_root,
         requests_hash,
         block_access_list_hash,

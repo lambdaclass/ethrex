@@ -62,6 +62,15 @@ impl RLPEncode for Block {
             .encode_optional_field(&self.body.withdrawals)
             .finish();
     }
+
+    fn length(&self) -> usize {
+        let mut payload_len =
+            self.header.length() + self.body.transactions.length() + self.body.ommers.length();
+        if let Some(withdrawals) = &self.body.withdrawals {
+            payload_len += withdrawals.length();
+        }
+        ethrex_rlp::encode::list_length(payload_len)
+    }
 }
 
 impl RLPDecode for Block {

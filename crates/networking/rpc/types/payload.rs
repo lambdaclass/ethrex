@@ -170,6 +170,60 @@ impl ExecutionPayload {
         Ok(Block::new(header, body))
     }
 
+    /// Borrowing variant of [`Self::into_block`] that avoids cloning `transactions` and
+    /// `block_access_list` when the caller retains the payload.
+    pub fn to_block(
+        &self,
+        parent_beacon_block_root: Option<H256>,
+        requests_hash: Option<H256>,
+        block_access_list_hash: Option<H256>,
+    ) -> Result<Block, RLPDecodeError> {
+        let body = BlockBody {
+            transactions: self
+                .transactions
+                .iter()
+                .map(|encoded_tx| encoded_tx.decode())
+                .collect::<Result<Vec<_>, RLPDecodeError>>()?,
+            ommers: vec![],
+            withdrawals: self.withdrawals.clone(),
+        };
+        let header = BlockHeader {
+            parent_hash: self.parent_hash,
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            coinbase: self.fee_recipient,
+            state_root: self.state_root,
+            transactions_root: compute_transactions_root(
+                &body.transactions,
+                &ethrex_crypto::NativeCrypto,
+            ),
+            receipts_root: self.receipts_root,
+            logs_bloom: self.logs_bloom,
+            difficulty: 0.into(),
+            number: self.block_number,
+            gas_limit: self.gas_limit,
+            gas_used: self.gas_used,
+            timestamp: self.timestamp,
+            extra_data: self.extra_data.clone(),
+            prev_randao: self.prev_randao,
+            nonce: 0,
+            base_fee_per_gas: Some(self.base_fee_per_gas),
+            withdrawals_root: body
+                .withdrawals
+                .as_ref()
+                .map(|w| compute_withdrawals_root(w, &ethrex_crypto::NativeCrypto)),
+            blob_gas_used: self.blob_gas_used,
+            excess_blob_gas: self.excess_blob_gas,
+            parent_beacon_block_root,
+            requests_hash,
+            slot_number: self.slot_number,
+            block_access_list_hash,
+            burned_fees: self.burned_fees,
+            ..Default::default()
+        };
+
+        Ok(Block::new(header, body))
+    }
+
     pub fn from_block(block: Block, block_access_list: Option<BlockAccessList>) -> Self {
         Self {
             parent_hash: block.header.parent_hash,
