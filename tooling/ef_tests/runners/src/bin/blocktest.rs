@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::Parser;
-use ef_tests_blockchain::test_runner::{RunOptions, SKIPPED_TESTS, run_ef_test, skip_reason};
+use ef_tests_blockchain::test_runner::{
+    RunOptions, SKIPPED_TESTS, flat_state_cache_from_env, run_ef_test, skip_reason,
+};
 use ef_tests_blockchain::types::TestUnit;
 use ef_tests_runners::{
     FixtureResult, RunnerArgs, collect_json_files, install_bal_report, report, run_files,
@@ -49,6 +51,7 @@ fn main() -> ExitCode {
         withhold_access_lists: cli.bal_withhold,
         precompile_cache: !cli.runner.no_precompile_cache,
         check_exception_names: false,
+        flat_state_cache: flat_state_cache_from_env(),
     };
     let outcome = run_files(&files, cli.runner.workers, |file| {
         run_file(file, &cli.runner, &options, &rt)

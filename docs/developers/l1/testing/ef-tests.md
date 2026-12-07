@@ -43,6 +43,22 @@ then run the tests:
 make test-levm
 ```
 
+#### Flat state cache
+
+A node keeps a flat state cache of accounts and storage slots across blocks (`FlatStateCache` in `crates/blockchain/flat_state_cache.rs`), sized to the host's memory. The tests run on an in-memory store, whose default budget is zero, so `make test-levm` runs every block without it. `EF_TESTS_FLAT_STATE_CACHE` gives each fixture's blockchain a cache:
+
+| Value | Cache |
+|---|---|
+| unset or empty | none (default) |
+| `tiny` | one storage slot and one account in each of the cache's 256 shards, so a second key landing in a shard evicts the first and nearly every block evicts |
+| `SLOT_BYTES,ACCOUNT_BYTES` | that byte budget for each kind |
+
+```sh
+make test-flat-state-cache   # EF_TESTS_FLAT_STATE_CACHE=tiny, after test-levm
+```
+
+A value the runner cannot parse, or one too small to hold an entry, panics rather than running without the cache. `blocktest` reads the variable too.
+
 ### Standalone runners
 
 `blocktest` and `enginetest` run fixtures from any directory and print one result per fixture, which is how EELS `consume direct` calls them. From `tooling/`:
