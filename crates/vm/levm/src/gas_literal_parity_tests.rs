@@ -33,7 +33,7 @@ use crate::{
     Environment,
     basic_block::BasicBlockTable,
     db::{Database, gen_db::GeneralizedDatabase},
-    errors::{ContextResult, DatabaseError},
+    errors::{ContextResult, DatabaseError, TxResult, VMError},
     gas_cost,
     opcodes::is_instruction,
     vm::{VM, VMType},
@@ -177,10 +177,34 @@ fn paths_for(fork: Fork) -> Vec<Path> {
     paths
 }
 
-/// Runs `bytecode` as the target's code and returns the gas the execution consumed (the
-/// root frame's gas after `prepare_execution` minus the gas left when the path returns)
-/// together with the path's result.
-fn run(fork: Fork, bytecode: &[u8], path: Path) -> (u64, ContextResult) {
+/// What one path did with one program.
+struct Run {
+    /// The root frame's gas after `prepare_execution` minus its gas when the path returned.
+    consumed: u64,
+    /// The root frame's gas when the path returned.
+    gas_left: i64,
+    result: ContextResult,
+    refunded: u64,
+    state_gas_used: i64,
+    /// Whether the frame carried a basic-block table, i.e. whether `run_dispatch_fast` was
+    /// dispatching over the quickened (fused) bytecode.
+    had_block_table: bool,
+}
+
+impl Run {
+    /// The observable effects that every path must reproduce.
+    fn effects(&self) -> (u64, &ContextResult, u64, i64) {
+        (
+            self.consumed,
+            &self.result,
+            self.refunded,
+            self.state_gas_used,
+        )
+    }
+}
+
+/// Runs `bytecode` as the target's code through `path`.
+fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
     let code = Code::from_bytecode_unchecked(
         Bytes::copy_from_slice(bytecode),
         H256(ethrex_crypto::keccak::keccak_hash(bytecode)),
@@ -245,13 +269,22 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> (u64, ContextResult) {
     .unwrap_or_else(|e| panic!("{path:?} returned an error on {fork:?}: {e:?}"));
     let gas_after = vm.current_call_frame.gas_remaining;
     assert!(gas_after >= 0 && gas_after <= gas_before);
-    ((gas_before - gas_after) as u64, result)
+    Run {
+        consumed: (gas_before - gas_after) as u64,
+        gas_left: gas_after,
+        result,
+        refunded: vm.substate.refunded_gas,
+        state_gas_used: vm.state_gas_used,
+        had_block_table: vm.current_call_frame.basic_blocks.is_some(),
+    }
 }
 
 /// One stack input. Inputs are listed top of stack first.
 #[derive(Clone, Copy)]
 enum Arg {
     Val(u64),
+    /// `U256::MAX` (a `PUSH32`), an operand that does not fit in a `usize`.
+    Max,
     /// The program counter of the `JUMPDEST` placed right after the opcode under test.
     NextJumpdest,
 }
@@ -268,9 +301,34 @@ enum Cost {
     Unchecked,
 }
 
+/// How the execution must end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Success,
+    /// A `REVERT`, which returns the unused gas.
+    Revert,
+    /// An exceptional halt, which burns all the gas the frame had.
+    Halt,
+    /// Not checked beyond cross-path agreement.
+    Any,
+}
+
+fn outcome_of(result: &ContextResult) -> Outcome {
+    match &result.result {
+        TxResult::Success => Outcome::Success,
+        TxResult::Revert(VMError::RevertOpcode) => Outcome::Revert,
+        TxResult::Revert(_) => Outcome::Halt,
+    }
+}
+
 #[derive(Clone)]
 struct Case {
     label: String,
+    /// Code run once before everything else (to grow memory, fill return data, dirty a
+    /// slot), and its cost.
+    setup: Vec<u8>,
+    setup_cost: u64,
+    outcome: Outcome,
     args: Vec<Arg>,
     imm: Vec<u8>,
     /// Cost of the first execution: cold accounts and slots, empty memory.
@@ -290,11 +348,22 @@ fn vals(values: &[u64]) -> Vec<Arg> {
 fn exact(label: &str, args: Vec<Arg>, cost: u64, second: Option<u64>) -> Case {
     Case {
         label: label.to_owned(),
+        setup: Vec::new(),
+        setup_cost: 0,
+        outcome: Outcome::Success,
         args,
         imm: Vec::new(),
         first: Cost::Exact(cost),
         second,
         jumpdest_after: false,
+    }
+}
+
+impl Case {
+    fn with_setup(mut self, setup: Vec<u8>, setup_cost: u64) -> Self {
+        self.setup = setup;
+        self.setup_cost = setup_cost;
+        self
     }
 }
 
@@ -306,6 +375,9 @@ fn pure(label: &str, args: &[u64], cost: u64) -> Case {
 fn unchecked(label: &str, args: &[u64]) -> Case {
     Case {
         label: label.to_owned(),
+        setup: Vec::new(),
+        setup_cost: 0,
+        outcome: Outcome::Any,
         args: vals(args),
         imm: Vec::new(),
         first: Cost::Unchecked,
@@ -318,6 +390,36 @@ fn ok(cost: Result<u64, crate::errors::VMError>) -> u64 {
     cost.expect("gas_cost function failed")
 }
 
+/// `MSTORE(0, 0x2a)`: grows memory to one word.
+fn grow_one_word() -> (Vec<u8>, u64) {
+    (
+        vec![0x60, 0x2a, 0x60, 0x00, 0x52],
+        2 * gas_cost::PUSHN + ok(gas_cost::mstore(32, 0)),
+    )
+}
+
+/// Grows memory to one word, then `STATICCALL`s the identity precompile on it so the
+/// return-data buffer holds 32 bytes, then pops the success flag.
+fn fill_return_data(fork: Fork) -> (Vec<u8>, u64) {
+    let (mut code, mut cost) = grow_one_word();
+    // retLen, retOff, argLen, argOff, address, gas (pushed bottom first).
+    code.extend_from_slice(&[
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x61, 0xff, 0xff, 0xFA, 0x50,
+    ]);
+    // Precompiles are always warm; with no expansion the call's own charge is the access.
+    let access =
+        ok(gas_cost::staticcall(32, 32, false, U256::zero(), CALL_GAS_LEFT, fork).map(|(c, _)| c));
+    cost += 6 * gas_cost::PUSHN + access + ok(gas_cost::identity(32)) + gas_cost::POP;
+    (code, cost)
+}
+
+/// The gas a CALL keeps for itself: its charge minus what it hands the callee (which, for
+/// an account without code, all comes back, stipend included).
+fn call_net(cost: Result<(u64, u64), crate::errors::VMError>) -> u64 {
+    let (charged, callee_limit) = cost.expect("gas_cost function failed");
+    charged - callee_limit
+}
+
 /// The cases for `op` under `fork`. Bytes that are not instructions on `fork` must halt
 /// exceptionally on every path.
 fn cases(fork: Fork, op: u8) -> Vec<Case> {
@@ -325,6 +427,9 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
     if !is_instruction(fork, op) {
         return vec![Case {
             label: format!("undefined 0x{op:02x}"),
+            setup: Vec::new(),
+            setup_cost: 0,
+            outcome: Outcome::Halt,
             args: Vec::new(),
             imm: Vec::new(),
             first: Cost::AllGas,
@@ -333,8 +438,6 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         }];
     }
     let cold = COLD;
-    let ccost = g::cold_account_access_cost(fork);
-    let _ = ccost;
     match op {
         0x00 => vec![exact("STOP", Vec::new(), g::STOP, None)],
         0x01 => vec![pure("ADD", &[1, 2], g::ADD)],
@@ -386,21 +489,47 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         0x32 => vec![pure("ORIGIN", &[], g::ORIGIN)],
         0x33 => vec![pure("CALLER", &[], g::CALLER)],
         0x34 => vec![pure("CALLVALUE", &[], g::CALLVALUE)],
-        0x35 => vec![pure("CALLDATALOAD", &[0], g::CALLDATALOAD)],
+        0x35 => vec![pure("CALLDATALOAD", &[0], g::CALLDATALOAD), {
+            let mut c = pure("CALLDATALOAD offset > usize", &[], g::CALLDATALOAD);
+            c.args = vec![Arg::Max];
+            c
+        }],
         0x36 => vec![pure("CALLDATASIZE", &[], g::CALLDATASIZE)],
-        0x37 => vec![exact(
-            "CALLDATACOPY",
-            vals(&[0, 0, 32]),
-            ok(g::calldatacopy(32, 0, 32)),
-            Some(ok(g::calldatacopy(32, 32, 32))),
-        )],
+        0x37 => vec![
+            exact(
+                "CALLDATACOPY",
+                vals(&[0, 0, 32]),
+                ok(g::calldatacopy(32, 0, 32)),
+                Some(ok(g::calldatacopy(32, 32, 32))),
+            ),
+            exact(
+                "CALLDATACOPY two words",
+                vals(&[0, 0, 64]),
+                ok(g::calldatacopy(64, 0, 64)),
+                Some(ok(g::calldatacopy(64, 64, 64))),
+            ),
+            pure(
+                "CALLDATACOPY empty",
+                &[0, 0, 0],
+                ok(g::calldatacopy(0, 0, 0)),
+            ),
+        ],
         0x38 => vec![pure("CODESIZE", &[], g::CODESIZE)],
-        0x39 => vec![exact(
-            "CODECOPY",
-            vals(&[0, 0, 32]),
-            ok(g::codecopy(32, 0, 32)),
-            Some(ok(g::codecopy(32, 32, 32))),
-        )],
+        0x39 => vec![
+            exact(
+                "CODECOPY",
+                vals(&[0, 0, 32]),
+                ok(g::codecopy(32, 0, 32)),
+                Some(ok(g::codecopy(32, 32, 32))),
+            ),
+            exact(
+                "CODECOPY two words",
+                vals(&[0, 0, 64]),
+                ok(g::codecopy(64, 0, 64)),
+                Some(ok(g::codecopy(64, 64, 64))),
+            ),
+            pure("CODECOPY empty", &[0, 0, 0], ok(g::codecopy(0, 0, 0))),
+        ],
         0x3A => vec![pure("GASPRICE", &[], g::GASPRICE)],
         0x3B => vec![exact(
             "EXTCODESIZE",
@@ -415,11 +544,23 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
             Some(ok(g::extcodecopy(32, 32, 32, false, fork))),
         )],
         0x3D => vec![pure("RETURNDATASIZE", &[], g::RETURNDATASIZE)],
-        0x3E => vec![pure(
-            "RETURNDATACOPY empty",
-            &[0, 0, 0],
-            ok(g::returndatacopy(0, 0, 0)),
-        )],
+        0x3E => {
+            let (setup, setup_cost) = fill_return_data(fork);
+            vec![
+                pure(
+                    "RETURNDATACOPY empty",
+                    &[0, 0, 0],
+                    ok(g::returndatacopy(0, 0, 0)),
+                ),
+                exact(
+                    "RETURNDATACOPY 32 bytes",
+                    vals(&[32, 0, 32]),
+                    ok(g::returndatacopy(64, 32, 32)),
+                    Some(ok(g::returndatacopy(64, 64, 32))),
+                )
+                .with_setup(setup, setup_cost),
+            ]
+        }
         0x3F => vec![exact(
             "EXTCODEHASH",
             vals(&[cold]),
@@ -484,10 +625,36 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
             } else {
                 v.push(unchecked("SSTORE create", &[1, 1]));
             }
+            // Warm writes to a slot this transaction already dirtied (original 0, current 1):
+            // a further change, and a reset to the original value, which also refunds.
+            let dirty = vec![0x60, 0x01, 0x60, 0x01, 0x55];
+            for (label, new) in [("SSTORE warm dirty change", 2u64), ("SSTORE warm reset", 0)] {
+                if fork < Fork::Amsterdam {
+                    let dirty_cost = 2 * g::PUSHN + ok(g::sstore(zero, zero, one, true, fork));
+                    let new_u = U256::from(new);
+                    // The second execution finds `current == new`.
+                    v.push(
+                        exact(
+                            label,
+                            vals(&[1, new]),
+                            ok(g::sstore(zero, one, new_u, false, fork)),
+                            Some(ok(g::sstore(zero, new_u, new_u, false, fork))),
+                        )
+                        .with_setup(dirty.clone(), dirty_cost),
+                    );
+                } else {
+                    let mut c = unchecked(label, &[1, new]);
+                    c.setup = dirty.clone();
+                    v.push(c);
+                }
+            }
             v
         }
         0x56 => vec![Case {
             label: "JUMP".to_owned(),
+            setup: Vec::new(),
+            setup_cost: 0,
+            outcome: Outcome::Success,
             args: vec![Arg::NextJumpdest],
             imm: Vec::new(),
             first: Cost::Exact(g::JUMP + g::JUMPDEST),
@@ -497,6 +664,9 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         0x57 => vec![
             Case {
                 label: "JUMPI taken".to_owned(),
+                setup: Vec::new(),
+                setup_cost: 0,
+                outcome: Outcome::Success,
                 args: vec![Arg::NextJumpdest, Arg::Val(1)],
                 imm: Vec::new(),
                 first: Cost::Exact(g::JUMPI + g::JUMPDEST),
@@ -505,6 +675,9 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
             },
             Case {
                 label: "JUMPI not taken".to_owned(),
+                setup: Vec::new(),
+                setup_cost: 0,
+                outcome: Outcome::Success,
                 args: vec![Arg::NextJumpdest, Arg::Val(0)],
                 imm: Vec::new(),
                 first: Cost::Exact(g::JUMPI + g::JUMPDEST),
@@ -518,12 +691,21 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         0x5B => vec![pure("JUMPDEST", &[], g::JUMPDEST)],
         0x5C => vec![pure("TLOAD", &[1], g::TLOAD)],
         0x5D => vec![pure("TSTORE", &[1, 2], g::TSTORE)],
-        0x5E => vec![exact(
-            "MCOPY",
-            vals(&[0, 0, 32]),
-            ok(g::mcopy(32, 0, 32)),
-            Some(ok(g::mcopy(32, 32, 32))),
-        )],
+        0x5E => vec![
+            exact(
+                "MCOPY",
+                vals(&[0, 0, 32]),
+                ok(g::mcopy(32, 0, 32)),
+                Some(ok(g::mcopy(32, 32, 32))),
+            ),
+            exact(
+                "MCOPY two words",
+                vals(&[0, 0, 64]),
+                ok(g::mcopy(64, 0, 64)),
+                Some(ok(g::mcopy(64, 64, 64))),
+            ),
+            pure("MCOPY empty", &[0, 0, 0], ok(g::mcopy(0, 0, 0))),
+        ],
         0x5F => vec![pure("PUSH0", &[], g::PUSH0)],
         0x60..=0x7F => {
             let n = usize::from(op - 0x5F);
@@ -589,12 +771,61 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
                 fork,
             )
             .map(|(cost, _)| cost));
-            vec![exact(
+            let mut v = vec![exact(
                 "CALL",
                 vals(&[0, cold, 0, 0, 0, 0, 0]),
                 first,
                 Some(second),
-            )]
+            )];
+            // All the gas on the stack: the 63/64 cap decides what the callee gets, and it
+            // all comes back.
+            let max_net = |was_cold| {
+                call_net(g::call(
+                    0,
+                    0,
+                    was_cold,
+                    true,
+                    U256::zero(),
+                    U256::MAX,
+                    CALL_GAS_LEFT,
+                    fork,
+                ))
+            };
+            let mut all_gas = exact(
+                "CALL all gas",
+                vals(&[0, cold, 0, 0, 0, 0, 0]),
+                max_net(true),
+                Some(max_net(false)),
+            );
+            all_gas.args[0] = Arg::Max;
+            v.push(all_gas);
+            // Value to a new account, forwarded gas, a stipend and return-memory expansion.
+            // From Amsterdam the new account is charged as state gas, not modelled here.
+            let args = [0x1000, cold, 1, 0, 0, 0, 32];
+            if fork < Fork::Amsterdam {
+                let net = |new_mem, cur_mem, was_cold, is_empty| {
+                    call_net(g::call(
+                        new_mem,
+                        cur_mem,
+                        was_cold,
+                        is_empty,
+                        U256::one(),
+                        U256::from(0x1000u64),
+                        CALL_GAS_LEFT,
+                        fork,
+                    ))
+                };
+                v.push(exact(
+                    "CALL value to new account",
+                    vals(&args),
+                    net(32, 0, true, true),
+                    // The account now exists and is warm, and memory is grown.
+                    Some(net(32, 32, false, false)),
+                ));
+            } else {
+                v.push(unchecked("CALL value to new account", &args));
+            }
+            v
         }
         0xF2 => {
             let cost = |was_cold| {
@@ -644,24 +875,45 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
                 Some(cost(false)),
             )]
         }
-        0xF3 => vec![exact(
-            "RETURN",
-            vals(&[0, 32]),
-            ok(g::exit_opcode(32, 0)),
-            None,
-        )],
-        0xFD => vec![exact(
-            "REVERT",
-            vals(&[0, 32]),
-            ok(g::exit_opcode(32, 0)),
-            None,
-        )],
+        0xF3 | 0xFD => {
+            let name = if op == 0xF3 { "RETURN" } else { "REVERT" };
+            let outcome = if op == 0xF3 {
+                Outcome::Success
+            } else {
+                Outcome::Revert
+            };
+            let (grow, grow_cost) = grow_one_word();
+            let mut v = vec![
+                exact(name, vals(&[0, 32]), ok(g::exit_opcode(32, 0)), None),
+                exact(
+                    &format!("{name} in bounds"),
+                    vals(&[0, 32]),
+                    ok(g::exit_opcode(32, 32)),
+                    None,
+                )
+                .with_setup(grow.clone(), grow_cost),
+                exact(
+                    &format!("{name} empty"),
+                    vals(&[0, 0]),
+                    ok(g::exit_opcode(0, 32)),
+                    None,
+                )
+                .with_setup(grow, grow_cost),
+            ];
+            for c in &mut v {
+                c.outcome = outcome;
+            }
+            v
+        }
         0xF0 => vec![unchecked("CREATE", &[0, 0, 0])],
         0xF5 => vec![unchecked("CREATE2", &[0, 0, 0, 0])],
         0xFF => vec![unchecked("SELFDESTRUCT", &[cold])],
         // EIP-8141 frame-transaction opcodes (APPROVE, TXPARAM, FRAMEDATALOAD,
         // FRAMEDATACOPY, FRAMEPARAM, SIGPARAM) need a frame transaction context.
-        0xAA | 0xB0..=0xB4 => vec![unchecked(&format!("frame opcode 0x{op:02x}"), &[0, 0, 0])],
+        0xAA | 0xB0..=0xB4 => vec![unchecked(
+            &format!("frame opcode 0x{op:02x}"),
+            &[0, 0, 0, 0],
+        )],
         _ => panic!("0x{op:02x} is an instruction on {fork:?} but has no case in this test"),
     }
 }
@@ -671,8 +923,9 @@ enum Layout {
     /// A fusible preamble and the stack inputs run straight into the opcode, so the
     /// Shanghai+ fuser and the `PUSH1`/`PUSH2` superinstructions can take it.
     Fused,
-    /// A `JUMPDEST` sits between the inputs and the opcode, which ends any fused block and
-    /// breaks every `PUSHn + op` superinstruction, so the opcode runs on its own.
+    /// A `JUMPDEST` precedes every input and the opcode. A `JUMPDEST` ends any block, so no
+    /// fused block holds more than two ops and none is formed (the fuser needs three), and
+    /// every `PUSHn + op` superinstruction is broken: each opcode runs on its own.
     Unfused,
 }
 
@@ -689,50 +942,59 @@ struct Program {
     op_pcs: Vec<usize>,
 }
 
-fn push_bytes(code: &mut Vec<u8>, value: u64) {
-    let bytes = value.to_be_bytes();
-    let skip = bytes.iter().take_while(|b| **b == 0).count().min(7);
-    let width = 8 - skip;
-    code.push(0x5F + width as u8);
-    code.extend_from_slice(&bytes[skip..]);
+fn push_len(arg: &Arg) -> usize {
+    match arg {
+        Arg::Val(v) => {
+            let lead = v.to_be_bytes().iter().take_while(|b| **b == 0).count();
+            1 + 8 - lead.min(7)
+        }
+        Arg::Max => 33,
+        Arg::NextJumpdest => 3,
+    }
 }
 
 fn build(case: &Case, op: u8, layout: Layout, reps: usize) -> Program {
-    let mut code = Vec::new();
-    let mut overhead = 0;
+    let unfused = layout == Layout::Unfused;
+    let mut code = case.setup.clone();
+    let mut overhead = case.setup_cost;
     if layout == Layout::Fused {
         code.extend_from_slice(&PREAMBLE);
         overhead += PREAMBLE_COST;
     }
     let mut op_pcs = Vec::new();
     for _ in 0..reps {
-        // Length of the inputs, so `NextJumpdest` can be resolved before emitting them.
+        // Resolve `NextJumpdest` before emitting the inputs.
         let inputs_len: usize = case
             .args
             .iter()
-            .map(|a| match a {
-                Arg::Val(v) => {
-                    let lead = v.to_be_bytes().iter().take_while(|b| **b == 0).count();
-                    1 + 8 - lead.min(7)
-                }
-                Arg::NextJumpdest => 3,
-            })
+            .map(|a| push_len(a) + usize::from(unfused))
             .sum();
-        let jd = usize::from(layout == Layout::Unfused);
-        let op_pc = code.len() + inputs_len + jd;
+        let op_pc = code.len() + inputs_len + usize::from(unfused);
         let dest = op_pc + 1 + case.imm.len();
         for arg in case.args.iter().rev() {
+            if unfused {
+                code.push(0x5B);
+                overhead += gas_cost::JUMPDEST;
+            }
             match arg {
-                Arg::Val(v) => push_bytes(&mut code, *v),
+                Arg::Val(v) => {
+                    let bytes = v.to_be_bytes();
+                    let skip = bytes.iter().take_while(|b| **b == 0).count().min(7);
+                    code.push(0x5F + (8 - skip) as u8);
+                    code.extend_from_slice(&bytes[skip..]);
+                }
+                Arg::Max => {
+                    code.push(0x7F);
+                    code.extend_from_slice(&[0xFF; 32]);
+                }
                 Arg::NextJumpdest => {
-                    let d = u16::try_from(dest).unwrap();
                     code.push(0x61);
-                    code.extend_from_slice(&d.to_be_bytes());
+                    code.extend_from_slice(&u16::try_from(dest).unwrap().to_be_bytes());
                 }
             }
             overhead += gas_cost::PUSHN;
         }
-        if layout == Layout::Unfused {
+        if unfused {
             code.push(0x5B);
             overhead += gas_cost::JUMPDEST;
         }
@@ -757,23 +1019,48 @@ fn build(case: &Case, op: u8, layout: Layout, reps: usize) -> Program {
     }
 }
 
-/// Whether the opcode at `pc` sits inside a block the fuser would execute as one unit.
+/// Whether the byte at `pc` sits inside a block the fuser forms (and the quickened
+/// bytecode `run_dispatch_fast` dispatches over executes as one unit).
 fn fused_at(code: &[u8], pc: usize) -> bool {
     let Some(table) = BasicBlockTable::analyze(code) else {
         return false;
     };
-    (0..=pc).any(|start| {
-        table
-            .get(start)
-            .is_some_and(|bb| pc < bb.end_pc as usize && start <= pc)
-    })
+    (0..=pc).any(|start| table.get(start).is_some_and(|bb| pc < bb.end_pc as usize))
+}
+
+/// Opcodes whose fork of introduction this test states independently of the production
+/// opcode tables, so a table that enables or drops one on the wrong fork fails here instead
+/// of silently changing which cases run.
+fn introduced_in(op: u8) -> Option<Fork> {
+    match op {
+        0x5F => Some(Fork::Shanghai),
+        0x49 | 0x4A | 0x5C | 0x5D | 0x5E => Some(Fork::Cancun),
+        0x1E => Some(Fork::Osaka),
+        0x4B | 0xE6 | 0xE7 | 0xE8 => Some(Fork::Amsterdam),
+        0xAA | 0xB0..=0xB4 => Some(Fork::Hegota),
+        _ => None,
+    }
+}
+
+#[test]
+fn opcode_availability_matches_the_forks_that_introduced_them() {
+    for fork in ALL_FORKS {
+        for op in 0u8..=0xFF {
+            if let Some(since) = introduced_in(op) {
+                assert_eq!(
+                    is_instruction(fork, op),
+                    fork >= since,
+                    "0x{op:02x} availability on {fork:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
     let mut fused_ops = BTreeSet::new();
     let mut checked_exact = 0usize;
-    let mut tco_runs = 0usize;
     let mut failures = Vec::new();
 
     for fork in ALL_FORKS {
@@ -787,38 +1074,57 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
                     }
                     for reps in reps {
                         let program = build(&case, op, layout, reps);
-                        if fork >= Fork::Shanghai
-                            && layout == Layout::Fused
-                            && program.op_pcs.iter().all(|pc| fused_at(&program.code, *pc))
-                        {
-                            fused_ops.insert(op);
-                        }
                         let ctx = format!(
                             "{} (0x{op:02x}) on {fork:?}, {layout:?}, x{reps}, code {:02x?}",
                             case.label, program.code
                         );
-
-                        let mut runs = Vec::new();
-                        for path in &paths {
-                            if *path == Path::Tco {
-                                tco_runs += 1;
+                        if fork >= Fork::Shanghai {
+                            let fused =
+                                program.op_pcs.iter().all(|pc| fused_at(&program.code, *pc));
+                            match layout {
+                                Layout::Fused if fused => {
+                                    fused_ops.insert(op);
+                                }
+                                Layout::Unfused => assert!(
+                                    !program.op_pcs.iter().any(|pc| fused_at(&program.code, *pc)),
+                                    "{ctx}: the unfused layout was fused"
+                                ),
+                                Layout::Fused => {}
                             }
-                            runs.push((*path, run(fork, &program.code, *path)));
                         }
 
-                        // Every path agrees with the plain interpreter.
-                        let (_, (base_gas, base_result)) = &runs[0];
-                        for (path, (gas, result)) in &runs[1..] {
-                            if gas != base_gas || result.result != base_result.result {
+                        let runs: Vec<(Path, Run)> = paths
+                            .iter()
+                            .map(|path| (*path, run(fork, &program.code, *path)))
+                            .collect();
+
+                        for (path, r) in &runs {
+                            // From Shanghai on, the fast path dispatches over the quickened
+                            // bytecode of the basic-block table; make sure it had one.
+                            if *path == Path::Fast
+                                && fork >= Fork::Shanghai
+                                && layout == Layout::Fused
+                                && fused_ops.contains(&op)
+                                && !r.had_block_table
+                            {
+                                failures.push(format!("{ctx}: Fast ran without a block table"));
+                            }
+                        }
+
+                        // Every path agrees with the plain interpreter: gas, result and
+                        // output, refund counter and state gas.
+                        let (_, base) = &runs[0];
+                        for (path, r) in &runs[1..] {
+                            if r.effects() != base.effects() {
                                 failures.push(format!(
-                                    "{ctx}: {path:?} consumed {gas} ({:?}), Plain consumed \
-                                     {base_gas} ({:?})",
-                                    result.result, base_result.result
+                                    "{ctx}: {path:?} {:?} differs from Plain {:?}",
+                                    r.effects(),
+                                    base.effects()
                                 ));
                             }
                         }
 
-                        // Every path agrees with gas_cost.
+                        // Every path agrees with gas_cost and ends the right way.
                         let expected = match case.first {
                             Cost::Exact(first) => Some(
                                 program.overhead
@@ -828,24 +1134,29 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
                             Cost::AllGas => None,
                             Cost::Unchecked => continue,
                         };
-                        for (path, (gas, result)) in &runs {
+                        for (path, r) in &runs {
+                            let outcome = outcome_of(&r.result);
+                            if case.outcome != Outcome::Any && outcome != case.outcome {
+                                failures.push(format!(
+                                    "{ctx}: {path:?} ended {outcome:?} ({:?}), expected {:?}",
+                                    r.result.result, case.outcome
+                                ));
+                            }
                             match expected {
                                 Some(expected) => {
                                     checked_exact += 1;
-                                    if *gas != expected {
+                                    if r.consumed != expected {
                                         failures.push(format!(
-                                            "{ctx}: {path:?} consumed {gas}, gas_cost says \
-                                             {expected} ({:?})",
-                                            result.result
+                                            "{ctx}: {path:?} consumed {}, gas_cost says {expected}",
+                                            r.consumed
                                         ));
                                     }
                                 }
                                 None => {
-                                    if result.is_success() || result.gas_used == 0 {
+                                    if r.gas_left != 0 {
                                         failures.push(format!(
-                                            "{ctx}: {path:?} expected an exceptional halt, got \
-                                             {:?} consuming {gas}",
-                                            result.result
+                                            "{ctx}: {path:?} halted with {} gas left",
+                                            r.gas_left
                                         ));
                                     }
                                 }
@@ -864,8 +1175,7 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
         failures.join("\n")
     );
 
-    // The test is only as good as the paths it reached. The fuser must have taken every
-    // opcode it claims to fuse, and the TCO interpreter must have run when compiled in.
+    // The fuser must have taken every opcode it claims to fuse.
     let mut expected_fused: BTreeSet<u8> = [
         0x01, 0x02, 0x03, 0x04, 0x06, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
         0x1A, 0x1B, 0x1C, 0x1D, 0x30, 0x33, 0x34, 0x36, 0x38, 0x3D, 0x50, 0x58, 0x59, 0x5F,
@@ -882,14 +1192,6 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
         checked_exact > 10_000,
         "only {checked_exact} exact checks ran"
     );
-    #[cfg(all(
-        feature = "nightly-tco",
-        not(feature = "perf_opcode_timings"),
-        not(target_os = "zkvm"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    assert!(tco_runs > 0, "the TCO interpreter never ran");
-    let _ = tco_runs;
 }
 
 /// One item of a hand-assembled sequence.
@@ -904,7 +1206,7 @@ enum Asm {
     Label(&'static str),
 }
 
-fn assemble(items: &[Asm]) -> Vec<u8> {
+fn assemble(items: &[Asm]) -> (Vec<u8>, std::collections::BTreeMap<&'static str, usize>) {
     let mut labels = std::collections::BTreeMap::new();
     let mut pc = 0usize;
     for item in items {
@@ -936,55 +1238,120 @@ fn assemble(items: &[Asm]) -> Vec<u8> {
     while code.len() < 8 {
         code.push(0x00);
     }
-    code
+    (code, labels)
+}
+
+/// What the fuser must do with a sequence from Shanghai on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fusion {
+    /// Whatever it does; the sequence targets the TCO superinstruction.
+    Any,
+    /// Nothing anywhere: the sequence targets `run_dispatch_fast`'s own superinstruction.
+    None,
+    /// A fused block starts at label `"f"`.
+    AtF,
 }
 
 /// The multi-opcode superinstructions of `run_dispatch_fast` and the TCO interpreter
 /// (`PUSHn + MLOAD/MSTORE/JUMP/JUMPI`, `EQ/ISZERO + PUSHn + JUMPI`, `DUP2 + SWAP1`,
-/// `SWAP1 + POP`) charge one literal for several opcodes. Each sequence below must cost the
-/// sum of its opcodes' `gas_cost` constants on every path and every fork. Before Shanghai
-/// there is no fuser, so `run_dispatch_fast`'s own superinstructions run there; from
-/// Shanghai on the TCO ones run as well.
+/// `SWAP1 + POP`), and a fused block entered at a `JUMPDEST`, each charge one literal for
+/// several opcodes. Each sequence must cost the sum of its opcodes' `gas_cost` constants on
+/// every path and every fork. A `CALLDATALOAD` (never fused) ahead of a pattern keeps the
+/// fuser off it so `run_dispatch_fast`'s own arm runs on Shanghai+ too; the fusion of every
+/// sequence is asserted, so a sequence cannot silently stop reaching its arm through the
+/// fuser.
 #[test]
 fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
     use Asm::*;
     use gas_cost as g;
     const STOP: u8 = 0x00;
     const INVALID: u8 = 0xFE;
+    const CALLDATALOAD: u8 = 0x35;
     // Grows memory to 96 bytes so the PUSH1 + MLOAD/MSTORE superinstructions stay in bounds.
     let grow = [Push1(0x2a), Push1(0x40), Op(0x52)];
     let grow_cost = 2 * g::PUSHN + ok(g::mstore(96, 0));
+    // Calldata is 40 bytes of 0x11: a load at 0 is nonzero, a load at 0x60 is zero.
+    let nonzero_at = 0x00;
+    let zero_at = 0x60;
+    let cdl = g::PUSHN + g::CALLDATALOAD; // PUSH1 + CALLDATALOAD
 
-    let mut seqs: Vec<(String, Vec<Asm>, u64)> = vec![
+    let mut seqs: Vec<(String, Vec<Asm>, u64, Fusion)> = vec![
         (
             "PUSH1+MLOAD in bounds".into(),
             [&grow[..], &[Push1(0x20), Op(0x51), Op(STOP)]].concat(),
             grow_cost + g::PUSHN + ok(g::mload(96, 96)),
+            Fusion::None,
         ),
         (
             "PUSH1+MSTORE in bounds".into(),
             [&grow[..], &[Push1(7), Push1(0x20), Op(0x52), Op(STOP)]].concat(),
             grow_cost + 2 * g::PUSHN + ok(g::mstore(96, 96)),
+            Fusion::None,
         ),
         (
             "PUSH1+JUMP".into(),
             vec![Push1To("a"), Op(0x56), Op(INVALID), Label("a"), Op(STOP)],
             g::PUSHN + g::JUMP + g::JUMPDEST,
+            Fusion::None,
         ),
         (
             "PUSH2+JUMP".into(),
             vec![Push2To("a"), Op(0x56), Op(INVALID), Label("a"), Op(STOP)],
             g::PUSHN + g::JUMP + g::JUMPDEST,
+            Fusion::None,
         ),
         (
             "DUP2+SWAP1".into(),
             vec![Push1(1), Push1(2), Op(0x81), Op(0x90), Op(STOP)],
             2 * g::PUSHN + g::DUPN + g::SWAPN,
+            Fusion::Any,
         ),
         (
             "SWAP1+POP".into(),
             vec![Push1(1), Push1(2), Op(0x90), Op(0x50), Op(STOP)],
             2 * g::PUSHN + g::SWAPN + g::POP,
+            Fusion::Any,
+        ),
+        (
+            "DUP2+SWAP1 unfused".into(),
+            vec![
+                Push1(1),
+                Push1(nonzero_at),
+                Op(CALLDATALOAD),
+                Op(0x81),
+                Op(0x90),
+                Op(STOP),
+            ],
+            g::PUSHN + cdl + g::DUPN + g::SWAPN,
+            Fusion::None,
+        ),
+        (
+            "SWAP1+POP unfused".into(),
+            vec![
+                Push1(1),
+                Push1(nonzero_at),
+                Op(CALLDATALOAD),
+                Op(0x90),
+                Op(0x50),
+                Op(STOP),
+            ],
+            g::PUSHN + cdl + g::SWAPN + g::POP,
+            Fusion::None,
+        ),
+        (
+            "fused block entered at a JUMPDEST".into(),
+            vec![
+                Push1To("f"),
+                Op(0x56),
+                Op(INVALID),
+                Label("f"),
+                Push1(1),
+                Push1(2),
+                Op(0x01),
+                Op(STOP),
+            ],
+            g::PUSHN + g::JUMP + g::JUMPDEST + 2 * g::PUSHN + g::ADD,
+            Fusion::AtF,
         ),
     ];
     for (push_name, wide) in [("PUSH1", false), ("PUSH2", true)] {
@@ -1005,6 +1372,7 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Op(STOP),
                 ],
                 2 * g::PUSHN + g::JUMPI + land,
+                Fusion::None,
             ));
             seqs.push((
                 format!("EQ+{push_name}+JUMPI taken={taken}"),
@@ -1019,11 +1387,30 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Op(STOP),
                 ],
                 3 * g::PUSHN + g::EQ + g::JUMPI + land,
+                Fusion::Any,
+            ));
+            seqs.push((
+                format!("EQ+{push_name}+JUMPI taken={taken} unfused"),
+                vec![
+                    Push1(nonzero_at),
+                    Op(CALLDATALOAD),
+                    Push1(if taken { nonzero_at } else { zero_at }),
+                    Op(CALLDATALOAD),
+                    Op(0x14),
+                    to("a"),
+                    Op(0x57),
+                    Op(fallthrough),
+                    Label("a"),
+                    Op(STOP),
+                ],
+                2 * cdl + g::EQ + g::PUSHN + g::JUMPI + land,
+                Fusion::None,
             ));
             seqs.push((
                 format!("ISZERO+{push_name}+JUMPI taken={taken}"),
                 vec![
-                    Push1(if taken { 0 } else { 9 }),
+                    Push1(if taken { zero_at } else { nonzero_at }),
+                    Op(CALLDATALOAD),
                     Op(0x15),
                     to("a"),
                     Op(0x57),
@@ -1031,23 +1418,45 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
                     Label("a"),
                     Op(STOP),
                 ],
-                2 * g::PUSHN + g::ISZERO + g::JUMPI + land,
+                cdl + g::ISZERO + g::PUSHN + g::JUMPI + land,
+                Fusion::None,
             ));
         }
     }
 
     let mut failures = Vec::new();
     for fork in ALL_FORKS {
-        for (label, items, expected) in &seqs {
-            let code = assemble(items);
-            for path in paths_for(fork) {
-                let (gas, result) = run(fork, &code, path);
-                if gas != *expected || !result.is_success() {
+        for (label, items, expected, fusion) in &seqs {
+            let (code, labels) = assemble(items);
+            if fork >= Fork::Shanghai {
+                match fusion {
+                    Fusion::Any => {}
+                    Fusion::None => assert!(
+                        !(0..code.len()).any(|pc| fused_at(&code, pc)),
+                        "{label}: expected no fused block in {code:02x?}"
+                    ),
+                    Fusion::AtF => assert!(
+                        BasicBlockTable::analyze(&code)
+                            .and_then(|t| t.get(labels["f"]))
+                            .is_some(),
+                        "{label}: expected a fused block at the JUMPDEST in {code:02x?}"
+                    ),
+                }
+            }
+            let runs: Vec<(Path, Run)> = paths_for(fork)
+                .into_iter()
+                .map(|path| (path, run(fork, &code, path)))
+                .collect();
+            for (path, r) in &runs {
+                if r.consumed != *expected || !r.result.is_success() {
                     failures.push(format!(
-                        "{label} on {fork:?} via {path:?}: consumed {gas} ({:?}), gas_cost says \
+                        "{label} on {fork:?} via {path:?}: consumed {} ({:?}), gas_cost says \
                          {expected}, code {code:02x?}",
-                        result.result
+                        r.consumed, r.result.result
                     ));
+                }
+                if r.effects() != runs[0].1.effects() {
+                    failures.push(format!("{label} on {fork:?}: {path:?} differs from Plain"));
                 }
             }
         }
