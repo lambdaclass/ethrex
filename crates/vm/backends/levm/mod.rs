@@ -378,14 +378,16 @@ impl EarliestBalError {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a DB error or an earlier transaction's BAL validation error is already held.
+    /// Whether an earlier transaction's DB error (or, when no DB error is held, an earlier
+    /// transaction's BAL mismatch) is already recorded.
     pub fn precedes(&self, tx_idx: usize) -> bool {
         let held = self.held();
-        held.db_error.is_some()
-            || held
-                .mismatch
-                .as_ref()
-                .is_some_and(|(failed, _)| *failed < tx_idx)
+        if let Some((failed_db, _)) = held.db_error {
+            return failed_db < tx_idx;
+        }
+        held.mismatch
+            .as_ref()
+            .is_some_and(|(failed, _)| *failed < tx_idx)
     }
 
     /// Holds `err` as transaction `tx_idx`'s error. Database errors are stored separately so a
@@ -498,7 +500,7 @@ pub enum BalValidationError {
 /// first failure the walk meets would name a different offender for the same invalid block.
 /// A map that passes is walked once, in its own order; only a failure pays for sorting the
 /// keys and walking again. `check` only reads, so the second walk sees what the first did.
-#[cfg(feature = "rayon")]
+#[cfg(all(feature = "rayon", test))]
 fn first_failure_by_key<K: Ord, V, S, E>(
     map: &std::collections::HashMap<K, V, S>,
     mut check: impl FnMut(&K, &V) -> Result<(), E>,
@@ -515,6 +517,56 @@ fn first_failure_by_key<K: Ord, V, S, E>(
     entries
         .into_iter()
         .try_for_each(|(key, value)| check(key, value))
+}
+
+#[cfg(feature = "rayon")]
+trait IsDbError {
+    fn is_db_error(&self) -> bool;
+}
+
+#[cfg(feature = "rayon")]
+impl IsDbError for EvmError {
+    fn is_db_error(&self) -> bool {
+        matches!(self, EvmError::DB(_))
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl IsDbError for BalValidationError {
+    fn is_db_error(&self) -> bool {
+        matches!(self, BalValidationError::Database(_))
+    }
+}
+
+/// Like [`first_failure_by_key`], but prioritizes database errors over lower-key BAL mismatches
+/// across both passes so an observed backing-store failure is never shadowed by a deterministic
+/// key-ordered mismatch.
+#[cfg(feature = "rayon")]
+fn first_failure_by_key_prioritizing_db<K: Ord, V, S, E: IsDbError>(
+    map: &std::collections::HashMap<K, V, S>,
+    mut check: impl FnMut(&K, &V) -> Result<(), E>,
+) -> Result<(), E> {
+    let first_err = match map.iter().try_for_each(|(key, value)| check(key, value)) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    let mut entries: Vec<(&K, &V)> = map.iter().collect();
+    entries.sort_unstable_by_key(|(a, _)| *a);
+    let mut first_non_db: Option<E> = None;
+    for (key, value) in entries {
+        if let Err(err) = check(key, value) {
+            if err.is_db_error() {
+                return Err(err);
+            }
+            if first_non_db.is_none() {
+                first_non_db = Some(err);
+            }
+        }
+    }
+    if first_err.is_db_error() {
+        return Err(first_err);
+    }
+    Err(first_non_db.unwrap_or(first_err))
 }
 
 /// Transactions a warming worker runs in order on one database.
@@ -9456,7 +9508,7 @@ impl LEVM {
 
         // Backstop from the cache, independent of the recorder. The cache is seeded, so a
         // rejection names the lowest offending account and slot.
-        first_failure_by_key(cache, |addr, acct| {
+        first_failure_by_key_prioritizing_db(cache, |addr, acct| {
             if *addr == SYSTEM_ADDRESS {
                 return Ok(());
             }
@@ -9481,7 +9533,7 @@ impl LEVM {
                 supplied.storage_reads.windows(2).all(|w| w[0] < w[1]),
                 "storage_reads must be strictly ascending for binary_search"
             );
-            first_failure_by_key(&acct.storage, |key, _| {
+            first_failure_by_key_prioritizing_db(&acct.storage, |key, _| {
                 let slot = ethrex_common::BigEndianHash::into_uint(key);
                 if supplied.storage_reads.binary_search(&slot).is_err()
                     && supplied
@@ -10645,7 +10697,7 @@ impl LEVM {
         // execution -> BAL: for each account modified by execution, verify every
         // mutation it produced is claimed by the BAL (no unrecorded change). The state is
         // seeded, so a rejection names the lowest offending account and slot.
-        first_failure_by_key(current_state, |addr, account| {
+        first_failure_by_key_prioritizing_db(current_state, |addr, account| {
             if account.is_unmodified() {
                 return Ok(());
             }
@@ -10718,7 +10770,7 @@ impl LEVM {
             }
 
             // Storage: for each slot in execution state, check it's expected
-            first_failure_by_key(&account.storage, |key_h256, &value| {
+            first_failure_by_key_prioritizing_db(&account.storage, |key_h256, &value| {
                 let slot_u256 = u256_from_big_endian_const(key_h256.0);
                 // EIP-7928 requires storage_changes sorted by slot, so use binary search.
                 let pos = acct
@@ -10904,7 +10956,7 @@ impl LEVM {
         // DB -> BAL: For each account modified during the withdrawal/request phase,
         //         verify it has a corresponding BAL entry claiming the change. The state
         //         is seeded, so a rejection names the lowest offending account and slot.
-        first_failure_by_key(&db.current_accounts_state, |addr, account| {
+        first_failure_by_key_prioritizing_db(&db.current_accounts_state, |addr, account| {
             if account.is_unmodified() {
                 return Ok(());
             }
@@ -10933,24 +10985,28 @@ impl LEVM {
                 }
                 // Also check storage: if any slot differs from pre-state,
                 // the account should have been in the BAL.
-                return first_failure_by_key(&account.storage, |key_h256, &value| {
-                    let pre_value = db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                        EvmError::DB(format!(
-                            "BAL validation failed for withdrawal: db error reading \
+                return first_failure_by_key_prioritizing_db(
+                    &account.storage,
+                    |key_h256, &value| {
+                        let pre_value =
+                            db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
+                                EvmError::DB(format!(
+                                    "BAL validation failed for withdrawal: db error reading \
                                  storage {addr:?}[{}]: {e}",
-                            u256_from_big_endian_const(key_h256.0)
-                        ))
-                    })?;
-                    if value != pre_value {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for withdrawal: account {addr:?} storage \
+                                    u256_from_big_endian_const(key_h256.0)
+                                ))
+                            })?;
+                        if value != pre_value {
+                            return Err(EvmError::Custom(format!(
+                                "BAL validation failed for withdrawal: account {addr:?} storage \
                              slot {} changed during withdrawal/request phase but is absent \
                              from BAL",
-                            u256_from_big_endian_const(key_h256.0)
-                        )));
-                    }
-                    Ok(())
-                });
+                                u256_from_big_endian_const(key_h256.0)
+                            )));
+                        }
+                        Ok(())
+                    },
+                );
             };
 
             let acct = &bal.accounts()[bal_acct_idx];
@@ -11038,7 +11094,7 @@ impl LEVM {
 
             // Storage: for each slot in the withdrawal/request-phase state,
             // verify the BAL has a corresponding entry or the value is unchanged.
-            first_failure_by_key(&account.storage, |key_h256, &value| {
+            first_failure_by_key_prioritizing_db(&account.storage, |key_h256, &value| {
                 let slot_u256 = u256_from_big_endian_const(key_h256.0);
                 let pos = acct
                     .storage_changes

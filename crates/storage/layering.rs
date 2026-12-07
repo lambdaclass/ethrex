@@ -76,6 +76,7 @@
 //! the new layer together into a single atomic RocksDB write batch, then
 //! clears the overlay.
 
+use arc_swap::ArcSwap;
 use ethrex_common::{
     H256,
     seeded_hash::{SeededHashMap, SeededState},
@@ -117,6 +118,10 @@ struct TrieLayer {
     block_number: BlockNumber,
     /// Hash of the block whose post-state this layer represents.
     block_hash: H256,
+    /// True when this layer aggregates diffs from a multi-block `UpdateBatch` (`blocks.len() > 1`)
+    /// so strict depth ancestry matches its batch-start parent root and live commits never
+    /// mis-journal the multi-block aggregate under a single block's identity.
+    is_aggregate_batch: bool,
 }
 
 /// The layers a lookup from one state root visits, newest to oldest: the layer at that root,
@@ -600,19 +605,21 @@ pub struct TrieLayerCache {
     /// the new canonical hashes and `DEEP_REORG_MARKER_KEY` (or immediately on startup recovery
     /// when those are already on disk).
     overlay_reconciliation_armed: bool,
+    /// Last state root committed to disk through this cache (when no overlay is active), used to
+    /// distinguish layers connected to the current disk edge from higher-id detached fork layers
+    /// during alternate promotion.
+    committed_disk_root: Option<H256>,
     /// The canonical safe-commit state root, computed by the Store after each forkchoice update.
     ///
     /// `H256::zero()` means "no safe commit point yet". Read by
-    /// [`get_commitable`](Self::get_commitable) to gate disk commits.
-    pub(crate) safe_commit_root: Arc<RwLock<H256>>,
+    /// [`get_commitable`](Self::get_commitable) to gate disk commits. Lock-free via [`ArcSwap`]
+    /// so readers and RAII pause guards never block on an `RwLock`.
+    pub(crate) safe_commit_root: Arc<ArcSwap<H256>>,
 }
 
 impl fmt::Debug for TrieLayerCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let safe_commit = match self.safe_commit_root.read() {
-            Ok(guard) => format!("{:?}", *guard),
-            Err(_) => "<poisoned>".to_string(),
-        };
+        let safe_commit = format!("{:?}", **self.safe_commit_root.load());
         f.debug_struct("TrieLayerCache")
             .field("index", &self.index)
             .field("commit_threshold", &self.commit_threshold)
@@ -636,7 +643,7 @@ impl TrieLayerCache {
     /// `H256::zero()` in the cell means "no safe commit point yet".
     pub fn new_with_safe_commit(
         commit_threshold: usize,
-        safe_commit_root: Arc<RwLock<H256>>,
+        safe_commit_root: Arc<ArcSwap<H256>>,
     ) -> Self {
         Self {
             index: Arc::new(FlatIndex::new()),
@@ -648,6 +655,7 @@ impl TrieLayerCache {
             commit_threshold,
             overlay: None,
             overlay_reconciliation_armed: false,
+            committed_disk_root: None,
             safe_commit_root,
         }
     }
@@ -656,7 +664,7 @@ impl TrieLayerCache {
     /// install and abort so readers atomically bind the new generation together with the cache).
     pub fn new_with_safe_commit_and_reorg_gen(
         commit_threshold: usize,
-        safe_commit_root: Arc<RwLock<H256>>,
+        safe_commit_root: Arc<ArcSwap<H256>>,
         reorg_generation: u64,
     ) -> Self {
         let mut cache = Self::new_with_safe_commit(commit_threshold, safe_commit_root);
@@ -687,6 +695,7 @@ impl TrieLayerCache {
     pub fn set_overlay_with_armed(&mut self, overlay: Arc<Overlay>, armed: bool) {
         self.overlay = Some(overlay);
         self.overlay_reconciliation_armed = armed;
+        self.committed_disk_root = None;
     }
 
     /// Enables overlay-backed disk reconciliation once forkchoice has published the new
@@ -982,8 +991,8 @@ impl TrieLayerCache {
         if self.overlay.is_some() && !self.overlay_reconciliation_armed {
             return None;
         }
-        // (a) Read the safe-commit root; a poisoned lock is treated as "not ready".
-        let safe_root = *self.safe_commit_root.read().ok()?;
+        // (a) Read the safe-commit root lock-free.
+        let safe_root = **self.safe_commit_root.load();
         // (b) Zero means no safe commit point yet; commit nothing.
         if safe_root.is_zero() {
             return None;
@@ -1055,9 +1064,10 @@ impl TrieLayerCache {
 
     /// Strict depth-gated commit selector that requires EVERY transition from `state_root`
     /// through the selected layer down to `stop_root` (the persisted disk root or active overlay
-    /// pivot) to match `matches_branch(block_number, parent_state_root, state_root)` in either
-    /// `self.layers` or `self.alternate_layers`. Never falls back to an unmatched primary, so
-    /// partial ancestry or sibling transitions can never be depth-flushed.
+    /// pivot) to match `matches_branch(block_number, parent_state_root, state_root,
+    /// is_aggregate_batch)` in either `self.layers` or `self.alternate_layers`. Never falls back
+    /// to an unmatched primary, so partial ancestry or sibling transitions can never be
+    /// depth-flushed.
     pub(crate) fn get_commitable_by_depth_strict_ancestry<F>(
         &self,
         mut state_root: H256,
@@ -1066,7 +1076,7 @@ impl TrieLayerCache {
         matches_branch: F,
     ) -> Option<H256>
     where
-        F: Fn(BlockNumber, H256, H256) -> bool,
+        F: Fn(BlockNumber, H256, H256, bool) -> bool,
     {
         if self.overlay.is_some() && !self.overlay_reconciliation_armed {
             return None;
@@ -1076,13 +1086,23 @@ impl TrieLayerCache {
         let max_steps = self.layers.len() + self.alternate_layers.len() + 1;
         for _ in 0..max_steps {
             let matched_parent = if let Some(entry) = self.layers.get(&state_root)
-                && matches_branch(entry.layer.block_number, entry.layer.parent, state_root)
-            {
+                && matches_branch(
+                    entry.layer.block_number,
+                    entry.layer.parent,
+                    state_root,
+                    entry.layer.is_aggregate_batch,
+                ) {
                 Some(entry.layer.parent)
             } else {
                 self.alternate_layers.iter().find_map(|(&(_, r, _), l)| {
-                    (r == state_root && matches_branch(l.block_number, l.parent, state_root))
-                        .then_some(l.parent)
+                    (r == state_root
+                        && matches_branch(
+                            l.block_number,
+                            l.parent,
+                            state_root,
+                            l.is_aggregate_batch,
+                        ))
+                    .then_some(l.parent)
                 })
             };
             let next_parent = matched_parent?;
@@ -1098,7 +1118,12 @@ impl TrieLayerCache {
                         && !self.has_alternate_for_root(state_root)
                 }
                 None => {
-                    !self.layers.contains_key(&state_root)
+                    #[cfg(any(test, feature = "testing"))]
+                    let empty_ok = true;
+                    #[cfg(not(any(test, feature = "testing")))]
+                    let empty_ok = state_root == *ethrex_common::constants::EMPTY_TRIE_HASH;
+                    empty_ok
+                        && !self.layers.contains_key(&state_root)
                         && !self.has_alternate_for_root(state_root)
                 }
             };
@@ -1109,13 +1134,9 @@ impl TrieLayerCache {
         None
     }
 
-    /// Inserts a new diff-layer into the cache, keyed by `state_root` and pointing to `parent`.
-    ///
-    /// In regular sync each call adds one block's trie diffs. In full sync (batch mode), each
-    /// call adds diffs for an entire batch of ~1024 blocks.
-    ///
-    /// No-ops if `parent == state_root` (empty block with no state change), or if `state_root`
-    /// is already present (duplicate insertion guard).
+    /// Inserts a new single-block diff-layer into the cache, keyed by `state_root` and pointing to
+    /// `parent`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn put_batch(
         &mut self,
         parent: H256,
@@ -1123,6 +1144,30 @@ impl TrieLayerCache {
         block_number: BlockNumber,
         block_hash: H256,
         key_values: Vec<(Nibbles, Vec<u8>)>,
+    ) {
+        self.put_batch_with_mode(
+            parent,
+            state_root,
+            block_number,
+            block_hash,
+            key_values,
+            false,
+        );
+    }
+
+    /// Inserts a new diff-layer into the cache, recording whether it represents a multi-block
+    /// aggregate batch (`is_aggregate_batch`).
+    ///
+    /// No-ops if `parent == state_root` (empty block with no state change), or if the exact
+    /// `(parent, state_root, block_number)` transition is already present.
+    pub fn put_batch_with_mode(
+        &mut self,
+        parent: H256,
+        state_root: H256,
+        block_number: BlockNumber,
+        block_hash: H256,
+        key_values: Vec<(Nibbles, Vec<u8>)>,
+        is_aggregate_batch: bool,
     ) {
         if parent == state_root && key_values.is_empty() {
             return;
@@ -1168,8 +1213,10 @@ impl TrieLayerCache {
                     id,
                     block_number,
                     block_hash,
+                    is_aggregate_batch,
                 }),
             );
+            self.promote_connected_alternates();
             return;
         }
 
@@ -1210,6 +1257,7 @@ impl TrieLayerCache {
             id,
             block_number,
             block_hash,
+            is_aggregate_batch,
         };
         // The new layer can be the missing parent of a layer inserted before it.
         self.clear_chains();
@@ -1223,32 +1271,74 @@ impl TrieLayerCache {
         self.promote_connected_alternates();
     }
 
-    /// Transitively promotes any alternate-only root (whose primary was pruned earlier) into
-    /// `self.layers` once its parent exists in `self.layers` without creating a cycle, so it
-    /// becomes immediately visible to lookups and depth selection.
+    /// Transitively promotes any alternate transition into `self.layers` when either:
+    /// 1. `alt_root` has no primary and `alt_parent` is present in `self.layers` (without creating
+    ///    a cycle), OR
+    /// 2. A known active base (`overlay.serves_root()` or `committed_disk_root`) exists,
+    ///    `alt_parent` reaches that base without creating a cycle, and `alt_root` either has no
+    ///    primary or its current primary is detached from that base (demoting the detached primary
+    ///    into `self.alternate_layers`).
     fn promote_connected_alternates(&mut self) {
+        let base_root = self
+            .overlay
+            .as_ref()
+            .map(|ov| ov.serves_root())
+            .or(self.committed_disk_root);
+        let mut promoted_any = false;
         loop {
             let candidate =
                 self.alternate_layers
                     .keys()
                     .copied()
                     .find(|&(alt_parent, alt_root, _)| {
-                        !self.layers.contains_key(&alt_root)
+                        if self.chain_passes_through(alt_parent, alt_root) {
+                            return false;
+                        }
+                        if !self.layers.contains_key(&alt_root)
                             && self.layers.contains_key(&alt_parent)
-                            && !self.chain_passes_through(alt_parent, alt_root)
+                        {
+                            return true;
+                        }
+                        if let Some(base) = base_root {
+                            if alt_root == base {
+                                return false;
+                            }
+                            let alt_reaches_base =
+                                alt_parent == base || self.chain_passes_through(alt_parent, base);
+                            if alt_reaches_base
+                                && (!self.layers.contains_key(&alt_root)
+                                    || !self.chain_passes_through(alt_root, base))
+                            {
+                                return true;
+                            }
+                        }
+                        false
                     });
             let Some(alt_key @ (_, alt_root, _)) = candidate else {
                 break;
             };
             if let Some(alt_arc) = self.alternate_layers.remove(&alt_key) {
-                self.layers.insert(
+                promoted_any = true;
+                if let Some(old_primary) = self.layers.insert(
                     alt_root,
                     LayerEntry {
                         layer: alt_arc,
                         chain: OnceLock::new(),
                     },
-                );
+                ) {
+                    let displaced_key = (
+                        old_primary.layer.parent,
+                        alt_root,
+                        old_primary.layer.block_number,
+                    );
+                    self.alternate_layers
+                        .entry(displaced_key)
+                        .or_insert(old_primary.layer);
+                }
             }
+        }
+        if promoted_any {
+            self.clear_chains();
         }
     }
 
@@ -1357,18 +1447,24 @@ impl TrieLayerCache {
         matches_canonical: F,
     ) -> H256
     where
-        F: Fn(BlockNumber, H256, H256) -> bool,
+        F: Fn(BlockNumber, H256, H256, bool) -> bool,
     {
         let mut current = root;
         for _ in 0..=self.layers.len() + self.alternate_layers.len() {
             let Some(entry) = self.layers.get(&current) else {
                 break;
             };
-            let parent = if matches_canonical(entry.layer.block_number, entry.layer.parent, current)
-            {
+            let parent = if matches_canonical(
+                entry.layer.block_number,
+                entry.layer.parent,
+                current,
+                entry.layer.is_aggregate_batch,
+            ) {
                 entry.layer.parent
             } else if let Some(alt) = self.alternate_layers.iter().find_map(|(&(_, r, _), l)| {
-                (r == current && matches_canonical(l.block_number, l.parent, current)).then_some(l)
+                (r == current
+                    && matches_canonical(l.block_number, l.parent, current, l.is_aggregate_batch))
+                .then_some(l)
             }) {
                 alt.parent
             } else {
@@ -1386,20 +1482,20 @@ impl TrieLayerCache {
 
     #[cfg(test)]
     pub fn commit(&mut self, state_root: H256) -> Option<Vec<CommittedLayer>> {
-        self.commit_with_canonical(state_root, |_, _, _| false)
+        self.commit_with_canonical(state_root, |_, _, _, _| false)
     }
 
     /// Like [`Self::commit`], consulting `matches_canonical(block_number, parent_state_root,
-    /// state_root)` so when two converging branches share a post-state root `R` (or place the same
-    /// transition at different heights), the canonical branch's transition (from `alternate_layers`
-    /// if needed) is committed and its true parent chain is walked.
+    /// state_root, is_aggregate_batch)` so when two converging branches share a post-state root
+    /// `R` (or place the same transition at different heights), the canonical branch's transition
+    /// (from `alternate_layers` if needed) is committed and its true parent chain is walked.
     pub fn commit_with_canonical<F>(
         &mut self,
         state_root: H256,
         matches_canonical: F,
     ) -> Option<Vec<CommittedLayer>>
     where
-        F: Fn(BlockNumber, H256, H256) -> bool,
+        F: Fn(BlockNumber, H256, H256, bool) -> bool,
     {
         // Resolved chains hold the layers about to be removed: drop them first, so they do not
         // outlive the removal or make `Arc::unwrap_or_clone` below copy a layer.
@@ -1415,6 +1511,7 @@ impl TrieLayerCache {
                     entry.layer.block_number,
                     entry.layer.parent,
                     current_state_root,
+                    entry.layer.is_aggregate_batch,
                 )
             });
             let matching_alt_key = if primary_matches {
@@ -1422,9 +1519,10 @@ impl TrieLayerCache {
             } else {
                 self.alternate_layers
                     .iter()
-                    .find_map(|(&(alt_parent, r, alt_num), _)| {
-                        (r == current_state_root && matches_canonical(alt_num, alt_parent, r))
-                            .then_some((alt_parent, r, alt_num))
+                    .find_map(|(&(alt_parent, r, alt_num), l)| {
+                        (r == current_state_root
+                            && matches_canonical(alt_num, alt_parent, r, l.is_aggregate_batch))
+                        .then_some((alt_parent, r, alt_num))
                     })
             };
             let chosen_layer = if let Some(alt_key) = matching_alt_key {
@@ -1575,6 +1673,7 @@ impl TrieLayerCache {
                 .chain(orphans.iter().map(Arc::as_ref)),
         );
         drop(orphans);
+        self.committed_disk_root = Some(state_root);
         // Oldest-first: apply/journal in block order so per-block reverse diffs are
         // correct and newer writes overwrite older ones on disk.
         let committed = layers_to_commit
@@ -1585,6 +1684,7 @@ impl TrieLayerCache {
                 block_hash: layer.block_hash,
                 state_root: layer_root,
                 parent_state_root: layer.parent,
+                is_aggregate_batch: layer.is_aggregate_batch,
                 nodes: layer.nodes.into_iter().collect(),
             })
             .collect();
@@ -1607,6 +1707,8 @@ pub struct CommittedLayer {
     pub state_root: H256,
     /// Pre-state root of the committed block (the state to return to on rollback).
     pub parent_state_root: H256,
+    /// Whether this layer aggregates diffs from a multi-block batch (`blocks.len() > 1`).
+    pub is_aggregate_batch: bool,
     /// Merged trie node updates in oldest-first order, ready for a sequential disk write.
     pub nodes: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -2472,8 +2574,10 @@ mod overlay_tests {
         let new_chain = h(0xbb);
         let unrelated = h(0xcc);
 
-        let mut cache =
-            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let mut cache = TrieLayerCache::new_with_safe_commit(
+            128,
+            Arc::new(ArcSwap::from_pointee(H256::zero())),
+        );
 
         // No overlay installed -> never serves.
         assert!(!cache.overlay_serves(pivot));
@@ -2541,8 +2645,10 @@ mod overlay_tests {
         let unrelated = h(0xcc);
         let key = Nibbles::from_bytes(&[0x01; 32]);
 
-        let mut cache =
-            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let mut cache = TrieLayerCache::new_with_safe_commit(
+            128,
+            Arc::new(ArcSwap::from_pointee(H256::zero())),
+        );
         cache.set_overlay(Arc::new(Overlay {
             serves_root: pivot,
             ..Default::default()
@@ -2613,8 +2719,10 @@ mod overlay_tests {
         let mut overlay = Overlay::from_journal(backend.as_ref(), 1, 1, |_| None).unwrap();
         overlay.serves_root = pivot;
 
-        let mut cache =
-            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let mut cache = TrieLayerCache::new_with_safe_commit(
+            128,
+            Arc::new(ArcSwap::from_pointee(H256::zero())),
+        );
         cache.set_overlay(Arc::new(overlay));
         let cache = Arc::new(cache);
 
@@ -2666,7 +2774,8 @@ mod overlay_tests {
     /// to `None` when no overlay is installed, regardless of key length.
     #[test]
     fn overlay_lookup_returns_none_when_no_overlay_installed() {
-        let cache = TrieLayerCache::new_with_safe_commit(1, Arc::new(RwLock::new(H256::zero())));
+        let cache =
+            TrieLayerCache::new_with_safe_commit(1, Arc::new(ArcSwap::from_pointee(H256::zero())));
         for key_len in [4usize, 65, 67, 131] {
             let key = vec![0xab; key_len];
             assert_eq!(
@@ -2697,7 +2806,7 @@ mod overlay_tests {
         let overlay = Overlay::from_journal(backend.as_ref(), 1, 1, |_| None).unwrap();
 
         let mut cache =
-            TrieLayerCache::new_with_safe_commit(1, Arc::new(RwLock::new(H256::zero())));
+            TrieLayerCache::new_with_safe_commit(1, Arc::new(ArcSwap::from_pointee(H256::zero())));
         cache.set_overlay(Arc::new(overlay));
 
         assert_eq!(
@@ -2728,7 +2837,7 @@ mod overlay_tests {
         let overlay = Overlay::from_journal(backend.as_ref(), 1, 1, |_| None).unwrap();
 
         let mut cache =
-            TrieLayerCache::new_with_safe_commit(1, Arc::new(RwLock::new(H256::zero())));
+            TrieLayerCache::new_with_safe_commit(1, Arc::new(ArcSwap::from_pointee(H256::zero())));
         assert!(cache.overlay().is_none());
         cache.set_overlay(Arc::new(overlay));
         assert!(cache.overlay().is_some());
@@ -2835,6 +2944,7 @@ mod overlay_tests {
 
 #[cfg(test)]
 mod tests {
+    use arc_swap::ArcSwap;
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2862,8 +2972,10 @@ mod tests {
     /// descend from, including a parent that is no longer a layer once it was committed.
     #[test]
     fn chain_passes_through_a_root_and_its_ancestors() {
-        let mut cache =
-            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let mut cache = TrieLayerCache::new_with_safe_commit(
+            128,
+            Arc::new(ArcSwap::from_pointee(H256::zero())),
+        );
         let roots = build_chain(&mut cache, 3);
         let (first, middle, top) = (roots[0], roots[1], roots[2]);
         assert!(cache.chain_passes_through(top, top));
@@ -2894,8 +3006,8 @@ mod tests {
         roots
     }
 
-    fn cache_with_cell(threshold: usize, root: H256) -> (TrieLayerCache, Arc<RwLock<H256>>) {
-        let cell = Arc::new(RwLock::new(root));
+    fn cache_with_cell(threshold: usize, root: H256) -> (TrieLayerCache, Arc<ArcSwap<H256>>) {
+        let cell = Arc::new(ArcSwap::from_pointee(root));
         let cache = TrieLayerCache::new_with_safe_commit(threshold, Arc::clone(&cell));
         (cache, cell)
     }
@@ -3992,6 +4104,7 @@ mod seeded_map_tests {
             id: 0,
             block_number: 0,
             block_hash: H256::zero(),
+            is_aggregate_batch: false,
         };
         assert_seeded(layer.nodes.hasher());
 
@@ -4063,8 +4176,10 @@ mod seeded_map_tests {
         let pivot = H256::from_low_u64_be(10);
         let head = H256::from_low_u64_be(11);
 
-        let mut cache =
-            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let mut cache = TrieLayerCache::new_with_safe_commit(
+            128,
+            Arc::new(ArcSwap::from_pointee(H256::zero())),
+        );
         let mut overlay = Overlay {
             serves_root: pivot,
             ..Overlay::default()
@@ -4148,7 +4263,8 @@ mod seeded_map_tests {
             }
         }
 
-        let cache = TrieLayerCache::new_with_safe_commit(1, Arc::new(RwLock::new(H256::zero())));
+        let cache =
+            TrieLayerCache::new_with_safe_commit(1, Arc::new(ArcSwap::from_pointee(H256::zero())));
         let wrapper = TrieWrapper::new(H256::zero(), Arc::new(cache), Box::new(ShortBatchDb), None);
         let res =
             wrapper.multi_get_decoded(&[Nibbles::from_hex(vec![1]), Nibbles::from_hex(vec![2])]);

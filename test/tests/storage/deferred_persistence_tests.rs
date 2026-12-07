@@ -782,9 +782,10 @@ fn open_state_trie_blocks_on_pending_root() {
     let (tx, rx) = mpsc::channel();
     let reader = store.clone();
     let handle = std::thread::spawn(move || {
-        // Must block here until the pending root is cleared.
-        let _trie = reader.open_state_trie(root).expect("open");
-        tx.send(()).unwrap();
+        // Must block here until the pending root is cleared, then reject the unmounted root
+        // rather than falling back to an unpinned disk read.
+        let res = reader.open_state_trie(root);
+        tx.send(res.is_err()).unwrap();
     });
 
     // While the root's layer is in-flight, the open must not return.
@@ -793,10 +794,15 @@ fn open_state_trie_blocks_on_pending_root() {
         "open_state_trie returned while the root's layer was still in-flight (stale-read window)"
     );
 
-    // Clearing the root (worker installed the layer) unblocks the open.
+    // Clearing the root (without installing a layer for it) unblocks the open and errors.
     store.clear_pending_root_for_test(root);
-    rx.recv_timeout(Duration::from_secs(5))
-        .expect("open_state_trie did not unblock after the layer was installed");
+    let rejected = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("open_state_trie did not unblock after the pending root cleared");
+    assert!(
+        rejected,
+        "unmounted root must be rejected rather than reading unpinned disk state"
+    );
     handle.join().unwrap();
 }
 

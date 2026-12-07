@@ -307,24 +307,29 @@ async fn apply_fork_choice_with_hook(
 
     // Finished all validations. Run mempool-maintenance invalidation, durable canonical DB commit,
     // guard disarmament, and post-commit follow-up inside a single non-cancellable `spawn_blocking`
-    // task owning `fcu_guard`, `safe_commit_pause`, and `maintenance_guard` so neither future
-    // cancellation nor Tokio runtime shutdown can drop guards mid-DB-write.
+    // task owning all guards inside a single struct whose field declaration order guarantees
+    // `maintenance_guard` ALWAYS drops BEFORE `safe_commit_pause` and `fcu_guard` — even if Tokio
+    // drops a queued task before it starts running.
+    struct FcuCommitGuards {
+        maintenance_guard: Option<crate::FcuMaintenanceRestoreGuard>,
+        safe_commit_pause: Option<ethrex_storage::SafeCommitPauseGuard>,
+        fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+    }
     let maintenance_guard =
         before_commit.map(Blockchain::invalidate_fcu_pool_maintenance_with_restore_guard);
+    let mut guards = FcuCommitGuards {
+        maintenance_guard,
+        safe_commit_pause,
+        fcu_guard,
+    };
     let commit_store = store.clone();
     let commit_head = head.clone();
     let safe_num = safe_res.map(|h| h.number);
     let finalized_num = finalized_res.map(|h| h.number);
     let commit_res = tokio::task::spawn_blocking(move || {
-        // Declare lock/pause guards first so Rust's reverse-order drop guarantees
-        // `maintenance_guard` finishes restoring BEFORE `safe_commit_pause` and `_fcu_guard`
-        // release on any error or unwind.
-        let _fcu_guard = fcu_guard;
-        let mut safe_commit_pause = safe_commit_pause;
-        let mut maintenance_guard = maintenance_guard;
         let head_number = commit_head.number;
         let outcome = commit_store.forkchoice_update_commit_durable_sync(
-            &_fcu_guard,
+            &guards.fcu_guard,
             &new_canonical_blocks,
             head_number,
             head_hash,
@@ -336,16 +341,16 @@ async fn apply_fork_choice_with_hook(
         // Durable commit boundary crossed: disarm maintenance restore on an actual head
         // transition (leaving no-op FCUs to restore any queued sweep for the unchanged head).
         if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed)
-            && let Some(guard) = maintenance_guard.as_mut()
+            && let Some(guard) = guards.maintenance_guard.as_mut()
         {
             guard.disarm();
         }
         if let Err(err) = commit_store.forkchoice_update_post_commit_sync(
-            &_fcu_guard,
+            &guards.fcu_guard,
             head_number,
             false,
             outcome,
-            &mut safe_commit_pause,
+            &mut guards.safe_commit_pause,
         ) {
             error!(
                 error = %err,
@@ -353,7 +358,7 @@ async fn apply_fork_choice_with_hook(
                 "post-commit forkchoice follow-up failed after durable canonical commit; preserving committed head"
             );
             if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed)
-                && let Some(guard) = safe_commit_pause.as_mut()
+                && let Some(guard) = guards.safe_commit_pause.as_mut()
             {
                 guard.disarm();
             }
@@ -955,27 +960,33 @@ async fn reorg_apply_deep(
 
     // Run durable canonical commit, guard disarmament at the durable commit boundary,
     // reconciliation arming, and safe-commit resume inside a single non-cancellable
-    // `spawn_blocking` task owning `reorg_guard`, `fcu_guard`, `safe_commit_pause`,
-    // `maintenance_guard`, and `abort_guard` so neither caller cancellation nor Tokio runtime
-    // shutdown can drop guards or fire rollback mid-DB-write.
+    // `spawn_blocking` task owning all guards inside a single struct whose field declaration order
+    // guarantees `abort_guard` and `maintenance_guard` ALWAYS drop BEFORE `safe_commit_pause`,
+    // `fcu_guard`, and `reorg_guard` — even if Tokio drops a queued task before it starts running.
+    struct ReorgCommitGuards {
+        abort_guard: Option<AbortReorgGuard>,
+        maintenance_guard: crate::FcuMaintenanceRestoreGuard,
+        safe_commit_pause: Option<ethrex_storage::SafeCommitPauseGuard>,
+        fcu_guard: tokio::sync::OwnedMutexGuard<()>,
+        _reorg_guard: crate::ReorgGuard,
+    }
     let maintenance_guard = blockchain.invalidate_fcu_pool_maintenance_with_restore_guard();
+    let mut guards = ReorgCommitGuards {
+        abort_guard,
+        maintenance_guard,
+        safe_commit_pause: Some(safe_commit_pause),
+        fcu_guard,
+        _reorg_guard: reorg_guard,
+    };
     let commit_store = store.clone();
     let commit_head = head.clone();
     let safe_num = safe_res.map(|h| h.number);
     let finalized_num = finalized_res.map(|h| h.number);
     let has_reorg_marker = reorg_marker.is_some();
     let commit_res = tokio::task::spawn_blocking(move || {
-        // Declare lock/pause guards first so Rust's reverse-order drop ALWAYS runs `abort_guard`
-        // rollback and `maintenance_guard` restoration BEFORE releasing `safe_commit_pause`,
-        // `_fcu_guard`, and `_reorg_guard` on any error or unwind.
-        let _reorg_guard = reorg_guard;
-        let _fcu_guard = fcu_guard;
-        let mut safe_commit_pause = Some(safe_commit_pause);
-        let mut maintenance_guard = maintenance_guard;
-        let mut abort_guard = abort_guard;
         let head_number = commit_head.number;
         let outcome = commit_store.forkchoice_update_commit_durable_sync(
-            &_fcu_guard,
+            &guards.fcu_guard,
             &new_canonical_blocks,
             head_number,
             head_hash,
@@ -987,18 +998,18 @@ async fn reorg_apply_deep(
         // Durable commit boundary crossed: disarm `abort_guard` IMMEDIATELY so no post-commit
         // failure (reconciliation arming or safe-root refresh) can discard the already-committed
         // canonical overlay/layers.
-        if let Some(guard) = abort_guard.as_mut() {
+        if let Some(guard) = guards.abort_guard.as_mut() {
             guard.disarm();
         }
         if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed) {
-            maintenance_guard.disarm();
+            guards.maintenance_guard.disarm();
         }
         if let Err(err) = commit_store.forkchoice_update_post_commit_sync(
-            &_fcu_guard,
+            &guards.fcu_guard,
             head_number,
             has_reorg_marker,
             outcome,
-            &mut safe_commit_pause,
+            &mut guards.safe_commit_pause,
         ) {
             error!(
                 error = %err,
@@ -1006,7 +1017,7 @@ async fn reorg_apply_deep(
                 "post-commit deep-reorg follow-up failed after durable canonical commit; preserving committed head"
             );
             if matches!(outcome, ethrex_storage::ForkchoiceCommitOutcome::Committed)
-                && let Some(guard) = safe_commit_pause.as_mut()
+                && let Some(guard) = guards.safe_commit_pause.as_mut()
             {
                 guard.disarm();
             }
@@ -1240,8 +1251,8 @@ fn run_reorg_replay(
         // `MissingOrCorruptBody(block_hash)` for targeted peer refetch while other DB I/O errors
         // still propagate as `InvalidForkChoice::StoreError`.
         let Some(header) = store.get_block_header_by_hash(block_hash)? else {
-            warn!(%number, %block_hash, "deep-reorg: side-chain block header missing; requesting refetch");
-            return Err(InvalidForkChoice::MissingOrCorruptBody(block_hash));
+            warn!(%number, %block_hash, "deep-reorg: side-chain block header missing; requesting sync");
+            return Err(InvalidForkChoice::Syncing);
         };
         let body = match handle.block_on(store.get_block_body_by_hash(block_hash)) {
             Ok(Some(body)) => body,

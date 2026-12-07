@@ -162,6 +162,11 @@ impl Trie {
 
     /// Retrieve an RLP-encoded value from the trie given its RLP-encoded path.
     pub fn get(&self, pathrlp: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
+        // An empty trie (`EMPTY_TRIE_HASH`) holds no entries; short-circuit before consulting
+        // flat-KV tables, which may hold rows for a different on-disk state root.
+        if !self.root.is_valid() {
+            return Ok(None);
+        }
         if self.db.supports_flatkeyvalue() {
             let path = Nibbles::from_bytes(pathrlp);
             if !self.dirty.contains(&path) && self.db().flatkeyvalue_computed(path.clone()) {

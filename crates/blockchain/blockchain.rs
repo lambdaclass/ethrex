@@ -5473,12 +5473,20 @@ impl Blockchain {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_gen = state.generation;
         state.generation = state.generation.wrapping_add(1);
         let prev_pending = state
             .pending
             .take()
+            .filter(|(work_gen, _)| *work_gen == prev_gen)
             .map(|(_, work)| work)
-            .or_else(|| state.active.as_ref().map(|(_, work)| work.clone()));
+            .or_else(|| {
+                state
+                    .active
+                    .as_ref()
+                    .filter(|(work_gen, _)| *work_gen == prev_gen)
+                    .map(|(_, work)| work.clone())
+            });
         (state.generation, prev_pending)
     }
 
@@ -5590,12 +5598,28 @@ impl Blockchain {
         impl Drop for RunningPanicGuard<'_> {
             fn drop(&mut self) {
                 if !self.disarmed {
-                    let mut state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.active = None;
-                    state.running = false;
+                    let restart = {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.active = None;
+                        if state.pending.is_some()
+                            && let Some(blockchain) =
+                                state.owner.as_ref().and_then(std::sync::Weak::upgrade)
+                            && let Ok(handle) = tokio::runtime::Handle::try_current()
+                        {
+                            // Keep `state.running = true` and spawn a replacement worker to drain
+                            // newer pending work that arrived before this worker panicked.
+                            Some((handle, blockchain))
+                        } else {
+                            state.running = false;
+                            None
+                        }
+                    };
+                    if let Some((handle, blockchain)) = restart {
+                        handle.spawn_blocking(move || blockchain.run_fcu_pool_maintenance_loop());
+                    }
                 }
             }
         }

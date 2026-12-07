@@ -211,6 +211,19 @@ impl SyncManager {
     /// and replaces the stored body on success. Also triggers [`Self::sync_to_head`] if
     /// `fcu_head` is not yet locally executed.
     pub fn refetch_block_body(&self, block_hash: H256, fcu_head: H256) {
+        let local_header = match self.store.get_block_header_by_hash(block_hash) {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                warn!(%block_hash, "body refetch: header missing locally; falling back to general sync");
+                self.sync_to_head(fcu_head);
+                return;
+            }
+            Err(err) => {
+                warn!(%block_hash, error = %err, "body refetch: failed to read local header; falling back to general sync");
+                self.sync_to_head(fcu_head);
+                return;
+            }
+        };
         let should_spawn = {
             let mut in_flight = self
                 .body_refetch_in_flight
@@ -224,35 +237,31 @@ impl SyncManager {
             }
         };
         if should_spawn {
+            struct ClearInFlight(Arc<std::sync::Mutex<std::collections::HashSet<H256>>>, H256);
+            impl Drop for ClearInFlight {
+                fn drop(&mut self) {
+                    let mut guard = self
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.remove(&self.1);
+                }
+            }
+            // Construct the release guard BEFORE spawning so even if the runtime drops the
+            // queued future before its first poll (e.g. during shutdown), the hash is still
+            // removed from `body_refetch_in_flight`.
+            let clear_guard = ClearInFlight(self.body_refetch_in_flight.clone(), block_hash);
             let mut peers = self.peer_handler.clone();
             let store = self.store.clone();
-            let in_flight = self.body_refetch_in_flight.clone();
             self.runtime.spawn(async move {
-                struct ClearInFlight(
-                    Arc<std::sync::Mutex<std::collections::HashSet<H256>>>,
-                    H256,
-                );
-                impl Drop for ClearInFlight {
-                    fn drop(&mut self) {
-                        let mut guard = self
-                            .0
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.remove(&self.1);
-                    }
-                }
-                let _clear = ClearInFlight(in_flight, block_hash);
-                let Ok(Some(header)) = store.get_block_header_by_hash(block_hash) else {
-                    warn!(%block_hash, "body refetch: header missing locally");
-                    return;
-                };
+                let _clear = clear_guard;
                 match peers
-                    .request_block_bodies(std::slice::from_ref(&header))
+                    .request_block_bodies(std::slice::from_ref(&local_header))
                     .await
                 {
                     Ok(Some(mut bodies)) if bodies.len() == 1 => {
                         let body = bodies.remove(0);
-                        let mut block = ethrex_common::types::Block::new(header, body);
+                        let mut block = ethrex_common::types::Block::new(local_header, body);
                         ethrex_blockchain::normalize_legacy_withdrawals(&mut block);
                         if let Err(err) = ethrex_common::types::validate_block_body(
                             &block.header,

@@ -760,19 +760,27 @@ async fn add_blocks_in_batch(
         return Err(err.into());
     }
 
-    let still_on_cycle_epoch = store.canonical_epoch() == *sync_epoch;
-    store
-        .forkchoice_update(
+    let Some(new_epoch) = store
+        .forkchoice_update_if_epoch_matches(
+            *sync_epoch,
             numbers_and_hashes,
             last_block_number,
             last_block_hash,
             None,
             None,
         )
-        .await?;
-    if still_on_cycle_epoch {
-        *sync_epoch = store.canonical_epoch();
-    }
+        .await?
+    else {
+        warn!(
+            expected_epoch = *sync_epoch,
+            first_block_number,
+            last_block_number,
+            %last_block_hash,
+            "FullSync batch superseded by a concurrent forkchoice update; skipping canonical head update"
+        );
+        return Ok(());
+    };
+    *sync_epoch = new_epoch;
 
     let execution_time: f64 = execution_start.elapsed().as_millis() as f64 / 1000.0;
     let blocks_per_second = blocks_len as f64 / execution_time;
