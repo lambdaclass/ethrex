@@ -964,3 +964,27 @@ fn proof_over_the_signature_hash_binds_the_nonce_fields() {
         "the signature hash must commit to nonce_keys"
     );
 }
+
+/// Admission decides a precompile's claim as block execution does (EIP-8141, Pure Context).
+/// A proof frame whose verifier is an active precompile halts, though SHA2-256, identity and P256VERIFY succeed on any input.
+#[test]
+fn an_active_precompile_proves_no_claim_at_admission() {
+    for precompile in [0x02, 0x04, 0x0100] {
+        let frame_tx = base_frame_tx_with_frames(vec![
+            Frame {
+                target: Some(Address::from_low_u64_be(precompile)),
+                gas_limit: 50_000,
+                ..secp256k1_proof_frame(sender_addr(), &[0u8; 65])
+            },
+            self_verify_frame(),
+        ]);
+        assert!(
+            !ethrex_levm::vm::validate_precompile_claims(
+                &frame_tx,
+                ethrex_common::types::Fork::Hegota,
+                &ethrex_crypto::NativeCrypto,
+            ),
+            "{precompile:#x} proves no claim"
+        );
+    }
+}

@@ -16,6 +16,7 @@ mod eip8037_tests;
 mod eip8038_tests;
 pub(crate) mod eip8141_stripped_proof_tests;
 mod eip8141_tests;
+mod eip8141_verifier_call_tests;
 mod eip8151_tests;
 mod eip8246_tests;
 mod eip8250_tests;

@@ -22,8 +22,7 @@ use crate::{
     opcode_tracer::LevmOpcodeTracer,
     opcodes::OpCodeFn,
     precompiles::{
-        self, SIZE_PRECOMPILES_CANCUN, SIZE_PRECOMPILES_HEGOTA, SIZE_PRECOMPILES_PRAGUE,
-        SIZE_PRECOMPILES_PRE_CANCUN,
+        self, SIZE_PRECOMPILES_CANCUN, SIZE_PRECOMPILES_PRAGUE, SIZE_PRECOMPILES_PRE_CANCUN,
     },
     tracing::LevmCallTracer,
     validation_observer::ValidationObserver,
@@ -138,7 +137,6 @@ impl Substate {
         }
         let n = u16::from_be_bytes([address.0[18], address.0[19]]);
         let max_contiguous: u64 = match self.fork {
-            f if f >= Fork::Hegota => SIZE_PRECOMPILES_HEGOTA,
             f if f >= Fork::Prague => SIZE_PRECOMPILES_PRAGUE,
             f if f >= Fork::Cancun => SIZE_PRECOMPILES_CANCUN,
             _ => SIZE_PRECOMPILES_PRE_CANCUN,
@@ -813,6 +811,57 @@ fn proof_frame_calldata(frame: &Frame, sig_hash: H256) -> Bytes {
     Bytes::from(calldata)
 }
 
+/// The gas a proof frame keeps for its verifier once it pays to reach it (EIP-8141).
+///
+/// The frame's own access sets hold the precompiles, so a precompile verifier is warm and any other is cold.
+/// `None` means that the frame cannot pay, and then its claim does not hold.
+fn proof_frame_verifier_gas(
+    frame: &Frame,
+    verifier_is_precompile: bool,
+    fork: Fork,
+) -> Option<u64> {
+    let access_cost = if verifier_is_precompile {
+        crate::gas_cost::WARM_ADDRESS_ACCESS_COST
+    } else {
+        crate::gas_cost::cold_account_access_cost(fork)
+    };
+    frame.gas_limit.checked_sub(access_cost)
+}
+
+/// Whether the claim of a proof frame holds when its verifier is a precompile (EIP-8141).
+///
+/// Only a protocol verifier evaluates a claim natively, with the frame's gas less the warm access.
+/// Another precompile halts, since no precompile takes `key || msg || proof`.
+/// Neither case reads state, so block execution and mempool admission both decide the claim here.
+fn precompile_claim_holds(
+    verifier: Address,
+    frame: &Frame,
+    sig_hash: H256,
+    fork: Fork,
+    cache: Option<&precompiles::PrecompileCache>,
+    crypto: &dyn Crypto,
+) -> Result<bool, VMError> {
+    let Some(mut gas_remaining) = proof_frame_verifier_gas(frame, true, fork) else {
+        return Ok(false);
+    };
+    if !precompiles::is_protocol_verifier(&verifier, fork) {
+        return Ok(false);
+    }
+    match precompiles::execute_precompile(
+        verifier,
+        &proof_frame_calldata(frame, sig_hash),
+        &mut gas_remaining,
+        fork,
+        cache,
+        crypto,
+        None,
+    ) {
+        Ok(_) => Ok(true),
+        Err(error) if error.should_propagate() => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Whether `verifier` is a precompile whose result depends on its input alone, so
 /// that a claim it verifies can be checked without reading any state.
 pub fn is_stateless_verifier(verifier: &Address, fork: Fork) -> bool {
@@ -841,23 +890,11 @@ pub fn validate_precompile_claims(
             if !is_stateless_verifier(&verifier, fork) {
                 return true;
             }
-            // A precompile is warm in the frame's own access sets.
-            let Some(mut gas_remaining) = frame
-                .gas_limit
-                .checked_sub(crate::gas_cost::WARM_ADDRESS_ACCESS_COST)
-            else {
-                return false;
-            };
-            precompiles::execute_precompile(
-                verifier,
-                &proof_frame_calldata(frame, sig_hash),
-                &mut gas_remaining,
-                fork,
-                None,
-                crypto,
-                None,
+            // An internal error rejects the transaction here, as `.is_ok()` did before.
+            matches!(
+                precompile_claim_holds(verifier, frame, sig_hash, fork, None, crypto),
+                Ok(true)
             )
-            .is_ok()
         })
 }
 
@@ -2296,12 +2333,12 @@ impl<'a> VM<'a> {
             // one must run that behaviour rather than the default code: the fixtures
             // bill such a frame the precompile's own cost (IDENTITY at 15 + 3/word)
             // on top of the target access, which is only reachable by executing it.
-            let target_is_precompile =
-                crate::precompiles::is_precompile(&target, self.env.config.fork, self.vm_type);
-            let runs_default_verify_code = !target_is_precompile
-                && frame.execution_mode() == FrameMode::Verify
-                && target_bytecode.is_empty()
-                && delegation.is_none();
+            let runs_default_verify_code = self.frame_runs_default_code(
+                frame,
+                &target,
+                target_bytecode.is_empty(),
+                delegation.is_some(),
+            );
 
             // EIP-8141, Rationale: "Cold/warm access costs for the frame's target
             // account are charged within the frame's own `gas_limit` through the
@@ -2375,7 +2412,11 @@ impl<'a> VM<'a> {
                     if let Some(recorder) = self.db.bal_recorder.as_mut() {
                         recorder.record_touched_address(auth_address);
                     }
-                    let code = self.db.get_account_code(auth_address)?.clone();
+                    let code = crate::utils::eip7702_delegate_code(
+                        self.db,
+                        auth_address,
+                        self.env.config.fork,
+                    )?;
                     (auth_address, code)
                 }
                 Some((auth_address, _)) => (auth_address, target_bytecode),
@@ -2561,11 +2602,7 @@ impl<'a> VM<'a> {
                 // restores — fixing the value-leak on a reverting SENDER frame.
                 do_frame_value_transfer!();
 
-                let frame_result = self.run_execution();
-                // run_execution returns early for a precompile target, before handle_state_backup.
-                if target_is_precompile && let Ok(ctx_result) = &frame_result {
-                    self.handle_state_backup(ctx_result, false)?;
-                }
+                let frame_result = self.run_frame_call(&target);
 
                 let result = match frame_result {
                     Ok(ctx_result) => {
@@ -3374,8 +3411,13 @@ impl<'a> VM<'a> {
                 self.substate.revert_backup();
                 self.restore_cache_state()?;
                 (false, frame.gas_limit)
-            } else if bytecode.is_empty() && !is_delegation_7702 {
-                // Default-code path (target has neither code nor a delegation).
+            } else if self.frame_runs_default_code(
+                frame,
+                &target,
+                bytecode.is_empty(),
+                is_delegation_7702,
+            ) {
+                // The default code, chosen as block execution chooses it.
                 if !frame.value.is_zero() {
                     self.transfer(sender, target, frame.value)?;
                 }
@@ -3431,7 +3473,7 @@ impl<'a> VM<'a> {
                     self.transfer(sender, target, frame.value)?;
                 }
 
-                let frame_result = self.run_execution();
+                let frame_result = self.run_frame_call(&target);
 
                 let result = match frame_result {
                     Ok(ctx_result) => {
@@ -3531,6 +3573,38 @@ impl<'a> VM<'a> {
         })
     }
 
+    /// Whether a frame runs the protocol default code instead of a call to its target (EIP-8141).
+    ///
+    /// Only a `VERIFY` frame whose resolved target has no code and no delegation does.
+    /// A precompile has no code, but a call runs it, or halts on a protocol verifier.
+    /// Block execution and the mempool prefix simulation both dispatch a frame by this rule.
+    fn frame_runs_default_code(
+        &self,
+        frame: &Frame,
+        target: &Address,
+        code_is_empty: bool,
+        delegated: bool,
+    ) -> bool {
+        frame.execution_mode() == FrameMode::Verify
+            && code_is_empty
+            && !delegated
+            && !self.address_is_precompile(target)
+    }
+
+    /// Run the call of a frame to `target`, already set up as the current call frame.
+    ///
+    /// `run_execution` returns early for a precompile target, before `handle_state_backup`, so it runs here.
+    /// Block execution and the mempool prefix simulation both run a frame call through this.
+    fn run_frame_call(&mut self, target: &Address) -> Result<ContextResult, VMError> {
+        let frame_result = self.run_execution();
+        if self.address_is_precompile(target)
+            && let Ok(ctx_result) = &frame_result
+        {
+            self.handle_state_backup(ctx_result, false)?;
+        }
+        frame_result
+    }
+
     /// Must run after `prepare_execution` so EIP-7702 delegation is already resolved into
     /// `bytecode`.
     #[inline(always)]
@@ -3540,6 +3614,9 @@ impl<'a> VM<'a> {
     /// with calldata `key || msg || proof`, where the canonical signature hash
     /// stands in for a zero `msg`. The claim holds if and only if that call
     /// succeeds, whatever it returns.
+    ///
+    /// A verifier that is a precompile but not a protocol verifier halts, so its
+    /// claim does not hold.
     ///
     /// The frame has its own EIP-2929 access sets, which hold only the active
     /// precompiles. The verifier's entry access is charged against them, so a
@@ -3564,13 +3641,8 @@ impl<'a> VM<'a> {
         let verifier = frame.target.unwrap_or(sender);
         let verifier_is_precompile = self.address_is_precompile(&verifier);
 
-        let access_cost = if verifier_is_precompile {
-            crate::gas_cost::WARM_ADDRESS_ACCESS_COST
-        } else {
-            crate::gas_cost::cold_account_access_cost(fork)
-        };
         // A frame that cannot pay for reaching its verifier halts before it runs.
-        let Some(gas_limit) = frame.gas_limit.checked_sub(access_cost) else {
+        let Some(gas_limit) = proof_frame_verifier_gas(frame, verifier_is_precompile, fork) else {
             return Ok(false);
         };
         // Entering a frame reads its target's account, which EIP-7928 records.
@@ -3585,22 +3657,14 @@ impl<'a> VM<'a> {
             return Ok(gas_limit >= ethrex_common::types::LEANSPHINCS_VERIFIER_GAS);
         }
 
-        let calldata = proof_frame_calldata(frame, sig_hash);
-
         if verifier_is_precompile {
-            // Precompiles are pure, so the claim is evaluated without an EVM.
-            let mut gas_remaining = gas_limit;
-            let result = precompiles::execute_precompile(
-                self.effective_precompile_address(verifier),
-                &calldata,
-                &mut gas_remaining,
+            return precompile_claim_holds(
+                verifier,
+                frame,
+                sig_hash,
                 fork,
                 self.db.store.precompile_cache(),
                 self.crypto,
-                self.stateless_validator,
-            );
-            return Ok(
-                Self::handle_precompile_result(result, gas_limit, gas_remaining)?.is_success(),
             );
         }
 
@@ -3613,6 +3677,7 @@ impl<'a> VM<'a> {
             return Ok(false);
         }
 
+        let calldata = proof_frame_calldata(frame, sig_hash);
         let entry_point = ethrex_common::types::frame_tx_entry_point();
         let call_frame = CallFrame::new(
             entry_point,  // msg_sender
@@ -3640,14 +3705,24 @@ impl<'a> VM<'a> {
         // Everything the pure context must neither see nor leave behind is set
         // aside for the call: the access sets, transient storage and logs of the
         // transaction (a fresh substate holds only the precompiles, which are warm
-        // by construction), the opcode table (the pure one halts on every
-        // instruction that reads beyond the verifier's input and code) and the
-        // mempool observer, whose rules the pure context already subsumes.
+        // by construction, and the protocol verifiers, which EIP-8141 warms here),
+        // the opcode table (the pure one halts on every instruction that reads
+        // beyond the verifier's input and code) and the mempool observer, whose
+        // rules the pure context already subsumes.
         let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
         let saved_call_frames = mem::take(&mut self.call_frames);
+        let protocol_verifiers = [
+            ethrex_common::types::FRAME_TX_SECP256K1_VERIFIER,
+            ethrex_common::types::FRAME_TX_P256_VERIFIER,
+            ethrex_common::types::FRAME_TX_LEANSPHINCS_VERIFIER,
+        ];
         let saved_substate = mem::replace(
             &mut self.substate,
-            Substate::from_accesses(fork, FxHashSet::default(), FxHashMap::default()),
+            Substate::from_accesses(
+                fork,
+                protocol_verifiers.into_iter().collect(),
+                FxHashMap::default(),
+            ),
         );
         let saved_opcode_table = mem::replace(&mut self.opcode_table, Self::pure_opcode_table());
         let saved_observer_active = mem::replace(&mut self.validation_observer.active, false);
@@ -4189,6 +4264,15 @@ impl<'a> VM<'a> {
         gas_limit: u64,
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
+        // EIP-8141: a proof frame evaluates a protocol verifier through its own path, not this one.
+        // Any other message call to one halts in the callee, which consumes the gas it was given.
+        if precompiles::is_protocol_verifier(&code_address, self.env.config.fork) {
+            return Self::handle_precompile_result(
+                Err(ExceptionalHalt::ProtocolVerifierCall(code_address).into()),
+                gas_limit,
+                *gas_remaining,
+            );
+        }
         let result = precompiles::execute_precompile(
             code_address,
             calldata,

@@ -11,6 +11,7 @@ use crate::{
         cold_account_access_cost, floor_tokens_in_access_list, total_cost_floor_per_token,
         tx_base_cost,
     },
+    precompiles::is_protocol_verifier,
     vm::{Substate, VM},
 };
 use ExceptionalHalt::OutOfGas;
@@ -266,9 +267,25 @@ pub fn eip7702_get_code(
     };
 
     accrued_substate.add_accessed_address(auth_address);
-    let authorized_bytecode = db.get_account_code(auth_address)?.clone();
+    let authorized_bytecode = eip7702_delegate_code(db, auth_address, fork)?;
 
     Ok((true, access_cost, auth_address, authorized_bytecode))
+}
+
+/// The code that a call through a delegation to `delegate` runs.
+///
+/// EIP-8141: a delegation to a protocol verifier runs empty code, whatever its account holds.
+pub(crate) fn eip7702_delegate_code(
+    db: &mut GeneralizedDatabase,
+    delegate: Address,
+    fork: Fork,
+) -> Result<Code, VMError> {
+    let code = db.get_account_code(delegate)?;
+    if is_protocol_verifier(&delegate, fork) {
+        // The read above stays: the delegate's code is read in either case.
+        return Ok(Code::default());
+    }
+    Ok(code.clone())
 }
 
 /// First half of [`eip7702_get_code`]: read `address`'s code and detect a
@@ -286,7 +303,9 @@ pub fn eip7702_peek_delegation(
     fork: Fork,
 ) -> Result<(Code, Option<(Address, u64)>), VMError> {
     let bytecode = db.get_account_code(address)?.clone();
-    if !code_has_delegation(bytecode.code())? {
+    // EIP-8141: a call to a protocol verifier halts whatever its code.
+    // So an indicator stored there names no delegate.
+    if !code_has_delegation(bytecode.code())? || is_protocol_verifier(&address, fork) {
         return Ok((bytecode, None));
     }
     let auth_address = get_authorized_address_from_code(bytecode.code())?;
