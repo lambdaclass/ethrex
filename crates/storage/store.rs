@@ -18247,8 +18247,10 @@ mod shard_read_tests {
         assert_eq!(shard_read_threads(1), 16);
         assert_eq!(shard_read_threads(4), 16);
         assert_eq!(shard_read_threads(6), 18);
+        assert_eq!(shard_read_threads(8), 24);
         assert_eq!(shard_read_threads(10), 30);
         assert_eq!(shard_read_threads(12), 32);
+        assert_eq!(shard_read_threads(16), 32);
         assert_eq!(shard_read_threads(32), 32);
 
         assert_eq!(speculative_worker_limit(0), 0);
@@ -18256,6 +18258,8 @@ mod shard_read_tests {
         assert_eq!(speculative_worker_limit(2), 1);
         assert_eq!(speculative_worker_limit(8), 2);
         assert_eq!(speculative_worker_limit(16), 4);
+        assert_eq!(speculative_worker_limit(18), 4);
+        assert_eq!(speculative_worker_limit(24), 6);
         assert_eq!(speculative_worker_limit(30), 7);
         assert_eq!(speculative_worker_limit(32), 8);
     }

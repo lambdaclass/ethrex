@@ -3579,16 +3579,90 @@ impl Drop for ReadAheadPoolLease {
     }
 }
 
+const GAS_DIAGNOSTICS_ENV: &str = "ETHREX_GAS_DIAGNOSTICS";
+
+fn parse_gas_diagnostics_env(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => {
+            ::tracing::warn!(
+                value = raw,
+                "Ignoring unparseable {GAS_DIAGNOSTICS_ENV}; expected 1/0, true/false, yes/no, or on/off"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GAS_DIAGNOSTICS_OVERRIDE_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn detailed_pre_amsterdam_gas_diagnostics_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = GAS_DIAGNOSTICS_OVERRIDE_FOR_TEST.get() {
+        return forced;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_gas_diagnostics_env(std::env::var(GAS_DIAGNOSTICS_ENV).ok().as_deref())
+    })
+}
+
+/// Whether the sequential `execute_block_pipeline` path should allocate and populate
+/// `BlockExecutionResult::tx_gas_breakdowns`.
+///
+/// Always `true` on Amsterdam+ (preserves EIP-8037 2D gas-dimension diagnostics); `false` by
+/// default on pre-Amsterdam unless opted in via `ETHREX_GAS_DIAGNOSTICS=1` (on a gas mismatch,
+/// `log_gas_used_mismatch` still emits its one-line error summary).
+fn should_collect_pipeline_gas_breakdowns(is_amsterdam: bool) -> bool {
+    is_amsterdam || detailed_pre_amsterdam_gas_diagnostics_enabled()
+}
+
+/// Registers a process-wide callback invoked on each persistent worker thread spawned by LEVM's
+/// process-lifetime warming pools (`read-ahead` and `warm-rewarm`), allowing storage backends
+/// (such as RocksDB with `io_uring`) to register those threads for inline batched reads.
+///
+/// Only the first hook installed takes effect. Install before either pool is lazily built
+/// (for example at process startup or during `Blockchain` construction).
+#[cfg(feature = "rayon")]
+static PERSISTENT_WORKER_START_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+#[cfg(feature = "rayon")]
+pub fn set_persistent_worker_start_hook(hook: fn()) -> bool {
+    PERSISTENT_WORKER_START_HOOK.set(hook).is_ok()
+}
+
+#[cfg(not(feature = "rayon"))]
+pub fn set_persistent_worker_start_hook(_hook: fn()) -> bool {
+    false
+}
+
+#[cfg(feature = "rayon")]
+fn build_read_ahead_pool_with_hook(
+    hook: Option<fn()>,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let mut builder = rayon::ThreadPoolBuilder::new()
+        .num_threads(READ_AHEAD_THREADS)
+        .thread_name(|i| format!("read-ahead-{i}"));
+    if let Some(hook) = hook {
+        builder = builder.start_handler(move |_| hook());
+    }
+    builder.build()
+}
+
 /// The read-ahead threads, kept for the life of the process so a block starts none.
 #[cfg(feature = "rayon")]
 fn read_ahead_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(READ_AHEAD_THREADS)
-            .thread_name(|i| format!("read-ahead-{i}"))
-            .build()
-        {
+        match build_read_ahead_pool_with_hook(PERSISTENT_WORKER_START_HOOK.get().copied()) {
             Ok(pool) => Some(pool),
             Err(err) => {
                 warn_contained(|| {
@@ -7798,13 +7872,18 @@ fn select_tail_monster_prelaunch<'a>(
     .next()
 }
 
+/// Upper bound on persistent `warm-rewarm` worker threads, budgeted in RocksDB's
+/// `REGISTERED_THREADS` process-lifetime `io_uring` slot cap.
+#[cfg(feature = "rayon")]
+const MAX_WAVE2_REWARM_THREADS: usize = 3;
+
 /// Shared sizing helper for the Wave-2 conflict re-warm pool and Wave-1's core reservation.
 #[cfg(feature = "rayon")]
 fn wave2_pool_threads(fast_cpus: usize) -> usize {
     match fast_cpus {
         0..=7 => 1,
         8..=12 => 2,
-        _ => 3,
+        _ => MAX_WAVE2_REWARM_THREADS,
     }
 }
 
@@ -7911,6 +7990,21 @@ fn try_acquire_pool_lease(
     try_acquire_wave2_lease(lease_flag).map(|lease| (pool, lease))
 }
 
+#[cfg(feature = "rayon")]
+fn build_wave2_rewarm_pool_with_hook(
+    threads: usize,
+    hook: Option<fn()>,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let threads = threads.clamp(1, MAX_WAVE2_REWARM_THREADS);
+    let mut builder = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("warm-rewarm-{i}"));
+    if let Some(hook) = hook {
+        builder = builder.start_handler(move |_| hook());
+    }
+    builder.build()
+}
+
 /// Dedicated small thread pool for Wave-2 conflict re-warming so waiting/scanning never
 /// occupies global Rayon workers needed by the concurrent merkleizer.
 #[cfg(feature = "rayon")]
@@ -7918,11 +8012,10 @@ fn wave2_rewarm_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads = wave2_pool_threads(ethrex_common::utils::effective_fast_cpus());
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("warm-rewarm-{i}"))
-            .build()
-        {
+        match build_wave2_rewarm_pool_with_hook(
+            threads,
+            PERSISTENT_WORKER_START_HOOK.get().copied(),
+        ) {
             Ok(pool) => Some(pool),
             Err(err) => {
                 warn_contained(|| {
@@ -10366,7 +10459,12 @@ impl LEVM {
 
         let n_txs = block.body.transactions.len();
         let mut receipts = Vec::with_capacity(n_txs);
-        let mut tx_gas_breakdowns: Vec<TxGasBreakdown> = Vec::with_capacity(n_txs);
+        let collect_gas_breakdowns = should_collect_pipeline_gas_breakdowns(is_amsterdam);
+        let mut tx_gas_breakdowns: Vec<TxGasBreakdown> = if collect_gas_breakdowns {
+            Vec::with_capacity(n_txs)
+        } else {
+            Vec::new()
+        };
         // Cumulative gas for receipts (POST-REFUND per EIP-7778)
         let mut cumulative_gas_used = 0_u64;
         // Block gas accounting (PRE-REFUND for Amsterdam+ per EIP-7778)
@@ -10695,11 +10793,13 @@ impl LEVM {
                     .store(next_executed, Ordering::Release);
             }
 
-            tx_gas_breakdowns.push(TxGasBreakdown::from_report(
-                tx_idx,
-                tx.hash(crypto),
-                &report,
-            ));
+            if collect_gas_breakdowns {
+                tx_gas_breakdowns.push(TxGasBreakdown::from_report(
+                    tx_idx,
+                    tx.hash(crypto),
+                    &report,
+                ));
+            }
 
             let remaining_txs = block.body.transactions.len().saturating_sub(tx_idx + 1);
             let flush_threshold = if remaining_txs <= 16 { 4 } else { 8 };
@@ -18495,6 +18595,237 @@ mod burned_fees_tests {
             "pre-LStar: burned_fees must be None"
         );
     }
+
+    struct GasDiagnosticsOverrideGuard {
+        prev: Option<bool>,
+    }
+
+    impl GasDiagnosticsOverrideGuard {
+        fn enter(enabled: bool) -> Self {
+            Self {
+                prev: GAS_DIAGNOSTICS_OVERRIDE_FOR_TEST.replace(Some(enabled)),
+            }
+        }
+    }
+
+    impl Drop for GasDiagnosticsOverrideGuard {
+        fn drop(&mut self) {
+            GAS_DIAGNOSTICS_OVERRIDE_FOR_TEST.set(self.prev);
+        }
+    }
+
+    fn prague_chain_config() -> ChainConfig {
+        ChainConfig {
+            amsterdam_time: None,
+            ..amsterdam_chain_config()
+        }
+    }
+
+    #[test]
+    fn gas_diagnostics_env_parser_and_pipeline_gate() {
+        assert!(!parse_gas_diagnostics_env(None));
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(parse_gas_diagnostics_env(Some(truthy)), "{truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(!parse_gas_diagnostics_env(Some(falsy)), "{falsy}");
+        }
+        assert!(!parse_gas_diagnostics_env(Some("maybe")));
+
+        {
+            let _off = GasDiagnosticsOverrideGuard::enter(false);
+            assert!(!should_collect_pipeline_gas_breakdowns(false));
+            assert!(should_collect_pipeline_gas_breakdowns(true));
+        }
+        {
+            let _on = GasDiagnosticsOverrideGuard::enter(true);
+            assert!(should_collect_pipeline_gas_breakdowns(false));
+            assert!(should_collect_pipeline_gas_breakdowns(true));
+        }
+    }
+
+    /// Pre-Amsterdam sequential `execute_block_pipeline` SHALL omit `tx_gas_breakdowns`
+    /// allocation/population by default on valid blocks, populate exact breakdowns when
+    /// `ETHREX_GAS_DIAGNOSTICS` is enabled, preserve identical gas/receipt/state results across
+    /// both modes, keep Amsterdam sequential breakdowns unconditionally populated, and retain
+    /// exact gas-mismatch classification and logging (one-line summary when disabled, full
+    /// per-tx breakdown when enabled).
+    #[test]
+    fn pre_amsterdam_pipeline_gas_breakdowns_disabled_and_enabled_valid_and_mismatch() {
+        use ethrex_common::{InvalidBlockError, validate_gas_used};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex, mpsc};
+
+        const BASE_FEE: u64 = 10;
+        let recipient_a = Address::from_low_u64_be(0xBEEF);
+        let recipient_b = Address::from_low_u64_be(0xCAFE);
+        let tx0 = signed_eth_transfer(recipient_a, 0, BASE_FEE);
+        let tx1 = signed_eth_transfer(recipient_b, 1, BASE_FEE);
+        let crypto = NativeCrypto;
+        let expected_hashes = [tx0.hash(&crypto), tx1.hash(&crypto)];
+
+        let mut valid_block = make_block_with_tx(tx0, BASE_FEE);
+        valid_block.body.transactions.push(tx1);
+        valid_block.header.gas_used = 42_000;
+
+        let run_seq = |cfg: ChainConfig, block: &Block, detailed: bool| {
+            let _guard = GasDiagnosticsOverrideGuard::enter(detailed);
+            let mut db = make_gen_db(cfg);
+            let (tx_sender, rx) = mpsc::channel();
+            let queue_len = AtomicUsize::new(0);
+            let (res, _bal) = LEVM::execute_block_pipeline(
+                block,
+                &mut db,
+                VMType::L1,
+                Some(tx_sender),
+                &queue_len,
+                &crypto,
+                None,
+                false,
+                None,
+                None,
+            )
+            .expect("sequential execute_block_pipeline succeeded");
+            let updates: Vec<_> = rx.into_iter().flatten().collect();
+            (res, updates)
+        };
+
+        // 1. Valid pre-Amsterdam block: disabled (default) vs enabled.
+        let (res_disabled, updates_disabled) = run_seq(prague_chain_config(), &valid_block, false);
+        let (res_enabled, updates_enabled) = run_seq(prague_chain_config(), &valid_block, true);
+
+        assert!(res_disabled.tx_gas_breakdowns.is_empty());
+        assert_eq!(
+            res_disabled.tx_gas_breakdowns.capacity(),
+            0,
+            "disabled pre-Amsterdam pipeline must not heap-allocate tx_gas_breakdowns"
+        );
+        assert_eq!(res_enabled.tx_gas_breakdowns.len(), 2);
+        for (idx, breakdown) in res_enabled.tx_gas_breakdowns.iter().enumerate() {
+            assert_eq!(breakdown.tx_index, idx);
+            assert_eq!(breakdown.tx_hash, expected_hashes[idx]);
+            assert_eq!(breakdown.status, crate::TxStatus::Success);
+            assert_eq!(breakdown.gas_used, 21_000);
+            assert_eq!(breakdown.gas_spent, 21_000);
+            assert_eq!(breakdown.regular_gas_used, 21_000);
+            assert_eq!(breakdown.state_gas_used, 0);
+        }
+
+        // Exact gas accounting, receipts, and state transitions must be identical.
+        assert_eq!(res_disabled.block_gas_used, 42_000);
+        assert_eq!(res_disabled.block_gas_used, res_enabled.block_gas_used);
+        assert_eq!(res_disabled.receipts, res_enabled.receipts);
+        assert_eq!(updates_disabled, updates_enabled);
+        assert!(validate_gas_used(res_disabled.block_gas_used, &valid_block.header).is_ok());
+        assert!(validate_gas_used(res_enabled.block_gas_used, &valid_block.header).is_ok());
+
+        // 2. Amsterdam sequential path MUST stay populated even when pre-Amsterdam diag is off.
+        let (res_amsterdam, _) = run_seq(amsterdam_chain_config(), &valid_block, false);
+        assert_eq!(
+            res_amsterdam.tx_gas_breakdowns.len(),
+            2,
+            "Amsterdam sequential pipeline must preserve tx_gas_breakdowns"
+        );
+
+        // 3. Gas mismatch: both modes classify InvalidBlockError::GasUsedMismatch identically
+        //    and emit the expected diagnostic log (one-liner when disabled, per-tx when enabled).
+        struct CaptureSubscriber {
+            messages: Arc<Mutex<Vec<String>>>,
+        }
+        struct MsgVisitor(String);
+        impl ::tracing::field::Visit for MsgVisitor {
+            fn record_debug(
+                &mut self,
+                field: &::tracing::field::Field,
+                value: &dyn std::fmt::Debug,
+            ) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+            fn record_str(&mut self, field: &::tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_string();
+                }
+            }
+        }
+        impl ::tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &::tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &::tracing::span::Attributes<'_>) -> ::tracing::span::Id {
+                ::tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &::tracing::span::Id, _values: &::tracing::span::Record<'_>) {}
+            fn record_follows_from(
+                &self,
+                _span: &::tracing::span::Id,
+                _follows: &::tracing::span::Id,
+            ) {
+            }
+            fn event(&self, event: &::tracing::Event<'_>) {
+                let mut v = MsgVisitor(String::new());
+                event.record(&mut v);
+                self.messages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(v.0);
+            }
+            fn enter(&self, _span: &::tracing::span::Id) {}
+            fn exit(&self, _span: &::tracing::span::Id) {}
+        }
+
+        let mut bad_block = valid_block;
+        bad_block.header.gas_used = 41_999;
+
+        for detailed in [false, true] {
+            let (res, _) = run_seq(prague_chain_config(), &bad_block, detailed);
+            let err = validate_gas_used(res.block_gas_used, &bad_block.header)
+                .expect_err("corrupted header.gas_used must fail validation");
+            assert!(
+                matches!(err, InvalidBlockError::GasUsedMismatch(42_000, 41_999)),
+                "unexpected error: {err:?}"
+            );
+
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = CaptureSubscriber {
+                messages: Arc::clone(&messages),
+            };
+            ::tracing::subscriber::with_default(subscriber, || {
+                crate::log_gas_used_mismatch(
+                    &res.tx_gas_breakdowns,
+                    bad_block.header.number,
+                    res.block_gas_used,
+                    bad_block.header.gas_used,
+                );
+            });
+            let logged = messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if detailed {
+                assert_eq!(
+                    logged.len(),
+                    3,
+                    "expected summary + 2 per-tx lines: {logged:?}"
+                );
+                assert_eq!(logged[0], "block gas_used mismatch");
+                assert_eq!(logged[1], "  tx breakdown");
+                assert_eq!(logged[2], "  tx breakdown");
+            } else {
+                assert_eq!(
+                    logged.len(),
+                    1,
+                    "expected one-line mismatch log: {logged:?}"
+                );
+                assert!(
+                    logged[0].contains("block gas_used mismatch"),
+                    "unexpected mismatch log: {:?}",
+                    logged[0]
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -21323,13 +21654,137 @@ mod reuse_tests {
         assert_eq!(bal_warm_pool_threads(12), 12);
         assert_eq!(bal_warm_pool_threads(32), 16);
 
+        assert_eq!(wave2_pool_threads(1), 1);
         assert_eq!(wave2_pool_threads(4), 1);
+        assert_eq!(wave2_pool_threads(6), 1);
+        assert_eq!(wave2_pool_threads(7), 1);
+        assert_eq!(wave2_pool_threads(8), 2);
         assert_eq!(wave2_pool_threads(12), 2);
+        assert_eq!(wave2_pool_threads(13), 3);
+        assert_eq!(wave2_pool_threads(16), 3);
         assert_eq!(wave2_pool_threads(32), 3);
+        assert!(wave2_pool_threads(256) <= MAX_WAVE2_REWARM_THREADS);
 
         assert_eq!(background_io_threads(4), 2);
         assert_eq!(background_io_threads(12), 3);
         assert_eq!(background_io_threads(32), 4);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn persistent_warming_pools_invoke_start_hook_on_every_worker() {
+        static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count_hook() {
+            HOOK_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        HOOK_CALLS.store(0, Ordering::Release);
+        let ra_pool =
+            build_read_ahead_pool_with_hook(Some(count_hook)).expect("read-ahead pool builds");
+        let ra_names: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        ra_pool.broadcast(|_| {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string();
+            ra_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(name);
+        });
+        assert_eq!(ra_pool.current_num_threads(), READ_AHEAD_THREADS);
+        assert_eq!(HOOK_CALLS.load(Ordering::Acquire), READ_AHEAD_THREADS);
+        assert!(
+            ra_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .all(|n| n.starts_with("read-ahead-"))
+        );
+
+        HOOK_CALLS.store(0, Ordering::Release);
+        let rw_pool = build_wave2_rewarm_pool_with_hook(99, Some(count_hook))
+            .expect("warm-rewarm pool builds");
+        let rw_names: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        rw_pool.broadcast(|_| {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string();
+            rw_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(name);
+        });
+        assert_eq!(rw_pool.current_num_threads(), MAX_WAVE2_REWARM_THREADS);
+        assert_eq!(HOOK_CALLS.load(Ordering::Acquire), MAX_WAVE2_REWARM_THREADS);
+        assert!(
+            rw_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .all(|n| n.starts_with("warm-rewarm-"))
+        );
+    }
+
+    /// End-to-end fresh-process check that installing the global hook via
+    /// [`set_persistent_worker_start_hook`] before lazy pool initialization invokes the hook on
+    /// every worker of the real `read_ahead_pool()` and `wave2_rewarm_pool()` singletons.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn persistent_warming_pools_wire_global_start_hook_end_to_end() {
+        const CHILD_ENV: &str = "ETHREX_TEST_VM_PERSISTENT_HOOK_CHILD";
+        const OK_MARKER: &str = "VM_PERSISTENT_HOOK_CHILD_OK";
+
+        if std::env::var(CHILD_ENV).is_err() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "backends::levm::reuse_tests::persistent_warming_pools_wire_global_start_hook_end_to_end",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains(OK_MARKER),
+                "missing marker {OK_MARKER}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        static GLOBAL_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn global_hook() {
+            GLOBAL_HOOK_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+        fn noop_hook() {}
+
+        assert!(
+            set_persistent_worker_start_hook(global_hook),
+            "fresh process must accept first hook installation"
+        );
+        assert!(
+            !set_persistent_worker_start_hook(noop_hook),
+            "subsequent hook installation must be a no-op"
+        );
+
+        let ra = read_ahead_pool().expect("real read_ahead_pool builds");
+        let rw = wave2_rewarm_pool().expect("real wave2_rewarm_pool builds");
+        ra.broadcast(|_| {});
+        rw.broadcast(|_| {});
+
+        let expected = READ_AHEAD_THREADS
+            + wave2_pool_threads(ethrex_common::utils::effective_fast_cpus())
+                .clamp(1, MAX_WAVE2_REWARM_THREADS);
+        assert_eq!(GLOBAL_HOOK_CALLS.load(Ordering::Acquire), expected);
+        println!("{OK_MARKER}");
     }
 
     #[cfg(feature = "rayon")]

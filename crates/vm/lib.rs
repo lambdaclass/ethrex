@@ -12,6 +12,7 @@ pub use backends::levm::check_2d_gas_allowance;
 /// Bounds the parallel Amsterdam path uses to reject an over-limit block early.
 pub use backends::levm::{
     CompletedGas, EarliestBalError, block_work_budget, check_minimum_block_work,
+    set_persistent_worker_start_hook,
 };
 pub use backends::{
     BlockExecutionResult, Evm, SimTxConfig, TxGasBreakdown, TxStatus, compute_burned_fees,
