@@ -58,7 +58,7 @@ fn key(seed: u8) -> Key {
 fn account_code(public_key: H256) -> Vec<u8> {
     let mut code = vec![
         0x60, 0x01, 0x60, 0x00, 0xB4, // PROOFPARAM(0x01, 0): verifier
-        0x60, 0x14, 0x14, // == LEANSPHINCS_VERIFIER
+        0x61, 0x81, 0xa3, 0x14, // == LEANSPHINCS_VERIFIER
         0x60, 0x00, 0x60, 0x00, 0xB4, // PROOFPARAM(0x00, 0): key
         0x7F, // PUSH32 public_key
     ];

@@ -28,8 +28,6 @@ pub const BLAKE2F_ELEMENT_SIZE: usize = 8;
 pub const SIZE_PRECOMPILES_PRE_CANCUN: u64 = 9;
 pub const SIZE_PRECOMPILES_CANCUN: u64 = 10;
 pub const SIZE_PRECOMPILES_PRAGUE: u64 = 17;
-/// Hegota adds the three EIP-8141 verifier precompiles at `0x12..=0x14`.
-pub const SIZE_PRECOMPILES_HEGOTA: u64 = 20;
 
 pub const BLS12_381_G1_MSM_PAIR_LENGTH: usize = 160;
 pub const BLS12_381_G2_MSM_PAIR_LENGTH: usize = 288;
@@ -505,13 +503,14 @@ pub fn execute_precompile(
         precompiles
             [u16::from_be_bytes([P256VERIFY.address.0[18], P256VERIFY.address.0[19]]) as usize] =
             Some(p_256_verify as PrecompileFn);
-        precompiles[SECP256K1_VERIFIER.address.0[19] as usize] =
-            Some(secp256k1_verifier as PrecompileFn);
-        precompiles[P256_VERIFIER.address.0[19] as usize] = Some(p256_verifier as PrecompileFn);
-        precompiles[LEANSPHINCS_VERIFIER.address.0[19] as usize] =
-            Some(leansphincs_verifier as PrecompileFn);
         precompiles
     };
+    // The EIP-8141 verifiers lie outside the range the table covers.
+    const VERIFIERS: [(Address, PrecompileFn); 3] = [
+        (SECP256K1_VERIFIER.address, secp256k1_verifier),
+        (P256_VERIFIER.address, p256_verifier),
+        (LEANSPHINCS_VERIFIER.address, leansphincs_verifier),
+    ];
 
     // EXECUTE precompile is dispatched before the const table (LStar runtime gate;
     // L1-only enforcement is at the is_precompile call site).
@@ -534,6 +533,12 @@ pub fn execute_precompile(
         .get(index)
         .copied()
         .flatten()
+        .or_else(|| {
+            VERIFIERS
+                .iter()
+                .find(|(verifier, _)| *verifier == address)
+                .map(|(_, precompile)| *precompile)
+        })
         .ok_or(VMError::Internal(InternalError::InvalidPrecompileAddress))?;
 
     // Check cache (skip identity -- copy is cheaper than lookup)

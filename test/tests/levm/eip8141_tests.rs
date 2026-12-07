@@ -3196,7 +3196,7 @@ mod verifier_precompile_tests {
     use ethrex_common::{Address, H256};
     use ethrex_levm::errors::VMError;
     use ethrex_levm::precompiles::{
-        is_precompile, leansphincs_verifier, p256_verifier, secp256k1_verifier,
+        execute_precompile, is_precompile, leansphincs_verifier, p256_verifier, secp256k1_verifier,
     };
     use ethrex_levm::vm::VMType;
 
@@ -3290,6 +3290,42 @@ mod verifier_precompile_tests {
             assert!(is_precompile(&verifier, Fork::Hegota, VMType::L1));
             assert!(!is_precompile(&verifier, Fork::Amsterdam, VMType::L1));
         }
+    }
+
+    /// EIP-8141 places the verifiers at `0x81a1`, `0x81a2` and `0x81a3`, and the
+    /// VM dispatches each one there.
+    #[test]
+    fn verifiers_live_at_the_eip_addresses() {
+        assert_eq!(
+            FRAME_TX_SECP256K1_VERIFIER,
+            Address::from_low_u64_be(0x81a1)
+        );
+        assert_eq!(FRAME_TX_P256_VERIFIER, Address::from_low_u64_be(0x81a2));
+        assert_eq!(
+            FRAME_TX_LEANSPHINCS_VERIFIER,
+            Address::from_low_u64_be(0x81a3)
+        );
+        for address in [0x12, 0x13, 0x14] {
+            assert!(!is_precompile(
+                &Address::from_low_u64_be(address),
+                Fork::Hegota,
+                VMType::L1
+            ));
+        }
+
+        let (_, input) = secp256k1_claim([0x11; 32]);
+        let mut gas = GAS;
+        let result = execute_precompile(
+            FRAME_TX_SECP256K1_VERIFIER,
+            &Bytes::from(input),
+            &mut gas,
+            Fork::Hegota,
+            None,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        );
+        assert_eq!(result.unwrap(), one());
+        assert_eq!(GAS - gas, SECP256K1_VERIFIER_GAS);
     }
 
     #[test]
@@ -3612,11 +3648,56 @@ mod proof_frame_tests {
         .0
     }
 
+    /// `GAS`, a `STATICCALL` with no gas to `SECP256K1_VERIFIER`, `GAS`: leaves
+    /// on the stack what the call cost, which is its access charge.
+    const VERIFIER_CALL_COST: [u8; 14] = [
+        0x5A, // GAS
+        0x5F, 0x5F, 0x5F, 0x5F, // PUSH0 x4: no return or call data
+        0x61, 0x81, 0xA1, // PUSH2 SECP256K1_VERIFIER
+        0x5F, // PUSH0: no gas
+        0xFA, // STATICCALL
+        0x50, // POP
+        0x5A, // GAS
+        0x90, // SWAP1
+        0x03, // SUB
+    ];
+
     fn is_invalid_proof(result: &Result<ExecutionReport, VMError>) -> bool {
         matches!(
             result,
             Err(VMError::TxValidation(TxValidationError::InvalidFrameProof))
         )
+    }
+
+    /// EIP-8141 warms the protocol verifiers in a proof frame's access sets, and
+    /// only there: a contract verifier reaches one warm, a later frame cold.
+    #[test]
+    fn a_protocol_verifier_is_warm_only_in_a_proof_frame() {
+        // The verifier reverts unless its call to the protocol verifier cost at
+        // most 1000 gas, the warm charge and not the cold one.
+        let mut verifier_code = VERIFIER_CALL_COST.to_vec();
+        verifier_code.extend_from_slice(&[
+            0x61, 0x03, 0xE8, // PUSH2 1000
+            0x11, // GT
+            0x60, 0x18, 0x57, // PUSH1 warm; JUMPI
+            0x5F, 0x5F, 0xFD, // REVERT(0, 0)
+            0x5B, 0x00, // JUMPDEST (warm); STOP
+        ]);
+        assert_eq!(verifier_code[0x18], 0x5B);
+        // The reader stores what the same call costs it.
+        let mut reader_code = VERIFIER_CALL_COST.to_vec();
+        reader_code.extend_from_slice(&[0x5F, 0x55, 0x00]); // SSTORE(0, cost); STOP
+
+        let (result, db) = run_with_proofs(
+            vec![contract_proof_frame()],
+            Bytes::from(reader_code),
+            &[(VERIFIER, U256::zero(), 1, Bytes::from(verifier_code))],
+        );
+        result.expect("the claim holds: the protocol verifier is warm in the proof frame");
+        assert!(
+            storage_of(&db, READER, 0) > U256::from(1000),
+            "outside a proof frame the protocol verifier is cold"
+        );
     }
 
     #[test]
@@ -4105,7 +4186,7 @@ mod proof_frame_tests {
     fn leansphincs_account_code(public_key: [u8; 32]) -> Bytes {
         let mut code = vec![
             0x60, 0x01, 0x60, 0x00, 0xB4, // PROOFPARAM(0x01, 0): verifier
-            0x60, 0x14, 0x14, // == LEANSPHINCS_VERIFIER
+            0x61, 0x81, 0xa3, 0x14, // == LEANSPHINCS_VERIFIER
             0x60, 0x00, 0x60, 0x00, 0xB4, // PROOFPARAM(0x00, 0): key
             0x7F, // PUSH32 public_key
         ];

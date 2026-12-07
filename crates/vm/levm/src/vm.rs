@@ -22,8 +22,7 @@ use crate::{
     opcode_tracer::LevmOpcodeTracer,
     opcodes::OpCodeFn,
     precompiles::{
-        self, SIZE_PRECOMPILES_CANCUN, SIZE_PRECOMPILES_HEGOTA, SIZE_PRECOMPILES_PRAGUE,
-        SIZE_PRECOMPILES_PRE_CANCUN,
+        self, SIZE_PRECOMPILES_CANCUN, SIZE_PRECOMPILES_PRAGUE, SIZE_PRECOMPILES_PRE_CANCUN,
     },
     tracing::LevmCallTracer,
     validation_observer::ValidationObserver,
@@ -138,7 +137,6 @@ impl Substate {
         }
         let n = u16::from_be_bytes([address.0[18], address.0[19]]);
         let max_contiguous: u64 = match self.fork {
-            f if f >= Fork::Hegota => SIZE_PRECOMPILES_HEGOTA,
             f if f >= Fork::Prague => SIZE_PRECOMPILES_PRAGUE,
             f if f >= Fork::Cancun => SIZE_PRECOMPILES_CANCUN,
             _ => SIZE_PRECOMPILES_PRE_CANCUN,
@@ -3640,14 +3638,24 @@ impl<'a> VM<'a> {
         // Everything the pure context must neither see nor leave behind is set
         // aside for the call: the access sets, transient storage and logs of the
         // transaction (a fresh substate holds only the precompiles, which are warm
-        // by construction), the opcode table (the pure one halts on every
-        // instruction that reads beyond the verifier's input and code) and the
-        // mempool observer, whose rules the pure context already subsumes.
+        // by construction, and the protocol verifiers, which EIP-8141 warms here),
+        // the opcode table (the pure one halts on every instruction that reads
+        // beyond the verifier's input and code) and the mempool observer, whose
+        // rules the pure context already subsumes.
         let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
         let saved_call_frames = mem::take(&mut self.call_frames);
+        let protocol_verifiers = [
+            ethrex_common::types::FRAME_TX_SECP256K1_VERIFIER,
+            ethrex_common::types::FRAME_TX_P256_VERIFIER,
+            ethrex_common::types::FRAME_TX_LEANSPHINCS_VERIFIER,
+        ];
         let saved_substate = mem::replace(
             &mut self.substate,
-            Substate::from_accesses(fork, FxHashSet::default(), FxHashMap::default()),
+            Substate::from_accesses(
+                fork,
+                protocol_verifiers.into_iter().collect(),
+                FxHashMap::default(),
+            ),
         );
         let saved_opcode_table = mem::replace(&mut self.opcode_table, Self::pure_opcode_table());
         let saved_observer_active = mem::replace(&mut self.validation_observer.active, false);

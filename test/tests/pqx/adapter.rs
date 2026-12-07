@@ -157,8 +157,8 @@ pub fn account_address(index: u64, _keys: &[KeyPair]) -> Address {
 pub fn account_code(kind: AccountKind, keys: &[KeyPair]) -> Vec<u8> {
     let verifier = FRAME_TX_LEANSPHINCS_VERIFIER.as_bytes();
     assert!(
-        verifier[..19].iter().all(|byte| *byte == 0),
-        "the verifier address fits in a PUSH1"
+        verifier[..18].iter().all(|byte| *byte == 0),
+        "the verifier address fits in a PUSH2"
     );
     let mut code = vec![0x60, 0x01]; // PUSH1 1: every check below is ANDed into it
     for (position, key) in key_sources(kind, keys).into_iter().enumerate() {
@@ -170,7 +170,8 @@ pub fn account_code(kind: AccountKind, keys: &[KeyPair]) -> Vec<u8> {
             0x60,
             frame,
             0xb4,
-            0x60,
+            0x61,
+            verifier[18],
             verifier[19],
             0x14,
             0x16,
