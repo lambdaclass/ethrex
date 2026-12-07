@@ -67,10 +67,12 @@
 pub mod api;
 pub mod backend;
 pub mod block_data_buffer;
+mod canonical_cache;
 pub mod error;
 pub mod journal;
 mod layering;
 pub mod migrations;
+mod recent_headers;
 pub mod rlp;
 pub mod store;
 pub mod trie;

@@ -297,6 +297,37 @@ pub struct PayloadStatus {
     pub witness: Option<Bytes>,
 }
 
+/// A [`PayloadStatus`] written with its keys in alphabetical order, the order a JSON tree
+/// (`serde_json::Value`) writes an object's keys in. Its bytes are the ones the status gets
+/// when turned into such a tree first, without the tree being built.
+pub(crate) struct PayloadStatusSortedKeys<'a>(pub &'a PayloadStatus);
+
+impl Serialize for PayloadStatusSortedKeys<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        /// The witness as [`PayloadStatus`] writes it.
+        struct Witness<'a>(&'a Option<Bytes>);
+
+        impl Serialize for Witness<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                optional_hex_bytes::serialize(self.0, serializer)
+            }
+        }
+
+        let status = self.0;
+        let fields = if status.witness.is_some() { 4 } else { 3 };
+        let mut object = serializer.serialize_struct("PayloadStatus", fields)?;
+        object.serialize_field("latestValidHash", &status.latest_valid_hash)?;
+        object.serialize_field("status", &status.status)?;
+        object.serialize_field("validationError", &status.validation_error)?;
+        if status.witness.is_some() {
+            object.serialize_field("witness", &Witness(&status.witness))?;
+        }
+        object.end()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum PayloadValidationStatus {
@@ -505,5 +536,37 @@ mod test {
         let json = serde_json::to_value(status).unwrap();
 
         assert_eq!(json["witness"], "0x1234");
+    }
+
+    /// The status written with sorted keys SHALL be byte for byte the status turned into
+    /// a JSON tree and written, for every status, with and without each optional field.
+    #[test]
+    fn sorted_key_status_matches_the_json_tree() {
+        let statuses = [
+            PayloadValidationStatus::Valid,
+            PayloadValidationStatus::Invalid,
+            PayloadValidationStatus::Syncing,
+            PayloadValidationStatus::Accepted,
+        ];
+        for status in statuses {
+            for latest_valid_hash in [None, Some(H256::repeat_byte(0xab))] {
+                for validation_error in [None, Some("bad \"block\"\n\u{1}é".to_string())] {
+                    for witness in [None, Some(Bytes::new()), Some(Bytes::from_static(&[1, 2]))] {
+                        let payload_status = PayloadStatus {
+                            status: status.clone(),
+                            latest_valid_hash,
+                            validation_error: validation_error.clone(),
+                            witness,
+                        };
+                        let tree = serde_json::to_value(&payload_status).unwrap();
+                        assert_eq!(
+                            serde_json::to_vec(&PayloadStatusSortedKeys(&payload_status)).unwrap(),
+                            serde_json::to_vec(&tree).unwrap(),
+                            "{tree}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

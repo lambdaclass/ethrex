@@ -15,7 +15,8 @@
 //! A large result already serialized is not copied next to its envelope: the response
 //! keeps the two apart ([`ResponseBytes::Spliced`]) and they are written one after the
 //! other, over HTTP as frames of a body whose length is known up front
-//! ([`VectoredJsonBody`]), over IPC with one vectored write.
+//! ([`VectoredJsonBody`]), over IPC with one vectored write. A batch holding such results
+//! keeps each of them apart in the same way ([`ResponseBytes::Chunks`]).
 
 use std::{
     convert::Infallible,
@@ -120,6 +121,9 @@ pub(crate) enum ResponseBytes {
     /// A success response whose result was already serialized: `envelope`, then `result`
     /// as it is, then [`SUCCESS_END`].
     Spliced { envelope: Vec<u8>, result: Bytes },
+    /// A batch holding spliced responses, as the chunks it is written in: each spliced
+    /// result as it is, and the bytes between two of them copied into one chunk.
+    Chunks(Vec<Bytes>),
 }
 
 impl From<Vec<u8>> for ResponseBytes {
@@ -131,32 +135,35 @@ impl From<Vec<u8>> for ResponseBytes {
 impl ResponseBytes {
     /// The response's length in bytes.
     pub(crate) fn len(&self) -> usize {
-        match self {
-            ResponseBytes::Whole(response) => response.len(),
-            ResponseBytes::Spliced { envelope, result } => envelope
-                .len()
-                .saturating_add(result.len())
-                .saturating_add(SUCCESS_END.len()),
-        }
+        self.parts()
+            .fold(0, |total, part| total.saturating_add(part.len()))
     }
 
-    /// The response's parts in the order they are written, empty past the last one.
-    pub(crate) fn parts(&self) -> [&[u8]; 3] {
-        match self {
-            ResponseBytes::Whole(response) => [response.as_slice(), &[], &[]],
+    /// The response's parts in the order they are written: three for a response kept
+    /// whole or spliced, the ones past its last empty, and one per chunk for a batch
+    /// written in chunks.
+    pub(crate) fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        let (single, single_parts, chunks): ([&[u8]; 3], usize, &[Bytes]) = match self {
+            ResponseBytes::Whole(response) => ([response.as_slice(), &[], &[]], 3, &[]),
             ResponseBytes::Spliced { envelope, result } => {
-                [envelope.as_slice(), result.as_ref(), SUCCESS_END]
+                ([envelope.as_slice(), result.as_ref(), SUCCESS_END], 3, &[])
             }
-        }
+            ResponseBytes::Chunks(chunks) => ([&[], &[], &[]], 0, chunks.as_slice()),
+        };
+        single
+            .into_iter()
+            .take(single_parts)
+            .chain(chunks.iter().map(Bytes::as_ref))
     }
 
-    /// The response in one buffer, allocated at its exact length when it was spliced.
+    /// The response in one buffer, allocated at its exact length when it was spliced or
+    /// written in chunks.
     pub(crate) fn into_vec(self) -> Vec<u8> {
         match self {
             ResponseBytes::Whole(response) => response,
-            spliced @ ResponseBytes::Spliced { .. } => {
-                let mut buf = Vec::with_capacity(spliced.len());
-                for part in spliced.parts() {
+            parted => {
+                let mut buf = Vec::with_capacity(parted.len());
+                for part in parted.parts() {
                     buf.extend_from_slice(part);
                 }
                 buf
@@ -243,6 +250,64 @@ pub(crate) fn write_batch(responses: Vec<ResponseBytes>) -> Vec<u8> {
     buf
 }
 
+/// Writes the responses of a batch as one JSON array. With no spliced response among
+/// them it is one buffer, as [`write_batch`] writes it. Otherwise each spliced result is
+/// kept as it is, a chunk of its own, and the bytes between two of them, envelopes, small
+/// responses and the array's punctuation, are copied into one chunk allocated at its exact
+/// length; the chunks are written one after the other (see [`VectoredJsonBody`]).
+pub(crate) fn write_batch_vectored(responses: Vec<ResponseBytes>) -> ResponseBytes {
+    if !responses
+        .iter()
+        .any(|response| matches!(response, ResponseBytes::Spliced { .. }))
+    {
+        return ResponseBytes::Whole(write_batch(responses));
+    }
+    // The length of each run of copied bytes, the one before each spliced result and the
+    // one after the last.
+    let mut runs = Vec::new();
+    let mut run = 1;
+    for (index, response) in responses.iter().enumerate() {
+        if index > 0 {
+            run += 1;
+        }
+        match response {
+            ResponseBytes::Spliced { envelope, .. } => {
+                runs.push(run + envelope.len());
+                run = SUCCESS_END.len();
+            }
+            copied => run += copied.len(),
+        }
+    }
+    runs.push(run + 1);
+
+    let mut runs = runs.into_iter();
+    let mut chunks = Vec::with_capacity(runs.len() * 2);
+    let mut copied = Vec::with_capacity(runs.next().unwrap_or_default());
+    copied.push(b'[');
+    for (index, response) in responses.into_iter().enumerate() {
+        if index > 0 {
+            copied.push(b',');
+        }
+        match response {
+            ResponseBytes::Spliced { envelope, result } => {
+                copied.extend_from_slice(&envelope);
+                let next = Vec::with_capacity(runs.next().unwrap_or_default());
+                chunks.push(Bytes::from(std::mem::replace(&mut copied, next)));
+                chunks.push(result);
+                copied.extend_from_slice(SUCCESS_END);
+            }
+            response => {
+                for part in response.parts() {
+                    copied.extend_from_slice(part);
+                }
+            }
+        }
+    }
+    copied.push(b']');
+    chunks.push(Bytes::from(copied));
+    ResponseBytes::Chunks(chunks)
+}
+
 /// An HTTP response carrying a JSON body, with the content type axum's `Json` sends.
 pub(crate) fn json_http_response(status: StatusCode, body: Vec<u8>) -> Response {
     (
@@ -268,36 +333,40 @@ pub(crate) fn json_http_response_bytes(status: StatusCode, response: ResponseByt
             ])),
         )
             .into_response(),
+        ResponseBytes::Chunks(chunks) => (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::new(VectoredJsonBody::new(chunks)),
+        )
+            .into_response(),
     }
 }
 
-/// An HTTP body sent as a few frames that are already in memory, whose total length is
+/// An HTTP body sent as frames that are already in memory, whose total length is
 /// declared up front: the server then sends a `Content-Length` header, as it does for a
 /// body of one buffer, and writes the frames one after the other without joining them.
 #[derive(Debug)]
-pub(crate) struct VectoredJsonBody {
+pub(crate) struct VectoredJsonBody<F = [Bytes; 3]> {
     /// The frames, the ones sent already left empty.
-    frames: [Bytes; 3],
+    frames: F,
     /// The first frame not sent yet.
     next: usize,
-}
-
-impl VectoredJsonBody {
-    pub(crate) fn new(frames: [Bytes; 3]) -> Self {
-        Self { frames, next: 0 }
-    }
-
     /// Bytes not sent yet.
-    fn remaining(&self) -> u64 {
-        self.frames
-            .iter()
-            .skip(self.next)
-            .map(|frame| frame.len() as u64)
-            .sum()
+    remaining: u64,
+}
+
+impl<F: AsRef<[Bytes]>> VectoredJsonBody<F> {
+    pub(crate) fn new(frames: F) -> Self {
+        let remaining = frames.as_ref().iter().map(|frame| frame.len() as u64).sum();
+        Self {
+            frames,
+            next: 0,
+            remaining,
+        }
     }
 }
 
-impl Body for VectoredJsonBody {
+impl<F: AsMut<[Bytes]> + Unpin> Body for VectoredJsonBody<F> {
     type Data = Bytes;
     type Error = Infallible;
 
@@ -306,10 +375,11 @@ impl Body for VectoredJsonBody {
         _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         let body = self.get_mut();
-        while let Some(frame) = body.frames.get_mut(body.next) {
+        while let Some(frame) = body.frames.as_mut().get_mut(body.next) {
             body.next += 1;
             // Empty frames are skipped, never sent.
             if !frame.is_empty() {
+                body.remaining = body.remaining.saturating_sub(frame.len() as u64);
                 return Poll::Ready(Some(Ok(Frame::data(std::mem::take(frame)))));
             }
         }
@@ -317,11 +387,11 @@ impl Body for VectoredJsonBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.remaining() == 0
+        self.remaining == 0
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.remaining())
+        SizeHint::with_exact(self.remaining)
     }
 }
 
@@ -509,22 +579,63 @@ mod tests {
         assert_eq!(single.capacity(), single.len());
     }
 
+    /// A batch holding spliced responses SHALL be written in chunks whose bytes are the
+    /// ones [`write_batch`] writes, each spliced result kept as it is, in a chunk of its
+    /// own; one with none SHALL be the very buffer `write_batch` writes.
+    #[test]
+    fn batches_keep_spliced_results_as_their_own_chunks() {
+        let id = RpcRequestId::String("q".to_string());
+        let large = raw_result(2 * MIN_SPLICED_RESULT_BYTES);
+        let other = raw_result(3 * MIN_SPLICED_RESULT_BYTES + 1);
+        let spliced =
+            |raw: &Bytes| response_parts(&id, Ok::<_, RpcErr>(RpcOutput::Raw(raw.clone())));
+        let small = || -> ResponseBytes { b"{\"a\":1}".to_vec().into() };
+        let error = || response_parts(&id, Err::<RpcOutput, _>(RpcErr::Internal("x".into())));
+        let batches: Vec<(Vec<ResponseBytes>, Vec<Option<&Bytes>>)> = vec![
+            (vec![spliced(&large)], vec![Some(&large)]),
+            (
+                vec![spliced(&large), spliced(&other)],
+                vec![Some(&large), Some(&other)],
+            ),
+            (vec![small(), spliced(&large), error()], vec![Some(&large)]),
+            (
+                vec![spliced(&large), small(), small(), spliced(&other), small()],
+                vec![Some(&large), Some(&other)],
+            ),
+        ];
+        for (responses, kept) in batches {
+            let expected = {
+                let copies: Vec<ResponseBytes> = responses
+                    .iter()
+                    .map(|response| {
+                        ResponseBytes::Whole(response.parts().flatten().copied().collect())
+                    })
+                    .collect();
+                write_batch(copies)
+            };
+            let batch = write_batch_vectored(responses);
+            let ResponseBytes::Chunks(chunks) = &batch else {
+                panic!("a batch with spliced responses is written in chunks");
+            };
+            // One chunk before each kept result, the result, and one after the last.
+            assert_eq!(chunks.len(), 2 * kept.len() + 1);
+            for (chunk, result) in chunks.iter().skip(1).step_by(2).zip(kept) {
+                assert_eq!(chunk.as_ptr(), result.unwrap().as_ptr(), "kept as it is");
+            }
+            assert_eq!(batch.len(), expected.len());
+            assert_eq!(batch.into_vec(), expected);
+        }
+        let whole = write_batch_vectored(vec![small(), error()]);
+        assert!(matches!(whole, ResponseBytes::Whole(_)));
+        assert_eq!(whole.into_vec(), write_batch(vec![small(), error()]));
+    }
+
     /// The body SHALL yield its non-empty frames in order, declare exactly the bytes it
     /// has left, and end only once none are left.
     #[test]
     fn vectored_body_declares_what_is_left() {
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        for frames in [
-            [
-                Bytes::from("{\"id\":1,"),
-                Bytes::from("[1,2]"),
-                Bytes::from("}"),
-            ],
-            [Bytes::from("{"), Bytes::new(), Bytes::from("}")],
-            [Bytes::new(), Bytes::new(), Bytes::new()],
-        ] {
-            let expected: Vec<u8> = frames.iter().flat_map(|f| f.to_vec()).collect();
-            let mut body = VectoredJsonBody::new(frames);
+        fn drain<F: AsMut<[Bytes]> + Unpin>(mut body: VectoredJsonBody<F>, expected: &[u8]) {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
             let mut sent = Vec::new();
             loop {
                 let left = (expected.len() - sent.len()) as u64;
@@ -542,6 +653,23 @@ mod tests {
             }
             assert_eq!(sent, expected);
             assert!(body.is_end_stream());
+        }
+        for frames in [
+            [
+                Bytes::from("{\"id\":1,"),
+                Bytes::from("[1,2]"),
+                Bytes::from("}"),
+            ],
+            [Bytes::from("{"), Bytes::new(), Bytes::from("}")],
+            [Bytes::new(), Bytes::new(), Bytes::new()],
+        ] {
+            let expected: Vec<u8> = frames.iter().flat_map(|f| f.to_vec()).collect();
+            drain(VectoredJsonBody::new(frames.clone()), &expected);
+            // Any number of frames, as a batch written in chunks has.
+            let mut many = frames.to_vec();
+            many.extend(frames);
+            let expected = [expected.clone(), expected].concat();
+            drain(VectoredJsonBody::new(many), &expected);
         }
     }
 

@@ -10,8 +10,18 @@ use tracing::{error, info, warn};
 use crate::{
     Blockchain,
     error::{ChainError, ForkChoiceElement, InvalidForkChoice},
-    is_canonical,
 };
+
+/// Whether `block_hash` is the canonical block at `block_number`, read on the calling
+/// thread: the head and the recent heights the store keeps in memory answer without
+/// reading the database.
+fn is_canonical(
+    store: &Store,
+    block_number: BlockNumber,
+    block_hash: BlockHash,
+) -> Result<bool, StoreError> {
+    Ok(store.get_canonical_block_hash_sync(block_number)? == Some(block_hash))
+}
 
 /// Computes the maximum reorg depth ethrex will accept for a given fork-choice update.
 ///
@@ -80,6 +90,27 @@ pub async fn apply_fork_choice(
     finalized_hash: H256,
     max_reorg_depth: Option<u64>,
 ) -> Result<BlockHeader, InvalidForkChoice> {
+    apply_fork_choice_given_head(
+        store,
+        head_hash,
+        None,
+        safe_hash,
+        finalized_hash,
+        max_reorg_depth,
+    )
+    .await
+}
+
+/// [`apply_fork_choice`] given `known_head`, when given the header of `head_hash`, read by
+/// the caller, so it is not read again.
+async fn apply_fork_choice_given_head(
+    store: &Store,
+    head_hash: H256,
+    known_head: Option<BlockHeader>,
+    safe_hash: H256,
+    finalized_hash: H256,
+    max_reorg_depth: Option<u64>,
+) -> Result<BlockHeader, InvalidForkChoice> {
     if head_hash.is_zero() {
         return Err(InvalidForkChoice::InvalidHeadHash);
     }
@@ -96,7 +127,10 @@ pub async fn apply_fork_choice(
         None
     };
 
-    let head_res = store.get_block_header_by_hash(head_hash)?;
+    let head_res = match known_head {
+        Some(head) => Some(head),
+        None => store.get_block_header_by_hash(head_hash)?,
+    };
 
     if !safe_hash.is_zero() {
         check_order(&safe_res, &head_res, ForkChoiceElement::Safe)?;
@@ -122,7 +156,7 @@ pub async fn apply_fork_choice(
         // links directly to `latest`, and has reorg_depth == 0.
         (false, vec![(head.number, head_hash)])
     } else {
-        let head_is_canonical = is_canonical(store, head.number, head_hash).await?;
+        let head_is_canonical = is_canonical(store, head.number, head_hash)?;
 
         // execution-apis PR 786: the no-reorg skip is only allowed when there is a known
         // finalized block and the head is at or below it on the canonical chain. Skipping for
@@ -144,7 +178,7 @@ pub async fn apply_fork_choice(
             && head.number < latest
             && head.number <= stored_finalized
             && head_is_canonical
-            && store.has_state_root(head.state_root)?
+            && store.has_state_root_memoized(head.state_root)?
         {
             return Err(InvalidForkChoice::NewHeadAlreadyCanonical);
         }
@@ -200,7 +234,7 @@ pub async fn apply_fork_choice(
 
     // Check that finalized and safe blocks are part of the new canonical chain.
     if let Some(ref finalized) = finalized_res
-        && !((is_canonical(store, finalized.number, finalized_hash).await?
+        && !((is_canonical(store, finalized.number, finalized_hash)?
             && finalized.number <= link_block_number)
             || (finalized.number == head.number && finalized_hash == head_hash)
             || new_canonical_blocks.contains(&(finalized.number, finalized_hash)))
@@ -212,8 +246,7 @@ pub async fn apply_fork_choice(
     }
 
     if let Some(ref safe) = safe_res
-        && !((is_canonical(store, safe.number, safe_hash).await?
-            && safe.number <= link_block_number)
+        && !((is_canonical(store, safe.number, safe_hash)? && safe.number <= link_block_number)
             || (safe.number == head.number && safe_hash == head_hash)
             || new_canonical_blocks.contains(&(safe.number, safe_hash)))
     {
@@ -241,7 +274,7 @@ pub async fn apply_fork_choice(
     // If the state can't be constructed from the DB, the caller starts a sync
     // toward the head instead of ignoring the FCU.
     // TODO(#5564): handle arbitrary reorgs
-    if !store.has_state_root(link_header.state_root)? {
+    if !store.has_state_root_memoized(link_header.state_root)? {
         warn!(
             link_block=%link_block_hash,
             link_number=%link_header.number,
@@ -253,11 +286,15 @@ pub async fn apply_fork_choice(
 
     // Finished all validations.
 
+    // The header in hand is the head's: the store need not read it again. An update that
+    // changes nothing on disk (the committed head confirmed again with the same safe and
+    // finalized blocks) skips the write there.
     store
-        .forkchoice_update(
+        .forkchoice_update_with_head(
             new_canonical_blocks,
             head.number,
             head_hash,
+            head.clone(),
             safe_res.map(|h| h.number),
             finalized_res.map(|h| h.number),
         )
@@ -270,8 +307,40 @@ pub async fn apply_fork_choice(
     );
 
     // Keep the journal-length gauge current in steady state (it shrinks as
-    // finality pruning runs), not just after deep reorgs. O(1) via first/last key.
-    metrics!(
+    // finality pruning runs), not just after deep reorgs.
+    metrics!(refresh_journal_length_metric(store););
+
+    Ok(head)
+}
+
+/// Sets the journal-length gauge on a blocking thread, off the forkchoice path: it reads
+/// the journal's first and last keys, two iterator seeks. One refresh runs at a time; an
+/// update that commits while one runs is reflected by a later update's refresh.
+#[cfg(feature = "metrics")]
+fn refresh_journal_length_metric(store: &Store) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+    /// Lets the next refresh run once this one ends, even by a panic.
+    struct Refreshing;
+
+    impl Drop for Refreshing {
+        fn drop(&mut self) {
+            REFRESHING.store(false, Ordering::Release);
+        }
+    }
+
+    if REFRESHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let refreshing = Refreshing;
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let store = store.clone();
+    runtime.spawn_blocking(move || {
+        let _refreshing = refreshing;
         use ethrex_metrics::reorg::METRICS_REORG;
         let journal_len = match (
             store.lowest_state_history_block_number(),
@@ -281,9 +350,7 @@ pub async fn apply_fork_choice(
             _ => 0,
         };
         METRICS_REORG.journal_length.set(journal_len);
-    );
-
-    Ok(head)
+    });
 }
 
 // Checks that block 1 is prior to block 2 and that if the second is present, the first one is too.
@@ -346,7 +413,7 @@ async fn find_link_with_canonical_chain(
             Err(error) => return Err(error),
         };
 
-        if is_canonical(store, block_number, parent_hash).await? {
+        if is_canonical(store, block_number, parent_hash)? {
             return Ok(Some(branch));
         } else {
             branch.push((block_number, parent_hash));
@@ -406,6 +473,25 @@ pub async fn apply_fork_choice_with_deep_reorg(
     safe_hash: H256,
     finalized_hash: H256,
 ) -> Result<BlockHeader, InvalidForkChoice> {
+    apply_fork_choice_with_deep_reorg_given_head(
+        blockchain,
+        head_hash,
+        None,
+        safe_hash,
+        finalized_hash,
+    )
+    .await
+}
+
+/// [`apply_fork_choice_with_deep_reorg`] for a caller that has read the header of
+/// `head_hash` already, `head`, so it is not read again.
+pub async fn apply_fork_choice_with_deep_reorg_given_head(
+    blockchain: &Blockchain,
+    head_hash: H256,
+    head: Option<BlockHeader>,
+    safe_hash: H256,
+    finalized_hash: H256,
+) -> Result<BlockHeader, InvalidForkChoice> {
     // Short-circuit when a previous deep-reorg apply is still in flight. The CL
     // retries on SYNCING; once the in-progress reorg completes, the next FCU
     // is processed normally.
@@ -415,7 +501,16 @@ pub async fn apply_fork_choice_with_deep_reorg(
 
     let store = blockchain.store();
     let max_reorg_depth = blockchain.options.max_reorg_depth;
-    match apply_fork_choice(store, head_hash, safe_hash, finalized_hash, max_reorg_depth).await {
+    match apply_fork_choice_given_head(
+        store,
+        head_hash,
+        head.filter(|head| head.hash() == head_hash),
+        safe_hash,
+        finalized_hash,
+        max_reorg_depth,
+    )
+    .await
+    {
         Ok(header) => Ok(header),
         Err(InvalidForkChoice::StateNotReachable) => {
             info!(%head_hash, "head state not reachable from disk; attempting deep-reorg apply");
@@ -492,7 +587,7 @@ async fn reorg_apply_deep(
     //    parent, but we still need to add head itself via the replay loop.
     //
     // Pre-compute head_is_canonical so the replay list below can disambiguate.
-    let head_is_canonical = is_canonical(store, head.number, head_hash).await?;
+    let head_is_canonical = is_canonical(store, head.number, head_hash)?;
 
     // Branch is head's non-canonical ancestors, in descending order. The
     // deepest entry's `(number-1)` is the pivot. Head itself is NOT in the

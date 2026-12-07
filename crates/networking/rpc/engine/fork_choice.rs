@@ -1,6 +1,6 @@
 use ethrex_blockchain::{
     error::{ChainError, InvalidForkChoice},
-    fork_choice::apply_fork_choice_with_deep_reorg,
+    fork_choice::apply_fork_choice_with_deep_reorg_given_head,
     payload::{BuildPayloadArgs, create_payload},
 };
 use ethrex_common::types::{BlockHeader, ELASTICITY_MULTIPLIER};
@@ -9,11 +9,12 @@ use serde_json::{Value, value::RawValue};
 use tracing::{debug, info, warn};
 
 use crate::{
-    rpc::{RpcApiContext, RpcHandler},
+    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     subscription_manager::SubscriptionManagerProtocol,
     types::{
         fork_choice::{
-            ForkChoiceResponse, ForkChoiceState, PayloadAttributesV3, PayloadAttributesV4,
+            ForkChoiceResponse, ForkChoiceResponseSortedKeys, ForkChoiceState, PayloadAttributesV3,
+            PayloadAttributesV4,
         },
         payload::PayloadStatus,
     },
@@ -125,8 +126,24 @@ impl RpcHandler for ForkChoiceUpdatedV1 {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let (head_block_opt, mut response) =
-            handle_forkchoice(&self.fork_choice_state, context.clone(), 1).await?;
+        response_value(self.handle_typed(context).await?)
+    }
+}
+
+impl TypedRpcHandler for ForkChoiceUpdatedV1 {
+    type Output = ForkChoiceResponseSortedKeys;
+
+    async fn handle_typed(
+        &self,
+        context: RpcApiContext,
+    ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
+        let (head_block_opt, mut response) = handle_forkchoice(
+            &self.fork_choice_state,
+            context.clone(),
+            1,
+            self.payload_attributes.is_some(),
+        )
+        .await?;
         if let (Some(head_block), Some(attributes)) = (head_block_opt, &self.payload_attributes) {
             let chain_config = context.storage.get_chain_config();
             if chain_config.is_cancun_activated(attributes.timestamp) {
@@ -138,7 +155,7 @@ impl RpcHandler for ForkChoiceUpdatedV1 {
             let payload_id = build_payload(attributes, context, &self.fork_choice_state, 1).await?;
             response.set_id(payload_id);
         }
-        serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(ForkChoiceResponseSortedKeys(response))
     }
 }
 
@@ -158,8 +175,24 @@ impl RpcHandler for ForkChoiceUpdatedV2 {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let (head_block_opt, mut response) =
-            handle_forkchoice(&self.fork_choice_state, context.clone(), 2).await?;
+        response_value(self.handle_typed(context).await?)
+    }
+}
+
+impl TypedRpcHandler for ForkChoiceUpdatedV2 {
+    type Output = ForkChoiceResponseSortedKeys;
+
+    async fn handle_typed(
+        &self,
+        context: RpcApiContext,
+    ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
+        let (head_block_opt, mut response) = handle_forkchoice(
+            &self.fork_choice_state,
+            context.clone(),
+            2,
+            self.payload_attributes.is_some(),
+        )
+        .await?;
         if let (Some(head_block), Some(attributes)) = (head_block_opt, &self.payload_attributes) {
             let chain_config = context.storage.get_chain_config();
             if chain_config.is_cancun_activated(attributes.timestamp) {
@@ -174,7 +207,7 @@ impl RpcHandler for ForkChoiceUpdatedV2 {
             let payload_id = build_payload(attributes, context, &self.fork_choice_state, 2).await?;
             response.set_id(payload_id);
         }
-        serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(ForkChoiceResponseSortedKeys(response))
     }
 }
 
@@ -206,14 +239,30 @@ impl RpcHandler for ForkChoiceUpdatedV3 {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let (head_block_opt, mut response) =
-            handle_forkchoice(&self.fork_choice_state, context.clone(), 3).await?;
+        response_value(self.handle_typed(context).await?)
+    }
+}
+
+impl TypedRpcHandler for ForkChoiceUpdatedV3 {
+    type Output = ForkChoiceResponseSortedKeys;
+
+    async fn handle_typed(
+        &self,
+        context: RpcApiContext,
+    ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
+        let (head_block_opt, mut response) = handle_forkchoice(
+            &self.fork_choice_state,
+            context.clone(),
+            3,
+            self.payload_attributes.is_some(),
+        )
+        .await?;
         if let (Some(head_block), Some(attributes)) = (head_block_opt, &self.payload_attributes) {
             validate_attributes_v3(attributes, &head_block, &context)?;
             let payload_id = build_payload(attributes, context, &self.fork_choice_state, 3).await?;
             response.set_id(payload_id);
         }
-        serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(ForkChoiceResponseSortedKeys(response))
     }
 }
 
@@ -256,19 +305,40 @@ impl RpcHandler for ForkChoiceUpdatedV4 {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        response_value(self.handle_typed(context).await?)
+    }
+}
+
+impl TypedRpcHandler for ForkChoiceUpdatedV4 {
+    type Output = ForkChoiceResponseSortedKeys;
+
+    async fn handle_typed(
+        &self,
+        context: RpcApiContext,
+    ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         // The custody set update runs independently of the fork choice update
         // (execution-apis amsterdam.md, engine_forkchoiceUpdatedV4 §3.4), so it is
         // applied before any early return from the forkchoice flow.
         apply_custody_update(&context, self.custody_columns);
-        let (head_block_opt, mut response) =
-            handle_forkchoice(&self.fork_choice_state, context.clone(), 4).await?;
+        let (head_block_opt, mut response) = handle_forkchoice(
+            &self.fork_choice_state,
+            context.clone(),
+            4,
+            self.payload_attributes.is_some(),
+        )
+        .await?;
         if let (Some(head_block), Some(attributes)) = (head_block_opt, &self.payload_attributes) {
             validate_attributes_v4(attributes, &head_block, &context)?;
             let payload_id = build_payload_v4(attributes, context, &self.fork_choice_state).await?;
             response.set_id(payload_id);
         }
-        serde_json::to_value(response).map_err(|error| RpcErr::Internal(error.to_string()))
+        Ok(ForkChoiceResponseSortedKeys(response))
     }
+}
+
+/// The response as a JSON tree, for [`RpcHandler::handle`].
+fn response_value(response: ForkChoiceResponseSortedKeys) -> Result<Value, RpcErr> {
+    serde_json::to_value(response.0).map_err(|error| RpcErr::Internal(error.to_string()))
 }
 
 fn parse(
@@ -308,10 +378,15 @@ fn parse(
     Ok((forkchoice_state, payload_attributes))
 }
 
+/// Applies the forkchoice state. `has_payload_attributes` says whether the caller builds a
+/// payload on the head afterwards: only then are the head block's transactions removed
+/// from the pool before answering, so the build cannot include them; otherwise that is
+/// left to the background housekeeping.
 async fn handle_forkchoice(
     fork_choice_state: &ForkChoiceState,
     context: RpcApiContext,
     version: usize,
+    has_payload_attributes: bool,
 ) -> Result<(Option<BlockHeader>, ForkChoiceResponse), RpcErr> {
     let Some(syncer) = &context.syncer else {
         return Err(RpcErr::Internal(
@@ -359,7 +434,7 @@ async fn handle_forkchoice(
     }
 
     // Check parent block hash in invalid_ancestors (if head block exists)
-    if let Some(head_block) = head_block
+    if let Some(head_block) = &head_block
         && let Some(latest_valid_hash) = parent_invalid
     {
         // Invalidate the child too
@@ -389,9 +464,10 @@ async fn handle_forkchoice(
     // only moves the safe or finalized block, or repeats the last one) does not notify it
     // again. A reorg always changes the head's hash, even at the same height.
     let previous_head_hash = context.storage.get_latest_block_header().hash();
-    match apply_fork_choice_with_deep_reorg(
+    match apply_fork_choice_with_deep_reorg_given_head(
         &context.blockchain,
         fork_choice_state.head_block_hash,
+        head_block,
         fork_choice_state.safe_block_hash,
         fork_choice_state.finalized_block_hash,
     )
@@ -412,6 +488,20 @@ async fn handle_forkchoice(
             // Capture the post-transition generation (invalidating again in case a concurrent
             // FCU raced) before scheduling background mempool housekeeping for this head.
             let fcu_generation = context.blockchain.invalidate_fcu_pool_maintenance();
+            // Without a payload to build on this head, reading its block and removing its
+            // transactions from the pool are left to the background housekeeping too, so
+            // the response waits for neither. A failure there is logged, not answered.
+            if !has_payload_attributes {
+                context
+                    .blockchain
+                    .enqueue_fcu_pool_maintenance_by_hash(fcu_generation, head.hash());
+                return Ok((
+                    Some(head),
+                    ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
+                        fork_choice_state.head_block_hash,
+                    )),
+                ));
+            }
             // Remove included transactions from the mempool after we accept the fork choice
             // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
             match context.storage.get_block_by_hash(head.hash()).await {
@@ -797,5 +887,219 @@ mod tests {
             err,
             crate::utils::RpcErr::InvalidPayloadAttributes(_)
         ));
+    }
+
+    /// An `engine_forkchoiceUpdated` answered on the authenticated endpoint SHALL be byte
+    /// for byte its JSON tree written, whether it makes a new head canonical, repeats the
+    /// last update, moves only the safe and finalized blocks or names an invalid head.
+    #[tokio::test]
+    async fn direct_responses_are_their_json_tree_written() {
+        use crate::{
+            response::RpcOutput,
+            rpc::{dispatch_authrpc_request, map_authrpc_requests},
+            test_utils::{default_context_with_storage, setup_store},
+            utils::RpcRequest,
+        };
+        use bytes::Bytes;
+        use ethrex_blockchain::{
+            Blockchain,
+            payload::{BuildPayloadArgs, create_payload},
+        };
+        use ethrex_common::{
+            H160, H256,
+            types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER},
+        };
+
+        let store = setup_store().await;
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let args = BuildPayloadArgs {
+            parent: genesis.hash(),
+            timestamp: genesis.timestamp + 12,
+            fee_recipient: H160::zero(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let template = create_payload(&args, &store, Bytes::new()).unwrap();
+        let block = blockchain.build_payload(template).unwrap().payload;
+        blockchain.add_block(block.clone()).unwrap();
+        let context = default_context_with_storage(store).await;
+
+        let (head, genesis_hash, zero) = (block.hash(), genesis.hash(), H256::zero());
+        for (method, head, safe, finalized, status) in [
+            ("engine_forkchoiceUpdatedV3", head, zero, zero, "VALID"),
+            ("engine_forkchoiceUpdatedV3", head, zero, zero, "VALID"),
+            (
+                "engine_forkchoiceUpdatedV1",
+                head,
+                head,
+                genesis_hash,
+                "VALID",
+            ),
+            (
+                "engine_forkchoiceUpdatedV2",
+                head,
+                head,
+                genesis_hash,
+                "VALID",
+            ),
+            ("engine_forkchoiceUpdatedV3", zero, zero, zero, "INVALID"),
+        ] {
+            let request: RpcRequest = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [{
+                    "headBlockHash": format!("{head:#x}"),
+                    "safeBlockHash": format!("{safe:#x}"),
+                    "finalizedBlockHash": format!("{finalized:#x}"),
+                }],
+            }))
+            .unwrap();
+            let Ok(RpcOutput::Raw(direct)) =
+                dispatch_authrpc_request(&request, context.clone()).await
+            else {
+                panic!("{method} was not answered serialized");
+            };
+            let tree = map_authrpc_requests(&request, context.clone())
+                .await
+                .unwrap();
+            assert_eq!(tree["payloadStatus"]["status"], status, "{method} {tree}");
+            assert_eq!(
+                String::from_utf8(direct.to_vec()).unwrap(),
+                String::from_utf8(serde_json::to_vec(&tree).unwrap()).unwrap()
+            );
+        }
+    }
+
+    /// A store whose genesis has a child block holding one transaction, also in the pool
+    /// of a context on that store. The child reuses its parent's state root, so it becomes
+    /// canonical without being executed. Returns the context, the child's hash and the
+    /// transaction's hash.
+    async fn context_with_pooled_head_transaction() -> (
+        crate::test_utils::TestContext,
+        ethrex_common::H256,
+        ethrex_common::H256,
+    ) {
+        use crate::test_utils::{default_context_with_storage, setup_store};
+        use ethrex_common::{
+            Address,
+            types::{
+                Block, BlockBody, EIP1559Transaction, MempoolTransaction, Transaction, TxKind,
+            },
+        };
+        use ethrex_crypto::NativeCrypto;
+
+        let store = setup_store().await;
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let transaction = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_fee_per_gas: 10,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(1)),
+            ..Default::default()
+        });
+        let tx_hash = transaction.hash(&NativeCrypto);
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                parent_hash: genesis.hash(),
+                state_root: genesis.state_root,
+                timestamp: genesis.timestamp + 12,
+                gas_limit: genesis.gas_limit,
+                base_fee_per_gas: genesis.base_fee_per_gas,
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: vec![transaction.clone()],
+                ommers: vec![],
+                withdrawals: Some(vec![]),
+            },
+        );
+        let head = block.hash();
+        store.add_block(block).await.unwrap();
+        let context = default_context_with_storage(store).await;
+        let sender = Address::repeat_byte(0x5e);
+        context
+            .blockchain
+            .mempool
+            .add_transaction(
+                tx_hash,
+                sender,
+                MempoolTransaction::new(transaction, sender),
+                None,
+                None,
+            )
+            .unwrap();
+        (context, head, tx_hash)
+    }
+
+    /// A forkchoice update that builds a payload on its head SHALL have removed the head
+    /// block's transactions from the pool when it answers, so the build cannot include
+    /// them; one that builds nothing SHALL leave that removal to the background pass, which
+    /// SHALL make it.
+    #[tokio::test]
+    async fn only_an_update_building_a_payload_removes_the_head_transactions_before_answering() {
+        use crate::{rpc::dispatch_authrpc_request, utils::RpcRequest};
+        use std::time::{Duration, Instant};
+
+        let (context, head, tx_hash) = context_with_pooled_head_transaction().await;
+        let timestamp = context
+            .storage
+            .get_block_header_by_hash(head)
+            .unwrap()
+            .unwrap()
+            .timestamp
+            + 12;
+        let request: RpcRequest = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "engine_forkchoiceUpdatedV3",
+            "params": [
+                {
+                    "headBlockHash": format!("{head:#x}"),
+                    "safeBlockHash": format!("{head:#x}"),
+                    "finalizedBlockHash": format!("{head:#x}"),
+                },
+                {
+                    "timestamp": format!("{timestamp:#x}"),
+                    "prevRandao": format!("{:#x}", ethrex_common::H256::zero()),
+                    "suggestedFeeRecipient": format!("{:#x}", ethrex_common::Address::zero()),
+                    "withdrawals": [],
+                    "parentBeaconBlockRoot": format!("{:#x}", ethrex_common::H256::zero()),
+                },
+            ],
+        }))
+        .unwrap();
+        let response = dispatch_authrpc_request(&request, context.clone()).await;
+        assert!(response.is_ok(), "{:?}", response.err());
+        assert!(!context.blockchain.mempool.contains_tx(tx_hash).unwrap());
+
+        let (context, head, tx_hash) = context_with_pooled_head_transaction().await;
+        let request: RpcRequest = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "engine_forkchoiceUpdatedV3",
+            "params": [{
+                "headBlockHash": format!("{head:#x}"),
+                "safeBlockHash": format!("{head:#x}"),
+                "finalizedBlockHash": format!("{head:#x}"),
+            }, null],
+        }))
+        .unwrap();
+        let response = dispatch_authrpc_request(&request, context.clone()).await;
+        assert!(response.is_ok(), "{:?}", response.err());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while context.blockchain.mempool.contains_tx(tx_hash).unwrap() && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!context.blockchain.mempool.contains_tx(tx_hash).unwrap());
     }
 }

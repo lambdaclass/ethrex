@@ -29,7 +29,7 @@ use crate::{
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
-        block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
+        block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag},
         block_override::BlockOverrideSet,
         state_override::StateOverrideSet,
     },
@@ -1029,23 +1029,29 @@ impl RawRpcHandler for TraceCallRequest {
         let started = Instant::now();
         let storage = &context.storage;
         let not_found = || RpcErr::Internal("Block not Found".to_string());
-        let block_number = self
-            .block
-            .resolve_block_number(storage)
-            .await?
-            .ok_or_else(not_found)?;
-        let block_hash = storage
-            .get_canonical_block_hash_sync(block_number)?
-            .ok_or_else(not_found)?;
-        let header = storage
-            .get_block_header_by_hash(block_hash)?
-            .ok_or_else(not_found)?;
+        let (block_number, block_hash, header) = if self.block == BlockTag::Latest {
+            // The head, whose header is in memory.
+            let latest = storage.get_latest_block_header();
+            (latest.number, latest.hash(), (*latest).clone())
+        } else {
+            let block_number = self
+                .block
+                .resolve_block_number(storage)
+                .await?
+                .ok_or_else(not_found)?;
+            let block_hash = storage
+                .get_canonical_block_hash_sync(block_number)?
+                .ok_or_else(not_found)?;
+            let header = storage
+                .get_block_header_by_hash(block_hash)?
+                .ok_or_else(not_found)?;
+            (block_number, block_hash, header)
+        };
         let tx_index = self.trace_config.tx_index.map(|i| i as usize);
         let on_stored_state = tx_index.is_none()
             && storage
                 .has_state_root_memoized(header.state_root)
                 .map_err(store_trace_error)?;
-        let base_header = header.clone();
         let block = if on_stored_state {
             None
         } else {
@@ -1119,16 +1125,18 @@ impl RawRpcHandler for TraceCallRequest {
                             .chain(std::iter::once(block.as_ref())),
                     );
                 }
+                // The header of the block the call runs on top of, held by the state.
+                let base_header = state.header();
                 let overrides = trace_call_overrides(
                     state_overrides,
                     block_overrides.as_ref(),
-                    &base_header,
+                    base_header,
                     &chain_config,
                     &blockchain,
                 )?;
                 // Bounded by the node's RPC gas cap, whatever the request asks for. The header
                 // the call runs against decides the fork, and with it the default allowance.
-                let env_header = overrides.effective_header.as_ref().unwrap_or(&base_header);
+                let env_header = overrides.effective_header.as_ref().unwrap_or(base_header);
                 transaction.gas = Some(simulation_gas_limit(
                     transaction.gas,
                     env_header,

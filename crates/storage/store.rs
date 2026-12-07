@@ -15,9 +15,11 @@ use crate::{
     apply_prefix,
     backend::in_memory::InMemoryBackend,
     block_data_buffer::BlockDataBuffer,
+    canonical_cache::{CANONICAL_HASH_SLOTS, CanonicalChainCache},
     error::StoreError,
     journal::{FlatDiff, JournalEntry},
     layering::{Overlay, OverlayCf, TrieLayerCache, TrieWrapper},
+    recent_headers::{RECENT_HEADER_SLOTS, RecentHeaders},
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, BackendTrieDBLocked, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
@@ -566,6 +568,9 @@ pub struct Store {
     /// Cached latest canonical block header. May be slightly stale, which is
     /// acceptable for RPC "latest" queries and sync operations.
     latest_block_header: LatestBlockHeaderCache,
+    /// Headers of recent heights the database holds, kept in memory (see
+    /// [`RecentHeaders`]).
+    recent_headers: Arc<RecentHeaders>,
     /// Last computed FlatKeyValue for incremental updates.
     last_computed_flatkeyvalue: Arc<RwLock<Vec<u8>>>,
 
@@ -608,6 +613,10 @@ pub struct Store {
     /// Signalled when an input of the node's sync status may have changed: the
     /// canonical head, the sync target, the executed head or the synced flag.
     sync_status_changed: Arc<tokio::sync::watch::Sender<()>>,
+
+    /// What the forkchoice writes, kept in memory: recent canonical hashes, the safe and
+    /// finalized numbers and the head last committed (see [`CanonicalChainCache`]).
+    canonical: Arc<CanonicalChainCache>,
 
     background_threads: Arc<ThreadList>,
 }
@@ -946,15 +955,44 @@ impl Store {
         &self,
         first: BlockNumber,
         last: BlockNumber,
-        mut keep: F,
+        keep: F,
     ) -> Result<(Vec<BlockHeader>, Option<BlockNumber>), StoreError>
     where
         F: FnMut(&BlockHeader) -> bool,
     {
+        self.get_block_headers_sync_skipping(first, last, |_, _| false, keep)
+    }
+
+    /// [`Self::get_block_headers_sync`] for a reader that already holds what it needs of
+    /// some of those blocks: each block's canonical hash is handed to `known` first, and a
+    /// block it accepts is not read further, kept, or found without a header. A canonical
+    /// hash read from the database is not kept in memory, so a scan over old heights does
+    /// not take the place of the recent ones the forkchoice reads.
+    pub fn get_block_headers_sync_skipping<K, F>(
+        &self,
+        first: BlockNumber,
+        last: BlockNumber,
+        mut known: K,
+        mut keep: F,
+    ) -> Result<(Vec<BlockHeader>, Option<BlockNumber>), StoreError>
+    where
+        K: FnMut(BlockNumber, BlockHash) -> bool,
+        F: FnMut(&BlockHeader) -> bool,
+    {
         let txn = self.backend.begin_read()?;
+        let latest = self.latest_block_header.get();
         let mut kept = Vec::new();
         for block_number in first..=last {
-            let Some(header) = self.block_header_in(txn.as_ref(), block_number)? else {
+            let Some(block_hash) = self.canonical_hash_in(txn.as_ref(), &latest, block_number)?
+            else {
+                return Ok((kept, Some(block_number)));
+            };
+            if known(block_number, block_hash) {
+                continue;
+            }
+            let Some(header) =
+                self.block_header_in(txn.as_ref(), &latest, block_number, block_hash)?
+            else {
                 return Ok((kept, Some(block_number)));
             };
             if keep(&header) {
@@ -964,33 +1002,49 @@ impl Store {
         Ok((kept, None))
     }
 
-    /// [`Self::get_block_header`], reading the database through `txn`.
-    fn block_header_in(
+    /// The canonical hash of `block_number`, `latest` being the latest header: from memory
+    /// when kept there, else read through `txn` and not kept.
+    fn canonical_hash_in(
         &self,
         txn: &dyn StorageReadView,
+        latest: &BlockHeader,
         block_number: BlockNumber,
-    ) -> Result<Option<BlockHeader>, StoreError> {
-        let latest = self.latest_block_header.get();
+    ) -> Result<Option<BlockHash>, StoreError> {
         if block_number == latest.number {
-            return Ok(Some((*latest).clone()));
+            return Ok(Some(latest.hash()));
         }
-        let Some(block_hash) = txn
+        if let Some(hash) = self.canonical.get(block_number) {
+            return Ok(Some(hash));
+        }
+        Ok(txn
             .get(
                 CANONICAL_BLOCK_HASHES,
                 block_number.to_le_bytes().as_slice(),
             )?
             .map(|bytes| H256::decode(&bytes))
-            .transpose()?
-        else {
-            return Ok(None);
-        };
+            .transpose()?)
+    }
+
+    /// The header of `block_hash`, the canonical block at `block_number`, `latest` being the
+    /// latest header, as [`Self::get_block_header`] gives it, reading the database through
+    /// `txn`.
+    fn block_header_in(
+        &self,
+        txn: &dyn StorageReadView,
+        latest: &BlockHeader,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockHeader>, StoreError> {
         if block_hash == latest.hash() {
-            return Ok(Some((*latest).clone()));
+            return Ok(Some(latest.clone()));
         }
         // Bound on its own so the buffer's read guard is released before the read below.
         let buffered = self.buffer()?.get_header(&block_hash);
         if buffered.is_some() {
             return Ok(buffered);
+        }
+        if let Some(header) = self.recent_headers.get(block_number, &block_hash) {
+            return Ok(Some((*header).clone()));
         }
         let Some(header) = txn
             .get(HEADERS, &block_hash.encode_to_vec())?
@@ -1131,6 +1185,8 @@ impl Store {
         };
 
         let backend = self.backend.clone();
+        let canonical = self.canonical.clone();
+        let recent_headers = self.recent_headers.clone();
         tokio::task::spawn_blocking(move || {
             let hash_key = hash.encode_to_vec();
 
@@ -1142,7 +1198,12 @@ impl Store {
             txn.delete(BODIES, &hash_key)?;
             txn.delete(HEADERS, &hash_key)?;
             txn.delete(BLOCK_NUMBERS, &hash_key)?;
-            txn.commit()
+            let committed = txn.commit();
+            // Forgotten whether or not the write committed, and the head committed last is
+            // no longer known to be the table's.
+            canonical.invalidate([block_number]);
+            recent_headers.remove(block_number, &hash);
+            committed
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -1272,7 +1333,48 @@ impl Store {
         if let Some(h) = self.buffer()?.get_header(&block_hash) {
             return Ok(Some(h));
         }
-        self.load_block_header_by_hash(block_hash)
+        if let Some(header) = self.recent_headers.get_by_hash(&block_hash) {
+            return Ok(Some((*header).clone()));
+        }
+        let header = self.load_block_header_by_hash(block_hash)?;
+        if let Some(header) = &header {
+            self.keep_if_recent(header, latest.number);
+        }
+        Ok(header)
+    }
+
+    /// The header of `block_hash`, the canonical block at `block_number`, read as
+    /// [`Self::get_block_header_by_hash`] reads it but found among the recent headers by
+    /// its height, which a lookup by hash alone may miss.
+    fn get_block_header_at(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockHeader>, StoreError> {
+        let latest = self.latest_block_header.get();
+        if block_hash == latest.hash() {
+            return Ok(Some((*latest).clone()));
+        }
+        if let Some(h) = self.buffer()?.get_header(&block_hash) {
+            return Ok(Some(h));
+        }
+        if let Some(header) = self.recent_headers.get(block_number, &block_hash) {
+            return Ok(Some((*header).clone()));
+        }
+        let header = self.load_block_header_by_hash(block_hash)?;
+        if let Some(header) = &header {
+            self.keep_if_recent(header, latest.number);
+        }
+        Ok(header)
+    }
+
+    /// Keeps `header`, just read from the database, among the recent headers when its
+    /// height is among the recent ones below `latest_number` or above it: a read of an
+    /// older block would only take the slot of a recent one.
+    fn keep_if_recent(&self, header: &BlockHeader, latest_number: BlockNumber) {
+        if header.number.saturating_add(RECENT_HEADER_SLOTS as u64) > latest_number {
+            self.recent_headers.insert(Arc::new(header.clone()));
+        }
     }
 
     pub fn add_pending_block(&self, block: Block) -> Result<(), StoreError> {
@@ -1980,6 +2082,20 @@ impl Store {
         Ok(Some(Block::new(header, body)))
     }
 
+    /// [`Self::get_block_by_hash`] on the calling thread, for a blocking context.
+    pub fn get_block_by_hash_sync(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<Block>, StoreError> {
+        let Some(header) = self.get_block_header_by_hash(block_hash)? else {
+            return Ok(None);
+        };
+        let Some(body) = self.get_block_body_by_hash_sync(block_hash)? else {
+            return Ok(None);
+        };
+        Ok(Some(Block::new(header, body)))
+    }
+
     pub async fn get_block_by_number(
         &self,
         block_number: BlockNumber,
@@ -1999,17 +2115,14 @@ impl Store {
         if last.number == block_number {
             return Ok(Some(last.hash()));
         }
+        if let Some(hash) = self.canonical.get(block_number) {
+            return Ok(Some(hash));
+        }
         let backend = self.backend.clone();
+        let canonical = self.canonical.clone();
+        let latest_number = last.number;
         tokio::task::spawn_blocking(move || {
-            backend
-                .begin_read()?
-                .get(
-                    CANONICAL_BLOCK_HASHES,
-                    block_number.to_le_bytes().as_slice(),
-                )?
-                .map(|bytes| H256::decode(bytes.as_slice()))
-                .transpose()
-                .map_err(StoreError::from)
+            read_canonical_block_hash(backend.as_ref(), &canonical, block_number, latest_number)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -2099,16 +2212,28 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("History bounds write task panicked: {e}")))?
     }
 
-    /// Obtain finalized block number
+    /// Obtain finalized block number, from memory once read or written.
     pub async fn get_finalized_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
-        self.read_chain_data_block_number(ChainDataIndex::FinalizedBlockNumber)
-            .await
+        if let Some(finalized) = self.canonical.finalized() {
+            return Ok(finalized);
+        }
+        let finalized = self
+            .read_chain_data_block_number(ChainDataIndex::FinalizedBlockNumber)
+            .await?;
+        self.canonical.fill_finalized(finalized);
+        Ok(finalized)
     }
 
-    /// Obtain safe block number
+    /// Obtain safe block number, from memory once read or written.
     pub async fn get_safe_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
-        self.read_chain_data_block_number(ChainDataIndex::SafeBlockNumber)
-            .await
+        if let Some(safe) = self.canonical.safe() {
+            return Ok(safe);
+        }
+        let safe = self
+            .read_chain_data_block_number(ChainDataIndex::SafeBlockNumber)
+            .await?;
+        self.canonical.fill_safe(safe);
+        Ok(safe)
     }
 
     /// Obtain latest block number
@@ -2137,6 +2262,41 @@ impl Store {
                 .remember_state_root_on_disk(state_root);
         }
         Ok(on_disk)
+    }
+
+    /// Whether `state_root` is the head's state root and was found on disk since the head
+    /// last changed (see [`Self::has_state_root_memoized`]), answered from memory without
+    /// reading the database or taking a lock.
+    pub fn latest_state_root_known_on_disk(&self, state_root: H256) -> bool {
+        self.latest_block_header
+            .state_root_known_on_disk(state_root)
+    }
+
+    /// Whether `eth_syncing` last found the node synced and nothing that answer depends on
+    /// changed since, answered with one atomic load. The canonical head and its state's
+    /// check change here; the forkchoice target and the synced latch, kept elsewhere, call
+    /// [`Self::forget_synced`] when they change.
+    pub fn is_known_synced(&self) -> bool {
+        self.latest_block_header.is_known_synced()
+    }
+
+    /// The count of changes to what `eth_syncing` depends on, to take before computing an
+    /// answer and hand to [`Self::remember_synced`] with it.
+    pub fn sync_inputs_epoch(&self) -> u64 {
+        self.latest_block_header.sync_inputs_epoch()
+    }
+
+    /// Records that `eth_syncing` found the node synced, computing from inputs read after
+    /// `epoch` was taken, unless any of them changed since. Only an answer that stays the
+    /// same until one of those inputs changes may be remembered.
+    pub fn remember_synced(&self, epoch: u64) {
+        self.latest_block_header.remember_synced(epoch);
+    }
+
+    /// Forgets a synced answer [`Self::remember_synced`] recorded. Called right after a
+    /// change to anything `eth_syncing` depends on is visible, never before it.
+    pub fn forget_synced(&self) {
+        self.latest_block_header.forget_synced();
     }
 
     /// Wakes the receivers of [`Self::sync_status_changes`].
@@ -2171,6 +2331,7 @@ impl Store {
     /// Callers MUST hold `fcu_lock` (only `forkchoice_update` should invoke this).
     /// The read of `LatestBlockNumber` below happens outside the write
     /// transaction and would be a TOCTOU window without that serialization.
+    /// Returns the epoch the write advanced the canonical cache to.
     /// Applies a fork-choice update atomically: writes canonical hashes, latest/safe/
     /// finalized numbers, and prunes the state-history journal up to the new finalized.
     ///
@@ -2187,14 +2348,34 @@ impl Store {
         head_hash: BlockHash,
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
-    ) -> Result<(), StoreError> {
-        let latest = self.load_latest_block_number().await?.unwrap_or(0);
+    ) -> Result<u64, StoreError> {
         let db = self.backend.clone();
         let journal_pruning_paused = self.journal_pruning_paused.clone();
+        let canonical = self.canonical.clone();
+        // The stored latest and finalized numbers, when kept in memory: the caller holds
+        // `fcu_lock`, and only a forkchoice update writes them while the node runs, so what
+        // the last one committed is what the database holds. Read from the database
+        // otherwise, as on the first update after a start.
+        let known_latest = self.canonical.committed_head_number();
+        let known_finalized = self.canonical.finalized();
         tokio::task::spawn_blocking(move || {
+            // Read in the same hop as the write: the caller holds `fcu_lock`, so no other
+            // forkchoice update moves it in between.
+            let latest = match known_latest {
+                Some(latest) => latest,
+                None => db
+                    .begin_read()?
+                    .get(
+                        CHAIN_DATA,
+                        &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                    )?
+                    .map(decode_block_number)
+                    .transpose()?
+                    .unwrap_or(0),
+            };
             let mut txn = db.begin_write()?;
 
-            for (block_number, block_hash) in new_canonical_blocks {
+            for (block_number, block_hash) in &new_canonical_blocks {
                 let head_key = block_number.to_le_bytes();
                 let head_value = block_hash.encode_to_vec();
                 txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
@@ -2227,27 +2408,29 @@ impl Store {
             if let Some(finalized) = finalized {
                 let finalized_key = chain_data_key(ChainDataIndex::FinalizedBlockNumber);
 
-                // Read the previous finalized number from the same backend before we
-                // overwrite it. The journal can only be pruned when finality actually
-                // advances; a no-op or backwards FCU must not touch STATE_HISTORY.
-                // Pre-merge or fresh chains have no entry; treat as 0.
+                // The previous finalized number, kept in memory or read from the same
+                // backend before we overwrite it. The journal can only be pruned when
+                // finality actually advances; a no-op or backwards FCU must not touch
+                // STATE_HISTORY. Pre-merge or fresh chains have no entry; treat as 0.
                 //
                 // A length mismatch is treated as a hard error rather than a silent
                 // fallback to 0: if a future schema change stores this field with a
                 // different width, the silent default would make `finalized > 0` true
                 // for every FCU and prune the entire journal. Bail out instead.
-                let read = db.begin_read()?;
-                let prev_finalized = match read.get(CHAIN_DATA, &finalized_key)? {
-                    Some(bytes) => {
-                        let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
-                            StoreError::Custom(format!(
-                                "FinalizedBlockNumber has unexpected length {} (want 8)",
-                                bytes.len()
-                            ))
-                        })?;
-                        BlockNumber::from_le_bytes(arr)
-                    }
-                    None => 0,
+                let prev_finalized = match known_finalized {
+                    Some(known) => known.unwrap_or(0),
+                    None => match db.begin_read()?.get(CHAIN_DATA, &finalized_key)? {
+                        Some(bytes) => {
+                            let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
+                                StoreError::Custom(format!(
+                                    "FinalizedBlockNumber has unexpected length {} (want 8)",
+                                    bytes.len()
+                                ))
+                            })?;
+                            BlockNumber::from_le_bytes(arr)
+                        }
+                        None => 0,
+                    },
                 };
 
                 txn.put(CHAIN_DATA, &finalized_key, &finalized.to_le_bytes())?;
@@ -2283,22 +2466,43 @@ impl Store {
                 // pass ends, because the range starts at whatever entry is lowest.
                 if finalized > prev_finalized
                     && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
-                    && let Some(lowest) = read.first_key(STATE_HISTORY)?
                 {
-                    let lowest = state_history_key_number(&lowest)?;
-                    if lowest <= finalized {
-                        // `first_key` returned an entry, so `last_key` returns one too.
-                        let highest = match read.last_key(STATE_HISTORY)? {
-                            Some(key) => state_history_key_number(&key)?,
-                            None => finalized,
-                        };
-                        let end = finalized.min(highest).saturating_add(1);
-                        txn.delete_range(STATE_HISTORY, &lowest.to_be_bytes(), &end.to_be_bytes())?;
+                    let read = db.begin_read()?;
+                    if let Some(lowest) = read.first_key(STATE_HISTORY)? {
+                        let lowest = state_history_key_number(&lowest)?;
+                        if lowest <= finalized {
+                            // `first_key` returned an entry, so `last_key` returns one too.
+                            let highest = match read.last_key(STATE_HISTORY)? {
+                                Some(key) => state_history_key_number(&key)?,
+                                None => finalized,
+                            };
+                            let end = finalized.min(highest).saturating_add(1);
+                            txn.delete_range(
+                                STATE_HISTORY,
+                                &lowest.to_be_bytes(),
+                                &end.to_be_bytes(),
+                            )?;
+                        }
                     }
                 }
             }
 
-            txn.commit()
+            let written = new_canonical_blocks
+                .iter()
+                .copied()
+                .chain(std::iter::once((head_number, head_hash)));
+            if let Err(err) = txn.commit() {
+                // The heights this write touched are read from the table again.
+                canonical.invalidate(
+                    written
+                        .map(|(number, _)| number)
+                        .chain((head_number + 1)..=latest),
+                );
+                return Err(err);
+            }
+            let epoch = canonical.committed(written, (head_number + 1)..=latest);
+            canonical.set_forkchoice_numbers(safe, finalized);
+            Ok(epoch)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -2555,6 +2759,7 @@ impl Store {
             bad_blocks.encode_to_vec(),
         )
         .await
+        .map(|_| ())
     }
 
     /// Returns the recent bad blocks seen by the client, sorted by descending
@@ -2580,7 +2785,8 @@ impl Store {
             .transpose()
     }
 
-    /// Get the canonical block hash for a given block number.
+    /// Get the canonical block hash for a given block number: the head's from memory, a
+    /// recent height's from the canonical hash cache, any other from the database.
     pub fn get_canonical_block_hash_sync(
         &self,
         block_number: BlockNumber,
@@ -2589,14 +2795,15 @@ impl Store {
         if last.number == block_number {
             return Ok(Some(last.hash()));
         }
-        let txn = self.backend.begin_read()?;
-        txn.get(
-            CANONICAL_BLOCK_HASHES,
-            block_number.to_le_bytes().as_slice(),
-        )?
-        .map(|bytes| H256::decode(bytes.as_slice()))
-        .transpose()
-        .map_err(StoreError::from)
+        if let Some(hash) = self.canonical.get(block_number) {
+            return Ok(Some(hash));
+        }
+        read_canonical_block_hash(
+            self.backend.as_ref(),
+            &self.canonical,
+            block_number,
+            last.number,
+        )
     }
 
     /// CAUTION: This method writes directly to the underlying database, bypassing any caching layer.
@@ -3053,6 +3260,7 @@ impl Store {
             backend,
             chain_config: Default::default(),
             latest_block_header: Default::default(),
+            recent_headers: Arc::default(),
             trie_cache: Arc::new(RwLock::new(Arc::new(TrieLayerCache::new_with_safe_commit(
                 commit_threshold,
                 safe_commit_root.clone(),
@@ -3068,6 +3276,7 @@ impl Store {
             safe_commit_root,
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
+            canonical: Arc::default(),
             background_threads: Default::default(),
         };
         let backend_clone = store.backend.clone();
@@ -3093,6 +3302,7 @@ impl Store {
         // builder of trie diff-layers. One DB transaction per `Block` message.
         let persist_backend = store.backend.clone();
         let persist_buffer = store.block_data_buffer.clone();
+        let persist_recent_headers = store.recent_headers.clone();
         let persist_trie_cache = store.trie_cache.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
@@ -3155,18 +3365,22 @@ impl Store {
                             continue;
                         }
                         // Flush block data + commit bottom trie layer when due.
-                        let flushed = flush_block_data(persist_backend.as_ref(), &persist_buffer)
-                            .inspect_err(|err| error!("flush_block_data failed: {err}"))
-                            .and_then(|_| {
-                                commit_trie_if_due(
-                                    persist_backend.as_ref(),
-                                    &persist_trie_cache,
-                                    &persist_fkv_ctl,
-                                    bp.parent_state_root,
-                                    bp.commit_depth,
-                                    bp.wait_for_flush,
-                                )
-                            });
+                        let flushed = flush_block_data(
+                            persist_backend.as_ref(),
+                            &persist_buffer,
+                            &persist_recent_headers,
+                        )
+                        .inspect_err(|err| error!("flush_block_data failed: {err}"))
+                        .and_then(|_| {
+                            commit_trie_if_due(
+                                persist_backend.as_ref(),
+                                &persist_trie_cache,
+                                &persist_fkv_ctl,
+                                bp.parent_state_root,
+                                bp.commit_depth,
+                                bp.wait_for_flush,
+                            )
+                        });
                         // ACK-AFTER-FLUSH: ack now (bounds in-flight work to ~1), folding in
                         // any prior deferred error. ACK-AFTER-STAGING: stash for the next ack.
                         if bp.wait_for_flush {
@@ -3207,7 +3421,11 @@ impl Store {
                         // on-disk trie is a single-version path store, so committing
                         // the non-finalized tail would make a post-restart reorg
                         // unrecoverable. Those layers re-execute on the next start.
-                        let result = flush_block_data(persist_backend.as_ref(), &persist_buffer);
+                        let result = flush_block_data(
+                            persist_backend.as_ref(),
+                            &persist_buffer,
+                            &persist_recent_headers,
+                        );
                         let prior = std::mem::replace(&mut last_flush_result, Ok(()));
                         let _ = ack.send(prior.and(result));
                         // No more work will follow a shutdown request.
@@ -4035,6 +4253,59 @@ impl Store {
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
     ) -> Result<(), StoreError> {
+        let new_head = self
+            .get_block_header_by_hash(head_hash)?
+            .ok_or_else(|| StoreError::MissingLatestBlockNumber)?;
+        self.forkchoice_update_with_head(
+            new_canonical_blocks,
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+        )
+        .await
+    }
+
+    /// Whether a forkchoice update to head `head_number`/`head_hash` with `safe` and
+    /// `finalized` would write nothing new: its head is the one the last forkchoice update
+    /// this process committed wrote, nothing wrote to the canonical table since, and the
+    /// safe and finalized numbers it gives are the stored ones. Such an update writes the
+    /// same canonical entries and numbers again, and finds the same safe-commit root.
+    fn forkchoice_update_is_noop(
+        &self,
+        new_canonical_blocks: &[(BlockNumber, BlockHash)],
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> bool {
+        let unchanged = |given: Option<BlockNumber>, stored: Option<Option<BlockNumber>>| {
+            given.is_none() || stored == Some(given)
+        };
+        new_canonical_blocks
+            .iter()
+            .all(|block| *block == (head_number, head_hash))
+            && self.canonical.is_committed_head(head_number, head_hash)
+            && self.latest_block_header.get().hash() == head_hash
+            && unchanged(safe, self.canonical.safe())
+            && unchanged(finalized, self.canonical.finalized())
+    }
+
+    /// [`Self::forkchoice_update`] given the header of the new head, `head_hash`, for a
+    /// caller that has read it already.
+    ///
+    /// An update that would write nothing new (see [`Self::forkchoice_update_is_noop`])
+    /// skips the write, only signalling the sync status as every update does.
+    pub async fn forkchoice_update_with_head(
+        &self,
+        new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: BlockHeader,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+    ) -> Result<(), StoreError> {
         // Serialize concurrent forkchoice updates. Without this, two callers
         // could interleave their `latest_block_header` cache updates with each
         // other's DB writes, leaving the cache inconsistent with the DB or
@@ -4042,16 +4313,23 @@ impl Store {
         // order (see the TOCTOU discussion around canonical/latest drift).
         let _guard = self.fcu_lock.lock().await;
 
+        if self.forkchoice_update_is_noop(
+            &new_canonical_blocks,
+            head_number,
+            head_hash,
+            safe,
+            finalized,
+        ) {
+            self.notify_sync_status_changed();
+            return Ok(());
+        }
         // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
         // Snapshot the previous header so we can roll the cache back if the DB
         // write fails — otherwise the cache would point at a block the DB does
         // not consider canonical.
         let previous_head = self.latest_block_header.get();
-        let new_head = self
-            .get_block_header_by_hash(head_hash)?
-            .ok_or_else(|| StoreError::MissingLatestBlockNumber)?;
         self.latest_block_header.update(new_head);
-        if let Err(err) = self
+        let epoch = match self
             .forkchoice_update_inner(
                 new_canonical_blocks,
                 head_number,
@@ -4061,9 +4339,14 @@ impl Store {
             )
             .await
         {
-            self.latest_block_header.update((*previous_head).clone());
-            return Err(err);
-        }
+            Ok(epoch) => epoch,
+            Err(err) => {
+                self.latest_block_header.update((*previous_head).clone());
+                return Err(err);
+            }
+        };
+        self.canonical
+            .set_committed_head(head_number, head_hash, epoch);
         self.notify_sync_status_changed();
 
         // Refresh the canonical safe-commit root now that the canonical tables reflect the new
@@ -4077,9 +4360,14 @@ impl Store {
             // import) would accumulate every layer and never persist. When the safe-commit
             // root advances, poke the worker to flush the now-committable backlog up to it.
             if self.set_safe_commit_root(root)? {
-                let tx = self.persist_tx.clone();
-                let _ = tokio::task::spawn_blocking(move || tx.send(PersistMessage::Commit(root)))
-                    .await;
+                // Queued without blocking when the worker's queue has room, which it
+                // nearly always has; only a full queue waits for room off the async workers.
+                if let Err(std::sync::mpsc::TrySendError::Full(message)) =
+                    self.persist_tx.try_send(PersistMessage::Commit(root))
+                {
+                    let tx = self.persist_tx.clone();
+                    let _ = tokio::task::spawn_blocking(move || tx.send(message)).await;
+                }
             }
         }
 
@@ -4126,7 +4414,7 @@ impl Store {
         let Some(hash) = self.get_canonical_block_hash_sync(target)? else {
             return Ok(None);
         };
-        let Some(header) = self.get_block_header_by_hash(hash)? else {
+        let Some(header) = self.get_block_header_at(target, hash)? else {
             return Ok(None);
         };
         Ok(Some(header.state_root))
@@ -5535,7 +5823,11 @@ impl Store {
     /// For testing only — gates production code off.
     #[cfg(any(test, feature = "testing"))]
     pub fn flush_block_data_for_test(&self) -> Result<(), StoreError> {
-        flush_block_data(self.backend.as_ref(), &self.block_data_buffer)
+        flush_block_data(
+            self.backend.as_ref(),
+            &self.block_data_buffer,
+            &self.recent_headers,
+        )
     }
 
     /// Read a raw trie node straight from the on-disk account/storage trie-node
@@ -5643,7 +5935,11 @@ impl Store {
             if rewrite_marker {
                 write_flushed_upto(tx.as_mut(), head)?;
             }
-            tx.commit()?;
+            let committed = tx.commit();
+            // The stored latest number may have moved: the committed head kept in memory is
+            // no longer known to be it.
+            self.canonical.invalidate(std::iter::empty());
+            committed?;
         }
         Ok(())
     }
@@ -5788,9 +6084,13 @@ fn write_block_data(
 
 /// Write all unflushed blocks to disk in one tx, advance `flushed_upto`, then
 /// evict. Eviction is gap-safe: blocks stay buffered until the commit succeeds.
+///
+/// The headers written are kept among the recent headers before they leave the buffer, so
+/// a read finds them in memory throughout.
 fn flush_block_data(
     backend: &dyn StorageBackend,
     buffer: &Arc<RwLock<Arc<BlockDataBuffer>>>,
+    recent_headers: &RecentHeaders,
 ) -> Result<(), StoreError> {
     let snapshot = buffer.read().map_err(|_| StoreError::LockError)?.clone();
     let to_flush = snapshot.flushable();
@@ -5825,6 +6125,10 @@ fn flush_block_data(
     }
     write_flushed_upto(tx.as_mut(), max_number)?;
     tx.commit()?;
+
+    for b in &to_flush {
+        recent_headers.insert(Arc::new(b.header.clone()));
+    }
 
     // Phase 3: evict only after the commit succeeded (gap safety).
     mutate_block_buffer(buffer, |b| b.evict_flushed(max_number))
@@ -7063,6 +7367,12 @@ struct LatestBlockHeader {
     /// it never outlives the head it was checked for: a head's state is not pruned while
     /// it is the head.
     state_root_on_disk: ArcSwapOption<H256>,
+    /// Whether `eth_syncing` found the node synced with nothing it depends on changed
+    /// since, read with one atomic load: bit 0 is set once a computed answer was synced,
+    /// and the bits above it count the changes to what that answer depends on. A change
+    /// clears bit 0 and bumps the count, so an answer computed before it cannot set the
+    /// bit afterwards (see [`Store::remember_synced`]).
+    known_synced: AtomicU64,
     /// The state roots of the last heads and the states pinned for them (see
     /// [`Store::state_view`]). Changed only under `head_state_lock`, so a state is pinned
     /// only while its root is among those heads'.
@@ -7109,7 +7419,49 @@ impl LatestBlockHeaderCache {
         self.current.header.store(Arc::new(header));
         self.current.number.store(number, Ordering::Release);
         self.current.state_root_on_disk.store(None);
+        // After the head and its state's check changed, so an answer that read them before
+        // cannot be remembered.
+        self.forget_synced();
         self.head_state_changed(state_root);
+    }
+
+    /// Whether the last computed `eth_syncing` answer was synced and nothing it depends on
+    /// changed since.
+    fn is_known_synced(&self) -> bool {
+        self.current.known_synced.load(Ordering::SeqCst) & 1 != 0
+    }
+
+    /// The count of changes to what `eth_syncing` depends on, to take before computing an
+    /// answer and hand to [`Self::remember_synced`].
+    fn sync_inputs_epoch(&self) -> u64 {
+        self.current.known_synced.load(Ordering::SeqCst) & !1
+    }
+
+    /// Records a synced answer computed after `epoch` was taken, unless anything it
+    /// depends on changed since.
+    fn remember_synced(&self, epoch: u64) {
+        let _ = self.current.known_synced.compare_exchange(
+            epoch,
+            epoch | 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Forgets the synced answer, after a change to what it depends on. Clears bit 0 and
+    /// bumps the count in one step: an answer remembered just before is forgotten, and one
+    /// computed before this cannot be remembered after it.
+    fn forget_synced(&self) {
+        let known_synced = &self.current.known_synced;
+        let mut value = known_synced.load(Ordering::SeqCst);
+        while let Err(current) = known_synced.compare_exchange_weak(
+            value,
+            (value & !1).wrapping_add(2),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            value = current;
+        }
     }
 
     /// Puts `state_root` first among the recent heads' state roots. The states pinned for
@@ -7498,6 +7850,33 @@ fn read_receipts_from_index(
         }
     }
     Ok(receipts)
+}
+
+/// The canonical hash of `block_number` read from the database, kept in `canonical` unless
+/// a write to the canonical table commits while it is read, or the height is older than the
+/// last [`CANONICAL_HASH_SLOTS`] below `latest_number`: kept, an old height requested by a
+/// client would take the slot of a recent one the forkchoice reads.
+fn read_canonical_block_hash(
+    backend: &dyn StorageBackend,
+    canonical: &CanonicalChainCache,
+    block_number: BlockNumber,
+    latest_number: BlockNumber,
+) -> Result<Option<BlockHash>, StoreError> {
+    let epoch = canonical.epoch();
+    let hash = backend
+        .begin_read()?
+        .get(
+            CANONICAL_BLOCK_HASHES,
+            block_number.to_le_bytes().as_slice(),
+        )?
+        .map(|bytes| H256::decode(&bytes))
+        .transpose()?;
+    if let Some(hash) = hash
+        && block_number.saturating_add(CANONICAL_HASH_SLOTS as u64) > latest_number
+    {
+        canonical.fill(epoch, block_number, hash);
+    }
+    Ok(hash)
 }
 
 /// The first of `locations`, followed by the ones the transaction index holds for
@@ -11516,6 +11895,553 @@ mod sync_read_tests {
         assert_eq!(
             store.get_block_headers_sync(0, 3, |_| true).unwrap(),
             (vec![], Some(0))
+        );
+    }
+}
+
+#[cfg(test)]
+mod canonical_cache_tests {
+    use super::*;
+
+    /// Headers `from..=to` on top of `parent_hash`, made distinct from another chain's at
+    /// the same heights by `salt`.
+    fn chain(parent_hash: H256, from: BlockNumber, to: BlockNumber, salt: u8) -> Vec<BlockHeader> {
+        let mut parent_hash = parent_hash;
+        (from..=to)
+            .map(|number| {
+                let header = BlockHeader {
+                    number,
+                    parent_hash,
+                    extra_data: Bytes::from(vec![salt]),
+                    ..Default::default()
+                };
+                parent_hash = header.hash();
+                header
+            })
+            .collect()
+    }
+
+    fn numbered(headers: &[BlockHeader]) -> Vec<(BlockNumber, BlockHash)> {
+        headers
+            .iter()
+            .map(|header| (header.number, header.hash()))
+            .collect()
+    }
+
+    /// A store whose canonical chain is `headers`, made so by one forkchoice update.
+    async fn store_with_chain(headers: &[BlockHeader]) -> Store {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_block_headers(headers.to_vec()).await.unwrap();
+        let head = headers.last().unwrap();
+        store
+            .forkchoice_update(numbered(headers), head.number, head.hash(), None, None)
+            .await
+            .unwrap();
+        store
+    }
+
+    fn table_hash(store: &Store, number: BlockNumber) -> Option<BlockHash> {
+        store
+            .backend
+            .begin_read()
+            .unwrap()
+            .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())
+            .unwrap()
+            .map(|bytes| H256::decode(&bytes).unwrap())
+    }
+
+    fn delete_from_table(store: &Store, number: BlockNumber) {
+        let mut txn = store.backend.begin_write().unwrap();
+        txn.delete(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn put_in_table(store: &Store, number: BlockNumber, hash: BlockHash) {
+        let mut txn = store.backend.begin_write().unwrap();
+        txn.put(
+            CANONICAL_BLOCK_HASHES,
+            &number.to_le_bytes(),
+            &hash.encode_to_vec(),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn stored_latest_number(store: &Store) -> Option<BlockNumber> {
+        store
+            .backend
+            .begin_read()
+            .unwrap()
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )
+            .unwrap()
+            .map(|bytes| decode_block_number(bytes).unwrap())
+    }
+
+    /// The heights a forkchoice update writes SHALL be answered from memory afterwards,
+    /// without reading the canonical table.
+    #[tokio::test]
+    async fn heights_written_by_a_forkchoice_update_are_answered_from_memory() {
+        let headers = chain(H256::zero(), 1, 6, 0xa);
+        let store = store_with_chain(&headers).await;
+        for header in &headers[..5] {
+            delete_from_table(&store, header.number);
+            assert_eq!(
+                store.get_canonical_block_hash_sync(header.number).unwrap(),
+                Some(header.hash())
+            );
+            assert_eq!(
+                store.get_canonical_block_hash(header.number).await.unwrap(),
+                Some(header.hash())
+            );
+        }
+    }
+
+    /// A height older than the last ones kept SHALL be read from the canonical table but
+    /// not kept, so that it does not take the slot of a recent height; a recent one SHALL be
+    /// kept.
+    #[tokio::test]
+    async fn an_old_height_read_is_not_kept() {
+        let store = store_with_chain(&chain(H256::zero(), 1, 3, 0xa)).await;
+        let head = BlockHeader {
+            number: 10_000,
+            parent_hash: H256::repeat_byte(0x10),
+            ..Default::default()
+        };
+        store.add_block_headers(vec![head.clone()]).await.unwrap();
+        store
+            .forkchoice_update(vec![(10_000, head.hash())], 10_000, head.hash(), None, None)
+            .await
+            .unwrap();
+        let (old, recent) = (H256::repeat_byte(0x01), H256::repeat_byte(0x02));
+        let old_number = 10_000 - CANONICAL_HASH_SLOTS as u64;
+        put_in_table(&store, old_number, old);
+        put_in_table(&store, old_number + 1, recent);
+        assert_eq!(
+            store.get_canonical_block_hash_sync(old_number).unwrap(),
+            Some(old)
+        );
+        assert_eq!(
+            store.get_canonical_block_hash(old_number).await.unwrap(),
+            Some(old)
+        );
+        assert_eq!(store.canonical.get(old_number), None);
+        assert_eq!(
+            store.get_canonical_block_hash_sync(old_number + 1).unwrap(),
+            Some(recent)
+        );
+        assert_eq!(store.canonical.get(old_number + 1), Some(recent));
+    }
+
+    /// A header run read for a reader that knows some of its blocks SHALL hand those blocks'
+    /// canonical hashes to it and read no header for them, read the others as the plain run
+    /// does, and keep no canonical hash it read from the table.
+    #[tokio::test]
+    async fn a_header_run_skips_the_blocks_its_reader_knows() {
+        let headers = chain(H256::zero(), 1, 8, 0xa);
+        let store = store_with_chain(&headers).await;
+        // Heights 2 and 3 only in the table, as an old height is.
+        for number in [2, 3] {
+            store.canonical.invalidate([number]);
+            assert_eq!(store.canonical.get(number), None);
+        }
+        let mut known = Vec::new();
+        let mut read = Vec::new();
+        let (kept, missing) = store
+            .get_block_headers_sync_skipping(
+                1,
+                8,
+                |number, hash| {
+                    known.push((number, hash));
+                    number % 2 == 0
+                },
+                |header| {
+                    read.push(header.number);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(known, numbered(&headers));
+        assert_eq!(read, vec![1, 3, 5, 7]);
+        assert_eq!(
+            kept,
+            [0, 2, 4, 6]
+                .iter()
+                .map(|&index| headers[index].clone())
+                .collect::<Vec<_>>()
+        );
+        for number in [2, 3] {
+            assert_eq!(store.canonical.get(number), None);
+        }
+        // Stops at the first height without a canonical hash, known or not.
+        delete_from_table(&store, 3);
+        store.canonical.invalidate([3]);
+        let (kept, missing) = store
+            .get_block_headers_sync_skipping(1, 8, |_, _| true, |_| true)
+            .unwrap();
+        assert_eq!((kept, missing), (vec![], Some(3)));
+    }
+
+    /// A height not kept SHALL be read from the canonical table and kept.
+    #[tokio::test]
+    async fn a_missed_height_is_read_and_kept() {
+        let headers = chain(H256::zero(), 1, 3, 0xa);
+        let store = store_with_chain(&headers).await;
+        let far = H256::repeat_byte(0xfa);
+        put_in_table(&store, 10_000, far);
+        assert_eq!(store.canonical.get(10_000), None);
+        assert_eq!(
+            store.get_canonical_block_hash_sync(10_000).unwrap(),
+            Some(far)
+        );
+        assert_eq!(store.canonical.get(10_000), Some(far));
+
+        let async_far = H256::repeat_byte(0xfb);
+        put_in_table(&store, 20_000, async_far);
+        assert_eq!(
+            store.get_canonical_block_hash(20_000).await.unwrap(),
+            Some(async_far)
+        );
+        assert_eq!(store.canonical.get(20_000), Some(async_far));
+        assert_eq!(store.get_canonical_block_hash_sync(30_000).unwrap(), None);
+    }
+
+    /// A reorg SHALL replace the hashes of the heights it moves to another chain, and a
+    /// forkchoice update to a lower head SHALL forget the heights above it, in memory as in
+    /// the canonical table.
+    #[tokio::test]
+    async fn a_reorg_replaces_heights_and_a_lower_head_forgets_those_above() {
+        let first = chain(H256::zero(), 1, 6, 0xa);
+        let store = store_with_chain(&first).await;
+        let second = chain(first[1].hash(), 3, 4, 0xb);
+        store.add_block_headers(second.clone()).await.unwrap();
+        let head = second.last().unwrap();
+        store
+            .forkchoice_update(numbered(&second), head.number, head.hash(), None, None)
+            .await
+            .unwrap();
+
+        for header in &first[..2] {
+            assert_eq!(
+                store.get_canonical_block_hash_sync(header.number).unwrap(),
+                Some(header.hash())
+            );
+        }
+        for header in &second {
+            assert_eq!(
+                store.get_canonical_block_hash_sync(header.number).unwrap(),
+                Some(header.hash())
+            );
+            assert_eq!(table_hash(&store, header.number), Some(header.hash()));
+        }
+        for number in 5..=6 {
+            assert_eq!(store.canonical.get(number), None);
+            assert_eq!(store.get_canonical_block_hash_sync(number).unwrap(), None);
+            assert_eq!(table_hash(&store, number), None);
+        }
+
+        // Back to a canonical block below the head: the heights above it are forgotten.
+        store
+            .forkchoice_update(vec![], 2, first[1].hash(), None, None)
+            .await
+            .unwrap();
+        for number in 3..=4 {
+            assert_eq!(store.canonical.get(number), None);
+            assert_eq!(store.get_canonical_block_hash_sync(number).unwrap(), None);
+        }
+        assert_eq!(
+            store.get_canonical_block_hash_sync(1).unwrap(),
+            Some(first[0].hash())
+        );
+    }
+
+    /// Removing a block SHALL forget its height and its header.
+    #[tokio::test]
+    async fn removing_a_block_forgets_its_height() {
+        let headers = chain(H256::zero(), 1, 4, 0xa);
+        let store = store_with_chain(&headers).await;
+        assert_eq!(store.canonical.get(2), Some(headers[1].hash()));
+        let hash = headers[1].hash();
+        assert!(store.get_block_header_by_hash(hash).unwrap().is_some());
+        assert!(store.recent_headers.get_by_hash(&hash).is_some());
+        store.remove_block(2).await.unwrap();
+        assert_eq!(store.canonical.get(2), None);
+        assert_eq!(store.get_canonical_block_hash_sync(2).unwrap(), None);
+        assert!(store.recent_headers.get(2, &hash).is_none());
+        assert_eq!(store.get_block_header_by_hash(hash).unwrap(), None);
+    }
+
+    fn delete_header(store: &Store, hash: BlockHash) {
+        let mut txn = store.backend.begin_write().unwrap();
+        txn.delete(HEADERS, &hash.encode_to_vec()).unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// A header read from the database SHALL be kept in memory when its height is among
+    /// the recent ones, and SHALL NOT be when it is older, so that reads of old blocks do
+    /// not take the slots of recent ones.
+    #[tokio::test]
+    async fn a_header_read_from_the_database_is_kept_only_if_recent() {
+        let headers = chain(H256::zero(), 1, RECENT_HEADER_SLOTS as u64 + 100, 0xa);
+        let store = store_with_chain(&headers).await;
+        let old = &headers[49];
+        let recent = &headers[headers.len() - 10];
+        for header in [old, recent] {
+            assert_eq!(
+                store
+                    .get_block_header_by_hash(header.hash())
+                    .unwrap()
+                    .as_ref(),
+                Some(header)
+            );
+            delete_header(&store, header.hash());
+        }
+        assert_eq!(
+            store
+                .get_block_header_by_hash(recent.hash())
+                .unwrap()
+                .as_ref(),
+            Some(recent)
+        );
+        assert_eq!(store.get_block_header_by_hash(old.hash()).unwrap(), None);
+    }
+
+    /// The blocks a flush writes SHALL have their headers kept in memory, so the block the
+    /// forkchoice's commit threshold names, flushed that many blocks earlier, is read
+    /// without the database.
+    #[tokio::test]
+    async fn the_commit_threshold_block_is_read_from_memory_after_its_flush() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            DB_COMMIT_THRESHOLD,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        let head_number = DB_COMMIT_THRESHOLD as u64 + 72;
+        let mut parent_hash = H256::zero();
+        let blocks: Vec<Block> = (1..=head_number)
+            .map(|number| {
+                let header = BlockHeader {
+                    number,
+                    parent_hash,
+                    state_root: H256::from_low_u64_be(number),
+                    ..Default::default()
+                };
+                parent_hash = header.hash();
+                Block::new(header, Default::default())
+            })
+            .collect();
+        for block in &blocks {
+            mutate_block_buffer(&store.block_data_buffer, |b| {
+                b.insert(block.clone(), vec![], vec![])
+            })
+            .unwrap();
+            store.flush_block_data_for_test().unwrap();
+        }
+        // Gone from the database: the update below and the reads after it find the
+        // headers in memory or not at all.
+        for block in &blocks {
+            delete_header(&store, block.hash());
+        }
+        let canonical: Vec<_> = blocks
+            .iter()
+            .map(|block| (block.header.number, block.hash()))
+            .collect();
+        let head = blocks.last().unwrap();
+        store
+            .forkchoice_update(canonical, head_number, head.hash(), None, None)
+            .await
+            .unwrap();
+        let target = head_number - DB_COMMIT_THRESHOLD as u64;
+        assert_eq!(
+            store.compute_safe_commit_root(head_number).unwrap(),
+            Some(H256::from_low_u64_be(target))
+        );
+    }
+
+    /// A key of a table and its value.
+    type TableEntry = (Box<[u8]>, Box<[u8]>);
+
+    /// Every key and value of `table`.
+    fn table_entries(store: &Store, table: &'static str) -> Vec<TableEntry> {
+        let read = store.backend.begin_read().unwrap();
+        read.prefix_iterator(table, &[])
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// A forkchoice update that takes the stored latest and finalized numbers from memory
+    /// SHALL write exactly what one reading them from the database writes: the canonical
+    /// table, the chain data and the pruned journal SHALL match after every update of a
+    /// sequence that extends the chain, advances finality, keeps it, reorgs to a sibling
+    /// chain and truncates to a lower head.
+    #[tokio::test]
+    async fn forkchoice_writes_match_whether_its_numbers_are_kept_or_read() {
+        let main = chain(H256::zero(), 1, 10, 0xa);
+        let side = chain(main[3].hash(), 5, 8, 0xb);
+        let (kept, read) = (
+            Store::new("", EngineType::InMemory).unwrap(),
+            Store::new("", EngineType::InMemory).unwrap(),
+        );
+        for store in [&kept, &read] {
+            store.add_block_headers(main.clone()).await.unwrap();
+            store.add_block_headers(side.clone()).await.unwrap();
+            let mut txn = store.backend.begin_write().unwrap();
+            for number in 1..=10u64 {
+                txn.put(STATE_HISTORY, &number.to_be_bytes(), &[number as u8])
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let head =
+            |headers: &[BlockHeader], index: usize| (headers[index].number, headers[index].hash());
+        // The blocks made canonical, the head, and the safe and finalized numbers.
+        type Update = (
+            Vec<(BlockNumber, BlockHash)>,
+            (BlockNumber, BlockHash),
+            Option<BlockNumber>,
+            Option<BlockNumber>,
+        );
+        let updates: Vec<Update> = vec![
+            (numbered(&main[..6]), head(&main, 5), Some(3), Some(2)),
+            (numbered(&main[6..]), head(&main, 9), Some(5), Some(4)),
+            (vec![], head(&main, 9), Some(6), Some(4)),
+            (vec![], head(&main, 9), Some(6), Some(4)),
+            (numbered(&side[..3]), head(&side, 2), Some(4), Some(4)),
+            (vec![], head(&main, 2), None, None),
+            (numbered(&main[3..]), head(&main, 9), Some(8), Some(6)),
+            (vec![], head(&main, 9), Some(9), Some(3)),
+        ];
+        for (blocks, (number, hash), safe, finalized) in updates {
+            read.canonical.forget_forkchoice();
+            for store in [&kept, &read] {
+                store
+                    .forkchoice_update(blocks.clone(), number, hash, safe, finalized)
+                    .await
+                    .unwrap();
+            }
+            for table in [CANONICAL_BLOCK_HASHES, CHAIN_DATA, STATE_HISTORY] {
+                assert_eq!(
+                    table_entries(&kept, table),
+                    table_entries(&read, table),
+                    "{table} after the update to {number}"
+                );
+            }
+        }
+        assert_eq!(kept.canonical.committed_head_number(), Some(10));
+        assert!(table_entries(&kept, STATE_HISTORY).len() < 10);
+    }
+
+    /// A forkchoice update repeating the last one this store committed SHALL write
+    /// nothing and still signal the sync status; one that changes the safe or finalized
+    /// block, or follows another write to the canonical table, SHALL write.
+    #[tokio::test]
+    async fn a_repeated_forkchoice_update_writes_nothing() {
+        let headers = chain(H256::zero(), 1, 4, 0xa);
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_block_headers(headers.clone()).await.unwrap();
+        let head = headers.last().unwrap();
+        let (number, hash) = (head.number, head.hash());
+        store
+            .forkchoice_update(numbered(&headers), number, hash, Some(3), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(stored_latest_number(&store), Some(number));
+
+        // Marks the stored latest number so a write would show.
+        let mut changes = store.sync_status_changes();
+        changes.mark_unchanged();
+        {
+            let mut txn = store.backend.begin_write().unwrap();
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                &999u64.to_le_bytes(),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        for (safe, finalized) in [(Some(3), Some(2)), (None, None), (Some(3), None)] {
+            store
+                .forkchoice_update(vec![], number, hash, safe, finalized)
+                .await
+                .unwrap();
+            assert_eq!(stored_latest_number(&store), Some(999));
+            assert!(changes.has_changed().unwrap());
+            changes.mark_unchanged();
+        }
+
+        // A new safe block is written.
+        store
+            .forkchoice_update(vec![], number, hash, Some(4), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(stored_latest_number(&store), Some(number));
+        assert_eq!(store.get_safe_block_number().await.unwrap(), Some(4));
+
+        // After another write to the canonical table, the same update writes again.
+        {
+            let mut txn = store.backend.begin_write().unwrap();
+            txn.put(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                &999u64.to_le_bytes(),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        store.remove_block(1).await.unwrap();
+        store
+            .forkchoice_update(vec![], number, hash, Some(4), Some(2))
+            .await
+            .unwrap();
+        assert_eq!(stored_latest_number(&store), Some(number));
+    }
+
+    /// The safe and finalized numbers SHALL be read once and then follow the forkchoice
+    /// updates, a `None` leaving a number as it was.
+    #[tokio::test]
+    async fn safe_and_finalized_numbers_follow_the_forkchoice_updates() {
+        let headers = chain(H256::zero(), 1, 4, 0xa);
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_block_headers(headers.clone()).await.unwrap();
+        assert_eq!(store.get_safe_block_number().await.unwrap(), None);
+        assert_eq!(store.get_finalized_block_number().await.unwrap(), None);
+
+        let head = headers.last().unwrap();
+        store
+            .forkchoice_update(
+                numbered(&headers),
+                head.number,
+                head.hash(),
+                Some(3),
+                Some(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get_safe_block_number().await.unwrap(), Some(3));
+        assert_eq!(store.get_finalized_block_number().await.unwrap(), Some(1));
+
+        store
+            .forkchoice_update(vec![], head.number, head.hash(), None, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(store.get_safe_block_number().await.unwrap(), Some(3));
+        assert_eq!(store.get_finalized_block_number().await.unwrap(), Some(2));
+        assert_eq!(
+            store
+                .read_chain_data_block_number(ChainDataIndex::FinalizedBlockNumber)
+                .await
+                .unwrap(),
+            Some(2)
         );
     }
 }

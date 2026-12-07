@@ -323,16 +323,23 @@ impl MessageTransport for IpcTransport {
     /// the socket takes: a large result is neither copied next to its envelope nor
     /// checked again to be text.
     async fn send_response(&mut self, response: ResponseBytes) -> bool {
-        let [first, second, third] = response.parts();
-        let mut slices = [
-            IoSlice::new(first),
-            IoSlice::new(second),
-            IoSlice::new(third),
-            IoSlice::new(b"\n"),
-        ];
-        write_all_vectored(&mut self.writer, &mut slices)
-            .await
-            .is_ok()
+        let written = if let ResponseBytes::Chunks(_) = &response {
+            // A batch holding large results, in as many parts as it has chunks.
+            let mut slices: Vec<IoSlice<'_>> = response
+                .parts()
+                .map(IoSlice::new)
+                .chain(std::iter::once(IoSlice::new(b"\n")))
+                .collect();
+            write_all_vectored(&mut self.writer, &mut slices).await
+        } else {
+            // Three parts at most, the line's end after them.
+            let mut slices = [IoSlice::new(b"\n"); 4];
+            for (slice, part) in slices.iter_mut().zip(response.parts()) {
+                *slice = IoSlice::new(part);
+            }
+            write_all_vectored(&mut self.writer, &mut slices).await
+        };
+        written.is_ok()
     }
 
     fn feed_notifications(
@@ -485,6 +492,41 @@ mod tests {
                 .unwrap();
             assert_eq!(line.as_bytes(), expected.as_slice());
         }
+    }
+
+    /// A batch holding more large results than one vectored write takes slices SHALL
+    /// reach an IPC client as the JSON array of its responses, on one line.
+    #[tokio::test]
+    async fn large_result_batches_reach_ipc_clients_whole() {
+        let storage = setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
+        let context = default_context_with_storage(storage).await.into_detached();
+        let request = r#"{"jsonrpc":"2.0","id":"big","method":"eth_getBlockByNumber","params":["latest",true]}"#;
+        let single = crate::rpc::serve_public_request(
+            &serde_json::from_str(request).unwrap(),
+            context.clone(),
+        )
+        .await
+        .into_vec();
+        // Two slices per result and one after the last, past the 1024 a write takes.
+        let count = 600;
+        let batch = format!("[{}]", vec![request; count].join(","));
+        let expected = format!(
+            "[{}]",
+            vec![String::from_utf8(single).unwrap(); count].join(",")
+        );
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(serve_ipc_connection(server, context));
+        let (reader, mut writer) = client.into_split();
+        writer.write_all(batch.as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.len(), expected.len());
+        assert!(line == expected);
     }
 
     #[test]

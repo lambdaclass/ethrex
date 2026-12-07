@@ -53,7 +53,7 @@ pub enum TraceCallState {
 
 impl TraceCallState {
     /// The header of the block the call runs against.
-    fn header(&self) -> &BlockHeader {
+    pub fn header(&self) -> &BlockHeader {
         match self {
             TraceCallState::Stored(header) => header,
             TraceCallState::Replayed { block, .. } => &block.header,
