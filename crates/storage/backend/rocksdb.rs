@@ -44,6 +44,26 @@ const ROCKSDB_NUM_LEVELS: usize = 7;
 /// setting it afterwards never reaches a memtable that never fills.
 const MAX_RANGE_DELETES_BEFORE_FLUSH: u32 = 1_000;
 
+/// Decides the runtime `io_uring` state from a `/proc/self/fd` scan:
+/// - `Some(true)` if an `anon_inode:[io_uring]` descriptor was observed,
+/// - `Some(false)` if the scan completed without errors and inspected at least one descriptor
+///   without finding a ring (e.g. seccomp/kernel blocked `io_uring_setup`),
+/// - `None` if the scan was incomplete/empty (stay conservative and keep bounded pool routing).
+#[cfg(any(test, all(target_os = "linux", feature = "rocksdb-io-uring")))]
+fn decide_io_uring_probe_state(
+    has_ring: bool,
+    inspected_any: bool,
+    scan_complete: bool,
+) -> Option<bool> {
+    if has_ring {
+        Some(true)
+    } else if !inspected_any || !scan_complete {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 /// Checks once after the first RocksDB open whether RocksDB's start-up `io_uring` probe
 /// succeeded, without opening a ring or using `unsafe`.
 ///
@@ -85,20 +105,24 @@ fn probe_io_uring_runtime() {
                 }
             }
         }
-        if has_ring {
-            batched_reads::set_io_uring_runtime_state(true);
-            info!("RocksDB io_uring enabled (async_io active)");
-        } else if !inspected_any || !scan_complete {
-            info!(
-                "Incomplete /proc/self/fd scan while probing RocksDB io_uring; \
-                 keeping bounded batched-read pool routing"
-            );
-        } else {
-            batched_reads::set_io_uring_runtime_state(false);
-            warn!(
-                "RocksDB io_uring unavailable at runtime (kernel or seccomp blocked \
-                 io_uring_setup); routing batched reads inline via synchronous pread"
-            );
+        match decide_io_uring_probe_state(has_ring, inspected_any, scan_complete) {
+            Some(true) => {
+                batched_reads::set_io_uring_runtime_state(true);
+                info!("RocksDB io_uring enabled (async_io active)");
+            }
+            None => {
+                info!(
+                    "Incomplete /proc/self/fd scan while probing RocksDB io_uring; \
+                     keeping bounded batched-read pool routing"
+                );
+            }
+            Some(false) => {
+                batched_reads::set_io_uring_runtime_state(false);
+                warn!(
+                    "RocksDB io_uring unavailable at runtime (kernel or seccomp blocked \
+                     io_uring_setup); routing batched reads inline via synchronous pread"
+                );
+            }
         }
     });
 }
@@ -174,6 +198,7 @@ fn run_batched_read<R: Send>(
 
 /// Where a batched read of `keys` keys runs; see [`run_batched_read`].
 #[cfg(feature = "rocksdb-io-uring")]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum BatchedReadRoute {
     /// As one batch on the calling thread, which may keep an `io_uring` ring.
     Inline,
@@ -327,15 +352,25 @@ pub(crate) mod batched_reads {
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
-    /// Threads of the batched-read pool.
+    /// Maximum threads of the batched-read pool (used on 16+ fast-CPU hosts, and as the fixed
+    /// sizing base for `MAX_READS` and `MAX_RINGS`).
     pub(crate) const READ_THREADS: usize = 32;
+
+    /// Host-sized thread count for the fallback batched-read pool: `12` on 6-CPU hosts while
+    /// keeping `32` on 16+ fast-CPU hosts and keeping queue admission (`MAX_READS`, `MAX_KEYS`)
+    /// fixed.
+    pub(crate) fn batched_read_threads(fast_cpus: usize) -> usize {
+        fast_cpus.saturating_mul(2).clamp(4, READ_THREADS)
+    }
 
     /// Threads that live as long as the process and register to run batched reads themselves:
     /// - up to 32 persistent `shard-read` threads (flat-KV batch reads and speculative trie warming)
-    /// - up to 34 persistent `merkle-worker` threads (up to 2 pools of 17, covering `ethrex l2 --dev`
+    /// - up to 32 persistent `merkle-worker` threads (up to 2 pools of 16, covering `ethrex l2 --dev`
     ///   which runs L1 and L2 in the same process; capped by `MAX_REGISTERED_MERKLE_POOLS`)
     /// - up to 16 persistent global `rayon-worker` threads (`cmd/ethrex/ethrex.rs`)
-    pub(crate) const REGISTERED_THREADS: usize = 82;
+    /// - up to 2 persistent `read-ahead` threads (`crates/vm/backends/levm/mod.rs`)
+    /// - up to 3 persistent `warm-rewarm` threads (`crates/vm/backends/levm/mod.rs`)
+    pub(crate) const REGISTERED_THREADS: usize = 85;
 
     /// Most keys a batched read on any other thread reads with point reads, on that thread.
     /// Point reads read uncached keys one after another, while a batched read reads the blocks
@@ -397,7 +432,7 @@ pub(crate) mod batched_reads {
     /// waits for room rather than running it on the caller, which could leave a ring behind.
     pub(crate) struct ReadPool {
         name: &'static str,
-        threads: usize,
+        threads: Option<usize>,
         max_reads: usize,
         max_keys: usize,
         state: Mutex<State>,
@@ -410,7 +445,7 @@ pub(crate) mod batched_reads {
     }
 
     pub(crate) static POOL: ReadPool =
-        ReadPool::new("rocksdb-read", READ_THREADS, MAX_READS, MAX_KEYS);
+        ReadPool::new_host_sized("rocksdb-read", MAX_READS, MAX_KEYS);
 
     thread_local! {
         /// Whether this thread runs batched reads itself: set on pool threads and on threads
@@ -456,7 +491,7 @@ pub(crate) mod batched_reads {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn claim(slots: &AtomicUsize, max: usize) -> bool {
+    pub(crate) fn claim(slots: &AtomicUsize, max: usize) -> bool {
         slots
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
                 (taken < max).then_some(taken + 1)
@@ -482,9 +517,27 @@ pub(crate) mod batched_reads {
     }
 
     impl ReadPool {
+        pub(crate) const fn new_host_sized(
+            name: &'static str,
+            max_reads: usize,
+            max_keys: usize,
+        ) -> Self {
+            Self::new_inner(name, None, max_reads, max_keys)
+        }
+
+        #[cfg(test)]
         pub(crate) const fn new(
             name: &'static str,
             threads: usize,
+            max_reads: usize,
+            max_keys: usize,
+        ) -> Self {
+            Self::new_inner(name, Some(threads), max_reads, max_keys)
+        }
+
+        const fn new_inner(
+            name: &'static str,
+            threads: Option<usize>,
             max_reads: usize,
             max_keys: usize,
         ) -> Self {
@@ -507,6 +560,12 @@ pub(crate) mod batched_reads {
             }
         }
 
+        fn configured_threads(&self) -> usize {
+            self.threads.unwrap_or_else(|| {
+                batched_read_threads(ethrex_common::utils::effective_fast_cpus())
+            })
+        }
+
         /// Runs `read` of `keys` keys on one of the pool's threads and waits for its result.
         /// A panic in `read` resumes on the caller. Returns `None`, without running `read`,
         /// when no pool thread could be started.
@@ -517,6 +576,15 @@ pub(crate) mod batched_reads {
             read: impl FnOnce() -> R + Send + Copy,
         ) -> Option<R> {
             if !self.start() {
+                return None;
+            }
+            // Under partial startup of a multi-worker pool where only a single thread started,
+            // fall back to caller point reads for speculative work so the sole worker stays
+            // available for foreground reads.
+            if lane == ReadLane::Speculative
+                && self.configured_threads() > 1
+                && self.started.load(Ordering::Acquire) <= 1
+            {
                 return None;
             }
             let (done, result) = sync_channel(1);
@@ -550,6 +618,13 @@ pub(crate) mod batched_reads {
         /// Starts the pool's threads on first use. Returns whether at least one is running;
         /// after a start that got none, the next attempt waits `START_RETRY`.
         fn start(&'static self) -> bool {
+            self.start_up_to(self.configured_threads())
+        }
+
+        /// Starts up to `limit.min(configured_threads)` pool threads on first use. Publishes
+        /// `started` only after the spawn loop completes so concurrent callers and `serve()`
+        /// always observe the final started worker count (including under partial startup).
+        fn start_up_to(&'static self, limit: usize) -> bool {
             if self.started.load(Ordering::Acquire) > 0 {
                 return true;
             }
@@ -561,16 +636,19 @@ pub(crate) mod batched_reads {
                 return false;
             }
             *last_start = Some(Instant::now());
-            for i in 0..self.threads {
+            let target = limit.min(self.configured_threads());
+            let mut spawned_count = 0usize;
+            for i in 0..target {
                 let spawned = std::thread::Builder::new()
                     .name(format!("{}-{i}", self.name))
                     .spawn(move || self.serve());
                 if spawned.is_err() {
                     break;
                 }
-                self.started.fetch_add(1, Ordering::Release);
+                spawned_count += 1;
             }
-            self.started.load(Ordering::Acquire) > 0
+            self.started.store(spawned_count, Ordering::Release);
+            spawned_count > 0
         }
 
         /// Queues `queued`, first waiting until it fits within the pool's limits.
@@ -607,12 +685,13 @@ pub(crate) mod batched_reads {
         }
 
         /// A pool thread: runs foreground reads first, and speculative ones on at most half of
-        /// the pool's threads at a time.
+        /// the actually-started pool threads at a time so partial pool startup still reserves
+        /// worker capacity for foreground reads.
         fn serve(&'static self) {
             READS_INLINE.set(Some(true));
-            let speculative_limit = (self.threads / 2).max(1);
             let mut state = lock(&self.state);
             loop {
+                let speculative_limit = (self.started.load(Ordering::Acquire) / 2).max(1);
                 let queued = if let Some(queued) = state.foreground.pop_front() {
                     queued
                 } else if state.speculative_running < speculative_limit
@@ -658,6 +737,12 @@ pub(crate) mod batched_reads {
         pub(crate) fn started_threads(&'static self) -> usize {
             self.start();
             self.started.load(Ordering::Acquire)
+        }
+
+        /// Starts at most `limit` threads on a fresh test pool to simulate partial pool startup.
+        #[cfg(test)]
+        pub(crate) fn start_partial_for_test(&'static self, limit: usize) -> bool {
+            self.start_up_to(limit)
         }
     }
 
@@ -3925,6 +4010,108 @@ pub(crate) mod tests {
             let pool = pool(1, 4, 1 << 16);
             assert_eq!(pool.run(1, ReadLane::Foreground, reads_inline), Some(true));
         }
+
+        /// When zero pool threads can be started, `ReadPool::run` SHALL return `None` without
+        /// executing the job so the caller falls back cleanly to point reads.
+        #[test]
+        fn partial_startup_zero_threads_returns_none() {
+            let pool = pool(0, 4, 1 << 16);
+            assert_eq!(pool.run(1, ReadLane::Foreground, || 42), None);
+            assert_eq!(pool.outstanding_reads(), 0);
+        }
+
+        /// Under partial startup of a multi-worker pool where only 1 worker started, speculative
+        /// reads SHALL return `None` (falling back to caller point reads) so the sole worker stays
+        /// free for foreground reads.
+        #[test]
+        fn partial_startup_one_of_many_workers_falls_back_speculative_reads() {
+            let pool = pool(8, 16, 1 << 16);
+            assert!(pool.start_partial_for_test(1));
+            assert_eq!(pool.started_threads(), 1);
+
+            assert_eq!(
+                pool.run(1, ReadLane::Speculative, || 123),
+                None,
+                "speculative read must fall back when a multi-worker pool started only 1 worker"
+            );
+            assert_eq!(pool.run(1, ReadLane::Foreground, || 77), Some(77));
+            assert_eq!(pool.outstanding_reads(), 0);
+        }
+
+        /// Under partial pool startup (fewer threads started than configured), speculative reads
+        /// SHALL be capped to half of the actually-started threads so foreground reads retain
+        /// immediate worker capacity rather than starving behind queued speculative work.
+        #[test]
+        fn partial_startup_reserves_foreground_capacity_from_started_threads() {
+            struct ReleaseGuard(Option<std::sync::mpsc::Sender<()>>);
+            impl Drop for ReleaseGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+
+            let pool = pool(8, 16, 1 << 16);
+            assert!(pool.start_partial_for_test(2));
+            assert_eq!(pool.started_threads(), 2);
+
+            let (started, speculative_started) = channel();
+            let (release, released) = channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            let second_ran = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let release_guard = ReleaseGuard(Some(release));
+                let (started, released) = (&started, &released);
+                let first = scope.spawn(move || {
+                    pool.run(1, ReadLane::Speculative, || {
+                        let _ = started.send(());
+                        let _ = released.lock().unwrap().recv();
+                    })
+                });
+                speculative_started
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first speculative job did not start");
+                let second_ran = &second_ran;
+                let second = scope.spawn(move || {
+                    pool.run(1, ReadLane::Speculative, || {
+                        second_ran.store(true, Ordering::SeqCst)
+                    })
+                });
+                assert!(eventually(
+                    || pool.outstanding_reads() == 2 || second_ran.load(Ordering::SeqCst)
+                ));
+                // Give the idle 2nd worker time to pick up `second` if the cap regressed to
+                // `configured_threads / 2 == 4`; it must stay parked under `started / 2 == 1`.
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(
+                    !second_ran.load(Ordering::SeqCst),
+                    "speculative read exceeded started/2 cap under partial pool startup"
+                );
+
+                // With only 2 started threads (configured 8), speculative cap must be 2 / 2 == 1,
+                // keeping the 2nd thread free for foreground reads.
+                let (fg_tx, fg_rx) = channel();
+                let fg = scope.spawn(move || {
+                    let res = pool.run(1, ReadLane::Foreground, || 99);
+                    let _ = fg_tx.send(res);
+                });
+                let fg_res = fg_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("foreground read stalled behind speculative work");
+                assert_eq!(fg_res, Some(99));
+                assert!(
+                    !second_ran.load(Ordering::SeqCst),
+                    "speculative read exceeded started/2 cap under partial pool startup"
+                );
+
+                drop(release_guard);
+                fg.join().unwrap();
+                first.join().unwrap().unwrap();
+                second.join().unwrap().unwrap();
+            });
+            assert!(second_ran.load(Ordering::SeqCst));
+        }
     }
 
     /// The `io_uring` instances open in this process.
@@ -6096,6 +6283,204 @@ pub(crate) mod tests {
             seccomp_disabled_route,
             Some(ObservedRoute::Inline(ReadLane::Foreground))
         );
+    }
+
+    /// `/proc/self/fd` start-up probe classification SHALL distinguish active `io_uring`,
+    /// seccomp/kernel-blocked `io_uring`, and incomplete scans.
+    #[test]
+    fn io_uring_probe_decision_handles_active_seccomp_blocked_and_incomplete_scans() {
+        assert_eq!(decide_io_uring_probe_state(true, true, true), Some(true));
+        assert_eq!(decide_io_uring_probe_state(true, true, false), Some(true));
+        assert_eq!(decide_io_uring_probe_state(false, true, true), Some(false));
+        assert_eq!(decide_io_uring_probe_state(false, false, true), None);
+        assert_eq!(decide_io_uring_probe_state(false, true, false), None);
+    }
+
+    /// Persistent worker registration budget SHALL match the exact sum of persistent worker pools
+    /// (`32 shard-read + 32 [2x16] merkle + 16 global rayon + 2 read-ahead + 3 warm-rewarm = 85`),
+    /// `MAX_RINGS` SHALL derive from `READ_THREADS + REGISTERED_THREADS + 1`, and slot claiming
+    /// SHALL reject registrations beyond the ceiling.
+    #[test]
+    fn registered_threads_and_max_rings_match_persistent_worker_budget() {
+        use batched_reads::{MAX_RINGS, READ_THREADS, REGISTERED_THREADS, claim};
+        use std::sync::atomic::AtomicUsize;
+
+        const EXPECTED_PERSISTENT_WORKERS: usize = 32 + (2 * 16) + 16 + 2 + 3;
+        assert_eq!(REGISTERED_THREADS, EXPECTED_PERSISTENT_WORKERS);
+        assert_eq!(MAX_RINGS, READ_THREADS + REGISTERED_THREADS + 1);
+
+        assert_eq!(batched_reads::batched_read_threads(0), 4);
+        assert_eq!(batched_reads::batched_read_threads(1), 4);
+        assert_eq!(batched_reads::batched_read_threads(2), 4);
+        assert_eq!(batched_reads::batched_read_threads(4), 8);
+        assert_eq!(batched_reads::batched_read_threads(6), 12);
+        assert_eq!(batched_reads::batched_read_threads(8), 16);
+        assert_eq!(batched_reads::batched_read_threads(12), 24);
+        assert_eq!(batched_reads::batched_read_threads(16), 32);
+        assert_eq!(batched_reads::batched_read_threads(32), 32);
+
+        let slots = AtomicUsize::new(0);
+        for _ in 0..REGISTERED_THREADS {
+            assert!(claim(&slots, REGISTERED_THREADS));
+        }
+        assert!(
+            !claim(&slots, REGISTERED_THREADS),
+            "slot claim beyond REGISTERED_THREADS ({REGISTERED_THREADS}) must fail"
+        );
+    }
+
+    /// `batched_read_route` SHALL keep 1-key reads on point reads even for registered threads,
+    /// run `>= 2`-key reads inline for registered threads (avoiding point reads on 2-key batches
+    /// and pool handoff on `> 2`-key batches), keep unregistered callers on point reads / pool
+    /// when `io_uring` is active, and route all callers inline when `io_uring` is disabled
+    /// (e.g. seccomp-blocked container).
+    #[cfg(feature = "rocksdb-io-uring")]
+    #[test]
+    fn batched_read_route_covers_registered_unregistered_and_seccomp_blocked_cases() {
+        use batched_reads::{IoUringActiveOverrideGuard, POINT_READ_KEYS};
+
+        struct UnregisterGuard;
+        impl Drop for UnregisterGuard {
+            fn drop(&mut self) {
+                batched_reads::unregister_this_thread_for_test();
+            }
+        }
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // Unregistered thread with io_uring active.
+                    {
+                        let _active = IoUringActiveOverrideGuard::enter(true);
+                        assert_eq!(batched_read_route(1), BatchedReadRoute::PointReads);
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS),
+                            BatchedReadRoute::PointReads
+                        );
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS + 1),
+                            BatchedReadRoute::Pool
+                        );
+                    }
+
+                    // Registered thread with io_uring active: 1-key stays point read; 2-key and
+                    // larger batches run inline (zero-copy pinned slices / MultiRead).
+                    {
+                        let _active = IoUringActiveOverrideGuard::enter(true);
+                        assert!(read_batches_on_this_thread());
+                        let _unregister = UnregisterGuard;
+                        // Re-registering an already-registered thread is idempotent.
+                        assert!(read_batches_on_this_thread());
+                        assert_eq!(batched_read_route(1), BatchedReadRoute::PointReads);
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS),
+                            BatchedReadRoute::Inline
+                        );
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS + 1),
+                            BatchedReadRoute::Inline
+                        );
+                    }
+
+                    // Blocked seccomp / runtime io_uring disabled: unregistered callers run inline.
+                    {
+                        let _disabled = IoUringActiveOverrideGuard::enter(false);
+                        assert_eq!(batched_read_route(1), BatchedReadRoute::Inline);
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS),
+                            BatchedReadRoute::Inline
+                        );
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS + 1),
+                            BatchedReadRoute::Inline
+                        );
+                    }
+                })
+                .join()
+                .unwrap();
+        });
+    }
+
+    /// When runtime `io_uring` is disabled (e.g. seccomp-blocked container), unregistered callers
+    /// SHALL read flushed SST blocks inline through `multi_get`, `multi_get_pinned_with`, and
+    /// `warm_multi_get` without bouncing through `batched_reads::POOL`, returning exact values.
+    #[cfg(feature = "rocksdb-io-uring")]
+    #[test]
+    fn blocked_seccomp_fallback_reads_flushed_sst_blocks_inline_without_pool() {
+        use batched_reads::{IoUringActiveOverrideGuard, ObserveRouteGuard, ObservedRoute};
+
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // Give each API (`multi_get`, `multi_get_pinned_with`, `warm_multi_get`) its own distinct
+        // 4-key cold SST block range so earlier reads never warm blocks for later calls.
+        let keys: Vec<[u8; 8]> = (0u64..12).map(u64::to_be_bytes).collect();
+        let values: Vec<Vec<u8>> = (0u64..12)
+            .map(|i| vec![(i as u8).wrapping_add(0x31); 20 * 1024])
+            .collect();
+        {
+            let backend = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            for (k, v) in keys.iter().zip(&values) {
+                tx.put(STORAGE_FLATKEYVALUE, k, v).unwrap();
+            }
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        let backend = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+        let range_refs = |r: std::ops::Range<usize>| -> Vec<&[u8]> {
+            keys[r].iter().map(|k| k.as_slice()).collect()
+        };
+
+        let _disabled = IoUringActiveOverrideGuard::enter(false);
+
+        {
+            let refs = range_refs(0..4);
+            let _observe = ObserveRouteGuard::enter();
+            let got = backend
+                .begin_read()
+                .unwrap()
+                .multi_get(STORAGE_FLATKEYVALUE, &refs);
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(ObservedRoute::Inline(ReadLane::Foreground))
+            );
+            for (res, expected) in got.into_iter().zip(&values[0..4]) {
+                assert_eq!(res.unwrap().as_deref(), Some(expected.as_slice()));
+            }
+        }
+
+        {
+            let refs = range_refs(4..8);
+            let _observe = ObserveRouteGuard::enter();
+            let mut seen = vec![false; 4];
+            backend.begin_read().unwrap().multi_get_pinned_with(
+                STORAGE_FLATKEYVALUE,
+                &refs,
+                &mut |idx, res| {
+                    assert!(!std::mem::replace(&mut seen[idx], true));
+                    assert_eq!(res.unwrap(), Some(values[4 + idx].as_slice()));
+                },
+            );
+            assert!(seen.into_iter().all(|s| s));
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(ObservedRoute::Inline(ReadLane::Foreground))
+            );
+        }
+
+        {
+            let refs = range_refs(8..12);
+            let _observe = ObserveRouteGuard::enter();
+            let hits = backend
+                .begin_read()
+                .unwrap()
+                .warm_multi_get(STORAGE_FLATKEYVALUE, &refs);
+            assert_eq!(hits, 4);
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(ObservedRoute::Inline(ReadLane::Speculative))
+            );
+        }
     }
 
     /// `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY` defaults to `true` and parses standard bool forms.

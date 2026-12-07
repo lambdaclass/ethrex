@@ -2789,7 +2789,14 @@ impl Blockchain {
         self.merkle_pool.get().is_some()
     }
 
+    fn ensure_vm_persistent_worker_hook() {
+        ethrex_vm::set_persistent_worker_start_hook(|| {
+            ethrex_storage::read_batches_on_this_thread();
+        });
+    }
+
     pub fn new(store: Store, blockchain_opts: BlockchainOptions) -> Self {
+        Self::ensure_vm_persistent_worker_hook();
         let mempool = if blockchain_opts.blob_eager_provider {
             Mempool::new_with_eager_provider(blockchain_opts.max_mempool_size)
         } else if blockchain_opts.blob_sampling_enabled {
@@ -2826,6 +2833,7 @@ impl Blockchain {
     /// Use [`Self::for_test_harness_with_pool`] instead in a harness where every
     /// instance *does* merkleize, so laziness saves nothing.
     pub fn for_test_harness(store: Store) -> Self {
+        Self::ensure_vm_persistent_worker_hook();
         let flat_state_budget = store.flat_state_cache_budget();
         let options = BlockchainOptions {
             // No test exercises prewarming, and its threads would outlive the
@@ -2881,6 +2889,7 @@ impl Blockchain {
     /// startup builds its `BlockchainOptions` from the CLI instead (see
     /// `cmd/ethrex/initializers.rs`). Every current caller is a test harness.
     pub fn default_with_store(store: Store) -> Self {
+        Self::ensure_vm_persistent_worker_hook();
         let options = BlockchainOptions {
             min_tip_wei: 0,
             // Every caller is a test harness, so match `for_test_harness`: the
@@ -12662,6 +12671,93 @@ mod tests {
             .collect();
         assert!(!streamed.is_empty());
         assert_eq!(recorded, streamed);
+    }
+
+    /// Pre-Amsterdam `add_block_pipeline` accepts a valid block and still classifies a corrupted
+    /// `header.gas_used` as `InvalidBlockError::GasUsedMismatch` when detailed per-tx gas
+    /// breakdown collection is disabled by default.
+    #[tokio::test]
+    async fn pre_amsterdam_pipeline_preserves_valid_block_and_gas_mismatch_classification() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let valid_block = build_child(&blockchain, &store, &genesis_header, 1);
+
+        let mut bad_block = valid_block.clone();
+        bad_block.header.gas_used = valid_block.header.gas_used.saturating_add(1);
+        let err = blockchain
+            .add_block_pipeline(bad_block, None)
+            .expect_err("corrupted header.gas_used must be rejected");
+        assert!(
+            matches!(
+                err,
+                ChainError::InvalidBlock(InvalidBlockError::GasUsedMismatch(actual, expected))
+                    if actual == valid_block.header.gas_used
+                        && expected == valid_block.header.gas_used.saturating_add(1)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        blockchain
+            .add_block_pipeline(valid_block, None)
+            .expect("valid pre-Amsterdam block must succeed through add_block_pipeline");
+    }
+
+    /// Fresh-process check that constructing a production `Blockchain::new` installs the
+    /// persistent VM worker `io_uring` registration hook before lazy warming pools can be built.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn blockchain_constructor_installs_persistent_vm_worker_hook() {
+        const CHILD_ENV: &str = "ETHREX_TEST_BLOCKCHAIN_VM_HOOK_CHILD";
+        const OK_MARKER: &str = "BLOCKCHAIN_VM_HOOK_CHILD_OK";
+
+        if std::env::var(CHILD_ENV).is_err() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::blockchain_constructor_installs_persistent_vm_worker_hook",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains(OK_MARKER),
+                "missing marker {OK_MARKER}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        let store = Store::new("store.db", EngineType::InMemory).expect("in-memory store");
+        let _blockchain = Blockchain::new(
+            store,
+            BlockchainOptions {
+                mempool_prewarm_enabled: false,
+                ..BlockchainOptions::default()
+            },
+        );
+        assert!(
+            !ethrex_vm::set_persistent_worker_start_hook(|| {}),
+            "Blockchain::new must already have installed the persistent VM worker hook"
+        );
+        println!("{OK_MARKER}");
     }
 
     /// The streaming merkleizer reports the exact parent storage root of every removed or

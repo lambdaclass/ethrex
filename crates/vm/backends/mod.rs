@@ -614,7 +614,8 @@ impl TxGasBreakdown {
 
 /// Emit a structured per-tx gas-dimension dump. Called from the block-validation
 /// site when `block_gas_used` disagrees with `header.gas_used`. If `breakdowns` is
-/// empty (paths that don't populate it, e.g. L2 producer), a one-liner is logged.
+/// empty (paths that omit detailed per-tx breakdowns, e.g. L2 producer or pre-Amsterdam
+/// sequential pipeline unless `ETHREX_GAS_DIAGNOSTICS=1` is set), a one-liner is logged.
 pub fn log_gas_used_mismatch(
     breakdowns: &[TxGasBreakdown],
     block_number: u64,
