@@ -13638,6 +13638,9 @@ impl LEVM {
         // enforcement only applies with `validation: true`.
         env.disable_sender_eoa_check = true;
         env.disable_nonce_check = !validate;
+        // Without `validation` the EIP-7825 cap on the gas limit does not apply, as in
+        // `eth_call`. The simulation checks the block gas allowance itself.
+        env.disable_gas_allowance_check = !validate;
         // Without `validation` a call may spend its whole gas limit on execution after
         // Amsterdam, as `eth_call` may; with it, the EIP-8037 cap holds as for a real
         // transaction. geth: `if !sim.validate { msg.SkipExecutionGasCapCheck() }`.
