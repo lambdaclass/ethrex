@@ -437,8 +437,9 @@ pub async fn init_l2(
         initializers::spawn_rocksdb_metrics_collector(
             store.clone(),
             &tracker,
-            sequencer_cancellation_token.clone(),
+            cancel_token.clone(),
         );
+        initializers::spawn_datadir_size_collector(datadir.clone(), &tracker, cancel_token.clone());
     }
 
     let l2_url = Url::parse(&format!(
