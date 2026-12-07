@@ -57,7 +57,7 @@ A node keeps a flat state cache of accounts and storage slots across blocks (`Fl
 make test-flat-state-cache   # EF_TESTS_FLAT_STATE_CACHE=tiny, after test-levm
 ```
 
-A value the runner cannot parse, or one too small to hold an entry, panics rather than running without the cache. `blocktest` reads the variable too.
+With a cache, the runner also checks after each fixture's blocks that the cache followed them (it is at a block the store has) and that every account and slot it holds equals the store's at that block. A value the runner cannot parse, or one too small to hold an entry, panics rather than running without the cache. `blocktest` reads the variable too.
 
 ### Standalone runners
 

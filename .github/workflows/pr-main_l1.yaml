@@ -47,10 +47,12 @@ jobs:
             flat_state_cache:
               - 'crates/blockchain/**'
               - 'crates/storage/**'
-              - 'crates/common/types/**'
+              - 'crates/common/**'
               - 'crates/vm/**'
               - 'tooling/ef_tests/blockchain/**'
               - 'tooling/ef_tests/.fixtures_url'
+              - 'tooling/Cargo.lock'
+              - 'Cargo.lock'
               - '.github/workflows/pr-main_l1.yaml'
       - name: finish
         id: finish
@@ -289,9 +291,10 @@ jobs:
   # The Test job runs the blockchain EF tests on an in-memory store, whose flat state
   # cache budget is zero, so blocks never go through the cache a node keeps across
   # blocks. This runs them again with a cache of one slot and one account a shard,
-  # which fills, serves and evicts on nearly every block. About two minutes of tests
-  # on its own runner, in parallel with Test, when a pull request touches the cache's
-  # inputs, and on every push to main.
+  # which fills, serves and evicts on nearly every block, and checks after each fixture
+  # that the cache holds the store's values. About two minutes of tests on its own
+  # runner, in parallel with Test, when a pull request touches the cache's inputs, and
+  # on pushes to main that change code.
   ef-tests-flat-state-cache:
     name: Blockchain EF tests (tiny flat state cache)
     needs: detect-changes

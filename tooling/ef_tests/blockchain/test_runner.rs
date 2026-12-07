@@ -110,7 +110,11 @@ pub const TINY_FLAT_STATE_CACHE: FlatStateCacheBudget = FlatStateCacheBudget {
 /// The flat state cache budget [`FLAT_STATE_CACHE_ENV`] asks for. Panics on a value it cannot
 /// parse or that gives no budget, so a typo cannot quietly run without the cache.
 pub fn flat_state_cache_from_env() -> Option<FlatStateCacheBudget> {
-    let value = std::env::var(FLAT_STATE_CACHE_ENV).ok()?;
+    let value = match std::env::var(FLAT_STATE_CACHE_ENV) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return None,
+        Err(e) => panic!("{FLAT_STATE_CACHE_ENV}: {e}"),
+    };
     parse_flat_state_cache(&value).unwrap_or_else(|e| panic!("{FLAT_STATE_CACHE_ENV}={value}: {e}"))
 }
 
@@ -306,6 +310,9 @@ pub async fn run_ef_test(
     }
 
     run(test_key, test, &blockchain, &store, options, rejections).await?;
+    if options.flat_state_cache.is_some() {
+        check_flat_state_cache(test_key, test, &blockchain, &store)?;
+    }
 
     // For Amsterdam tests, exercise the parallel BAL execution path as a correctness check.
     // Two-pass approach: pass 1 collects the BAL produced by sequential execution, pass 2
@@ -349,6 +356,80 @@ pub async fn run_ef_test(
         re_run_stateless(blockchain, test, test_key).await?;
     };
 
+    Ok(())
+}
+
+/// With a flat state cache, checks after a fixture's blocks that the cache followed them
+/// and holds the store's values. A fixture with a block it expects to import must leave
+/// the cache at a block the store has (so blocks were applied to it, not skipped), and
+/// every account and storage slot the cache holds must equal the store's at that block.
+/// The fixture's own post-state check reads through the store, so without this a cache
+/// that was never attached, or held a stale entry no later block read, would go unseen.
+fn check_flat_state_cache(
+    test_key: &str,
+    test: &TestUnit,
+    blockchain: &Blockchain,
+    store: &Store,
+) -> Result<(), String> {
+    let cache = blockchain.flat_state_cache();
+    cache.settle();
+    let mut accounts = Vec::new();
+    let mut slots = Vec::new();
+    let tip = cache.for_each_entry(
+        |address, state| accounts.push((address, state)),
+        |address, key, value| slots.push((address, key, value)),
+    );
+    let Some(tip) = tip else {
+        if test.blocks.iter().any(|b| b.expect_exception.is_none()) {
+            return Err(format!(
+                "{test_key}: the flat state cache has no tip after importing the fixture's \
+                 blocks, so no block ran through it"
+            ));
+        }
+        return Ok(());
+    };
+    let root = store
+        .get_block_header_by_hash(tip)
+        .map_err(|e| format!("{test_key}: reading the cache tip's header: {e}"))?
+        .ok_or_else(|| {
+            format!("{test_key}: the flat state cache tip {tip:#x} is not a stored block")
+        })?
+        .state_root;
+    let (account_capacity, slot_capacity) = cache.capacity_entries();
+    if accounts.len() > account_capacity || slots.len() > slot_capacity {
+        return Err(format!(
+            "{test_key}: the flat state cache holds {} accounts and {} slots, over its capacity \
+             of {account_capacity} and {slot_capacity}",
+            accounts.len(),
+            slots.len()
+        ));
+    }
+    for (address, cached) in accounts {
+        let stored = store
+            .get_account_state_by_root(root, address)
+            .map_err(|e| format!("{test_key}: reading account {address:#x}: {e}"))?;
+        // `for_each_entry` hands an account cached as absent over as the default state.
+        let matches = stored == Some(cached)
+            || (stored.is_none() && cached == ethrex_common::types::AccountState::default());
+        if !matches {
+            return Err(format!(
+                "{test_key}: the flat state cache holds {cached:?} for account {address:#x} at \
+                 {tip:#x}, the store {stored:?}"
+            ));
+        }
+    }
+    for (address, key, cached) in slots {
+        let stored = store
+            .get_storage_at_root(root, address, key)
+            .map_err(|e| format!("{test_key}: reading slot {key:#x} of {address:#x}: {e}"))?
+            .unwrap_or_default();
+        if stored != cached {
+            return Err(format!(
+                "{test_key}: the flat state cache holds {cached} for slot {key:#x} of \
+                 {address:#x} at {tip:#x}, the store {stored}"
+            ));
+        }
+    }
     Ok(())
 }
 
