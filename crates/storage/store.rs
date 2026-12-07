@@ -26171,3 +26171,7 @@ mod canonical_cache_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "store_reorg_known_bugs_tests.rs"]
+mod reorg_known_bugs_tests;
