@@ -52,21 +52,18 @@ fn key(seed: u8) -> Key {
 }
 
 /// Validation code of an account controlled by the leanSPHINCS key `public_key`:
-/// approve execution and payment if frame 0 claims that key, through the
-/// leanSPHINCS verifier, for the canonical signature hash. The protocol verified
-/// the claim before this code runs, so reading it is enough.
+/// approve execution and payment if the transaction proves a claim of that key,
+/// through the leanSPHINCS verifier, for the canonical signature hash. The protocol verified
+/// the claim before this code runs, so testing for it is enough.
 fn account_code(public_key: H256) -> Vec<u8> {
     let mut code = vec![
-        0x60, 0x01, 0x60, 0x00, 0xB4, // PROOFPARAM(0x01, 0): verifier
-        0x61, 0x81, 0xa3, 0x14, // == LEANSPHINCS_VERIFIER
-        0x60, 0x00, 0x60, 0x00, 0xB4, // PROOFPARAM(0x00, 0): key
-        0x7F, // PUSH32 public_key
+        0x60, 0x08, 0xB0, // TXPARAM(0x08): msg, the signature hash
+        0x7F, // PUSH32 public_key: key
     ];
     code.extend_from_slice(public_key.as_bytes());
     code.extend_from_slice(&[
-        0x14, 0x16, // EQ; AND
-        0x60, 0x02, 0x60, 0x00, 0xB4, // PROOFPARAM(0x02, 0): msg
-        0x15, 0x16, // ISZERO; AND
+        0x61, 0x81, 0xa3, // PUSH2 LEANSPHINCS_VERIFIER: verifier
+        0xB4, // HASCLAIM
     ]);
     let approve = u8::try_from(code.len() + 8).expect("the code is shorter than 256 bytes");
     code.extend_from_slice(&[

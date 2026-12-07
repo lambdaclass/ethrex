@@ -1652,6 +1652,7 @@ mod frame_tx_opcode_handler_tests {
             outstanding_charge_owners: Default::default(),
             journal: Vec::new(),
             sig_hash: ethrex_common::H256::zero(),
+            claims: Default::default(),
             tx,
             approve_called_in_current_frame: false,
             max_gas: 0,
@@ -3109,6 +3110,7 @@ mod atomic_batch_approval_rollback_tests {
             outstanding_charge_owners: Default::default(),
             journal: Vec::new(),
             sig_hash: ethrex_common::H256::zero(),
+            claims: Default::default(),
             tx: ethrex_common::types::FrameTransaction::default(),
             approve_called_in_current_frame: false,
             max_gas: 0,
@@ -3499,8 +3501,8 @@ mod verifier_precompile_tests {
 mod proof_frame_tests {
     use super::*;
     use ethrex_common::types::{
-        FRAME_TX_LEANSPHINCS_VERIFIER, FRAME_TX_SECP256K1_VERIFIER, LEANSPHINCS_VERIFIER_GAS,
-        PROOF_COMMIT_FLAG, PROOF_READ_FLAG, SECP256K1_VERIFIER_GAS,
+        FRAME_TX_LEANSPHINCS_VERIFIER, FRAME_TX_P256_VERIFIER, FRAME_TX_SECP256K1_VERIFIER,
+        LEANSPHINCS_VERIFIER_GAS, PROOF_COMMIT_FLAG, PROOF_READ_FLAG, SECP256K1_VERIFIER_GAS,
     };
     use ethrex_levm::errors::TxValidationError;
     use k256::ecdsa::SigningKey;
@@ -3589,17 +3591,26 @@ mod proof_frame_tests {
         }
     }
 
-    /// `PROOFPARAM(param, index)` then `SSTORE(0, result)`. The operands are
-    /// `[param, frameIndex]` with the index on top, so `param` is pushed first.
-    fn proofparam_code(param: u8, index: u8) -> Bytes {
-        Bytes::from(vec![
-            0x60, param, // PUSH1 param
-            0x60, index, // PUSH1 frameIndex
-            0xB4,  // PROOFPARAM
-            0x60, 0x00, // PUSH1 0 (slot)
-            0x55, // SSTORE
-            0x00, // STOP
-        ])
+    /// `SSTORE(1, 1)`, `HASCLAIM(verifier, key, msg)`, then `SSTORE(0, result)`.
+    /// The marker tells a zero result apart from a halt. A `msg` of `None` is
+    /// `TXPARAM(0x08)`, the signature hash. `verifier` is on top, so it is pushed
+    /// last.
+    fn hasclaim_code(verifier: H256, key: H256, msg: Option<H256>) -> Bytes {
+        let mut code = vec![0x60, 0x01, 0x60, 0x01, 0x55]; // SSTORE(1, 1)
+        match msg {
+            Some(msg) => {
+                code.push(0x7F); // PUSH32 msg
+                code.extend_from_slice(msg.as_bytes());
+            }
+            None => code.extend_from_slice(&[0x60, 0x08, 0xB0]), // TXPARAM(0x08)
+        }
+        for word in [key, verifier] {
+            code.push(0x7F); // PUSH32
+            code.extend_from_slice(word.as_bytes());
+        }
+        code.push(0xB4); // HASCLAIM
+        code.extend_from_slice(&[0x60, 0x00, 0x55, 0x00]); // SSTORE(0, result); STOP
+        Bytes::from(code)
     }
 
     /// `[proof(s), VERIFY approving both scopes, DEFAULT reader]`, with the sender
@@ -3828,16 +3839,39 @@ mod proof_frame_tests {
     }
 
     #[test]
-    fn proofparam_reads_the_claim() {
+    fn hasclaim_tests_the_claim() {
         let (key, signer) = key_and_address(0x42);
         let msg = H256::repeat_byte(0x09);
-        for (param, expected) in [
-            (0x00, U256::from_big_endian(H256::from(signer).as_bytes())),
+        let verifier = H256::from(FRAME_TX_SECP256K1_VERIFIER);
+        let signer_key = H256::from(signer);
+        let mut dirty_verifier = verifier;
+        dirty_verifier.0[0] = 0x01;
+        for (case, code, expected) in [
             (
-                0x01,
-                U256::from_big_endian(H256::from(FRAME_TX_SECP256K1_VERIFIER).as_bytes()),
+                "the claim",
+                hasclaim_code(verifier, signer_key, Some(msg)),
+                U256::one(),
             ),
-            (0x02, U256::from_big_endian(msg.as_bytes())),
+            (
+                "another verifier",
+                hasclaim_code(H256::from(FRAME_TX_P256_VERIFIER), signer_key, Some(msg)),
+                U256::zero(),
+            ),
+            (
+                "another key",
+                hasclaim_code(verifier, H256::repeat_byte(0x01), Some(msg)),
+                U256::zero(),
+            ),
+            (
+                "another message",
+                hasclaim_code(verifier, signer_key, Some(H256::repeat_byte(0x0A))),
+                U256::zero(),
+            ),
+            (
+                "a verifier with an upper byte set",
+                hasclaim_code(dirty_verifier, signer_key, Some(msg)),
+                U256::zero(),
+            ),
         ] {
             let mut frames = vec![secp256k1_proof_frame(signer, msg)];
             frames.push(verify_frame(FUNDED_SENDER));
@@ -3852,50 +3886,47 @@ mod proof_frame_tests {
                         0,
                         Bytes::from(APPROVE_BOTH_CODE.to_vec()),
                     ),
-                    (READER, U256::zero(), 0, proofparam_code(param, 0)),
+                    (READER, U256::zero(), 0, code),
                 ],
                 tx,
             );
             result.expect("valid tx");
-            assert_eq!(storage_of(&db, READER, 0), expected, "param {param:#x}");
+            assert_eq!(storage_of(&db, READER, 1), U256::one(), "{case}");
+            assert_eq!(storage_of(&db, READER, 0), expected, "{case}");
         }
     }
 
     #[test]
-    fn proofparam_returns_a_zero_msg_for_the_signature_hash() {
-        // The claim is read as encoded: the signature hash is not substituted.
+    fn hasclaim_resolves_a_zero_msg_to_the_signature_hash() {
+        // The claim of a zero `msg` is over the signature hash, and a zero operand
+        // is the digest zero.
+        let verifier = H256::from(VERIFIER);
+        let key = H256::repeat_byte(0x01);
+        for (case, msg, expected) in [
+            ("the signature hash", None, U256::one()),
+            ("the digest zero", Some(H256::zero()), U256::zero()),
+        ] {
+            let (result, db) = run_with_proofs(
+                vec![contract_proof_frame()],
+                hasclaim_code(verifier, key, msg),
+                &[(VERIFIER, U256::zero(), 1, Bytes::from_static(&[0x00]))],
+            );
+            result.expect("valid tx");
+            assert_eq!(storage_of(&db, READER, 1), U256::one(), "{case}");
+            assert_eq!(storage_of(&db, READER, 0), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn hasclaim_is_zero_without_proof_frames() {
         let (result, db) = run_with_proofs(
-            vec![contract_proof_frame()],
-            // Store a marker first, so a zero result is told apart from a halt.
-            Bytes::from(vec![
-                0x60, 0x01, 0x60, 0x01, 0x55, // SSTORE(1, 1)
-                0x60, 0x02, 0x60, 0x00, 0xB4, // PROOFPARAM(0x02, 0)
-                0x60, 0x00, 0x55, 0x00, // SSTORE(0, result); STOP
-            ]),
-            &[(VERIFIER, U256::zero(), 1, Bytes::from_static(&[0x00]))],
+            Vec::new(),
+            hasclaim_code(H256::from(VERIFIER), H256::repeat_byte(0x01), None),
+            &[],
         );
         result.expect("valid tx");
         assert_eq!(storage_of(&db, READER, 1), U256::one());
         assert_eq!(storage_of(&db, READER, 0), U256::zero());
-    }
-
-    #[test]
-    fn proofparam_halts_outside_a_claim() {
-        let verifier = [(VERIFIER, U256::zero(), 1, Bytes::from_static(&[0x00]))];
-        for (case, code) in [
-            (
-                "a frame that is not a proof frame",
-                proofparam_code(0x00, 1),
-            ),
-            ("an out-of-bounds frame", proofparam_code(0x00, 9)),
-            ("an undefined param", proofparam_code(0x03, 0)),
-        ] {
-            let (result, db) = run_with_proofs(vec![contract_proof_frame()], code, &verifier);
-            let report = result.expect("only the reader frame halts");
-            let frame_results = report.frame_results.expect("per-frame results");
-            assert_eq!(frame_results[2].0, FRAME_RECEIPT_STATUS_FAILURE, "{case}");
-            assert_eq!(storage_of(&db, READER, 0), U256::zero(), "{case}");
-        }
     }
 
     #[test]
@@ -4096,7 +4127,10 @@ mod proof_frame_tests {
                 vec![0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xB2, 0x00],
             ),
             ("FRAMEPARAM", vec![0x60, 0x02, 0x60, 0x00, 0xB3, 0x00]),
-            ("PROOFPARAM", vec![0x60, 0x00, 0x60, 0x00, 0xB4, 0x00]),
+            (
+                "HASCLAIM",
+                vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xB4, 0x00],
+            ),
             ("APPROVE", vec![0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA]),
             // The seven operands of a CALL to the identity precompile.
             (
@@ -4181,20 +4215,17 @@ mod proof_frame_tests {
     }
 
     /// Account code of a post-quantum account controlled by the leanSPHINCS key
-    /// `public_key`: approve both scopes if frame 0 claims that key, through the
-    /// leanSPHINCS verifier, for the canonical signature hash.
+    /// `public_key`: approve both scopes if the transaction proves a claim of that
+    /// key, through the leanSPHINCS verifier, for the canonical signature hash.
     fn leansphincs_account_code(public_key: [u8; 32]) -> Bytes {
         let mut code = vec![
-            0x60, 0x01, 0x60, 0x00, 0xB4, // PROOFPARAM(0x01, 0): verifier
-            0x61, 0x81, 0xa3, 0x14, // == LEANSPHINCS_VERIFIER
-            0x60, 0x00, 0x60, 0x00, 0xB4, // PROOFPARAM(0x00, 0): key
-            0x7F, // PUSH32 public_key
+            0x60, 0x08, 0xB0, // TXPARAM(0x08): msg, the signature hash
+            0x7F, // PUSH32 public_key: key
         ];
         code.extend_from_slice(&public_key);
         code.extend_from_slice(&[
-            0x14, 0x16, // EQ; AND
-            0x60, 0x02, 0x60, 0x00, 0xB4, // PROOFPARAM(0x02, 0): msg
-            0x15, 0x16, // ISZERO; AND
+            0x61, 0x81, 0xa3, // PUSH2 LEANSPHINCS_VERIFIER: verifier
+            0xB4, // HASCLAIM
         ]);
         let approve = u8::try_from(code.len() + 8).unwrap();
         code.extend_from_slice(&[

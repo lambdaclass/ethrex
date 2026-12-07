@@ -146,14 +146,13 @@ pub fn account_address(index: u64, _keys: &[KeyPair]) -> Address {
 
 /// Validation code of an account controlled by leanSPHINCS keys.
 ///
-/// It approves execution and payment when, for each key `i` of the account,
-/// frame `i` is a proof frame whose verifier is the leanSPHINCS verifier, whose
-/// key is the account's and whose `msg` is zero: the transaction carries a
-/// signature of its own signature hash under every key. The protocol verified
-/// each claim before this code runs, natively or through the block's aggregate
-/// proof, so reading it is enough. It reverts otherwise, and halts on a frame
-/// that is not a proof frame. With `AccountKind::KeyInStorage` the key is read
-/// from storage slot 0.
+/// It approves execution and payment when, for each key of the account, the
+/// transaction proves the claim of that key through the leanSPHINCS verifier
+/// over the transaction's signature hash: the transaction carries a signature of
+/// its own signature hash under every key. The protocol verified each claim
+/// before this code runs, natively or through the block's aggregate proof, so
+/// testing for it is enough. It reverts otherwise. With
+/// `AccountKind::KeyInStorage` the key is read from storage slot 0.
 pub fn account_code(kind: AccountKind, keys: &[KeyPair]) -> Vec<u8> {
     let verifier = FRAME_TX_LEANSPHINCS_VERIFIER.as_bytes();
     assert!(
@@ -161,36 +160,9 @@ pub fn account_code(kind: AccountKind, keys: &[KeyPair]) -> Vec<u8> {
         "the verifier address fits in a PUSH2"
     );
     let mut code = vec![0x60, 0x01]; // PUSH1 1: every check below is ANDed into it
-    for (position, key) in key_sources(kind, keys).into_iter().enumerate() {
-        let frame = u8::try_from(position).expect("fits in a PUSH1");
-        code.extend_from_slice(&[
-            // PROOFPARAM(verifier, frame) == LEANSPHINCS_VERIFIER
-            0x60,
-            0x01,
-            0x60,
-            frame,
-            0xb4,
-            0x61,
-            verifier[18],
-            verifier[19],
-            0x14,
-            0x16,
-            // PROOFPARAM(msg, frame) == 0: the message is this transaction's
-            // signature hash
-            0x60,
-            0x02,
-            0x60,
-            frame,
-            0xb4,
-            0x15,
-            0x16,
-            // PROOFPARAM(key, frame), compared with the account's key below
-            0x60,
-            0x00,
-            0x60,
-            frame,
-            0xb4,
-        ]);
+    for key in key_sources(kind, keys) {
+        // TXPARAM(0x08): the message, this transaction's signature hash
+        code.extend_from_slice(&[0x60, 0x08, 0xb0]);
         match key {
             // PUSH0, SLOAD: the key in slot 0
             None => code.extend_from_slice(&[0x5f, 0x54]),
@@ -199,7 +171,8 @@ pub fn account_code(kind: AccountKind, keys: &[KeyPair]) -> Vec<u8> {
                 code.extend_from_slice(&key.public);
             }
         }
-        code.extend_from_slice(&[0x14, 0x16]); // EQ, AND
+        // PUSH2 LEANSPHINCS_VERIFIER, HASCLAIM, AND
+        code.extend_from_slice(&[0x61, verifier[18], verifier[19], 0xb4, 0x16]);
     }
     // JUMPI to the approval, 6 bytes ahead: PUSH1 dest, JUMPI, PUSH0, PUSH0, REVERT.
     let approve_at = u8::try_from(code.len() + 6).expect("the code is shorter than 256 bytes");

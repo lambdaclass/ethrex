@@ -180,7 +180,7 @@ pub enum Opcode {
     FRAMEDATALOAD = 0xB1,
     FRAMEDATACOPY = 0xB2,
     FRAMEPARAM = 0xB3,
-    PROOFPARAM = 0xB4,
+    HASCLAIM = 0xB4,
     // EIP-7906 transaction assertions
     TXTRACE = 0xB6,
     EVENTDATACOPY = 0xB7,
@@ -345,7 +345,7 @@ impl From<u8> for Opcode {
             table[0xB1] = Opcode::FRAMEDATALOAD;
             table[0xB2] = Opcode::FRAMEDATACOPY;
             table[0xB3] = Opcode::FRAMEPARAM;
-            table[0xB4] = Opcode::PROOFPARAM;
+            table[0xB4] = Opcode::HASCLAIM;
             table[0xB6] = Opcode::TXTRACE;
             table[0xB7] = Opcode::EVENTDATACOPY;
             table[0x51] = Opcode::MLOAD;
@@ -671,7 +671,7 @@ impl<'a> VM<'a> {
         opcode_table[Opcode::FRAMEDATALOAD as usize] = OpCodeFn::new::<OpFrameDataLoadHandler>();
         opcode_table[Opcode::FRAMEDATACOPY as usize] = OpCodeFn::new::<OpFrameDataCopyHandler>();
         opcode_table[Opcode::FRAMEPARAM as usize] = OpCodeFn::new::<OpFrameParamHandler>();
-        opcode_table[Opcode::PROOFPARAM as usize] = OpCodeFn::new::<OpProofParamHandler>();
+        opcode_table[Opcode::HASCLAIM as usize] = OpCodeFn::new::<OpHasClaimHandler>();
         // EIP-7906 transaction assertion opcodes, valid only inside an ASSERT frame
         opcode_table[Opcode::TXTRACE as usize] = OpCodeFn::new::<OpTxTraceHandler>();
         opcode_table[Opcode::EVENTDATACOPY as usize] = OpCodeFn::new::<OpEventDataCopyHandler>();
@@ -723,10 +723,10 @@ impl<'a> VM<'a> {
         opcode_table[Opcode::SLOAD as usize] = halt;
         opcode_table[Opcode::TLOAD as usize] = halt;
         // The instructions EIP-8141 introduces: APPROVE, and TXPARAM through
-        // PROOFPARAM.
+        // HASCLAIM.
         opcode_table[Opcode::APPROVE as usize] = halt;
         let mut opcode = Opcode::TXPARAM as usize;
-        while opcode <= Opcode::PROOFPARAM as usize {
+        while opcode <= Opcode::HASCLAIM as usize {
             opcode_table[opcode] = halt;
             opcode = opcode.saturating_add(1);
         }

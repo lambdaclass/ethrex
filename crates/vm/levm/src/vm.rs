@@ -552,6 +552,9 @@ pub struct FrameTxContext {
     pub journal: Vec<FrameContextChange>,
     /// The sig_hash of the frame transaction
     pub sig_hash: H256,
+    /// The claims the proof frames prove, as `[verifier, key, msg]` words (see
+    /// [`FrameTxContext::resolved_claims`]). `HASCLAIM` looks a claim up here.
+    pub claims: FxHashSet<[U256; 3]>,
     /// The full frame transaction (for TXPARAM access)
     pub tx: ethrex_common::types::FrameTransaction,
     /// Whether APPROVE was called in the current frame
@@ -570,6 +573,30 @@ pub struct FrameTxContext {
 }
 
 impl FrameTxContext {
+    /// The claims of `tx`'s proof frames (EIP-8141 `resolve_claim`): the resolved
+    /// target left-padded to a word, the `key`, and the `msg`, with `sig_hash` in
+    /// place of a zero `msg`.
+    pub fn resolved_claims(
+        tx: &ethrex_common::types::FrameTransaction,
+        sig_hash: H256,
+    ) -> FxHashSet<[U256; 3]> {
+        tx.frames
+            .iter()
+            .filter(|frame| frame.is_proof())
+            .map(|frame| {
+                let msg = frame.proof_msg();
+                let msg = if msg.is_zero() { sig_hash } else { msg };
+                [
+                    crate::opcode_handlers::frame_tx::address_to_u256(
+                        frame.target.unwrap_or(tx.sender),
+                    ),
+                    U256::from_big_endian(frame.proof_key().as_bytes()),
+                    U256::from_big_endian(msg.as_bytes()),
+                ]
+            })
+            .collect()
+    }
+
     /// Capture the approval state, for a rollback that restores it wholesale
     /// instead of through the journal. Rolling back state undoes the payer's
     /// balance deduction and the sender nonce increment, so approvals granted
@@ -1976,6 +2003,7 @@ impl<'a> VM<'a> {
             outstanding_charge_owners: FxHashMap::default(),
             journal: Vec::new(),
             sig_hash,
+            claims: FrameTxContext::resolved_claims(&frame_tx, sig_hash),
             tx: frame_tx.clone(),
             approve_called_in_current_frame: false,
             max_gas,
@@ -3179,6 +3207,7 @@ impl<'a> VM<'a> {
             outstanding_charge_owners: FxHashMap::default(),
             journal: Vec::new(),
             sig_hash,
+            claims: FrameTxContext::resolved_claims(&frame_tx, sig_hash),
             tx: frame_tx.clone(),
             approve_called_in_current_frame: false,
             max_gas,
