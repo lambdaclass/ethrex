@@ -6,7 +6,7 @@
 //!   - `FRAMEDATALOAD` (0xB1)
 //!   - `FRAMEDATACOPY` (0xB2)
 //!   - `FRAMEPARAM` (0xB3)
-//!   - `PROOFPARAM` (0xB4)
+//!   - `HASCLAIM` (0xB4)
 //!   - `STATICCALL` as the pure context of a proof frame's verifier restricts it
 //!   - Default code for EOAs: `VERIFY` approves on the claim of a proof frame;
 //!     `SENDER` and `DEFAULT` return successfully as if calling empty code
@@ -425,7 +425,7 @@ impl OpcodeHandler for OpFrameDataCopyHandler {
 }
 
 /// FRAMEPARAM (0xB3) -- Load a frame parameter as a 32-byte word.
-/// Stack: [param, frameIndex] with frameIndex on top (matches PROOFPARAM). Gas cost: 2.
+/// Stack: [param, frameIndex] with frameIndex on top. Gas cost: 2.
 pub struct OpFrameParamHandler;
 impl OpcodeHandler for OpFrameParamHandler {
     #[inline(always)]
@@ -526,47 +526,31 @@ impl OpcodeHandler for OpFrameParamHandler {
     }
 }
 
-/// PROOFPARAM (0xB4) -- read the claim of a proof frame (EIP-8141).
-/// Stack: `[param, frameIndex]` with `frameIndex` on top. Gas cost: 2.
+/// HASCLAIM (0xB4) -- test whether the transaction proves a claim (EIP-8141).
+/// Stack: `[verifier, key, msg]` with `verifier` on top. Gas cost: 3.
 ///
-/// Returns the claim's `key` (0x00), its verifier, i.e. the frame's resolved
-/// target (0x01), or its `msg` as encoded, zero for the canonical signature hash
-/// (0x02). An out-of-bounds index, a frame that is not a proof frame and an
-/// undefined `param` all halt. A transaction is valid only if every claim holds,
-/// so code that reads a claim here can treat it as verified.
-pub struct OpProofParamHandler;
-impl OpcodeHandler for OpProofParamHandler {
+/// Pushes 1 if some proof frame's claim, as `resolve_claim` returns it with its
+/// resolved target as the verifier, equals the three words, and 0 otherwise.
+/// The words are compared whole, so a zero `msg` matches only a claim over the
+/// digest zero. A transaction is valid only if every claim holds, so 1 means the
+/// verifier accepted a proof for the key and the message.
+pub struct OpHasClaimHandler;
+impl OpcodeHandler for OpHasClaimHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let [frame_index, param] = *vm.current_call_frame.stack.pop()?;
+        let claim = *vm.current_call_frame.stack.pop::<3>()?;
 
         vm.current_call_frame
-            .increase_consumed_gas(gas_cost::PROOFPARAM)?;
+            .increase_consumed_gas(gas_cost::HASCLAIM)?;
 
         let ctx = vm
             .frame_tx_context
             .as_ref()
             .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-        let param = u64::try_from(param).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let frame_index = u64::try_from(frame_index).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let idx = index_to_usize(frame_index)?;
-        let frame = ctx
-            .tx
-            .frames
-            .get(idx)
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-        if !frame.is_proof() {
-            return Err(ExceptionalHalt::InvalidOpcode.into());
-        }
-
-        let result = match param {
-            0x00 => U256::from_big_endian(frame.proof_key().as_bytes()),
-            0x01 => address_to_u256(frame.target.unwrap_or(ctx.tx.sender)),
-            0x02 => U256::from_big_endian(frame.proof_msg().as_bytes()),
-            _ => return Err(ExceptionalHalt::InvalidOpcode.into()),
-        };
-        vm.current_call_frame.stack.push(result)?;
+        let holds = ctx.claims.contains(&claim);
+        vm.current_call_frame
+            .stack
+            .push(U256::from(u8::from(holds)))?;
 
         Ok(OpcodeResult::Continue)
     }
@@ -742,6 +726,7 @@ mod txparam_fee_tests {
             outstanding_charge_owners: Default::default(),
             journal: Vec::new(),
             sig_hash: H256::zero(),
+            claims: Default::default(),
             tx: FrameTransaction {
                 max_fee: U256::from(1_000_000u64),
                 max_priority_fee_per_gas: U256::from(3u64),

@@ -65,21 +65,18 @@ pub(crate) fn sign(key: &Key, message: H256) -> Vec<u8> {
 }
 
 /// Validation code of an account controlled by the leanSPHINCS key `public_key`:
-/// approve execution and payment if frame 0 claims that key, through the
-/// leanSPHINCS verifier, for the canonical signature hash. The protocol settled
-/// the claim before this code runs, so reading it is enough.
+/// approve execution and payment if the transaction proves a claim of that key,
+/// through the leanSPHINCS verifier, for the canonical signature hash. The protocol settled
+/// the claim before this code runs, so testing for it is enough.
 pub(crate) fn account_code(public_key: H256) -> Vec<u8> {
     let mut code = vec![
-        0x60, 0x01, 0x60, 0x00, 0xB4, // PROOFPARAM(0x01, 0): verifier
-        0x60, 0x14, 0x14, // == LEANSPHINCS_VERIFIER
-        0x60, 0x00, 0x60, 0x00, 0xB4, // PROOFPARAM(0x00, 0): key
-        0x7F, // PUSH32 public_key
+        0x60, 0x08, 0xB0, // TXPARAM(0x08): msg, the signature hash
+        0x7F, // PUSH32 public_key: key
     ];
     code.extend_from_slice(public_key.as_bytes());
     code.extend_from_slice(&[
-        0x14, 0x16, // EQ; AND
-        0x60, 0x02, 0x60, 0x00, 0xB4, // PROOFPARAM(0x02, 0): msg
-        0x15, 0x16, // ISZERO; AND
+        0x61, 0x81, 0xa3, // PUSH2 LEANSPHINCS_VERIFIER: verifier
+        0xB4, // HASCLAIM
     ]);
     let approve = u8::try_from(code.len() + 8).expect("the code is shorter than 256 bytes");
     code.extend_from_slice(&[
@@ -519,9 +516,10 @@ fn gas_is_the_same_before_and_after_istar_and_with_the_proof_stripped() {
 }
 
 /// Code that stores what it observes of proof frame 0, one word per slot:
-/// `PROOFPARAM` key, verifier and msg, `FRAMEPARAM` data length, status, gas used
-/// and gas limit, and `TXPARAM` proof count and signature hash.
-fn observer_code() -> Vec<u8> {
+/// `HASCLAIM` of `key`'s claim through the leanSPHINCS verifier over the
+/// signature hash, `FRAMEPARAM` data length, status, gas used and gas limit, and
+/// `TXPARAM` proof count and signature hash.
+fn observer_code(key: H256) -> Vec<u8> {
     let mut code = Vec::new();
     let mut slot = 0u8;
     let mut store = |code: &mut Vec<u8>, read: &[u8]| {
@@ -529,9 +527,11 @@ fn observer_code() -> Vec<u8> {
         code.extend_from_slice(&[0x60, slot, 0x55]); // PUSH1 slot; SSTORE
         slot += 1;
     };
-    for param in [0x00, 0x01, 0x02] {
-        store(&mut code, &[0x60, param, 0x60, 0x00, 0xB4]); // PROOFPARAM(param, 0)
-    }
+    // TXPARAM(0x08), PUSH32 key, PUSH2 LEANSPHINCS_VERIFIER, HASCLAIM
+    let mut has_claim = vec![0x60, 0x08, 0xB0, 0x7F];
+    has_claim.extend_from_slice(key.as_bytes());
+    has_claim.extend_from_slice(&[0x61, 0x81, 0xa3, 0xB4]);
+    store(&mut code, &has_claim);
     for param in [0x04, 0x05, 0x0A, 0x01] {
         store(&mut code, &[0x60, param, 0x60, 0x00, 0xB3]); // FRAMEPARAM(param, 0)
     }
@@ -552,7 +552,7 @@ fn stripped_proof_frame_is_observed_like_the_frame_it_replaces() {
         0,
         vec![leansphincs_proof_frame(key.public, H256::zero(), 0)],
     );
-    // The call frame runs the observer, with state gas for its nine new slots.
+    // The call frame runs the observer, with state gas for its seven new slots.
     tx.frames[2].target = Some(observer);
     tx.frames[2].gas_limit = 400_000;
     tx.frames[2].state_gas_limit = 2_000_000;
@@ -561,7 +561,7 @@ fn stripped_proof_frame_is_observed_like_the_frame_it_replaces() {
     let stripped = stripped(&tx);
     let accounts = [
         (key.account, account_code(key.public)),
-        (observer, observer_code()),
+        (observer, observer_code(key.public)),
     ];
 
     let (with_proof, with_proof_db) = run(&accounts, &tx, Fork::IStar);
@@ -583,7 +583,7 @@ fn stripped_proof_frame_is_observed_like_the_frame_it_replaces() {
 
     let observed = |db: &GeneralizedDatabase| -> Vec<U256> {
         let storage = &db.current_accounts_state[&observer].storage;
-        (0..9u64)
+        (0..7u64)
             .map(|slot| {
                 storage
                     .get(&H256::from_low_u64_be(slot))
@@ -597,10 +597,8 @@ fn stripped_proof_frame_is_observed_like_the_frame_it_replaces() {
     assert_eq!(
         seen,
         vec![
-            U256::from_big_endian(key.public.as_bytes()),
-            U256::from(0x14),
-            // The `msg` as encoded: zero, for the canonical signature hash.
-            U256::zero(),
+            // The claim holds.
+            U256::one(),
             // The data length the frame had with its proof.
             U256::from(64 + SIGNATURE_SIZE),
             U256::one(),
