@@ -258,7 +258,9 @@ impl Syncer {
     /// [WARNING] Sync is done optimistically, so headers and bodies may be stored even if their data has not been fully synced if the sync is aborted halfway
     /// [WARNING] Sync is currenlty simplified and will not download bodies + receipts previous to the pivot during snap sync
     pub async fn start_sync(&mut self, sync_head: H256, store: Store) {
-        self.start_sync_for_epoch(sync_head, None, store).await;
+        let start_epoch = store.canonical_epoch();
+        self.start_sync_for_epoch(sync_head, Some(start_epoch), store)
+            .await;
     }
 
     /// Runs one sync cycle for `sync_head`, carrying forward sync's own durable epoch window
@@ -507,7 +509,7 @@ impl Syncer {
         // We validate that we have the folders that are being used empty, as we currently assume
         // they are. If they are not empty we empty the folder
         delete_leaves_folder(&self.datadir);
-        let sync_cycle_result = snap_sync::sync_cycle_snap(
+        let mut sync_cycle_result = snap_sync::sync_cycle_snap(
             &mut self.peers,
             self.blockchain.clone(),
             &self.snap_enabled,
@@ -516,11 +518,37 @@ impl Syncer {
             expected_canonical_epoch,
             self.state_recovery,
             committed_by_sync,
-            store,
+            store.clone(),
             &self.datadir,
             &self.diagnostics,
         )
         .await;
+        // If the snap header loop handed off to FullSync (e.g. inconclusive short-chain probe)
+        // and FullSync hit `StateUnrecoverable`, arm `state_recovery` and immediately run a
+        // recovery snap cycle rather than dropping back to idle with a cleared checkpoint.
+        if matches!(sync_cycle_result, Err(SyncError::StateUnrecoverable)) && self.snap_permitted {
+            warn!(
+                %sync_head,
+                "FullSync handoff from snap sync hit unrecoverable state; retrying in snap state-recovery mode"
+            );
+            self.state_recovery = true;
+            self.snap_enabled.store(true, Ordering::Relaxed);
+            delete_leaves_folder(&self.datadir);
+            sync_cycle_result = snap_sync::sync_cycle_snap(
+                &mut self.peers,
+                self.blockchain.clone(),
+                &self.snap_enabled,
+                self.cancel_token.clone(),
+                sync_head,
+                expected_canonical_epoch,
+                self.state_recovery,
+                committed_by_sync,
+                store,
+                &self.datadir,
+                &self.diagnostics,
+            )
+            .await;
+        }
         METRICS.disable().await;
         if sync_cycle_result.is_ok() && !self.snap_enabled.load(Ordering::Relaxed) {
             self.state_recovery = false;

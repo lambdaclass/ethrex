@@ -807,7 +807,12 @@ async fn add_blocks_in_batch(
             .any(|b| chain_config.is_amsterdam_activated(b.header.timestamp));
         if any_amsterdam {
             let headers: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
-            match peers.request_block_access_lists(&headers).await {
+            let bal_fetch = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                res = peers.request_block_access_lists(&headers) => res,
+            };
+            match bal_fetch {
                 // Every list returned matches its block's header commitment. That matters
                 // for the final batch: `run_blocks_pipeline` executes with it as given.
                 // Servers stop a response at a byte budget and keep request order, so a

@@ -1353,7 +1353,7 @@ impl TrieLayerCache {
                     .keys()
                     .copied()
                     .find(|&(alt_parent, alt_root, _)| {
-                        if base_root == Some(alt_root)
+                        if self.is_base_root(alt_root)
                             || self.chain_passes_through(alt_parent, alt_root)
                         {
                             return false;
@@ -1364,9 +1364,6 @@ impl TrieLayerCache {
                             return true;
                         }
                         if let Some(base) = base_root {
-                            if alt_root == base {
-                                return false;
-                            }
                             let alt_reaches_base =
                                 alt_parent == base || self.chain_passes_through(alt_parent, base);
                             if alt_reaches_base
@@ -1515,7 +1512,7 @@ impl TrieLayerCache {
         F: Fn(BlockNumber, H256, H256, bool) -> bool,
     {
         let mut current = root;
-        let mut current_num: Option<BlockNumber> = max_block_number;
+        let mut bottom: (H256, Option<BlockNumber>) = (root, max_block_number);
         let mut prev_block_number: Option<BlockNumber> = None;
         for _ in 0..=self.layers.len() + self.alternate_layers.len() {
             let height_ok = |num: BlockNumber| match prev_block_number {
@@ -1563,23 +1560,13 @@ impl TrieLayerCache {
             let Some((parent, cur_num)) = step else {
                 break;
             };
-            current_num = Some(cur_num);
-            let next_height_ok = |num: BlockNumber| num < cur_num;
-            let parent_has_older_layer = self
-                .layers
-                .get(&parent)
-                .is_some_and(|e| next_height_ok(e.layer.block_number))
-                || self
-                    .alternate_layers
-                    .keys()
-                    .any(|&(_, r, num)| r == parent && next_height_ok(num));
-            if !parent_has_older_layer {
-                break;
-            }
+            // Only record `(current, Some(cur_num))` AFTER a real transition at `current`
+            // matched `height_ok`, so we never pair a parent root with its child's height.
+            bottom = (current, Some(cur_num));
             prev_block_number = Some(cur_num);
             current = parent;
         }
-        (current, current_num)
+        bottom
     }
 
     #[cfg(test)]
@@ -1699,18 +1686,28 @@ impl TrieLayerCache {
                 .or_insert(layer.block_number);
         }
         for (&root, &max_num) in &max_committed_by_root {
-            if self
-                .layers
-                .get(&root)
-                .is_some_and(|e| !enforce_strict_heights || e.layer.block_number <= max_num)
-                && let Some(entry) = self.layers.remove(&root)
-            {
-                replaced_primaries.push(entry.layer);
+            if let Some(entry) = self.layers.get(&root) {
+                if !enforce_strict_heights || entry.layer.block_number <= max_num {
+                    if let Some(entry) = self.layers.remove(&root) {
+                        replaced_primaries.push(entry.layer);
+                    }
+                } else if root == state_root {
+                    // `state_root` is becoming the new disk edge: never leave a newer revisit
+                    // (e.g. `Q -> R@5`) as a primary at `state_root`, otherwise promoting
+                    // `R -> Q@4` would form a primary cycle `R -> Q -> R`. Demote it to
+                    // `alternate_layers` instead so it remains committable without cycling.
+                    if let Some(entry) = self.layers.remove(&root) {
+                        let demoted_key = (entry.layer.parent, root, entry.layer.block_number);
+                        if let Some(prev) = self.alternate_layers.insert(demoted_key, entry.layer) {
+                            replaced_primaries.push(prev);
+                        }
+                    }
+                }
             }
         }
         self.alternate_layers.retain(|&(_, r, alt_num), layer| {
             let keep = match max_committed_by_root.get(&r) {
-                Some(&max_num) => enforce_strict_heights && alt_num > max_num,
+                Some(&max_num) => alt_num > max_num,
                 None => true,
             };
             if !keep {
@@ -1779,7 +1776,10 @@ impl TrieLayerCache {
                     .keys()
                     .copied()
                     .find(|&(alt_parent, alt_root, _)| {
-                        if alt_root == state_root {
+                        if alt_root == state_root
+                            || self.is_base_root(alt_root)
+                            || self.chain_passes_through(alt_parent, alt_root)
+                        {
                             return false;
                         }
                         let alt_reaches_disk = alt_parent == state_root

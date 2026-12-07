@@ -427,11 +427,22 @@ impl SyncManager {
             self.fcu_head
                 .store(Arc::new((fcu_head, *seq, canonical_epoch)));
             // Update the snap-pivot head under the same lock so an older publisher cannot
-            // resume later and overwrite `last_fcu_head` with a stale head.
+            // resume later and overwrite `last_fcu_head` with a stale head. If a reader
+            // momentarily holds `last_fcu_head`, spawn an ordered follow-up that copies the
+            // latest `fcu_head` under `fcu_head_write_lock` so no update is ever dropped.
             if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
                 *latest_fcu_head = fcu_head;
             } else {
-                warn!("Failed to update the forkchoice head the snap sync pivot follows")
+                let last_fcu_head = self.last_fcu_head.clone();
+                let fcu_head_cell = self.fcu_head.clone();
+                let write_lock = self.fcu_head_write_lock.clone();
+                self.runtime.spawn(async move {
+                    let mut guard = last_fcu_head.lock().await;
+                    let _seq = write_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = fcu_head_cell.load().0;
+                });
             }
         }
         // `eth_syncing` compares the head with this target.

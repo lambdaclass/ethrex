@@ -225,9 +225,6 @@ pub async fn sync_cycle_snap(
                 }
                 continue;
             };
-            // Reset failure counter on success so it tracks consecutive failures
-            attempts = 0;
-
             debug!("Sync Log 1: In snap sync");
             debug!(
                 "Sync Log 2: State block hashes len {}",
@@ -237,13 +234,41 @@ pub async fn sync_cycle_snap(
             let (first_block_hash, first_block_number, first_block_parent_hash) =
                 match block_headers.first() {
                     Some(header) => (header.hash(), header.number, header.parent_hash),
-                    None => continue,
+                    None => {
+                        if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                            warn!(
+                                "Sync failed to receive non-empty headers after {attempts} attempts, aborting to wait for a newer sync head"
+                            );
+                            return Ok(());
+                        }
+                        attempts += 1;
+                        tokio::select! {
+                            biased;
+                            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        }
+                        continue;
+                    }
                 };
             let contiguous = block_headers.windows(2).all(|w| {
                 w[1].parent_hash == w[0].hash() && w[1].number == w[0].number.saturating_add(1)
             });
             if !contiguous {
-                warn!("Received non-contiguous header batch during snap sync; retrying");
+                if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                    warn!(
+                        "Sync received repeated non-contiguous header batches after {attempts} attempts, aborting to wait for a newer sync head"
+                    );
+                    return Ok(());
+                }
+                attempts += 1;
+                warn!(
+                    "Received non-contiguous header batch during snap sync (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}); retrying"
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
                 continue;
             }
             if first_block_hash != current_head || first_block_number != current_head_number {
@@ -267,11 +292,25 @@ pub async fn sync_cycle_snap(
                     store.set_header_download_checkpoint(current_head).await?;
                     continue;
                 }
+                if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                    warn!(
+                        expected = %current_head,
+                        received = %first_block_hash,
+                        "Header batch did not match current snap sync head after {attempts} attempts, aborting to wait for a newer sync head"
+                    );
+                    return Ok(());
+                }
+                attempts += 1;
                 warn!(
                     expected = %current_head,
                     received = %first_block_hash,
-                    "Header batch did not match current snap sync head; retrying"
+                    "Header batch did not match current snap sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}); retrying"
                 );
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
                 continue;
             }
             let (mut last_block_hash, mut last_block_number) = match block_headers.last() {
@@ -283,18 +322,40 @@ pub async fn sync_cycle_snap(
             if first_block_hash == last_block_hash
                 && first_block_hash == current_head
                 && current_head != sync_head
-                && first_block_number > 0
             {
-                // There is no path to the sync head this goes back until it find a common ancestor
-                warn!("Sync failed to find target block header, going back to the previous parent");
-                if block_sync_state.block_hashes.last() == Some(&current_head) {
-                    block_sync_state.block_hashes.pop();
+                if first_block_number > 0 {
+                    // There is no path to the sync head; walk back until a common ancestor.
+                    warn!(
+                        "Sync failed to find target block header, going back to the previous parent"
+                    );
+                    if block_sync_state.block_hashes.last() == Some(&current_head) {
+                        block_sync_state.block_hashes.pop();
+                    }
+                    current_head = first_block_parent_hash;
+                    current_head_number = first_block_number - 1;
+                    store.set_header_download_checkpoint(current_head).await?;
+                    continue;
                 }
-                current_head = first_block_parent_hash;
-                current_head_number = first_block_number - 1;
-                store.set_header_download_checkpoint(current_head).await?;
+                if attempts >= MAX_HEADER_FETCH_ATTEMPTS {
+                    warn!(
+                        "Sync only received genesis header for non-genesis sync_head after {attempts} attempts, aborting to wait for a newer sync head"
+                    );
+                    return Ok(());
+                }
+                attempts += 1;
+                warn!(
+                    "Sync only received genesis header for non-genesis sync_head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}); retrying"
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
                 continue;
             }
+
+            // Valid forward header batch received: reset consecutive failure counter.
+            attempts = 0;
 
             debug!(
                 "Received {} block headers| First Number: {} Last Number: {}",
@@ -525,7 +586,7 @@ pub async fn snap_sync(
     }
 
     let mut storage_accounts = AccountStorageRoots::default();
-    let mut state_replacement_started = false;
+    let mut replacement_guard: Option<ethrex_storage::SnapStateReplacementGuard> = None;
     if !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|var| !var.is_empty()) {
         // We start by downloading all of the leafs of the trie of accounts
         // The function request_account_range writes the leafs into files in
@@ -576,22 +637,22 @@ pub async fn snap_sync(
             "Finished scanning account ranges, total storage accounts: {}",
             storage_accounts.accounts_with_storage_root.len()
         );
-        // Clear any pre-snap deep-reorg marker/history and verify epoch/cancellation BEFORE
-        // writing any snap trie nodes to disk so a mid-snap crash never leaves a stale marker
-        // referencing an overwritten disk state root.
+        // Acquire exclusive snap state-replacement ownership (pausing background trie commits,
+        // blocking competing FCUs, and recording `SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY`) BEFORE
+        // writing any snap trie nodes to disk.
         let cancel_for_replace = cancel_token.clone();
-        if !store
+        let Some(guard) = store
             .begin_snap_state_replacement(expected_canonical_epoch, move || {
                 !cancel_for_replace.is_cancelled()
             })
             .await?
-        {
+        else {
             if cancel_token.is_cancelled() {
                 return Err(SyncError::Cancelled);
             }
             return Ok(false);
-        }
-        state_replacement_started = true;
+        };
+        replacement_guard = Some(guard);
         // snap/1 builds the account trie from the served storage roots and relies
         // on `heal_state_trie_wrap` below to refresh the stale ones before the
         // storage download can verify against them. Reconstructed roots are a
@@ -745,20 +806,24 @@ pub async fn snap_sync(
         debug!("Finished storing storage tries");
     }
 
-    if !state_replacement_started {
-        let cancel_for_replace = cancel_token.clone();
-        if !store
-            .begin_snap_state_replacement(expected_canonical_epoch, move || {
-                !cancel_for_replace.is_cancelled()
-            })
-            .await?
-        {
-            if cancel_token.is_cancelled() {
-                return Err(SyncError::Cancelled);
-            }
-            return Ok(false);
+    let replacement_guard = match replacement_guard {
+        Some(guard) => guard,
+        None => {
+            let cancel_for_replace = cancel_token.clone();
+            let Some(guard) = store
+                .begin_snap_state_replacement(expected_canonical_epoch, move || {
+                    !cancel_for_replace.is_cancelled()
+                })
+                .await?
+            else {
+                if cancel_token.is_cancelled() {
+                    return Err(SyncError::Cancelled);
+                }
+                return Ok(false);
+            };
+            guard
         }
-    }
+    };
 
     diagnostics.write().await.current_phase = "healing".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
@@ -889,6 +954,7 @@ pub async fn snap_sync(
         block_sync_state,
         &pivot_header,
         code_hash_collector,
+        replacement_guard,
         expected_canonical_epoch,
         cancel_token,
         committed_by_sync,
@@ -952,17 +1018,17 @@ async fn snap2_sync(
         Err(err) => return Err(discard_partial_state(flat, datadir, err).await),
     };
 
-    // Clear any pre-snap deep-reorg marker/history and verify epoch/cancellation BEFORE
-    // `reconstruct_and_verify` writes the new state trie into `store`.
+    // Acquire exclusive snap state-replacement ownership BEFORE `reconstruct_and_verify` writes
+    // the new state trie into `store`.
     let cancel_for_replace = cancel_token.clone();
-    match store
+    let replacement_guard = match store
         .begin_snap_state_replacement(expected_canonical_epoch, move || {
             !cancel_for_replace.is_cancelled()
         })
         .await
     {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
             let _ = flat.destroy().await;
             if cancel_token.is_cancelled() {
                 return Err(SyncError::Cancelled);
@@ -970,7 +1036,7 @@ async fn snap2_sync(
             return Ok(false);
         }
         Err(err) => return Err(discard_partial_state(flat, datadir, err.into()).await),
-    }
+    };
 
     diagnostics.write().await.current_phase = "snap2_reconstruction".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
@@ -989,6 +1055,7 @@ async fn snap2_sync(
         block_sync_state,
         &pivot_header,
         code_hash_collector,
+        replacement_guard,
         expected_canonical_epoch,
         cancel_token,
         committed_by_sync,
@@ -1037,6 +1104,7 @@ async fn finish_snap_sync(
     block_sync_state: &SnapBlockSyncState,
     pivot_header: &BlockHeader,
     code_hash_collector: CodeHashCollector,
+    replacement_guard: ethrex_storage::SnapStateReplacementGuard,
     expected_canonical_epoch: Option<u64>,
     cancel_token: &tokio_util::sync::CancellationToken,
     committed_by_sync: &mut Option<u64>,
@@ -1161,6 +1229,7 @@ async fn finish_snap_sync(
     let durable_epoch_hook = Arc::clone(&durable_epoch);
     let commit_res = store
         .commit_snap_pivot_forkchoice(
+            replacement_guard,
             expected_canonical_epoch,
             numbers_and_hashes,
             pivot_header.number,
@@ -1399,6 +1468,60 @@ pub async fn update_pivot(
                 excluded_peers.push(peer_id);
             }
             Ok(Some(pivot)) => {
+                // Fetch and validate the contiguous header chain from the current pivot to the
+                // new pivot BEFORE accepting the update so a reorg or partial peer response never
+                // splices disconnected hashes into `block_sync_state.block_hashes`.
+                if pivot.number > block_number {
+                    let Some(block_headers) = peers
+                        .request_block_headers(block_number + 1, pivot.hash())
+                        .await?
+                    else {
+                        peers.peer_table.record_failure(peer_id)?;
+                        debug!(
+                            "update_pivot: failed to fetch connecting headers to new pivot {}, excluding peer {peer_id}",
+                            pivot.number
+                        );
+                        excluded_peers.push(peer_id);
+                        continue;
+                    };
+                    let old_pivot_hash = block_sync_state.block_hashes.last().copied();
+                    let links_old_pivot = block_headers.first().is_some_and(|first| {
+                        first.number == block_number + 1
+                            && old_pivot_hash.is_none_or(|old_h| first.parent_hash == old_h)
+                    });
+                    let contiguous = block_headers.windows(2).all(|w| {
+                        w[1].parent_hash == w[0].hash()
+                            && w[1].number == w[0].number.saturating_add(1)
+                    });
+                    let reaches_new_pivot = block_headers.last().is_some_and(|last| {
+                        last.number == pivot.number && last.hash() == pivot.hash()
+                    });
+                    if !links_old_pivot || !contiguous || !reaches_new_pivot {
+                        peers.peer_table.record_failure(peer_id)?;
+                        warn!(
+                            old_pivot = block_number,
+                            new_pivot = pivot.number,
+                            links_old_pivot,
+                            contiguous,
+                            reaches_new_pivot,
+                            "update_pivot: connecting header batch did not form a contiguous chain from old pivot to new pivot; rejecting pivot update from peer {peer_id}"
+                        );
+                        excluded_peers.push(peer_id);
+                        continue;
+                    }
+                    block_sync_state
+                        .process_incoming_headers(block_headers.into_iter())
+                        .await?;
+                } else if block_sync_state.block_hashes.last() != Some(&pivot.hash()) {
+                    peers.peer_table.record_failure(peer_id)?;
+                    warn!(
+                        pivot = pivot.number,
+                        "update_pivot: same-height pivot hash diverged from current pivot; rejecting"
+                    );
+                    excluded_peers.push(peer_id);
+                    continue;
+                }
+
                 peers.peer_table.record_success(peer_id)?;
                 #[cfg(feature = "metrics")]
                 ethrex_metrics::sync::METRICS_SYNC.inc_pivot_update("success");
@@ -1421,13 +1544,6 @@ pub async fn update_pivot(
                         .pivot_timestamp
                         .store(pivot.timestamp, std::sync::atomic::Ordering::Relaxed);
                 }
-                let block_headers = peers
-                    .request_block_headers(block_number + 1, pivot.hash())
-                    .await?
-                    .ok_or(SyncError::NoBlockHeaders)?;
-                block_sync_state
-                    .process_incoming_headers(block_headers.into_iter())
-                    .await?;
                 *METRICS.sync_head_hash.lock().await = pivot.hash();
                 return Ok(pivot);
             }
