@@ -90,6 +90,18 @@ pub trait StorageBackend: Debug + Send + Sync {
         self.begin_read()?.get_pinned_with(table, key, f)
     }
 
+    /// Zero-copy point lookup that avoids inserting missed blocks into backend block caches
+    /// (e.g. RocksDB `ReadOptions::set_fill_cache(false)`). Used by speculative warm-start
+    /// reads that populate application-level caches without polluting shared DB block caches.
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.get_pinned_with(table, key, f)
+    }
+
     /// Opens a read view pinned to the database as it is now: writes committed
     /// after it opens are not visible through it. For reads that must not see a
     /// commit land partway through, such as checking that a state root is held
@@ -156,6 +168,18 @@ pub trait StorageReadView: Send + Sync {
         }
     }
 
+    /// Zero-copy point lookup that avoids inserting missed blocks into backend block caches
+    /// (e.g. RocksDB `ReadOptions::set_fill_cache(false)`). Always executes as a single-key
+    /// point read and never enters batched foreground read pools.
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.get_pinned_with(table, key, f)
+    }
+
     /// Batched lookup delivering callback-scoped slices: invokes `f(idx, res)` exactly once
     /// for every index in `0..keys.len()`, borrowing each present value for the duration of
     /// the callback.
@@ -187,21 +211,29 @@ pub trait StorageReadView: Send + Sync {
         }
     }
 
-    /// Warming-only batched read: populates backend caches and returns `(hits, completed)` without
-    /// copying every value into a `Vec<u8>`. Polls `should_stop` between point reads when supported
-    /// by the backend; `completed` is `true` iff every lookup completed without a backend error or
-    /// early stop (distinguishing absent keys from failed or aborted reads).
+    /// Warming-only batched read: populates backend caches and returns
+    /// `(hits, attempted, completed)` without copying every value into a `Vec<u8>`. Polls
+    /// `should_stop` between point reads when supported by the backend; `attempted` (and
+    /// optional live `attempted_counter`) reflects the exact number of keys actually issued to
+    /// the backend, and `completed` is `true` iff every lookup completed without a backend error
+    /// or early stop.
     fn warm_multi_get_until(
         &self,
         table: &'static str,
         keys: &[&[u8]],
         should_stop: &(dyn Fn() -> bool + Sync),
-    ) -> (usize, bool) {
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
         let mut hits = 0usize;
+        let mut attempted = 0usize;
         let mut all_ok = true;
         for key in keys {
             if should_stop() {
-                return (hits, false);
+                return (hits, attempted, false);
+            }
+            attempted += 1;
+            if let Some(c) = attempted_counter {
+                c.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             match self.get(table, key) {
                 Ok(Some(_)) => hits += 1,
@@ -209,14 +241,15 @@ pub trait StorageReadView: Send + Sync {
                 Err(_) => all_ok = false,
             }
         }
-        (hits, all_ok && !should_stop())
+        (hits, attempted, all_ok && !should_stop())
     }
 
     /// Warming-only batched read: populates backend caches and returns `(hits, all_ok)` without
     /// copying every value into a `Vec<u8>`. `all_ok` is `true` iff every lookup completed without
     /// a backend error (distinguishing absent keys from failed reads).
     fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
-        self.warm_multi_get_until(table, keys, &|| false)
+        let (hits, _, ok) = self.warm_multi_get_until(table, keys, &|| false, None);
+        (hits, ok)
     }
 
     /// Warming-only batched read: populates backend caches and returns the number of keys found

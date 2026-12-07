@@ -788,6 +788,14 @@ pub(crate) mod batched_reads {
 /// avoiding a C++ `rocksdb_readoptions_t` heap allocation + free on every RocksDB read.
 static DEFAULT_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(ReadOptions::default);
 
+/// Process-wide non-caching `ReadOptions` (`fill_cache = false`) for speculative point reads
+/// that populate application-level caches without polluting the shared RocksDB block cache.
+static DEFAULT_READ_OPTS_NO_CACHE: LazyLock<ReadOptions> = LazyLock::new(|| {
+    let mut read_opts = ReadOptions::default();
+    read_opts.fill_cache(false);
+    read_opts
+});
+
 /// Process-wide `ReadOptions` for `warm_multi_get`, enabling `async_io` under `rocksdb-io-uring`.
 static WARM_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
     #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
@@ -1486,23 +1494,33 @@ fn warm_multi_get_impl(
     point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
-) -> (usize, bool) {
+    attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+) -> (usize, usize, bool) {
     if should_stop() {
-        return (0, false);
+        return (0, 0, false);
     }
+    let record_attempt = |n: usize| {
+        if let Some(c) = attempted_counter {
+            c.fetch_add(n, Ordering::Release);
+        }
+    };
     match classify_key_order(keys) {
-        KeyOrder::SingleDistinct => match db.get_pinned_cf_opt(cf, keys[0], point_read_opts) {
-            Ok(Some(_)) => (keys.len(), true),
-            Ok(None) => (0, true),
-            Err(_) => (0, false),
-        },
+        KeyOrder::SingleDistinct => {
+            record_attempt(keys.len());
+            match db.get_pinned_cf_opt(cf, keys[0], point_read_opts) {
+                Ok(Some(_)) => (keys.len(), keys.len(), true),
+                Ok(None) => (0, keys.len(), true),
+                Err(_) => (0, keys.len(), false),
+            }
+        }
         KeyOrder::SortedUnique => run_batched_read(
             keys.len(),
             ReadLane::Speculative,
             || {
                 if should_stop() {
-                    return (0, false);
+                    return (0, 0, false);
                 }
+                record_attempt(keys.len());
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for res in
@@ -1514,10 +1532,11 @@ fn warm_multi_get_impl(
                         Err(_) => all_ok = false,
                     }
                 }
-                (hits, all_ok)
+                (hits, keys.len(), all_ok)
             },
             || {
                 let mut hits = 0usize;
+                let mut attempted = 0usize;
                 let mut all_ok = true;
                 let finished = point_read_keys_pinned_until(
                     db,
@@ -1526,13 +1545,17 @@ fn warm_multi_get_impl(
                     point_read_opts,
                     snapshot_for_point_reads,
                     should_stop,
-                    |_, res| match res {
-                        Ok(Some(_)) => hits += 1,
-                        Ok(None) => {}
-                        Err(_) => all_ok = false,
+                    |_, res| {
+                        attempted += 1;
+                        record_attempt(1);
+                        match res {
+                            Ok(Some(_)) => hits += 1,
+                            Ok(None) => {}
+                            Err(_) => all_ok = false,
+                        }
                     },
                 );
-                (hits, all_ok && finished)
+                (hits, attempted, all_ok && finished)
             },
         ),
         KeyOrder::NeedsSortOrDedup => run_batched_read(
@@ -1540,9 +1563,10 @@ fn warm_multi_get_impl(
             ReadLane::Speculative,
             || {
                 if should_stop() {
-                    return (0, false);
+                    return (0, 0, false);
                 }
                 let sorted = SortedBatchKeys::from_keys(keys);
+                record_attempt(keys.len());
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for (u_idx, res) in db
@@ -1561,11 +1585,12 @@ fn warm_multi_get_impl(
                         Err(_) => all_ok = false,
                     }
                 }
-                (hits, all_ok)
+                (hits, keys.len(), all_ok)
             },
             || {
                 let sorted = SortedBatchKeys::from_keys(keys);
                 let mut hits = 0usize;
+                let mut attempted = 0usize;
                 let mut all_ok = true;
                 let finished = point_read_keys_pinned_until(
                     db,
@@ -1574,13 +1599,18 @@ fn warm_multi_get_impl(
                     point_read_opts,
                     snapshot_for_point_reads,
                     should_stop,
-                    |u_idx, res| match res {
-                        Ok(Some(_)) => hits += sorted.multiplicity(u_idx),
-                        Ok(None) => {}
-                        Err(_) => all_ok = false,
+                    |u_idx, res| {
+                        let mult = sorted.multiplicity(u_idx);
+                        attempted += mult;
+                        record_attempt(mult);
+                        match res {
+                            Ok(Some(_)) => hits += mult,
+                            Ok(None) => {}
+                            Err(_) => all_ok = false,
+                        }
                     },
                 );
-                (hits, all_ok && finished)
+                (hits, attempted, all_ok && finished)
             },
         ),
     }
@@ -2367,18 +2397,34 @@ impl StorageBackend for RocksDBBackend {
             .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom("Column family not found".to_string()))?;
 
-        let mut iter = self
+        // Propagate iterator errors (never silently treat an error as end-of-table) and flush
+        // deletes in bounded chunks so clearing a large table never builds an unbounded batch.
+        const CLEAR_BATCH_KEYS: usize = 4_096;
+        let iter = self
             .db
             .iterator_cf(cf.as_cf(), rocksdb::IteratorMode::Start);
         let mut batch = WriteBatch::default();
+        let mut pending = 0usize;
 
-        while let Some(Ok((key, _))) = iter.next() {
+        for item in iter {
+            let (key, _) = item.map_err(|e| {
+                StoreError::Custom(format!("RocksDB clear_table({table}) iterator error: {e}"))
+            })?;
             batch.delete_cf(cf.as_cf(), key);
+            pending += 1;
+            if pending >= CLEAR_BATCH_KEYS {
+                self.db
+                    .write_opt(std::mem::take(&mut batch), &DEFAULT_WRITE_OPTS)
+                    .map_err(|e| StoreError::Custom(format!("RocksDB batch write error: {e}")))?;
+                pending = 0;
+            }
         }
-
-        self.db
-            .write_opt(batch, &DEFAULT_WRITE_OPTS)
-            .map_err(|e| StoreError::Custom(format!("RocksDB batch write error: {}", e)))
+        if pending > 0 {
+            self.db
+                .write_opt(batch, &DEFAULT_WRITE_OPTS)
+                .map_err(|e| StoreError::Custom(format!("RocksDB batch write error: {e}")))?;
+        }
+        Ok(())
     }
 
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
@@ -2462,14 +2508,19 @@ impl StorageBackend for RocksDBBackend {
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let db = Box::into_raw(Box::new(self.db.clone()));
         // SAFETY: `db` stays alive at this stable heap address until `RocksDBSnapshotReadTx::drop`
-        // drops `read_opts` and `snapshot` first and then reclaims `db` via `Box::from_raw`.
+        // drops `read_opts_no_cache`, `read_opts`, and `snapshot` first and then reclaims `db`
+        // via `Box::from_raw`.
         let snapshot = ManuallyDrop::new(unsafe { &*db }.snapshot());
         let mut read_opts = ReadOptions::default();
         read_opts.set_snapshot(&snapshot);
+        let mut read_opts_no_cache = ReadOptions::default();
+        read_opts_no_cache.set_snapshot(&snapshot);
+        read_opts_no_cache.fill_cache(false);
         Ok(Arc::new(RocksDBSnapshotReadTx {
             db,
             snapshot,
             read_opts: ManuallyDrop::new(read_opts),
+            read_opts_no_cache: Some(read_opts_no_cache),
         }))
     }
 
@@ -2486,6 +2537,29 @@ impl StorageBackend for RocksDBBackend {
         match self
             .db
             .get_pinned_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle_fast(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS_NO_CACHE)
             .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
         {
             Some(slice) => {
@@ -2605,17 +2679,41 @@ impl StorageReadView for RocksDBReadTx {
         }
     }
 
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle_fast(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS_NO_CACHE)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn warm_multi_get_until(
         &self,
         table: &'static str,
         keys: &[&[u8]],
         should_stop: &(dyn Fn() -> bool + Sync),
-    ) -> (usize, bool) {
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
         if keys.is_empty() {
-            return (0, !should_stop());
+            return (0, 0, !should_stop());
         }
         let Some(cf) = self.db.cf_handle_fast(table) else {
-            return (0, false);
+            return (0, 0, false);
         };
         warm_multi_get_impl(
             &self.db,
@@ -2625,11 +2723,13 @@ impl StorageReadView for RocksDBReadTx {
             &DEFAULT_READ_OPTS,
             true,
             should_stop,
+            attempted_counter,
         )
     }
 
     fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
-        self.warm_multi_get_until(table, keys, &|| false)
+        let (hits, _, ok) = self.warm_multi_get_until(table, keys, &|| false, None);
+        (hits, ok)
     }
 
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
@@ -2910,6 +3010,9 @@ pub struct RocksDBSnapshotReadTx {
     /// runs via `RocksDbIOUringEnable()`, while cross-SST `async_io` coroutines are not enabled
     /// in the bundled C++17 `librocksdb-sys` build). Dropped before `snapshot` in `Drop`.
     read_opts: ManuallyDrop<ReadOptions>,
+    /// Pre-configured `ReadOptions` bound to `snapshot` with `fill_cache = false` for
+    /// speculative warm-start point reads. Taken and dropped safely before `snapshot` in `Drop`.
+    read_opts_no_cache: Option<ReadOptions>,
 }
 
 // SAFETY: `db` uniquely owns a heap-allocated `Arc<RocksDBHandle>` (which is `Send + Sync`)
@@ -2973,17 +3076,42 @@ impl StorageReadView for RocksDBSnapshotReadTx {
         }
     }
 
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self.cf(table)?;
+        let opts = self
+            .read_opts_no_cache
+            .as_ref()
+            .ok_or_else(|| StoreError::Custom("snapshot read options unavailable".to_string()))?;
+        match self
+            .db_ref()
+            .get_pinned_cf_opt(cf.as_cf(), key, opts)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {table}: {e}")))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn warm_multi_get_until(
         &self,
         table: &'static str,
         keys: &[&[u8]],
         should_stop: &(dyn Fn() -> bool + Sync),
-    ) -> (usize, bool) {
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
         if keys.is_empty() {
-            return (0, !should_stop());
+            return (0, 0, !should_stop());
         }
         let Ok(cf) = self.cf(table) else {
-            return (0, false);
+            return (0, 0, false);
         };
         warm_multi_get_impl(
             self.db_ref(),
@@ -2993,11 +3121,13 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             &self.read_opts,
             false,
             should_stop,
+            attempted_counter,
         )
     }
 
     fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
-        self.warm_multi_get_until(table, keys, &|| false)
+        let (hits, _, ok) = self.warm_multi_get_until(table, keys, &|| false, None);
+        (hits, ok)
     }
 
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
@@ -3131,6 +3261,8 @@ impl StorageReadView for RocksDBSnapshotReadTx {
 
 impl Drop for RocksDBSnapshotReadTx {
     fn drop(&mut self) {
+        // Release `read_opts_no_cache` safely before dropping `snapshot` and `db`.
+        drop(self.read_opts_no_cache.take());
         // SAFETY: `read_opts` references `snapshot`, and `snapshot` borrows `db`, so they are
         // released in reverse order before `db` (from `Box::into_raw`) is reclaimed.
         unsafe {

@@ -89,12 +89,13 @@ pub use store::{
     CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, DB_COMMIT_THRESHOLD,
     EngineType, FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget,
     MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, PersistStats,
-    PersistStatsSnapshot, PersistTelemetryHooks, ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, StateView,
-    Store, StoreConfig, TrieReadContext, UpdateBatch, code_cache_size_for,
-    default_rocksdb_block_cache_size, detected_memory_limit_bytes, encode_code,
-    flat_state_cache_budget_for, has_valid_db, hash_address, hash_key, read_chain_id_from_db,
-    rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
-    thread_trie_root_wait_us,
+    PersistStatsSnapshot, PersistTelemetryHooks, ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT,
+    SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig,
+    TrieReadContext, TryStateViewOutcome, UpdateBatch, VerifiedAccountLookup, VerifiedSlotLookup,
+    code_cache_size_for, default_rocksdb_block_cache_size, detected_memory_limit_bytes,
+    encode_code, flat_state_cache_budget_for, has_valid_db, hash_address, hash_key,
+    read_chain_id_from_db, rocksdb_block_cache_size_beside_flat_state_for,
+    rocksdb_block_cache_size_for, thread_trie_root_wait_us,
 };
 
 /// Registers the calling persistent thread to run RocksDB batched reads inline (zero-copy pinned

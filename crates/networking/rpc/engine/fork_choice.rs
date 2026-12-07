@@ -622,10 +622,17 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
             // Marked before newHeads goes out, so a subscriber that asks eth_syncing as soon
             // as it hears of the first head already finds the node synced.
             context.blockchain.set_synced();
+            // Always publish a monotonically versioned canonical-head snapshot to warm-start
+            // (including on repeated FCU for the already-canonical head) so any out-of-order
+            // sync notification is superseded immediately.
+            let (head_version, canonical_head) = context.storage.canonical_head_snapshot();
+            context
+                .blockchain
+                .notify_canonical_head_advanced(head_version, canonical_head);
             // Notify all eth_subscribe("newHeads") subscribers as soon as a new head is
             // canonical, before the mempool housekeeping below reads the block back.
-            if let Some(ws) = &context.ws
-                && head.hash() != previous_head_hash
+            if head.hash() != previous_head_hash
+                && let Some(ws) = &context.ws
             {
                 let _ = ws.subscription_manager.new_head(head.clone());
             }
@@ -691,6 +698,10 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     // the head header so the V3/V4 dispatch short-circuits the
                     // build_payload call.
                     context.blockchain.set_synced();
+                    let (head_ver, head_hdr) = context.storage.canonical_head_snapshot();
+                    context
+                        .blockchain
+                        .notify_canonical_head_advanced(head_ver, head_hdr);
                     return Ok((
                         None,
                         ForkChoiceResponse::from(PayloadStatus::valid_with_hash(

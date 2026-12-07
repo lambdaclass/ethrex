@@ -1261,6 +1261,7 @@ pub async fn bind_api(
         _ => None,
     };
 
+    let bound_blockchain = Arc::clone(&service_context.blockchain);
     Ok(BoundRpc {
         http: (http_listener, http_router),
         authrpc: (authrpc_listener, authrpc_router),
@@ -1271,6 +1272,7 @@ pub async fn bind_api(
         authrpc_done: CancellationToken::new(),
         consensus_receiver: timer_receiver,
         cancel_token,
+        blockchain: bound_blockchain,
     })
 }
 
@@ -1389,6 +1391,7 @@ fn authrpc_router_inner(
             .await
             .into_response()
     };
+    let fg_blockchain = Arc::clone(&service_context.blockchain);
     Router::new()
         .route("/", post(handler))
         .with_state(service_context)
@@ -1396,6 +1399,12 @@ fn authrpc_router_inner(
         // by the budget layer before any byte is read.
         .layer(DefaultBodyLimit::max(max_body_size))
         .layer(middleware::from_fn_with_state(budget, reserve_body_budget))
+        // Immediately cancel and pause speculative warm-start right after JWT authentication
+        // succeeds — before any request body bytes are buffered, UTF-8 decoded, or parsed.
+        .layer(middleware::from_fn_with_state(
+            fg_blockchain,
+            guard_authrpc_foreground,
+        ))
         .layer(middleware::from_fn_with_state(jwt_verifier, require_jwt))
 }
 
@@ -1404,6 +1413,17 @@ tokio::task_local! {
     /// timestamp into the Auth-RPC handler across both fixed-length and chunked bodies with
     /// zero heap allocation.
     static AUTHRPC_INGRESS_AT: Option<std::time::Instant>;
+}
+
+async fn guard_authrpc_foreground(
+    State(blockchain): State<Arc<Blockchain>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let _fg_guard = blockchain
+        .has_warm_start_worker()
+        .then(|| blockchain.enter_foreground_activity());
+    next.run(request).await
 }
 
 /// Shared slot carrying the body-budget semaphore permit from [`reserve_body_budget`] into
@@ -1643,6 +1663,8 @@ pub struct BoundRpc {
     /// Observed by graceful shutdown and the background tasks so a node-wide cancellation
     /// (Ctrl+C or a fatal subsystem) tears the RPC servers down cleanly.
     cancel_token: CancellationToken,
+    /// Notified once Auth-RPC is bound and actively serving so startup warm-start can begin.
+    blockchain: Arc<Blockchain>,
 }
 
 impl BoundRpc {
@@ -1695,13 +1717,15 @@ impl BoundRpc {
         let authrpc_classifier_gate = self.authrpc_classifier_gate;
         let authrpc_log_drain = self.authrpc_log_drain;
         let authrpc_cancel = cancel_token.clone();
+        let authrpc_blockchain = self.blockchain;
         let authrpc_server = async move {
             let _done_guard = authrpc_done.drop_guard();
-            let res = serve_authrpc_isolated(
+            let res = serve_authrpc_isolated_with_ready(
                 authrpc_listener,
                 authrpc_router,
                 authrpc_cancel,
                 authrpc_classifier_gate,
+                Some(authrpc_blockchain),
             )
             .await;
             let drain_deadline = std::time::Instant::now() + AUTHRPC_LOG_DRAIN_TIMEOUT;
@@ -1873,6 +1897,7 @@ async fn serve_axum_with_bounded_drain(
     serve_res
 }
 
+#[cfg(test)]
 async fn serve_authrpc_fallback(
     std_listener: std::net::TcpListener,
     authrpc_router: Router,
@@ -1881,7 +1906,31 @@ async fn serve_authrpc_fallback(
     drain_timeout: Duration,
     classifier_drain_timeouts: ClassifierDrainTimeouts,
 ) -> Result<(), std::io::Error> {
+    serve_authrpc_fallback_with_ready(
+        std_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        drain_timeout,
+        classifier_drain_timeouts,
+        None,
+    )
+    .await
+}
+
+async fn serve_authrpc_fallback_with_ready(
+    std_listener: std::net::TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    drain_timeout: Duration,
+    classifier_drain_timeouts: ClassifierDrainTimeouts,
+    on_ready: Option<Arc<Blockchain>>,
+) -> Result<(), std::io::Error> {
     let listener = TcpListener::from_std(std_listener)?;
+    if let Some(blockchain) = on_ready {
+        blockchain.notify_rpc_ready();
+    }
     let fallback_shutdown = CancellationToken::new();
     let _shutdown_guard = fallback_shutdown.clone().drop_guard();
     let signal_shutdown = fallback_shutdown.clone();
@@ -1909,13 +1958,31 @@ async fn serve_authrpc_fallback(
 ///
 /// Falls back cleanly to serving on the current Tokio runtime if spawning the dedicated
 /// runtime thread or building its Tokio runtime fails or panics.
+#[cfg(test)]
 async fn serve_authrpc_isolated(
     authrpc_listener: TcpListener,
     authrpc_router: Router,
     cancel_token: CancellationToken,
     classifier_gate: AuthRpcClassifierGate,
 ) -> Result<(), std::io::Error> {
-    serve_authrpc_isolated_with_timeouts(
+    serve_authrpc_isolated_with_ready(
+        authrpc_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        None,
+    )
+    .await
+}
+
+async fn serve_authrpc_isolated_with_ready(
+    authrpc_listener: TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    on_ready: Option<Arc<Blockchain>>,
+) -> Result<(), std::io::Error> {
+    serve_authrpc_isolated_with_timeouts_and_ready(
         authrpc_listener,
         authrpc_router,
         cancel_token,
@@ -1923,10 +1990,12 @@ async fn serve_authrpc_isolated(
         AUTHRPC_DRAIN_TIMEOUT,
         ClassifierDrainTimeouts::DEFAULT,
         AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT,
+        on_ready,
     )
     .await
 }
 
+#[cfg(test)]
 async fn serve_authrpc_isolated_with_timeouts(
     authrpc_listener: TcpListener,
     authrpc_router: Router,
@@ -1935,6 +2004,30 @@ async fn serve_authrpc_isolated_with_timeouts(
     drain_timeout: Duration,
     classifier_drain_timeouts: ClassifierDrainTimeouts,
     runtime_shutdown_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    serve_authrpc_isolated_with_timeouts_and_ready(
+        authrpc_listener,
+        authrpc_router,
+        cancel_token,
+        classifier_gate,
+        drain_timeout,
+        classifier_drain_timeouts,
+        runtime_shutdown_timeout,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_authrpc_isolated_with_timeouts_and_ready(
+    authrpc_listener: TcpListener,
+    authrpc_router: Router,
+    cancel_token: CancellationToken,
+    classifier_gate: AuthRpcClassifierGate,
+    drain_timeout: Duration,
+    classifier_drain_timeouts: ClassifierDrainTimeouts,
+    runtime_shutdown_timeout: Duration,
+    on_ready: Option<Arc<Blockchain>>,
 ) -> Result<(), std::io::Error> {
     let std_listener = authrpc_listener.into_std()?;
     std_listener.set_nonblocking(true)?;
@@ -2030,6 +2123,9 @@ async fn serve_authrpc_isolated_with_timeouts(
     match spawn_res {
         Ok(handle) => match startup_rx.await {
             Ok(AuthRpcStartup::Ready) => {
+                if let Some(blockchain) = on_ready {
+                    blockchain.notify_rpc_ready();
+                }
                 // Keep the handle alive until completion; dropping it after `result_rx`
                 // resolves avoids spawning a blocking join thread under OS thread limits
                 // while `rt.shutdown_timeout` has already completed before `result_tx.send`.
@@ -2070,13 +2166,14 @@ async fn serve_authrpc_isolated_with_timeouts(
                     .ok_or_else(|| {
                         std::io::Error::other("Auth-RPC listener unavailable for fallback")
                     })?;
-                serve_authrpc_fallback(
+                serve_authrpc_fallback_with_ready(
                     std_listener,
                     authrpc_router,
                     cancel_token,
                     classifier_gate,
                     drain_timeout,
                     classifier_drain_timeouts,
+                    on_ready,
                 )
                 .await
             }
@@ -2087,13 +2184,14 @@ async fn serve_authrpc_isolated_with_timeouts(
                     warn!(
                         "Dedicated Auth-RPC runtime thread exited before taking listener; falling back to shared Tokio runtime"
                     );
-                    return serve_authrpc_fallback(
+                    return serve_authrpc_fallback_with_ready(
                         std_listener,
                         authrpc_router,
                         cancel_token,
                         classifier_gate,
                         drain_timeout,
                         classifier_drain_timeouts,
+                        on_ready,
                     )
                     .await;
                 }
@@ -2113,13 +2211,14 @@ async fn serve_authrpc_isolated_with_timeouts(
                 .ok_or_else(|| {
                     std::io::Error::other("Auth-RPC listener unavailable for fallback")
                 })?;
-            serve_authrpc_fallback(
+            serve_authrpc_fallback_with_ready(
                 std_listener,
                 authrpc_router,
                 cancel_token,
                 classifier_gate,
                 drain_timeout,
                 classifier_drain_timeouts,
+                on_ready,
             )
             .await
         }
@@ -3349,6 +3448,21 @@ pub(crate) async fn dispatch_public_request(
     context: RpcApiContext,
 ) -> Result<RpcOutput, RpcErr> {
     let namespace = public_namespace(req, &context)?;
+    // Pause speculative warm-start during state-heavy public HTTP/WS execution & state reads
+    // so public traffic cannot overlap refill or contend on flat/code/trie caches.
+    let _fg_guard = (runs_evm(&req.method)
+        || matches!(
+            req.method.as_str(),
+            "eth_getProof"
+                | "eth_getStorageAt"
+                | "eth_getStorageValues"
+                | "eth_getBalance"
+                | "eth_getCode"
+                | "eth_getTransactionCount"
+                | "debug_getRawBlock"
+                | "debug_getRawReceipts"
+        ))
+    .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
         "eth_chainId" => ChainId::call_direct_unboxed(req, context).await,
         "eth_blockNumber" => BlockNumberRequest::call_direct_unboxed(req, context).await,
@@ -3446,6 +3560,9 @@ async fn dispatch_authrpc_request_with_ingress(
     context: RpcApiContext,
     ingress_at: Option<std::time::Instant>,
 ) -> Result<RpcOutput, RpcErr> {
+    let _fg_guard = (req.method.starts_with("engine_newPayload")
+        || req.method.starts_with("engine_forkchoiceUpdated"))
+    .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
         "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, context).await,
         "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, context).await,
@@ -3693,6 +3810,9 @@ async fn map_engine_requests_with_ingress(
     context: RpcApiContext,
     ingress_at: Option<std::time::Instant>,
 ) -> Result<Value, RpcErr> {
+    let _fg_guard = (req.method.starts_with("engine_newPayload")
+        || req.method.starts_with("engine_forkchoiceUpdated"))
+    .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
         "engine_exchangeCapabilities" => ExchangeCapabilitiesRequest::call(req, context).await,
         "engine_forkchoiceUpdatedV1" => Box::pin(ForkChoiceUpdatedV1::call(req, context)).await,

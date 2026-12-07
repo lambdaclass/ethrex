@@ -525,6 +525,9 @@ impl Blockchain {
         let cancel_token = CancellationToken::new();
         let cancel_token_clone = cancel_token.clone();
         let payload_build_task = tokio::task::spawn(async move {
+            // Keep warm-start paused across the initial build and every rebuild until
+            // payload building finishes or is cancelled.
+            let _fg_guard = self_clone.enter_foreground_activity();
             // The first build runs on the blocking pool like every rebuild, so a
             // forkchoiceUpdated with payload attributes never holds an async worker
             // thread for a whole block build.
@@ -689,6 +692,9 @@ impl Blockchain {
     /// Completes the payload building process, return the block value.
     /// Transactions are pulled from the mempool.
     pub fn build_payload(&self, payload: Block) -> Result<PayloadBuildResult, ChainError> {
+        // Hold foreground guard for the actual blocking build (including detached rebuilds
+        // that outlive an async cancellation).
+        let _fg_guard = self.enter_foreground_activity();
         self.build_payload_inner(payload, None)
     }
 
