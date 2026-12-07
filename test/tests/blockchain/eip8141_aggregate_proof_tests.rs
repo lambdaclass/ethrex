@@ -153,9 +153,13 @@ fn encoded(tx: &FrameTransaction) -> Vec<u8> {
     Transaction::FrameTransaction(fresh).encode_canonical_to_vec()
 }
 
-/// The hash of the transaction as it is encoded here.
+/// The transaction's hash: the EIP-8141 hash, or that of the encoding for a
+/// stripped transaction. Computed afresh, not read from the cache.
 fn tx_hash(tx: &FrameTransaction) -> H256 {
-    ethrex_common::utils::keccak(encoded(tx))
+    let mut fresh = tx.clone();
+    fresh.inner_hash = Default::default();
+    fresh.cached_canonical = Default::default();
+    Transaction::FrameTransaction(fresh).hash(&NativeCrypto)
 }
 
 /// The transaction of the block that `sender` sent.
