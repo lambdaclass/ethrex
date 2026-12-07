@@ -660,8 +660,8 @@ pub async fn snap_sync(
             storage_accounts.accounts_with_storage_root.len()
         );
         // Acquire exclusive snap state-replacement ownership (pausing background trie commits,
-        // blocking competing FCUs, and recording `SNAP_STATE_REPLACEMENT_IN_PROGRESS_KEY`) BEFORE
-        // writing any snap trie nodes to disk.
+        // blocking competing FCUs, and arming atomic `SNAP_STATE_TRIE_MUTATED_KEY` recording on
+        // non-empty snap trie writes) BEFORE writing any snap trie nodes to disk.
         let cancel_for_replace = cancel_token.clone();
         let Some(guard) = store
             .begin_snap_state_replacement(expected_canonical_epoch, move || {
@@ -1384,22 +1384,6 @@ pub async fn update_pivot(
             ));
         }
 
-        // Refresh `fcu_head` on every iteration via `.lock().await` so pivot updates never stick
-        // to a stale pre-rotation snapshot or fall back to zero when `set_head` is updating it.
-        let fcu_head = *peers.latest_fcu_head.lock().await;
-        if rotation_count == 0 && excluded_peers.is_empty() {
-            debug!(
-                "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",
-                block_number,
-                block_timestamp,
-                if fcu_head.is_zero() {
-                    format!("number {new_pivot_block_number}")
-                } else {
-                    format!("{pivot_distance} blocks below forkchoice head {fcu_head:?}")
-                }
-            );
-        }
-
         // Exponential backoff: doubles each rotation, capped at MAX_RETRY_DELAY
         if rotation_count > 0 {
             let delay = INITIAL_RETRY_DELAY.saturating_mul(1 << rotation_count.min(4));
@@ -1444,6 +1428,22 @@ pub async fn update_pivot(
             }
             continue;
         };
+
+        // Read `fcu_head` AFTER any rotation/no-peer sleep and right before sending the header
+        // request so a forkchoice update during backoff immediately supersedes the old branch.
+        let fcu_head = *peers.latest_fcu_head.lock().await;
+        if rotation_count == 0 && excluded_peers.is_empty() {
+            debug!(
+                "Current pivot is stale (number: {}, timestamp: {}). New pivot: {}",
+                block_number,
+                block_timestamp,
+                if fcu_head.is_zero() {
+                    format!("number {new_pivot_block_number}")
+                } else {
+                    format!("{pivot_distance} blocks below forkchoice head {fcu_head:?}")
+                }
+            );
+        }
 
         let peer_score = peers.peer_table.get_score(peer_id).await?;
         let diag = peers.read_peer_diagnostics().await;

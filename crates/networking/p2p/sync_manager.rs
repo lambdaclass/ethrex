@@ -49,6 +49,17 @@ const RECENT_TIP_MAX_AGE_SECS: u64 = 30;
 /// Maximum concurrent single-block body refetches triggered by FCU replay recovery.
 const MAX_IN_FLIGHT_BODY_REFETCHES: usize = 16;
 
+/// State protected by `SyncManager::fcu_head_write_lock`.
+#[derive(Debug, Default)]
+struct FcuHeadWriteState {
+    seq: u64,
+    /// `(head, canonical_epoch)` whose sync cycle returned
+    /// [`crate::sync::SyncCycleOutcome::WaitForNewerHead`] while it was still the latest
+    /// forkchoice target. Repeated `sync_to_head` calls for the same hash at the same canonical
+    /// epoch are suppressed until a different head arrives or local canonical state advances.
+    exhausted_head: Option<(H256, u64)>,
+}
+
 /// Abstraction to interact with the active sync process without disturbing it
 #[derive(Debug)]
 pub struct SyncManager {
@@ -65,9 +76,9 @@ pub struct SyncManager {
     /// canonical epoch when it was set, readable without a lock: `eth_syncing` and the sync
     /// cycle read it here, so a concurrent reader can never make them fail or skip a cycle.
     fcu_head: Arc<ArcSwap<(H256, u64, u64)>>,
-    /// Serializes `set_head` sequence allocation and `fcu_head` publication so concurrent
-    /// publishers can never overwrite a newer sequence with an older one.
-    fcu_head_write_lock: Arc<std::sync::Mutex<u64>>,
+    /// Serializes `set_head` sequence allocation, exhausted-head suppression, and `fcu_head`
+    /// publication so concurrent publishers can never overwrite a newer sequence with an older one.
+    fcu_head_write_lock: Arc<std::sync::Mutex<FcuHeadWriteState>>,
     store: Store,
     diagnostics: Arc<tokio::sync::RwLock<SyncDiagnostics>>,
     /// The runtime the manager was created on. Sync cycles are spawned there whatever
@@ -180,7 +191,7 @@ impl SyncManager {
         let initial_fcu_head = *last_fcu_head.lock().await;
         let initial_epoch = store.canonical_epoch();
         let fcu_head = Arc::new(ArcSwap::from_pointee((initial_fcu_head, 0, initial_epoch)));
-        let fcu_head_write_lock = Arc::new(std::sync::Mutex::new(0));
+        let fcu_head_write_lock = Arc::new(std::sync::Mutex::new(FcuHeadWriteState::default()));
         let sync_manager = Self {
             snap_enabled,
             blockchain: blockchain_for_manager,
@@ -207,9 +218,9 @@ impl SyncManager {
 
     /// Sets the latest fcu head and starts the next sync cycle if the syncer is currently inactive
     pub fn sync_to_head(&self, fcu_head: H256) {
-        self.set_head(fcu_head);
+        let should_start_sync = self.set_head(fcu_head);
         self.store.notify_sync_status_changed();
-        if !self.is_active() {
+        if should_start_sync && !self.is_active() {
             self.start_sync();
         }
     }
@@ -415,38 +426,49 @@ impl SyncManager {
         &self.diagnostics
     }
 
-    /// Updates the last fcu head. This may be used on the next sync cycle if needed
-    fn set_head(&self, fcu_head: H256) {
-        {
-            let mut seq = self
+    /// Updates the last fcu head. Returns `false` when `fcu_head` is a duplicate of a head whose
+    /// sync cycle already returned `WaitForNewerHead` so callers do not restart the worker with a
+    /// fresh retry budget for the same target.
+    fn set_head(&self, fcu_head: H256) -> bool {
+        let should_start_sync = {
+            let mut state = self
                 .fcu_head_write_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *seq = seq.saturating_add(1);
+            let (current_head, _, _) = **self.fcu_head.load();
             let canonical_epoch = self.store.canonical_epoch();
-            self.fcu_head
-                .store(Arc::new((fcu_head, *seq, canonical_epoch)));
-            // Update the snap-pivot head under the same lock so an older publisher cannot
-            // resume later and overwrite `last_fcu_head` with a stale head. If a reader
-            // momentarily holds `last_fcu_head`, spawn an ordered follow-up that copies the
-            // latest `fcu_head` under `fcu_head_write_lock` so no update is ever dropped.
-            if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
-                *latest_fcu_head = fcu_head;
+            if state.exhausted_head == Some((fcu_head, canonical_epoch)) && current_head == fcu_head
+            {
+                false
             } else {
-                let last_fcu_head = self.last_fcu_head.clone();
-                let fcu_head_cell = self.fcu_head.clone();
-                let write_lock = self.fcu_head_write_lock.clone();
-                self.runtime.spawn(async move {
-                    let mut guard = last_fcu_head.lock().await;
-                    let _seq = write_lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = fcu_head_cell.load().0;
-                });
+                state.exhausted_head = None;
+                state.seq = state.seq.saturating_add(1);
+                self.fcu_head
+                    .store(Arc::new((fcu_head, state.seq, canonical_epoch)));
+                // Update the snap-pivot head under the same lock so an older publisher cannot
+                // resume later and overwrite `last_fcu_head` with a stale head. If a reader
+                // momentarily holds `last_fcu_head`, spawn an ordered follow-up that copies the
+                // latest `fcu_head` under `fcu_head_write_lock` so no update is ever dropped.
+                if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
+                    *latest_fcu_head = fcu_head;
+                } else {
+                    let last_fcu_head = self.last_fcu_head.clone();
+                    let fcu_head_cell = self.fcu_head.clone();
+                    let write_lock = self.fcu_head_write_lock.clone();
+                    self.runtime.spawn(async move {
+                        let mut guard = last_fcu_head.lock().await;
+                        let _state = write_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = fcu_head_cell.load().0;
+                    });
+                }
+                true
             }
-        }
+        };
         // `eth_syncing` compares the head with this target.
         self.store.forget_synced();
+        should_start_sync
     }
 
     /// Returns true is the syncer is active
@@ -461,6 +483,7 @@ impl SyncManager {
         let syncer_mutex = self.syncer.clone();
         let store = self.store.clone();
         let fcu_head = self.fcu_head.clone();
+        let fcu_head_write_lock = self.fcu_head_write_lock.clone();
         let snap_enabled = self.snap_enabled.clone();
         let diagnostics = self.diagnostics.clone();
 
@@ -515,6 +538,31 @@ impl SyncManager {
                         // retrying on any persisted snap header checkpoint while holding `syncer`.
                         break 'outer;
                     }
+                    if outcome == crate::sync::SyncCycleOutcome::WaitForNewerHead {
+                        // Atomically check under `fcu_head_write_lock` whether a *different* head
+                        // arrived while this cycle ran. If `latest_head` is still `sync_head`
+                        // (even if duplicate FCUs bumped `seq`), record `sync_head` as exhausted
+                        // so duplicate FCUs cannot immediately retry or restart the worker.
+                        let (latest_head, latest_seq) = {
+                            let mut state = fcu_head_write_lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let (latest_head, latest_seq, _) = **fcu_head.load();
+                            last_seen_seq = latest_seq;
+                            if latest_head == sync_head {
+                                state.exhausted_head = Some((sync_head, store.canonical_epoch()));
+                                break;
+                            }
+                            (latest_head, latest_seq)
+                        };
+                        if !latest_head.is_zero()
+                            && latest_seq > sync_seq
+                            && !sync_head_executed(&store, latest_head).unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
                     // If a newer FCU target arrived while the sync cycle ran (for instance, a
                     // concurrent FCU updated canonical state and aborted a full-sync cycle early),
                     // immediately start another cycle for the latest unexecuted head rather than
@@ -526,12 +574,6 @@ impl SyncManager {
                         && !sync_head_executed(&store, latest_head).unwrap_or(false)
                     {
                         continue;
-                    }
-                    if outcome == crate::sync::SyncCycleOutcome::WaitForNewerHead {
-                        // The cycle exhausted its retry/rewind budget for this target and no
-                        // newer target arrived: leave the checkpoint intact and wait for the next
-                        // forkchoiceUpdate instead of spinning with a fresh budget.
-                        break;
                     }
                     // Continue to the next sync cycle if we have an ongoing snap sync (aka if snap
                     // sync is still enabled and snap sync checkpoints are still stored).
