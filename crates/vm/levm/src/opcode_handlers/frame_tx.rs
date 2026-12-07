@@ -17,6 +17,7 @@ use crate::{
     gas_cost,
     memory::calculate_memory_size,
     opcode_handlers::{OpcodeHandler, system::OpStaticCallHandler},
+    precompiles::is_protocol_verifier,
     utils::{size_offset_to_usize, word_to_address},
     vm::VM,
 };
@@ -572,11 +573,12 @@ impl OpcodeHandler for OpProofParamHandler {
     }
 }
 
-/// STATICCALL in the pure context of a proof frame's verifier (EIP-8141 §Pure
-/// Context): the callee must be an active precompile, so the verifier keeps
-/// computing a function of its input alone. Any other callee is an exceptional
-/// halt. A call to a precompile keeps its ordinary semantics: a failed one
-/// returns failure and consumes the gas passed to it.
+/// STATICCALL in the pure context of a proof frame's verifier (EIP-8141 §Pure Context).
+///
+/// The callee must be an active precompile, so the verifier computes a function of its input alone.
+/// Any other callee, a protocol verifier included, is an exceptional halt.
+/// A call to a precompile keeps its usual semantics.
+/// A failed one returns failure and consumes the gas passed to it.
 pub struct OpPureStaticCallHandler;
 impl OpcodeHandler for OpPureStaticCallHandler {
     #[inline(always)]
@@ -589,7 +591,8 @@ impl OpcodeHandler for OpPureStaticCallHandler {
             .get(stack.offset.wrapping_add(1))
             .copied()
             .ok_or(ExceptionalHalt::StackUnderflow)?;
-        if !vm.address_is_precompile(&word_to_address(callee)) {
+        let callee = word_to_address(callee);
+        if !vm.address_is_precompile(&callee) || is_protocol_verifier(&callee, vm.env.config.fork) {
             return Err(ExceptionalHalt::InvalidOpcode.into());
         }
         OpStaticCallHandler::eval(vm)
