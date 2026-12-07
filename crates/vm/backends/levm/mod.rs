@@ -8642,12 +8642,20 @@ impl LEVM {
 
         #[cfg(feature = "perf_opcode_timings")]
         {
-            let mut timings = OPCODE_TIMINGS.lock().expect("poison");
-            timings.inc_tx_count(n_txs);
-            timings.inc_block_count();
-            ::tracing::info!("{}", timings.info_pretty());
-            let precompiles_timings = PRECOMPILES_TIMINGS.lock().expect("poison");
-            ::tracing::info!("{}", precompiles_timings.info_pretty());
+            let opcode_info = {
+                let mut timings = OPCODE_TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
+                timings.inc_tx_count(n_txs);
+                timings.inc_block_count();
+                timings.info_pretty()
+            };
+            ::tracing::info!("{opcode_info}");
+            let precompiles_info = {
+                let precompiles_timings = PRECOMPILES_TIMINGS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                precompiles_timings.info_pretty()
+            };
+            ::tracing::info!("{precompiles_info}");
         }
 
         if warmed.is_some() {
@@ -18748,13 +18756,13 @@ mod read_ahead_retry_tests {
             input
         };
         let sha256 = ethrex_levm::precompiles::SHA2_256.address;
+        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
         let precompiles = cache.precompile_cache().unwrap();
         let answered = input(U256::one());
-        assert!(precompiles.get(&sha256, &answered).is_none());
+        assert!(precompiles.get(&sha256, config.fork, &answered).is_none());
 
         let (misses, _) = read_ahead.grant(false, misses.unwrap());
         fetch_misses(&cache, misses, FetchSampling::LocalOnly, false, &|| false);
-        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
         let mut db = GeneralizedDatabase::new(cache.clone());
         let report = LEVM::run_tx_in_block_with_cancel(
             &tx,
@@ -18778,10 +18786,10 @@ mod read_ahead_retry_tests {
         assert!(matches!(&report, Ok(Ok(r)) if r.is_success()), "{report:?}");
         assert!(
             precompiles
-                .get(&sha256, &input(U256::from(SLOT_ONE)))
+                .get(&sha256, config.fork, &input(U256::from(SLOT_ONE)))
                 .is_some()
         );
-        assert!(precompiles.get(&sha256, &answered).is_none());
+        assert!(precompiles.get(&sha256, config.fork, &answered).is_none());
     }
 
     /// The retry's non-zero answers SHALL never reach the block's cache: before the found keys
@@ -19540,11 +19548,12 @@ mod read_ahead_retry_tests {
         let mut input = vec![0u8; 512];
         input[..32].copy_from_slice(&U256::from(SLOT_ONE).to_big_endian());
         let sha256 = ethrex_levm::precompiles::SHA2_256.address;
+        let fork = EVMConfig::new_from_chain_config(&chain_config(), &header()).fork;
         assert!(
             cache
                 .precompile_cache()
                 .unwrap()
-                .get(&sha256, &input)
+                .get(&sha256, fork, &input)
                 .is_some()
         );
     }

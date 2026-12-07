@@ -177,17 +177,64 @@ pub struct OpMulModHandler;
 impl OpcodeHandler for OpMulModHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::MULMOD)?;
+        // Validate gas and stack depth before invoking `Crypto::mulmod256` (so OOG / stack
+        // underflow never call the provider), while deferring gas deduction and stack mutation
+        // until after a custom provider returns so unwinding leaves an exact, retryable
+        // pre-instruction checkpoint.
+        let cost =
+            i64::try_from(gas_cost::MULMOD).map_err(|_| crate::errors::InternalError::Overflow)?;
+        if vm.current_call_frame.gas_remaining < cost {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+        }
+        let Ok(&[multiplicand, multiplier, modulus]) = vm.current_call_frame.stack.peek::<3>()
+        else {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+            return Err(crate::errors::ExceptionalHalt::StackUnderflow.into());
+        };
 
-        let [multiplicand, multiplier, modulus] = *vm.current_call_frame.stack.pop()?;
         if modulus.is_zero() || multiplicand.is_zero() || multiplier.is_zero() {
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+            let _ = vm.current_call_frame.stack.pop::<3>()?;
             vm.current_call_frame.stack.push_zero()?;
         } else {
             let a_bytes = multiplicand.to_big_endian();
             let b_bytes = multiplier.to_big_endian();
             let m_bytes = modulus.to_big_endian();
-            let result_bytes = vm.crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes);
+            let result_bytes = if vm.crypto.is_native_keccak256() {
+                vm.crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes)
+            } else {
+                struct MulModUnwindGuard<'a> {
+                    call_frame: &'a mut crate::call_frame::CallFrame,
+                    opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
+                    completed: bool,
+                }
+                impl Drop for MulModUnwindGuard<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        self.call_frame.memory.refresh_cached_base_no_alloc();
+                        if !self.completed {
+                            self.call_frame.pc = self.call_frame.pc.saturating_sub(1);
+                            self.opcode_tracer.rollback_last_step();
+                        }
+                    }
+                }
+                let crypto = vm.crypto;
+                let mut guard = MulModUnwindGuard {
+                    call_frame: &mut vm.current_call_frame,
+                    opcode_tracer: &mut vm.opcode_tracer,
+                    completed: false,
+                };
+                let out = crypto.mulmod256(&a_bytes, &b_bytes, &m_bytes);
+                guard.call_frame.memory.refresh_cached_base()?;
+                guard.completed = true;
+                out
+            };
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::MULMOD)?;
+            let _ = vm.current_call_frame.stack.pop::<3>()?;
             let product_mod = U256::from_big_endian(&result_bytes);
             vm.current_call_frame.stack.push(product_mod)?;
         }
