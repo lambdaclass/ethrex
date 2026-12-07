@@ -2168,7 +2168,8 @@ mod validation_observer_tests {
     use ethrex_common::types::Fork;
     use ethrex_common::types::Transaction;
     use ethrex_common::types::{
-        Account, AccountState, ChainConfig, Code, CodeMetadata, Frame, FrameTransaction,
+        Account, AccountState, ChainConfig, Code, CodeMetadata, FRAME_RECEIPT_STATUS_FAILURE,
+        FRAME_RECEIPT_STATUS_SUCCESS, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameTransaction,
         frame_tx_expiry_verifier,
     };
     use ethrex_common::{Address, H256, U256};
@@ -2360,6 +2361,68 @@ mod validation_observer_tests {
             .run_frame_validation_prefix(frame_indices, deploy_index, None, None)
             .unwrap();
         (result, vm.validation_observer.violation.clone())
+    }
+
+    /// The status and gas of each frame the prefix simulation of `tx` ran.
+    fn prefix_frame_outcomes(
+        tx: &Transaction,
+        db: &mut GeneralizedDatabase,
+        sender: Address,
+        frame_indices: &[usize],
+        deploy_index: Option<usize>,
+    ) -> Vec<(u8, u64)> {
+        let mut vm = VM::new(
+            hegota_env(sender),
+            db,
+            tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )
+        .unwrap();
+        vm.run_frame_validation_prefix(frame_indices, deploy_index, None, None)
+            .unwrap();
+        vm.frame_tx_context
+            .expect("the simulation sets the frame context")
+            .frame_results
+            .iter()
+            .map(|(status, gas, _, _)| (*status, *gas))
+            .collect()
+    }
+
+    /// A prefix frame that targets a protocol verifier halts and keeps no gas, as in a block.
+    #[test]
+    fn a_prefix_frame_targeting_a_protocol_verifier_halts() {
+        let sender = addr(0x5E_81A1);
+        let tx = frame_tx_for_obs(
+            sender,
+            vec![
+                verify_frame_obs(sender, 50_000, 0x02, Bytes::new()),
+                verify_frame_obs(FRAME_TX_SECP256K1_VERIFIER, 50_000, 0x01, Bytes::new()),
+            ],
+        );
+        let mut db = build_db(vec![(sender, account_with_code(0, approve_code(0x02)))]);
+        let outcomes = prefix_frame_outcomes(&tx, &mut db, sender, &[0, 1], None);
+        assert_eq!(outcomes[1], (FRAME_RECEIPT_STATUS_FAILURE, 50_000));
+    }
+
+    /// A prefix frame that targets an active precompile runs it, as in a block.
+    #[test]
+    fn a_prefix_frame_targeting_a_precompile_runs_it() {
+        let sender = addr(0x5E_0004);
+        let identity = addr(0x04);
+        let tx = frame_tx_for_obs(
+            sender,
+            vec![
+                default_frame_obs(identity, 50_000, Bytes::from_static(&[0xAB; 32])),
+                verify_frame_obs(sender, 50_000, 0x03, Bytes::new()),
+            ],
+        );
+        let mut db = build_db(vec![(sender, account_with_code(0, approve_code(0x03)))]);
+        let outcomes = prefix_frame_outcomes(&tx, &mut db, sender, &[0, 1], Some(0));
+        // The warm access to the precompile, then identity on one word: 15 + 3.
+        assert_eq!(outcomes[0], (FRAME_RECEIPT_STATUS_SUCCESS, 100 + 18));
     }
 
     #[test]
