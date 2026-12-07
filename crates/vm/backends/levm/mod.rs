@@ -78,7 +78,9 @@ use ethrex_levm::tracing::LevmCallTracer;
 use ethrex_levm::utils::get_base_fee_per_blob_gas;
 use ethrex_levm::utils::intrinsic_gas_floor;
 use ethrex_levm::validation_observer::FrameSimViolation;
-use ethrex_levm::vm::{Substate, VMType};
+use ethrex_levm::vm::{AtomicCancel, Substate, VMType};
+#[cfg(feature = "rayon")]
+use ethrex_levm::vm::{AtomicPositionCutoff, AtomicProgressHeartbeat};
 use ethrex_levm::{
     Environment,
     errors::{ExecutionReport, TxResult, VMError},
@@ -4153,6 +4155,14 @@ impl ReadAhead {
         self.armed.load(Ordering::Acquire) == position || self.executed_past(position)
     }
 
+    fn atomic_position_cutoff(&self, position: usize) -> AtomicPositionCutoff<'_> {
+        AtomicPositionCutoff {
+            armed: &self.armed,
+            executed: &self.executed,
+            position,
+        }
+    }
+
     fn arm(&self, position: usize) {
         self.armed_cold_reads.store(0, Ordering::Relaxed);
         self.armed.store(position, Ordering::Release);
@@ -5230,7 +5240,7 @@ struct WarmedSlotEntry {
     waiters: AtomicUsize,
 }
 
-#[cfg(feature = "rayon")]
+#[cfg(all(feature = "rayon", test))]
 #[inline]
 fn pack_progress_sample(generation: u32, ts_us: u64) -> u64 {
     let ts_u32 = u32::try_from(ts_us).unwrap_or(u32::MAX).max(1);
@@ -5263,9 +5273,27 @@ struct InFlightGuard<'a> {
 
 #[cfg(feature = "rayon")]
 impl<'a> InFlightGuard<'a> {
+    /// Returns a pure-atomic generation-tagged progress heartbeat for heavy in-flight slots
+    /// (`tx_gas_limit >= HEAVY_IN_FLIGHT_WAIT_MIN_GAS`) so TCO's atomic cancellation fast path
+    /// updates `in_flight_last_progress_us` periodically without invoking callbacks or invalidating
+    /// `Memory::cached_base` / `TcoSlotCache`, while light transactions pay zero clock/CAS cost.
+    #[inline]
+    fn atomic_progress_heartbeat(&self, tx_gas_limit: u64) -> Option<AtomicProgressHeartbeat<'a>> {
+        if tx_gas_limit < HEAVY_IN_FLIGHT_WAIT_MIN_GAS {
+            return None;
+        }
+        let entry = self.results.slots.get(self.position)?;
+        Some(AtomicProgressHeartbeat {
+            slot: &entry.in_flight_last_progress_us,
+            generation: self.generation,
+            epoch: self.results.created_at,
+        })
+    }
+
     /// Records active EVM execution progress for the slot owned by this guard (sampled every 64
     /// jump checks so hot-path overhead stays negligible, and tagged with `self.generation` so a
     /// revoked worker can never report progress for a replacement claim).
+    #[cfg(test)]
     #[inline]
     fn sample_progress(&self) {
         thread_local! {
@@ -5277,27 +5305,9 @@ impl<'a> InFlightGuard<'a> {
             next
         });
         if (n & 63) == 0
-            && let Some(entry) = self.results.slots.get(self.position)
+            && let Some(hb) = self.atomic_progress_heartbeat(HEAVY_IN_FLIGHT_WAIT_MIN_GAS)
         {
-            let new_packed =
-                pack_progress_sample(self.generation, self.results.progress_timestamp_us());
-            let new_ts = new_packed & 0xffff_ffff;
-            let expected_gen = u64::from(self.generation);
-            let mut cur = entry.in_flight_last_progress_us.load(Ordering::Relaxed);
-            // CAS-guarded by both `self.generation` and monotonic timestamp advance so neither a
-            // revoked worker nor a delayed parallel EIP-7702 recovery worker can move progress
-            // backward or overwrite a replacement claim's timestamp.
-            while (cur >> 32) == expected_gen && (cur & 0xffff_ffff) < new_ts {
-                match entry.in_flight_last_progress_us.compare_exchange_weak(
-                    cur,
-                    new_packed,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
+            hb.record();
         }
     }
 
@@ -13186,12 +13196,15 @@ impl LEVM {
                     // After an up-front discovery, the warming run stops as soon as
                     // execution reaches the transaction, even inside a loop over state it
                     // already holds.
-                    let unit_stopped = || {
-                        aborted()
-                            || (upfront
-                                && results
-                                    .read_ahead
-                                    .is_core0_active_or_past(unit.first_position()))
+                    let unit_atomic_cancel = AtomicCancel {
+                        primary: &results.overlay.done,
+                        extra: [Some(cancelled), Some(&head_abort), extra_abort_ref],
+                        cutoff: upfront.then(|| {
+                            results
+                                .read_ahead
+                                .atomic_position_cutoff(unit.first_position())
+                        }),
+                        progress: None,
                     };
                     let (mut db, mut tx_in_unit_idx, used_overlay, base_cid): (
                         GeneralizedDatabase,
@@ -13345,7 +13358,7 @@ impl LEVM {
                                     batch_guard.next_idx = batch_idx + 1;
                                     let _wave1_unchecked_watch =
                                         ReadAheadWatch::start_wave1(results, None);
-                                    let _ = Self::run_tx_in_block_with_cancel(
+                                    let _ = Self::run_tx_in_block_with_atomic_cancel(
                                         tx,
                                         unit.sender,
                                         &block.header,
@@ -13362,7 +13375,7 @@ impl LEVM {
                                         evm_config,
                                         chain_id,
                                         None,
-                                        Some(&unit_stopped),
+                                        unit_atomic_cancel,
                                     );
                                     continue;
                                 }
@@ -13431,16 +13444,13 @@ impl LEVM {
                                 let coinbase_before =
                                     coinbase_balance(db, block.header.coinbase).ok();
                                 db.tx_reads = Some(TxReads::default());
-                                let tx_stopped = || {
-                                    if unit_stopped() {
-                                        return true;
-                                    }
-                                    if let Some(ref guard) = in_flight {
-                                        guard.sample_progress();
-                                    }
-                                    false
+                                let tx_atomic_cancel = AtomicCancel {
+                                    progress: in_flight.as_ref().and_then(|guard| {
+                                        guard.atomic_progress_heartbeat(tx.gas_limit())
+                                    }),
+                                    ..unit_atomic_cancel
                                 };
-                                let result = Self::run_tx_in_block_with_cancel(
+                                let result = Self::run_tx_in_block_with_atomic_cancel(
                                     tx,
                                     unit.sender,
                                     &block.header,
@@ -13457,7 +13467,7 @@ impl LEVM {
                                     evm_config,
                                     chain_id,
                                     None,
-                                    Some(&tx_stopped),
+                                    tx_atomic_cancel,
                                 );
                                 match result {
                                     Ok(Ok(report)) => {
@@ -13506,7 +13516,7 @@ impl LEVM {
                                         // transactions whose sender was both funded and nonce-bumped
                                         // by an earlier tx (e.g. EIP-7702) still warm contract
                                         // storage.
-                                        let _ = Self::run_tx_in_block_with_cancel(
+                                        let _ = Self::run_tx_in_block_with_atomic_cancel(
                                             tx,
                                             unit.sender,
                                             &block.header,
@@ -13523,7 +13533,7 @@ impl LEVM {
                                             evm_config,
                                             chain_id,
                                             None,
-                                            Some(&unit_stopped),
+                                            unit_atomic_cancel,
                                         );
                                     }
                                     _ => {
@@ -13988,7 +13998,7 @@ impl LEVM {
                             store.clone(),
                             vm_type,
                             crypto,
-                            &should_stop,
+                            cancelled,
                             writes,
                             Some(results),
                             discovery,
@@ -14303,7 +14313,7 @@ impl LEVM {
                                 store.clone(),
                                 vm_type,
                                 crypto,
-                                &should_stop,
+                                cancelled,
                                 writes,
                                 results,
                                 discovery,
@@ -14338,7 +14348,7 @@ impl LEVM {
                     store.clone(),
                     vm_type,
                     crypto,
-                    &should_stop,
+                    cancelled,
                     writes,
                     results,
                     discovery,
@@ -14657,7 +14667,7 @@ impl LEVM {
         store: Arc<dyn Database>,
         vm_type: VMType,
         crypto: &dyn Crypto,
-        should_stop: &(dyn Fn() -> bool + Sync),
+        cancelled: &AtomicBool,
         writes: Option<&dyn WarmWritesSink>,
         results: Option<&WarmedTxs>,
         discovery: bool,
@@ -14675,6 +14685,7 @@ impl LEVM {
         // immediately rather than delaying `warm_handle.join()`.
         let store = WarmingStore::wrap(store, results);
         let local_abort = AtomicBool::new(false);
+        let should_stop = || cancelled.load(Ordering::Relaxed);
         let stopped = || {
             local_abort.load(Ordering::Acquire)
                 || should_stop()
@@ -14771,14 +14782,19 @@ impl LEVM {
             // parent state.
             // After an up-front discovery, the warming run stops as soon as execution reaches the
             // transaction, even inside a loop over state it already holds.
-            let run_stopped = || {
-                stopped()
-                    || (upfront
-                        && block_results.is_some_and(|block| {
+            let run_atomic_cancel = AtomicCancel {
+                primary: block_results.map_or(cancelled, |r| &r.overlay.done),
+                extra: [block_results.map(|_| cancelled), Some(&local_abort), None],
+                cutoff: upfront
+                    .then(|| {
+                        block_results.map(|block| {
                             block
                                 .read_ahead
-                                .is_core0_active_or_past(unit.first_position())
-                        }))
+                                .atomic_position_cutoff(unit.first_position())
+                        })
+                    })
+                    .flatten(),
+                progress: None,
             };
             let mut run = |db: &mut GeneralizedDatabase,
                            disable_nonce_check: bool,
@@ -14867,13 +14883,13 @@ impl LEVM {
                         });
                         let coinbase_before = coinbase_balance(db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
-                        let wave1_stopped = || {
-                            if let Some(ref guard) = in_flight {
-                                guard.sample_progress();
-                            }
-                            run_stopped()
+                        let wave1_atomic_cancel = AtomicCancel {
+                            progress: in_flight
+                                .as_ref()
+                                .and_then(|guard| guard.atomic_progress_heartbeat(tx.gas_limit())),
+                            ..run_atomic_cancel
                         };
-                        let result = Self::run_tx_in_block_with_cancel(
+                        let result = Self::run_tx_in_block_with_atomic_cancel(
                             tx,
                             unit.sender,
                             header,
@@ -14890,7 +14906,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
-                            Some(&wave1_stopped),
+                            wave1_atomic_cancel,
                         );
                         match result {
                             Ok(Ok(report)) => {
@@ -14963,7 +14979,7 @@ impl LEVM {
                                 sampler,
                             }
                         });
-                    let report = Self::run_tx_in_block_with_cancel(
+                    let report = Self::run_tx_in_block_with_atomic_cancel(
                         tx,
                         unit.sender,
                         header,
@@ -14980,7 +14996,7 @@ impl LEVM {
                         evm_config,
                         chain_id,
                         None,
-                        Some(&run_stopped),
+                        run_atomic_cancel,
                     );
                     gas_used = gas_used.saturating_add(match report {
                         Ok(Ok(r)) => r.gas_used,
@@ -15593,11 +15609,13 @@ impl LEVM {
                         let mut db = GeneralizedDatabase::new(overlay_db);
                         let coinbase_before = coinbase_balance(&mut db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
-                        let wave2_stopped = || {
-                            guard.sample_progress();
-                            stopped()
+                        let wave2_atomic_cancel = AtomicCancel {
+                            primary: &results.overlay.done,
+                            extra: [Some(cancelled), Some(&local_abort), None],
+                            cutoff: None,
+                            progress: guard.atomic_progress_heartbeat(tx.gas_limit()),
                         };
-                        let result = Self::run_tx_in_block_with_cancel(
+                        let result = Self::run_tx_in_block_with_atomic_cancel(
                             tx,
                             tx_sender,
                             header,
@@ -15614,7 +15632,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
-                            Some(&wave2_stopped),
+                            wave2_atomic_cancel,
                         );
                         let captured = match result {
                             Ok(Ok(report)) => coinbase_before.and_then(|cb| {
@@ -16437,6 +16455,92 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
+        Self::run_tx_in_block_inner(
+            tx,
+            tx_sender,
+            block_header,
+            db,
+            vm_type,
+            base_blob_fee_per_gas,
+            stack_pool,
+            memory_pool,
+            initcode_pool,
+            substate_pool,
+            disable_balance_check,
+            disable_nonce_check,
+            crypto,
+            config,
+            chain_id,
+            stateless_validator,
+            cancel_check,
+            None,
+        )
+    }
+
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_tx_in_block_with_atomic_cancel(
+        tx: &Transaction,
+        tx_sender: Address,
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        base_blob_fee_per_gas: U256,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: &mut Option<Substate>,
+        disable_balance_check: bool,
+        disable_nonce_check: bool,
+        crypto: &dyn Crypto,
+        config: EVMConfig,
+        chain_id: u64,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        cancel_atomic: AtomicCancel<'_>,
+    ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
+        Self::run_tx_in_block_inner(
+            tx,
+            tx_sender,
+            block_header,
+            db,
+            vm_type,
+            base_blob_fee_per_gas,
+            stack_pool,
+            memory_pool,
+            initcode_pool,
+            substate_pool,
+            disable_balance_check,
+            disable_nonce_check,
+            crypto,
+            config,
+            chain_id,
+            stateless_validator,
+            None,
+            Some(cancel_atomic),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tx_in_block_inner(
+        tx: &Transaction,
+        tx_sender: Address,
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        base_blob_fee_per_gas: U256,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: &mut Option<Substate>,
+        disable_balance_check: bool,
+        disable_nonce_check: bool,
+        crypto: &dyn Crypto,
+        config: EVMConfig,
+        chain_id: u64,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+        cancel_atomic: Option<AtomicCancel<'_>>,
+    ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
         let mut env = Self::setup_env_with_config(
             tx,
             tx_sender,
@@ -16465,7 +16569,8 @@ impl LEVM {
             Some(substate_pool),
         )?;
         vm.cancel_check = cancel_check;
-        vm.speculative = cancel_check.is_some();
+        vm.cancel_atomic = cancel_atomic;
+        vm.speculative = cancel_check.is_some() || cancel_atomic.is_some();
         let result = vm.execute();
         // Runs on both success and error paths (execute borrowed `vm` mutably but left it intact).
         vm.reclaim_into_with_substate(stack_pool, memory_pool, initcode_pool, Some(substate_pool));

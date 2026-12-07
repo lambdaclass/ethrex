@@ -649,13 +649,26 @@ impl OpcodeHandler for OpJumpDestHandler {
     }
 }
 
-/// Polls `vm.cancel_check` before charging gas or popping jump operands, rewinding `pc` to the
-/// `JUMP`/`JUMPI` opcode on both cancellation and panic unwind and refreshing `Memory::cached_base`
-/// so resuming or inspecting the VM sees an exact pre-jump checkpoint matching `run_dispatch_fast`
-/// and `run_dispatch_tco`.
+/// Polls `vm.cancel_atomic` / `vm.cancel_check` before charging gas or popping jump operands,
+/// rewinding `pc` to the `JUMP`/`JUMPI` opcode on both cancellation and panic unwind and
+/// refreshing `Memory::cached_base` on the general callback path so resuming or inspecting the VM
+/// sees an exact pre-jump checkpoint matching `run_dispatch_fast` and `run_dispatch_tco`.
 #[cold]
 #[inline(never)]
 fn poll_jump_cancel(vm: &mut VM<'_>) -> Result<(), VMError> {
+    if vm.cancel_check.is_none()
+        && let Some(atomic) = vm.cancel_atomic
+    {
+        if atomic.poll_with_progress() {
+            vm.current_call_frame.pc = vm.current_call_frame.pc.saturating_sub(1);
+            vm.opcode_tracer.rollback_last_step();
+            return Err(VMError::from(crate::errors::InternalError::Custom(
+                "execution cancelled".to_string(),
+            )));
+        }
+        return Ok(());
+    }
+
     struct JumpCancelGuard<'a> {
         call_frame: &'a mut crate::call_frame::CallFrame,
         opcode_tracer: &'a mut crate::opcode_tracer::LevmOpcodeTracer,
@@ -671,13 +684,15 @@ fn poll_jump_cancel(vm: &mut VM<'_>) -> Result<(), VMError> {
             }
         }
     }
+    let cancel_atomic = vm.cancel_atomic;
     let cancel_check = vm.cancel_check;
     let mut guard = JumpCancelGuard {
         call_frame: &mut vm.current_call_frame,
         opcode_tracer: &mut vm.opcode_tracer,
         completed: false,
     };
-    let cancelled = cancel_check.is_some_and(|check| check());
+    let cancelled = cancel_atomic.is_some_and(|a| a.poll_with_progress())
+        || cancel_check.is_some_and(|check| check());
     if cancelled {
         let _ = guard.call_frame.memory.refresh_cached_base();
         return Err(VMError::from(crate::errors::InternalError::Custom(
@@ -694,7 +709,7 @@ pub struct OpJumpHandler;
 impl OpcodeHandler for OpJumpHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        if vm.cancel_check.is_some() {
+        if vm.cancel_check.is_some() || vm.cancel_atomic.is_some() {
             if vm.current_call_frame.check_gas(gas_cost::JUMP).is_err() {
                 vm.current_call_frame
                     .increase_consumed_gas(gas_cost::JUMP)?;
@@ -722,7 +737,7 @@ pub struct OpJumpIHandler;
 impl OpcodeHandler for OpJumpIHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        if vm.cancel_check.is_some() {
+        if vm.cancel_check.is_some() || vm.cancel_atomic.is_some() {
             if vm.current_call_frame.check_gas(gas_cost::JUMPI).is_err() {
                 vm.current_call_frame
                     .increase_consumed_gas(gas_cost::JUMPI)?;
