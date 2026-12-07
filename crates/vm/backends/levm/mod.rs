@@ -3517,7 +3517,7 @@ const FAILED_LOW_YIELD_ROUNDS: usize = 3;
 /// Most later heavy transactions of the same sender a read-ahead discovers after finding a
 /// transaction cold (see [`chain_lookahead_candidates`]).
 #[cfg(feature = "rayon")]
-const MAX_CHAIN_LOOKAHEAD: usize = 3;
+const MAX_CHAIN_LOOKAHEAD: usize = 5;
 
 /// How many positions past a cold transaction a read-ahead looks for its sender's next heavy
 /// transactions.
@@ -4008,18 +4008,17 @@ fn chain_lookahead_candidates<'a>(
 /// The position a Wave-1 warming run of the transaction at `position` posts for a read-ahead
 /// once [`READ_AHEAD_AFTER_COLD_READS`] of its reads wait on the disk, or `None` when it posts
 /// none. Only a run that `arms` read-ahead, of a heavy transaction (at least [`HEAVY_UNIT_GAS`])
-/// whose result it publishes (`in_flight`), posts; a split-out transaction does not. A sender's
-/// whole group posts for each of its heavy transactions, as the one it is running is the one
-/// execution will wait on.
+/// whose result it publishes (`in_flight`), posts. Both whole sender groups and the publishing
+/// first transaction of a split monster sender group satisfy `in_flight`, while non-publishing
+/// split tail units do not.
 #[cfg(feature = "rayon")]
 fn wave1_read_ahead_trigger(
     arms: bool,
-    split: bool,
     gas_limit: u64,
     in_flight: bool,
     position: usize,
 ) -> Option<usize> {
-    (arms && !split && gas_limit >= HEAVY_UNIT_GAS && in_flight).then_some(position)
+    (arms && gas_limit >= HEAVY_UNIT_GAS && in_flight).then_some(position)
 }
 
 /// Fetches `misses` through `store` in batches of at most [`UPFRONT_FETCH_CHUNK_KEYS`] keys,
@@ -13533,8 +13532,7 @@ impl LEVM {
                                     break;
                                 }
                                 let trigger_position = wave1_read_ahead_trigger(
-                                    allow_upfront,
-                                    unit.split,
+                                    true,
                                     tx.gas_limit(),
                                     in_flight.is_some(),
                                     position,
@@ -13569,6 +13567,7 @@ impl LEVM {
                                     None,
                                     tx_atomic_cancel,
                                 );
+                                drop(_wave1_ra_watch);
                                 match result {
                                     Ok(Ok(report)) => {
                                         if extra_abort
@@ -14951,11 +14950,11 @@ impl LEVM {
                         // warm-store ordinary Wave-1 and discovery fallbacks), sample Wave-1
                         // backing-store reads for the cold-store classifier (even when `results`
                         // is `None`, e.g. Amsterdam `--no-bal-prefetch --no-bal-parallel-exec`),
-                        // and trigger Wave-1 read-ahead on heavy transactions of unsplit units when
-                        // `passes == 0`.
+                        // and trigger Wave-1 read-ahead on publishing heavy transactions (including
+                        // whole sender groups and the publishing first transaction of split heavy
+                        // sender groups) when `passes == 0 || upfront`.
                         let trigger_position = wave1_read_ahead_trigger(
                             (passes == 0 || upfront) && publish,
-                            unit.split,
                             tx.gas_limit(),
                             in_flight.is_some(),
                             position,
@@ -24154,34 +24153,26 @@ mod read_ahead_retry_tests {
     }
 
     /// A Wave-1 warming run SHALL post for a read-ahead each heavy transaction whose result it
-    /// publishes, in a sender's whole group as for a lone transaction, and SHALL NOT post a light
-    /// one, a split-out one, one it does not publish or one it does not arm read-ahead for.
+    /// publishes (`in_flight`), including whole sender groups and the publishing first transaction
+    /// of a split monster sender group, and SHALL NOT post a light one, a non-publishing split
+    /// tail (`in_flight = false`), or one it does not arm read-ahead for.
     #[test]
     fn wave1_read_ahead_arms_on_the_heavy_transactions_of_whole_sender_groups() {
         assert_eq!(
-            wave1_read_ahead_trigger(true, false, HEAVY_UNIT_GAS, true, 7),
+            wave1_read_ahead_trigger(true, HEAVY_UNIT_GAS, true, 7),
             Some(7)
         );
+        assert_eq!(wave1_read_ahead_trigger(true, 3_850_000, true, 9), Some(9));
         assert_eq!(
-            wave1_read_ahead_trigger(true, false, 3_850_000, true, 9),
-            Some(9)
+            wave1_read_ahead_trigger(true, WARM_SPLIT_MONSTER_TX_GAS + 1_000_000, true, 11),
+            Some(11)
         );
         assert_eq!(
-            wave1_read_ahead_trigger(true, false, HEAVY_UNIT_GAS - 1, true, 7),
+            wave1_read_ahead_trigger(true, HEAVY_UNIT_GAS - 1, true, 7),
             None
         );
-        assert_eq!(
-            wave1_read_ahead_trigger(true, true, 3_850_000, true, 7),
-            None
-        );
-        assert_eq!(
-            wave1_read_ahead_trigger(true, false, 3_850_000, false, 7),
-            None
-        );
-        assert_eq!(
-            wave1_read_ahead_trigger(false, false, 3_850_000, true, 7),
-            None
-        );
+        assert_eq!(wave1_read_ahead_trigger(true, 3_850_000, false, 7), None);
+        assert_eq!(wave1_read_ahead_trigger(false, 3_850_000, true, 7), None);
     }
 
     /// After a cold transaction, a read-ahead SHALL pick its sender's next heavy transactions in
@@ -24203,8 +24194,10 @@ mod read_ahead_retry_tests {
         txs[9] = (&heavy, sender);
         txs[12] = (&heavy, sender);
         txs[13] = (&heavy, sender);
+        txs[15] = (&heavy, sender);
+        txs[17] = (&heavy, sender);
         let picked: Vec<usize> = chain_lookahead_candidates(&txs, 2, sender, |p| p == 5).collect();
-        assert_eq!(picked, vec![6, 9, 12]);
+        assert_eq!(picked, vec![6, 9, 12, 13, 15]);
         assert_eq!(
             chain_lookahead_candidates(&txs, 19, sender, |_| false).count(),
             0
@@ -24233,7 +24226,7 @@ mod read_ahead_retry_tests {
     fn a_read_ahead_chain_discovers_each_later_transaction_once() {
         let heavy = call(PACKED_LOOP, 3_850_000);
         let other = Address::repeat_byte(0xb1);
-        let txs: Vec<(&Transaction, Address)> = (0..10)
+        let txs: Vec<(&Transaction, Address)> = (0..14)
             .map(|position| (&heavy, if position == 4 { other } else { SENDER }))
             .collect();
         let results = WarmedTxs::new(txs.len());
@@ -24249,18 +24242,18 @@ mod read_ahead_retry_tests {
             discovered.push(next);
             true
         });
-        assert_eq!(discovered, vec![1, 3, 5]);
-        assert_eq!(count, 3);
+        assert_eq!(discovered, vec![1, 3, 5, 6, 7]);
+        assert_eq!(count, 5);
         let mut again = Vec::new();
         results.read_ahead_chain(&txs, 1, false, &|| false, &mut |next, _| {
             again.push(next);
             true
         });
-        assert_eq!(again, vec![6, 7, 8], "claimed ones skipped");
-        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 6);
+        assert_eq!(again, vec![8, 9, 10, 11, 12], "claimed ones skipped");
+        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 10);
 
         let mut stopped = Vec::new();
-        results.read_ahead_chain(&txs, 7, false, &|| true, &mut |next, _| {
+        results.read_ahead_chain(&txs, 10, false, &|| true, &mut |next, _| {
             stopped.push(next);
             true
         });
@@ -24272,13 +24265,13 @@ mod read_ahead_retry_tests {
     #[test]
     fn a_read_ahead_chain_releases_claims_when_discovery_cannot_start() {
         let heavy = call(PACKED_LOOP, 3_850_000);
-        let txs: Vec<(&Transaction, Address)> = (0..6).map(|_| (&heavy, SENDER)).collect();
+        let txs: Vec<(&Transaction, Address)> = (0..8).map(|_| (&heavy, SENDER)).collect();
         let results = WarmedTxs::new(txs.len());
 
         let count = results.read_ahead_chain(&txs, 0, true, &|| false, &mut |_, _| false);
         assert_eq!(count, 0);
         assert_eq!(stat(&results.read_ahead.stats.chain_txs), 0);
-        for pos in 1..=3 {
+        for pos in 1..=5 {
             assert!(!results.chain_claimed(pos), "claim released for {pos}");
         }
 
@@ -24297,9 +24290,9 @@ mod read_ahead_retry_tests {
             core0_discovered.push(next);
             true
         });
-        assert_eq!(core0_discovered, vec![1, 2, 3]);
-        assert_eq!(count, 3);
-        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 3);
+        assert_eq!(core0_discovered, vec![1, 2, 3, 4, 5]);
+        assert_eq!(count, 5);
+        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 5);
     }
 
     /// When a read-ahead round is preempted before issuing its fetch batches, any unattempted
@@ -24446,7 +24439,7 @@ mod read_ahead_retry_tests {
             discovered.push(next);
             true
         });
-        assert_eq!(discovered, vec![1, 2, 3]);
+        assert_eq!(discovered, vec![1, 2, 3, 4, 5]);
 
         let results = WarmedTxs::new(txs.len());
         let read_ahead = &results.read_ahead;
@@ -24458,7 +24451,10 @@ mod read_ahead_retry_tests {
             stops.push((next, stop()));
             true
         });
-        assert_eq!(stops, vec![(1, true), (2, false), (3, false)]);
+        assert_eq!(
+            stops,
+            vec![(1, true), (2, false), (3, false), (4, false), (5, false)]
+        );
     }
 
     /// Runs `tx` once over a discovery view answering missing slots with 1 and missing accounts
@@ -25260,8 +25256,10 @@ mod read_ahead_retry_tests {
     struct HeldColdSlots {
         read_ahead: Arc<ReadAhead>,
         reads: Mutex<FxHashMap<(Address, bool), usize>>,
+        batched_reads: Mutex<FxHashMap<Address, usize>>,
         held: AtomicBool,
         wait_for_chain: bool,
+        hold_suffix_until_batched: bool,
     }
 
     impl HeldColdSlots {
@@ -25273,25 +25271,71 @@ mod read_ahead_retry_tests {
                 .copied()
                 .unwrap_or(0)
         }
+
+        fn batched_reads(&self, contract: Address) -> usize {
+            self.batched_reads
+                .lock()
+                .unwrap()
+                .get(&contract)
+                .copied()
+                .unwrap_or(0)
+        }
     }
 
     impl Database for HeldColdSlots {
         fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
             Store.get_account_state(address)
         }
+        fn get_storage_values_batch(
+            &self,
+            keys: &[(Address, H256)],
+        ) -> Result<Vec<U256>, DatabaseError> {
+            let mut values = Vec::with_capacity(keys.len());
+            for &(address, key) in keys {
+                if address == REQUIRES_LOOP {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !self.held.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                values.push(Store.get_storage_value(address, key)?);
+                *self
+                    .reads
+                    .lock()
+                    .unwrap()
+                    .entry((address, false))
+                    .or_default() += 1;
+                *self
+                    .batched_reads
+                    .lock()
+                    .unwrap()
+                    .entry(address)
+                    .or_default() += 1;
+            }
+            Ok(values)
+        }
         fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
             let watched = EXECUTION_READ_AHEAD.with_borrow(Option::is_some);
-            let reads = {
-                let mut reads = self.reads.lock().unwrap();
-                let count = reads.entry((address, watched)).or_default();
-                *count += 1;
-                *count
-            };
             let wait_until = |done: &dyn Fn() -> bool| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !done() && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+            };
+            if self.hold_suffix_until_batched
+                && [EARLY_RETURN, CLAIM_ONCE, PACKED_LOOP].contains(&address)
+            {
+                wait_until(&|| {
+                    self.read_ahead.overlay.done.load(Ordering::Acquire)
+                        || self.batched_reads(PACKED_LOOP) >= LOOP_SLOTS as usize
+                });
+            }
+            let reads = {
+                let mut reads = self.reads.lock().unwrap();
+                let count = reads.entry((address, watched)).or_default();
+                *count += 1;
+                *count
             };
             if !watched {
                 if address == REQUIRES_LOOP {
@@ -25353,8 +25397,10 @@ mod read_ahead_retry_tests {
         let store = Arc::new(HeldColdSlots {
             read_ahead: results.read_ahead.clone(),
             reads: Mutex::default(),
+            batched_reads: Mutex::default(),
             held: AtomicBool::new(false),
             wait_for_chain: true,
+            hold_suffix_until_batched: false,
         });
         let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -25447,8 +25493,10 @@ mod read_ahead_retry_tests {
         let store = Arc::new(HeldColdSlots {
             read_ahead: results.read_ahead.clone(),
             reads: Mutex::default(),
+            batched_reads: Mutex::default(),
             held: AtomicBool::new(false),
             wait_for_chain: false,
+            hold_suffix_until_batched: false,
         });
         let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -25499,6 +25547,127 @@ mod read_ahead_retry_tests {
             "Wave-1 read-ahead ran for the cold second transaction"
         );
         assert!(results.take_now(2).is_some(), "second transaction captured");
+    }
+
+    /// On a warm store, a prelaunched split monster sender group leader in the tail (`>= 8 Mgas`)
+    /// SHALL arm Wave-1 read-ahead without running up-front discovery, chain into the sender's
+    /// remaining split heavy transactions, and capture its own warmed result.
+    #[test]
+    fn a_prelaunched_split_monster_leader_posts_and_chains_read_ahead() {
+        let chain = [REQUIRES_LOOP, EARLY_RETURN, CLAIM_ONCE, PACKED_LOOP];
+        let mut block_transactions: Vec<Transaction> = (1..=44)
+            .map(|key| signed_call(key, Address::repeat_byte(0x77), 21_000))
+            .collect();
+        for (nonce, contract) in (0u64..).zip(chain) {
+            block_transactions[TAIL + nonce as usize] =
+                signed_call_with_nonce(0xa0, contract, WARM_SPLIT_MONSTER_TX_GAS, nonce);
+        }
+        let block = Block::new(
+            header(),
+            ethrex_common::types::BlockBody {
+                transactions: block_transactions,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        );
+        let results = WarmedTxs::new(block.body.transactions.len());
+        let store = Arc::new(HeldColdSlots {
+            read_ahead: results.read_ahead.clone(),
+            reads: Mutex::default(),
+            batched_reads: Mutex::default(),
+            held: AtomicBool::new(false),
+            wait_for_chain: true,
+            hold_suffix_until_batched: true,
+        });
+        let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        on_a_warm_store(|| {
+            std::thread::scope(|scope| {
+                let warming = scope.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            cache.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&results),
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !(results.has_warmed(TAIL)
+                    && !results.is_in_flight(TAIL)
+                    && stat(&results.read_ahead.stats.chain_txs) >= 3
+                    && store.batched_reads(PACKED_LOOP) >= LOOP_SLOTS as usize)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                let warmed_in_time = results.has_warmed(TAIL)
+                    && !results.is_in_flight(TAIL)
+                    && stat(&results.read_ahead.stats.chain_txs) >= 3
+                    && store.batched_reads(PACKED_LOOP) >= LOOP_SLOTS as usize;
+                results.finish();
+                warming.join().unwrap().unwrap();
+                assert!(
+                    warmed_in_time,
+                    "prelaunched split monster leader warmed and chained before deadline: \
+                     has_warmed={} in_flight={} wave1_posted={} rounds={} chain_txs={} \
+                     batched=({},{},{},{}) reads_unwatched=({},{},{},{})",
+                    results.has_warmed(TAIL),
+                    results.is_in_flight(TAIL),
+                    stat(&results.read_ahead.stats.wave1_posted),
+                    stat(&results.read_ahead.stats.rounds),
+                    stat(&results.read_ahead.stats.chain_txs),
+                    store.batched_reads(REQUIRES_LOOP),
+                    store.batched_reads(EARLY_RETURN),
+                    store.batched_reads(CLAIM_ONCE),
+                    store.batched_reads(PACKED_LOOP),
+                    store.reads(REQUIRES_LOOP, false),
+                    store.reads(EARLY_RETURN, false),
+                    store.reads(CLAIM_ONCE, false),
+                    store.reads(PACKED_LOOP, false),
+                );
+            })
+        });
+        let stats = &results.read_ahead.stats;
+        assert_eq!(
+            stat(&stats.upfront_rounds),
+            0,
+            "prelaunched tail monster runs without up-front discovery"
+        );
+        assert!(
+            stat(&stats.wave1_posted) >= 1,
+            "prelaunched split monster leader posted Wave-1 read-ahead"
+        );
+        assert_eq!(
+            stat(&stats.chain_txs),
+            3,
+            "read-ahead chained into the split follow-up transactions"
+        );
+        assert!(
+            results.take_now(TAIL).is_some(),
+            "prelaunched split monster leader captured"
+        );
+        for (contract, slots) in [
+            (EARLY_RETURN, ITEMS + 1),
+            (CLAIM_ONCE, ITEMS),
+            (PACKED_LOOP, LOOP_SLOTS),
+        ] {
+            assert!(
+                store.batched_reads(contract) >= slots as usize,
+                "{contract:?} fetched via read-ahead batch prefetch"
+            );
+        }
     }
 
     /// Where [`warm_a_tail_transaction`] puts its transaction: past the head, in the tail a
