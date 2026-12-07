@@ -291,7 +291,7 @@ impl RawRpcHandler for TraceTransactionRequest {
     /// under one deadline counted from the request's arrival, which bounds the wait for an
     /// execution slot, the re-execution of the ancestors whose state is not stored and of
     /// the transactions before this one, the trace and its serialization. Once it passes,
-    /// the work stops between transactions or at the next jump. A request waiting for the
+    /// the work stops between transactions. A request waiting for the
     /// same trace being built for another gives up when its own time is up, without
     /// stopping that build.
     async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
@@ -810,7 +810,7 @@ fn recover_transaction_senders<'a>(groups: impl Iterator<Item = &'a [Transaction
 /// serializes there keeps the whole trace off the async workers. One deadline bounds the
 /// wait for an execution slot, the re-execution of at most `reexec` ancestors whose state
 /// is not stored, the trace and `finish`; when it passes, the trace gives up between
-/// transactions or at its next jump.
+/// transactions.
 async fn trace_block<T: Send + 'static>(
     block: Block,
     tracer: BlockTracer,

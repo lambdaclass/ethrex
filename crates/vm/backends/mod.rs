@@ -257,9 +257,9 @@ impl Evm {
         Ok(execution_report)
     }
 
-    /// [`Evm::execute_tx_simulate`] that stops early once `cancel_check` returns true, checked
-    /// at the interpreter's existing cancellation points (`JUMP`/`JUMPI`). The stop comes back
-    /// as [`SimulationTxError::Evm`]; `None` runs exactly like [`Evm::execute_tx_simulate`].
+    /// [`Evm::execute_tx_simulate`] that does not start once `cancel_check` returns true. The
+    /// stop comes back as [`SimulationTxError::Evm`]; `None` runs exactly like
+    /// [`Evm::execute_tx_simulate`].
     pub fn execute_tx_simulate_with_cancel(
         &mut self,
         tx: &Transaction,

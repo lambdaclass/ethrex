@@ -3669,10 +3669,8 @@ impl LEVM {
         )
     }
 
-    /// [`LEVM::execute_tx_for_simulation`] that stops once `cancel_check` returns true. The
-    /// check runs at the interpreter's existing cancellation points (`JUMP`/`JUMPI`), the
-    /// ones the speculative warmers use, so a looping transaction cannot outlive its request;
-    /// the stop comes back as an EVM error. `None` runs exactly like
+    /// [`LEVM::execute_tx_for_simulation`] that does not start once `cancel_check` returns
+    /// true; the stop comes back as an EVM error. `None` runs exactly like
     /// [`LEVM::execute_tx_for_simulation`].
     #[allow(clippy::too_many_arguments)]
     pub fn execute_tx_for_simulation_with_cancel(
@@ -3684,8 +3682,13 @@ impl LEVM {
         crypto: &dyn Crypto,
         validate: bool,
         trace_eth_transfers: bool,
-        _cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<ExecutionReport, SimulationTxError> {
+        if cancel_check.is_some_and(|cancelled| cancelled()) {
+            return Err(SimulationTxError::Evm(EvmError::Custom(
+                "execution cancelled".to_string(),
+            )));
+        }
         let mut env = Self::setup_env(tx, tx_sender, block_header, db, vm_type)?;
         // The sender-is-EOA check is always skipped in eth_simulateV1; nonce
         // enforcement only applies with `validation: true`.

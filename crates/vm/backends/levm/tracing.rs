@@ -117,8 +117,8 @@ impl LEVM {
         )
     }
 
-    /// [`Self::trace_tx_prestate`], with the execution giving up at its next jump once
-    /// `cancel` returns true.
+    /// [`Self::trace_tx_prestate`], giving up before the execution starts once `cancel`
+    /// returns true.
     #[expect(clippy::too_many_arguments)]
     pub fn trace_tx_prestate_with_cancel(
         db: &mut GeneralizedDatabase,
@@ -169,8 +169,8 @@ impl LEVM {
         )
     }
 
-    /// [`Self::trace_call_prestate`], with the execution giving up at its next jump once
-    /// `cancel` returns true.
+    /// [`Self::trace_call_prestate`], giving up before the execution starts once `cancel`
+    /// returns true.
     #[expect(clippy::too_many_arguments)]
     pub fn trace_call_prestate_with_cancel(
         db: &mut GeneralizedDatabase,
@@ -206,10 +206,11 @@ impl LEVM {
         include_empty: bool,
         vm_type: VMType,
         crypto: &dyn Crypto,
-        _cancel: Option<&(dyn Fn() -> bool + Sync)>,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<PrestateResult, EvmError> {
         let pre_snapshot: CacheDB = db.current_accounts_state.clone();
 
+        check_cancel(cancel)?;
         let mut vm = VM::new(
             env,
             db,
@@ -255,8 +256,8 @@ impl LEVM {
         Self::trace_tx_opcodes_with_cancel(db, block_header, tx, cfg, vm_type, crypto, None)
     }
 
-    /// [`Self::trace_tx_opcodes`], with the execution giving up at its next jump once
-    /// `cancel` returns true.
+    /// [`Self::trace_tx_opcodes`], giving up before the execution starts once `cancel`
+    /// returns true.
     pub fn trace_tx_opcodes_with_cancel(
         db: &mut GeneralizedDatabase,
         block_header: &BlockHeader,
@@ -290,8 +291,8 @@ impl LEVM {
         Self::trace_call_opcodes_with_cancel(db, block_header, tx, cfg, vm_type, crypto, None)
     }
 
-    /// [`Self::trace_call_opcodes`], with the execution giving up at its next jump once
-    /// `cancel` returns true.
+    /// [`Self::trace_call_opcodes`], giving up before the execution starts once `cancel`
+    /// returns true.
     pub fn trace_call_opcodes_with_cancel(
         db: &mut GeneralizedDatabase,
         block_header: &BlockHeader,
@@ -314,8 +315,9 @@ impl LEVM {
         cfg: OpcodeTracerConfig,
         vm_type: VMType,
         crypto: &dyn Crypto,
-        _cancel: Option<&(dyn Fn() -> bool + Sync)>,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<OpcodeTraceResult, EvmError> {
+        check_cancel(cancel)?;
         let mut vm = VM::new(
             env,
             db,
@@ -359,8 +361,8 @@ impl LEVM {
         )
     }
 
-    /// [`Self::trace_tx_calls`], with the execution giving up at its next jump once
-    /// `cancel` returns true.
+    /// [`Self::trace_tx_calls`], giving up before the execution starts once `cancel`
+    /// returns true.
     #[expect(clippy::too_many_arguments)]
     pub fn trace_tx_calls_with_cancel(
         db: &mut GeneralizedDatabase,
@@ -423,8 +425,8 @@ impl LEVM {
         )
     }
 
-    /// [`Self::trace_call_calls`], with the execution giving up at its next jump once
-    /// `cancel` returns true.
+    /// [`Self::trace_call_calls`], giving up before the execution starts once `cancel`
+    /// returns true.
     #[expect(clippy::too_many_arguments)]
     pub fn trace_call_calls_with_cancel(
         db: &mut GeneralizedDatabase,
@@ -467,8 +469,9 @@ impl LEVM {
         vm_type: VMType,
         crypto: &dyn Crypto,
         stateless_validator: Option<&dyn StatelessValidator>,
-        _cancel: Option<&(dyn Fn() -> bool + Sync)>,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<(CallTrace, u64), EvmError> {
+        check_cancel(cancel)?;
         let mut vm = VM::new(
             env,
             db,
@@ -533,8 +536,8 @@ impl LEVM {
         )
     }
 
-    /// [`Self::trace_block_calls`], giving up between transactions, and inside one at
-    /// its next jump, once `cancel` returns true.
+    /// [`Self::trace_block_calls`], giving up between transactions once `cancel`
+    /// returns true.
     pub fn trace_block_calls_with_cancel(
         db: &mut GeneralizedDatabase,
         block: &Block,
@@ -637,8 +640,8 @@ impl LEVM {
         Self::trace_block_opcodes_with_cancel(db, block, cfg, vm_type, crypto, None)
     }
 
-    /// [`Self::trace_block_opcodes`], giving up between transactions, and inside one at
-    /// its next jump, once `cancel` returns true.
+    /// [`Self::trace_block_opcodes`], giving up between transactions once `cancel`
+    /// returns true.
     pub fn trace_block_opcodes_with_cancel(
         db: &mut GeneralizedDatabase,
         block: &Block,

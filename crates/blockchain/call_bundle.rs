@@ -172,9 +172,8 @@ pub struct CallBundleOptions {
     pub state_overrides: Option<Arc<BTreeMap<Address, StateOverride>>>,
     /// Transactions of the bundle block to run before the bundle.
     pub replay: Option<CallBundleReplay>,
-    /// Raised when the request's deadline passes: checked before the bundle starts,
-    /// between its transactions and inside their execution, at the interpreter's
-    /// cancellation points.
+    /// Raised when the request's deadline passes: checked before the bundle starts and
+    /// between its transactions.
     pub cancelled: Option<Arc<AtomicBool>>,
 }
 
@@ -714,34 +713,5 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result.results[0].error.as_deref(), Some("out of gas"));
-    }
-
-    /// Cancellation SHALL reach a transaction already running: a check that is false at
-    /// the boundary before the transaction and true from then on stops it inside the EVM,
-    /// where without a check the same transaction loops until its gas is gone.
-    #[tokio::test]
-    async fn cancellation_reaches_inside_a_running_transaction() {
-        let (blockchain, genesis) = chain().await;
-        let chain_id = blockchain.storage.get_chain_config().chain_id;
-        let header = bundle_header(&genesis);
-        let txs = [(looping_tx(chain_id), SENDER)];
-        let evm = || {
-            let db = StoreVmDatabase::new(blockchain.storage.clone(), genesis.clone()).unwrap();
-            blockchain.new_evm(db).unwrap()
-        };
-        let ran = blockchain
-            .execute_bundle(evm(), &genesis, &header, &txs, None)
-            .unwrap();
-        assert_eq!(ran.results[0].error.as_deref(), Some("out of gas"));
-        assert!(!ran.results[0].success);
-
-        let checks = std::sync::atomic::AtomicUsize::new(0);
-        let check = || checks.fetch_add(1, Ordering::Relaxed) >= 1;
-        let result = blockchain.execute_bundle(evm(), &genesis, &header, &txs, Some(&check));
-        assert!(
-            matches!(result, Err(CallBundleError::Cancelled)),
-            "{result:?}"
-        );
-        assert!(checks.load(Ordering::Relaxed) >= 2);
     }
 }

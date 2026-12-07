@@ -844,7 +844,7 @@ impl StoreVmDatabase {
     pub fn new_with_shared_state_and_block_hash_cache(
         store: Store,
         block_header: BlockHeader,
-        mut block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+        block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
     ) -> Result<Self, EvmError> {
         let Some(view) = store
             .shared_state_view(block_header.state_root)
@@ -852,18 +852,9 @@ impl StoreVmDatabase {
         else {
             return Self::new_with_block_hash_cache(store, block_header, block_hash_cache);
         };
-        let block_hash = block_header.hash();
-        block_hash_cache
-            .entry(block_header.number)
-            .or_insert(block_hash);
-        if block_header.number > 0 {
-            block_hash_cache
-                .entry(block_header.number - 1)
-                .or_insert(block_header.parent_hash);
-        }
         Ok(StoreVmDatabase {
             store,
-            block_hash,
+            block_hash: block_header.hash(),
             block_hash_cache: Arc::new(Mutex::new(block_hash_cache)),
             account_state_cache: Arc::new(RwLock::new(AccountStateCache::default())),
             state_root: block_header.state_root,

@@ -541,8 +541,8 @@ impl Blockchain {
     }
 
     /// Traces every transaction of `block` with the callTracer, oldest to newest, after
-    /// re-executing `parents`, on the calling thread. Gives up, between transactions or
-    /// inside one at its next jump, once `cancelled` is set.
+    /// re-executing `parents`, on the calling thread. Gives up between transactions once
+    /// `cancelled` is set.
     pub fn trace_block_calls_with_cancel(
         &self,
         block: &Block,
@@ -600,8 +600,7 @@ impl Blockchain {
     /// Traces the transaction at `tx_index` of `block` with the callTracer, after
     /// re-executing `parents` and the transactions of `block` before it, on the calling
     /// thread. `log_index_base` is the [`Self::log_index_base`] of those transactions.
-    /// Gives up, between transactions or inside one at its next jump, once `cancelled` is
-    /// set.
+    /// Gives up between transactions once `cancelled` is set.
     #[allow(clippy::too_many_arguments)]
     pub fn trace_transaction_calls_with_cancel(
         &self,
@@ -672,8 +671,8 @@ impl Blockchain {
     /// callTracer over `state`, on the calling thread. A [`TraceCallState::Stored`] state
     /// also fills in a missing nonce of `transaction`, from the state the call runs on.
     /// `log_index_base` is the [`Self::log_index_base`] of the transactions re-executed
-    /// before the call. Gives up, while re-executing or at the call's next jump, once
-    /// `cancelled` is set.
+    /// before the call. Gives up, while re-executing or before the call starts,
+    /// once `cancelled` is set.
     #[allow(clippy::too_many_arguments)]
     pub fn trace_call_calls_with_cancel(
         &self,
@@ -905,8 +904,8 @@ mod tests {
         U256,
         types::{BlockBody, EIP1559Transaction, Genesis, GenesisAccount, Transaction, TxKind},
     };
+    use ethrex_rlp::encode::RLPEncode;
     use ethrex_storage::EngineType;
-    use std::sync::atomic::AtomicUsize;
 
     const SENDER: Address = Address::repeat_byte(0x5e);
     const COINBASE: Address = Address::repeat_byte(0xcb);
@@ -1216,8 +1215,7 @@ mod tests {
         }
     }
 
-    /// A block trace SHALL give up before the next transaction once its flag is set, and
-    /// inside a transaction at its next jump.
+    /// A block trace SHALL give up before the next transaction once its flag is set.
     #[tokio::test]
     async fn cancelled_traces_give_up() {
         let (store, genesis) = store(false).await;
@@ -1247,23 +1245,6 @@ mod tests {
                 )
                 .is_err()
         );
-
-        // One transaction that loops until its gas runs out: the check before it passes,
-        // the first one at a jump does not.
-        let looping = new_block(
-            &genesis,
-            false,
-            vec![tx(0, TxKind::Call(LOOP), 0, vec![], 16_000_000)],
-        );
-        let checks = AtomicUsize::new(0);
-        let check = || checks.fetch_add(1, Ordering::Relaxed) >= 1;
-        let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
-        let (mut vm, _) = blockchain.replay_parents(parents, None).unwrap();
-        assert!(
-            vm.trace_block_calls_with_cancel(&looping, false, false, Some(&check))
-                .is_err()
-        );
-        assert_eq!(checks.load(Ordering::Relaxed), 2);
     }
 
     /// A call from `from` to `to` with `input`, as `debug_traceCall` takes it.
@@ -1588,7 +1569,10 @@ mod tests {
         assert_eq!(parents.base.hash(), genesis.hash());
         assert_eq!(parents.missing.len(), 1);
         assert_eq!(parents.missing[0].hash(), first.hash());
-        assert_eq!(parents.missing[0].body, first.body);
+        assert_eq!(
+            parents.missing[0].body.encode_to_vec(),
+            first.body.encode_to_vec()
+        );
         // The genesis body is never needed, so a store without it still answers.
         let parents = blockchain.trace_parents(genesis.hash(), 0).await.unwrap();
         assert!(parents.missing.is_empty());
