@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-monitor"
-version = "4.0.0"
+version = "33.0.0"
 dependencies = [
  "bytes",
  "chrono",
