@@ -162,20 +162,22 @@ impl DeferredTrieNodes {
         let pending_cap = self
             .pending_removal_peak_cap
             .max(self.pending_removal.capacity());
+        let root_min = self.root.root_self_in_memory_bytes()?;
         let mut total = hash_set_table_bytes::<Nibbles>(pending_cap)
             .checked_add(hash_set_table_bytes::<Nibbles>(self.dirty.capacity()))?;
-        if total > budget {
+        if total.checked_add(root_min).is_none_or(|n| n > budget) {
             return None;
         }
+        let path_budget = budget - root_min;
         for nib in &self.pending_removal {
             total = total.checked_add(nib.heap_bytes())?;
-            if total > budget {
+            if total > path_budget {
                 return None;
             }
         }
         for nib in &self.dirty {
             total = total.checked_add(nib.heap_bytes())?;
-            if total > budget {
+            if total > path_budget {
                 return None;
             }
         }
@@ -1962,6 +1964,119 @@ mod tests {
         assert!(
             temp_bytes >= 32 * 64,
             "temp trie with empty dirty set must still charge resident nodes"
+        );
+    }
+
+    #[test]
+    fn node_ref_root_self_and_deep_spill_bytes_match_bounded_estimator() {
+        assert_eq!(NodeRef::default().root_self_in_memory_bytes(), Some(0));
+
+        // Single-leaf trie: `root_self_in_memory_bytes` equals full resident tree bytes.
+        let mut single = Trie::new_temp();
+        single.insert(vec![0x11, 0x22], vec![0xAB; 48]).unwrap();
+        let self_bytes = single.root.root_self_in_memory_bytes().unwrap();
+        assert!(self_bytes > 0);
+        assert_eq!(
+            single.root.estimated_in_memory_bytes_bounded(usize::MAX),
+            Some(self_bytes)
+        );
+        assert_eq!(
+            single
+                .root
+                .estimated_in_memory_bytes_bounded(self_bytes - 1),
+            None
+        );
+
+        // Deep branching trie (6 levels of full 16-way branches along the highest-nibble spine
+        // `0xFF`) whose LIFO DFS traversal pushes children `0..=15` and immediately pops child `15`
+        // at each level, genuinely spilling past the 64-slot inline buffer (6 * 15 = 90 > 64),
+        // verified against an independent recursive reference sum.
+        let mut deep = Trie::new_temp();
+        for level in 0usize..6 {
+            for nib in 0u8..16 {
+                let mut key = [0xFFu8; 8];
+                key[level] = (nib << 4) | 0x0F;
+                key[7] = (level as u8) ^ nib;
+                deep.insert(key.to_vec(), vec![nib; 32]).unwrap();
+            }
+        }
+        fn ref_sum_and_lifo_peak_stack(node_ref: &NodeRef) -> (usize, usize, usize) {
+            fn walk(node_ref: &NodeRef, pending_on_stack: usize) -> (usize, usize, usize) {
+                let NodeRef::Node(node, _) = node_ref else {
+                    return (0, 0, pending_on_stack);
+                };
+                let self_bytes = node_ref.root_self_in_memory_bytes().unwrap();
+                match node.as_ref() {
+                    Node::Leaf(_) => (self_bytes, 1, pending_on_stack),
+                    Node::Extension(ext) => {
+                        let (b, c, m) = walk(&ext.child, pending_on_stack);
+                        (self_bytes + b, 1 + c, m)
+                    }
+                    Node::Branch(branch) => {
+                        let children: Vec<&NodeRef> = branch
+                            .choices
+                            .iter()
+                            .filter(|c| matches!(c, NodeRef::Node(_, _)))
+                            .collect();
+                        let mut sum_b = self_bytes;
+                        let mut sum_c = 1usize;
+                        let mut max_s = pending_on_stack + children.len();
+                        // `estimated_in_memory_bytes_bounded` pushes `choices[0..16]` in ascending
+                        // order and pops LIFO, so child `idx` runs while `0..idx` remain stacked.
+                        for (idx, child) in children.iter().enumerate().rev() {
+                            let (b, c, m) = walk(child, pending_on_stack + idx);
+                            sum_b += b;
+                            sum_c += c;
+                            max_s = max_s.max(m);
+                        }
+                        (sum_b, sum_c, max_s)
+                    }
+                }
+            }
+            walk(node_ref, 0)
+        }
+        let (expected_deep_bytes, deep_node_count, max_stack_depth) =
+            ref_sum_and_lifo_peak_stack(&deep.root);
+        assert!(
+            max_stack_depth > 64,
+            "fixture must exceed 64-slot inline stack (got {max_stack_depth})"
+        );
+        let deep_root_self = deep.root.root_self_in_memory_bytes().unwrap();
+        assert_eq!(
+            deep.root.estimated_in_memory_bytes_bounded(usize::MAX),
+            Some(expected_deep_bytes)
+        );
+        assert_eq!(
+            deep.root
+                .estimated_in_memory_bytes_bounded(expected_deep_bytes),
+            Some(expected_deep_bytes)
+        );
+        assert_eq!(
+            deep.root
+                .estimated_in_memory_bytes_bounded(expected_deep_bytes - 1),
+            None
+        );
+        // Node-budgeted helper stops cleanly when node count exceeds `max_nodes`.
+        assert_eq!(
+            deep.root
+                .estimated_in_memory_bytes_bounded_nodes(usize::MAX, deep_node_count),
+            Some(expected_deep_bytes)
+        );
+        assert_eq!(
+            deep.root
+                .estimated_in_memory_bytes_bounded_nodes(usize::MAX, deep_node_count - 1),
+            None
+        );
+
+        // `DeferredTrieNodes::estimated_bytes_bounded` accounts for root self-bytes alongside
+        // path-set tables and short-circuits at `resident - 1`.
+        let deferred = deep.into_nodes_for_drop();
+        let resident = deferred.estimated_bytes_bounded(usize::MAX).unwrap();
+        assert!(resident >= expected_deep_bytes);
+        assert_eq!(deferred.estimated_bytes_bounded(resident - 1), None);
+        assert_eq!(
+            deferred.estimated_bytes_bounded(deep_root_self.saturating_sub(1)),
+            None
         );
     }
 }
