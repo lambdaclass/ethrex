@@ -92,6 +92,9 @@ pub mod environment;
 pub mod errors;
 pub mod execution_handlers;
 pub mod gas_cost;
+// `run_dispatch_fast` does not exist under `perf_opcode_timings`.
+#[cfg(all(test, not(feature = "perf_opcode_timings")))]
+mod gas_literal_parity_tests;
 pub mod hooks;
 pub mod memory;
 pub mod opcode_handlers;
