@@ -4210,6 +4210,58 @@ mod proof_frame_tests {
             "got {result:?}"
         );
     }
+
+    /// EIP-8141: native evaluation of a protocol verifier reads no state, so the
+    /// verifier stays out of the EIP-7928 block access list, while a contract
+    /// verifier is recorded.
+    #[test]
+    fn a_protocol_verifier_is_not_recorded_in_the_bal() {
+        let (key, signer) = key_and_address(0x42);
+        let mut tx = frame_tx_with_frames(vec![
+            secp256k1_proof_frame(signer, H256::zero()),
+            contract_proof_frame(),
+            verify_frame(FUNDED_SENDER),
+        ]);
+        sign_secp256k1_proof(&mut tx, 0, &key);
+        let accounts: Vec<SeededAccount> = vec![
+            (
+                FUNDED_SENDER,
+                AUTO_SEED_SENDER_BALANCE,
+                0,
+                Bytes::from(APPROVE_BOTH_CODE.to_vec()),
+            ),
+            (VERIFIER, U256::zero(), 1, Bytes::from_static(&[0x00])),
+        ];
+
+        let mut db = seeded_db(&accounts);
+        db.enable_bal_recording();
+        let env = frame_tx_env(&tx);
+        let transaction = Transaction::FrameTransaction(tx);
+        VM::new(
+            env,
+            &mut db,
+            &transaction,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &NativeCrypto,
+            None,
+        )
+        .expect("VM::new should succeed for a frame tx")
+        .execute()
+        .expect("both claims hold");
+
+        let bal = db
+            .bal_recorder
+            .take()
+            .expect("BAL recording was enabled")
+            .build();
+        let recorded = |address: Address| bal.accounts().iter().any(|acc| acc.address == address);
+        assert!(recorded(VERIFIER), "a contract verifier is recorded");
+        assert!(
+            !recorded(FRAME_TX_SECP256K1_VERIFIER),
+            "a protocol verifier is not recorded"
+        );
+    }
 }
 
 // ==================== Default code: the proof frame a VERIFY frame names ====================

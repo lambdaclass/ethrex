@@ -33,8 +33,10 @@ use ethrex_common::{
     Address, BigEndianHash, H160, H256, U256,
     tracing::CallType,
     types::{
-        AccessListEntry, Code, Fork, Frame, FrameFeeBudget, FrameMode, Log, Transaction, TxType,
-        block_access_list::BlockAccessListCheckpoint, fee_config::FeeConfig, is_eip7702_delegation,
+        AccessListEntry, Code, FRAME_TX_LEANSPHINCS_VERIFIER, FRAME_TX_P256_VERIFIER,
+        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameFeeBudget, FrameMode, Log, Transaction,
+        TxType, block_access_list::BlockAccessListCheckpoint, fee_config::FeeConfig,
+        is_eip7702_delegation,
     },
 };
 use ethrex_crypto::Crypto;
@@ -811,6 +813,17 @@ fn proof_frame_calldata(frame: &Frame, sig_hash: H256) -> Bytes {
     });
     calldata.extend_from_slice(frame.proof_bytes());
     Bytes::from(calldata)
+}
+
+/// Whether `address` is one of the three EIP-8141 protocol verifiers, which a
+/// proof frame evaluates natively.
+fn is_protocol_verifier(address: &Address) -> bool {
+    [
+        FRAME_TX_SECP256K1_VERIFIER,
+        FRAME_TX_P256_VERIFIER,
+        FRAME_TX_LEANSPHINCS_VERIFIER,
+    ]
+    .contains(address)
 }
 
 /// Whether `verifier` is a precompile whose result depends on its input alone, so
@@ -3574,7 +3587,11 @@ impl<'a> VM<'a> {
             return Ok(false);
         };
         // Entering a frame reads its target's account, which EIP-7928 records.
-        if let Some(recorder) = self.db.bal_recorder.as_mut() {
+        // A protocol verifier is evaluated natively and reads no state, so it
+        // stays out of the block access list.
+        if !is_protocol_verifier(&verifier)
+            && let Some(recorder) = self.db.bal_recorder.as_mut()
+        {
             recorder.record_touched_address(verifier);
         }
 
