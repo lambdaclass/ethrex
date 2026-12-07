@@ -2975,8 +2975,10 @@ const MAX_READ_AHEAD_ROUNDS: usize = 4;
 #[cfg(feature = "rayon")]
 const MAX_WAVE1_READ_AHEAD_ROUNDS: usize = 3;
 
-/// A read-ahead round that finds fewer new keys than this ends the read-ahead: another rerun of
-/// the transaction would buy little.
+/// A discovery round after the first that finds fewer new keys than this ends the discovery,
+/// unless every rerun of it failed (see [`discovery_round_continues`]): another rerun of the
+/// transaction would buy little. A read-ahead that finds at least this many keys in all found
+/// its transaction cold.
 #[cfg(feature = "rayon")]
 const READ_AHEAD_MIN_ROUND_MISSES: usize = 4;
 
@@ -3037,10 +3039,24 @@ const HEAVY_UPFRONT_DISCOVERY_ROUNDS: usize = 8;
 #[cfg(feature = "rayon")]
 const HEAVY_UPFRONT_DISCOVERY_RERUNS: usize = 16;
 
-/// Follow-up rounds with a low yield of new keys that an up-front discovery still runs when
-/// every rerun of the round failed (see [`upfront_round_continues`]).
+/// Follow-up rounds with a low yield of new keys that a discovery still runs when every rerun of
+/// the round failed (see [`discovery_round_continues`]).
 #[cfg(feature = "rayon")]
-const UPFRONT_FAILED_LOW_YIELD_ROUNDS: usize = 3;
+const FAILED_LOW_YIELD_ROUNDS: usize = 3;
+
+/// Most later heavy transactions of the same sender a read-ahead discovers after finding a
+/// transaction cold (see [`chain_lookahead_candidates`]).
+#[cfg(feature = "rayon")]
+const MAX_CHAIN_LOOKAHEAD: usize = 3;
+
+/// How many positions past a cold transaction a read-ahead looks for its sender's next heavy
+/// transactions.
+#[cfg(feature = "rayon")]
+const CHAIN_LOOKAHEAD_SCAN: usize = 64;
+
+/// Most discovery rounds a read-ahead runs for each later transaction of the sender.
+#[cfg(feature = "rayon")]
+const CHAIN_LOOKAHEAD_ROUNDS: usize = 2;
 
 /// Keys an up-front discovery fetches per batch. Small enough that a batch in flight when
 /// execution passes the transaction ends quickly instead of holding warming open.
@@ -3063,8 +3079,8 @@ const NO_POSITION: usize = usize::MAX;
 /// block full of them, leaving the rest to read cold state one key at a time; three blocks'
 /// worth covers a couple of reruns of each heavy transaction a block can hold. The reruns run on
 /// the read-ahead threads and stop when execution passes their transaction, so the budget only
-/// bounds how much of that work a block can ask for. Wave 1's read-aheads keep half of one
-/// block's worth.
+/// bounds how much of that work a block can ask for. Wave 1's read-aheads keep one block's
+/// worth of their own.
 #[cfg(feature = "rayon")]
 const READ_AHEAD_GAS_PER_BLOCK_GAS: u64 = 3;
 
@@ -3137,8 +3153,8 @@ fn try_acquire_read_ahead_pool() -> Option<(&'static rayon::ThreadPool, ReadAhea
 /// waiting on the disk, a dedicated read-ahead thread reruns it over the state execution has
 /// committed so far, recording the keys it reads that the block's cache lacks, and fetches them
 /// into the cache while execution reads them one at a time. Wave-1 heavy-lane workers on a warm
-/// store can also post cold single-tx units to a lower-priority secondary slot (`posted_wave1`)
-/// with strict Core-0 priority and >= 50% budget reservations.
+/// store can also post their cold heavy transactions to a lower-priority secondary slot
+/// (`posted_wave1`) with strict Core-0 priority and budgets of their own.
 #[cfg(feature = "rayon")]
 pub(crate) struct ReadAhead {
     overlay: Arc<CommittedOverlay>,
@@ -3233,6 +3249,9 @@ struct ReadAheadStats {
     wave1_disk_reads: AtomicU64,
     wave1_store_reads: AtomicU64,
     late_cold_reads: AtomicU64,
+    /// Later heavy transactions of a cold transaction's sender that read-aheads discovered (see
+    /// [`WarmedTxs::read_ahead_chain`]).
+    chain_txs: AtomicU64,
 }
 
 #[cfg(feature = "rayon")]
@@ -3383,10 +3402,11 @@ enum UpfrontOutcome {
     Overtaken,
 }
 
-/// Whether an up-front discovery runs another round after its `round`th (from 0) found `found`
-/// new keys, all of which the key and slot budgets granted or not. The first round's keys are
-/// often the accounts and bytecodes a transaction needs before it reaches its storage, so the
-/// discovery goes on whatever that round found; a later round that finds fewer than
+/// Whether a discovery, up front or reading ahead of execution, runs another round after its
+/// `round`th (from 0) found `found` new keys, all of which the key and slot budgets granted or
+/// not. The first round's keys are often the accounts and bytecodes a transaction needs before it
+/// reaches its storage, or the one or two guard slots it checks first, so the discovery goes on
+/// whatever that round found; a later round that finds fewer than
 /// [`READ_AHEAD_MIN_ROUND_MISSES`] new keys ends it, unless every rerun of that round failed.
 ///
 /// A rerun that fails after finding a few new keys has stopped at a check on a value it had to
@@ -3394,9 +3414,9 @@ enum UpfrontOutcome {
 /// fetching those keys lets the next round get past it, where the rest of the transaction's
 /// reads are. A round that succeeded with few new keys means the transaction's state is mostly
 /// in memory. `failed_low_yield_rounds` counts the rounds that continued this way; at most
-/// [`UPFRONT_FAILED_LOW_YIELD_ROUNDS`] do.
+/// [`FAILED_LOW_YIELD_ROUNDS`] do.
 #[cfg(feature = "rayon")]
-fn upfront_round_continues(
+fn discovery_round_continues(
     round: usize,
     found: usize,
     all_granted: bool,
@@ -3409,11 +3429,53 @@ fn upfront_round_continues(
     if round == 0 || found >= READ_AHEAD_MIN_ROUND_MISSES {
         return true;
     }
-    if every_rerun_failed && *failed_low_yield_rounds < UPFRONT_FAILED_LOW_YIELD_ROUNDS {
+    if every_rerun_failed && *failed_low_yield_rounds < FAILED_LOW_YIELD_ROUNDS {
         *failed_low_yield_rounds += 1;
         return true;
     }
     false
+}
+
+/// The positions of the transactions a read-ahead discovers after finding the one at `position`
+/// cold: `sender`'s next heavy transactions (at least [`HEAVY_UNIT_GAS`]) among the
+/// [`CHAIN_LOOKAHEAD_SCAN`] after it, at most [`MAX_CHAIN_LOOKAHEAD`] of them, skipping those
+/// `covered` holds for, such as transactions already warmed, executed or being discovered. A
+/// sender's transactions run one after another in its warming unit and in execution, so each
+/// waits for the cold reads of the one before it; discovering the later ones meanwhile fetches
+/// their keys together. `covered` is asked lazily, as the iterator reaches each transaction.
+#[cfg(feature = "rayon")]
+fn chain_lookahead_candidates<'a>(
+    txs: &'a [(&Transaction, Address)],
+    position: usize,
+    sender: Address,
+    covered: impl Fn(usize) -> bool + 'a,
+) -> impl Iterator<Item = usize> + 'a {
+    txs.iter()
+        .enumerate()
+        .skip(position.saturating_add(1))
+        .take(CHAIN_LOOKAHEAD_SCAN)
+        .filter(move |&(next, &(tx, from))| {
+            from == sender && tx.gas_limit() >= HEAVY_UNIT_GAS && !covered(next)
+        })
+        .map(|(next, _)| next)
+        .take(MAX_CHAIN_LOOKAHEAD)
+}
+
+/// The position a Wave-1 warming run of the transaction at `position` posts for a read-ahead
+/// once [`READ_AHEAD_AFTER_COLD_READS`] of its reads wait on the disk, or `None` when it posts
+/// none. Only a run that `arms` read-ahead, of a heavy transaction (at least [`HEAVY_UNIT_GAS`])
+/// whose result it publishes (`in_flight`), posts; a split-out transaction does not. A sender's
+/// whole group posts for each of its heavy transactions, as the one it is running is the one
+/// execution will wait on.
+#[cfg(feature = "rayon")]
+fn wave1_read_ahead_trigger(
+    arms: bool,
+    split: bool,
+    gas_limit: u64,
+    in_flight: bool,
+    position: usize,
+) -> Option<usize> {
+    (arms && !split && gas_limit >= HEAVY_UNIT_GAS && in_flight).then_some(position)
 }
 
 /// Fetches `misses` through `store` in batches of at most [`UPFRONT_FETCH_CHUNK_KEYS`] keys,
@@ -3507,7 +3569,7 @@ impl ReadAhead {
             slots_left: AtomicUsize::new(MAX_READ_AHEAD_SLOTS),
             keys_left: AtomicUsize::new(MAX_READ_AHEAD_KEYS),
             gas_left: AtomicU64::new(0),
-            wave1_triggers_left: AtomicUsize::new(MAX_READ_AHEAD_TXS / 2),
+            wave1_triggers_left: AtomicUsize::new(MAX_READ_AHEAD_TXS),
             wave1_slots_left: AtomicUsize::new(MAX_READ_AHEAD_SLOTS / 2),
             wave1_keys_left: AtomicUsize::new(MAX_READ_AHEAD_KEYS / 2),
             wave1_gas_left: AtomicU64::new(0),
@@ -3527,16 +3589,15 @@ impl ReadAhead {
     }
 
     /// Gives Core-0 and Wave-1 read-aheads their separate bounded gas budgets:
-    /// Core 0 gets `max(3x block_gas_limit, 30M)`; Wave 1 gets an independent `max(0.5x, 15M)`.
+    /// Core 0 gets `max(3x block_gas_limit, 30M)`; Wave 1 gets an independent `max(1x, 30M)`, so
+    /// the heavy transactions of two senders' groups warming at once can all be read ahead for.
     fn set_gas(&self, block_gas_limit: u64) {
         let core0 = block_gas_limit
             .saturating_mul(READ_AHEAD_GAS_PER_BLOCK_GAS)
             .max(MIN_READ_AHEAD_GAS);
         self.gas_left.store(core0, Ordering::Release);
-        self.wave1_gas_left.store(
-            block_gas_limit.max(MIN_READ_AHEAD_GAS) / 2,
-            Ordering::Release,
-        );
+        self.wave1_gas_left
+            .store(block_gas_limit.max(MIN_READ_AHEAD_GAS), Ordering::Release);
     }
 
     /// Reserves `gas_limit` from either Core-0's or Wave-1's independent read-ahead gas budget.
@@ -3601,6 +3662,20 @@ impl ReadAhead {
 
     fn executed_past(&self, position: usize) -> bool {
         self.executed.load(Ordering::Acquire) > position
+    }
+
+    /// Whether execution has posted a transaction no read-ahead thread has taken yet.
+    fn has_core0_posted(&self) -> bool {
+        self.posted.load(Ordering::Acquire) != NO_POSITION
+    }
+
+    /// Whether a read-ahead thread discovering a cold transaction's later transactions (see
+    /// [`WarmedTxs::read_ahead_chain`]) on the `is_wave1` lane should leave them for a post: one
+    /// from execution always, and one from Wave 1 when the thread holds Wave 1's only read-ahead,
+    /// which no other thread can take meanwhile.
+    fn chain_preempted(&self, is_wave1: bool) -> bool {
+        self.has_core0_posted()
+            || (is_wave1 && self.posted_wave1.load(Ordering::Acquire) != NO_POSITION)
     }
 
     /// Whether Core 0 has already completed `position` or is actively executing it itself.
@@ -3883,6 +3958,22 @@ impl ReadAhead {
         (misses, all_granted)
     }
 
+    /// Returns unattempted `slots` and `keys` to the lane's slot and key budgets when a fetch
+    /// stops early before issuing every granted batch.
+    fn refund(&self, is_wave1: bool, slots: usize, keys: usize) {
+        let (slot_bucket, key_bucket) = if is_wave1 {
+            (&self.wave1_slots_left, &self.wave1_keys_left)
+        } else {
+            (&self.slots_left, &self.keys_left)
+        };
+        if slots > 0 {
+            slot_bucket.fetch_add(slots, Ordering::Relaxed);
+        }
+        if keys > 0 {
+            key_bucket.fetch_add(keys, Ordering::Relaxed);
+        }
+    }
+
     /// Runs one discovery round for a transaction with `gas_limit` sent by `sender`: `rerun`
     /// runs the transaction over the view it is given, which answers what the block's cache lacks
     /// instead of reading it, and returns its report. The keys found are charged to the
@@ -4010,6 +4101,97 @@ impl ReadAhead {
         Some(round)
     }
 
+    /// Reads ahead for one transaction with `gas_limit` sent by `sender` on the `is_wave1` lane:
+    /// runs up to `max_rounds` discovery rounds ([`Self::discovery_round`]), each charged to the
+    /// lane's budgets, and fetches the keys each finds through `fetch_store`, until a round finds
+    /// nothing new, [`discovery_round_continues`] ends it or `stopped` holds. Returns `(found,
+    /// started)` where `found` is how many new keys the rounds found (granted or not) and
+    /// `started` is whether at least one discovery round actually ran on this lane.
+    ///
+    /// Keys an earlier round found are missing again only when their fetch failed or the cache
+    /// did not keep them: fetching them again would not warm them, and counting them would keep
+    /// the read-ahead going on keys it cannot warm.
+    #[allow(clippy::too_many_arguments)]
+    fn read_ahead_rounds(
+        &self,
+        is_wave1: bool,
+        max_rounds: usize,
+        gas_limit: u64,
+        sender: Address,
+        view_base: &dyn Fn() -> Arc<dyn Database>,
+        rerun: &mut dyn FnMut(Arc<DiscoveryDb>) -> RerunReport,
+        fetch_store: &Arc<dyn Database>,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> (usize, bool) {
+        let stats = &self.stats;
+        let mut seen = WarmMisses::default();
+        let mut found_total = 0;
+        let mut started = false;
+        let mut failed_low_yield_rounds = 0;
+        for round in 0..max_rounds {
+            if stopped() {
+                break;
+            }
+            let Some(DiscoveryRound {
+                mut misses,
+                every_rerun_failed,
+            }) = self.discovery_round(
+                is_wave1,
+                self.lane_gas(is_wave1),
+                gas_limit,
+                sender,
+                view_base,
+                rerun,
+                stopped,
+            )
+            else {
+                break;
+            };
+            started = true;
+            misses.retain_unseen(&mut seen);
+            let found = misses.len();
+            if found == 0 {
+                break;
+            }
+            if stopped() {
+                break;
+            }
+            found_total += found;
+            let (misses, all_granted) = self.grant(is_wave1, misses);
+            let granted_slots = misses.slots.len();
+            let granted_accounts = misses.accounts.len();
+            stats.rounds.fetch_add(1, Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            // Tier-3 only triggers on cold outlier txs; never let it vote in the global
+            // cold-store classifier and trip full-block cold discovery on later blocks.
+            let unattempted =
+                fetch_misses(fetch_store, misses, FetchSampling::LocalOnly, true, stopped);
+            add_stat(
+                &stats.io_nanos,
+                usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX),
+            );
+            self.refund(is_wave1, unattempted.slots, unattempted.keys);
+            add_stat(
+                &stats.slots,
+                granted_slots.saturating_sub(unattempted.slots),
+            );
+            add_stat(
+                &stats.accounts,
+                granted_accounts.saturating_sub(unattempted.accounts),
+            );
+            if !discovery_round_continues(
+                round,
+                found,
+                all_granted,
+                every_rerun_failed,
+                &mut failed_low_yield_rounds,
+            ) {
+                break;
+            }
+        }
+        (found_total, started)
+    }
+
     fn summary(&self) -> String {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let stats = &self.stats;
@@ -4022,7 +4204,8 @@ impl ReadAhead {
              execution_cold_reads={} execution_store_reads={} tier3_gas_used={} \
              tier3_upfront_rounds={} tier3_upfront_reruns={} tier3_upfront_retries={} \
              tier3_upfront_refused={} tier3_upfront_keys={} tier3_upfront_slots={} \
-             tier3_upfront_gas_used={} tier3_stub_reruns={} tier3_upfront_stub_reruns={}",
+             tier3_upfront_gas_used={} tier3_stub_reruns={} tier3_upfront_stub_reruns={} \
+             tier3_chain_txs={}",
             load(&stats.posted),
             load(&stats.wave1_posted),
             load(&stats.started),
@@ -4051,6 +4234,7 @@ impl ReadAhead {
             load(&stats.upfront_gas_used),
             load(&stats.stub_reruns),
             load(&stats.upfront_stub_reruns),
+            load(&stats.chain_txs),
         )
     }
 }
@@ -4557,6 +4741,10 @@ struct WarmedSlotEntry {
     ready_for_wave2: AtomicBool,
     #[cfg(feature = "rayon")]
     in_flight: AtomicBool,
+    /// Set once a read-ahead claims this transaction to discover it after an earlier cold one of
+    /// its sender (see [`WarmedTxs::read_ahead_chain`]), so no other read-ahead does so again.
+    #[cfg(feature = "rayon")]
+    chain_claimed: AtomicBool,
     #[cfg(test)]
     waiters: AtomicUsize,
 }
@@ -4862,6 +5050,102 @@ impl WarmedTxs {
             let slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             slot.tx.is_some() || slot.in_flight || slot.rewarm_count > 0
         })
+    }
+
+    /// Whether a read-ahead has claimed the transaction at `position` to discover it after an
+    /// earlier cold one of its sender.
+    #[cfg(feature = "rayon")]
+    fn chain_claimed(&self, position: usize) -> bool {
+        self.slots
+            .get(position)
+            .is_none_or(|entry| entry.chain_claimed.load(Ordering::Acquire))
+    }
+
+    /// Claims the transaction at `position` for a read-ahead discovering it after an earlier cold
+    /// one of its sender; refuses when another has claimed it already.
+    #[cfg(feature = "rayon")]
+    fn claim_chain(&self, position: usize) -> bool {
+        self.slots
+            .get(position)
+            .is_some_and(|entry| !entry.chain_claimed.swap(true, Ordering::AcqRel))
+    }
+
+    /// Releases a chain claim on `position` when discovery could not start on this lane (e.g.
+    /// exhausted lane budget or immediate preemption), so another lane with remaining budget may
+    /// still discover it.
+    #[cfg(feature = "rayon")]
+    fn release_chain(&self, position: usize) {
+        if let Some(entry) = self.slots.get(position) {
+            entry.chain_claimed.store(false, Ordering::Release);
+        }
+    }
+
+    /// After a read-ahead found the transaction at `position` of `txs` cold, discovers its
+    /// sender's next heavy transactions ([`chain_lookahead_candidates`]) one at a time with
+    /// `discover`, which is given each one's position and when to stop and returns whether
+    /// discovery actually started on this lane. A transaction already warmed or being warmed,
+    /// executed or being executed, being discovered up front, or claimed by another read-ahead is
+    /// skipped; each one is claimed before calling `discover`, and its claim is released if
+    /// `discover` returns `false`. The read-ahead on the `is_wave1` lane leaves the rest as soon
+    /// as `stopped` holds or a post it should serve arrives ([`ReadAhead::chain_preempted`]), and
+    /// each transaction's discovery stops then too, or once execution reaches that transaction.
+    /// Returns how many started discovery.
+    ///
+    /// The claim only keeps two read-aheads from discovering the same transaction this way: a
+    /// read-ahead posted for it later still runs.
+    #[cfg(feature = "rayon")]
+    fn read_ahead_chain(
+        &self,
+        txs: &[(&Transaction, Address)],
+        position: usize,
+        is_wave1: bool,
+        stopped: &(dyn Fn() -> bool + Sync),
+        discover: &mut dyn FnMut(usize, &(dyn Fn() -> bool + Sync)) -> bool,
+    ) -> usize {
+        let Some(&(_, sender)) = txs.get(position) else {
+            return 0;
+        };
+        let read_ahead = &self.read_ahead;
+        let preempted = || stopped() || read_ahead.chain_preempted(is_wave1);
+        let covered = |next: usize| {
+            read_ahead.is_core0_active_or_past(next)
+                || self.chain_claimed(next)
+                || self.has_warmed(next)
+                || read_ahead.upfront_running(next)
+        };
+        struct ChainClaimGuard<'a> {
+            results: &'a WarmedTxs,
+            position: usize,
+            keep: bool,
+        }
+        impl Drop for ChainClaimGuard<'_> {
+            fn drop(&mut self) {
+                if !self.keep {
+                    self.results.release_chain(self.position);
+                }
+            }
+        }
+        let mut discovered = 0;
+        for next in chain_lookahead_candidates(txs, position, sender, covered) {
+            if preempted() {
+                break;
+            }
+            if !self.claim_chain(next) {
+                continue;
+            }
+            let mut claim_guard = ChainClaimGuard {
+                results: self,
+                position: next,
+                keep: false,
+            };
+            let next_stopped = || preempted() || read_ahead.is_core0_active_or_past(next);
+            if discover(next, &next_stopped) {
+                claim_guard.keep = true;
+                discovered += 1;
+            }
+        }
+        add_stat(&read_ahead.stats.chain_txs, discovered);
+        discovered
     }
 
     #[cfg(feature = "rayon")]
@@ -7491,23 +7775,38 @@ enum FetchSampling<'a> {
 /// Errors are dropped: a key that fails here is read again by whoever needs it. `stopped` is
 /// checked before every chunk, so a fetch whose results nobody will use ends at the next one.
 #[cfg(feature = "rayon")]
+#[derive(Default)]
+struct FetchUnattempted {
+    slots: usize,
+    accounts: usize,
+    keys: usize,
+}
+
+#[cfg(feature = "rayon")]
 fn fetch_misses(
     store: &Arc<dyn Database>,
     misses: WarmMisses,
     sampling: FetchSampling<'_>,
     in_dedicated_pool: bool,
     stopped: &(dyn Fn() -> bool + Sync),
-) {
+) -> FetchUnattempted {
+    let total_charged_keys = misses.charged_keys();
     let accounts: Vec<Address> = misses.accounts.into_iter().collect();
     let slots: Vec<(Address, H256)> = misses.slots.into_iter().collect();
     let codes: Vec<H256> = misses.codes.into_iter().collect();
     let code_lengths: Vec<H256> = misses.code_lengths.into_iter().collect();
+    let total_slots = slots.len();
+    let total_accounts = accounts.len();
 
     let has_acct_or_code = !accounts.is_empty() || !codes.is_empty() || !code_lengths.is_empty();
     let has_slots = !slots.is_empty();
     if !has_acct_or_code && !has_slots {
-        return;
+        return FetchUnattempted::default();
     }
+
+    let attempted_slots = AtomicUsize::new(0);
+    let attempted_accounts = AtomicUsize::new(0);
+    let attempted_keys = AtomicUsize::new(0);
 
     let measure_io = matches!(sampling, FetchSampling::Global(_));
     let sample_counts = |counts: ethrex_common::utils::backend_read_metrics::BatchReadCounts| {
@@ -7521,6 +7820,8 @@ fn fetch_misses(
             if stopped() {
                 return;
             }
+            attempted_slots.fetch_add(chunk.len(), Ordering::Relaxed);
+            attempted_keys.fetch_add(chunk.len(), Ordering::Relaxed);
             match store.prefetch_storage_batched(chunk, measure_io) {
                 Ok(counts) => sample_counts(counts),
                 Err(_) => break,
@@ -7536,6 +7837,11 @@ fn fetch_misses(
             if stopped() {
                 return;
             }
+            attempted_accounts.fetch_add(chunk.len(), Ordering::Relaxed);
+            // Charge one key for the account lookup here; the second pre-charged key is billed
+            // when its bytecode batch is actually issued below, so preemption between the
+            // account batch and bytecode batch refunds the unissued bytecode keys.
+            attempted_keys.fetch_add(chunk.len(), Ordering::Relaxed);
             match store.prefetch_accounts_batched(chunk, measure_io) {
                 Ok((acct_codes, counts)) => {
                     codes.extend(acct_codes);
@@ -7548,6 +7854,7 @@ fn fetch_misses(
             if stopped() {
                 return;
             }
+            attempted_keys.fetch_add(chunk.len(), Ordering::Relaxed);
             // Backend bytecode reads are timed strictly before jumpdest decoding so cold code
             // I/O sets `saw_disk_read` and feeds the classifier without charging CPU decode time.
             match store.prefetch_codes_batched(chunk, measure_io) {
@@ -7559,6 +7866,7 @@ fn fetch_misses(
             if stopped() {
                 return;
             }
+            attempted_keys.fetch_add(1, Ordering::Relaxed);
             if store.cached_code_metadata(hash).is_some() {
                 continue;
             }
@@ -7584,28 +7892,56 @@ fn fetch_misses(
             // A spawned thread belongs to no pool, so the store's parallel bytecode reads would
             // queue on the global pool; with one worker, that worker can be this thread, blocked
             // joining the spawned one.
-            fetch_accounts_and_codes(store, accounts, codes, code_lengths);
-            fetch_slots(store, slots);
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fetch_accounts_and_codes(store, accounts, codes, code_lengths)
+            })) {
+                dispose_panic_payload(payload);
+            }
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch_slots(store, slots)))
+            {
+                dispose_panic_payload(payload);
+            }
         } else if in_dedicated_pool {
             // Inside `read_ahead_pool` / `wave2_rewarm_pool`, sibling threads are dedicated to
             // parked loops and cannot steal `rayon::join` work; use a scoped OS thread so
             // accounts+codes and storage slots still fetch concurrently while containing panics.
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    if let Err(payload) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            fetch_accounts_and_codes(store, accounts, codes, code_lengths)
-                        }))
-                    {
-                        dispose_panic_payload(payload);
-                    }
-                });
+            let accts = Mutex::new(Some((accounts, codes, code_lengths)));
+            let accts_ref = &accts;
+            let fetch_accts_ref = &fetch_accounts_and_codes;
+            let spawned = std::thread::scope(|s| {
+                let spawned = std::thread::Builder::new()
+                    .spawn_scoped(s, move || {
+                        let pending = accts_ref
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
+                        if let Some((accounts, codes, code_lengths)) = pending
+                            && let Err(payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    fetch_accts_ref(store, accounts, codes, code_lengths)
+                                }))
+                        {
+                            dispose_panic_payload(payload);
+                        }
+                    })
+                    .is_ok();
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     fetch_slots(store, slots)
                 })) {
                     dispose_panic_payload(payload);
                 }
+                spawned
             });
+            if !spawned
+                && let Some((accounts, codes, code_lengths)) =
+                    accts.into_inner().unwrap_or_else(PoisonError::into_inner)
+                && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fetch_accounts_and_codes(store, accounts, codes, code_lengths)
+                }))
+            {
+                dispose_panic_payload(payload);
+            }
         } else {
             rayon::join(
                 || {
@@ -7629,9 +7965,21 @@ fn fetch_misses(
             );
         }
     } else if has_acct_or_code {
-        fetch_accounts_and_codes(store, accounts, codes, code_lengths);
-    } else {
-        fetch_slots(store, slots);
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fetch_accounts_and_codes(store, accounts, codes, code_lengths)
+        })) {
+            dispose_panic_payload(payload);
+        }
+    } else if let Err(payload) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch_slots(store, slots)))
+    {
+        dispose_panic_payload(payload);
+    }
+
+    FetchUnattempted {
+        slots: total_slots.saturating_sub(attempted_slots.load(Ordering::Relaxed)),
+        accounts: total_accounts.saturating_sub(attempted_accounts.load(Ordering::Relaxed)),
+        keys: total_charged_keys.saturating_sub(attempted_keys.load(Ordering::Relaxed)),
     }
 }
 
@@ -11125,12 +11473,13 @@ impl LEVM {
                             continue;
                         }
                         let in_flight = results.try_begin_in_flight(position);
-                        let trigger_position = (allow_upfront
-                            && unit.txs.len() == 1
-                            && !unit.split
-                            && tx.gas_limit() >= HEAVY_UNIT_GAS
-                            && in_flight.is_some())
-                        .then_some(position);
+                        let trigger_position = wave1_read_ahead_trigger(
+                            allow_upfront,
+                            unit.split,
+                            tx.gas_limit(),
+                            in_flight.is_some(),
+                            position,
+                        );
                         let _wave1_ra_watch =
                             ReadAheadWatch::start_wave1(results, trigger_position);
                         let coinbase_before = coinbase_balance(&mut db, block.header.coinbase).ok();
@@ -11932,7 +12281,7 @@ impl LEVM {
     ///   transaction, without feeding the cold-store classifier;
     /// - a round that finds no key an earlier round did not (the transaction's state is in
     ///   memory, or what is left could not be warmed), a follow-up round with a low yield of new
-    ///   keys that did not fail throughout ([`upfront_round_continues`]), or a budget falling
+    ///   keys that did not fail throughout ([`discovery_round_continues`]), or a budget falling
     ///   short ends it.
     ///
     /// While it runs, a read-ahead execution posts for the same transaction waits for it
@@ -12012,7 +12361,7 @@ impl LEVM {
             if !fetch_misses_in_chunks(&fetch_store, misses, &overtaken) {
                 return UpfrontOutcome::Overtaken;
             }
-            if !upfront_round_continues(
+            if !discovery_round_continues(
                 round,
                 found,
                 all_granted,
@@ -12196,14 +12545,15 @@ impl LEVM {
                         // warm-store ordinary Wave-1 and discovery fallbacks), sample Wave-1
                         // backing-store reads for the cold-store classifier (even when `results`
                         // is `None`, e.g. Amsterdam `--no-bal-prefetch --no-bal-parallel-exec`),
-                        // and trigger Wave-1 read-ahead on heavy single-tx units when `passes == 0`.
-                        let trigger_position = ((passes == 0 || upfront)
-                            && publish
-                            && unit.txs.len() == 1
-                            && !unit.split
-                            && tx.gas_limit() >= HEAVY_UNIT_GAS
-                            && in_flight.is_some())
-                        .then_some(position);
+                        // and trigger Wave-1 read-ahead on heavy transactions of unsplit units when
+                        // `passes == 0`.
+                        let trigger_position = wave1_read_ahead_trigger(
+                            (passes == 0 || upfront) && publish,
+                            unit.split,
+                            tx.gas_limit(),
+                            in_flight.is_some(),
+                            position,
+                        );
                         let _wave1_ra_watch = if publish {
                             block_results.map(|r| ReadAheadWatch::start_wave1(r, trigger_position))
                         } else {
@@ -12594,17 +12944,15 @@ impl LEVM {
                 return;
             };
             let read_ahead = &results.read_ahead;
-            let stats = &read_ahead.stats;
-            let gas_limit = tx.gas_limit();
             let max_rounds = if is_wave1 {
                 MAX_WAVE1_READ_AHEAD_ROUNDS
             } else {
                 MAX_READ_AHEAD_ROUNDS
             };
+            let block_stopped = || stopped() || results.overlay.done.load(Ordering::Acquire);
             let ra_stopped = || {
-                stopped()
+                block_stopped()
                     || read_ahead.executed_past(position)
-                    || results.overlay.done.load(Ordering::Acquire)
                     || (is_wave1
                         && (!results.is_in_flight(position)
                             || read_ahead.is_core0_active_or_past(position)))
@@ -12617,7 +12965,6 @@ impl LEVM {
                 }
                 std::thread::sleep(UPFRONT_WAIT_RECHECK);
             }
-            let fetch_store = WarmingStore::until_executed(store.clone(), results, position);
             let view_base = || -> Arc<dyn Database> {
                 let committed = results.overlay.commit_id.load(Ordering::Acquire);
                 Arc::new(OverlayDb::new(
@@ -12626,9 +12973,14 @@ impl LEVM {
                     committed,
                 ))
             };
-            let mut rerun = |view: Arc<DiscoveryDb>| {
+            // Reruns the transaction `at` the given position over `view`, its reads refused once
+            // execution has passed it.
+            let mut rerun_tx = |tx: &Transaction,
+                                at: usize,
+                                view: Arc<DiscoveryDb>,
+                                cancel: &(dyn Fn() -> bool + Sync)| {
                 let mut db =
-                    GeneralizedDatabase::new(WarmingStore::until_executed(view, results, position));
+                    GeneralizedDatabase::new(WarmingStore::until_executed(view, results, at));
                 Self::run_tx_in_block_with_cancel(
                     tx,
                     sender,
@@ -12646,50 +12998,47 @@ impl LEVM {
                     evm_config,
                     chain_id,
                     None,
-                    Some(&ra_stopped),
+                    Some(cancel),
                 )
             };
-            for _ in 0..max_rounds {
-                if ra_stopped() {
-                    return;
-                }
-                let Some(DiscoveryRound { misses, .. }) = read_ahead.discovery_round(
-                    is_wave1,
-                    read_ahead.lane_gas(is_wave1),
-                    gas_limit,
-                    sender,
-                    &view_base,
-                    &mut rerun,
-                    &ra_stopped,
-                ) else {
-                    return;
-                };
-                let found = misses.len();
-                if found == 0 {
-                    return;
-                }
-                let (misses, all_granted) = read_ahead.grant(is_wave1, misses);
-                stats.rounds.fetch_add(1, Ordering::Relaxed);
-                add_stat(&stats.slots, misses.slots.len());
-                add_stat(&stats.accounts, misses.accounts.len());
-                let start = std::time::Instant::now();
-                // Tier-3 only triggers on cold outlier txs; never let it vote in the global
-                // cold-store classifier and trip full-block cold discovery on later blocks.
-                fetch_misses(
-                    &fetch_store,
-                    misses,
-                    FetchSampling::LocalOnly,
-                    true,
-                    &ra_stopped,
-                );
-                add_stat(
-                    &stats.io_nanos,
-                    usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX),
-                );
-                if found < READ_AHEAD_MIN_ROUND_MISSES || !all_granted {
-                    return;
-                }
+            let (found, _) = read_ahead.read_ahead_rounds(
+                is_wave1,
+                max_rounds,
+                tx.gas_limit(),
+                sender,
+                &view_base,
+                &mut |view: Arc<DiscoveryDb>| rerun_tx(tx, position, view, &ra_stopped),
+                &WarmingStore::until_executed(store.clone(), results, position),
+                &ra_stopped,
+            );
+            // The transaction was cold: its sender's next heavy transactions likely are too, and
+            // each will wait for the one before it. Discover them now, on the same lane's budgets,
+            // even when execution or the warmer has just finished this one.
+            if found < READ_AHEAD_MIN_ROUND_MISSES {
+                return;
             }
+            results.read_ahead_chain(
+                txs_with_sender,
+                position,
+                is_wave1,
+                &block_stopped,
+                &mut |next: usize, next_stopped: &(dyn Fn() -> bool + Sync)| {
+                    let Some(&(next_tx, _)) = txs_with_sender.get(next) else {
+                        return false;
+                    };
+                    let (_, started) = read_ahead.read_ahead_rounds(
+                        is_wave1,
+                        CHAIN_LOOKAHEAD_ROUNDS,
+                        next_tx.gas_limit(),
+                        sender,
+                        &view_base,
+                        &mut |view: Arc<DiscoveryDb>| rerun_tx(next_tx, next, view, next_stopped),
+                        &WarmingStore::until_executed(store.clone(), results, next),
+                        next_stopped,
+                    );
+                    started
+                },
+            );
         };
         let worker = |lane: usize| {
             let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
@@ -17164,7 +17513,7 @@ mod reuse_tests {
 
         // Wave-1 gas & slot budgets are completely independent from Core 0's so a Wave-1
         // reservation can never cause a Core-0 read-ahead to be rejected.
-        assert!(ra.take_gas(true, 20_000_000).is_none()); // Wave-1 has 15M
+        assert!(ra.take_gas(true, 40_000_000).is_none()); // Wave-1 has 30M
         let g_w1 = ra.take_gas(true, 10_000_000).expect("within wave1 budget");
         let g_c0 = ra
             .take_gas(false, 25_000_000)
@@ -17172,7 +17521,7 @@ mod reuse_tests {
         drop(g_w1); // simulates panic/unwind: full 10M counted as used
         g_c0.settle(5_000_000);
         assert_eq!(ra.stats.gas_used.load(Ordering::Relaxed), 15_000_000);
-        assert_eq!(ra.wave1_gas_left.load(Ordering::Acquire), 5_000_000);
+        assert_eq!(ra.wave1_gas_left.load(Ordering::Acquire), 20_000_000);
         assert_eq!(ra.gas_left.load(Ordering::Acquire), 25_000_000);
 
         let granted_w1 = ra.claim_slots(true, MAX_READ_AHEAD_SLOTS);
@@ -17983,6 +18332,18 @@ mod read_ahead_retry_tests {
     /// Reads the balance of [`FIRST_CALLEE`] + 1, then reverts when slot 0 is set: a claim made
     /// only once that looks an account up first.
     const CLAIM_AFTER_LOOKUP: Address = Address::repeat_byte(17);
+    /// Reverts unless slot 0 holds [`CONFIG`], then reads slots 1 to [`ITEMS`]:
+    /// `require(config == CONFIG)` before a loop. No answer of a discovery round passes it.
+    const CONFIG_GUARD: Address = Address::repeat_byte(18);
+    /// Reverts unless slot 0 holds [`CONFIG`], stops unless slot 1 holds [`CONFIG`] + 1, then
+    /// reads slots 2 to [`ITEMS`].
+    const LATE_LOOP: Address = Address::repeat_byte(19);
+    /// For each slot `i` from 0 to [`GUARD_SLOTS`] - 1, reverts unless it holds [`CONFIG`]: a
+    /// chain of guards, each found only once the one before it passes.
+    const GUARD_CHAIN: Address = Address::repeat_byte(20);
+    /// What the guards of [`CONFIG_GUARD`], [`LATE_LOOP`] and [`GUARD_CHAIN`] require.
+    const CONFIG: u8 = 0x2a;
+    const GUARD_SLOTS: u8 = 8;
     /// The callees of [`CALLEE_LOOP`] follow this address; they share one bytecode reading their
     /// slots 0 and 1.
     const FIRST_CALLEE: u64 = 0x200;
@@ -18117,6 +18478,103 @@ mod read_ahead_retry_tests {
             ];
             assert_eq!(code[12], 0x5b, "revert jump destination");
             Bytes::from(code)
+        } else if address == CONFIG_GUARD {
+            // if sload(0) != CONFIG { revert } for i in 1..=ITEMS { sload(i) } stop
+            let code = vec![
+                0x60, 0x00, 0x54, 0x60, CONFIG, 0x14, 0x15, 0x60, 0x1b, 0x57, 0x60, 0x01, 0x5b,
+                0x80, 0x54, 0x50, 0x60, 0x01, 0x01, 0x80, 0x60, 0x65, 0x11, 0x60, 0x0c, 0x57, 0x00,
+                0x5b, 0x60, 0x00, 0x80, 0xfd,
+            ];
+            assert_eq!(code[12], 0x5b, "loop jump destination");
+            assert_eq!(code[27], 0x5b, "revert jump destination");
+            Bytes::from(code)
+        } else if address == LATE_LOOP {
+            // if sload(0) != CONFIG { revert } if sload(1) != CONFIG + 1 { stop }
+            // for i in 2..=ITEMS { sload(i) } stop
+            let code = vec![
+                0x60,
+                0x00,
+                0x54,
+                0x60,
+                CONFIG,
+                0x14,
+                0x15,
+                0x60,
+                0x26,
+                0x57,
+                0x60,
+                0x01,
+                0x54,
+                0x60,
+                CONFIG + 1,
+                0x14,
+                0x15,
+                0x60,
+                0x24,
+                0x57,
+                0x60,
+                0x02,
+                0x5b,
+                0x80,
+                0x54,
+                0x50,
+                0x60,
+                0x01,
+                0x01,
+                0x80,
+                0x60,
+                0x65,
+                0x11,
+                0x60,
+                0x16,
+                0x57,
+                0x5b,
+                0x00,
+                0x5b,
+                0x60,
+                0x00,
+                0x80,
+                0xfd,
+            ];
+            assert_eq!(code[22], 0x5b, "loop jump destination");
+            assert_eq!(code[36], 0x5b, "stop jump destination");
+            assert_eq!(code[38], 0x5b, "revert jump destination");
+            Bytes::from(code)
+        } else if address == GUARD_CHAIN {
+            // for i in 0..GUARD_SLOTS { if sload(i) != CONFIG { revert } } stop
+            let code = vec![
+                0x60,
+                0x00,
+                0x5b,
+                0x80,
+                0x54,
+                0x60,
+                CONFIG,
+                0x14,
+                0x15,
+                0x60,
+                0x17,
+                0x57,
+                0x60,
+                0x01,
+                0x01,
+                0x80,
+                0x60,
+                GUARD_SLOTS,
+                0x11,
+                0x60,
+                0x02,
+                0x57,
+                0x00,
+                0x5b,
+                0x60,
+                0x00,
+                0x80,
+                0xfd,
+            ];
+            assert_eq!(code[2], 0x5b, "loop jump destination");
+            assert_eq!(code[23], 0x5b, "revert jump destination");
+            Bytes::from(code)
         } else if in_range(address, FIRST_CALLEE) {
             // sload(0); sload(1); stop
             Bytes::from(vec![0x60, 0x00, 0x54, 0x50, 0x60, 0x01, 0x54, 0x50, 0x00])
@@ -18205,6 +18663,12 @@ mod read_ahead_retry_tests {
                     U256::from(3)
                 } else if address == GUARDED && key == 0 {
                     U256::one()
+                } else if ((address == CONFIG_GUARD || address == LATE_LOOP) && key == 0)
+                    || (address == GUARD_CHAIN && key < u64::from(GUARD_SLOTS))
+                {
+                    U256::from(CONFIG)
+                } else if address == LATE_LOOP && key == 1 {
+                    U256::from(CONFIG + 1)
                 } else if address == ALWAYS_INVALID {
                     U256::from(7)
                 } else if (address == HASHES_SLOT || address == CLEARS_SLOT) && key == 1 {
@@ -18236,6 +18700,9 @@ mod read_ahead_retry_tests {
                 CALLEE_LOOP,
                 SAFE_CALLBACK,
                 CLAIM_AFTER_LOOKUP,
+                CONFIG_GUARD,
+                LATE_LOOP,
+                GUARD_CHAIN,
                 Address::from_low_u64_be(FIRST_CALLEE + 1),
             ]
             .into_iter()
@@ -18305,7 +18772,7 @@ mod read_ahead_retry_tests {
         }
     }
 
-    /// A block's read-ahead state with Core 0's gas budget at the 30M floor and Wave 1's at 15M.
+    /// A block's read-ahead state with both lanes' gas budgets at the 30M floor.
     fn new_read_ahead() -> ReadAhead {
         let read_ahead = ReadAhead::new(Arc::new(CommittedOverlay::default()));
         read_ahead.set_gas(0);
@@ -18517,19 +18984,32 @@ mod read_ahead_retry_tests {
     }
 
     /// A block's read-ahead budgets SHALL stay bounded: Core 0's at three times the block's gas
-    /// limit and Wave 1's at half of it, as before, after which every reservation is refused;
-    /// below the floor, Core 0 gets 30M and Wave 1 15M.
+    /// limit and Wave 1's at one block's, after which every reservation is refused; below the
+    /// floor, each lane gets 30M. Wave 1 SHALL have as many triggers as Core 0, and half its
+    /// slots and keys.
     #[test]
-    fn read_ahead_gas_is_three_blocks_for_core0_and_half_a_block_for_wave1() {
+    fn read_ahead_gas_is_three_blocks_for_core0_and_one_block_for_wave1() {
         let read_ahead = ReadAhead::new(Arc::new(CommittedOverlay::default()));
         read_ahead.set_gas(0);
         assert_eq!(read_ahead.gas_left.load(Ordering::Relaxed), 30_000_000);
         assert_eq!(
             read_ahead.wave1_gas_left.load(Ordering::Relaxed),
-            15_000_000
+            30_000_000
+        );
+        assert_eq!(
+            read_ahead.wave1_triggers_left.load(Ordering::Relaxed),
+            MAX_READ_AHEAD_TXS
+        );
+        assert_eq!(
+            read_ahead.wave1_slots_left.load(Ordering::Relaxed),
+            MAX_READ_AHEAD_SLOTS / 2
+        );
+        assert_eq!(
+            read_ahead.wave1_keys_left.load(Ordering::Relaxed),
+            MAX_READ_AHEAD_KEYS / 2
         );
         read_ahead.set_gas(60_000_000);
-        for (is_wave1, budget) in [(false, 180_000_000), (true, 30_000_000)] {
+        for (is_wave1, budget) in [(false, 180_000_000), (true, 60_000_000)] {
             let mut reserved = 0;
             while let Some(charge) = read_ahead.take_gas(is_wave1, 10_000_000) {
                 charge.settle(10_000_000);
@@ -19115,28 +19595,28 @@ mod read_ahead_retry_tests {
     #[test]
     fn an_up_front_discovery_ends_on_a_low_yield_follow_up_round() {
         let mut failed_low_yield = 0;
-        assert!(upfront_round_continues(
+        assert!(discovery_round_continues(
             0,
             1,
             true,
             false,
             &mut failed_low_yield
         ));
-        assert!(!upfront_round_continues(
+        assert!(!discovery_round_continues(
             1,
             READ_AHEAD_MIN_ROUND_MISSES - 1,
             true,
             false,
             &mut failed_low_yield
         ));
-        assert!(upfront_round_continues(
+        assert!(discovery_round_continues(
             1,
             READ_AHEAD_MIN_ROUND_MISSES,
             true,
             false,
             &mut failed_low_yield
         ));
-        assert!(!upfront_round_continues(
+        assert!(!discovery_round_continues(
             0,
             1_000,
             false,
@@ -19147,32 +19627,489 @@ mod read_ahead_retry_tests {
     }
 
     /// A follow-up round with a low yield in which every rerun failed SHALL not end an up-front
-    /// discovery, at most [`UPFRONT_FAILED_LOW_YIELD_ROUNDS`] times; the next one SHALL.
+    /// discovery, at most [`FAILED_LOW_YIELD_ROUNDS`] times; the next one SHALL.
     #[test]
     fn an_up_front_discovery_goes_on_after_a_few_failed_low_yield_rounds() {
         let mut failed_low_yield = 0;
-        for round in 1..=UPFRONT_FAILED_LOW_YIELD_ROUNDS {
+        for round in 1..=FAILED_LOW_YIELD_ROUNDS {
             assert!(
-                upfront_round_continues(round, 1, true, true, &mut failed_low_yield),
+                discovery_round_continues(round, 1, true, true, &mut failed_low_yield),
                 "failed low-yield round {round}"
             );
         }
-        assert_eq!(failed_low_yield, UPFRONT_FAILED_LOW_YIELD_ROUNDS);
-        assert!(!upfront_round_continues(
-            UPFRONT_FAILED_LOW_YIELD_ROUNDS + 1,
+        assert_eq!(failed_low_yield, FAILED_LOW_YIELD_ROUNDS);
+        assert!(!discovery_round_continues(
+            FAILED_LOW_YIELD_ROUNDS + 1,
             1,
             true,
             true,
             &mut failed_low_yield
         ));
-        assert!(upfront_round_continues(
-            UPFRONT_FAILED_LOW_YIELD_ROUNDS + 1,
+        assert!(discovery_round_continues(
+            FAILED_LOW_YIELD_ROUNDS + 1,
             READ_AHEAD_MIN_ROUND_MISSES,
             true,
             true,
             &mut failed_low_yield
         ));
-        assert!(!upfront_round_continues(1, 1, false, true, &mut 0));
+        assert!(!discovery_round_continues(1, 1, false, true, &mut 0));
+    }
+
+    /// Reads ahead for `tx` over `cache` on Core 0's lane the way a read-ahead thread does, for at
+    /// most `max_rounds` rounds or until `stopped` holds, returning the keys its rounds found.
+    fn read_ahead_until(
+        read_ahead: &ReadAhead,
+        cache: &Arc<dyn Database>,
+        tx: &Transaction,
+        max_rounds: usize,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> usize {
+        let config = EVMConfig::new_from_chain_config(&chain_config(), &header());
+        let mut rerun = |view: Arc<DiscoveryDb>| {
+            LEVM::run_tx_in_block_with_cancel(
+                tx,
+                SENDER,
+                &header(),
+                &mut GeneralizedDatabase::new(view),
+                VMType::L1,
+                U256::zero(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut None,
+                true,
+                true,
+                &NativeCrypto,
+                config,
+                1,
+                None,
+                None,
+            )
+        };
+        read_ahead
+            .read_ahead_rounds(
+                false,
+                max_rounds,
+                tx.gas_limit(),
+                SENDER,
+                &|| cache.clone(),
+                &mut rerun,
+                cache,
+                stopped,
+            )
+            .0
+    }
+
+    /// A read-ahead whose first round finds only the guard slot a transaction checks against a
+    /// value no answer makes up SHALL go on: with the guard fetched, its second round passes it
+    /// and finds every slot the transaction reads behind it.
+    #[test]
+    fn a_read_ahead_goes_past_a_guard_its_first_round_cannot_pass() {
+        let read_ahead = new_read_ahead();
+        let cache = cache(CONFIG_GUARD);
+        let tx = call(CONFIG_GUARD, 1_000_000);
+        let found = read_ahead_until(&read_ahead, &cache, &tx, MAX_READ_AHEAD_ROUNDS, &|| false);
+        assert_eq!(found, 1 + ITEMS as usize);
+        assert_eq!(stat(&read_ahead.stats.rounds), 2);
+        assert_eq!(stat(&read_ahead.stats.slots), 1 + ITEMS);
+        let (misses, _) = round(&read_ahead, &cache, &tx);
+        assert!(
+            misses.unwrap().is_empty(),
+            "every slot behind the guard fetched"
+        );
+    }
+
+    /// A read-ahead round after the first that succeeds with fewer than four new keys SHALL end
+    /// the read-ahead, even when the transaction reads more behind them.
+    #[test]
+    fn a_read_ahead_ends_after_a_later_low_yield_round_that_succeeded() {
+        let read_ahead = new_read_ahead();
+        let cache = cache(LATE_LOOP);
+        let tx = call(LATE_LOOP, 1_000_000);
+        let found = read_ahead_until(&read_ahead, &cache, &tx, MAX_READ_AHEAD_ROUNDS, &|| false);
+        assert_eq!(found, 2, "the guard, then the slot gating the loop");
+        assert_eq!(stat(&read_ahead.stats.rounds), 2);
+        let (misses, _) = round(&read_ahead, &cache, &tx);
+        assert_eq!(
+            misses.unwrap().slots.len(),
+            ITEMS as usize - 1,
+            "the loop left"
+        );
+    }
+
+    /// Low-yield rounds in which every rerun failed SHALL not end a read-ahead, at most
+    /// [`FAILED_LOW_YIELD_ROUNDS`] of them after the first round; the next one SHALL. Within a
+    /// Core-0 read-ahead's rounds, such a transaction counts as cold.
+    #[test]
+    fn a_read_ahead_goes_on_through_failed_low_yield_rounds_up_to_the_cap() {
+        let tx = call(GUARD_CHAIN, 1_000_000);
+        let read_ahead = new_read_ahead();
+        // More rounds than a read-ahead runs, so the cap ends it, not the rounds.
+        let found = read_ahead_until(
+            &read_ahead,
+            &cache(GUARD_CHAIN),
+            &tx,
+            usize::from(GUARD_SLOTS),
+            &|| false,
+        );
+        assert_eq!(found, 1 + FAILED_LOW_YIELD_ROUNDS + 1);
+        assert_eq!(stat(&read_ahead.stats.rounds), found as u64);
+
+        let read_ahead = new_read_ahead();
+        let found = read_ahead_until(
+            &read_ahead,
+            &cache(GUARD_CHAIN),
+            &tx,
+            MAX_READ_AHEAD_ROUNDS,
+            &|| false,
+        );
+        assert_eq!(found, MAX_READ_AHEAD_ROUNDS);
+        assert!(found >= READ_AHEAD_MIN_ROUND_MISSES);
+    }
+
+    /// Keys whose fetch failed, so the cache still lacks them, SHALL not count again in a
+    /// read-ahead's later rounds: the read-ahead ends instead of rerunning the transaction for
+    /// keys it cannot warm.
+    #[test]
+    fn a_read_ahead_does_not_count_keys_it_could_not_warm_twice() {
+        let read_ahead = new_read_ahead();
+        let unreadable: Arc<dyn Database> = Arc::new(SlotReadHook(|| {
+            Err::<(), DatabaseError>(DatabaseError::Custom("unreadable".to_string()))
+        }));
+        let found = read_ahead_until(
+            &read_ahead,
+            &cache_over(unreadable, REQUIRES_LOOP, false),
+            &call(REQUIRES_LOOP, 1_000_000),
+            MAX_READ_AHEAD_ROUNDS,
+            &|| false,
+        );
+        assert_eq!(found, 2 * ITEMS as usize);
+        assert_eq!(stat(&read_ahead.stats.rounds), 1);
+    }
+
+    /// A read-ahead stopped as execution passes its transaction SHALL still report the keys it
+    /// found, so the transactions of the same sender after it are read ahead for.
+    #[test]
+    fn a_read_ahead_stopped_midway_reports_the_keys_it_found() {
+        let read_ahead = new_read_ahead();
+        let stopped = || stat(&read_ahead.stats.rounds) >= 1;
+        let found = read_ahead_until(
+            &read_ahead,
+            &cache(REQUIRES_LOOP),
+            &call(REQUIRES_LOOP, 1_000_000),
+            MAX_READ_AHEAD_ROUNDS,
+            &stopped,
+        );
+        assert_eq!(found, 2 * ITEMS as usize);
+        assert_eq!(stat(&read_ahead.stats.rounds), 1);
+    }
+
+    /// A Wave-1 warming run SHALL post for a read-ahead each heavy transaction whose result it
+    /// publishes, in a sender's whole group as for a lone transaction, and SHALL NOT post a light
+    /// one, a split-out one, one it does not publish or one it does not arm read-ahead for.
+    #[test]
+    fn wave1_read_ahead_arms_on_the_heavy_transactions_of_whole_sender_groups() {
+        assert_eq!(
+            wave1_read_ahead_trigger(true, false, HEAVY_UNIT_GAS, true, 7),
+            Some(7)
+        );
+        assert_eq!(
+            wave1_read_ahead_trigger(true, false, 3_850_000, true, 9),
+            Some(9)
+        );
+        assert_eq!(
+            wave1_read_ahead_trigger(true, false, HEAVY_UNIT_GAS - 1, true, 7),
+            None
+        );
+        assert_eq!(
+            wave1_read_ahead_trigger(true, true, 3_850_000, true, 7),
+            None
+        );
+        assert_eq!(
+            wave1_read_ahead_trigger(true, false, 3_850_000, false, 7),
+            None
+        );
+        assert_eq!(
+            wave1_read_ahead_trigger(false, false, 3_850_000, true, 7),
+            None
+        );
+    }
+
+    /// After a cold transaction, a read-ahead SHALL pick its sender's next heavy transactions in
+    /// block order, at most [`MAX_CHAIN_LOOKAHEAD`] of them within [`CHAIN_LOOKAHEAD_SCAN`]
+    /// positions, skipping light ones, other senders' and those already covered.
+    #[test]
+    fn chain_lookahead_picks_the_next_heavy_transactions_of_the_sender() {
+        let sender = SENDER;
+        let other = Address::repeat_byte(0xb1);
+        let heavy = call(PACKED_LOOP, 3_850_000);
+        let light = call(PACKED_LOOP, 21_000);
+        let mut txs: Vec<(&Transaction, Address)> = vec![(&light, other); 20];
+        txs[1] = (&heavy, sender);
+        txs[2] = (&heavy, sender);
+        txs[3] = (&heavy, other);
+        txs[4] = (&light, sender);
+        txs[5] = (&heavy, sender);
+        txs[6] = (&heavy, sender);
+        txs[9] = (&heavy, sender);
+        txs[12] = (&heavy, sender);
+        txs[13] = (&heavy, sender);
+        let picked: Vec<usize> = chain_lookahead_candidates(&txs, 2, sender, |p| p == 5).collect();
+        assert_eq!(picked, vec![6, 9, 12]);
+        assert_eq!(
+            chain_lookahead_candidates(&txs, 19, sender, |_| false).count(),
+            0
+        );
+        assert_eq!(
+            chain_lookahead_candidates(&txs, usize::MAX, sender, |_| false).count(),
+            0
+        );
+
+        let mut far: Vec<(&Transaction, Address)> = vec![(&light, other); CHAIN_LOOKAHEAD_SCAN + 3];
+        far[0] = (&heavy, sender);
+        far[CHAIN_LOOKAHEAD_SCAN] = (&heavy, sender);
+        far[CHAIN_LOOKAHEAD_SCAN + 1] = (&heavy, sender);
+        let picked: Vec<usize> = chain_lookahead_candidates(&far, 0, sender, |_| false).collect();
+        assert_eq!(
+            picked,
+            vec![CHAIN_LOOKAHEAD_SCAN],
+            "the last position in the window"
+        );
+    }
+
+    /// A read-ahead SHALL discover a cold transaction's later transactions by their own
+    /// positions, skipping those executed, being warmed or claimed by another read-ahead, so
+    /// that no two read-aheads discover the same one.
+    #[test]
+    fn a_read_ahead_chain_discovers_each_later_transaction_once() {
+        let heavy = call(PACKED_LOOP, 3_850_000);
+        let other = Address::repeat_byte(0xb1);
+        let txs: Vec<(&Transaction, Address)> = (0..10)
+            .map(|position| (&heavy, if position == 4 { other } else { SENDER }))
+            .collect();
+        let results = WarmedTxs::new(txs.len());
+        results.read_ahead.set_gas(0);
+        // Execution has run transaction 0 and the warmer is running transaction 2.
+        results.read_ahead.arm(0);
+        results.read_ahead.disarm(0);
+        let _warming = results.try_begin_in_flight(2).unwrap();
+
+        let mut discovered = Vec::new();
+        let count = results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, stop| {
+            assert!(!stop());
+            discovered.push(next);
+            true
+        });
+        assert_eq!(discovered, vec![1, 3, 5]);
+        assert_eq!(count, 3);
+        let mut again = Vec::new();
+        results.read_ahead_chain(&txs, 1, false, &|| false, &mut |next, _| {
+            again.push(next);
+            true
+        });
+        assert_eq!(again, vec![6, 7, 8], "claimed ones skipped");
+        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 6);
+
+        let mut stopped = Vec::new();
+        results.read_ahead_chain(&txs, 7, false, &|| true, &mut |next, _| {
+            stopped.push(next);
+            true
+        });
+        assert!(stopped.is_empty(), "the block ended");
+    }
+
+    /// When a lane cannot start discovery (e.g. exhausted budget), chain claims SHALL be released
+    /// and NOT counted in `chain_txs`, so the other lane can still discover those positions.
+    #[test]
+    fn a_read_ahead_chain_releases_claims_when_discovery_cannot_start() {
+        let heavy = call(PACKED_LOOP, 3_850_000);
+        let txs: Vec<(&Transaction, Address)> = (0..6).map(|_| (&heavy, SENDER)).collect();
+        let results = WarmedTxs::new(txs.len());
+
+        let count = results.read_ahead_chain(&txs, 0, true, &|| false, &mut |_, _| false);
+        assert_eq!(count, 0);
+        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 0);
+        for pos in 1..=3 {
+            assert!(!results.chain_claimed(pos), "claim released for {pos}");
+        }
+
+        // A panic during discovery must also release the claim via `ChainClaimGuard`.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            results.read_ahead_chain(&txs, 0, true, &|| false, &mut |_, _| panic!("boom"));
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            !results.chain_claimed(1),
+            "claim released on unwind during discovery"
+        );
+
+        let mut core0_discovered = Vec::new();
+        let count = results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, _| {
+            core0_discovered.push(next);
+            true
+        });
+        assert_eq!(core0_discovered, vec![1, 2, 3]);
+        assert_eq!(count, 3);
+        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 3);
+    }
+
+    /// When a read-ahead round is preempted before issuing its fetch batches, any unattempted
+    /// slot and key grants SHALL be refunded to that lane's budgets.
+    #[test]
+    fn a_preempted_fetch_refunds_unattempted_slots_and_keys() {
+        let read_ahead = new_read_ahead();
+        let cache = cache(PACKED_LOOP);
+        let slots_before = read_ahead.slots_left.load(Ordering::Relaxed);
+        let keys_before = read_ahead.keys_left.load(Ordering::Relaxed);
+
+        let mut misses = WarmMisses::default();
+        for i in 0..8u64 {
+            misses.slots.insert((PACKED_LOOP, H256::from_low_u64_be(i)));
+        }
+        misses.accounts.insert(PACKED_LOOP);
+        let (granted, all_granted) = read_ahead.grant(false, misses);
+        assert!(all_granted);
+        assert!(read_ahead.slots_left.load(Ordering::Relaxed) < slots_before);
+        assert!(read_ahead.keys_left.load(Ordering::Relaxed) < keys_before);
+
+        let unattempted = fetch_misses(&cache, granted, FetchSampling::LocalOnly, true, &|| true);
+        read_ahead.refund(false, unattempted.slots, unattempted.keys);
+        assert_eq!(read_ahead.slots_left.load(Ordering::Relaxed), slots_before);
+        assert_eq!(read_ahead.keys_left.load(Ordering::Relaxed), keys_before);
+
+        // Also verify preemption after the account batch returns code hashes refunds the
+        // unissued bytecode keys (each account charges 2 keys upfront: 1 account + 1 bytecode).
+        let stop_after_accounts = Arc::new(AtomicBool::new(false));
+        struct StopAfterAccounts {
+            inner: Arc<dyn Database>,
+            stop: Arc<AtomicBool>,
+        }
+        impl Database for StopAfterAccounts {
+            fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+                self.inner.get_account_state(address)
+            }
+            fn get_storage_value(
+                &self,
+                address: Address,
+                key: H256,
+            ) -> Result<U256, DatabaseError> {
+                self.inner.get_storage_value(address, key)
+            }
+            fn get_block_hash(&self, number: u64) -> Result<H256, DatabaseError> {
+                self.inner.get_block_hash(number)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                self.inner.get_chain_config()
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                self.inner.get_account_code(code_hash)
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                self.inner.get_code_metadata(code_hash)
+            }
+            fn prefetch_accounts_batched(
+                &self,
+                addresses: &[Address],
+                measure_io: bool,
+            ) -> Result<
+                (
+                    Vec<H256>,
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+                ),
+                DatabaseError,
+            > {
+                let res = self
+                    .inner
+                    .prefetch_accounts_batched(addresses, measure_io)?;
+                self.stop.store(true, Ordering::Release);
+                Ok((vec![H256::repeat_byte(0xab); addresses.len()], res.1))
+            }
+        }
+        let mut acct_misses = WarmMisses::default();
+        acct_misses.accounts.insert(PACKED_LOOP);
+        acct_misses.accounts.insert(REQUIRES_LOOP);
+        let (granted, all_granted) = read_ahead.grant(false, acct_misses);
+        assert!(all_granted);
+        assert_eq!(
+            read_ahead.keys_left.load(Ordering::Relaxed),
+            keys_before - 4
+        );
+        let wrapper: Arc<dyn Database> = Arc::new(StopAfterAccounts {
+            inner: cache,
+            stop: stop_after_accounts.clone(),
+        });
+        let unattempted = fetch_misses(&wrapper, granted, FetchSampling::LocalOnly, true, &|| {
+            stop_after_accounts.load(Ordering::Acquire)
+        });
+        assert_eq!(unattempted.accounts, 0);
+        assert_eq!(unattempted.keys, 2, "unissued bytecode grants refunded");
+        read_ahead.refund(false, unattempted.slots, unattempted.keys);
+        assert_eq!(
+            read_ahead.keys_left.load(Ordering::Relaxed),
+            keys_before - 2,
+            "only the two issued account reads remain charged"
+        );
+    }
+
+    /// A read-ahead discovering a cold transaction's later transactions SHALL leave them as soon
+    /// as execution posts a transaction to read ahead for: the discovery in progress is told to
+    /// stop and no further one starts. On Wave 1's lane, a Wave-1 post SHALL preempt it too; on
+    /// Core 0's it SHALL NOT. Execution reaching the transaction being discovered SHALL stop that
+    /// discovery only.
+    #[test]
+    fn a_read_ahead_chain_yields_to_a_new_post_at_once() {
+        let heavy = call(PACKED_LOOP, 3_850_000);
+        let txs: Vec<(&Transaction, Address)> = (0..8).map(|_| (&heavy, SENDER)).collect();
+
+        let results = WarmedTxs::new(txs.len());
+        let read_ahead = &results.read_ahead;
+        let mut discovered = Vec::new();
+        results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, stop| {
+            discovered.push(next);
+            assert!(!stop());
+            read_ahead.arm(7);
+            for _ in 0..READ_AHEAD_AFTER_COLD_READS {
+                read_ahead.count_store_read(true, true, true);
+            }
+            assert!(stop(), "execution posted transaction 7");
+            true
+        });
+        assert_eq!(discovered, vec![1]);
+        assert!(results.chain_claimed(1));
+        assert!(!results.chain_claimed(2), "left for a later read-ahead");
+
+        let results = WarmedTxs::new(txs.len());
+        let read_ahead = &results.read_ahead;
+        let mut discovered = Vec::new();
+        results.read_ahead_chain(&txs, 0, true, &|| false, &mut |next, stop| {
+            discovered.push(next);
+            read_ahead.post_wave1(6);
+            assert!(stop(), "Wave 1 posted transaction 6");
+            true
+        });
+        assert_eq!(discovered, vec![1]);
+
+        let results = WarmedTxs::new(txs.len());
+        results.read_ahead.post_wave1(6);
+        let mut discovered = Vec::new();
+        results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, stop| {
+            assert!(!stop());
+            discovered.push(next);
+            true
+        });
+        assert_eq!(discovered, vec![1, 2, 3]);
+
+        let results = WarmedTxs::new(txs.len());
+        let read_ahead = &results.read_ahead;
+        let mut stops = Vec::new();
+        results.read_ahead_chain(&txs, 0, false, &|| false, &mut |next, stop| {
+            if next == 1 {
+                read_ahead.arm(1);
+            }
+            stops.push((next, stop()));
+            true
+        });
+        assert_eq!(stops, vec![(1, true), (2, false), (3, false)]);
     }
 
     /// Runs `tx` once over a discovery view answering missing slots with 1 and missing accounts
@@ -19793,11 +20730,17 @@ mod read_ahead_retry_tests {
 
     /// `call(to, gas_limit)` signed with the private key whose bytes are all `key`.
     fn signed_call(key: u8, to: Address, gas_limit: u64) -> Transaction {
+        signed_call_with_nonce(key, to, gas_limit, 0)
+    }
+
+    /// [`signed_call`] with `nonce`.
+    fn signed_call_with_nonce(key: u8, to: Address, gas_limit: u64, nonce: u64) -> Transaction {
         use ethrex_rlp::encode::PayloadRLPEncode;
         use k256::ecdsa::SigningKey;
         let Transaction::EIP1559Transaction(tx) = call(to, gas_limit) else {
             unreachable!("call builds an EIP-1559 transaction")
         };
+        let tx = EIP1559Transaction { nonce, ..tx };
         let mut payload = vec![0x02u8];
         tx.encode_payload(&mut payload);
         let signing_key = SigningKey::from_bytes(&[key; 32].into()).unwrap();
@@ -19956,6 +20899,256 @@ mod read_ahead_retry_tests {
         assert!(entered.rounds_before >= 1, "discovered up front first");
         assert!(!entered.still_running);
         assert!(!entered.left_a_result, "stopped once execution entered");
+    }
+
+    /// [`Store`] whose storage reads, on a thread whose reads a block's read-ahead watches, wait
+    /// on the disk, counted by contract and by whether the thread was watched. The watched
+    /// warming run of [`REQUIRES_LOOP`] is held at its first read after it posted for a
+    /// read-ahead, until that read-ahead has discovered the transactions after it; the
+    /// read-ahead's own reads of [`REQUIRES_LOOP`] wait for that hold, so they cannot answer the
+    /// run's reads first.
+    struct HeldColdSlots {
+        read_ahead: Arc<ReadAhead>,
+        reads: Mutex<FxHashMap<(Address, bool), usize>>,
+        held: AtomicBool,
+        wait_for_chain: bool,
+    }
+
+    impl HeldColdSlots {
+        fn reads(&self, contract: Address, watched: bool) -> usize {
+            self.reads
+                .lock()
+                .unwrap()
+                .get(&(contract, watched))
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl Database for HeldColdSlots {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            Store.get_account_state(address)
+        }
+        fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+            let watched = EXECUTION_READ_AHEAD.with_borrow(Option::is_some);
+            let reads = {
+                let mut reads = self.reads.lock().unwrap();
+                let count = reads.entry((address, watched)).or_default();
+                *count += 1;
+                *count
+            };
+            let wait_until = |done: &dyn Fn() -> bool| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !done() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            if !watched {
+                if address == REQUIRES_LOOP {
+                    wait_until(&|| self.held.load(Ordering::Acquire));
+                }
+                return Store.get_storage_value(address, key);
+            }
+            timed_store_read(|| {
+                std::thread::sleep(std::time::Duration::from_micros(100));
+                if address == REQUIRES_LOOP && reads == READ_AHEAD_AFTER_COLD_READS as usize + 1 {
+                    self.held.store(true, Ordering::Release);
+                    if self.wait_for_chain {
+                        wait_until(&|| stat(&self.read_ahead.stats.chain_txs) > 0);
+                    } else {
+                        wait_until(&|| stat(&self.read_ahead.stats.rounds) > 0);
+                    }
+                }
+                Store.get_storage_value(address, key)
+            })
+        }
+        fn get_block_hash(&self, number: u64) -> Result<H256, DatabaseError> {
+            Store.get_block_hash(number)
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Store.get_chain_config()
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            Store.get_account_code(code_hash)
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Store.get_code_metadata(code_hash)
+        }
+    }
+
+    /// On a warm store, a sender's whole group of heavy transactions SHALL post its first one
+    /// for a read-ahead once its warming run waits on the disk, and that read-ahead SHALL then
+    /// discover the group's next transactions, each by its own keys: their warming runs find
+    /// every slot they read in the cache.
+    #[test]
+    fn a_sender_group_posts_for_a_read_ahead_that_discovers_its_later_transactions() {
+        let chain = [REQUIRES_LOOP, EARLY_RETURN, CLAIM_ONCE, PACKED_LOOP];
+        let mut block_transactions: Vec<Transaction> = (1..=40)
+            .map(|key| signed_call(key, Address::repeat_byte(0x77), 21_000))
+            .collect();
+        for (nonce, contract) in (0u64..).zip(chain) {
+            block_transactions[TAIL + nonce as usize] =
+                signed_call_with_nonce(0xa0, contract, 1_000_000, nonce);
+        }
+        let last = TAIL + chain.len() - 1;
+        let block = Block::new(
+            header(),
+            ethrex_common::types::BlockBody {
+                transactions: block_transactions,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        );
+        let results = WarmedTxs::new(block.body.transactions.len());
+        let store = Arc::new(HeldColdSlots {
+            read_ahead: results.read_ahead.clone(),
+            reads: Mutex::default(),
+            held: AtomicBool::new(false),
+            wait_for_chain: true,
+        });
+        let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        on_a_warm_store(|| {
+            std::thread::scope(|scope| {
+                let warming = scope.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            cache.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&results),
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !(results.has_warmed(last) && !results.is_in_flight(last))
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                let warmed_in_time = results.has_warmed(last) && !results.is_in_flight(last);
+                // Execution is not running: end the block so the warmer returns before asserting.
+                results.finish();
+                warming.join().unwrap().unwrap();
+                assert!(
+                    warmed_in_time,
+                    "group's last transaction warmed and captured before deadline"
+                );
+            })
+        });
+        let stats = &results.read_ahead.stats;
+        assert!(
+            stat(&stats.wave1_posted) >= 1,
+            "the group's first transaction posted"
+        );
+        assert_eq!(stat(&stats.chain_txs), 3);
+        assert!(
+            results.take_now(last).is_some(),
+            "last transaction captured"
+        );
+        for (contract, slots) in [
+            (EARLY_RETURN, ITEMS + 1),
+            (CLAIM_ONCE, ITEMS),
+            (PACKED_LOOP, LOOP_SLOTS),
+        ] {
+            assert!(
+                store.reads(contract, false) >= slots as usize,
+                "{contract:?} fetched by the read-ahead"
+            );
+            assert_eq!(
+                store.reads(contract, true),
+                0,
+                "{contract:?} found in the cache by its warming run"
+            );
+        }
+    }
+
+    /// On a warm store, a head-slice sender group whose first transaction is warm SHALL still
+    /// post its cold later heavy transaction for a Wave-1 read-ahead through the head warming path
+    /// and capture its warmed result.
+    #[test]
+    fn a_head_sender_group_warm_first_posts_for_a_cold_later_transaction() {
+        let mut block_transactions: Vec<Transaction> = (1..=40)
+            .map(|key| signed_call(key, Address::repeat_byte(0x77), 21_000))
+            .collect();
+        // Positions 1 and 2 sit in the head slice (`< HEAD_PRE_RECOVER_TXS = 32`): tx 1 is a warm
+        // transfer that never triggers read-ahead, while tx 2 is cold and heavy.
+        block_transactions[1] = signed_call_with_nonce(0xa0, Address::repeat_byte(0x77), 21_000, 0);
+        block_transactions[2] = signed_call_with_nonce(0xa0, REQUIRES_LOOP, 1_000_000, 1);
+        let block = Block::new(
+            header(),
+            ethrex_common::types::BlockBody {
+                transactions: block_transactions,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        );
+        let results = WarmedTxs::new(block.body.transactions.len());
+        let store = Arc::new(HeldColdSlots {
+            read_ahead: results.read_ahead.clone(),
+            reads: Mutex::default(),
+            held: AtomicBool::new(false),
+            wait_for_chain: false,
+        });
+        let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        on_a_warm_store(|| {
+            std::thread::scope(|scope| {
+                let warming = scope.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            cache.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&results),
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !(results.has_warmed(2) && !results.is_in_flight(2))
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                let warmed_in_time = results.has_warmed(2) && !results.is_in_flight(2);
+                results.finish();
+                warming.join().unwrap().unwrap();
+                assert!(
+                    warmed_in_time,
+                    "head group's cold second transaction warmed and captured before deadline"
+                );
+            })
+        });
+        let stats = &results.read_ahead.stats;
+        assert!(
+            stat(&stats.wave1_posted) >= 1,
+            "cold second transaction in head group posted independently"
+        );
+        assert!(
+            stat(&stats.rounds) >= 1,
+            "Wave-1 read-ahead ran for the cold second transaction"
+        );
+        assert!(results.take_now(2).is_some(), "second transaction captured");
     }
 
     /// Where [`warm_a_tail_transaction`] puts its transaction: past the head, in the tail a
