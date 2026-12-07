@@ -895,6 +895,7 @@ pub async fn init_l1(
     SharedLocalNode,
     Store,
     Arc<Blockchain>,
+    P2PContext,
 )> {
     let network = get_network(&opts);
     let datadir = crate::cli::compute_effective_datadir(&opts.datadir, &network, opts.dev);
@@ -1064,7 +1065,7 @@ pub async fn init_l1(
             peer_handler.clone(),
             tracker.clone(),
             blockchain.clone(),
-            p2p_context,
+            p2p_context.clone(),
             shared_local_node.clone(),
         )
         .await;
@@ -1080,6 +1081,7 @@ pub async fn init_l1(
         shared_local_node,
         store,
         blockchain,
+        p2p_context,
     ))
 }
 
