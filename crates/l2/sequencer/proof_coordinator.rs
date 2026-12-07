@@ -14,7 +14,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorStart as _, Context, Handler, spawn_listener},
+    tasks::{ActorStart as _, Context, spawn_listener},
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -107,7 +107,7 @@ impl ProofCoordinator {
         let port = cfg.proof_coordinator.listen_port;
         let state = Self::new(&cfg, rollup_store, needed_proof_types)?;
         let listener = TcpListener::bind(format!("{listen_ip}:{port}")).await?;
-        let actor_ref = state.start();
+        let actor_ref = state.start().await?;
 
         info!("Starting TCP server at {listen_ip}:{port}.");
         let accept_stream = stream::unfold(listener, |listener| async move {
@@ -382,7 +382,7 @@ impl ConnectionHandler {
         addr: SocketAddr,
     ) -> Result<(), ConnectionHandlerError> {
         let connection_handler = Self::new(proof_coordinator);
-        let actor_ref = connection_handler.start();
+        let actor_ref = connection_handler.spawn();
         actor_ref
             .send(connection_handler_protocol::Connection { stream, addr })
             .map_err(ConnectionHandlerError::InternalError)
