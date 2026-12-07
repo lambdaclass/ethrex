@@ -3315,16 +3315,27 @@ mod tests {
     }
 
     /// A block for `version` holding `tx_count` transfers, built (not stored) on a
-    /// [`Version::store`], with its access list and the execution requests the engine API
+    /// [`GenesisFork::store`] for its genesis, with its access list and the execution requests the engine API
     /// carries.
     async fn version_block(
         version: Version,
         tx_count: u64,
     ) -> (Block, Option<BlockAccessList>, Vec<EncodedRequests>) {
+        fork_block(version.genesis(), tx_count, H256::zero()).await
+    }
+
+    /// A block holding `tx_count` transfers and committing to `beacon_root`, built (not
+    /// stored) on a [`GenesisFork::store`] for `fork`, with its access list and the
+    /// execution requests the engine API carries.
+    async fn fork_block(
+        fork: GenesisFork,
+        tx_count: u64,
+        beacon_root: H256,
+    ) -> (Block, Option<BlockAccessList>, Vec<EncodedRequests>) {
         use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
         use ethrex_common::types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER};
 
-        let store = version.store().await;
+        let store = fork.store().await;
         let blockchain = Blockchain::for_test_harness(store.clone());
         let chain_id = store.get_chain_config().chain_id;
         for tx in signed_transfers(tx_count, chain_id) {
@@ -3337,8 +3348,8 @@ mod tests {
             fee_recipient: Default::default(),
             random: H256::zero(),
             withdrawals: Some(Vec::new()),
-            beacon_root: Some(H256::zero()),
-            slot_number: matches!(version, Version::V5).then_some(1),
+            beacon_root: Some(beacon_root),
+            slot_number: matches!(fork, GenesisFork::Amsterdam).then_some(1),
             version: 5,
             elasticity_multiplier: ELASTICITY_MULTIPLIER,
             gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
@@ -3599,19 +3610,14 @@ mod tests {
             }
         }
 
-        /// A funded store whose genesis is in this version's fork: Cancun, Prague, or
-        /// Amsterdam.
-        async fn store(self) -> Store {
-            funded_store(|config| match self {
-                Version::V3 => {
-                    config.prague_time = None;
-                    config.osaka_time = None;
-                    config.amsterdam_time = None;
-                }
-                Version::V4 => config.amsterdam_time = None,
-                Version::V5 => {}
-            })
-            .await
+        /// The fork of the genesis a store for this version starts in: one this version
+        /// serves. V4 serves Prague and Osaka; its default store is Osaka.
+        fn genesis(self) -> GenesisFork {
+            match self {
+                Version::V3 => GenesisFork::Cancun,
+                Version::V4 => GenesisFork::Osaka,
+                Version::V5 => GenesisFork::Amsterdam,
+            }
         }
 
         /// The request parameters for `payload`.
@@ -3625,6 +3631,34 @@ mod tests {
                 params.push(serde_json::json!(requests));
             }
             params
+        }
+    }
+
+    /// The fork a test store's genesis, and the block built on it, is in.
+    #[derive(Clone, Copy, Debug)]
+    enum GenesisFork {
+        Cancun,
+        Prague,
+        Osaka,
+        Amsterdam,
+    }
+
+    impl GenesisFork {
+        /// A funded store on the `l1-bal.json` genesis with every fork after this one
+        /// never activated.
+        async fn store(self) -> Store {
+            funded_store(|config| {
+                if matches!(self, GenesisFork::Cancun) {
+                    config.prague_time = None;
+                }
+                if matches!(self, GenesisFork::Cancun | GenesisFork::Prague) {
+                    config.osaka_time = None;
+                }
+                if !matches!(self, GenesisFork::Amsterdam) {
+                    config.amsterdam_time = None;
+                }
+            })
+            .await
         }
     }
 
@@ -3658,48 +3692,65 @@ mod tests {
         Value::Array(serde_json::from_str::<InOrder>(&text).unwrap().0)
     }
 
-    /// The Auth-RPC response to `body` on a fresh store for `store`, given the request
-    /// body's budget permit (which a single newPayload request needs to take the fast path),
-    /// and the hashes of the bad blocks it recorded.
-    async fn auth_value(store: Version, body: String, permit: bool) -> (Value, Vec<H256>) {
+    /// How Auth-RPC answered a request in [`auth_value`].
+    struct AuthAnswer {
+        response: Value,
+        /// The hashes of the bad blocks it recorded.
+        bad_blocks: Vec<H256>,
+        /// Whether it took the body's budget permit out of the slot it came in, which only
+        /// the `engine_newPayload` fast path does. The test keeps a handle on the slot, so
+        /// the budget is free again after the request exactly when the permit was taken.
+        took_permit: bool,
+    }
+
+    /// The Auth-RPC answer to `body` on a fresh store for `store`, given the request
+    /// body's budget permit (which a single newPayload request needs to take the fast path).
+    async fn auth_value(store: GenesisFork, body: String, permit: bool) -> AuthAnswer {
         let ctx = default_context_with_storage(store.store().await).await;
-        let permit = permit.then(|| {
-            let budget = Arc::new(tokio::sync::Semaphore::new(1));
-            crate::rpc::BodyBudgetPermit::holding(budget.try_acquire_owned().unwrap())
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = permit.then(|| {
+            crate::rpc::BodyBudgetPermit::holding(budget.clone().try_acquire_owned().unwrap())
         });
+        let kept_slot = slot.clone();
         let response = crate::rpc::handle_authrpc_request(
             axum::extract::State(RpcApiContext::clone(&ctx)),
             body,
-            permit,
+            slot,
         )
         .await
         .unwrap();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
+        let took_permit = permit && budget.available_permits() == 1;
+        drop(kept_slot);
         let bad_blocks = ctx.storage.get_bad_blocks().await.unwrap();
-        (
-            serde_json::from_slice(&bytes).unwrap(),
-            bad_blocks.iter().map(Block::hash).collect(),
-        )
+        AuthAnswer {
+            response: serde_json::from_slice(&bytes).unwrap(),
+            bad_blocks: bad_blocks.iter().map(Block::hash).collect(),
+            took_permit,
+        }
     }
 
     /// The answer to `params` sent as a single request, which Auth-RPC serves from the
     /// fast path, after checking that the same request in a batch of one, which it serves
     /// from the standard handler, gets the same answer.
     async fn fast_slow_parity(version: Version, case: &str, params: Vec<Value>) -> Value {
-        fast_slow_parity_on(version, version, case, params).await
+        fast_slow_parity_on(version, version.genesis(), case, params)
+            .await
+            .0
     }
 
     /// [`fast_slow_parity`] for `method`'s `engine_newPayload` version sent to a store
-    /// whose genesis is in `store`'s fork, which need not be the method's own. Both paths
-    /// must also record the same bad blocks.
+    /// whose genesis is in `store`, which need not be a fork the method serves. Both paths
+    /// must record the same bad blocks, which are returned with the answer, and the single
+    /// request must have been served by the fast path and the batch by the standard handler.
     async fn fast_slow_parity_on(
         method: Version,
-        store: Version,
+        store: GenesisFork,
         case: &str,
         params: Vec<Value>,
-    ) -> Value {
+    ) -> (Value, Vec<H256>) {
         let single = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 7,
@@ -3708,18 +3759,26 @@ mod tests {
         })
         .to_string();
         let batch = format!("[{single}]");
-        let (fast, fast_bad_blocks) = auth_value(store, single, true).await;
-        let (slow, slow_bad_blocks) = auth_value(store, batch, true).await;
+        let fast = auth_value(store, single, true).await;
+        let slow = auth_value(store, batch, true).await;
+        assert!(
+            fast.took_permit,
+            "{method:?} on a {store:?} store, {case}: the single request missed the fast path"
+        );
+        assert!(
+            !slow.took_permit,
+            "{method:?} on a {store:?} store, {case}: the batch took the fast path"
+        );
         assert_eq!(
-            slow,
-            Value::Array(vec![fast.clone()]),
+            slow.response,
+            Value::Array(vec![fast.response.clone()]),
             "{method:?} on a {store:?} store, {case}: the fast path and the standard handler disagree"
         );
         assert_eq!(
-            fast_bad_blocks, slow_bad_blocks,
+            fast.bad_blocks, slow.bad_blocks,
             "{method:?} on a {store:?} store, {case}: the paths record different bad blocks"
         );
-        fast
+        (fast.response, fast.bad_blocks)
     }
 
     /// For `engine_newPayloadV3`, `V4` and `V5`, the fast path a single Auth-RPC request
@@ -3815,19 +3874,43 @@ mod tests {
             .to_owned()
     }
 
-    /// For `engine_newPayloadV3` and `V4`, the fast path and the standard handler also
-    /// agree on the parameters after the payload and on the fork: expected blob versioned
-    /// hashes that are malformed, not a list, `null`, or a list other than the one the
-    /// payload's blob transaction carries (missing, reordered, extra); a parent beacon
-    /// block root that is malformed, `null`, or a well-formed root the block was not built
-    /// with; for V4, execution requests that are `null`, `"0x"`, empty or out of order; and
-    /// payloads sent to the wrong method for their fork (V3 for Prague and Amsterdam, V4
-    /// for Cancun and Amsterdam).
-    #[tokio::test]
-    async fn new_payload_v3_v4_fast_path_and_standard_handler_agree_on_hashes_roots_and_forks() {
-        use ethrex_common::types::{EIP4844Transaction, Transaction};
+    /// `response` is VALID with `block` as the latest valid hash: the block passed every
+    /// check and executed. Unlike [`assert_executed`] this does not allow an execution
+    /// failure, which only an Amsterdam block in a build without `rayon` has.
+    fn assert_valid(response: &Value, block: &Block) {
+        assert_eq!(response["result"]["status"], "VALID", "{response}");
+        assert_eq!(
+            response["result"]["latestValidHash"],
+            serde_json::json!(block.hash()),
+            "{response}"
+        );
+    }
 
-        const BLOB_HASH_MISMATCH: &str = "Invalid blob_versioned_hashes";
+    /// `block` with its state root replaced, rehashed so that it passes the block hash
+    /// check and is only found invalid by executing it.
+    fn with_wrong_state_root(block: &Block) -> Block {
+        let mut header = block.header.clone();
+        header.state_root = H256::repeat_byte(0x5e);
+        header.hash = Default::default();
+        Block::new(header, block.body.clone())
+    }
+
+    const BLOB_HASH_MISMATCH: &str = "Invalid blob_versioned_hashes";
+    const BLOCK_HASH_MISMATCH: &str = "Invalid block hash";
+    const UNSUPPORTED_FORK: i64 = -38005;
+
+    /// For `engine_newPayloadV3` and `V4`, the fast path and the standard handler also
+    /// agree on the parameters after the payload, on blocks found invalid only by
+    /// executing them, and on the fork: expected blob versioned hashes that are malformed,
+    /// not a list, `null`, or a list other than the one the payload's blob transaction
+    /// carries (missing, reordered, extra); a parent beacon block root that is malformed,
+    /// `null`, another well-formed root than the block's, or a nonzero root the block
+    /// does commit to; for V4, execution requests that are `null`, `"0x"`, empty, out of
+    /// order, or well formed but not the block's; a block large enough for the header
+    /// lookup; and a block with a wrong state root, which both paths record as bad.
+    #[tokio::test]
+    async fn new_payload_v3_v4_fast_path_and_standard_handler_agree_on_hashes_and_roots() {
+        use ethrex_common::types::{EIP4844Transaction, Transaction};
 
         for version in [Version::V3, Version::V4] {
             let (block, _, requests) = version_block(version, 2).await;
@@ -3848,7 +3931,7 @@ mod tests {
                 params(no_hashes.clone(), zero_root.clone()),
             )
             .await;
-            assert_executed(&response, &block);
+            assert_valid(&response, &block);
 
             // Expected blob versioned hashes the parser rejects.
             for (case, hashes) in [
@@ -3887,8 +3970,8 @@ mod tests {
             assert_eq!(invalid_reason(&response), BLOB_HASH_MISMATCH, "{version:?}");
 
             // A blob transaction carrying hashes `a` and `b`, appended to the payload. The
-            // block hash no longer matches, so a request whose hashes pass the check still
-            // ends INVALID, but for the block hash rather than the blob hashes.
+            // block hash no longer matches, so a request whose hashes pass the blob check
+            // is then rejected by the block hash check.
             let (a, b) = (H256::repeat_byte(0xa1), H256::repeat_byte(0xb2));
             let blob_tx = Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: 1,
@@ -3906,8 +3989,10 @@ mod tests {
             };
             let response =
                 fast_slow_parity(version, "blob hashes match", blob_params(vec![a, b])).await;
-            let reason = invalid_reason(&response);
-            assert_ne!(reason, BLOB_HASH_MISMATCH, "{version:?}: {response}");
+            assert!(
+                invalid_reason(&response).starts_with(BLOCK_HASH_MISMATCH),
+                "{version:?}: {response}"
+            );
             for (case, hashes) in [
                 ("blob hashes reordered", vec![b, a]),
                 ("blob hash missing", vec![a]),
@@ -3940,15 +4025,59 @@ mod tests {
             }
 
             // A well-formed root other than the one the block was built with: the header
-            // the node rebuilds hashes differently, so the block hash check fails.
+            // the node rebuilds hashes differently.
             let response = fast_slow_parity(
                 version,
                 "a different root",
                 params(no_hashes.clone(), serde_json::json!(H256::repeat_byte(1))),
             )
             .await;
+            assert!(
+                invalid_reason(&response).starts_with(BLOCK_HASH_MISMATCH),
+                "{version:?}: {response}"
+            );
+
+            // A nonzero root the block was built with, which its execution stores through
+            // the beacon roots contract.
+            let root = H256::repeat_byte(0xbe);
+            let (rooted, _, rooted_requests) = fork_block(version.genesis(), 2, root).await;
+            let rooted_object =
+                serde_json::json!(ExecutionPayload::from_block(rooted.clone(), None));
+            let mut rooted_params = version.params(rooted_object, &rooted_requests);
+            rooted_params[2] = serde_json::json!(root);
+            let response = fast_slow_parity(version, "a nonzero root", rooted_params).await;
+            assert_valid(&response, &rooted);
+
+            // A block large enough for the fast path to look its header up concurrently.
+            let pooled_count = MIN_TRANSACTIONS_FOR_PAYLOAD_POOL as u64 + 8;
+            let (pooled, _, pooled_requests) =
+                fork_block(version.genesis(), pooled_count, H256::zero()).await;
+            let pooled_object =
+                serde_json::json!(ExecutionPayload::from_block(pooled.clone(), None));
+            let response = fast_slow_parity(
+                version,
+                "a block with a header lookup",
+                version.params(pooled_object, &pooled_requests),
+            )
+            .await;
+            assert_valid(&response, &pooled);
+
+            // A block found invalid only by executing it, which both paths record as bad.
+            let bad = with_wrong_state_root(&block);
+            let bad_object = serde_json::json!(ExecutionPayload::from_block(bad.clone(), None));
+            let (response, bad_blocks) = fast_slow_parity_on(
+                version,
+                version.genesis(),
+                "a wrong state root",
+                version.params(bad_object, &requests),
+            )
+            .await;
             let reason = invalid_reason(&response);
-            assert_ne!(reason, BLOB_HASH_MISMATCH, "{version:?}: {response}");
+            assert!(
+                !reason.starts_with(BLOCK_HASH_MISMATCH),
+                "{version:?}: {response}"
+            );
+            assert_eq!(bad_blocks, vec![bad.hash()], "{version:?}: {response}");
 
             // Execution requests, for V4.
             if matches!(version, Version::V4) {
@@ -3972,43 +4101,98 @@ mod tests {
                     let response = fast_slow_parity(version, case, params).await;
                     assert_eq!(response["error"]["code"], -32602, "V4 {case}: {response}");
                 }
+
+                // Well-formed, ordered requests the block does not commit to: both paths
+                // accept and hash them, and the rebuilt header no longer matches.
+                let mut params = version.params(object.clone(), &requests);
+                params[3] = serde_json::json!(["0x00aa", "0x01bb", "0x02cc"]);
+                let response = fast_slow_parity(version, "requests not the block's", params).await;
+                assert!(
+                    invalid_reason(&response).starts_with(BLOCK_HASH_MISMATCH),
+                    "V4: {response}"
+                );
             }
         }
+    }
 
-        // Payloads sent to a method of another fork. A V5 payload keeps its block access
-        // list and slot number, which V3 and V4 do not take, so it is also sent without them.
-        const UNSUPPORTED_FORK: i64 = -38005;
+    /// `engine_newPayloadV3` and `V4` payloads sent to a store in a fork the method does
+    /// not serve get the same answer from both paths: -38005 for V3 on Prague, Osaka and
+    /// Amsterdam and for V4 on Cancun and Amsterdam, and VALID for V4 on Prague. A V5
+    /// payload keeps its block access list, which V4 rejects first with -32602, so it is
+    /// also sent without its V5 fields.
+    #[tokio::test]
+    async fn new_payload_v3_v4_fast_path_and_standard_handler_agree_on_forks() {
+        let (prague, _, prague_requests) = fork_block(GenesisFork::Prague, 2, H256::zero()).await;
+        let object = serde_json::json!(ExecutionPayload::from_block(prague.clone(), None));
+        let (response, _) = fast_slow_parity_on(
+            Version::V4,
+            GenesisFork::Prague,
+            "a Prague payload",
+            Version::V4.params(object, &prague_requests),
+        )
+        .await;
+        assert_valid(&response, &prague);
+
         for (method, fork) in [
-            (Version::V3, Version::V4),
-            (Version::V3, Version::V5),
-            (Version::V4, Version::V3),
-            (Version::V4, Version::V5),
+            (Version::V3, GenesisFork::Prague),
+            (Version::V3, GenesisFork::Osaka),
+            (Version::V3, GenesisFork::Amsterdam),
+            (Version::V4, GenesisFork::Cancun),
+            (Version::V4, GenesisFork::Amsterdam),
         ] {
-            let (block, bal, requests) = version_block(fork, 2).await;
+            let (block, bal, requests) = fork_block(fork, 2, H256::zero()).await;
             let object = serde_json::json!(ExecutionPayload::from_block(block, bal));
+            let amsterdam = matches!(fork, GenesisFork::Amsterdam);
+
             let case = format!("a {fork:?} payload");
-            let response = fast_slow_parity_on(
+            let (response, _) = fast_slow_parity_on(
                 method,
                 fork,
                 &case,
                 method.params(object.clone(), &requests),
             )
             .await;
-            assert!(
-                response["error"]["code"].is_i64(),
+            let expected = if amsterdam && matches!(method, Version::V4) {
+                -32602
+            } else {
+                UNSUPPORTED_FORK
+            };
+            assert_eq!(
+                response["error"]["code"], expected,
                 "{method:?} {case}: {response}"
             );
 
-            let mut stripped = object.clone();
-            stripped.as_object_mut().unwrap().remove("blockAccessList");
-            stripped.as_object_mut().unwrap().remove("slotNumber");
-            let case = format!("a {fork:?} payload without V5 fields");
-            let response =
-                fast_slow_parity_on(method, fork, &case, method.params(stripped, &requests)).await;
-            assert_eq!(
-                response["error"]["code"], UNSUPPORTED_FORK,
-                "{method:?} {case}: {response}"
-            );
+            if amsterdam {
+                let mut stripped = object.clone();
+                stripped.as_object_mut().unwrap().remove("blockAccessList");
+                stripped.as_object_mut().unwrap().remove("slotNumber");
+                let case = format!("a {fork:?} payload without V5 fields");
+                let (response, _) =
+                    fast_slow_parity_on(method, fork, &case, method.params(stripped, &requests))
+                        .await;
+                assert_eq!(
+                    response["error"]["code"], UNSUPPORTED_FORK,
+                    "{method:?} {case}: {response}"
+                );
+            }
+        }
+    }
+
+    /// A request with two invalid parameters gets a different -32602 message from each
+    /// path: the standard handler decodes the payload's transactions when it parses the
+    /// payload, so it names `payload`, while the fast path parses the later parameters
+    /// before it decodes the transactions, so it names the first bad one of those. The
+    /// error code is the same; the message is not.
+    #[tokio::test]
+    #[ignore = "known disagreement: the fast path reports a later bad parameter before a non-hex transaction"]
+    async fn new_payload_v3_v4_paths_agree_on_which_bad_param_they_report() {
+        for version in [Version::V3, Version::V4] {
+            let (block, _, requests) = version_block(version, 2).await;
+            let mut object = serde_json::json!(ExecutionPayload::from_block(block, None));
+            object["transactions"][0] = "0xzz".into();
+            let mut params = version.params(object, &requests);
+            params[1] = Value::Null;
+            fast_slow_parity(version, "non-hex transaction and null hashes", params).await;
         }
     }
 }
