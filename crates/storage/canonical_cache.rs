@@ -35,9 +35,13 @@ const NUMBER_NONE: u64 = u64::MAX - 1;
 pub(crate) struct CanonicalChainCache {
     /// `(number, hash)` for the heights kept, a height in slot `number % CANONICAL_HASH_SLOTS`.
     hashes: Box<[RwLock<(BlockNumber, BlockHash)>]>,
-    /// Advanced once after each write to the canonical table commits, before the write's
-    /// entries are put in `hashes`.
+    /// Advanced twice per write (`2k -> 2k+1` before mutating slots, `2k+1 -> 2k+2` after all
+    /// slot updates complete), forming a seqlock so readers never observe a new even epoch
+    /// together with pre-update slot entries.
     epoch: AtomicU64,
+    /// Serializes `committed` / `invalidate` seqlock transitions so concurrent writers cannot
+    /// interleave odd/even epoch increments.
+    update_lock: Mutex<()>,
     /// The head written by the last forkchoice update this process committed, with the
     /// epoch that commit advanced to. Stale once the epoch moves past it.
     committed_head: Mutex<Option<(BlockNumber, BlockHash, u64)>>,
@@ -54,6 +58,7 @@ impl Default for CanonicalChainCache {
                 .map(|_| RwLock::new((EMPTY_SLOT, BlockHash::zero())))
                 .collect(),
             epoch: AtomicU64::new(0),
+            update_lock: Mutex::new(()),
             committed_head: Mutex::new(None),
             safe: AtomicU64::new(NUMBER_UNKNOWN),
             finalized: AtomicU64::new(NUMBER_UNKNOWN),
@@ -70,13 +75,23 @@ impl CanonicalChainCache {
         &self.hashes[(number % CANONICAL_HASH_SLOTS as u64) as usize]
     }
 
-    /// The canonical hash of `number`, if kept.
+    /// The canonical hash of `number`, if kept and not torn by a concurrent cache update.
     pub(crate) fn get(&self, number: BlockNumber) -> Option<BlockHash> {
-        let slot = self
-            .slot(number)
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (slot.0 == number).then_some(slot.1)
+        let before = self.epoch.load(Ordering::Acquire);
+        if !before.is_multiple_of(2) {
+            return None;
+        }
+        let value = {
+            let slot = self
+                .slot(number)
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (slot.0 == number).then_some(slot.1)
+        };
+        if self.epoch.load(Ordering::Acquire) != before {
+            return None;
+        }
+        value
     }
 
     /// The epoch to take before reading the canonical table on a miss, to hand to
@@ -85,10 +100,25 @@ impl CanonicalChainCache {
         self.epoch.load(Ordering::SeqCst)
     }
 
+    /// Returns a settled (even) canonical epoch, spinning briefly only while a concurrent
+    /// [`Self::committed`] or [`Self::invalidate`] is updating the in-memory hash slots.
+    pub(crate) fn settled_epoch(&self) -> u64 {
+        loop {
+            let epoch = self.epoch.load(Ordering::SeqCst);
+            if epoch.is_multiple_of(2) {
+                return epoch;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
     /// Keeps `hash`, read from the canonical table as `number`'s after `epoch` was taken,
-    /// unless a write to the table committed since: the read may have seen the table
-    /// before that write, whose own entries are put here after it.
+    /// unless a write to the table committed (or was in progress) since: the read may have seen
+    /// the table before that write, whose own entries are put here after it.
     pub(crate) fn fill(&self, epoch: u64, number: BlockNumber, hash: BlockHash) {
+        if !epoch.is_multiple_of(2) {
+            return;
+        }
         let mut slot = self
             .slot(number)
             .write()
@@ -102,15 +132,19 @@ impl CanonicalChainCache {
 
     /// Records a write to the canonical table that just committed: `inserted` are the
     /// `(number, hash)` pairs it wrote and `removed` the heights it deleted. Returns the
-    /// epoch it advanced to.
+    /// settled even epoch it advanced to.
     pub(crate) fn committed(
         &self,
         inserted: impl IntoIterator<Item = (BlockNumber, BlockHash)>,
         removed: RangeInclusive<BlockNumber>,
     ) -> u64 {
-        // Advanced before the slots change, so a read that began before the commit cannot
-        // fill a slot after this write has set it.
-        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Transition to odd before mutating slots so concurrent readers see an in-progress update
+        // (and any in-flight `fill` from an earlier epoch is rejected).
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.remove(removed);
         for (number, hash) in inserted {
             *self
@@ -118,16 +152,22 @@ impl CanonicalChainCache {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = (number, hash);
         }
-        epoch
+        // Transition to the next even epoch only AFTER every slot reflects the committed DB state.
+        self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
     }
 
     /// Forgets the heights `numbers` after a write to the canonical table that may or may
     /// not have committed, so they are read from the table again.
     pub(crate) fn invalidate(&self, numbers: impl IntoIterator<Item = BlockNumber>) {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         for number in numbers {
             self.remove(number..=number);
         }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     fn remove(&self, numbers: RangeInclusive<BlockNumber>) {

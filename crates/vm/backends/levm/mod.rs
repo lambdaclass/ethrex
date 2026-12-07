@@ -571,9 +571,11 @@ fn first_failure_by_key_prioritizing_db<K: Ord, V, S, E: IsDbError>(
     entries.sort_unstable_by_key(|(a, _)| *a);
     let mut first_non_db: Option<E> = None;
     for (key, value) in entries {
-        if first_err.is_db_error() && key > first_key {
+        if first_err.is_db_error() && key >= first_key {
             // Every key strictly less than `first_key` has been checked without a DB error, so
-            // `first_err` (observed at `first_key` in pass 1) is the lowest-key DB error.
+            // `first_err` (observed at `first_key` in pass 1) is already the lowest-key DB error.
+            // Stop without re-invoking `check(first_key, value)` so a nested retry cannot lose a
+            // transient lower-slot DB error already captured in `first_err`.
             return Err(first_err);
         }
         if let Err(err) = check(key, value) {
@@ -9780,6 +9782,10 @@ impl LEVM {
         // and nothing a later transaction does changes that, so later ones are
         // executed (the gas-limit stop above needs their gas) but not validated.
         let earliest_bal_error = EarliestBalError::default();
+        // Lowest-index non-DB transaction execution error. Held without short-circuiting Rayon
+        // so lower-index transactions still run and any DB error or gas-overflow proof is
+        // determined independently of worker scheduling.
+        let earliest_exec_error: Mutex<Option<(usize, EvmError)>> = Mutex::new(None);
 
         // LPT (longest-processing-time-first) scheduling: dispatch higher gas-limit txs first so
         // heavy txs never straggle at the tail, and reuse per-worker stack/memory/initcode pools
@@ -9810,9 +9816,6 @@ impl LEVM {
                 |(stack_pool, memory_pool, initcode_pool, substate_pool),
                  tx_idx|
                  -> Result<Option<TxExecResult>, EvmError> {
-                    if earliest_bal_error.precedes_db_error(tx_idx) {
-                        return Ok(None);
-                    }
                     completed_gas.check(header.gas_limit)?;
                     let (tx, sender) = &txs_with_sender[tx_idx];
                     // Small capacity hint — per-tx DBs materialize only touched accounts via lazy_bal cursor.
@@ -9876,12 +9879,23 @@ impl LEVM {
                         Err(EvmError::DB(msg)) => {
                             // Record execution-time DB errors in the shared DB slot and return
                             // `Ok(None)` (instead of short-circuiting Rayon's `Result` collector)
-                            // so lower-index transactions still run and deterministic lowest-index
-                            // DB error reporting does not depend on worker scheduling.
+                            // so every other transaction still runs (preserving schedule-independent
+                            // `CompletedGas` overflow and lowest-index DB error selection).
                             earliest_bal_error.record(tx_idx, EvmError::DB(msg));
                             return Ok(None);
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            // Record non-DB execution errors without short-circuiting Rayon so a
+                            // higher-index tx error never cancels a lower-index tx's DB read or
+                            // lower-index execution error.
+                            let mut held = earliest_exec_error
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if held.as_ref().is_none_or(|(failed, _)| tx_idx < *failed) {
+                                *held = Some((tx_idx, err));
+                            }
+                            return Ok(None);
+                        }
                     };
 
                     // Block validation builds receipts from `logs` and never reads the
@@ -10080,20 +10094,20 @@ impl LEVM {
             )
             .collect();
 
-        let raw_results = match exec_results {
-            Ok(res) => res,
-            Err(err) => {
-                // Any backing-store failure observed during parallel execution or BAL validation
-                // beats non-DB parallel errors (e.g. BAL-seeded transaction or gas errors) and
-                // preserves deterministic lowest-index DB error reporting.
-                if let Some(db_err) = earliest_bal_error.take_db_error() {
-                    return Err(db_err);
-                }
-                return Err(err);
-            }
-        };
+        // The ONLY `Err` returned by the parallel worker is `CompletedGas` overflow, which
+        // sums strictly non-negative gas from error-free transactions and therefore proves the
+        // block unconditionally invalid (either gas overflow or fabricated BAL) regardless of
+        // worker scheduling or any other transaction's DB error.
+        let raw_results = exec_results?;
         if let Some(db_err) = earliest_bal_error.take_db_error() {
             return Err(db_err);
+        }
+        if let Some((_, exec_err)) = earliest_exec_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Err(exec_err);
         }
         let mut exec_results: Vec<TxExecResult> = raw_results.into_iter().flatten().collect();
 
@@ -10483,6 +10497,11 @@ impl LEVM {
         // BAL -> execution: for each BAL account with changes at bal_idx,
         // verify execution produced the matching post-state (and that no
         // claimed change is a no-op equal to the start-of-tx value).
+        //
+        // Returns on the first mismatch in deterministic sorted order: a mismatch
+        // here is proven solely from clean reads (so the BAL is unconditionally
+        // invalid), and returning immediately avoids unbounded DB reads across
+        // remaining invalid entries (see `bal_validate_tx_execution_tests`).
         if let Some(active_accounts) = index.tx_to_accounts.get(&bal_idx) {
             for &acct_inner_idx in active_accounts {
                 let acct = &bal.accounts()[acct_inner_idx];
@@ -10886,8 +10905,15 @@ impl LEVM {
         withdrawal_idx: u32,
         index: &BalAddressIndex,
     ) -> Result<(), EvmError> {
+        let mut first_mismatch: Option<EvmError> = None;
+        let mut record_mismatch = |msg: String| {
+            if first_mismatch.is_none() {
+                first_mismatch = Some(EvmError::Custom(msg));
+            }
+        };
         // BAL -> DB: For each BAL account with changes at the withdrawal index,
-        //         verify the DB matches.
+        //         verify the DB matches without returning early so any DB read
+        //         failure in the reverse check below still takes priority.
         for acct in bal.accounts() {
             let addr = acct.address;
             let actual = db.current_accounts_state.get(&addr);
@@ -10898,18 +10924,18 @@ impl LEVM {
                 match actual {
                     Some(a) if a.info.balance == expected => {}
                     Some(a) => {
-                        return Err(EvmError::Custom(format!(
+                        record_mismatch(format!(
                             "BAL validation failed for withdrawal: account {addr:?} balance \
                              mismatch at index {withdrawal_idx}: BAL={expected}, actual={}",
                             a.info.balance
-                        )));
+                        ));
                     }
                     None => {
-                        return Err(EvmError::Custom(format!(
+                        record_mismatch(format!(
                             "BAL validation failed for withdrawal: account {addr:?} has \
                              balance change at index {withdrawal_idx} but was not touched \
                              by withdrawal/request phase"
-                        )));
+                        ));
                     }
                 }
             }
@@ -10919,18 +10945,18 @@ impl LEVM {
                 match actual {
                     Some(a) if a.info.nonce == expected => {}
                     Some(a) => {
-                        return Err(EvmError::Custom(format!(
+                        record_mismatch(format!(
                             "BAL validation failed for withdrawal: account {addr:?} nonce \
                              mismatch at index {withdrawal_idx}: BAL={expected}, actual={}",
                             a.info.nonce
-                        )));
+                        ));
                     }
                     None => {
-                        return Err(EvmError::Custom(format!(
+                        record_mismatch(format!(
                             "BAL validation failed for withdrawal: account {addr:?} has \
                              nonce change at index {withdrawal_idx} but was not touched \
                              by withdrawal/request phase"
-                        )));
+                        ));
                     }
                 }
             }
@@ -10946,17 +10972,17 @@ impl LEVM {
                 match actual {
                     Some(a) if a.info.code_hash == code_hash => {}
                     Some(_) => {
-                        return Err(EvmError::Custom(format!(
+                        record_mismatch(format!(
                             "BAL validation failed for withdrawal: account {addr:?} code \
                              mismatch at index {withdrawal_idx}"
-                        )));
+                        ));
                     }
                     None => {
-                        return Err(EvmError::Custom(format!(
+                        record_mismatch(format!(
                             "BAL validation failed for withdrawal: account {addr:?} has \
                              code change at index {withdrawal_idx} but was not touched \
                              by withdrawal/request phase"
-                        )));
+                        ));
                     }
                 }
             }
@@ -10969,12 +10995,12 @@ impl LEVM {
                     let key = ethrex_common::utils::u256_to_h256(sc.slot);
                     let actual_value = actual.and_then(|a| a.storage.get(&key)).copied();
                     if actual_value != Some(expected_value) {
-                        return Err(EvmError::Custom(format!(
+                        record_mismatch(format!(
                             "BAL validation failed for withdrawal: account {addr:?} storage \
                              slot {} mismatch at index {withdrawal_idx}: BAL={expected_value}, \
                              actual={actual_value:?}",
                             sc.slot
-                        )));
+                        ));
                     }
                 }
             }
@@ -10983,155 +11009,159 @@ impl LEVM {
         // DB -> BAL: For each account modified during the withdrawal/request phase,
         //         verify it has a corresponding BAL entry claiming the change. The state
         //         is seeded, so a rejection names the lowest offending account and slot.
-        first_failure_by_key_prioritizing_db(&db.current_accounts_state, |addr, account| {
-            if account.is_unmodified() {
-                return Ok(());
-            }
-
-            let Some(&bal_acct_idx) = index.addr_to_idx.get(addr) else {
-                // Account modified during withdrawal/request phase but absent
-                // from BAL entirely. Compare with pre-state (store) to
-                // distinguish genuine mutations from warm-access artifacts.
-                let pre_state = db.store.get_account_state(*addr).map_err(|e| {
-                    EvmError::DB(format!(
-                        "BAL validation failed for withdrawal: db error reading \
-                         account {addr:?}: {e}"
-                    ))
-                })?;
-                let pre = (pre_state.balance, pre_state.nonce, pre_state.code_hash);
-                let post = (
-                    account.info.balance,
-                    account.info.nonce,
-                    account.info.code_hash,
-                );
-                if pre != post {
-                    return Err(EvmError::Custom(format!(
-                        "BAL validation failed for withdrawal: account {addr:?} was modified \
-                         during withdrawal/request phase but is absent from BAL"
-                    )));
+        if let Err(err) = first_failure_by_key_prioritizing_db(
+            &db.current_accounts_state,
+            |addr, account| {
+                if account.is_unmodified() {
+                    return Ok(());
                 }
-                // Also check storage: if any slot differs from pre-state,
-                // the account should have been in the BAL.
-                return first_failure_by_key_prioritizing_db(
-                    &account.storage,
-                    |key_h256, &value| {
-                        let pre_value =
-                            db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                                EvmError::DB(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
+
+                let Some(&bal_acct_idx) = index.addr_to_idx.get(addr) else {
+                    // Account modified during withdrawal/request phase but absent
+                    // from BAL entirely. Compare with pre-state (store) to
+                    // distinguish genuine mutations from warm-access artifacts.
+                    let pre_state = db.store.get_account_state(*addr).map_err(|e| {
+                        EvmError::DB(format!(
+                            "BAL validation failed for withdrawal: db error reading \
+                         account {addr:?}: {e}"
+                        ))
+                    })?;
+                    let pre = (pre_state.balance, pre_state.nonce, pre_state.code_hash);
+                    let post = (
+                        account.info.balance,
+                        account.info.nonce,
+                        account.info.code_hash,
+                    );
+                    if pre != post {
+                        return Err(EvmError::Custom(format!(
+                            "BAL validation failed for withdrawal: account {addr:?} was modified \
+                         during withdrawal/request phase but is absent from BAL"
+                        )));
+                    }
+                    // Also check storage: if any slot differs from pre-state,
+                    // the account should have been in the BAL.
+                    return first_failure_by_key_prioritizing_db(
+                        &account.storage,
+                        |key_h256, &value| {
+                            let pre_value =
+                                db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
+                                    EvmError::DB(format!(
+                                        "BAL validation failed for withdrawal: db error reading \
                                  storage {addr:?}[{}]: {e}",
-                                    u256_from_big_endian_const(key_h256.0)
-                                ))
-                            })?;
-                        if value != pre_value {
-                            return Err(EvmError::Custom(format!(
-                                "BAL validation failed for withdrawal: account {addr:?} storage \
+                                        u256_from_big_endian_const(key_h256.0)
+                                    ))
+                                })?;
+                            if value != pre_value {
+                                return Err(EvmError::Custom(format!(
+                                    "BAL validation failed for withdrawal: account {addr:?} storage \
                              slot {} changed during withdrawal/request phase but is absent \
                              from BAL",
-                                u256_from_big_endian_const(key_h256.0)
-                            )));
-                        }
-                        Ok(())
-                    },
-                );
-            };
-
-            let acct = &bal.accounts()[bal_acct_idx];
-
-            // Balance: if BAL has no change at withdrawal_idx, the withdrawal
-            // phase must not have changed it relative to the last BAL entry.
-            if !has_exact_change_balance(&acct.balance_changes, withdrawal_idx) {
-                let seeded = match acct.balance_changes.last() {
-                    Some(c) => c.post_balance,
-                    None => {
-                        db.store
-                            .get_account_state(*addr)
-                            .map_err(|e| {
-                                EvmError::DB(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
-                                 account {addr:?}: {e}"
-                                ))
-                            })?
-                            .balance
-                    }
+                                    u256_from_big_endian_const(key_h256.0)
+                                )));
+                            }
+                            Ok(())
+                        },
+                    );
                 };
-                if account.info.balance != seeded {
-                    return Err(EvmError::Custom(format!(
-                        "BAL validation failed for withdrawal: account {addr:?} balance \
+
+                let acct = &bal.accounts()[bal_acct_idx];
+
+                // Balance: if BAL has no change at withdrawal_idx, the withdrawal
+                // phase must not have changed it relative to the last BAL entry.
+                if !has_exact_change_balance(&acct.balance_changes, withdrawal_idx) {
+                    let seeded = match acct.balance_changes.last() {
+                        Some(c) => c.post_balance,
+                        None => {
+                            db.store
+                                .get_account_state(*addr)
+                                .map_err(|e| {
+                                    EvmError::DB(format!(
+                                        "BAL validation failed for withdrawal: db error reading \
+                                 account {addr:?}: {e}"
+                                    ))
+                                })?
+                                .balance
+                        }
+                    };
+                    if account.info.balance != seeded {
+                        return Err(EvmError::Custom(format!(
+                            "BAL validation failed for withdrawal: account {addr:?} balance \
                          changed during withdrawal/request phase ({}) but BAL has no \
                          balance change at index {withdrawal_idx} (last_bal={seeded})",
-                        account.info.balance
-                    )));
-                }
-            }
-
-            // Nonce
-            if !has_exact_change_nonce(&acct.nonce_changes, withdrawal_idx) {
-                let seeded = match acct.nonce_changes.last() {
-                    Some(c) => c.post_nonce,
-                    None => {
-                        db.store
-                            .get_account_state(*addr)
-                            .map_err(|e| {
-                                EvmError::DB(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
-                                 account {addr:?}: {e}"
-                                ))
-                            })?
-                            .nonce
+                            account.info.balance
+                        )));
                     }
-                };
-                if account.info.nonce != seeded {
-                    return Err(EvmError::Custom(format!(
-                        "BAL validation failed for withdrawal: account {addr:?} nonce \
+                }
+
+                // Nonce
+                if !has_exact_change_nonce(&acct.nonce_changes, withdrawal_idx) {
+                    let seeded = match acct.nonce_changes.last() {
+                        Some(c) => c.post_nonce,
+                        None => {
+                            db.store
+                                .get_account_state(*addr)
+                                .map_err(|e| {
+                                    EvmError::DB(format!(
+                                        "BAL validation failed for withdrawal: db error reading \
+                                 account {addr:?}: {e}"
+                                    ))
+                                })?
+                                .nonce
+                        }
+                    };
+                    if account.info.nonce != seeded {
+                        return Err(EvmError::Custom(format!(
+                            "BAL validation failed for withdrawal: account {addr:?} nonce \
                          changed during withdrawal/request phase ({}) but BAL has no \
                          nonce change at index {withdrawal_idx} (last_bal={seeded})",
-                        account.info.nonce
-                    )));
-                }
-            }
-
-            // Code
-            if !has_exact_change_code(&acct.code_changes, withdrawal_idx) {
-                let seeded_hash = match acct.code_changes.last() {
-                    Some(c) if c.new_code.is_empty() => *EMPTY_KECCAK_HASH,
-                    Some(c) => ethrex_common::utils::keccak(&c.new_code),
-                    None => {
-                        db.store
-                            .get_account_state(*addr)
-                            .map_err(|e| {
-                                EvmError::DB(format!(
-                                    "BAL validation failed for withdrawal: db error reading \
-                                 account {addr:?}: {e}"
-                                ))
-                            })?
-                            .code_hash
+                            account.info.nonce
+                        )));
                     }
-                };
-                if account.info.code_hash != seeded_hash {
-                    return Err(EvmError::Custom(format!(
-                        "BAL validation failed for withdrawal: account {addr:?} code \
+                }
+
+                // Code
+                if !has_exact_change_code(&acct.code_changes, withdrawal_idx) {
+                    let seeded_hash = match acct.code_changes.last() {
+                        Some(c) if c.new_code.is_empty() => *EMPTY_KECCAK_HASH,
+                        Some(c) => ethrex_common::utils::keccak(&c.new_code),
+                        None => {
+                            db.store
+                                .get_account_state(*addr)
+                                .map_err(|e| {
+                                    EvmError::DB(format!(
+                                        "BAL validation failed for withdrawal: db error reading \
+                                 account {addr:?}: {e}"
+                                    ))
+                                })?
+                                .code_hash
+                        }
+                    };
+                    if account.info.code_hash != seeded_hash {
+                        return Err(EvmError::Custom(format!(
+                            "BAL validation failed for withdrawal: account {addr:?} code \
                          changed during withdrawal/request phase but BAL has no \
                          code change at index {withdrawal_idx} \
                          (actual={:?}, last_bal={seeded_hash:?})",
-                        account.info.code_hash
-                    )));
+                            account.info.code_hash
+                        )));
+                    }
                 }
-            }
 
-            // Storage: for each slot in the withdrawal/request-phase state,
-            // verify the BAL has a corresponding entry or the value is unchanged.
-            first_failure_by_key_prioritizing_db(&account.storage, |key_h256, &value| {
-                let slot_u256 = u256_from_big_endian_const(key_h256.0);
-                let pos = acct
-                    .storage_changes
-                    .partition_point(|sc| sc.slot < slot_u256);
-                if pos < acct.storage_changes.len() && acct.storage_changes[pos].slot == slot_u256 {
-                    let sc = &acct.storage_changes[pos];
-                    if !has_exact_change_storage(&sc.slot_changes, withdrawal_idx) {
-                        // No BAL entry at withdrawal_idx; compare against
-                        // last BAL entry (the seeded value).
-                        let seeded = match sc.slot_changes.last() {
+                // Storage: for each slot in the withdrawal/request-phase state,
+                // verify the BAL has a corresponding entry or the value is unchanged.
+                first_failure_by_key_prioritizing_db(&account.storage, |key_h256, &value| {
+                    let slot_u256 = u256_from_big_endian_const(key_h256.0);
+                    let pos = acct
+                        .storage_changes
+                        .partition_point(|sc| sc.slot < slot_u256);
+                    if pos < acct.storage_changes.len()
+                        && acct.storage_changes[pos].slot == slot_u256
+                    {
+                        let sc = &acct.storage_changes[pos];
+                        if !has_exact_change_storage(&sc.slot_changes, withdrawal_idx) {
+                            // No BAL entry at withdrawal_idx; compare against
+                            // last BAL entry (the seeded value).
+                            let seeded = match sc.slot_changes.last() {
                             Some(c) => c.post_value,
                             None => db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
                                 EvmError::DB(format!(
@@ -11140,36 +11170,49 @@ impl LEVM {
                                 ))
                             })?,
                         };
-                        if value != seeded {
-                            return Err(EvmError::Custom(format!(
-                                "BAL validation failed for withdrawal: account {addr:?} \
+                            if value != seeded {
+                                return Err(EvmError::Custom(format!(
+                                    "BAL validation failed for withdrawal: account {addr:?} \
                                  storage slot {slot_u256} changed during withdrawal/request \
                                  phase ({value}) but BAL has no change at index \
                                  {withdrawal_idx} (last_bal={seeded})"
-                            )));
+                                )));
+                            }
                         }
-                    }
-                } else {
-                    // Slot not in BAL storage_changes at all: verify it
-                    // wasn't actually mutated during the withdrawal/request phase.
-                    let pre_value = db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
-                        EvmError::DB(format!(
-                            "BAL validation failed for withdrawal: db error reading \
+                    } else {
+                        // Slot not in BAL storage_changes at all: verify it
+                        // wasn't actually mutated during the withdrawal/request phase.
+                        let pre_value =
+                            db.store.get_storage_value(*addr, *key_h256).map_err(|e| {
+                                EvmError::DB(format!(
+                                    "BAL validation failed for withdrawal: db error reading \
                              storage {addr:?}[{slot_u256}]: {e}"
-                        ))
-                    })?;
-                    if value != pre_value {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for withdrawal: account {addr:?} \
+                                ))
+                            })?;
+                        if value != pre_value {
+                            return Err(EvmError::Custom(format!(
+                                "BAL validation failed for withdrawal: account {addr:?} \
                              storage slot {slot_u256} changed during withdrawal/request \
                              phase ({value}) but slot is absent from BAL storage_changes \
                              (pre={pre_value})"
-                        )));
+                            )));
+                        }
                     }
-                }
-                Ok(())
-            })
-        })
+                    Ok(())
+                })
+            },
+        ) {
+            if err.is_db_error() {
+                return Err(err);
+            }
+            if first_mismatch.is_none() {
+                first_mismatch = Some(err);
+            }
+        }
+        if let Some(err) = first_mismatch {
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Validates supplied-BAL entries at the pre-execution index (0) on the
@@ -11210,166 +11253,185 @@ impl LEVM {
 
         // Ensure every pre-block code change installed by `prepare_block` (e.g. Hegota
         // activation verifier) is declared at index 0 of the supplied BAL BEFORE parallel
-        // transaction dispatch, prioritizing DB errors over BAL mismatches in deterministic
-        // address order.
-        first_failure_by_key_prioritizing_db(&db.current_accounts_state, |&addr, actual| {
-            if actual.info.code_hash != pre_account(addr)?.2 {
-                let bal_code_hash = index
-                    .addr_to_idx
-                    .get(&addr)
-                    .and_then(|&i| {
-                        find_exact_change_code(&bal.accounts()[i].code_changes, PRE_BLOCK_BAL_INDEX)
-                    })
-                    .map(|bytes| {
-                        if bytes.is_empty() {
-                            *EMPTY_KECCAK_HASH
-                        } else {
-                            ethrex_common::utils::keccak(bytes)
-                        }
-                    });
-                if bal_code_hash != Some(actual.info.code_hash) {
-                    return Err(EvmError::Custom(format!(
-                        "BAL validation failed for system_tx: missing or mismatched pre-exec \
-                         code change at index 0 for account {addr:?}"
-                    )));
+        // transaction dispatch, prioritizing DB errors over BAL mismatches across both the
+        // code scan and the declared-change loop below.
+        let mut first_mismatch: Option<EvmError> = None;
+        if let Err(err) =
+            first_failure_by_key_prioritizing_db(&db.current_accounts_state, |&addr, actual| {
+                if actual.info.code_hash != pre_account(addr)?.2 {
+                    let bal_code_hash = index
+                        .addr_to_idx
+                        .get(&addr)
+                        .and_then(|&i| {
+                            find_exact_change_code(
+                                &bal.accounts()[i].code_changes,
+                                PRE_BLOCK_BAL_INDEX,
+                            )
+                        })
+                        .map(|bytes| {
+                            if bytes.is_empty() {
+                                *EMPTY_KECCAK_HASH
+                            } else {
+                                ethrex_common::utils::keccak(bytes)
+                            }
+                        });
+                    if bal_code_hash != Some(actual.info.code_hash) {
+                        return Err(EvmError::Custom(format!(
+                            "BAL validation failed for system_tx: missing or mismatched pre-exec \
+                             code change at index 0 for account {addr:?}"
+                        )));
+                    }
                 }
+                Ok(())
+            })
+        {
+            if err.is_db_error() {
+                return Err(err);
             }
-            Ok(())
-        })?;
+            first_mismatch = Some(err);
+        }
 
-        let Some(active_accounts) = index.tx_to_accounts.get(&PRE_BLOCK_BAL_INDEX) else {
-            return Ok(());
+        let mut record_mismatch = |msg: String| {
+            if first_mismatch.is_none() {
+                first_mismatch = Some(EvmError::Custom(msg));
+            }
         };
 
-        for &acct_inner_idx in active_accounts {
-            let acct = &bal.accounts()[acct_inner_idx];
-            let addr = acct.address;
-            let actual = db.current_accounts_state.get(&addr);
+        if let Some(active_accounts) = index.tx_to_accounts.get(&PRE_BLOCK_BAL_INDEX) {
+            for &acct_inner_idx in active_accounts {
+                let acct = &bal.accounts()[acct_inner_idx];
+                let addr = acct.address;
+                let actual = db.current_accounts_state.get(&addr);
 
-            // Balance
-            if let Some(expected) =
-                find_exact_change_balance(&acct.balance_changes, PRE_BLOCK_BAL_INDEX)
-            {
-                match actual {
-                    Some(a) if a.info.balance == expected => {
-                        if expected == pre_account(addr)?.0 {
-                            return Err(EvmError::Custom(format!(
-                                "BAL validation failed for system_tx: account {addr:?} has spurious \
-                                 no-op balance change at index 0: post==pre=={expected}"
-                            )));
+                // Balance
+                if let Some(expected) =
+                    find_exact_change_balance(&acct.balance_changes, PRE_BLOCK_BAL_INDEX)
+                {
+                    match actual {
+                        Some(a) if a.info.balance == expected => {
+                            if expected == pre_account(addr)?.0 {
+                                record_mismatch(format!(
+                                    "BAL validation failed for system_tx: account {addr:?} has spurious \
+                                     no-op balance change at index 0: post==pre=={expected}"
+                                ));
+                            }
+                        }
+                        Some(a) => {
+                            record_mismatch(format!(
+                                "BAL validation failed for system_tx: account {addr:?} balance mismatch \
+                                 at index 0: BAL={expected}, actual={}",
+                                a.info.balance
+                            ));
+                        }
+                        None => {
+                            record_mismatch(format!(
+                                "BAL validation failed for system_tx: account {addr:?} has balance \
+                                 change at index 0 but was not touched by the pre-exec phase"
+                            ));
                         }
                     }
-                    Some(a) => {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for system_tx: account {addr:?} balance mismatch \
-                             at index 0: BAL={expected}, actual={}",
-                            a.info.balance
-                        )));
-                    }
-                    None => {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for system_tx: account {addr:?} has balance \
-                             change at index 0 but was not touched by the pre-exec phase"
-                        )));
-                    }
                 }
-            }
 
-            // Nonce
-            if let Some(expected) =
-                find_exact_change_nonce(&acct.nonce_changes, PRE_BLOCK_BAL_INDEX)
-            {
-                match actual {
-                    Some(a) if a.info.nonce == expected => {
-                        if expected == pre_account(addr)?.1 {
-                            return Err(EvmError::Custom(format!(
-                                "BAL validation failed for system_tx: account {addr:?} has spurious \
-                                 no-op nonce change at index 0: post==pre=={expected}"
-                            )));
+                // Nonce
+                if let Some(expected) =
+                    find_exact_change_nonce(&acct.nonce_changes, PRE_BLOCK_BAL_INDEX)
+                {
+                    match actual {
+                        Some(a) if a.info.nonce == expected => {
+                            if expected == pre_account(addr)?.1 {
+                                record_mismatch(format!(
+                                    "BAL validation failed for system_tx: account {addr:?} has spurious \
+                                     no-op nonce change at index 0: post==pre=={expected}"
+                                ));
+                            }
+                        }
+                        Some(a) => {
+                            record_mismatch(format!(
+                                "BAL validation failed for system_tx: account {addr:?} nonce mismatch \
+                                 at index 0: BAL={expected}, actual={}",
+                                a.info.nonce
+                            ));
+                        }
+                        None => {
+                            record_mismatch(format!(
+                                "BAL validation failed for system_tx: account {addr:?} has nonce \
+                                 change at index 0 but was not touched by the pre-exec phase"
+                            ));
                         }
                     }
-                    Some(a) => {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for system_tx: account {addr:?} nonce mismatch \
-                             at index 0: BAL={expected}, actual={}",
-                            a.info.nonce
-                        )));
-                    }
-                    None => {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for system_tx: account {addr:?} has nonce \
-                             change at index 0 but was not touched by the pre-exec phase"
-                        )));
-                    }
                 }
-            }
 
-            // Code
-            if let Some(expected_code) =
-                find_exact_change_code(&acct.code_changes, PRE_BLOCK_BAL_INDEX)
-            {
-                let expected_hash = if expected_code.is_empty() {
-                    *EMPTY_KECCAK_HASH
-                } else {
-                    ethrex_common::utils::keccak(expected_code)
-                };
-                match actual {
-                    Some(a) if a.info.code_hash == expected_hash => {
-                        if expected_hash == pre_account(addr)?.2 {
-                            return Err(EvmError::Custom(format!(
-                                "BAL validation failed for system_tx: account {addr:?} has spurious \
-                                 no-op code change at index 0"
-                            )));
+                // Code
+                if let Some(expected_code) =
+                    find_exact_change_code(&acct.code_changes, PRE_BLOCK_BAL_INDEX)
+                {
+                    let expected_hash = if expected_code.is_empty() {
+                        *EMPTY_KECCAK_HASH
+                    } else {
+                        ethrex_common::utils::keccak(expected_code)
+                    };
+                    match actual {
+                        Some(a) if a.info.code_hash == expected_hash => {
+                            if expected_hash == pre_account(addr)?.2 {
+                                record_mismatch(format!(
+                                    "BAL validation failed for system_tx: account {addr:?} has spurious \
+                                     no-op code change at index 0"
+                                ));
+                            }
+                        }
+                        Some(_) => {
+                            record_mismatch(format!(
+                                "BAL validation failed for system_tx: account {addr:?} code mismatch \
+                                 at index 0"
+                            ));
+                        }
+                        None => {
+                            record_mismatch(format!(
+                                "BAL validation failed for system_tx: account {addr:?} has code \
+                                 change at index 0 but was not touched by the pre-exec phase"
+                            ));
                         }
                     }
-                    Some(_) => {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for system_tx: account {addr:?} code mismatch \
-                             at index 0"
-                        )));
-                    }
-                    None => {
-                        return Err(EvmError::Custom(format!(
-                            "BAL validation failed for system_tx: account {addr:?} has code \
-                             change at index 0 but was not touched by the pre-exec phase"
-                        )));
-                    }
                 }
-            }
 
-            // Storage
-            for sc in &acct.storage_changes {
-                let Some(expected_value) =
-                    find_exact_change_storage(&sc.slot_changes, PRE_BLOCK_BAL_INDEX)
-                else {
-                    continue;
-                };
-                let key = ethrex_common::utils::u256_to_h256(sc.slot);
-                let actual_value = actual.and_then(|a| a.storage.get(&key)).copied();
-                if actual_value != Some(expected_value) {
-                    return Err(EvmError::Custom(format!(
-                        "BAL validation failed for system_tx: account {addr:?} storage slot {} \
-                         mismatch at index 0: BAL={expected_value}, actual={actual_value:?}",
-                        sc.slot
-                    )));
-                }
-                let pre_value = db.store.get_storage_value(addr, key).map_err(|e| {
-                    EvmError::DB(format!(
-                        "BAL validation failed for system_tx: db error reading storage {addr:?} \
-                         slot {}: {e}",
-                        sc.slot
-                    ))
-                })?;
-                if expected_value == pre_value {
-                    return Err(EvmError::Custom(format!(
-                        "BAL validation failed for system_tx: account {addr:?} has spurious no-op \
-                         storage change for slot {} at index 0: post==pre=={expected_value}",
-                        sc.slot
-                    )));
+                // Storage
+                for sc in &acct.storage_changes {
+                    let Some(expected_value) =
+                        find_exact_change_storage(&sc.slot_changes, PRE_BLOCK_BAL_INDEX)
+                    else {
+                        continue;
+                    };
+                    let key = ethrex_common::utils::u256_to_h256(sc.slot);
+                    let actual_value = actual.and_then(|a| a.storage.get(&key)).copied();
+                    if actual_value != Some(expected_value) {
+                        record_mismatch(format!(
+                            "BAL validation failed for system_tx: account {addr:?} storage slot {} \
+                             mismatch at index 0: BAL={expected_value}, actual={actual_value:?}",
+                            sc.slot
+                        ));
+                        continue;
+                    }
+                    let pre_value = db.store.get_storage_value(addr, key).map_err(|e| {
+                        EvmError::DB(format!(
+                            "BAL validation failed for system_tx: db error reading storage {addr:?} \
+                             slot {}: {e}",
+                            sc.slot
+                        ))
+                    })?;
+                    if expected_value == pre_value {
+                        record_mismatch(format!(
+                            "BAL validation failed for system_tx: account {addr:?} has spurious no-op \
+                             storage change for slot {} at index 0: post==pre=={expected_value}",
+                            sc.slot
+                        ));
+                    }
                 }
             }
         }
 
+        if let Some(err) = first_mismatch {
+            return Err(err);
+        }
         Ok(())
     }
 

@@ -1116,11 +1116,7 @@ impl TrieLayerCache {
             }
             state_root = next_parent;
             let reached_base = match stop_root {
-                Some(stop) => {
-                    state_root == stop
-                        && !self.layers.contains_key(&state_root)
-                        && !self.has_alternate_for_root(state_root)
-                }
+                Some(stop) => state_root == stop,
                 None => {
                     #[cfg(any(test, feature = "testing"))]
                     let empty_ok = true;
@@ -1184,18 +1180,24 @@ impl TrieLayerCache {
         }
         // Do not reinsert a layer whose post-state root is already committed on disk when no
         // in-memory parent layer exists in this cache (e.g. a late re-execution of an
-        // already-flushed block after its layer was pruned). Re-inserting it would cause
-        // `chain_passes_through` and `get_commitable_by_depth_strict_ancestry` to walk past
-        // the committed disk root.
-        if self.overlay.is_none()
-            && self.committed_disk_root == Some(state_root)
+        // already-flushed block after its layer was pruned).
+        let targets_committed_disk =
+            self.overlay.is_none() && self.committed_disk_root == Some(state_root);
+        if targets_committed_disk
             && !self.layers.contains_key(&parent)
             && !self.has_alternate_for_root(parent)
         {
             return;
         }
-        if let Some(existing) = self.layers.get(&state_root) {
-            if existing.layer.parent == parent && existing.layer.block_number == block_number {
+        // Never insert a primary layer targeting `committed_disk_root` (for instance `R -> S -> R`
+        // returning to the state root already on disk): keep the transition in `alternate_layers`
+        // instead so `self.layers` never cycles back through the disk root while canonical commits
+        // can still walk the revisit transition by `(parent, state_root, block_number)`.
+        if targets_committed_disk || self.layers.contains_key(&state_root) {
+            if let Some(existing) = self.layers.get(&state_root)
+                && existing.layer.parent == parent
+                && existing.layer.block_number == block_number
+            {
                 tracing::warn!("tried to insert a state_root that's already inserted");
                 return;
             }
@@ -1208,11 +1210,10 @@ impl TrieLayerCache {
                 );
                 return;
             }
-            // Converging post-state root (different parent) OR same state transition occurring at
-            // a different block height (e.g. shifted by an empty block on a competing L2 branch):
-            // preserve this distinct transition keyed by `(parent, state_root, block_number)` and
-            // index it in `self.index` so canonical commits can walk its parent chain or promote
-            // it to primary without mutating `self.index` during commit.
+            // Converging post-state root (different parent), height-shifted sibling, or
+            // cycle-forming revisit (`R -> S -> R`): preserve this distinct transition keyed by
+            // `(parent, state_root, block_number)` and index it in `self.index` so canonical
+            // commits can walk its parent chain without introducing a cycle in `self.layers`.
             let id = self.index.next_layer_id();
             let keys: Vec<&[u8]> = key_values.iter().map(|(path, _)| path.as_ref()).collect();
             self.index.insert_layer(id, &keys);
@@ -1307,7 +1308,9 @@ impl TrieLayerCache {
                     .keys()
                     .copied()
                     .find(|&(alt_parent, alt_root, _)| {
-                        if self.chain_passes_through(alt_parent, alt_root) {
+                        if base_root == Some(alt_root)
+                            || self.chain_passes_through(alt_parent, alt_root)
+                        {
                             return false;
                         }
                         if !self.layers.contains_key(&alt_root)

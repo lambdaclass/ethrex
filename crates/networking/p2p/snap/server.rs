@@ -37,9 +37,10 @@ pub async fn process_account_range_request(
         // maximum so a peer cannot request an unbounded walk of the whole state trie
         // (a single such request buffers every account into memory before replying — OOM).
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
+        let trie_ctx = store.open_trie_read_context(request.root_hash)?;
         let mut accounts = vec![];
         let mut bytes_used = 0;
-        for (hash, account) in store.iter_accounts_from(request.root_hash, request.starting_hash)? {
+        for (hash, account) in trie_ctx.iter_accounts_from(request.starting_hash)? {
             debug_assert!(hash >= request.starting_hash);
             bytes_used += 32 + AccountStateSlimCodec(account).length() as u64;
             accounts.push(AccountRangeUnit { hash, account });
@@ -47,11 +48,11 @@ pub async fn process_account_range_request(
                 break;
             }
         }
-        let proof = proof_to_encodable(store.get_account_range_proof(
-            request.root_hash,
-            request.starting_hash,
-            accounts.last().map(|acc| acc.hash),
-        )?);
+        let proof =
+            proof_to_encodable(trie_ctx.get_account_range_proof(
+                request.starting_hash,
+                accounts.last().map(|acc| acc.hash),
+            )?);
         Ok(AccountRange {
             id: request.id,
             accounts,
@@ -70,6 +71,7 @@ pub async fn process_storage_ranges_request(
         // Same soft-limit clamp as the account-range handler: bound the attacker-supplied
         // budget so a peer cannot walk a contract's entire storage trie into memory.
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
+        let trie_ctx = store.open_trie_read_context(request.root_hash)?;
         let mut slots = vec![];
         let mut proof = vec![];
         let mut bytes_used = 0;
@@ -82,7 +84,7 @@ pub async fn process_storage_ranges_request(
             let mut res_capped = false;
 
             if let Some(storage_iter) =
-                store.iter_storage_from(request.root_hash, hashed_address, request.starting_hash)?
+                trie_ctx.iter_storage_from(hashed_address, request.starting_hash)?
             {
                 for (hash, data) in storage_iter {
                     debug_assert!(hash >= request.starting_hash);
@@ -101,9 +103,8 @@ pub async fn process_storage_ranges_request(
             // Aka if the starting hash is not zero or if the response was capped due to byte limit
             if !request.starting_hash.is_zero() || res_capped && !account_slots.is_empty() {
                 proof.extend(proof_to_encodable(
-                    store
+                    trie_ctx
                         .get_storage_range_proof(
-                            request.root_hash,
                             hashed_address,
                             request.starting_hash,
                             account_slots.last().map(|acc| acc.hash),

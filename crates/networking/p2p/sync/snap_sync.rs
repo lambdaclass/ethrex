@@ -120,12 +120,13 @@ pub async fn sync_cycle_snap(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
     snap_enabled: &std::sync::atomic::AtomicBool,
+    cancel_token: tokio_util::sync::CancellationToken,
     sync_head: H256,
     expected_canonical_epoch: Option<u64>,
     store: Store,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
-) -> Result<(), SyncError> {
+) -> Result<Option<u64>, SyncError> {
     // Decided again on every cycle, so a node started before the fork offers snap/2
     // once Amsterdam is active, and a cycle restarted from full sync withholds it.
     blockchain.set_state_sync_needs_trie_nodes(crate::sync_manager::state_sync_needs_trie_nodes(
@@ -176,7 +177,7 @@ pub async fn sync_cycle_snap(
                 warn!(
                     "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
                 );
-                return Ok(());
+                return Ok(None);
             }
             attempts += 1;
             debug!(
@@ -256,10 +257,13 @@ pub async fn sync_cycle_snap(
             info!("Sync head is found, switching to FullSync");
             snap_enabled.store(false, Ordering::Relaxed);
             blockchain.set_state_sync_needs_trie_nodes(false);
+            // Clear any snap header checkpoint written by earlier batches in this loop so
+            // `SyncManager` does not spin retrying snap sync after FullSync completes.
+            store.clear_snap_state().await?;
             return super::full::sync_cycle_full(
                 peers,
                 blockchain,
-                tokio_util::sync::CancellationToken::new(),
+                cancel_token,
                 sync_head,
                 expected_canonical_epoch,
                 store.clone(),
@@ -307,7 +311,7 @@ pub async fn sync_cycle_snap(
     // can be offered snap/2 again.
     blockchain.set_state_sync_needs_trie_nodes(false);
 
-    Ok(())
+    Ok(Some(store.canonical_epoch()))
 }
 
 /// Main snap sync logic - downloads state via snap protocol
@@ -886,6 +890,9 @@ async fn finish_snap_sync(
         .ok_or(SyncError::CorruptDB)?;
 
     store.add_block(block).await?;
+    // Snap sync replaced the disk state trie directly outside `commit_to_disk_inner`; reset the
+    // in-memory trie cache so `committed_disk_root` reflects the pivot state root on disk.
+    store.refresh_trie_cache_from_disk()?;
 
     let numbers_and_hashes = block_sync_state
         .block_hashes

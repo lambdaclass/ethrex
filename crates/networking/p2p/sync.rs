@@ -248,27 +248,30 @@ impl Syncer {
     /// [WARNING] Sync is done optimistically, so headers and bodies may be stored even if their data has not been fully synced if the sync is aborted halfway
     /// [WARNING] Sync is currenlty simplified and will not download bodies + receipts previous to the pivot during snap sync
     pub async fn start_sync(&mut self, sync_head: H256, store: Store) {
-        self.start_sync_for_epoch(sync_head, None, store).await;
+        let _ = self.start_sync_for_epoch(sync_head, None, store).await;
     }
 
+    /// Runs one sync cycle and returns the settled canonical epoch written by sync itself (if
+    /// this cycle committed any canonical state), or `None` if it made no canonical commits.
     pub async fn start_sync_for_epoch(
         &mut self,
         sync_head: H256,
         expected_canonical_epoch: Option<u64>,
         store: Store,
-    ) {
+    ) -> Option<u64> {
         let start_time = Instant::now();
         match self
             .sync_cycle(sync_head, expected_canonical_epoch, store)
             .await
         {
-            Ok(()) => {
+            Ok(committed_epoch) => {
                 self.diagnostics.write().await.current_phase = "idle".to_string();
                 info!(
                     time_elapsed_s = start_time.elapsed().as_secs(),
                     %sync_head,
                     "Sync cycle finished successfully",
                 );
+                committed_epoch
             }
 
             // If the error is irrecoverable, we exit ethrex
@@ -309,6 +312,7 @@ impl Syncer {
                         );
                     }
                 }
+                None
             }
         }
     }
@@ -319,7 +323,7 @@ impl Syncer {
         sync_head: H256,
         expected_canonical_epoch: Option<u64>,
         store: Store,
-    ) -> Result<(), SyncError> {
+    ) -> Result<Option<u64>, SyncError> {
         // Take picture of the current sync mode, we will update the original value when we need to
         if self.snap_enabled.load(Ordering::Relaxed) {
             // Probe the sync head's block number before committing to snap sync.
@@ -415,7 +419,7 @@ impl Syncer {
         sync_head: H256,
         expected_canonical_epoch: Option<u64>,
         store: Store,
-    ) -> Result<(), SyncError> {
+    ) -> Result<Option<u64>, SyncError> {
         METRICS.enable().await;
         // We validate that we have the folders that are being used empty, as we currently assume
         // they are. If they are not empty we empty the folder
@@ -424,6 +428,7 @@ impl Syncer {
             &mut self.peers,
             self.blockchain.clone(),
             &self.snap_enabled,
+            self.cancel_token.clone(),
             sync_head,
             expected_canonical_epoch,
             store,
