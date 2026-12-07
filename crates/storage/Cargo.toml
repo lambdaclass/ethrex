@@ -26,6 +26,7 @@ rocksdb = { workspace = true, optional = true }
 rustc-hash.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 fastbloom = "0.14"
+hashbrown = { version = "0.16.1", default-features = false }
 rayon.workspace = true
 lru.workspace = true
 indexmap.workspace = true
