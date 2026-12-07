@@ -4132,6 +4132,23 @@ mod proof_frame_tests {
         assert!(is_invalid_proof(&result), "got {result:?}");
     }
 
+    /// EIP-8141 makes a proof frame whose verifier is an active precompile halt.
+    /// SHA2-256, identity and P256VERIFY succeed on any input, so evaluating them would prove any claim.
+    #[test]
+    fn an_active_precompile_is_not_a_verifier() {
+        for precompile in [0x02, 0x04, 0x0100] {
+            let (result, _db) = run_with_proofs(
+                vec![Frame {
+                    target: Some(Address::from_low_u64_be(precompile)),
+                    ..contract_proof_frame()
+                }],
+                Bytes::from_static(&[0x00]),
+                &[],
+            );
+            assert!(is_invalid_proof(&result), "{precompile:#x}: got {result:?}");
+        }
+    }
+
     #[test]
     fn a_delegated_account_is_not_a_verifier() {
         // Code that is an EIP-7702 delegation indicator can change, so a verifier

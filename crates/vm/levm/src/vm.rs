@@ -3543,6 +3543,9 @@ impl<'a> VM<'a> {
     /// stands in for a zero `msg`. The claim holds if and only if that call
     /// succeeds, whatever it returns.
     ///
+    /// A verifier that is a precompile but not a protocol verifier halts, so its
+    /// claim does not hold.
+    ///
     /// The frame has its own EIP-2929 access sets, which hold only the active
     /// precompiles. The verifier's entry access is charged against them, so a
     /// precompile verifier is warm and a contract verifier is cold whatever the
@@ -3590,7 +3593,11 @@ impl<'a> VM<'a> {
         let calldata = proof_frame_calldata(frame, sig_hash);
 
         if verifier_is_precompile {
-            // Precompiles are pure, so the claim is evaluated without an EVM.
+            // EIP-8141: only a protocol verifier evaluates a claim natively.
+            // A verifier that is another precompile halts, since precompiles do not take `key || msg || proof`.
+            if !precompiles::is_protocol_verifier(&verifier, fork) {
+                return Ok(false);
+            }
             let mut gas_remaining = gas_limit;
             let result = precompiles::execute_precompile(
                 self.effective_precompile_address(verifier),
