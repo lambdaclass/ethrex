@@ -4822,44 +4822,43 @@ impl Store {
             let (_permit, mark_snap_write) = snap_replacement
                 .try_enter_write(session)
                 .map_err(|msg| StoreError::Custom(msg.to_string()))?;
-            if mark_snap_write {
-                // Before `SNAP_STATE_TRIE_MUTATED_KEY` has been persisted for this replacement,
-                // verify that the batch actually changes at least one key on disk (skipping
-                // delete-nonexistent and byte-identical-put no-ops) so a crash after a no-op
-                // batch never discards a recoverable pre-snap deep-reorg marker.
-                let mut should_write = false;
-                {
-                    let read = backend.begin_read()?;
-                    if read
+            // Skip opening a write transaction (and avoid persisting `SNAP_STATE_TRIE_MUTATED_KEY`
+            // during snap replacement) when the batch is a no-op (only deletes of absent keys or
+            // byte-identical puts). Once `SNAP_STATE_TRIE_MUTATED_KEY` is already persisted during
+            // snap replacement, take the fast path directly to `begin_write`.
+            let mut should_write = false;
+            {
+                let read = backend.begin_read()?;
+                if mark_snap_write
+                    && read
                         .get(MISC_VALUES, SNAP_STATE_TRIE_MUTATED_KEY)?
                         .is_some()
-                    {
-                        should_write = true;
-                    } else {
-                        let mut seen = std::collections::HashSet::new();
-                        'check_diff: for (address_hash, nodes) in storage_trie_nodes.iter().rev() {
-                            for (node_path, node_data) in nodes.iter().rev() {
-                                let key = apply_prefix(Some(*address_hash), node_path.clone());
-                                if !seen.insert(key.clone()) {
-                                    continue;
-                                }
-                                let existing = read.get(STORAGE_TRIE_NODES, key.as_ref())?;
-                                let changes_disk = if node_data.is_empty() {
-                                    existing.is_some()
-                                } else {
-                                    existing.as_deref() != Some(node_data.as_slice())
-                                };
-                                if changes_disk {
-                                    should_write = true;
-                                    break 'check_diff;
-                                }
+                {
+                    should_write = true;
+                } else {
+                    let mut seen = std::collections::HashSet::new();
+                    'check_diff: for (address_hash, nodes) in storage_trie_nodes.iter().rev() {
+                        for (node_path, node_data) in nodes.iter().rev() {
+                            let key = apply_prefix(Some(*address_hash), node_path.clone());
+                            if !seen.insert(key.clone()) {
+                                continue;
+                            }
+                            let existing = read.get(STORAGE_TRIE_NODES, key.as_ref())?;
+                            let changes_disk = if node_data.is_empty() {
+                                existing.is_some()
+                            } else {
+                                existing.as_deref() != Some(node_data.as_slice())
+                            };
+                            if changes_disk {
+                                should_write = true;
+                                break 'check_diff;
                             }
                         }
                     }
                 }
-                if !should_write {
-                    return Ok(());
-                }
+            }
+            if !should_write {
+                return Ok(());
             }
             let mut txn = backend.begin_write()?;
             if mark_snap_write {
