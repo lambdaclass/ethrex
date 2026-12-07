@@ -108,6 +108,13 @@ impl Completion {
     pub fn publish(self, outcome: PayloadOutcome) {
         self.sender.send_replace(Some(outcome));
     }
+
+    /// Current number of watch receivers attached to this in-flight execution (for
+    /// deterministic follower synchronization in tests).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn receiver_count(&self) -> usize {
+        self.sender.receiver_count()
+    }
 }
 
 /// A block's registration in the in-flight set, removed when dropped.

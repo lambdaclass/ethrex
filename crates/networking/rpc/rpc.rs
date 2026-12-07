@@ -298,6 +298,13 @@ type BlockWorkerMessage = (
     bool,
     // The block's parent header when the caller already has it.
     Option<BlockHeader>,
+    // When the block was handed to the channel, to measure executor queue wait (only set
+    // when telemetry is active).
+    Option<std::time::Instant>,
+    // When the Auth-RPC HTTP request entered, to correlate pre-enqueue time and restart window.
+    Option<std::time::Instant>,
+    // Thread-local `PendingTrieRoots` wait incurred during pre-enqueue parent-state checks.
+    Duration,
 );
 
 /// Coordinates detached `engine_newPayload` classifier task admission and shutdown drain.
@@ -422,6 +429,9 @@ pub struct BlockWorkerChannel {
     sender: UnboundedSender<BlockWorkerMessage>,
     in_flight: Arc<InFlightPayloads>,
     classifier_gate: AuthRpcClassifierGate,
+    /// Drain handle for the off-executor block log worker so production Auth-RPC shutdown
+    /// drains accepted logs and any pending activation banner up to a bounded deadline.
+    log_drain: ethrex_blockchain::DeferredLogDrainHandle,
     /// Held by each `engine_forkchoiceUpdated` until it has applied and registered the
     /// payload build it starts, so updates are applied one at a time, in the order they
     /// arrive.
@@ -429,6 +439,23 @@ pub struct BlockWorkerChannel {
 }
 
 impl BlockWorkerChannel {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn closed_for_test() -> Self {
+        let (sender, rx) = unbounded_channel::<BlockWorkerMessage>();
+        drop(rx);
+        Self {
+            sender,
+            in_flight: Arc::default(),
+            classifier_gate: AuthRpcClassifierGate::new(),
+            log_drain: ethrex_blockchain::DeferredLogDrainHandle::noop(),
+            fcu_lock: Arc::default(),
+        }
+    }
+
+    pub(crate) fn log_drain(&self) -> &ethrex_blockchain::DeferredLogDrainHandle {
+        &self.log_drain
+    }
+
     /// Fails only once the block executor has stopped. The unsent message is dropped.
     pub(crate) fn send(&self, message: BlockWorkerMessage) -> Result<(), SendError<()>> {
         self.sender.send(message).map_err(|_| SendError(()))
@@ -853,14 +880,109 @@ pub const FILTER_DURATION: Duration = {
 pub fn start_block_executor(
     blockchain: Arc<Blockchain>,
 ) -> (BlockWorkerChannel, std::thread::JoinHandle<()>) {
+    start_block_executor_inner(
+        blockchain,
+        #[cfg(any(test, feature = "test-utils"))]
+        None,
+    )
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) struct ExecutorDequeueGateState {
+    /// `(paused_before_recv, entered_pause, arm_pause_after_block)`.
+    pub(crate) paused: std::sync::Mutex<(bool, bool, bool)>,
+    pub(crate) condvar: std::sync::Condvar,
+    pub(crate) entered_notify: tokio::sync::Notify,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn start_block_executor_with_gate(
+    blockchain: Arc<Blockchain>,
+    gate: Arc<ExecutorDequeueGateState>,
+) -> (BlockWorkerChannel, std::thread::JoinHandle<()>) {
+    start_block_executor_inner(blockchain, Some(gate))
+}
+
+fn start_block_executor_inner(
+    blockchain: Arc<Blockchain>,
+    #[cfg(any(test, feature = "test-utils"))] dequeue_gate: Option<Arc<ExecutorDequeueGateState>>,
+) -> (BlockWorkerChannel, std::thread::JoinHandle<()>) {
+    let _ = ethrex_metrics::init_boot_instant();
+    if ethrex_blockchain::BLOCK_METRICS_ENABLED {
+        let _ = &*ethrex_metrics::blocks::METRICS_BLOCKS;
+    }
     let (block_worker_channel, mut block_receiver) = unbounded_channel::<BlockWorkerMessage>();
     let prewarmer = ethrex_blockchain::prewarm::MempoolPrewarmer::spawn(blockchain.clone());
+    // Spawn the bounded off-executor log worker *before* spawning `block_executor` so
+    // thread-spawn failure surfaces at startup and both performance/correlation logs and
+    // the one-time Amsterdam activation banner always route off-executor.
+    let log_worker = ethrex_blockchain::DeferredLogWorker::spawn(
+        ethrex_blockchain::DeferredLogWorker::DEFAULT_CAPACITY,
+    )
+    .expect("Failed to spawn block_telemetry_logger thread");
+    let log_drain = log_worker.drain_handle();
     let executor = std::thread::Builder::new()
         .name("block_executor".to_string())
         .spawn(move || {
-            while let Some((notify, block, bal, make_witness, parent_header)) =
-                block_receiver.blocking_recv()
-            {
+            let log_worker = log_worker;
+            loop {
+                #[cfg(any(test, feature = "test-utils"))]
+                if let Some(gate) = &dequeue_gate {
+                    let mut state = gate.paused.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.0 {
+                        state.1 = true;
+                        gate.entered_notify.notify_waiters();
+                        while state.0 {
+                            state = gate.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                        state.1 = false;
+                    }
+                }
+                let Some((
+                    notify,
+                    block,
+                    bal,
+                    make_witness,
+                    parent_header,
+                    enqueued_at,
+                    ingress_at,
+                    pre_enqueue_trie_wait,
+                )) = block_receiver.blocking_recv()
+                else {
+                    break;
+                };
+                let telemetry = if blockchain.telemetry_active() {
+                    let dequeued_at = std::time::Instant::now();
+                    // Take a dequeue-time persist snapshot immediately adjacent to
+                    // `dequeued_at` (before queue-wait histogram publication and prewarmer
+                    // cancellation). Bounded retry returns `None` if a persist completion
+                    // stays in flight across all retries.
+                    let persist_start = blockchain.try_persist_stats_snapshot();
+                    let queue_wait =
+                        enqueued_at.map(|at| dequeued_at.saturating_duration_since(at));
+                    if ethrex_blockchain::BLOCK_METRICS_ENABLED
+                        && let Some(wait) = queue_wait
+                    {
+                        ethrex_metrics::blocks::METRICS_BLOCKS
+                            .observe_newpayload_queue_wait_ms(wait.as_secs_f64() * 1000.0);
+                    }
+                    ethrex_blockchain::PayloadTelemetry {
+                        is_payload: true,
+                        ingress_at,
+                        pre_enqueue: ingress_at
+                            .zip(enqueued_at)
+                            .map(|(ing, enq)| enq.saturating_duration_since(ing)),
+                        queue_wait,
+                        dequeued_at: Some(dequeued_at),
+                        persist_start,
+                        pre_enqueue_trie_wait,
+                    }
+                } else {
+                    ethrex_blockchain::PayloadTelemetry {
+                        is_payload: true,
+                        ..Default::default()
+                    }
+                };
                 // Kill any in-flight warming before touching the executor's
                 // resources.
                 if let Some(handle) = &prewarmer {
@@ -870,14 +992,24 @@ pub fn start_block_executor(
                 // Every block on this channel was assembled from an engine payload
                 // (`engine::payload::enqueue_block` is the only sender), which is what
                 // `add_block_pipeline_from_payload` requires.
-                let result = blockchain.add_block_pipeline_from_payload(
-                    block,
-                    bal.map(Arc::new),
-                    parent_header,
-                    make_witness,
-                );
-                // Deliver `VALID`/`INVALID` to the Auth-RPC handler FIRST so waking the
-                // background mempool prewarmer never delays the `engine_newPayload` response.
+                let (result, deferred_logs) = blockchain
+                    .add_block_pipeline_from_payload_with_telemetry(
+                        block,
+                        bal.map(Arc::new),
+                        parent_header,
+                        make_witness,
+                        telemetry,
+                    );
+                // Hand deferred performance/correlation logs and any one-time Amsterdam
+                // banner off to the non-blocking logger *before* `notify.send(result)` so
+                // every completed payload's accepted logs are guaranteed visible to
+                // `BoundRpc::serve`'s shutdown drain (`try_enqueue` is zero-alloc,
+                // zero-spin, and never touches stdout).
+                if let Some(logs) = deferred_logs {
+                    log_worker.try_enqueue(logs);
+                }
+                // Deliver `VALID`/`INVALID` to the Auth-RPC handler BEFORE waking the
+                // background mempool prewarmer so warming never delays the response.
                 let is_ok = result.is_ok();
                 let _ = notify
                     .send(result)
@@ -890,6 +1022,14 @@ pub fn start_block_executor(
                 {
                     handle.trigger(header);
                 }
+                #[cfg(any(test, feature = "test-utils"))]
+                if let Some(gate) = &dequeue_gate {
+                    let mut state = gate.paused.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.2 {
+                        state.2 = false;
+                        state.0 = true;
+                    }
+                }
             }
         })
         .expect("Falied to spawn block_executor thread");
@@ -897,6 +1037,7 @@ pub fn start_block_executor(
         sender: block_worker_channel,
         in_flight: Arc::default(),
         classifier_gate: AuthRpcClassifierGate::new(),
+        log_drain,
         fcu_lock: Arc::default(),
     };
     (block_worker_channel, executor)
@@ -996,6 +1137,7 @@ pub async fn bind_api(
     // left detached; only test harnesses join it (see `test_utils::TestContext`).
     let (block_worker_channel, _executor) = start_block_executor(blockchain.clone());
     let authrpc_classifier_gate = block_worker_channel.classifier_gate().clone();
+    let authrpc_log_drain = block_worker_channel.log_drain().clone();
     let service_context = RpcApiContext {
         storage,
         blockchain,
@@ -1125,6 +1267,7 @@ pub async fn bind_api(
         ws: ws_bound,
         ipc: ipc.map(|ipc| (ipc, service_context)),
         authrpc_classifier_gate,
+        authrpc_log_drain,
         authrpc_done: CancellationToken::new(),
         consensus_receiver: timer_receiver,
         cancel_token,
@@ -1166,12 +1309,66 @@ pub(crate) fn authrpc_router(
     budget_wait_timeout: Duration,
     body_read_timeout: Duration,
 ) -> Router {
+    authrpc_router_inner(
+        service_context,
+        consensus_liveness,
+        max_inflight_body_size,
+        budget_wait_timeout,
+        body_read_timeout,
+        #[cfg(any(test, feature = "test-utils"))]
+        None,
+    )
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn authrpc_router_with_ingress_notify(
+    service_context: RpcApiContext,
+    consensus_liveness: tokio::sync::watch::Sender<()>,
+    max_inflight_body_size: usize,
+    budget_wait_timeout: Duration,
+    body_read_timeout: Duration,
+    on_ingress: Arc<tokio::sync::Notify>,
+) -> Router {
+    authrpc_router_inner(
+        service_context,
+        consensus_liveness,
+        max_inflight_body_size,
+        budget_wait_timeout,
+        body_read_timeout,
+        Some(on_ingress),
+    )
+}
+
+fn authrpc_router_inner(
+    service_context: RpcApiContext,
+    consensus_liveness: tokio::sync::watch::Sender<()>,
+    max_inflight_body_size: usize,
+    budget_wait_timeout: Duration,
+    body_read_timeout: Duration,
+    #[cfg(any(test, feature = "test-utils"))] on_ingress: Option<Arc<tokio::sync::Notify>>,
+) -> Router {
+    let _ = ethrex_metrics::init_boot_instant();
+    if ethrex_blockchain::BLOCK_METRICS_ENABLED {
+        let _ = &*ethrex_metrics::blocks::METRICS_BLOCKS;
+    }
     let jwt_verifier =
         crate::authentication::JwtVerifier::new(&service_context.node_data.jwt_secret);
-    let budget = BodyBudget::new(max_inflight_body_size, budget_wait_timeout);
+    let capture_ingress = service_context.blockchain.telemetry_active();
+    let budget = BodyBudget::new(
+        max_inflight_body_size,
+        budget_wait_timeout,
+        capture_ingress,
+        #[cfg(any(test, feature = "test-utils"))]
+        on_ingress,
+    );
     let max_body_size = budget.max_body_size;
     let handler = move |ctx, mut request: Request| async move {
         let body_permit = request.extensions_mut().remove::<BodyBudgetPermit>();
+        let ingress_at = if capture_ingress {
+            AUTHRPC_INGRESS_AT.try_with(|at| *at).ok().flatten()
+        } else {
+            None
+        };
         let body = match timeout(body_read_timeout, String::from_request(request, &())).await {
             Ok(Ok(body)) => body,
             Ok(Err(rejection)) => {
@@ -1188,7 +1385,7 @@ pub(crate) fn authrpc_router(
             }
         };
         let _ = consensus_liveness.send(());
-        handle_authrpc_request(ctx, body, body_permit)
+        handle_authrpc_request(ctx, body, body_permit, ingress_at)
             .await
             .into_response()
     };
@@ -1200,6 +1397,13 @@ pub(crate) fn authrpc_router(
         .layer(DefaultBodyLimit::max(max_body_size))
         .layer(middleware::from_fn_with_state(budget, reserve_body_budget))
         .layer(middleware::from_fn_with_state(jwt_verifier, require_jwt))
+}
+
+tokio::task_local! {
+    /// Stack-allocated task-local slot carrying the unified [`reserve_body_budget`] ingress
+    /// timestamp into the Auth-RPC handler across both fixed-length and chunked bodies with
+    /// zero heap allocation.
+    static AUTHRPC_INGRESS_AT: Option<std::time::Instant>;
 }
 
 /// Shared slot carrying the body-budget semaphore permit from [`reserve_body_budget`] into
@@ -1231,16 +1435,31 @@ struct BodyBudget {
     max_body_size: usize,
     /// How long a request may wait for others to release enough of the budget.
     wait_timeout: Duration,
+    /// Whether to capture an ingress timestamp at [`reserve_body_budget`] entry (enabled
+    /// only when Prometheus metrics or performance logs are active).
+    capture_ingress: bool,
+    /// Test-only signal notified immediately after `ingress_at` is captured so HTTP tests
+    /// can synchronize pauses deterministically after server-side ingress admission.
+    #[cfg(any(test, feature = "test-utils"))]
+    on_ingress: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl BodyBudget {
-    fn new(max_inflight_body_size: usize, wait_timeout: Duration) -> Self {
+    fn new(
+        max_inflight_body_size: usize,
+        wait_timeout: Duration,
+        capture_ingress: bool,
+        #[cfg(any(test, feature = "test-utils"))] on_ingress: Option<Arc<tokio::sync::Notify>>,
+    ) -> Self {
         Self {
             available: Arc::new(Semaphore::new(
                 max_inflight_body_size.min(Semaphore::MAX_PERMITS),
             )),
             max_body_size: AUTHRPC_MAX_BODY_SIZE.min(max_inflight_body_size),
             wait_timeout,
+            capture_ingress,
+            #[cfg(any(test, feature = "test-utils"))]
+            on_ingress,
         }
     }
 
@@ -1311,6 +1530,20 @@ async fn reserve_body_budget(
     request: Request,
     next: Next,
 ) -> Response {
+    if !budget.capture_ingress {
+        return reserve_body_budget_inner(budget, request, next).await;
+    }
+    let ingress_at = Some(std::time::Instant::now());
+    #[cfg(any(test, feature = "test-utils"))]
+    if let Some(notify) = &budget.on_ingress {
+        notify.notify_one();
+    }
+    AUTHRPC_INGRESS_AT
+        .scope(ingress_at, reserve_body_budget_inner(budget, request, next))
+        .await
+}
+
+async fn reserve_body_budget_inner(budget: BodyBudget, request: Request, next: Next) -> Response {
     // The size hint follows hyper's framing rather than the raw header: exact for a body
     // delimited by `Content-Length`, absent for a chunked one.
     let Some(size) = request.body().size_hint().exact() else {
@@ -1397,6 +1630,10 @@ pub struct BoundRpc {
     /// Gates and tracks detached `engine_newPayload` classification tasks so Auth-RPC
     /// shutdown drains them instead of cancelling bad-block/sync side effects.
     authrpc_classifier_gate: AuthRpcClassifierGate,
+    /// Bounded drain handle for the off-executor block log worker so graceful node
+    /// shutdown flushes accepted telemetry/performance logs and any pending activation
+    /// banner before `authrpc_done` completes.
+    authrpc_log_drain: ethrex_blockchain::DeferredLogDrainHandle,
     /// Cancelled as soon as Auth-RPC has finished draining connections, handlers,
     /// classifiers, and runtime teardown — independent of public HTTP/WS server shutdown.
     authrpc_done: CancellationToken,
@@ -1456,16 +1693,20 @@ impl BoundRpc {
         let (authrpc_listener, authrpc_router) = self.authrpc;
         let authrpc_done = self.authrpc_done;
         let authrpc_classifier_gate = self.authrpc_classifier_gate;
+        let authrpc_log_drain = self.authrpc_log_drain;
         let authrpc_cancel = cancel_token.clone();
         let authrpc_server = async move {
             let _done_guard = authrpc_done.drop_guard();
-            serve_authrpc_isolated(
+            let res = serve_authrpc_isolated(
                 authrpc_listener,
                 authrpc_router,
                 authrpc_cancel,
                 authrpc_classifier_gate,
             )
-            .await
+            .await;
+            let drain_deadline = std::time::Instant::now() + AUTHRPC_LOG_DRAIN_TIMEOUT;
+            let _ = authrpc_log_drain.drain_until(drain_deadline).await;
+            res
         };
 
         let ws_shutdown = shutdown_signal(cancel_token.clone());
@@ -1519,9 +1760,13 @@ const AUTHRPC_ADMITTED_WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// shutdown after the server and classifier tasks finish draining.
 const AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum time Auth-RPC shutdown waits for accepted off-executor block performance and
+/// correlation logs to finish emitting before completing `authrpc_done`.
+const AUTHRPC_LOG_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Upper bound on total Auth-RPC shutdown time (connection drain + handler cancel grace +
 /// classifier drain + classifier cancel grace + admitted write drain + runtime blocking
-/// shutdown + margin). Used
+/// shutdown + deferred log drain + margin). Used
 /// by node shutdown so the database is not flushed/closed while Auth-RPC classifiers or
 /// handlers are still running.
 pub const AUTHRPC_MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(
@@ -1531,6 +1776,7 @@ pub const AUTHRPC_MAX_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(
         + AUTHRPC_HANDLER_CANCEL_GRACE.as_secs()
         + AUTHRPC_ADMITTED_WRITE_DRAIN_TIMEOUT.as_secs()
         + AUTHRPC_RUNTIME_SHUTDOWN_TIMEOUT.as_secs()
+        + AUTHRPC_LOG_DRAIN_TIMEOUT.as_secs()
         + 1,
 );
 
@@ -2282,6 +2528,19 @@ where
     write_batch_vectored(responses)
 }
 
+fn is_new_payload_method(method: &str) -> bool {
+    matches!(
+        method,
+        "engine_newPayloadV1"
+            | "engine_newPayloadV2"
+            | "engine_newPayloadV3"
+            | "engine_newPayloadV4"
+            | "engine_newPayloadV5"
+            | "engine_newPayloadWithWitnessV4"
+            | "engine_newPayloadWithWitnessV5"
+    )
+}
+
 /// Serves an Auth-RPC request. The JWT check and the body budget run before this as
 /// router layers (see [`authrpc_router`]), so only authenticated requests that fit the
 /// budget get their body read and parsed. Crate-private so it can only be served behind
@@ -2290,6 +2549,7 @@ pub(crate) async fn handle_authrpc_request(
     State(service_context): State<RpcApiContext>,
     body: String,
     body_permit: Option<BodyBudgetPermit>,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<Response, StatusCode> {
     /// The `engine_newPayload` versions served from the raw body.
     enum RawNewPayload {
@@ -2360,6 +2620,14 @@ pub(crate) async fn handle_authrpc_request(
         }
     };
 
+    let ingress_window = if ethrex_blockchain::BLOCK_METRICS_ENABLED {
+        ingress_at.map(|at| {
+            ethrex_metrics::RestartWindow::from_age_secs(ethrex_metrics::restart_age_secs_at(at))
+        })
+    } else {
+        None
+    };
+
     if let AuthDispatch::NewPayload {
         id,
         method,
@@ -2381,6 +2649,7 @@ pub(crate) async fn handle_authrpc_request(
                         param_ranges,
                         detached_permit,
                         service_context,
+                        ingress_at,
                     )),
                 )
                 .await;
@@ -2389,7 +2658,17 @@ pub(crate) async fn handle_authrpc_request(
                     Err(err) => RpcOutcome::Error(get_error_kind(err)),
                 };
                 record_rpc_outcome("engine", method, outcome);
-                return Ok(json_http_response(StatusCode::OK, response_bytes(&id, res)));
+                let response = json_http_response(StatusCode::OK, response_bytes(&id, res));
+                if ethrex_blockchain::BLOCK_METRICS_ENABLED
+                    && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+                {
+                    ethrex_metrics::blocks::METRICS_BLOCKS
+                        .observe_newpayload_ingress_to_response_ms_in_window(
+                            window,
+                            at.elapsed().as_secs_f64() * 1000.0,
+                        );
+                }
+                return Ok(response);
             }
         };
         let raw_res = record_async_duration(
@@ -2402,6 +2681,7 @@ pub(crate) async fn handle_authrpc_request(
                 param_ranges,
                 detached_permit,
                 service_context,
+                ingress_at,
             )),
         )
         .await;
@@ -2410,18 +2690,28 @@ pub(crate) async fn handle_authrpc_request(
             Err(err) => RpcOutcome::Error(get_error_kind(err)),
         };
         record_rpc_outcome("engine", method, outcome);
-        return match raw_res {
-            Ok(json_bytes) => Ok((
+        let response = match raw_res {
+            Ok(json_bytes) => (
                 StatusCode::OK,
                 [(axum::http::header::CONTENT_TYPE, "application/json")],
                 json_bytes,
             )
-                .into_response()),
-            Err(err) => Ok(json_http_response(
+                .into_response(),
+            Err(err) => json_http_response(
                 StatusCode::OK,
                 response_bytes(&id, Err::<RpcOutput, _>(err)),
-            )),
+            ),
         };
+        if ethrex_blockchain::BLOCK_METRICS_ENABLED
+            && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+        {
+            ethrex_metrics::blocks::METRICS_BLOCKS
+                .observe_newpayload_ingress_to_response_ms_in_window(
+                    window,
+                    at.elapsed().as_secs_f64() * 1000.0,
+                );
+        }
+        return Ok(response);
     }
 
     // All non-newPayload paths own their parsed params, so release the raw HTTP body now.
@@ -2438,7 +2728,7 @@ pub(crate) async fn handle_authrpc_request(
         return Ok(Json(err).into_response());
     }
 
-    let body = match wrapper {
+    let (body, new_payload_count) = match wrapper {
         RpcRequestWrapper::Single(req) => {
             if matches!(
                 req.method.as_str(),
@@ -2470,21 +2760,43 @@ pub(crate) async fn handle_authrpc_request(
                     )),
                 };
             }
-            let res = dispatch_authrpc_request(&req, service_context).await;
-            response_bytes(&req.id, res)
+            let count = usize::from(is_new_payload_method(req.method.as_str()));
+            let res =
+                dispatch_authrpc_request_with_ingress(&req, service_context, ingress_at).await;
+            (response_bytes(&req.id, res), count)
         }
         // Engine calls in one batch keep their order: a `forkchoiceUpdated` may name the
         // block a `newPayload` before it carries.
         RpcRequestWrapper::Multiple(requests) => {
             let mut responses: Vec<ResponseBytes> = Vec::with_capacity(requests.len());
+            let mut count = 0usize;
             for req in requests {
-                let res = dispatch_authrpc_request(&req, service_context.clone()).await;
+                if is_new_payload_method(req.method.as_str()) {
+                    count += 1;
+                }
+                let res = dispatch_authrpc_request_with_ingress(
+                    &req,
+                    service_context.clone(),
+                    ingress_at,
+                )
+                .await;
                 responses.push(response_bytes(&req.id, res).into());
             }
-            write_batch(responses)
+            (write_batch(responses), count)
         }
     };
-    Ok(json_http_response(StatusCode::OK, body))
+    let response = json_http_response(StatusCode::OK, body);
+    if ethrex_blockchain::BLOCK_METRICS_ENABLED
+        && new_payload_count > 0
+        && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+    {
+        let elapsed_ms = at.elapsed().as_secs_f64() * 1000.0;
+        for _ in 0..new_payload_count {
+            ethrex_metrics::blocks::METRICS_BLOCKS
+                .observe_newpayload_ingress_to_response_ms_in_window(window, elapsed_ms);
+        }
+    }
+    Ok(response)
 }
 
 /// One response, as its own buffer.
@@ -3121,16 +3433,25 @@ async fn map_public_namespace(
 /// [`map_authrpc_requests`] for the authenticated endpoint, answering the
 /// `engine_forkchoiceUpdated` versions with their results serialized directly, with no
 /// JSON tree in between, byte for byte as the tree is written.
+#[cfg(test)]
 pub(crate) async fn dispatch_authrpc_request(
     req: &RpcRequest,
     context: RpcApiContext,
+) -> Result<RpcOutput, RpcErr> {
+    dispatch_authrpc_request_with_ingress(req, context, None).await
+}
+
+async fn dispatch_authrpc_request_with_ingress(
+    req: &RpcRequest,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
 ) -> Result<RpcOutput, RpcErr> {
     match req.method.as_str() {
         "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, context).await,
         "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, context).await,
         "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, context).await,
         "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, context).await,
-        _ => map_authrpc_requests(req, context)
+        _ => map_authrpc_requests_with_ingress(req, context, ingress_at)
             .await
             .map(RpcOutput::Value),
     }
@@ -3141,8 +3462,18 @@ pub async fn map_authrpc_requests(
     req: &RpcRequest,
     context: RpcApiContext,
 ) -> Result<Value, RpcErr> {
+    map_authrpc_requests_with_ingress(req, context, None).await
+}
+
+async fn map_authrpc_requests_with_ingress(
+    req: &RpcRequest,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+) -> Result<Value, RpcErr> {
     match req.namespace() {
-        Ok(RpcNamespace::Engine) => map_engine_requests(req, context).await,
+        Ok(RpcNamespace::Engine) => {
+            map_engine_requests_with_ingress(req, context, ingress_at).await
+        }
         Ok(RpcNamespace::Eth) => map_eth_requests(req, context).await,
         // A known namespace that this port does not serve is not the same as an
         // unparseable method name, which `namespace()` already rejects.
@@ -3307,6 +3638,37 @@ pub async fn map_debug_requests(req: &RpcRequest, context: RpcApiContext) -> Res
     }
 }
 
+async fn call_handler_with_ingress<H, F, Fut>(
+    req: &RpcRequest,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+    run: F,
+) -> Result<Value, RpcErr>
+where
+    H: RpcHandler,
+    F: FnOnce(H, RpcApiContext, Option<std::time::Instant>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, RpcErr>>,
+{
+    let request = H::parse(&req.params)?;
+    let namespace = match req.namespace() {
+        Ok(RpcNamespace::Engine) => "engine",
+        _ => "rpc",
+    };
+    let method = req.method.as_str();
+    let result = record_async_duration(
+        namespace,
+        method,
+        Box::pin(run(request, context, ingress_at)),
+    )
+    .await;
+    let outcome = match &result {
+        Ok(_) => RpcOutcome::Success,
+        Err(err) => RpcOutcome::Error(get_error_kind(err)),
+    };
+    record_rpc_outcome(namespace, method, outcome);
+    result
+}
+
 /// Routes `engine_*` namespace requests to their handlers.
 ///
 /// These are Engine API methods used by consensus clients (e.g., Lighthouse, Prysm)
@@ -3323,6 +3685,14 @@ pub async fn map_engine_requests(
     req: &RpcRequest,
     context: RpcApiContext,
 ) -> Result<Value, RpcErr> {
+    map_engine_requests_with_ingress(req, context, None).await
+}
+
+async fn map_engine_requests_with_ingress(
+    req: &RpcRequest,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+) -> Result<Value, RpcErr> {
     match req.method.as_str() {
         "engine_exchangeCapabilities" => ExchangeCapabilitiesRequest::call(req, context).await,
         "engine_forkchoiceUpdatedV1" => Box::pin(ForkChoiceUpdatedV1::call(req, context)).await,
@@ -3337,16 +3707,62 @@ pub async fn map_engine_requests(
         // lightweight `forkchoiceUpdated` poll must reserve — otherwise a single
         // poll overflows the 2 MB tokio worker stack in unoptimized debug builds.
         "engine_newPayloadWithWitnessV5" => {
-            Box::pin(NewPayloadWithWitnessV5Request::call(req, context)).await
+            Box::pin(call_handler_with_ingress(
+                req,
+                context,
+                ingress_at,
+                |r: NewPayloadWithWitnessV5Request, ctx, ing| async move {
+                    r.handle_with_ingress(ctx, ing).await
+                },
+            ))
+            .await
         }
         "engine_newPayloadWithWitnessV4" => {
-            Box::pin(NewPayloadWithWitnessV4Request::call(req, context)).await
+            Box::pin(call_handler_with_ingress(
+                req,
+                context,
+                ingress_at,
+                |r: NewPayloadWithWitnessV4Request, ctx, ing| async move {
+                    r.handle_with_ingress(ctx, ing).await
+                },
+            ))
+            .await
         }
-        "engine_newPayloadV5" => Box::pin(NewPayloadV5Request::call(req, context)).await,
-        "engine_newPayloadV4" => Box::pin(NewPayloadV4Request::call(req, context)).await,
-        "engine_newPayloadV3" => Box::pin(NewPayloadV3Request::call(req, context)).await,
-        "engine_newPayloadV2" => NewPayloadV2Request::call(req, context).await,
-        "engine_newPayloadV1" => NewPayloadV1Request::call(req, context).await,
+        "engine_newPayloadV5" => Box::pin(call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV5Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        ))
+        .await,
+        "engine_newPayloadV4" => Box::pin(call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV4Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        ))
+        .await,
+        "engine_newPayloadV3" => Box::pin(call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV3Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        ))
+        .await,
+        "engine_newPayloadV2" => call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV2Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        )
+        .await,
+        "engine_newPayloadV1" => call_handler_with_ingress(
+            req,
+            context,
+            ingress_at,
+            |r: NewPayloadV1Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
+        )
+        .await,
         "engine_exchangeTransitionConfigurationV1" => {
             ExchangeTransitionConfigV1Req::call(req, context).await
         }
@@ -6416,5 +6832,28 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admitted_stash_write_lands_before_final_flush_on_fallback_runtime() {
         admitted_stash_write_lands_before_final_flush(AuthRpcRuntimeKind::Fallback).await;
+    }
+
+    #[test]
+    fn is_new_payload_method_matches_all_versions_only() {
+        for m in [
+            "engine_newPayloadV1",
+            "engine_newPayloadV2",
+            "engine_newPayloadV3",
+            "engine_newPayloadV4",
+            "engine_newPayloadV5",
+            "engine_newPayloadWithWitnessV4",
+            "engine_newPayloadWithWitnessV5",
+        ] {
+            assert!(is_new_payload_method(m), "expected {m} to match");
+        }
+        for m in [
+            "engine_forkchoiceUpdatedV3",
+            "engine_getBlobsV2",
+            "engine_exchangeCapabilities",
+            "eth_blockNumber",
+        ] {
+            assert!(!is_new_payload_method(m), "did not expect {m} to match");
+        }
     }
 }

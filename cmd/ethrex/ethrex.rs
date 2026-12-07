@@ -250,6 +250,7 @@ fn default_tokio_threads(fast_cpus: usize) -> usize {
 }
 
 fn main() -> eyre::Result<()> {
+    let _ = ethrex_metrics::init_boot_instant();
     let CLI { opts, command } = CLI::parse();
 
     let fast_cpus = ethrex_common::utils::effective_fast_cpus();
