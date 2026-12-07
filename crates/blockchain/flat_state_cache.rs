@@ -277,10 +277,12 @@ impl From<BlockStateChanges> for InternalBlockStateChanges {
 /// A slab entry, keyed by [`Keyed::Key`].
 trait Keyed: Copy {
     type Key: Copy + Eq;
-    fn key(&self) -> Self::Key;
+    fn matches_key(&self, key: &Self::Key) -> bool;
+    fn matches_entry(&self, other: &Self) -> bool;
 }
 
 /// A cached storage slot. The value of an absent or zeroed slot is cached as zero too.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SlotEntry {
     address: [u8; 20],
@@ -293,11 +295,24 @@ struct SlotEntry {
 
 const _: () = assert!(size_of::<SlotEntry>() == 88);
 
+impl SlotEntry {
+    #[cfg(test)]
+    fn key(&self) -> ([u8; 20], [u8; 32]) {
+        (self.address, self.slot)
+    }
+}
+
 impl Keyed for SlotEntry {
     type Key = ([u8; 20], [u8; 32]);
 
-    fn key(&self) -> Self::Key {
-        (self.address, self.slot)
+    #[inline(always)]
+    fn matches_key(&self, key: &Self::Key) -> bool {
+        self.address == key.0 && self.slot == key.1
+    }
+
+    #[inline(always)]
+    fn matches_entry(&self, other: &Self) -> bool {
+        self.address == other.address && self.slot == other.slot
     }
 }
 
@@ -314,8 +329,14 @@ struct AccountEntry {
 impl Keyed for AccountEntry {
     type Key = [u8; 20];
 
-    fn key(&self) -> Self::Key {
-        self.address
+    #[inline(always)]
+    fn matches_key(&self, key: &Self::Key) -> bool {
+        self.address == *key
+    }
+
+    #[inline(always)]
+    fn matches_entry(&self, other: &Self) -> bool {
+        self.address == other.address
     }
 }
 
@@ -618,20 +639,36 @@ impl<E: Keyed> Slab<E> {
             .saturating_add(self.table.allocation_size())
     }
 
-    fn position(&self, probe: u64, key: E::Key) -> Option<usize> {
+    #[inline]
+    fn position(&self, probe: u64, key: &E::Key) -> Option<usize> {
         let entries = &self.entries;
         self.table
             .find(probe, |&i| {
                 usize::try_from(i)
                     .ok()
                     .and_then(|i| entries.get(i))
-                    .is_some_and(|entry| entry.key() == key)
+                    .is_some_and(|entry| entry.matches_key(key))
             })
             .and_then(|&i| usize::try_from(i).ok())
     }
 
-    /// The entry under `key`, raising its SIEVE count. Takes `&self`: callers hold the read lock.
-    fn get(&self, probe: u64, key: E::Key) -> Option<E> {
+    #[inline]
+    fn position_of_entry(&self, probe: u64, target: &E) -> Option<usize> {
+        let entries = &self.entries;
+        self.table
+            .find(probe, |&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .is_some_and(|entry| entry.matches_entry(target))
+            })
+            .and_then(|&i| usize::try_from(i).ok())
+    }
+
+    /// Projects the entry under `key`, raising its SIEVE count. Takes `&self`: callers hold
+    /// the read lock.
+    #[inline]
+    fn get_with<R>(&self, probe: u64, key: &E::Key, f: impl FnOnce(&E) -> R) -> Option<R> {
         let i = self.position(probe, key)?;
         if let Some(meta) = self.meta.get(i) {
             let current = meta.load(Ordering::Relaxed);
@@ -639,11 +676,18 @@ impl<E: Keyed> Slab<E> {
                 meta.store(current.saturating_add(1), Ordering::Relaxed);
             }
         }
-        self.entries.get(i).copied()
+        self.entries.get(i).map(f)
+    }
+
+    /// Projects the entry under `key`, leaving its count alone.
+    #[inline]
+    fn peek_with<R>(&self, probe: u64, key: &E::Key, f: impl FnOnce(&E) -> R) -> Option<R> {
+        self.entries.get(self.position(probe, key)?).map(f)
     }
 
     /// The entry under `key`, leaving its count alone.
-    fn peek(&self, probe: u64, key: E::Key) -> Option<E> {
+    #[inline]
+    fn peek(&self, probe: u64, key: &E::Key) -> Option<E> {
         self.entries.get(self.position(probe, key)?).copied()
     }
 
@@ -651,7 +695,7 @@ impl<E: Keyed> Slab<E> {
     /// or as a new entry with a count of 0, evicting one if the shard is full. A shard that can
     /// hold no entry stores nothing.
     fn upsert(&mut self, probe: u64, entry: E, max_entries: usize, rehash: &impl Fn(&E) -> u64) {
-        if let Some(i) = self.position(probe, entry.key()) {
+        if let Some(i) = self.position_of_entry(probe, &entry) {
             if let Some(slot) = self.entries.get_mut(i) {
                 *slot = entry;
             }
@@ -668,7 +712,7 @@ impl<E: Keyed> Slab<E> {
         max_entries: usize,
         rehash: &impl Fn(&E) -> u64,
     ) -> bool {
-        if self.position(probe, entry.key()).is_none() {
+        if self.position_of_entry(probe, &entry).is_none() {
             self.insert_new(probe, entry, max_entries, rehash);
             true
         } else {
@@ -769,7 +813,7 @@ impl<E: Keyed> Slab<E> {
         max_entries: usize,
         rehash: &impl Fn(&E) -> u64,
     ) -> Result<bool, ()> {
-        if self.position(probe, entry.key()).is_some() {
+        if self.position_of_entry(probe, &entry).is_some() {
             return Ok(false);
         }
         if !self.has_free_preallocated_slot(max_entries) {
@@ -789,7 +833,7 @@ impl<E: Keyed> Slab<E> {
         max_entries: usize,
         rehash: &impl Fn(&E) -> u64,
     ) -> Result<(), ()> {
-        if let Some(i) = self.position(probe, entry.key()) {
+        if let Some(i) = self.position_of_entry(probe, &entry) {
             if let Some(slot) = self.entries.get_mut(i) {
                 *slot = entry;
             }
@@ -999,7 +1043,7 @@ impl<E: Keyed> Slab<E> {
     }
 
     /// Drops the entry under `key`, if any, leaving its position free.
-    fn remove(&mut self, probe: u64, key: E::Key) {
+    fn remove(&mut self, probe: u64, key: &E::Key) {
         let Some(index) = self.position(probe, key) else {
             return;
         };
@@ -1106,6 +1150,88 @@ impl std::ops::Deref for SizedChanges {
     }
 }
 
+/// Immutable snapshot of active wipe generations captured under [`FlatStateCache::control`]
+/// for a stable cache epoch. Shared across views via `Arc` so slot reads and fills never acquire
+/// the global [`FlatStateCache::wipes`] `RwLock`.
+struct WipeSnapshot {
+    /// 512-bit (1 cache line) 2-probe Bloom filter over `Address` bytes. Active while
+    /// `gens.len() <= Self::BLOOM_MAX_ENTRIES` so non-wiped accounts skip map probing.
+    bloom: [u64; 8],
+    bloom_enabled: bool,
+    gens: SeededHashMap<Address, u32>,
+}
+
+impl WipeSnapshot {
+    const BLOOM_MAX_ENTRIES: usize = 128;
+
+    fn from_map(gens: SeededHashMap<Address, u32>) -> Self {
+        let bloom_enabled = gens.len() <= Self::BLOOM_MAX_ENTRIES;
+        let mut bloom = [0u64; 8];
+        if bloom_enabled {
+            for addr in gens.keys() {
+                let (i1, b1, i2, b2) = Self::bloom_bits(addr);
+                bloom[i1] |= b1;
+                bloom[i2] |= b2;
+            }
+        }
+        Self {
+            bloom,
+            bloom_enabled,
+            gens,
+        }
+    }
+
+    #[inline(always)]
+    fn bloom_bits(addr: &Address) -> (usize, u64, usize, u64) {
+        let lo = u64::from_ne_bytes([
+            addr.0[12], addr.0[13], addr.0[14], addr.0[15], addr.0[16], addr.0[17], addr.0[18],
+            addr.0[19],
+        ]);
+        let hi = u64::from_ne_bytes([
+            addr.0[0], addr.0[1], addr.0[2], addr.0[3], addr.0[4], addr.0[5], addr.0[6], addr.0[7],
+        ]) ^ u64::from(u32::from_ne_bytes([
+            addr.0[8], addr.0[9], addr.0[10], addr.0[11],
+        ]));
+        let h1 = lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hi;
+        let h2 = hi.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ lo.rotate_right(29);
+        let p1 = ((h1 >> 55) as usize) & 0x1ff;
+        let p2 = ((h2 >> 55) as usize) & 0x1ff;
+        (p1 >> 6, 1u64 << (p1 & 63), p2 >> 6, 1u64 << (p2 & 63))
+    }
+
+    #[inline(always)]
+    fn gen_of(&self, address: &Address) -> u32 {
+        if self.bloom_enabled {
+            let (i1, b1, i2, b2) = Self::bloom_bits(address);
+            if (self.bloom[i1] & b1) == 0 || (self.bloom[i2] & b2) == 0 {
+                return 0;
+            }
+        }
+        self.gens.get(address).copied().unwrap_or(0)
+    }
+}
+
+/// Cache-line-isolated `AtomicU64` so hot seqlock reads do not false-share a cache line with
+/// writer-mutated queue/control fields.
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
+
+impl AlignedAtomicU64 {
+    const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    #[inline(always)]
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    #[inline(always)]
+    fn fetch_add(&self, value: u64, ordering: Ordering) -> u64 {
+        self.0.fetch_add(value, ordering)
+    }
+}
+
 #[derive(Default)]
 struct Control {
     tip: Option<Tip>,
@@ -1118,6 +1244,9 @@ struct Control {
     queue: VecDeque<SizedChanges>,
     /// [`changes_bytes`] summed over `queue`.
     queue_bytes: usize,
+    /// Cached immutable snapshot of [`FlatStateCache::wipes`] for the current epoch; cleared
+    /// before any mutation of `wipes` and refreshed when wipes are non-empty.
+    wipes_snapshot: Option<Arc<WipeSnapshot>>,
 }
 
 /// A window in which the epoch is odd while the cache changes, closed by [`Self::finish`].
@@ -1176,7 +1305,7 @@ pub struct FlatStateCache {
     account_max_entries: usize,
     /// Whether attaching needs the store's flat key-value table to be complete.
     needs_complete_flat_key_values: bool,
-    epoch: AtomicU64,
+    epoch: AlignedAtomicU64,
     /// Bumped each time the cache is emptied; see [`BlockStateChanges::generation`].
     generation: AtomicU64,
     /// Bumped on every full clear AND every slot-only reset (`reset_slots_locked`) so
@@ -1235,7 +1364,7 @@ impl FlatStateCache {
             slot_max_entries: max_entries_for(slot_shard, size_of::<SlotEntry>()),
             account_max_entries: max_entries_for(account_shard, size_of::<AccountEntry>()),
             needs_complete_flat_key_values,
-            epoch: AtomicU64::new(0),
+            epoch: AlignedAtomicU64::new(0),
             generation: AtomicU64::new(0),
             slot_generation: AtomicU64::new(0),
             tip_seq: AtomicU64::new(0),
@@ -1293,109 +1422,159 @@ impl FlatStateCache {
         self.accounts.get(shard_index(hash))
     }
 
+    #[inline(always)]
     fn epoch_is(&self, epoch: u64) -> bool {
         self.epoch.load(Ordering::Acquire) == epoch
     }
 
-    /// The account's current wipe generation, or `None` if the map is unreadable.
-    fn gen_of(&self, address: &Address) -> Option<u32> {
+    /// Captures the immutable [`WipeSnapshot`] for the current stable epoch under `control`.
+    /// Returns `None` only when `non_blocking` is true and `self.wipes` cannot be read without
+    /// blocking.
+    fn capture_wipes_snapshot(
+        &self,
+        control: &mut Control,
+        non_blocking: bool,
+    ) -> Option<Option<Arc<WipeSnapshot>>> {
         if !self.has_wipes.load(Ordering::Acquire) {
-            return Some(0);
+            control.wipes_snapshot = None;
+            return Some(None);
         }
-        Some(self.wipes.read().ok()?.get(address).copied().unwrap_or(0))
+        if let Some(snap) = &control.wipes_snapshot {
+            return Some(Some(Arc::clone(snap)));
+        }
+        let wipes = if non_blocking {
+            match self.wipes.try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        } else {
+            self.wipes.read().unwrap_or_else(PoisonError::into_inner)
+        };
+        if wipes.is_empty() {
+            drop(wipes);
+            self.has_wipes.store(false, Ordering::Release);
+            control.wipes_snapshot = None;
+            return Some(None);
+        }
+        let snap = Arc::new(WipeSnapshot::from_map(wipes.clone()));
+        control.wipes_snapshot = Some(Arc::clone(&snap));
+        Some(Some(snap))
     }
 
-    /// Non-blocking version of [`Self::gen_of`] for speculative warm-start. Returns `None` if
-    /// the wipe map lock is contended or poisoned.
-    fn try_gen_of(&self, address: &Address) -> Option<u32> {
+    /// Refreshes `control.wipes_snapshot` off the foreground attach path after a wipe mutation.
+    fn refresh_wipes_snapshot(&self, control: &mut Control) {
         if !self.has_wipes.load(Ordering::Acquire) {
-            return Some(0);
+            control.wipes_snapshot = None;
+            return;
         }
-        Some(
-            self.wipes
-                .try_read()
-                .ok()?
-                .get(address)
-                .copied()
-                .unwrap_or(0),
-        )
+        let wipes = self.wipes.read().unwrap_or_else(PoisonError::into_inner);
+        if wipes.is_empty() {
+            drop(wipes);
+            self.has_wipes.store(false, Ordering::Release);
+            control.wipes_snapshot = None;
+        } else {
+            control.wipes_snapshot = Some(Arc::new(WipeSnapshot::from_map(wipes.clone())));
+        }
     }
 
     /// Non-blocking account peek (`None` = contended/stale, `Some(None)` = absent,
-    /// `Some(Some(entry))` = cached). Leaves SIEVE counters untouched.
-    fn try_peek_account(&self, epoch: u64, address: Address) -> Option<Option<AccountEntry>> {
+    /// `Some(Some(acct))` = cached). Leaves SIEVE counters untouched.
+    fn try_peek_account(&self, epoch: u64, address: Address) -> Option<Option<FlatAccount>> {
         if !self.epoch_is(epoch) {
             return None;
         }
         let hash = self.account_hash(&address.0);
         let shard = self.account_shard(hash)?;
         let slab = shard.0.try_read().ok()?;
-        let found = slab.peek(probe_hash(hash), address.0);
+        let found = slab.peek_with(probe_hash(hash), &address.0, |entry| FlatAccount {
+            state: entry.state,
+            hashed_address: H256(entry.hashed_address),
+        });
         drop(slab);
         self.epoch_is(epoch).then_some(found)
     }
 
     /// Non-blocking slot peek (`None` = contended/stale, `Some(None)` = absent,
     /// `Some(Some(val))` = cached). Leaves SIEVE counters untouched.
-    fn try_peek_slot(&self, epoch: u64, address: Address, key: H256) -> Option<Option<U256>> {
+    fn try_peek_slot(
+        &self,
+        epoch: u64,
+        address: Address,
+        key: H256,
+        wipes: Option<&WipeSnapshot>,
+    ) -> Option<Option<U256>> {
         if !self.epoch_is(epoch) {
             return None;
         }
-        let wipe_gen = self.try_gen_of(&address)?;
         let hash = self.slot_hash(&address.0, &key.0);
         let shard = self.slot_shard(hash)?;
         let slab = shard.0.try_read().ok()?;
-        let found = slab
-            .peek(probe_hash(hash), (address.0, key.0))
-            .filter(|entry| entry.wipe_gen == wipe_gen)
-            .map(|entry| U256(entry.value));
+        let found = slab.peek_with(probe_hash(hash), &(address.0, key.0), |entry| {
+            (entry.wipe_gen, entry.value)
+        });
         drop(slab);
-        self.epoch_is(epoch).then_some(found)
+        if !self.epoch_is(epoch) {
+            return None;
+        }
+        let Some((entry_gen, entry_value)) = found else {
+            return Some(None);
+        };
+        let wipe_gen = match wipes {
+            None => 0,
+            Some(snap) => snap.gen_of(&address),
+        };
+        Some((entry_gen == wipe_gen).then_some(U256(entry_value)))
     }
 
-    fn read_account(&self, epoch: u64, address: Address) -> Option<AccountEntry> {
+    #[inline]
+    fn read_account(&self, epoch: u64, address: Address) -> Option<FlatAccount> {
         if !self.epoch_is(epoch) {
             return None;
         }
         pause_after_epoch_check();
         let hash = self.account_hash(&address.0);
-        let found = self
-            .account_shard(hash)?
-            .0
-            .read()
-            .ok()?
-            .get(probe_hash(hash), address.0);
-        self.epoch_is(epoch).then_some(found)?
+        let found = self.account_shard(hash)?.0.read().ok()?.get_with(
+            probe_hash(hash),
+            &address.0,
+            |entry| FlatAccount {
+                state: entry.state,
+                hashed_address: H256(entry.hashed_address),
+            },
+        )?;
+        self.epoch_is(epoch).then_some(found)
     }
 
+    #[inline]
     fn read_slot(
         &self,
         epoch: u64,
         address: Address,
         key: H256,
+        wipes: Option<&WipeSnapshot>,
         gen_override: Option<u32>,
     ) -> Option<U256> {
         if !self.epoch_is(epoch) {
             return None;
         }
         pause_after_epoch_check();
-        let wipe_gen = match gen_override {
-            Some(wipe_gen) => wipe_gen,
-            None => self.gen_of(&address)?,
-        };
         let hash = self.slot_hash(&address.0, &key.0);
-        let found = self
-            .slot_shard(hash)?
-            .0
-            .read()
-            .ok()?
-            .get(probe_hash(hash), (address.0, key.0));
+        let (entry_gen, entry_value) = self.slot_shard(hash)?.0.read().ok()?.get_with(
+            probe_hash(hash),
+            &(address.0, key.0),
+            |entry| (entry.wipe_gen, entry.value),
+        )?;
         if !self.epoch_is(epoch) {
             return None;
         }
-        found
-            .filter(|entry| entry.wipe_gen == wipe_gen)
-            .map(|entry| U256(entry.value))
+        let wipe_gen = match gen_override {
+            Some(wipe_gen) => wipe_gen,
+            None => match wipes {
+                None => 0,
+                Some(snap) => snap.gen_of(&address),
+            },
+        };
+        (entry_gen == wipe_gen).then_some(U256(entry_value))
     }
 
     fn fill_account(&self, epoch: u64, address: Address, state: AccountState) -> Option<H256> {
@@ -1503,13 +1682,21 @@ impl FlatStateCache {
         outcome
     }
 
-    fn fill_slot(&self, epoch: u64, address: Address, key: H256, value: U256) {
+    fn fill_slot(
+        &self,
+        epoch: u64,
+        address: Address,
+        key: H256,
+        value: U256,
+        wipes: Option<&WipeSnapshot>,
+    ) {
         if self.slot_max_entries == 0 || !self.epoch_is(epoch) {
             return;
         }
         pause_after_epoch_check();
-        let Some(wipe_gen) = self.gen_of(&address) else {
-            return;
+        let wipe_gen = match wipes {
+            None => 0,
+            Some(snap) => snap.gen_of(&address),
         };
         let entry = SlotEntry {
             address: address.0,
@@ -1529,8 +1716,8 @@ impl FlatStateCache {
         }
         let probe = probe_hash(hash);
         let rehash = |entry: &SlotEntry| probe_hash(self.slot_hash(&entry.address, &entry.slot));
-        match slab.peek(probe, (address.0, key.0)) {
-            Some(held) if held.wipe_gen == wipe_gen => {}
+        match slab.peek_with(probe, &(address.0, key.0), |held| held.wipe_gen) {
+            Some(held_gen) if held_gen == wipe_gen => {}
             Some(_) => slab.upsert(probe, entry, self.slot_max_entries, &rehash),
             None => slab.insert_new(probe, entry, self.slot_max_entries, &rehash),
         }
@@ -1542,6 +1729,7 @@ impl FlatStateCache {
         address: Address,
         key: H256,
         value: U256,
+        wipes: Option<&WipeSnapshot>,
         should_cancel: &dyn Fn() -> bool,
     ) -> WarmFillOutcome {
         if should_cancel() {
@@ -1551,8 +1739,9 @@ impl FlatStateCache {
             return WarmFillOutcome::Stale;
         }
         pause_after_epoch_check();
-        let Some(wipe_gen) = self.try_gen_of(&address) else {
-            return WarmFillOutcome::Contended;
+        let wipe_gen = match wipes {
+            None => 0,
+            Some(snap) => snap.gen_of(&address),
         };
         let entry = SlotEntry {
             address: address.0,
@@ -1601,8 +1790,8 @@ impl FlatStateCache {
             let probe = probe_hash(hash);
             let rehash =
                 |entry: &SlotEntry| probe_hash(self.slot_hash(&entry.address, &entry.slot));
-            if let Some(held) = slab.peek(probe, (address.0, key.0))
-                && held.wipe_gen == wipe_gen
+            if let Some(held_gen) = slab.peek_with(probe, &(address.0, key.0), |held| held.wipe_gen)
+                && held_gen == wipe_gen
             {
                 return WarmFillOutcome::AlreadyPresent;
             }
@@ -1624,14 +1813,17 @@ impl FlatStateCache {
 
     fn view(
         self: &Arc<Self>,
+        control: &mut Control,
         fills: bool,
         overlay: Option<ForkOverlay>,
         state_root: Option<H256>,
     ) -> Arc<FlatStateView> {
+        let wipes = self.capture_wipes_snapshot(control, false).flatten();
         Arc::new(FlatStateView {
             cache: Arc::clone(self),
             epoch: self.epoch.load(Ordering::Acquire),
             fills: AtomicBool::new(fills),
+            wipes,
             overlay,
             state_root,
         })
@@ -1732,20 +1924,22 @@ impl FlatStateCache {
             fork,
         };
         match control.tip {
-            Some(tip) if tip == parent => return Some(self.view(fills, None, parent_state_root)),
+            Some(tip) if tip == parent => {
+                return Some(self.view(control, fills, None, parent_state_root));
+            }
             Some(tip) if tip.hash == parent_hash => {
                 self.clear_locked(control);
                 self.adopt(control, parent);
-                return Some(self.view(fills, None, parent_state_root));
+                return Some(self.view(control, fills, None, parent_state_root));
             }
             None => {
                 self.adopt(control, parent);
-                return Some(self.view(fills, None, parent_state_root));
+                return Some(self.view(control, fills, None, parent_state_root));
             }
             Some(_) => {}
         }
         if let Some(overlay) = self.overlay_for(control, parent_hash) {
-            return Some(self.view(false, Some(overlay), parent_state_root));
+            return Some(self.view(control, false, Some(overlay), parent_state_root));
         }
         if let Some((depth, branch)) = self.branch_to(control, parent_hash) {
             for _ in 0..depth {
@@ -1755,13 +1949,13 @@ impl FlatStateCache {
                 self.apply_block(control, changes);
             }
             if control.tip == Some(parent) {
-                return Some(self.view(fills, None, parent_state_root));
+                return Some(self.view(control, fills, None, parent_state_root));
             }
         }
         if parent_is_canonical() {
             self.clear_locked(control);
             self.adopt(control, parent);
-            return Some(self.view(fills, None, parent_state_root));
+            return Some(self.view(control, fills, None, parent_state_root));
         }
         None
     }
@@ -1798,7 +1992,7 @@ impl FlatStateCache {
                 hash: parent_hash,
                 fork,
             }))
-        .then(|| self.view(true, None, parent_state_root))
+        .then(|| self.view(&mut control, true, None, parent_state_root))
     }
 
     /// Non-blocking view attachment for speculative background warm-start.
@@ -1810,7 +2004,7 @@ impl FlatStateCache {
         if !self.is_enabled() {
             return TryViewOutcome::Disabled;
         }
-        let Ok(control) = self.control.try_lock() else {
+        let Ok(mut control) = self.control.try_lock() else {
             return TryViewOutcome::ContendedOrQueued;
         };
         if !control.queue.is_empty() {
@@ -1823,8 +2017,19 @@ impl FlatStateCache {
         if control.tip != Some(expected) {
             return TryViewOutcome::TipMismatch;
         }
+        let Some(wipes) = self.capture_wipes_snapshot(&mut control, true) else {
+            return TryViewOutcome::ContendedOrQueued;
+        };
+        let view = Arc::new(FlatStateView {
+            cache: Arc::clone(self),
+            epoch: self.epoch.load(Ordering::Acquire),
+            fills: AtomicBool::new(true),
+            wipes,
+            overlay: None,
+            state_root: None,
+        });
         TryViewOutcome::Attached {
-            view: self.view(true, None, None),
+            view,
             generation: self.generation(),
             slot_generation: self.slot_generation(),
         }
@@ -2077,6 +2282,7 @@ impl FlatStateCache {
     /// never be followed by a block of the branch it left.
     fn clear_locked(&self, control: &mut Control) {
         let odd = self.odd_epoch();
+        control.wipes_snapshot = None;
         let freed = self.empty_entries();
         control.tip = None;
         control.ring.clear();
@@ -2149,6 +2355,7 @@ impl FlatStateCache {
     /// expose, at that older state, slots cached for it after the reset.
     fn reset_slots_locked(&self, control: &mut Control) {
         let odd = self.odd_epoch();
+        control.wipes_snapshot = None;
         let freed_slots = self.empty_slot_shards();
         let freed_wipes = self.take_wipes();
         control.ring.clear();
@@ -2177,8 +2384,7 @@ impl FlatStateCache {
             .0
             .read()
             .ok()?
-            .peek(probe_hash(hash), address.0)
-            .map(|entry| entry.state)
+            .peek_with(probe_hash(hash), &address.0, |entry| entry.state)
     }
 
     fn normalize(&self, changes: &InternalBlockStateChanges) -> NormalizedChanges {
@@ -2359,6 +2565,7 @@ impl FlatStateCache {
         let odd = self.odd_epoch();
         let mut exhausted = false;
         if !normalized.wipes.is_empty() {
+            control.wipes_snapshot = None;
             let mut wipes = self.wipes.write().unwrap_or_else(PoisonError::into_inner);
             for address in &normalized.wipes {
                 let Some(wipe_gen) = self.next_gen() else {
@@ -2394,10 +2601,12 @@ impl FlatStateCache {
                 self.adopt(control, tip);
             }
             self.next_wipe_gen.store(1, Ordering::Relaxed);
-        } else if !normalized.wipes.is_empty()
-            && self.wipes.read().map_or(0, |wipes| wipes.len()) > WIPE_GENS_MAX_ENTRIES
-        {
-            self.reset_slots_locked(control);
+        } else if !normalized.wipes.is_empty() {
+            if self.wipes.read().map_or(0, |wipes| wipes.len()) > WIPE_GENS_MAX_ENTRIES {
+                self.reset_slots_locked(control);
+            } else {
+                self.refresh_wipes_snapshot(control);
+            }
         }
         debug!(
             block = %changes.block_hash,
@@ -2433,10 +2642,10 @@ impl FlatStateCache {
             for &(_, hash, address, entry) in run {
                 panic_while_applying();
                 let probe = probe_hash(hash);
-                undo.accounts.push((address, slab.peek(probe, address.0)));
+                undo.accounts.push((address, slab.peek(probe, &address.0)));
                 match entry {
                     Some(entry) => slab.upsert(probe, entry, self.account_max_entries, &rehash),
-                    None => slab.remove(probe, address.0),
+                    None => slab.remove(probe, &address.0),
                 }
             }
         }
@@ -2469,7 +2678,7 @@ impl FlatStateCache {
             for &(_, hash, address, key, value) in run {
                 let probe = probe_hash(hash);
                 undo.slots
-                    .push((address, key, slab.peek(probe, (address.0, key.0))));
+                    .push((address, key, slab.peek(probe, &(address.0, key.0))));
                 let entry = SlotEntry {
                     address: address.0,
                     wipe_gen: gens.get(&address).copied().unwrap_or(0),
@@ -2488,7 +2697,9 @@ impl FlatStateCache {
         };
         control.ring_bytes = control.ring_bytes.saturating_sub(undo.bytes());
         let odd = self.odd_epoch();
-        if !undo.gens.is_empty() {
+        let restored_wipes = !undo.gens.is_empty();
+        if restored_wipes {
+            control.wipes_snapshot = None;
             let mut wipes = self.wipes.write().unwrap_or_else(PoisonError::into_inner);
             for (address, prior) in undo.gens.iter().rev() {
                 match prior {
@@ -2496,6 +2707,7 @@ impl FlatStateCache {
                     None => wipes.remove(address),
                 };
             }
+            self.has_wipes.store(!wipes.is_empty(), Ordering::Release);
         }
         let account_rehash = |entry: &AccountEntry| probe_hash(self.account_hash(&entry.address));
         for (address, prior) in undo.accounts.iter().rev() {
@@ -2513,7 +2725,7 @@ impl FlatStateCache {
                         &account_rehash,
                     );
                 }
-                None => slab.remove(probe_hash(hash), address.0),
+                None => slab.remove(probe_hash(hash), &address.0),
             }
         }
         let slot_rehash =
@@ -2533,12 +2745,15 @@ impl FlatStateCache {
                         &slot_rehash,
                     );
                 }
-                None => slab.remove(probe_hash(hash), (address.0, key.0)),
+                None => slab.remove(probe_hash(hash), &(address.0, key.0)),
             }
         }
         control.tip = Some(undo.parent);
         self.bump_tip_seq();
         odd.finish();
+        if restored_wipes {
+            self.refresh_wipes_snapshot(control);
+        }
         debug!(block = %undo.block_hash, "Unwound a block from the flat state cache");
         true
     }
@@ -3137,6 +3352,9 @@ pub struct FlatStateView {
     cache: Arc<FlatStateCache>,
     epoch: u64,
     fills: AtomicBool,
+    /// Immutable snapshot of wipe generations pinned with `epoch` under `control`.
+    /// `None` when no accounts have an active wipe generation at `epoch`.
+    wipes: Option<Arc<WipeSnapshot>>,
     overlay: Option<ForkOverlay>,
     state_root: Option<H256>,
 }
@@ -3180,12 +3398,7 @@ impl FlatStateView {
         if self.overlay.is_some() {
             return None;
         }
-        self.cache.try_peek_account(self.epoch, address).map(|opt| {
-            opt.map(|entry| FlatAccount {
-                state: entry.state,
-                hashed_address: H256(entry.hashed_address),
-            })
-        })
+        self.cache.try_peek_account(self.epoch, address)
     }
 
     /// Non-blocking storage slot peek for speculative warm-start (`None` = contended/stale,
@@ -3195,7 +3408,8 @@ impl FlatStateView {
         if self.overlay.is_some() {
             return None;
         }
-        self.cache.try_peek_slot(self.epoch, address, key)
+        self.cache
+            .try_peek_slot(self.epoch, address, key, self.wipes.as_deref())
     }
 
     /// Speculative warm-start account fill that rechecks `should_cancel` before and under the
@@ -3225,48 +3439,60 @@ impl FlatStateView {
         if self.overlay.is_some() || !self.fills.load(Ordering::Relaxed) {
             return WarmFillOutcome::Stale;
         }
-        self.cache
-            .try_fill_slot_outcome(self.epoch, address, key, value, should_cancel)
+        self.cache.try_fill_slot_outcome(
+            self.epoch,
+            address,
+            key,
+            value,
+            self.wipes.as_deref(),
+            should_cancel,
+        )
     }
-}
 
-impl FlatStateLayer for FlatStateView {
-    fn account(&self, address: Address) -> Option<FlatAccount> {
-        let entry = match self
-            .overlay
-            .as_ref()
-            .and_then(|overlay| overlay.accounts.get(&address))
-        {
-            Some(prior) => {
-                // The overlay holds the parent state only while the cache stays where it was
-                // built.
-                if !self.cache.epoch_is(self.epoch) {
-                    return None;
-                }
-                (*prior)?
+    #[cold]
+    #[inline(never)]
+    fn account_with_overlay(&self, overlay: &ForkOverlay, address: Address) -> Option<FlatAccount> {
+        if let Some(prior) = overlay.accounts.get(&address) {
+            // The overlay holds the parent state only while the cache stays where it was built.
+            if !self.cache.epoch_is(self.epoch) {
+                return None;
             }
-            None => self.cache.read_account(self.epoch, address)?,
-        };
-        Some(FlatAccount {
-            state: entry.state,
-            hashed_address: H256(entry.hashed_address),
-        })
+            let entry = (*prior)?;
+            return Some(FlatAccount {
+                state: entry.state,
+                hashed_address: H256(entry.hashed_address),
+            });
+        }
+        self.cache.read_account(self.epoch, address)
     }
 
-    fn storage(&self, address: Address, key: H256) -> Option<U256> {
-        let Some(overlay) = &self.overlay else {
-            return self.cache.read_slot(self.epoch, address, key, None);
-        };
+    #[cold]
+    #[inline(never)]
+    fn storage_with_overlay(
+        &self,
+        overlay: &ForkOverlay,
+        address: Address,
+        key: H256,
+    ) -> Option<U256> {
         let gen_override = overlay.gens.get(&address).copied();
         let Some(prior) = overlay.slots.get(&(address, key)) else {
-            return self.cache.read_slot(self.epoch, address, key, gen_override);
+            return self.cache.read_slot(
+                self.epoch,
+                address,
+                key,
+                self.wipes.as_deref(),
+                gen_override,
+            );
         };
         if !self.cache.epoch_is(self.epoch) {
             return None;
         }
         let wipe_gen = match gen_override {
             Some(wipe_gen) => wipe_gen,
-            None => self.cache.gen_of(&address)?,
+            None => match self.wipes.as_deref() {
+                None => 0,
+                Some(snap) => snap.gen_of(&address),
+            },
         };
         let value = prior
             .filter(|entry| entry.wipe_gen == wipe_gen)
@@ -3275,6 +3501,25 @@ impl FlatStateLayer for FlatStateView {
             return None;
         }
         value
+    }
+}
+
+impl FlatStateLayer for FlatStateView {
+    #[inline]
+    fn account(&self, address: Address) -> Option<FlatAccount> {
+        if let Some(overlay) = &self.overlay {
+            return self.account_with_overlay(overlay, address);
+        }
+        self.cache.read_account(self.epoch, address)
+    }
+
+    #[inline]
+    fn storage(&self, address: Address, key: H256) -> Option<U256> {
+        if let Some(overlay) = &self.overlay {
+            return self.storage_with_overlay(overlay, address, key);
+        }
+        self.cache
+            .read_slot(self.epoch, address, key, self.wipes.as_deref(), None)
     }
 
     fn fill_account(&self, address: Address, state: AccountState) {
@@ -3291,7 +3536,8 @@ impl FlatStateLayer for FlatStateView {
 
     fn fill_storage(&self, address: Address, key: H256, value: U256) {
         if self.overlay.is_none() && self.fills.load(Ordering::Relaxed) {
-            self.cache.fill_slot(self.epoch, address, key, value);
+            self.cache
+                .fill_slot(self.epoch, address, key, value, self.wipes.as_deref());
         }
     }
 
@@ -4621,7 +4867,10 @@ mod tests {
             let entry = make_entry(id);
             let hits = (id - 4) % 4;
             for _ in 0..hits {
-                assert_eq!(slab.get(linear_probe(&entry), entry.key()), Some(entry));
+                assert_eq!(
+                    slab.get_with(linear_probe(&entry), &entry.key(), |e| *e),
+                    Some(entry)
+                );
             }
         }
         for id in 24..28u64 {
@@ -4661,7 +4910,7 @@ mod tests {
 
         let mut indexed = 0usize;
         slab.for_each(|entry| {
-            assert_eq!(slab.peek(linear_probe(entry), entry.key()), Some(*entry));
+            assert_eq!(slab.peek(linear_probe(entry), &entry.key()), Some(*entry));
             indexed += 1;
         });
         assert_eq!(indexed, max);
@@ -4686,7 +4935,7 @@ mod tests {
             v
         };
         for (probe, key) in keys {
-            empty_slab.remove(probe, key);
+            empty_slab.remove(probe, &key);
         }
         assert_eq!(empty_slab.live, 0);
         assert!(empty_slab.table.is_empty());
@@ -4699,7 +4948,7 @@ mod tests {
         assert_eq!(empty_slab.live, 1);
         assert_eq!(empty_slab.table.len(), 1);
         assert_eq!(
-            empty_slab.peek(linear_probe(&entry28), entry28.key()),
+            empty_slab.peek(linear_probe(&entry28), &entry28.key()),
             Some(entry28)
         );
 
@@ -4719,7 +4968,7 @@ mod tests {
         assert_eq!(growing.table.num_buckets(), 64);
         for id in 0..12u64 {
             let entry = make_entry(id);
-            growing.remove(rehash(&entry), entry.key());
+            growing.remove(rehash(&entry), &entry.key());
         }
         assert_eq!(growing.live, 4);
         assert_eq!(growing.table.len(), 4);
@@ -4736,18 +4985,18 @@ mod tests {
                 transitions.push((prev_buckets, now_buckets));
                 let mut occupied = 0usize;
                 growing.for_each(|e| {
-                    assert_eq!(growing.peek(rehash(e), e.key()), Some(*e));
+                    assert_eq!(growing.peek(rehash(e), &e.key()), Some(*e));
                     occupied += 1;
                 });
                 assert_eq!(occupied, growing.live);
                 assert_eq!(growing.table.len(), growing.live);
                 for survivor in 12..16u64 {
                     let e = make_entry(survivor);
-                    assert_eq!(growing.peek(rehash(&e), e.key()), Some(e));
+                    assert_eq!(growing.peek(rehash(&e), &e.key()), Some(e));
                 }
                 for removed in 0..12u64 {
                     let e = make_entry(removed);
-                    assert_eq!(growing.peek(rehash(&e), e.key()), None);
+                    assert_eq!(growing.peek(rehash(&e), &e.key()), None);
                 }
             }
         }
@@ -4792,7 +5041,7 @@ mod tests {
         panic_slab.insert_new(linear_probe(&fresh), fresh, max, &linear_probe);
         assert_eq!(panic_slab.live, 1);
         assert_eq!(
-            panic_slab.peek(linear_probe(&fresh), fresh.key()),
+            panic_slab.peek(linear_probe(&fresh), &fresh.key()),
             Some(fresh)
         );
     }
@@ -5021,5 +5270,175 @@ mod tests {
         let aborted = cache.sample_hot_keys_bounded(12, 20, 0, &|| true);
         assert!(aborted.aborted);
         assert!(!aborted.is_complete(true, true));
+    }
+
+    #[test]
+    fn wipe_snapshot_zero_to_one_transition_clear_unwind_and_overlay() {
+        let cache = cache(16 * 1024 * 1024, 16 * 1024 * 1024);
+        let view0 = cache.attach(hash(0), FORK, true, || true).unwrap();
+        assert!(
+            view0.wipes.is_none(),
+            "initial view must use zero-wipe path"
+        );
+        assert!(!cache.has_wipes.load(Ordering::Acquire));
+
+        let non_empty_state = AccountState {
+            nonce: 1,
+            balance: U256::from(10),
+            storage_root: hash(99),
+            code_hash: *EMPTY_KECCAK_HASH,
+        };
+        view0.fill_account(address(1), non_empty_state);
+        view0.fill_account(address(2), non_empty_state);
+        view0.fill_storage(address(1), hash(10), U256::from(111));
+        view0.fill_storage(address(1), hash(11), U256::from(222));
+        view0.fill_storage(address(2), hash(20), U256::from(333));
+        assert_eq!(slot(&view0, 1, 10), Some(111));
+        assert_eq!(slot(&view0, 2, 20), Some(333));
+
+        // Block 1 wipes account 1 and writes a brand-new value to slot 10 (leaving slot 11 wiped).
+        let mut wipe_upd = AccountUpdate::new(address(1));
+        wipe_upd.info = info(2, 10);
+        wipe_upd.removed_storage = true;
+        wipe_upd.added_storage.insert(hash(10), U256::from(999));
+        apply(&cache, block(1, 0, vec![wipe_upd], hash(100)));
+
+        // Old view is invalidated by epoch bump.
+        assert_eq!(slot(&view0, 1, 10), None);
+        assert_eq!(slot(&view0, 2, 20), None);
+
+        // New view captures immutable WipeSnapshot: stale pre-wipe slot 11 is hidden,
+        // post-wipe slot 10 and untouched account 2 slot 20 remain readable.
+        let view1 = view(&cache, 1);
+        assert!(view1.wipes.is_some());
+        assert!(cache.has_wipes.load(Ordering::Acquire));
+        assert_eq!(slot(&view1, 1, 10), Some(999));
+        assert_eq!(slot(&view1, 1, 11), None);
+        assert_eq!(slot(&view1, 2, 20), Some(333));
+
+        // Speculative try_view_at shares the snapshot and respects wipe_gen for peek and fill.
+        let TryViewOutcome::Attached {
+            view: spec_view, ..
+        } = cache.try_view_at(hash(1), FORK)
+        else {
+            panic!("expected speculative view at tip 1");
+        };
+        assert_eq!(spec_view.try_peek_storage(address(1), hash(11)), Some(None));
+        assert_eq!(
+            spec_view.try_peek_storage(address(1), hash(10)),
+            Some(Some(U256::from(999)))
+        );
+        assert_eq!(
+            spec_view.try_fill_storage(address(1), hash(11), U256::from(444), &|| false),
+            WarmFillOutcome::Inserted
+        );
+        assert_eq!(slot(&view1, 1, 11), Some(444));
+
+        // ForkOverlay at parent (block 0) overrides wipe_gen to Some(0), exposing pre-wipe slots
+        // without leaking post-wipe writes.
+        let overlay_view = cache.attach(hash(0), FORK, false, || false).unwrap();
+        assert!(overlay_view.is_overlay());
+        assert_eq!(slot(&overlay_view, 1, 10), Some(111));
+        assert_eq!(slot(&overlay_view, 2, 20), Some(333));
+
+        // Unwinding block 1 empties wipes and restores the zero-wipe fast path.
+        {
+            let mut ctrl = cache.control();
+            assert!(cache.unwind_one(&mut ctrl));
+        }
+        assert!(!cache.has_wipes.load(Ordering::Acquire));
+        let view_unwound = view(&cache, 0);
+        assert!(view_unwound.wipes.is_none());
+        assert_eq!(slot(&view_unwound, 1, 10), Some(111));
+        assert_eq!(slot(&view_unwound, 2, 20), Some(333));
+
+        // Re-apply a wipe, then verify reset_slots and clear both reset wipes_snapshot to None.
+        let mut wipe_upd2 = AccountUpdate::new(address(1));
+        wipe_upd2.info = info(3, 10);
+        wipe_upd2.removed_storage = true;
+        apply(&cache, block(2, 0, vec![wipe_upd2], *EMPTY_TRIE_HASH));
+        assert!(view(&cache, 2).wipes.is_some());
+
+        cache.force_reset_slots_for_test();
+        assert!(!cache.has_wipes.load(Ordering::Acquire));
+        assert!(view(&cache, 2).wipes.is_none());
+
+        let mut wipe_upd3 = AccountUpdate::new(address(2));
+        wipe_upd3.info = info(4, 10);
+        wipe_upd3.removed_storage = true;
+        apply(&cache, block(3, 2, vec![wipe_upd3], *EMPTY_TRIE_HASH));
+        assert!(view(&cache, 3).wipes.is_some());
+
+        cache.clear();
+        assert!(!cache.has_wipes.load(Ordering::Acquire));
+        let after_clear = cache.attach(hash(3), FORK, true, || true).unwrap();
+        assert!(after_clear.wipes.is_none());
+    }
+
+    #[test]
+    fn wipe_snapshot_bloom_bypass_and_concurrent_wipe_visibility() {
+        let cache = cache(16 * 1024 * 1024, 16 * 1024 * 1024);
+        let init_view = cache.attach(hash(0), FORK, true, || true).unwrap();
+
+        // Fill > BLOOM_MAX_ENTRIES accounts + slots so the snapshot exercises bloom bypass.
+        let wiped_count = (WipeSnapshot::BLOOM_MAX_ENTRIES + 32) as u64;
+        let non_empty_state = AccountState {
+            nonce: 1,
+            balance: U256::from(1),
+            storage_root: hash(77),
+            code_hash: *EMPTY_KECCAK_HASH,
+        };
+        for a in 1..=(wiped_count + 16) {
+            init_view.fill_account(address(a), non_empty_state);
+            init_view.fill_storage(address(a), hash(1), U256::from(a));
+        }
+
+        // Concurrent readers spin on `init_view` while block 1 wipes `1..=wiped_count`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for tid in 0..4u64 {
+            let v = Arc::clone(&init_view);
+            let s = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let target = tid + 1;
+                while !s.load(Ordering::Acquire) {
+                    if let Some(val) = v.storage(address(target), hash(1)) {
+                        assert_eq!(
+                            val,
+                            U256::from(target),
+                            "pre-wipe view must never observe post-wipe slot value"
+                        );
+                    }
+                }
+            }));
+        }
+
+        let updates: Vec<AccountUpdate> = (1..=wiped_count)
+            .map(|a| {
+                let mut u = AccountUpdate::new(address(a));
+                u.info = info(2, 1);
+                u.removed_storage = true;
+                u.added_storage.insert(hash(1), U256::from(a + 10_000));
+                u
+            })
+            .collect();
+        apply(&cache, block(1, 0, updates, hash(88)));
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        let post = view(&cache, 1);
+        let snap = post.wipes.as_ref().expect("snapshot must be present");
+        assert!(
+            !snap.bloom_enabled,
+            "bloom must bypass once wipe count exceeds BLOOM_MAX_ENTRIES"
+        );
+        for a in 1..=wiped_count {
+            assert_eq!(slot(&post, a, 1), Some(a + 10_000));
+        }
+        for a in (wiped_count + 1)..=(wiped_count + 16) {
+            assert_eq!(slot(&post, a, 1), Some(a));
+        }
     }
 }
