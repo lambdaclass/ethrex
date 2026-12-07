@@ -3658,10 +3658,11 @@ mod tests {
         Value::Array(serde_json::from_str::<InOrder>(&text).unwrap().0)
     }
 
-    /// The Auth-RPC response to `body` on a fresh store for `version`, given the request
-    /// body's budget permit (which a single newPayload request needs to take the fast path).
-    async fn auth_value(version: Version, body: String, permit: bool) -> Value {
-        let ctx = default_context_with_storage(version.store().await).await;
+    /// The Auth-RPC response to `body` on a fresh store for `store`, given the request
+    /// body's budget permit (which a single newPayload request needs to take the fast path),
+    /// and the hashes of the bad blocks it recorded.
+    async fn auth_value(store: Version, body: String, permit: bool) -> (Value, Vec<H256>) {
+        let ctx = default_context_with_storage(store.store().await).await;
         let permit = permit.then(|| {
             let budget = Arc::new(tokio::sync::Semaphore::new(1));
             crate::rpc::BodyBudgetPermit::holding(budget.try_acquire_owned().unwrap())
@@ -3676,27 +3677,47 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+        let bad_blocks = ctx.storage.get_bad_blocks().await.unwrap();
+        (
+            serde_json::from_slice(&bytes).unwrap(),
+            bad_blocks.iter().map(Block::hash).collect(),
+        )
     }
 
     /// The answer to `params` sent as a single request, which Auth-RPC serves from the
     /// fast path, after checking that the same request in a batch of one, which it serves
     /// from the standard handler, gets the same answer.
     async fn fast_slow_parity(version: Version, case: &str, params: Vec<Value>) -> Value {
+        fast_slow_parity_on(version, version, case, params).await
+    }
+
+    /// [`fast_slow_parity`] for `method`'s `engine_newPayload` version sent to a store
+    /// whose genesis is in `store`'s fork, which need not be the method's own. Both paths
+    /// must also record the same bad blocks.
+    async fn fast_slow_parity_on(
+        method: Version,
+        store: Version,
+        case: &str,
+        params: Vec<Value>,
+    ) -> Value {
         let single = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 7,
-            "method": version.method(),
+            "method": method.method(),
             "params": params,
         })
         .to_string();
         let batch = format!("[{single}]");
-        let fast = auth_value(version, single, true).await;
-        let slow = auth_value(version, batch, true).await;
+        let (fast, fast_bad_blocks) = auth_value(store, single, true).await;
+        let (slow, slow_bad_blocks) = auth_value(store, batch, true).await;
         assert_eq!(
             slow,
             Value::Array(vec![fast.clone()]),
-            "{version:?} {case}: the fast path and the standard handler disagree"
+            "{method:?} on a {store:?} store, {case}: the fast path and the standard handler disagree"
+        );
+        assert_eq!(
+            fast_bad_blocks, slow_bad_blocks,
+            "{method:?} on a {store:?} store, {case}: the paths record different bad blocks"
         );
         fast
     }
@@ -3768,6 +3789,226 @@ mod tests {
             too_many.push(Value::Null);
             let response = fast_slow_parity(version, "one param too many", too_many).await;
             assert_eq!(response["error"]["code"], -32602, "{version:?}: {response}");
+        }
+    }
+
+    /// `payload` with `tx` appended to its transactions, encoded as the engine API sends it.
+    fn with_transaction(payload: &Value, tx: &ethrex_common::types::Transaction) -> Value {
+        let mut payload = payload.clone();
+        payload["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(
+                crate::types::payload::EncodedTransaction(Bytes::from(
+                    tx.encode_canonical_to_vec()
+                ))
+            ));
+        payload
+    }
+
+    /// The `validationError` of an INVALID payload status, after checking it is one.
+    fn invalid_reason(response: &Value) -> String {
+        assert_eq!(response["result"]["status"], "INVALID", "{response}");
+        response["result"]["validationError"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// For `engine_newPayloadV3` and `V4`, the fast path and the standard handler also
+    /// agree on the parameters after the payload and on the fork: expected blob versioned
+    /// hashes that are malformed, not a list, `null`, or a list other than the one the
+    /// payload's blob transaction carries (missing, reordered, extra); a parent beacon
+    /// block root that is malformed, `null`, or a well-formed root the block was not built
+    /// with; for V4, execution requests that are `null`, `"0x"`, empty or out of order; and
+    /// payloads sent to the wrong method for their fork (V3 for Prague and Amsterdam, V4
+    /// for Cancun and Amsterdam).
+    #[tokio::test]
+    async fn new_payload_v3_v4_fast_path_and_standard_handler_agree_on_hashes_roots_and_forks() {
+        use ethrex_common::types::{EIP4844Transaction, Transaction};
+
+        const BLOB_HASH_MISMATCH: &str = "Invalid blob_versioned_hashes";
+
+        for version in [Version::V3, Version::V4] {
+            let (block, _, requests) = version_block(version, 2).await;
+            let object = serde_json::json!(ExecutionPayload::from_block(block.clone(), None));
+            let params = |hashes: Value, root: Value| {
+                let mut params = version.params(object.clone(), &requests);
+                params[1] = hashes;
+                params[2] = root;
+                params
+            };
+            let zero_root = serde_json::json!(H256::zero());
+            let no_hashes = serde_json::json!(Vec::<H256>::new());
+
+            // The well-formed request the cases below change one thing of.
+            let response = fast_slow_parity(
+                version,
+                "valid",
+                params(no_hashes.clone(), zero_root.clone()),
+            )
+            .await;
+            assert_executed(&response, &block);
+
+            // Expected blob versioned hashes the parser rejects.
+            for (case, hashes) in [
+                ("hashes null", Value::Null),
+                ("hashes \"0x\"", "0x".into()),
+                ("hashes an object", serde_json::json!({})),
+                (
+                    "hashes a single hash, not a list",
+                    serde_json::json!(H256::repeat_byte(1)),
+                ),
+                ("hash too short", serde_json::json!(["0x01"])),
+                (
+                    "hash too long",
+                    serde_json::json!([format!("0x{}", "11".repeat(33))]),
+                ),
+                (
+                    "hash not hex",
+                    serde_json::json!([format!("0x{}", "zz".repeat(32))]),
+                ),
+            ] {
+                let response =
+                    fast_slow_parity(version, case, params(hashes, zero_root.clone())).await;
+                assert_eq!(
+                    response["error"]["code"], -32602,
+                    "{version:?} {case}: {response}"
+                );
+            }
+
+            // A well-formed hash the block's transactions do not carry.
+            let response = fast_slow_parity(
+                version,
+                "an unexpected hash",
+                params(serde_json::json!([H256::repeat_byte(1)]), zero_root.clone()),
+            )
+            .await;
+            assert_eq!(invalid_reason(&response), BLOB_HASH_MISMATCH, "{version:?}");
+
+            // A blob transaction carrying hashes `a` and `b`, appended to the payload. The
+            // block hash no longer matches, so a request whose hashes pass the check still
+            // ends INVALID, but for the block hash rather than the blob hashes.
+            let (a, b) = (H256::repeat_byte(0xa1), H256::repeat_byte(0xb2));
+            let blob_tx = Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id: 1,
+                nonce: 9,
+                gas: 21_000,
+                to: ethrex_common::Address::repeat_byte(0x42),
+                blob_versioned_hashes: vec![a, b],
+                ..Default::default()
+            });
+            let with_blob = with_transaction(&object, &blob_tx);
+            let blob_params = |hashes: Vec<H256>| {
+                let mut params = version.params(with_blob.clone(), &requests);
+                params[1] = serde_json::json!(hashes);
+                params
+            };
+            let response =
+                fast_slow_parity(version, "blob hashes match", blob_params(vec![a, b])).await;
+            let reason = invalid_reason(&response);
+            assert_ne!(reason, BLOB_HASH_MISMATCH, "{version:?}: {response}");
+            for (case, hashes) in [
+                ("blob hashes reordered", vec![b, a]),
+                ("blob hash missing", vec![a]),
+                ("blob hashes none", vec![]),
+                ("blob hash extra", vec![a, b, a]),
+            ] {
+                let response = fast_slow_parity(version, case, blob_params(hashes)).await;
+                assert_eq!(
+                    invalid_reason(&response),
+                    BLOB_HASH_MISMATCH,
+                    "{version:?} {case}"
+                );
+            }
+
+            // Parent beacon block roots the parser rejects.
+            for (case, root) in [
+                ("root null", Value::Null),
+                ("root \"0x\"", "0x".into()),
+                ("root too short", "0x01".into()),
+                ("root too long", format!("0x{}", "00".repeat(33)).into()),
+                ("root a number", serde_json::json!(0)),
+                ("root a list", serde_json::json!([H256::zero()])),
+            ] {
+                let response =
+                    fast_slow_parity(version, case, params(no_hashes.clone(), root)).await;
+                assert_eq!(
+                    response["error"]["code"], -32602,
+                    "{version:?} {case}: {response}"
+                );
+            }
+
+            // A well-formed root other than the one the block was built with: the header
+            // the node rebuilds hashes differently, so the block hash check fails.
+            let response = fast_slow_parity(
+                version,
+                "a different root",
+                params(no_hashes.clone(), serde_json::json!(H256::repeat_byte(1))),
+            )
+            .await;
+            let reason = invalid_reason(&response);
+            assert_ne!(reason, BLOB_HASH_MISMATCH, "{version:?}: {response}");
+
+            // Execution requests, for V4.
+            if matches!(version, Version::V4) {
+                for (case, execution_requests) in [
+                    ("requests null", Value::Null),
+                    ("requests \"0x\"", "0x".into()),
+                    ("requests an object", serde_json::json!({})),
+                    ("request empty", serde_json::json!(["0x"])),
+                    (
+                        "request with a type and no data",
+                        serde_json::json!(["0x00"]),
+                    ),
+                    (
+                        "requests out of order",
+                        serde_json::json!(["0x01aa", "0x00bb"]),
+                    ),
+                    ("requests repeated", serde_json::json!(["0x00aa", "0x00bb"])),
+                ] {
+                    let mut params = version.params(object.clone(), &requests);
+                    params[3] = execution_requests;
+                    let response = fast_slow_parity(version, case, params).await;
+                    assert_eq!(response["error"]["code"], -32602, "V4 {case}: {response}");
+                }
+            }
+        }
+
+        // Payloads sent to a method of another fork. A V5 payload keeps its block access
+        // list and slot number, which V3 and V4 do not take, so it is also sent without them.
+        const UNSUPPORTED_FORK: i64 = -38005;
+        for (method, fork) in [
+            (Version::V3, Version::V4),
+            (Version::V3, Version::V5),
+            (Version::V4, Version::V3),
+            (Version::V4, Version::V5),
+        ] {
+            let (block, bal, requests) = version_block(fork, 2).await;
+            let object = serde_json::json!(ExecutionPayload::from_block(block, bal));
+            let case = format!("a {fork:?} payload");
+            let response = fast_slow_parity_on(
+                method,
+                fork,
+                &case,
+                method.params(object.clone(), &requests),
+            )
+            .await;
+            assert!(
+                response["error"]["code"].is_i64(),
+                "{method:?} {case}: {response}"
+            );
+
+            let mut stripped = object.clone();
+            stripped.as_object_mut().unwrap().remove("blockAccessList");
+            stripped.as_object_mut().unwrap().remove("slotNumber");
+            let case = format!("a {fork:?} payload without V5 fields");
+            let response =
+                fast_slow_parity_on(method, fork, &case, method.params(stripped, &requests)).await;
+            assert_eq!(
+                response["error"]["code"], UNSUPPORTED_FORK,
+                "{method:?} {case}: {response}"
+            );
         }
     }
 }
