@@ -19,7 +19,7 @@ use ethrex_blockchain::vm::{StateOverride, StorageMode, synthetic_code};
 use ethrex_common::types::Fork;
 use ethrex_common::{Address, H256, U256};
 use ethrex_vm::backends::VMType;
-use ethrex_vm::is_precompile;
+use ethrex_vm::{is_precompile, is_protocol_verifier};
 use serde::{
     Deserialize, Deserializer,
     de::{Error as DeError, MapAccess, Visitor},
@@ -57,10 +57,17 @@ impl StateOverrideSet {
             let Some(destination) = ov.move_precompile_to else {
                 continue;
             };
-            if !is_precompile(address, fork, vm_type) {
+            // EIP-8141: a protocol verifier is not a precompile, so it cannot move.
+            if !is_precompile(address, fork, vm_type) || is_protocol_verifier(address, fork) {
                 return Err(RpcErr::BadParams(format!(
                     "account {address:#x} is not a precompile, so movePrecompileToAddress \
                      cannot relocate it"
+                )));
+            }
+            if is_protocol_verifier(&destination, fork) {
+                return Err(RpcErr::BadParams(format!(
+                    "account {destination:#x} is a protocol verifier, so a precompile \
+                     cannot be moved onto it"
                 )));
             }
             if self.0.contains_key(&destination) {
@@ -411,6 +418,56 @@ mod tests {
             .into_overrides(Fork::Prague, VMType::L1)
             .expect_err("moving a non-precompile must be rejected");
         assert!(format!("{err}").contains("not a precompile"), "got: {err}");
+    }
+
+    /// An EIP-8141 protocol verifier is not a precompile, so it cannot be moved.
+    #[test]
+    fn moving_a_protocol_verifier_is_rejected() {
+        let v = json!({
+            "0x00000000000000000000000000000000000081a1": {
+                "movePrecompileToAddress": "0x0000000000000000000000000000000000000aaa"
+            }
+        });
+        let set: StateOverrideSet = serde_json::from_value(v).unwrap();
+        let err = set
+            .into_overrides(Fork::Hegota, VMType::L1)
+            .expect_err("moving a protocol verifier must be rejected");
+        assert_eq!(
+            format!("{err}"),
+            format!(
+                "{}",
+                RpcErr::BadParams(
+                    "account 0x00000000000000000000000000000000000081a1 is not a precompile, \
+                     so movePrecompileToAddress cannot relocate it"
+                        .to_string()
+                )
+            )
+        );
+    }
+
+    /// A precompile cannot be moved onto an EIP-8141 protocol verifier, where calls halt.
+    #[test]
+    fn moving_onto_a_protocol_verifier_is_rejected() {
+        let v = json!({
+            "0x0000000000000000000000000000000000000004": {
+                "movePrecompileToAddress": "0x00000000000000000000000000000000000081a1"
+            }
+        });
+        let set: StateOverrideSet = serde_json::from_value(v).unwrap();
+        let err = set
+            .into_overrides(Fork::Hegota, VMType::L1)
+            .expect_err("moving onto a protocol verifier must be rejected");
+        assert_eq!(
+            format!("{err}"),
+            format!(
+                "{}",
+                RpcErr::BadParams(
+                    "account 0x00000000000000000000000000000000000081a1 is a protocol verifier, \
+                     so a precompile cannot be moved onto it"
+                        .to_string()
+                )
+            )
+        );
     }
 
     /// And a destination that is itself overridden (`"account %s is already overridden"`),

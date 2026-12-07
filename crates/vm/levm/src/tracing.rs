@@ -258,7 +258,11 @@ fn geth_error_string(err: &VMError) -> String {
             // geth's wording for a nonce that cannot advance.
             NonceOverflow => "nonce uint64 overflow",
             // No direct geth analogue; keep LEVM's message.
-            VeryLargeNumber | OutOfBounds | CodeChangeInSystemContract | Precompile(_) => {
+            VeryLargeNumber
+            | OutOfBounds
+            | CodeChangeInSystemContract
+            | ProtocolVerifierCall(_)
+            | Precompile(_) => {
                 return err.to_string();
             }
         },
