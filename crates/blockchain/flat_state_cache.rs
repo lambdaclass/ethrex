@@ -14,9 +14,12 @@
 //! hash rotated by 8 bits. hashbrown tags entries with the top 7 bits of the hash it is given and
 //! picks buckets from the low bits, so the rotation keeps every entry of a shard from carrying
 //! the same tag. Entries sit in a slab that grows on demand up to the shard's share of the byte
-//! budget, which counts the capacity of the slab and of its metadata and the table's
-//! allocation. The table is sized for twice the entries the slab can hold, so the tombstones
-//! eviction leaves are cleared by an in-place rehash and the table never grows past its share.
+//! budget, which caps the retained capacity of the slab, its metadata, and the table's
+//! allocation (old and replacement buffers overlap briefly during shard growth). The table is
+//! capped at 75% live occupancy of its power-of-two bucket count (below hashbrown's 87.5%
+//! nominal load limit), and whenever eviction or removal tombstones exhaust its remaining
+//! growth headroom it is cleared and repopulated in place from the slab so it never grows past
+//! its share.
 //!
 //! Eviction is SIEVE with a 2-bit count per entry: a hit raises the count, saturating at 3,
 //! under the read lock, and the hand lowers counts as it sweeps, evicting the first entry it
@@ -413,9 +416,29 @@ fn table_bytes_bound(buckets: usize) -> usize {
         .saturating_add(16)
 }
 
+/// Most live entries a table of `buckets` power-of-two buckets holds (75% live load).
+///
+/// For every representable power-of-two `buckets >= 16` within hashbrown's layout limit
+/// (which `u32` slab positions stay well below), hashbrown's nominal capacity is
+/// `7/8 * buckets`, leaving at least `1/8 * buckets` of tombstone headroom after every
+/// explicit in-place rebuild, and `HashTable::with_capacity(max_live_for_buckets(buckets))`
+/// allocates exactly `buckets` buckets.
+fn max_live_for_buckets(buckets: usize) -> usize {
+    (buckets / 4).saturating_mul(3)
+}
+
+/// Smallest power-of-two bucket count (`>= 16`) whose live-load ceiling covers `entries`.
+fn table_buckets_for(entries: usize) -> Option<usize> {
+    let mut buckets = 16usize;
+    while max_live_for_buckets(buckets) < entries {
+        buckets = buckets.checked_mul(2)?;
+    }
+    Some(buckets)
+}
+
 /// Most entries of `entry_size` bytes a shard of `shard_bytes` can hold: the slab and its
-/// metadata, plus a table of a power-of-two bucket count whose capacity stays above twice the
-/// entries, so eviction's tombstones are always cleared in place.
+/// metadata, plus a power-of-two table capped at 75% live load so tombstones can be cleared by
+/// an explicit in-place rebuild without growing the table past its share.
 fn max_entries_for(shard_bytes: usize, entry_size: usize) -> usize {
     let per_entry = entry_size.saturating_add(1);
     let mut best = 0;
@@ -425,11 +448,9 @@ fn max_entries_for(shard_bytes: usize, entry_size: usize) -> usize {
         if table > shard_bytes {
             return best;
         }
-        // hashbrown's capacity for `buckets` of 8 or more is 7/8 of them, and it rehashes in
-        // place only while the entries plus the one being inserted fit in half of that.
-        let by_table = (buckets / 8 * 7 / 2).saturating_sub(1);
+        let by_table = max_live_for_buckets(buckets);
         let by_bytes = (shard_bytes - table) / per_entry;
-        best = best.max(by_table.min(by_bytes));
+        best = best.max(by_table.min(by_bytes).min(u32::MAX as usize));
         let Some(next) = buckets.checked_mul(2) else {
             return best;
         };
@@ -528,27 +549,40 @@ impl<E: Keyed> Slab<E> {
         max_entries: usize,
         rehash: &impl Fn(&E) -> u64,
     ) {
-        if self.entries.len() == self.entries.capacity() && self.entries.capacity() < max_entries {
+        if max_entries == 0 {
+            return;
+        }
+        if self.entries.len() < max_entries
+            && (self.entries.len() == self.entries.capacity()
+                || self.entries.len() >= max_live_for_buckets(self.table.num_buckets()))
+        {
             self.grow(max_entries, rehash);
         }
-        let index = if self.entries.len() < self.entries.capacity() {
+        let position = if self.entries.len() < max_entries
+            && self.entries.len() < self.entries.capacity()
+        {
+            let Ok(position) = u32::try_from(self.entries.len()) else {
+                return;
+            };
+            self.ensure_table_headroom(rehash);
             self.entries.push(entry);
             self.meta.push(AtomicU8::new(OCCUPIED));
-            self.entries.len().saturating_sub(1)
+            position
         } else {
             let Some(index) = self.evict(rehash) else {
                 return;
             };
+            let Ok(position) = u32::try_from(index) else {
+                return;
+            };
+            self.ensure_table_headroom(rehash);
             let (Some(slot), Some(meta)) = (self.entries.get_mut(index), self.meta.get_mut(index))
             else {
                 return;
             };
             *slot = entry;
             *meta.get_mut() = OCCUPIED;
-            index
-        };
-        let Ok(position) = u32::try_from(index) else {
-            return;
+            position
         };
         let entries = &self.entries;
         self.table.insert_unique(probe, position, |&i| {
@@ -560,8 +594,83 @@ impl<E: Keyed> Slab<E> {
         self.live = self.live.saturating_add(1);
     }
 
-    /// Doubles the slab's capacity, up to `max_entries`, and reserves the table for twice that
-    /// many entries plus two, so inserting into a full slab never grows the table.
+    /// Rebuilds the index table in place when tombstones from evictions or removals have
+    /// exhausted its remaining growth headroom, so the next `insert_unique` cannot grow the
+    /// table past the shard's byte share.
+    ///
+    /// When `self.table.is_empty()` and `capacity() == 0` (every prior entry was removed,
+    /// leaving tombstones), `HashTable::clear` is a no-op; skipping the rebuild here is safe
+    /// because the subsequent `insert_unique` either reuses a tombstone or triggers
+    /// hashbrown's in-place rehash (`new_items = 1 <= full_capacity / 2` for `buckets >= 16`)
+    /// without reallocating.
+    ///
+    /// Must be called before marking the incoming slab position `OCCUPIED`, so the rebuild
+    /// does not insert it ahead of the caller's `insert_unique`. If `rehash` unwinds partway
+    /// through repopulation, the slab is reset to empty so `Shard::write` never observes a
+    /// half-rebuilt index.
+    #[inline]
+    fn ensure_table_headroom(&mut self, rehash: &impl Fn(&E) -> u64) {
+        if !self.table.is_empty() && self.table.capacity() == self.table.len() {
+            self.rebuild_table_in_place(rehash);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_table_in_place(&mut self, rehash: &impl Fn(&E) -> u64) {
+        struct ResetOnUnwind<'a, E: Keyed> {
+            slab: &'a mut Slab<E>,
+            armed: bool,
+        }
+        impl<E: Keyed> Drop for ResetOnUnwind<'_, E> {
+            fn drop(&mut self) {
+                if self.armed {
+                    *self.slab = Slab::new();
+                }
+            }
+        }
+        let mut guard = ResetOnUnwind {
+            slab: self,
+            armed: true,
+        };
+        guard.slab.table.clear();
+        Self::populate_table(
+            &mut guard.slab.table,
+            &guard.slab.entries,
+            &mut guard.slab.meta,
+            rehash,
+        );
+        guard.armed = false;
+    }
+
+    fn populate_table(
+        table: &mut HashTable<u32>,
+        entries: &[E],
+        meta: &mut [AtomicU8],
+        rehash: &impl Fn(&E) -> u64,
+    ) {
+        for (index, (entry, meta)) in entries.iter().zip(meta).enumerate() {
+            if *meta.get_mut() & OCCUPIED == 0 {
+                continue;
+            }
+            let Ok(position) = u32::try_from(index) else {
+                continue;
+            };
+            let probe = rehash(entry);
+            table.insert_unique(probe, position, |&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .map_or(0, rehash)
+            });
+        }
+    }
+
+    /// Doubles the slab's capacity, up to `max_entries`, and sizes the table to keep low load
+    /// during warm-up (targeting twice `target`) while capping at the bucket count planned for
+    /// `max_entries` under the 75% live-load ceiling.
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self, max_entries: usize, rehash: &impl Fn(&E) -> u64) {
         let target = self
             .entries
@@ -569,20 +678,27 @@ impl<E: Keyed> Slab<E> {
             .saturating_mul(2)
             .max(MIN_SLAB_ENTRIES)
             .min(max_entries);
-        let additional = target.saturating_sub(self.entries.len());
-        self.entries.reserve_exact(additional);
-        self.meta
-            .reserve_exact(target.saturating_sub(self.meta.len()));
-        let wanted = target.saturating_mul(2).saturating_add(2);
-        if self.table.capacity() < wanted {
-            let entries = &self.entries;
-            self.table
-                .reserve(wanted.saturating_sub(self.table.len()), |&i| {
-                    usize::try_from(i)
-                        .ok()
-                        .and_then(|i| entries.get(i))
-                        .map_or(0, rehash)
-                });
+        let Some(max_buckets) = table_buckets_for(max_entries) else {
+            return;
+        };
+        let wanted_buckets = target
+            .checked_mul(2)
+            .and_then(table_buckets_for)
+            .map_or(max_buckets, |buckets| buckets.min(max_buckets));
+        if target > self.entries.capacity() {
+            let additional = target.saturating_sub(self.entries.len());
+            self.entries.reserve_exact(additional);
+            self.meta
+                .reserve_exact(target.saturating_sub(self.meta.len()));
+        }
+        if self.table.num_buckets() < wanted_buckets {
+            // Construct the replacement explicitly for `wanted_buckets` and populate it from
+            // occupied slab positions so the table lands on the exact planned bucket count
+            // under the 75% live-load policy rather than letting `reserve` pick a different
+            // size.
+            let mut next = HashTable::with_capacity(max_live_for_buckets(wanted_buckets));
+            Self::populate_table(&mut next, &self.entries, &mut self.meta, rehash);
+            self.table = next;
         }
     }
 
@@ -606,13 +722,15 @@ impl<E: Keyed> Slab<E> {
                 *meta = meta.saturating_sub(1);
                 continue;
             }
-            *meta = 0;
             let probe = self.entries.get(index).map_or(0, rehash);
             if let Ok(found) = self
                 .table
                 .find_entry(probe, |&i| usize::try_from(i).is_ok_and(|i| i == index))
             {
                 found.remove();
+            }
+            if let Some(meta) = self.meta.get_mut(index) {
+                *meta.get_mut() = 0;
             }
             self.live = self.live.saturating_sub(1);
             return Some(index);
@@ -811,9 +929,11 @@ impl Default for FlatStateCache {
 }
 
 impl FlatStateCache {
-    /// A cache holding at most `budget`, allocating nothing until entries arrive. A zero budget
-    /// disables it. With `needs_complete_flat_key_values`, blocks run without it while the
-    /// store's flat key-value table is still being generated.
+    /// A cache whose retained slab, metadata, and index capacity stays within `budget`
+    /// (transient growth allocations may briefly overlap old and replacement buffers); each
+    /// shard's entry, metadata, and index buffers allocate on demand. A zero budget disables
+    /// it. With `needs_complete_flat_key_values`, blocks run without it while the store's flat
+    /// key-value table is still being generated.
     pub fn new(budget: FlatStateCacheBudget, needs_complete_flat_key_values: bool) -> Self {
         let slot_shard = budget.slot_bytes / SHARD_COUNT;
         let account_shard = budget.account_bytes / SHARD_COUNT;
@@ -2043,47 +2163,97 @@ mod tests {
         assert!(cache.tip().is_none());
     }
 
-    /// Every shard layout fits its byte share, with the table's allocation bounded by the
-    /// table sized for twice the entries, and tombstones never growing it.
+    /// Every shard layout fits its byte share for both [`SlotEntry`] and [`AccountEntry`],
+    /// with the table sized for a 75% live-load ceiling and rebuilt in place so tombstones
+    /// never grow it past its share.
     #[test]
     fn shard_layouts_fit_their_budget() {
-        for shard_bytes in [0, 100, 8 << 10, 64 << 10, 6 << 20, 12 << 20] {
-            for entry_size in [size_of::<SlotEntry>(), size_of::<AccountEntry>()] {
-                let max = max_entries_for(shard_bytes, entry_size);
-                if max == 0 {
-                    continue;
-                }
-                let mut slab: Slab<SlotEntry> = Slab::new();
-                let rehash = |entry: &SlotEntry| {
-                    u64::from(entry.wipe_gen).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                };
-                // Fill past capacity with distinct keys, many times over.
-                let rounds = if shard_bytes > 1 << 20 { 3 } else { 50 };
-                let mut table_bytes = None;
-                for i in 0..max.saturating_mul(rounds) {
-                    let i = u32::try_from(i).unwrap();
-                    let entry = SlotEntry {
-                        address: [0; 20],
-                        wipe_gen: i,
-                        slot: [0; 32],
-                        value: [0; 4],
-                    };
-                    slab.insert_new(rehash(&entry), entry, max, &rehash);
-                    if slab.entries.len() == max {
-                        let allocated = slab.table.allocation_size();
-                        assert_eq!(*table_bytes.get_or_insert(allocated), allocated);
-                    }
-                }
-                assert_eq!(slab.live, max);
-                assert_eq!(slab.entries.capacity(), max);
-                let slab_bytes = slab.entries.capacity().saturating_mul(entry_size)
-                    + slab.meta.capacity()
-                    + slab.table.allocation_size();
-                assert!(
-                    slab_bytes <= shard_bytes,
-                    "{slab_bytes} > {shard_bytes} for entries of {entry_size} bytes"
-                );
+        fn check_layout<E: Keyed>(
+            shard_bytes: usize,
+            make_entry: impl Fn(u32) -> E,
+            rehash: impl Fn(&E) -> u64,
+        ) {
+            let max = max_entries_for(shard_bytes, size_of::<E>());
+            let mut slab: Slab<E> = Slab::new();
+            if max == 0 {
+                let entry = make_entry(0);
+                slab.insert_new(rehash(&entry), entry, max, &rehash);
+                assert_eq!(slab.live, 0);
+                assert!(slab.entries.is_empty());
+                assert!(slab.table.is_empty());
+                assert_eq!(slab.bytes(), 0);
+                assert!(slab.bytes() <= shard_bytes);
+                return;
             }
+            let expected_buckets = table_buckets_for(max).unwrap();
+            // Fill past capacity with distinct keys, many times over.
+            let rounds = if shard_bytes > 1 << 20 { 3 } else { 50 };
+            let mut table_bytes = None;
+            for i in 0..max.saturating_mul(rounds) {
+                let i = u32::try_from(i).unwrap();
+                let entry = make_entry(i);
+                slab.insert_new(rehash(&entry), entry, max, &rehash);
+                assert!(
+                    slab.bytes() <= shard_bytes,
+                    "{} > {shard_bytes} for entries of {} bytes",
+                    slab.bytes(),
+                    size_of::<E>()
+                );
+                assert_eq!(slab.live, slab.table.len());
+                if slab.entries.len() == max {
+                    let allocated = slab.table.allocation_size();
+                    assert_eq!(*table_bytes.get_or_insert(allocated), allocated);
+                    assert_eq!(slab.table.num_buckets(), expected_buckets);
+                }
+            }
+            assert_eq!(slab.live, max);
+            assert_eq!(slab.entries.capacity(), max);
+            assert!(
+                slab.bytes() <= shard_bytes,
+                "{} > {shard_bytes} for entries of {} bytes",
+                slab.bytes(),
+                size_of::<E>()
+            );
+        }
+
+        for shard_bytes in [
+            0,
+            100,
+            111,
+            200,
+            512,
+            2 << 10,
+            8 << 10,
+            64 << 10,
+            2 << 20,
+            4 << 20,
+            6 << 20,
+            12 << 20,
+        ] {
+            check_layout(
+                shard_bytes,
+                |i| SlotEntry {
+                    address: address(u64::from(i)).0,
+                    wipe_gen: 0,
+                    slot: hash(u64::from(i)).0,
+                    value: U256::from(i).0,
+                },
+                |entry: &SlotEntry| {
+                    let id = u64::from_be_bytes(entry.slot[24..32].try_into().unwrap());
+                    id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                },
+            );
+            check_layout(
+                shard_bytes,
+                |i| {
+                    let addr = address(u64::from(i));
+                    AccountEntry::with_hash(addr, hash(u64::from(i)), AccountState::default())
+                },
+                |entry: &AccountEntry| {
+                    let id = u64::from_be_bytes(entry.address[12..20].try_into().unwrap());
+                    id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                },
+            );
         }
     }
 
@@ -3142,5 +3312,251 @@ mod tests {
         );
         assert_eq!(seen.get(&(address(1), slot1)), Some(&updated_val));
         assert_eq!(seen.get(&(address(1), slot2)), Some(&filled_val));
+    }
+
+    /// Constrained (32 GiB: 1.5 GiB slots / 0.5 GiB accounts) and large (3 GiB / 1 GiB)
+    /// budgets reclaim the 2x-table slack while keeping every shard strictly inside its share.
+    #[test]
+    fn default_budgets_reclaim_table_slack() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        let constrained = cache(3 * GIB / 2, GIB / 2);
+        assert_eq!(constrained.slot_max_entries * SHARD_COUNT, 16_211_456);
+        assert_eq!(constrained.account_max_entries * SHARD_COUNT, 3_145_728);
+
+        let large = cache(3 * GIB, GIB);
+        assert_eq!(large.slot_max_entries * SHARD_COUNT, 32_423_168);
+        assert_eq!(large.account_max_entries * SHARD_COUNT, 6_291_456);
+
+        // Every power-of-two bucket count >= 16 maps `HashTable::with_capacity(max_live)`
+        // to that exact bucket count with at least `buckets / 8` tombstone headroom.
+        for shift in 4..=18 {
+            let buckets = 1usize << shift;
+            let max_live = max_live_for_buckets(buckets);
+            let table: HashTable<u32> = HashTable::with_capacity(max_live);
+            assert_eq!(table.num_buckets(), buckets);
+            assert!(table.capacity() >= max_live + buckets / 8);
+            assert!(table.allocation_size() <= table_bytes_bound(buckets));
+        }
+    }
+
+    /// Deterministically exercises explicit in-place index rebuilds:
+    /// 1. Exhausts `growth_left` with live entries and verifies `ensure_table_headroom`
+    ///    keeps `hand`, `live`, every metadata/SIEVE byte, bucket count, and allocation
+    ///    unchanged while re-indexing every occupied position exactly once.
+    /// 2. Leaves an empty table with `capacity() == 0` (all tombstones) and verifies the
+    ///    next insertion rehashes in place without growing the allocation.
+    /// 3. Grows a slab with removal holes across `64 -> 128 -> 256` bucket transitions,
+    ///    verifying survivors stay indexed and removed holes stay absent at every transition.
+    /// 4. Injects a panic partway through repopulation and verifies the slab resets cleanly
+    ///    to empty rather than leaving a half-rebuilt index behind.
+    #[test]
+    fn in_place_rebuild_preserves_sieve_and_handles_full_drain() {
+        let make_entry = |id: u64| SlotEntry {
+            address: address(id).0,
+            wipe_gen: 0,
+            slot: hash(id).0,
+            value: U256::from(id).0,
+        };
+        // Identity probe puts key `id` at bucket `id % num_buckets`, letting us fill
+        // hashbrown control groups deterministically and create DELETED tombstones on demand.
+        let linear_probe =
+            |entry: &SlotEntry| u64::from_be_bytes(entry.slot[24..32].try_into().unwrap());
+
+        // 1. 32 buckets, max = 24 (full_capacity = 28, 4 tombstone slots).
+        // Inserting probes 0..24 fills the first 16-byte group completely (buckets 0..16)
+        // and half of the second; evicting 4 entries from the full first group and inserting
+        // probes 24..28 leaves 4 DELETED tombstones so `capacity() == len()` deterministically.
+        let shard_bytes = 24 * (size_of::<SlotEntry>() + 1) + table_bytes_bound(32);
+        let max = max_entries_for(shard_bytes, size_of::<SlotEntry>());
+        assert_eq!(max, 24);
+
+        let mut slab: Slab<SlotEntry> = Slab::new();
+        for id in 0..24u64 {
+            let entry = make_entry(id);
+            slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+        }
+        let steady_alloc = slab.table.allocation_size();
+        assert_eq!(slab.table.num_buckets(), 32);
+
+        // Give distinct SIEVE counts (0, 1, 2, 3) to positions 4..24 so the first 4 positions
+        // (all in the full first group) are evicted into DELETED tombstones by probes 24..28.
+        for id in 4..24u64 {
+            let entry = make_entry(id);
+            let hits = (id - 4) % 4;
+            for _ in 0..hits {
+                assert_eq!(slab.get(linear_probe(&entry), entry.key()), Some(entry));
+            }
+        }
+        for id in 24..28u64 {
+            let entry = make_entry(id);
+            slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+            assert_eq!(slab.table.allocation_size(), steady_alloc);
+        }
+        assert!(
+            !slab.table.is_empty() && slab.table.capacity() == slab.table.len(),
+            "expected exhausted growth headroom with live entries: len={}, cap={}",
+            slab.table.len(),
+            slab.table.capacity()
+        );
+
+        let hand_before = slab.hand;
+        let live_before = slab.live;
+        let meta_before: Vec<u8> = slab
+            .meta
+            .iter()
+            .map(|m| m.load(Ordering::Relaxed))
+            .collect();
+
+        slab.ensure_table_headroom(&linear_probe);
+
+        assert_eq!(slab.table.allocation_size(), steady_alloc);
+        assert_eq!(slab.table.num_buckets(), 32);
+        assert_eq!(slab.hand, hand_before);
+        assert_eq!(slab.live, live_before);
+        let meta_after: Vec<u8> = slab
+            .meta
+            .iter()
+            .map(|m| m.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(meta_after, meta_before);
+        assert_eq!(slab.table.len(), slab.live);
+        assert!(slab.table.capacity() > slab.table.len());
+
+        let mut indexed = 0usize;
+        slab.for_each(|entry| {
+            assert_eq!(slab.peek(linear_probe(entry), entry.key()), Some(*entry));
+            indexed += 1;
+        });
+        assert_eq!(indexed, max);
+
+        // 2. Empty table with zero headroom (`is_empty() && capacity() == 0`).
+        // Re-exhaust growth headroom with probes 0..24 followed by 24..28, then remove all
+        // 24 live entries without triggering a rebuild; the next insert must keep 32 buckets.
+        let mut empty_slab: Slab<SlotEntry> = Slab::new();
+        for id in 0..24u64 {
+            let entry = make_entry(id);
+            empty_slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+        }
+        let empty_alloc = empty_slab.table.allocation_size();
+        for id in 24..28u64 {
+            let entry = make_entry(id);
+            empty_slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+        }
+        assert_eq!(empty_slab.table.capacity(), empty_slab.table.len());
+        let keys: Vec<_> = {
+            let mut v = Vec::new();
+            empty_slab.for_each(|e| v.push((linear_probe(e), e.key())));
+            v
+        };
+        for (probe, key) in keys {
+            empty_slab.remove(probe, key);
+        }
+        assert_eq!(empty_slab.live, 0);
+        assert!(empty_slab.table.is_empty());
+        assert_eq!(empty_slab.table.capacity(), 0);
+
+        let entry28 = make_entry(28);
+        empty_slab.insert_new(linear_probe(&entry28), entry28, max, &linear_probe);
+        assert_eq!(empty_slab.table.num_buckets(), 32);
+        assert_eq!(empty_slab.table.allocation_size(), empty_alloc);
+        assert_eq!(empty_slab.live, 1);
+        assert_eq!(empty_slab.table.len(), 1);
+        assert_eq!(
+            empty_slab.peek(linear_probe(&entry28), entry28.key()),
+            Some(entry28)
+        );
+
+        // 3. Partial-fill removals before growth across 64 -> 128 -> 256 bucket transitions
+        // (and final slab growth clamped at 256 buckets): verify survivors `12..16` stay
+        // indexed and holes `0..12` stay absent at each transition.
+        let rehash = |entry: &SlotEntry| {
+            let id = u64::from_be_bytes(entry.slot[24..32].try_into().unwrap());
+            id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        };
+        let grow_max = 180usize; // max_buckets = 256 (max_live = 192)
+        let mut growing: Slab<SlotEntry> = Slab::new();
+        for id in 0..16u64 {
+            let entry = make_entry(id);
+            growing.insert_new(rehash(&entry), entry, grow_max, &rehash);
+        }
+        assert_eq!(growing.table.num_buckets(), 64);
+        for id in 0..12u64 {
+            let entry = make_entry(id);
+            growing.remove(rehash(&entry), entry.key());
+        }
+        assert_eq!(growing.live, 4);
+        assert_eq!(growing.table.len(), 4);
+
+        let mut transitions = Vec::new();
+        // Insert 164 new entries (bringing `entries.len()` from 16 to 180 without evicting
+        // survivors `12..16`), crossing 64 -> 128 -> 256 buckets and clamping at 256.
+        for id in 100..264u64 {
+            let prev_buckets = growing.table.num_buckets();
+            let entry = make_entry(id);
+            growing.insert_new(rehash(&entry), entry, grow_max, &rehash);
+            let now_buckets = growing.table.num_buckets();
+            if now_buckets != prev_buckets {
+                transitions.push((prev_buckets, now_buckets));
+                let mut occupied = 0usize;
+                growing.for_each(|e| {
+                    assert_eq!(growing.peek(rehash(e), e.key()), Some(*e));
+                    occupied += 1;
+                });
+                assert_eq!(occupied, growing.live);
+                assert_eq!(growing.table.len(), growing.live);
+                for survivor in 12..16u64 {
+                    let e = make_entry(survivor);
+                    assert_eq!(growing.peek(rehash(&e), e.key()), Some(e));
+                }
+                for removed in 0..12u64 {
+                    let e = make_entry(removed);
+                    assert_eq!(growing.peek(rehash(&e), e.key()), None);
+                }
+            }
+        }
+        assert_eq!(transitions, vec![(64, 128), (128, 256)]);
+        assert_eq!(
+            growing.table.num_buckets(),
+            table_buckets_for(grow_max).unwrap()
+        );
+        assert!(
+            growing.table.allocation_size()
+                <= table_bytes_bound(table_buckets_for(grow_max).unwrap())
+        );
+
+        // 4. A panic partway through `ensure_table_headroom`'s repopulation resets the slab
+        // to empty so the shard never retains a half-rebuilt index.
+        let mut panic_slab: Slab<SlotEntry> = Slab::new();
+        for id in 0..24u64 {
+            let entry = make_entry(id);
+            panic_slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+        }
+        for id in 24..28u64 {
+            let entry = make_entry(id);
+            panic_slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+        }
+        assert_eq!(panic_slab.table.capacity(), panic_slab.table.len());
+        let calls = std::cell::Cell::new(0usize);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            panic_slab.ensure_table_headroom(&|entry: &SlotEntry| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                assert!(n < 5, "injected panic during repopulation");
+                linear_probe(entry)
+            });
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(panic_slab.live, 0);
+        assert!(panic_slab.entries.is_empty());
+        assert!(panic_slab.meta.is_empty());
+        assert!(panic_slab.table.is_empty());
+        // The reset slab remains usable for subsequent insertions.
+        let fresh = make_entry(999);
+        panic_slab.insert_new(linear_probe(&fresh), fresh, max, &linear_probe);
+        assert_eq!(panic_slab.live, 1);
+        assert_eq!(
+            panic_slab.peek(linear_probe(&fresh), fresh.key()),
+            Some(fresh)
+        );
     }
 }
