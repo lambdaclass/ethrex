@@ -279,6 +279,83 @@ impl AccountSnapshot {
     }
 }
 
+/// Bounded per-tx / per-block cache deduplicating identical deployed runtime bytecodes
+/// (`bytes -> Code`) so repeated factory, proxy, or clone deployments and EIP-7702 delegations
+/// skip redundant `keccak256`, `compute_jumpdests`, and padded buffer allocations.
+///
+/// Uses a compact move-to-front list (`<= 16` entries, `<= 256 KiB` logical code bytes) keyed by
+/// a fast 64-bit tag verified with exact byte-slice equality. Allocates nothing when empty.
+#[derive(Clone, Default)]
+pub(crate) struct DeployedCodeCache {
+    entries: Vec<(u64, Code)>,
+    total_bytes: usize,
+}
+
+impl DeployedCodeCache {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_TOTAL_BYTES: usize = 256 * 1024;
+    const MAX_ENTRY_BYTES: usize = 64 * 1024;
+
+    #[inline]
+    fn fast_tag(bytes: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = rustc_hash::FxHasher::default();
+        h.write_usize(bytes.len());
+        h.write(bytes);
+        h.finish()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    pub(crate) fn get_or_build(
+        &mut self,
+        code: &ethrex_common::Bytes,
+        crypto: &dyn ethrex_crypto::Crypto,
+    ) -> Code {
+        if !crypto.is_native_crypto() {
+            return Code::from_bytecode(code.clone(), crypto);
+        }
+        let raw = code.as_ref();
+        if raw.is_empty() {
+            return Code::default();
+        }
+        let tag = Self::fast_tag(raw);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(t, cached)| *t == tag && cached.code() == raw)
+        {
+            if pos > 0 {
+                let entry = self.entries.remove(pos);
+                let cloned = entry.1.clone();
+                self.entries.insert(0, entry);
+                return cloned;
+            }
+            if let Some((_, cached)) = self.entries.first() {
+                return cached.clone();
+            }
+        }
+        let built = Code::from_bytecode(code.clone(), crypto);
+        let len = raw.len();
+        if len <= Self::MAX_ENTRY_BYTES {
+            while self.entries.len() >= Self::MAX_ENTRIES
+                || self.total_bytes.saturating_add(len) > Self::MAX_TOTAL_BYTES
+            {
+                let Some((_, evicted)) = self.entries.pop() else {
+                    break;
+                };
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.code().len());
+            }
+            self.entries.insert(0, (tag, built.clone()));
+            self.total_bytes = self.total_bytes.saturating_add(len);
+        }
+        built
+    }
+}
+
 #[derive(Clone)]
 pub struct GeneralizedDatabase {
     pub store: Arc<dyn Database>,
@@ -308,6 +385,8 @@ pub struct GeneralizedDatabase {
     pub shared_base: Option<Arc<CacheDB>>,
     /// Seeded: deployed code is called by hash, and its deployer can grind the hash.
     pub codes: SeededHashMap<H256, Code>,
+    /// Bounded per-tx/per-block deduplication cache for freshly deployed runtime bytecodes.
+    pub(crate) deployed_code_cache: DeployedCodeCache,
     /// Hashes of the codes the block access list provided to `codes`. A frame revert keeps
     /// these entries even when the frame inserted them (see [`Self::evict_reverted_code`]).
     pub(crate) bal_seeded_code_hashes: SeededHashSet<H256>,
@@ -519,6 +598,7 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap,
             codes_peak_cap,
             parent_storage_meta_peak_cap,
+            deployed_code_cache,
         } = self;
         // Release all database / snapshot references and transient fields synchronously on this
         // thread (normally `None` at block end; dropping inline on error paths ensures zero
@@ -531,6 +611,7 @@ impl GeneralizedDatabase {
         drop(tx_touched);
         drop(lazy_bal);
         drop(precompile_moves);
+        drop(deployed_code_cache);
 
         DeferredDatabaseCaches {
             current_accounts_state,
@@ -561,6 +642,7 @@ impl GeneralizedDatabase {
             shared_base: None,
             tx_backup: None,
             codes: Default::default(),
+            deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),
             code_metadata: Default::default(),
             bal_recorder: None,
@@ -605,6 +687,7 @@ impl GeneralizedDatabase {
             shared_base: Some(shared_base),
             tx_backup: None,
             codes: SeededHashMap::with_capacity_and_hasher(capacity / 4, Default::default()),
+            deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),
             code_metadata: Default::default(),
             bal_recorder: None,
@@ -682,6 +765,7 @@ impl GeneralizedDatabase {
             shared_base: None,
             tx_backup: None,
             codes,
+            deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),
             code_metadata: Default::default(),
             bal_recorder: None,
@@ -698,6 +782,17 @@ impl GeneralizedDatabase {
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
         }
+    }
+
+    /// Builds (or reuses from the bounded per-tx/per-block cache) a [`Code`] object for newly
+    /// deployed runtime bytecode or EIP-7702 delegation bytes.
+    #[inline]
+    pub fn build_deployed_code(
+        &mut self,
+        code: &ethrex_common::Bytes,
+        crypto: &dyn ethrex_crypto::Crypto,
+    ) -> Code {
+        self.deployed_code_cache.get_or_build(code, crypto)
     }
 
     // ================== Account related functions =====================
@@ -1433,6 +1528,7 @@ impl GeneralizedDatabase {
         self.dirty_storage.clear();
         self.dirty_storage_overflowed = false;
         self.codes.clear();
+        self.deployed_code_cache.clear();
         self.bal_seeded_code_hashes.clear();
         self.code_metadata.clear();
         Ok(account_updates)
@@ -2176,5 +2272,98 @@ mod tx_reads_tests {
         );
         assert!(deferred.estimated_bytes() > 0);
         drop(deferred);
+    }
+
+    #[test]
+    fn deployed_code_cache_dedups_identical_bytecode_and_respects_bounds_and_custom_crypto() {
+        use ethrex_common::Bytes;
+        use ethrex_crypto::{Crypto, NativeCrypto};
+
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        assert!(db.deployed_code_cache.entries.is_empty());
+
+        // Empty bytecode fast-paths to `Code::default()` without populating the cache.
+        let empty = db.build_deployed_code(&Bytes::new(), &NativeCrypto);
+        assert_eq!(empty, Code::default());
+        assert!(db.deployed_code_cache.entries.is_empty());
+
+        // Identical proxy/clone bytecode hits the cache and shares the exact padded Bytes + hash.
+        let proxy = Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52, 0x5b, 0x00]);
+        let first = db.build_deployed_code(&proxy, &NativeCrypto);
+        let second = db.build_deployed_code(&proxy, &NativeCrypto);
+        assert_eq!(first, second);
+        assert_eq!(first, Code::from_bytecode(proxy.clone(), &NativeCrypto));
+        assert_eq!(
+            first.dispatch_buf().as_ptr(),
+            second.dispatch_buf().as_ptr()
+        );
+        assert_eq!(db.deployed_code_cache.entries.len(), 1);
+
+        // Distinct bytecodes stay bounded by `MAX_ENTRIES` and `MAX_TOTAL_BYTES`.
+        for i in 0u8..24 {
+            let bc = Bytes::from(vec![0x60, i, 0x5b, 0x00]);
+            let built = db.build_deployed_code(&bc, &NativeCrypto);
+            assert_eq!(built, Code::from_bytecode(bc, &NativeCrypto));
+            assert!(db.deployed_code_cache.entries.len() <= DeployedCodeCache::MAX_ENTRIES);
+            assert!(db.deployed_code_cache.total_bytes <= DeployedCodeCache::MAX_TOTAL_BYTES);
+        }
+
+        // Oversized bytecode (> MAX_ENTRY_BYTES) bypasses cache admission without evicting
+        // existing cached entries.
+        let count_before_oversized = db.deployed_code_cache.entries.len();
+        let bytes_before_oversized = db.deployed_code_cache.total_bytes;
+        let oversized = Bytes::from(vec![0x5b; DeployedCodeCache::MAX_ENTRY_BYTES + 1]);
+        let oversized_built = db.build_deployed_code(&oversized, &NativeCrypto);
+        assert_eq!(
+            oversized_built,
+            Code::from_bytecode(oversized, &NativeCrypto)
+        );
+        assert_eq!(db.deployed_code_cache.entries.len(), count_before_oversized);
+        assert_eq!(db.deployed_code_cache.total_bytes, bytes_before_oversized);
+
+        // Large distinct bytecodes (5 * 60 KiB = 300 KiB > 256 KiB MAX_TOTAL_BYTES) trigger
+        // byte-budget eviction well below MAX_ENTRIES (16).
+        db.deployed_code_cache.clear();
+        let mut large_codes = Vec::new();
+        for i in 0u8..5 {
+            let mut raw = vec![0x5b; 60 * 1024];
+            raw[0] = 0x60;
+            raw[1] = i;
+            let bc = Bytes::from(raw);
+            let built = db.build_deployed_code(&bc, &NativeCrypto);
+            assert_eq!(built, Code::from_bytecode(bc.clone(), &NativeCrypto));
+            assert!(db.deployed_code_cache.total_bytes <= DeployedCodeCache::MAX_TOTAL_BYTES);
+            assert!(db.deployed_code_cache.entries.len() <= 4);
+            large_codes.push((bc, built));
+        }
+        // The oldest 60 KiB entry (index 0) was evicted by the 5th insert, while the most recent
+        // entry (index 4) hits the cache and shares the exact padded dispatch buffer.
+        let hit_recent = db.build_deployed_code(&large_codes[4].0, &NativeCrypto);
+        assert_eq!(
+            hit_recent.dispatch_buf().as_ptr(),
+            large_codes[4].1.dispatch_buf().as_ptr()
+        );
+        let miss_evicted = db.build_deployed_code(&large_codes[0].0, &NativeCrypto);
+        assert_eq!(miss_evicted.hash, large_codes[0].1.hash);
+        assert_ne!(
+            miss_evicted.dispatch_buf().as_ptr(),
+            large_codes[0].1.dispatch_buf().as_ptr()
+        );
+
+        // Custom non-native Crypto provider bypasses the cache completely.
+        #[derive(Debug)]
+        struct CustomHashCrypto;
+        impl Crypto for CustomHashCrypto {
+            fn keccak256(&self, _input: &[u8]) -> [u8; 32] {
+                [0xAA; 32]
+            }
+        }
+        let custom = db.build_deployed_code(&proxy, &CustomHashCrypto);
+        assert_eq!(custom.hash, H256::repeat_byte(0xAA));
+
+        // `get_state_transitions` clears the deployed code cache cleanly.
+        let _ = db.get_state_transitions().unwrap();
+        assert!(db.deployed_code_cache.entries.is_empty());
+        assert_eq!(db.deployed_code_cache.total_bytes, 0);
     }
 }
