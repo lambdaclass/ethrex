@@ -299,9 +299,11 @@ pub async fn sync_cycle_full(
             );
             return Ok(());
         }
-        let outcome = peers
-            .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
-            .await?;
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+            res = peers.request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld) => res?,
+        };
         let mut block_headers = match outcome {
             HeaderFetchOutcome::Headers(headers) => headers,
             // No headers this round: `reason` (from `HeaderFetchOutcome::failure_reason`) says
@@ -325,7 +327,11 @@ pub async fn sync_cycle_full(
                     reason,
                     "Failed to fetch headers for sync head (attempt {attempts}/{MAX_HEADER_FETCH_ATTEMPTS}), retrying in 2s"
                 );
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
                 continue;
             }
         };

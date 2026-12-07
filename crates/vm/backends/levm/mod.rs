@@ -390,6 +390,14 @@ impl CompletedGas {
         saturating_fetch_add(&self.failed, tx_gas_limit.max(1));
         self.check(block_gas_limit)
     }
+
+    /// Total work recorded so far across completed and non-DB-failed transactions.
+    pub fn total_work(&self) -> u64 {
+        self.regular
+            .load(Ordering::Relaxed)
+            .saturating_add(self.state.load(Ordering::Relaxed))
+            .saturating_add(self.failed.load(Ordering::Relaxed))
+    }
 }
 
 /// The deferred BAL validation error of the lowest-index transaction that failed it,
@@ -9823,6 +9831,12 @@ impl LEVM {
         // so lower-index transactions still run and any DB error or gas-overflow proof is
         // determined independently of worker scheduling.
         let earliest_exec_error: Mutex<Option<(usize, EvmError)>> = Mutex::new(None);
+        // Upper bound on gas work spent by transactions that hit `EvmError::DB` during execution.
+        // Tracked separately from `CompletedGas::failed` so repeated late DB errors still trip the
+        // runtime work cap and stop dispatching further workers, while returning the recorded
+        // `EvmError::DB` (never falsely rejecting a valid block with a non-DB gas-limit error).
+        let db_failed_work = AtomicU64::new(0);
+        let db_work_exceeded = AtomicBool::new(false);
 
         // LPT (longest-processing-time-first) scheduling: dispatch higher gas-limit txs first so
         // heavy txs never straggle at the tail, and reuse per-worker stack/memory/initcode pools
@@ -9854,6 +9868,9 @@ impl LEVM {
                  tx_idx|
                  -> Result<Option<TxExecResult>, EvmError> {
                     completed_gas.check(header.gas_limit)?;
+                    if db_work_exceeded.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
                     let (tx, sender) = &txs_with_sender[tx_idx];
                     // Small capacity hint — per-tx DBs materialize only touched accounts via lazy_bal cursor.
                     let mut tx_db = GeneralizedDatabase::new_with_shared_base_and_capacity(
@@ -9916,9 +9933,18 @@ impl LEVM {
                         Err(EvmError::DB(msg)) => {
                             // Record execution-time DB errors in the shared DB slot and return
                             // `Ok(None)` (instead of short-circuiting Rayon's `Result` collector)
-                            // so every other transaction still runs (preserving schedule-independent
-                            // `CompletedGas` overflow and lowest-index DB error selection).
+                            // so lower-index transactions still run, while capping cumulative
+                            // DB-failed work against `block_work_budget` so repeated late DB
+                            // failures cannot run through the entire transaction list unbounded.
                             earliest_bal_error.record(tx_idx, EvmError::DB(msg));
+                            saturating_fetch_add(&db_failed_work, tx.gas_limit().max(1));
+                            if completed_gas
+                                .total_work()
+                                .saturating_add(db_failed_work.load(Ordering::Relaxed))
+                                > block_work_budget(header.gas_limit)
+                            {
+                                db_work_exceeded.store(true, Ordering::Release);
+                            }
                             return Ok(None);
                         }
                         Err(err) => {
@@ -9951,6 +9977,13 @@ impl LEVM {
                         report.state_gas_used,
                         header.gas_limit,
                     )?;
+                    let db_work = db_failed_work.load(Ordering::Relaxed);
+                    if db_work > 0
+                        && completed_gas.total_work().saturating_add(db_work)
+                            > block_work_budget(header.gas_limit)
+                    {
+                        db_work_exceeded.store(true, Ordering::Release);
+                    }
 
                     let current_state = std::mem::take(&mut tx_db.current_accounts_state);
                     let codes = std::mem::take(&mut tx_db.codes);
@@ -10142,6 +10175,9 @@ impl LEVM {
         // from transactions that did not hit a DB error and therefore prove the block
         // unconditionally invalid regardless of worker scheduling or other DB errors.
         let raw_results = exec_results?;
+        // Re-check `CompletedGas` after Rayon's join barrier so relaxed counter updates from
+        // concurrent successful and failing workers always converge to the exact final sums.
+        completed_gas.check(header.gas_limit)?;
         if let Some(db_err) = earliest_bal_error.take_db_error() {
             return Err(db_err);
         }

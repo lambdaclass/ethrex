@@ -426,14 +426,16 @@ impl SyncManager {
             let canonical_epoch = self.store.canonical_epoch();
             self.fcu_head
                 .store(Arc::new((fcu_head, *seq, canonical_epoch)));
+            // Update the snap-pivot head under the same lock so an older publisher cannot
+            // resume later and overwrite `last_fcu_head` with a stale head.
+            if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
+                *latest_fcu_head = fcu_head;
+            } else {
+                warn!("Failed to update the forkchoice head the snap sync pivot follows")
+            }
         }
         // `eth_syncing` compares the head with this target.
         self.store.forget_synced();
-        if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
-            *latest_fcu_head = fcu_head;
-        } else {
-            warn!("Failed to update the forkchoice head the snap sync pivot follows")
-        }
     }
 
     /// Returns true is the syncer is active
@@ -494,9 +496,14 @@ impl SyncManager {
                     // Start the sync cycle (`Syncer` tracks its own durable epoch window across
                     // cycles and worker handoffs).
                     diagnostics.write().await.sync_cycles_started += 1;
-                    syncer
+                    let cancelled = syncer
                         .start_sync_for_epoch(sync_head, Some(set_epoch), store.clone())
                         .await;
+                    if cancelled {
+                        // Cancellation requested (e.g. node shutdown): stop immediately instead of
+                        // retrying on any persisted snap header checkpoint while holding `syncer`.
+                        break 'outer;
+                    }
                     // If a newer FCU target arrived while the sync cycle ran (for instance, a
                     // concurrent FCU updated canonical state and aborted a full-sync cycle early),
                     // immediately start another cycle for the latest unexecuted head rather than

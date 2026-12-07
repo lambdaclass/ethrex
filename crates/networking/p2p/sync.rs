@@ -220,6 +220,10 @@ pub struct Syncer {
     /// cycle that durably advanced canonical state, stored on `Syncer` (protected by the
     /// `SyncManager` mutex) so worker handoffs preserve sync's own epoch window across tasks.
     last_sync_epoch_window: Option<(u64, u64)>,
+    /// Set to `true` once FullSync escalates to snap sync due to `StateUnrecoverable`; stays
+    /// armed across recoverable snap retries until snap sync actually finishes so a retry never
+    /// clears the snap checkpoint and bounces back to FullSync.
+    state_recovery: bool,
 }
 
 impl Syncer {
@@ -241,6 +245,7 @@ impl Syncer {
             datadir,
             diagnostics,
             last_sync_epoch_window: None,
+            state_recovery: false,
         }
     }
 
@@ -259,12 +264,14 @@ impl Syncer {
     /// Runs one sync cycle for `sync_head`, carrying forward sync's own durable epoch window
     /// (stored on `self`) so targets queued during a prior sync commit are not falsely treated
     /// as superseded by sync's own progress, even across worker handoffs or recoverable errors.
+    ///
+    /// Returns `true` if the cycle stopped because `self.cancel_token` was cancelled.
     pub async fn start_sync_for_epoch(
         &mut self,
         sync_head: H256,
         target_set_epoch: Option<u64>,
         store: Store,
-    ) {
+    ) -> bool {
         let start_time = Instant::now();
         let cycle_start_epoch = store.canonical_epoch();
         let effective_epoch = target_set_epoch.map(|set_epoch| match self.last_sync_epoch_window {
@@ -279,17 +286,36 @@ impl Syncer {
         });
         let mut committed_by_sync: Option<u64> = None;
         let result = self
-            .sync_cycle(sync_head, effective_epoch, &mut committed_by_sync, store)
+            .sync_cycle(
+                sync_head,
+                effective_epoch,
+                &mut committed_by_sync,
+                store.clone(),
+            )
             .await;
         // Record any durable canonical epoch sync itself committed — even if a later batch or
         // post-commit step returned a recoverable error — so queued targets are never stranded.
-        self.last_sync_epoch_window = committed_by_sync.map(|end| {
-            let start = match self.last_sync_epoch_window {
-                Some((prev_start, prev_end)) if prev_end == cycle_start_epoch => prev_start,
-                _ => cycle_start_epoch,
-            };
-            (start, end)
-        });
+        // If this cycle made no commit and canonical_epoch has not moved past the previous window,
+        // retain the existing window so a retry of the same queued target is not falsely rejected.
+        match committed_by_sync {
+            Some(end) => {
+                let start = match self.last_sync_epoch_window {
+                    Some((prev_start, prev_end)) if prev_end == cycle_start_epoch => prev_start,
+                    _ => cycle_start_epoch,
+                };
+                self.last_sync_epoch_window = Some((start, end));
+            }
+            None => {
+                let end_epoch = store.canonical_epoch();
+                if let Some((_, win_end)) = self.last_sync_epoch_window
+                    && end_epoch != win_end
+                {
+                    self.last_sync_epoch_window = None;
+                }
+            }
+        }
+        let cancelled =
+            matches!(result, Err(SyncError::Cancelled)) || self.cancel_token.is_cancelled();
         match result {
             Ok(()) => {
                 self.diagnostics.write().await.current_phase = "idle".to_string();
@@ -340,6 +366,7 @@ impl Syncer {
                 }
             }
         }
+        cancelled
     }
 
     /// Performs the sync cycle described in `start_sync`, returns an error if the sync fails at any given step and aborts all active processes
@@ -350,48 +377,63 @@ impl Syncer {
         committed_by_sync: &mut Option<u64>,
         store: Store,
     ) -> Result<(), SyncError> {
+        if self.cancel_token.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
         // Take picture of the current sync mode, we will update the original value when we need to
         if self.snap_enabled.load(Ordering::Relaxed) {
-            // Probe the sync head's block number before committing to snap sync.
-            // On a fresh devnet the chain head may be only a few blocks deep; the
-            // existing in-loop `head_close_to_0` guard in `sync_cycle_snap`
-            // (snap_sync.rs, same `< MIN_FULL_BLOCKS` check) is only reached
-            // after a successful header batch, which can stall when peers are
-            // barely synced themselves. Pre-checking avoids that. The probe
-            // response is intentionally discarded; on the snap path the loop
-            // re-fetches headers, which keeps `sync_cycle_snap`'s entry simple.
-            if let Some(sync_head_number) = probe_sync_head_number(&mut self.peers, sync_head).await
-                && sync_head_number < *MIN_FULL_BLOCKS
-            {
-                info!(
-                    sync_head_number,
-                    "Sync head below MIN_FULL_BLOCKS ({}), using full sync", *MIN_FULL_BLOCKS
-                );
-                self.snap_enabled.store(false, Ordering::Relaxed);
-                self.blockchain.set_state_sync_needs_trie_nodes(false);
-                // Clear any stale snap checkpoint so the manager loop in
-                // `sync_manager.rs` doesn't keep re-entering this branch
-                // after the full sync completes. Mirrors the cleanup done
-                // when the manager auto-switches to full on startup.
-                if let Err(e) = store.clear_snap_state().await {
-                    warn!("Failed to clear stale snap state: {e}");
+            // Probe the sync head's block number before committing to snap sync (skipping this
+            // FullSync shortcut whenever missing-state recovery is active).
+            if !self.state_recovery {
+                let probed = tokio::select! {
+                    biased;
+                    _ = self.cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                    res = probe_sync_head_number(&mut self.peers, sync_head) => res,
+                };
+                if let Some(sync_head_number) = probed
+                    && sync_head_number < *MIN_FULL_BLOCKS
+                {
+                    info!(
+                        sync_head_number,
+                        "Sync head below MIN_FULL_BLOCKS ({}), using full sync", *MIN_FULL_BLOCKS
+                    );
+                    self.snap_enabled.store(false, Ordering::Relaxed);
+                    self.blockchain.set_state_sync_needs_trie_nodes(false);
+                    // Clear any stale snap checkpoint so the manager loop in
+                    // `sync_manager.rs` doesn't keep re-entering this branch
+                    // after the full sync completes. Mirrors the cleanup done
+                    // when the manager auto-switches to full on startup.
+                    if let Err(e) = store.clear_snap_state().await {
+                        warn!("Failed to clear stale snap state: {e}");
+                    }
+                    let result = full::sync_cycle_full(
+                        &mut self.peers,
+                        self.blockchain.clone(),
+                        self.cancel_token.clone(),
+                        sync_head,
+                        expected_canonical_epoch,
+                        committed_by_sync,
+                        store.clone(),
+                        &self.diagnostics,
+                    )
+                    .await;
+                    if !matches!(result, Err(SyncError::StateUnrecoverable)) {
+                        return result;
+                    }
+                    if !self.snap_permitted {
+                        return result;
+                    }
+                    warn!(
+                        %sync_head,
+                        "Short-chain full sync has no reachable state to resume from; escalating to snap sync"
+                    );
+                    self.state_recovery = true;
+                    self.snap_enabled.store(true, Ordering::Relaxed);
                 }
-                return full::sync_cycle_full(
-                    &mut self.peers,
-                    self.blockchain.clone(),
-                    self.cancel_token.clone(),
-                    sync_head,
-                    expected_canonical_epoch,
-                    committed_by_sync,
-                    store,
-                    &self.diagnostics,
-                )
-                .await;
             }
             self.run_snap_cycle(
                 sync_head,
                 expected_canonical_epoch,
-                false,
                 committed_by_sync,
                 store,
             )
@@ -441,11 +483,11 @@ impl Syncer {
                 %sync_head,
                 "Full sync has no reachable state to resume from; switching to snap sync"
             );
+            self.state_recovery = true;
             self.snap_enabled.store(true, Ordering::Relaxed);
             self.run_snap_cycle(
                 sync_head,
                 expected_canonical_epoch,
-                true,
                 committed_by_sync,
                 store,
             )
@@ -458,7 +500,6 @@ impl Syncer {
         &mut self,
         sync_head: H256,
         expected_canonical_epoch: Option<u64>,
-        state_recovery: bool,
         committed_by_sync: &mut Option<u64>,
         store: Store,
     ) -> Result<(), SyncError> {
@@ -473,7 +514,7 @@ impl Syncer {
             self.cancel_token.clone(),
             sync_head,
             expected_canonical_epoch,
-            state_recovery,
+            self.state_recovery,
             committed_by_sync,
             store,
             &self.datadir,
@@ -481,6 +522,9 @@ impl Syncer {
         )
         .await;
         METRICS.disable().await;
+        if sync_cycle_result.is_ok() && !self.snap_enabled.load(Ordering::Relaxed) {
+            self.state_recovery = false;
+        }
         sync_cycle_result
     }
 }

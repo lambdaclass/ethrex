@@ -243,9 +243,10 @@ impl CanonicalChainCache {
             .update_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.epoch.fetch_add(2, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.safe.store(NUMBER_UNKNOWN, Ordering::SeqCst);
         self.finalized.store(NUMBER_UNKNOWN, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The safe block number, if known.
@@ -324,9 +325,21 @@ pub(crate) struct CanonicalCommitGuard<'a> {
 
 impl CanonicalCommitGuard<'_> {
     pub(crate) fn finish(
+        self,
+        inserted: impl IntoIterator<Item = (BlockNumber, BlockHash)>,
+        removed: RangeInclusive<BlockNumber>,
+    ) -> u64 {
+        self.finish_with_labels(inserted, removed, None, None)
+    }
+
+    /// Updates cached canonical hashes AND any newly written `safe` / `finalized` labels while
+    /// `epoch` is still odd, then advances `epoch` to the next settled even value.
+    pub(crate) fn finish_with_labels(
         mut self,
         inserted: impl IntoIterator<Item = (BlockNumber, BlockHash)>,
         removed: RangeInclusive<BlockNumber>,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
     ) -> u64 {
         self.cache.remove(removed);
         for (number, hash) in inserted {
@@ -336,6 +349,7 @@ impl CanonicalCommitGuard<'_> {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = (number, hash);
         }
+        self.cache.set_forkchoice_numbers(safe, finalized);
         self.finished = true;
         self.cache
             .epoch

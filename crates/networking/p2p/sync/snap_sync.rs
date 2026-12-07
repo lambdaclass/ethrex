@@ -239,7 +239,42 @@ pub async fn sync_cycle_snap(
                     Some(header) => (header.hash(), header.number, header.parent_hash),
                     None => continue,
                 };
-            let (last_block_hash, last_block_number) = match block_headers.last() {
+            let contiguous = block_headers.windows(2).all(|w| {
+                w[1].parent_hash == w[0].hash() && w[1].number == w[0].number.saturating_add(1)
+            });
+            if !contiguous {
+                warn!("Received non-contiguous header batch during snap sync; retrying");
+                continue;
+            }
+            if first_block_hash != current_head || first_block_number != current_head_number {
+                // Peer returned a header on a different fork at `current_head_number` (e.g. a
+                // reorg invalidated a resumed checkpoint). Rewind along our stored ancestry until
+                // we reach the common ancestor instead of splicing disconnected forks together.
+                if let Some(local_hdr) = store.get_block_header_by_hash(current_head)?
+                    && local_hdr.number > 0
+                {
+                    warn!(
+                        expected = %current_head,
+                        received = %first_block_hash,
+                        number = current_head_number,
+                        "Header batch diverged from current snap sync head; rewinding to parent"
+                    );
+                    if block_sync_state.block_hashes.last() == Some(&current_head) {
+                        block_sync_state.block_hashes.pop();
+                    }
+                    current_head = local_hdr.parent_hash;
+                    current_head_number = local_hdr.number - 1;
+                    store.set_header_download_checkpoint(current_head).await?;
+                    continue;
+                }
+                warn!(
+                    expected = %current_head,
+                    received = %first_block_hash,
+                    "Header batch did not match current snap sync head; retrying"
+                );
+                continue;
+            }
+            let (mut last_block_hash, mut last_block_number) = match block_headers.last() {
                 Some(header) => (header.hash(), header.number),
                 None => continue,
             };
@@ -248,10 +283,16 @@ pub async fn sync_cycle_snap(
             if first_block_hash == last_block_hash
                 && first_block_hash == current_head
                 && current_head != sync_head
+                && first_block_number > 0
             {
-                // There is no path to the sync head this goes back until it find a common ancerstor
+                // There is no path to the sync head this goes back until it find a common ancestor
                 warn!("Sync failed to find target block header, going back to the previous parent");
+                if block_sync_state.block_hashes.last() == Some(&current_head) {
+                    block_sync_state.block_hashes.pop();
+                }
                 current_head = first_block_parent_hash;
+                current_head_number = first_block_number - 1;
+                store.set_header_download_checkpoint(current_head).await?;
                 continue;
             }
 
@@ -266,6 +307,7 @@ pub async fn sync_cycle_snap(
             // attach it to the end if it matches the parent_hash of the latest received header
             if let Some(ref block) = pending_block
                 && block.header.parent_hash == last_block_hash
+                && block.header.number == last_block_number.saturating_add(1)
             {
                 block_headers.push(block.header.clone());
             }
@@ -278,6 +320,11 @@ pub async fn sync_cycle_snap(
             {
                 sync_head_found = true;
                 block_headers.drain(index + 1..);
+            }
+
+            if let Some(last) = block_headers.last() {
+                last_block_hash = last.hash();
+                last_block_number = last.number;
             }
 
             // Update current fetch head
@@ -351,11 +398,12 @@ pub async fn sync_cycle_snap(
         return Err(SyncError::Cancelled);
     }
 
-    snap_sync(
+    let pivot_committed = snap_sync(
         peers,
         &store,
         &mut block_sync_state,
         blockchain.clone(),
+        expected_canonical_epoch,
         &cancel_token,
         committed_by_sync,
         datadir,
@@ -364,26 +412,35 @@ pub async fn sync_cycle_snap(
     .await?;
 
     store.clear_snap_state().await?;
-    snap_enabled.store(false, Ordering::Relaxed);
-    // The state sync is over and asks for no more trie nodes, so new connections
-    // can be offered snap/2 again.
-    blockchain.set_state_sync_needs_trie_nodes(false);
+    if pivot_committed {
+        snap_enabled.store(false, Ordering::Relaxed);
+        // The state sync is over and asks for no more trie nodes, so new connections
+        // can be offered snap/2 again.
+        blockchain.set_state_sync_needs_trie_nodes(false);
+    }
 
     Ok(())
 }
 
-/// Main snap sync logic - downloads state via snap protocol
+/// Main snap sync logic - downloads state via snap protocol.
+///
+/// Returns `Ok(true)` if the snap pivot was durably committed as canonical head, or `Ok(false)`
+/// if an intervening Engine forkchoice update superseded `expected_canonical_epoch`.
 #[allow(clippy::too_many_arguments)]
 pub async fn snap_sync(
     peers: &mut PeerHandler,
     store: &Store,
     block_sync_state: &mut SnapBlockSyncState,
     blockchain: Arc<Blockchain>,
+    expected_canonical_epoch: Option<u64>,
     cancel_token: &tokio_util::sync::CancellationToken,
     committed_by_sync: &mut Option<u64>,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
-) -> Result<(), SyncError> {
+) -> Result<bool, SyncError> {
+    if cancel_token.is_cancelled() {
+        return Err(SyncError::Cancelled);
+    }
     // snap-sync: launch tasks to fetch blocks and state in parallel
     // - Fetch each block's body and its receipt via eth p2p requests
     // - Fetch the pivot block's state via snap p2p requests
@@ -397,14 +454,17 @@ pub async fn snap_sync(
         .ok_or(SyncError::CorruptDB)?;
 
     while block_is_stale(&pivot_header) {
-        pivot_header = update_pivot(
-            pivot_header.number,
-            pivot_header.timestamp,
-            peers,
-            block_sync_state,
-            diagnostics,
-        )
-        .await?;
+        pivot_header = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+            res = update_pivot(
+                pivot_header.number,
+                pivot_header.timestamp,
+                peers,
+                block_sync_state,
+                diagnostics,
+            ) => res?,
+        };
     }
     debug!(
         "Selected block {} as pivot for snap sync",
@@ -438,7 +498,16 @@ pub async fn snap_sync(
     // snap/1 or snap/2 for state sync; running both simultaneously is not
     // recommended". snap/2 needs access lists, so it needs a post-Amsterdam
     // pivot and a peer that speaks it.
-    if pivot_header.block_access_list_hash.is_some() && wait_for_snap2_peer(peers).await {
+    let has_snap2 = if pivot_header.block_access_list_hash.is_some() {
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+            res = wait_for_snap2_peer(peers) => res,
+        }
+    } else {
+        false
+    };
+    if has_snap2 {
         return snap2_sync(
             peers,
             store,
@@ -446,6 +515,7 @@ pub async fn snap_sync(
             blockchain,
             pivot_header,
             code_hash_collector,
+            expected_canonical_epoch,
             cancel_token,
             committed_by_sync,
             datadir,
@@ -455,22 +525,26 @@ pub async fn snap_sync(
     }
 
     let mut storage_accounts = AccountStorageRoots::default();
+    let mut state_replacement_started = false;
     if !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|var| !var.is_empty()) {
         // We start by downloading all of the leafs of the trie of accounts
         // The function request_account_range writes the leafs into files in
         // account_state_snapshots_dir
 
         diagnostics.write().await.current_phase = "account_ranges".to_string();
-        request_account_range(
-            peers,
-            H256::zero(),
-            H256::repeat_byte(0xff),
-            account_state_snapshots_dir.as_ref(),
-            &mut pivot_header,
-            block_sync_state,
-            diagnostics,
-        )
-        .await?;
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+            res = request_account_range(
+                peers,
+                H256::zero(),
+                H256::repeat_byte(0xff),
+                account_state_snapshots_dir.as_ref(),
+                &mut pivot_header,
+                block_sync_state,
+                diagnostics,
+            ) => res?,
+        };
         debug!("Finished downloading account ranges from peers");
 
         {
@@ -502,6 +576,22 @@ pub async fn snap_sync(
             "Finished scanning account ranges, total storage accounts: {}",
             storage_accounts.accounts_with_storage_root.len()
         );
+        // Clear any pre-snap deep-reorg marker/history and verify epoch/cancellation BEFORE
+        // writing any snap trie nodes to disk so a mid-snap crash never leaves a stale marker
+        // referencing an overwritten disk state root.
+        let cancel_for_replace = cancel_token.clone();
+        if !store
+            .begin_snap_state_replacement(expected_canonical_epoch, move || {
+                !cancel_for_replace.is_cancelled()
+            })
+            .await?
+        {
+            if cancel_token.is_cancelled() {
+                return Err(SyncError::Cancelled);
+            }
+            return Ok(false);
+        }
+        state_replacement_started = true;
         // snap/1 builds the account trie from the served storage roots and relies
         // on `heal_state_trie_wrap` below to refresh the stale ones before the
         // storage download can verify against them. Reconstructed roots are a
@@ -527,29 +617,38 @@ pub async fn snap_sync(
         let mut state_leafs_healed = 0_u64;
         let mut storage_range_request_attempts = 0_u64;
         loop {
+            if cancel_token.is_cancelled() {
+                return Err(SyncError::Cancelled);
+            }
             while block_is_stale(&pivot_header) {
-                pivot_header = update_pivot(
-                    pivot_header.number,
-                    pivot_header.timestamp,
-                    peers,
-                    block_sync_state,
-                    diagnostics,
-                )
-                .await?;
+                pivot_header = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                    res = update_pivot(
+                        pivot_header.number,
+                        pivot_header.timestamp,
+                        peers,
+                        block_sync_state,
+                        diagnostics,
+                    ) => res?,
+                };
             }
             // heal_state_trie_wrap returns false if we ran out of time before fully healing the trie
             // We just need to update the pivot and start again
-            if !heal_state_trie_wrap(
-                pivot_header.state_root,
-                store.clone(),
-                peers,
-                calculate_staleness_timestamp(pivot_header.timestamp),
-                &mut state_leafs_healed,
-                &mut storage_accounts,
-                &mut code_hash_collector,
-            )
-            .await?
-            {
+            let healed = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                res = heal_state_trie_wrap(
+                    pivot_header.state_root,
+                    store.clone(),
+                    peers,
+                    calculate_staleness_timestamp(pivot_header.timestamp),
+                    &mut state_leafs_healed,
+                    &mut storage_accounts,
+                    &mut code_hash_collector,
+                ) => res?,
+            };
+            if !healed {
                 continue;
             };
 
@@ -573,15 +672,18 @@ pub async fn snap_sync(
                         "Storage ranges are past the attempt limit, but too many accounts are still pending to fall back to healing. Downloading again."
                     );
                 }
-                chunk_index = request_storage_ranges(
-                    peers,
-                    &mut storage_accounts,
-                    account_storages_snapshots_dir.as_ref(),
-                    chunk_index,
-                    &mut pivot_header,
-                    store.clone(),
-                )
-                .await?;
+                chunk_index = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                    res = request_storage_ranges(
+                        peers,
+                        &mut storage_accounts,
+                        account_storages_snapshots_dir.as_ref(),
+                        chunk_index,
+                        &mut pivot_header,
+                        store.clone(),
+                    ) => res?,
+                };
             } else {
                 for (acc_hash, (maybe_root, old_intervals)) in
                     storage_accounts.accounts_with_storage_root.iter()
@@ -643,6 +745,21 @@ pub async fn snap_sync(
         debug!("Finished storing storage tries");
     }
 
+    if !state_replacement_started {
+        let cancel_for_replace = cancel_token.clone();
+        if !store
+            .begin_snap_state_replacement(expected_canonical_epoch, move || {
+                !cancel_for_replace.is_cancelled()
+            })
+            .await?
+        {
+            if cancel_token.is_cancelled() {
+                return Err(SyncError::Cancelled);
+            }
+            return Ok(false);
+        }
+    }
+
     diagnostics.write().await.current_phase = "healing".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
     debug!("Starting healing process");
@@ -653,16 +770,22 @@ pub async fn snap_sync(
     // completes, since BAL replay can only build on a state whose root was verified.
     let mut completed_pivot: Option<BlockHeader> = None;
     while !healing_done {
+        if cancel_token.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
         // This if is an edge case for the skip snap sync scenario
         if block_is_stale(&pivot_header) {
-            pivot_header = update_pivot(
-                pivot_header.number,
-                pivot_header.timestamp,
-                peers,
-                block_sync_state,
-                diagnostics,
-            )
-            .await?;
+            pivot_header = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                res = update_pivot(
+                    pivot_header.number,
+                    pivot_header.timestamp,
+                    peers,
+                    block_sync_state,
+                    diagnostics,
+                ) => res?,
+            };
         }
 
         // EIP-8189 steps 5 and 7: once the state at a pivot is complete, a later pivot
@@ -681,8 +804,12 @@ pub async fn snap_sync(
         };
 
         if let Some(base) = catchup_base {
-            match advance_state_via_bals(store, peers, base, pivot_header.hash(), diagnostics).await
-            {
+            let bal_res = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                res = advance_state_via_bals(store, peers, base, pivot_header.hash(), diagnostics) => res,
+            };
+            match bal_res {
                 // Step 7: the replayed span must reproduce the pivot's state root.
                 Ok(new_root) if new_root == pivot_header.state_root => {
                     completed_pivot = Some(pivot_header.clone());
@@ -713,29 +840,35 @@ pub async fn snap_sync(
             }
         }
 
-        healing_done = heal_state_trie_wrap(
-            pivot_header.state_root,
-            store.clone(),
-            peers,
-            calculate_staleness_timestamp(pivot_header.timestamp),
-            &mut global_state_leafs_healed,
-            &mut storage_accounts,
-            &mut code_hash_collector,
-        )
-        .await?;
+        healing_done = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+            res = heal_state_trie_wrap(
+                pivot_header.state_root,
+                store.clone(),
+                peers,
+                calculate_staleness_timestamp(pivot_header.timestamp),
+                &mut global_state_leafs_healed,
+                &mut storage_accounts,
+                &mut code_hash_collector,
+            ) => res?,
+        };
         if !healing_done {
             continue;
         }
-        healing_done = heal_storage_trie(
-            pivot_header.state_root,
-            &storage_accounts,
-            peers,
-            store.clone(),
-            HashMap::new(),
-            calculate_staleness_timestamp(pivot_header.timestamp),
-            &mut global_storage_leafs_healed,
-        )
-        .await?;
+        healing_done = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+            res = heal_storage_trie(
+                pivot_header.state_root,
+                &storage_accounts,
+                peers,
+                store.clone(),
+                HashMap::new(),
+                calculate_staleness_timestamp(pivot_header.timestamp),
+                &mut global_storage_leafs_healed,
+            ) => res?,
+        };
         if healing_done {
             // The state now matches this pivot in full, so it can anchor the next replay.
             completed_pivot = Some(pivot_header.clone());
@@ -756,6 +889,7 @@ pub async fn snap_sync(
         block_sync_state,
         &pivot_header,
         code_hash_collector,
+        expected_canonical_epoch,
         cancel_token,
         committed_by_sync,
         datadir,
@@ -779,11 +913,12 @@ async fn snap2_sync(
     blockchain: Arc<Blockchain>,
     pivot_header: BlockHeader,
     mut code_hash_collector: CodeHashCollector,
+    expected_canonical_epoch: Option<u64>,
     cancel_token: &tokio_util::sync::CancellationToken,
     committed_by_sync: &mut Option<u64>,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
-) -> Result<(), SyncError> {
+) -> Result<bool, SyncError> {
     info!(
         pivot = pivot_header.number,
         "Starting snap/2 state sync (BAL-based, no trie healing)"
@@ -797,22 +932,45 @@ async fn snap2_sync(
     let flat = FlatState::open(datadir)?;
     let mut cursor = DownloadCursor::new(ACCOUNT_RANGE_CHUNK_COUNT);
 
-    let pivot_header = match download_state(
-        peers,
-        store,
-        &flat,
-        &mut cursor,
-        pivot_header,
-        block_sync_state,
-        &mut code_hash_collector,
-        datadir,
-        diagnostics,
-    )
-    .await
-    {
+    let download_res = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => Err(SyncError::Cancelled),
+        res = download_state(
+            peers,
+            store,
+            &flat,
+            &mut cursor,
+            pivot_header,
+            block_sync_state,
+            &mut code_hash_collector,
+            datadir,
+            diagnostics,
+        ) => res,
+    };
+    let pivot_header = match download_res {
         Ok(pivot_header) => pivot_header,
         Err(err) => return Err(discard_partial_state(flat, datadir, err).await),
     };
+
+    // Clear any pre-snap deep-reorg marker/history and verify epoch/cancellation BEFORE
+    // `reconstruct_and_verify` writes the new state trie into `store`.
+    let cancel_for_replace = cancel_token.clone();
+    match store
+        .begin_snap_state_replacement(expected_canonical_epoch, move || {
+            !cancel_for_replace.is_cancelled()
+        })
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = flat.destroy().await;
+            if cancel_token.is_cancelled() {
+                return Err(SyncError::Cancelled);
+            }
+            return Ok(false);
+        }
+        Err(err) => return Err(discard_partial_state(flat, datadir, err.into()).await),
+    }
 
     diagnostics.write().await.current_phase = "snap2_reconstruction".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
@@ -831,6 +989,7 @@ async fn snap2_sync(
         block_sync_state,
         &pivot_header,
         code_hash_collector,
+        expected_canonical_epoch,
         cancel_token,
         committed_by_sync,
         datadir,
@@ -878,11 +1037,12 @@ async fn finish_snap_sync(
     block_sync_state: &SnapBlockSyncState,
     pivot_header: &BlockHeader,
     code_hash_collector: CodeHashCollector,
+    expected_canonical_epoch: Option<u64>,
     cancel_token: &tokio_util::sync::CancellationToken,
     committed_by_sync: &mut Option<u64>,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
-) -> Result<(), SyncError> {
+) -> Result<bool, SyncError> {
     if cancel_token.is_cancelled() {
         return Err(SyncError::Cancelled);
     }
@@ -913,9 +1073,12 @@ async fn finish_snap_sync(
                         "Starting bytecode download of {} hashes",
                         code_hashes_to_download.len()
                     );
-                    let bytecodes = request_bytecodes(peers, &code_hashes_to_download)
-                        .await?
-                        .ok_or(SyncError::BytecodesNotFound)?;
+                    let bytecodes = tokio::select! {
+                        biased;
+                        _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+                        res = request_bytecodes(peers, &code_hashes_to_download) => res?,
+                    }
+                    .ok_or(SyncError::BytecodesNotFound)?;
 
                     store
                         .write_account_code_batch(
@@ -936,9 +1099,12 @@ async fn finish_snap_sync(
 
     // Download remaining bytecodes if any
     if !code_hashes_to_download.is_empty() {
-        let bytecodes = request_bytecodes(peers, &code_hashes_to_download)
-            .await?
-            .ok_or(SyncError::BytecodesNotFound)?;
+        let bytecodes = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(SyncError::Cancelled),
+            res = request_bytecodes(peers, &code_hashes_to_download) => res?,
+        }
+        .ok_or(SyncError::BytecodesNotFound)?;
         store
             .write_account_code_batch(
                 code_hashes_to_download
@@ -985,17 +1151,21 @@ async fn finish_snap_sync(
         .collect::<Vec<_>>();
 
     // Snap sync replaced the disk state trie directly outside `commit_to_disk_inner`.
-    // Atomically clear obsolete pre-snap deep-reorg marker/history, advance `flushed_upto` to at
-    // least the pivot, commit the canonical chain up to the pivot, and refresh the in-memory trie
-    // cache under `fcu_lock`. Capture the durable epoch inside `on_committed` so even a
-    // post-commit error preserves sync's durable epoch advance.
+    // Atomically verify cancellation and `expected_canonical_epoch` under `fcu_lock`, clear
+    // obsolete pre-snap deep-reorg marker/history, advance `flushed_upto` to at least the pivot,
+    // commit the canonical chain up to the pivot, and refresh the in-memory trie cache. Capture
+    // the durable epoch inside `on_committed` so even a post-commit error preserves sync's
+    // durable epoch advance.
+    let cancel_for_commit = cancel_token.clone();
     let durable_epoch = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let durable_epoch_hook = Arc::clone(&durable_epoch);
     let commit_res = store
         .commit_snap_pivot_forkchoice(
+            expected_canonical_epoch,
             numbers_and_hashes,
             pivot_header.number,
             pivot_header.hash(),
+            move || !cancel_for_commit.is_cancelled(),
             move |epoch| {
                 durable_epoch_hook.store(epoch, Ordering::Release);
             },
@@ -1005,7 +1175,16 @@ async fn finish_snap_sync(
     if recorded_epoch != u64::MAX {
         *committed_by_sync = Some(recorded_epoch);
     }
-    commit_res?;
+    let Some(_) = commit_res? else {
+        if cancel_token.is_cancelled() {
+            return Err(SyncError::Cancelled);
+        }
+        info!(
+            pivot = pivot_header.number,
+            "Canonical forkchoice advanced during snap sync; skipping superseded pivot commit"
+        );
+        return Ok(false);
+    };
 
     // Snap sync stores bodies only from the pivot onward; every block below the
     // pivot is headers-only. Record the true frontier — the lowest block with a
@@ -1019,7 +1198,7 @@ async fn finish_snap_sync(
     store
         .update_earliest_block_number(reconcile_frontier(store).await?)
         .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Fetches all block bodies for the given block headers via p2p and stores them
