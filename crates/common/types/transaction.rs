@@ -2420,19 +2420,18 @@ pub const PROOF_READ_FLAG: u8 = 0x10;
 /// Length of the claim a proof frame's data opens with:
 /// `key (32 bytes) || msg (32 bytes)`.
 pub const PROOF_CLAIM_LENGTH: usize = 64;
-/// EIP-8141 `SECP256K1_VERIFIER`. The EIP has yet to assign the verifier
-/// precompile addresses; these continue the contiguous precompile range, outside
-/// the range EIP-7587 reserves for RIPs.
+/// EIP-8141 `SECP256K1_VERIFIER`. The EIP marks the three verifier addresses as
+/// provisional devnet assignments.
 pub const FRAME_TX_SECP256K1_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
-    "0000000000000000000000000000000000000012"
+    "00000000000000000000000000000000000081a1"
 ));
 /// EIP-8141 `P256_VERIFIER` (see [`FRAME_TX_SECP256K1_VERIFIER`]).
 pub const FRAME_TX_P256_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
-    "0000000000000000000000000000000000000013"
+    "00000000000000000000000000000000000081a2"
 ));
 /// EIP-8141 `LEANSPHINCS_VERIFIER` (see [`FRAME_TX_SECP256K1_VERIFIER`]).
 pub const FRAME_TX_LEANSPHINCS_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
-    "0000000000000000000000000000000000000014"
+    "00000000000000000000000000000000000081a3"
 ));
 /// Gas the `SECP256K1_VERIFIER` precompile requires on every input.
 pub const SECP256K1_VERIFIER_GAS: u64 = 3000;
@@ -7346,7 +7345,7 @@ mod tests {
         // the three frames, and `fees = [max_fee, max_priority_fee_per_gas]`.
         assert_eq!(
             hex::encode(&buf),
-            "f8f701c1800794000000000000000000000000000000000000abcdf8cff8a00380940000000000000000000000000000000000000012c4820c1c8080b881000000000000000000000000000000000000000000000000000000000000abcd00000000000000000000000000000000000000000000000000000000000000000101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101cd010380c7825208831e84808000de0280940000000000000000000000000000000000001234c4829c40808080cb8506fc23ac00843b9aca00c0"
+            "f8f701c1800794000000000000000000000000000000000000abcdf8cff8a003809400000000000000000000000000000000000081a1c4820c1c8080b881000000000000000000000000000000000000000000000000000000000000abcd00000000000000000000000000000000000000000000000000000000000000000101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101cd010380c7825208831e84808000de0280940000000000000000000000000000000000001234c4829c40808080cb8506fc23ac00843b9aca00c0"
         );
 
         // Round-trips losslessly.
@@ -7358,7 +7357,7 @@ mod tests {
         // `[claim, len(proof)]`.
         assert_eq!(
             format!("{:#x}", tx.compute_sig_hash()),
-            "0x7773eb9611d99e2f10113df015f18b6763ef10dab4004ec3d36102cd4fddda32",
+            "0x2c56d90264fb0e7a67e59b907bf8e90a6f712a7ea0ca9890d928c45b72c29bcc",
         );
         // Elision invariant: other proof bytes of the same length, same hash.
         assert_eq!(
@@ -7372,7 +7371,7 @@ mod tests {
                 "{:#x}",
                 golden_frame_tx(0, [0u8; 32], &[0x01u8; 66]).compute_sig_hash()
             ),
-            "0x7797b5a8bf0c9509da3c64c57ee6f19c2beb521e19941807422935f9f9be13e5",
+            "0x091aa348a5ef5a1bfe92ac27b05e8ecfd1ae622b63ed9fe4d12b388eca731ca6",
         );
         // The flags are covered unchanged.
         assert_eq!(
@@ -7380,7 +7379,7 @@ mod tests {
                 "{:#x}",
                 golden_frame_tx(PROOF_READ_FLAG, [0u8; 32], &[0x01u8; 65]).compute_sig_hash()
             ),
-            "0x9414048d003b81fdc21fab7cb2acc567cd1c171be2a7147db6c958f0b0f22748",
+            "0x60f3acacbbdbee2c351dd75629f3d3ca853f1bb7ab04cfe2f148f21a22e24459",
         );
         // A committed proof adds its keccak256 digest to the list.
         assert_eq!(
@@ -7388,14 +7387,14 @@ mod tests {
                 "{:#x}",
                 golden_frame_tx(PROOF_COMMIT_FLAG, [0x09u8; 32], &[0x01u8; 65]).compute_sig_hash()
             ),
-            "0x134881e897bbf6b3596fcf0e37ade4325acfd2012a3873bab43950b8b604684f",
+            "0xa5edf8c475555063c10323efeabe781ce03b30b54d3a348d64d025da8c88cac5",
         );
         assert_eq!(
             format!(
                 "{:#x}",
                 golden_frame_tx(PROOF_COMMIT_FLAG, [0x09u8; 32], &[0x02u8; 65]).compute_sig_hash()
             ),
-            "0x85491419534ff4a654a8110b88b5fecdca27905a9edff95e70842cee62c6af27",
+            "0xc7b593990183f50e978386fc48b7e41be2f6ace3f3be241b470e644067a6a939",
         );
     }
 
