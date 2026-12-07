@@ -515,7 +515,10 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // what the slot warms. The prewarmer never moves it: the next block's execution does.
     // Its hits are retained in the slot's own maps too so handoff to execution stays local.
     let warmed_fork = config.fork(header.timestamp);
-    let flat_view = blockchain.flat_state.view_at(parent.hash(), warmed_fork);
+    let flat_view =
+        blockchain
+            .flat_state
+            .view_at_with_root(parent.hash(), parent.state_root, warmed_fork);
     if let Some(view) = &flat_view {
         cache.attach_flat_state(view.clone());
     }

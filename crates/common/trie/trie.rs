@@ -339,6 +339,29 @@ impl Trie {
             self.dirty.insert(Nibbles::from_hex(slice.to_vec()));
         }
 
+        self.insert_slice_root(slice, value)
+    }
+
+    /// Inserts an RLP-encoded value into the trie without populating `self.dirty` or
+    /// `self.pending_removal`.
+    ///
+    /// Intended for callers (such as the streaming merkleizer's shard workers) that track
+    /// tombstones externally in a bounded-growth ordered set and never read back mutated keys
+    /// through `Trie::get`, avoiding internal `FxHashSet` resize/rehash spikes on hot workers.
+    pub fn insert_untracked(&mut self, path: PathRLP, value: ValueRLP) -> Result<(), TrieError> {
+        let mut stack_nibbles = [0u8; 65];
+        let heap_nibbles;
+        let slice: &[u8] =
+            if let Some(len) = Nibbles::expand_bytes_into_stack(&path, &mut stack_nibbles) {
+                &stack_nibbles[..len]
+            } else {
+                heap_nibbles = Nibbles::from_bytes(&path);
+                heap_nibbles.as_ref()
+            };
+        self.insert_slice_root(slice, value)
+    }
+
+    fn insert_slice_root(&mut self, slice: &[u8], value: ValueRLP) -> Result<(), TrieError> {
         if self.root.is_valid() {
             // If the trie is not empty, call the root node's insertion logic.
             self.root
@@ -622,6 +645,21 @@ impl Trie {
         }
         self.pending_removal.insert(nibbles.clone());
 
+        self.remove_nibbles_root(nibbles)
+    }
+
+    /// Removes a value from the trie without populating `self.dirty` or `self.pending_removal`.
+    ///
+    /// Intended for callers that track tombstones externally and never read back mutated keys
+    /// through `Trie::get`, avoiding internal `FxHashSet` resize/rehash spikes on hot workers.
+    pub fn remove_untracked(&mut self, path: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
+        if !self.root.is_valid() {
+            return Ok(None);
+        }
+        self.remove_nibbles_root(Nibbles::from_bytes(path))
+    }
+
+    fn remove_nibbles_root(&mut self, nibbles: Nibbles) -> Result<Option<ValueRLP>, TrieError> {
         // If the trie is not empty, call the root node's removal logic.
         let (is_trie_empty, value) = self
             .root

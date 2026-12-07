@@ -19,8 +19,8 @@ pub use ethrex_levm::db::gen_db::DeferredDatabaseCaches;
 use ethrex_levm::db::gen_db::GeneralizedDatabase;
 pub use ethrex_levm::db::{
     BLOATED_BATCH_THRESHOLD, CachingDatabase, Database as LevmDatabase,
-    DeferredCachingDatabaseCaches, DirectFlatView, FlatAccount, FlatStateLayer, alloc_size_bound,
-    code_heap_bytes, hash_map_table_bytes,
+    DeferredCachingDatabaseCaches, DirectFlatView, FlatAccount, FlatStateLayer,
+    StateRootProvenance, alloc_size_bound, code_heap_bytes, hash_map_table_bytes,
 };
 pub use ethrex_levm::errors::{self, InternalError, VMError};
 use ethrex_levm::errors::{ExecutionReport, TxResult};

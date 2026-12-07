@@ -200,6 +200,20 @@ pub struct FlatAccount {
     pub hashed_address: H256,
 }
 
+/// Provenance of parent-block state reads served by a [`Database`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateRootProvenance {
+    /// Every read is served from a snapshot pinned at `H256` (immune to concurrent FCU
+    /// trie-layer disk commits while rejecting mismatched or reorged roots).
+    Pinned(H256),
+    /// Reads target `H256` through an unpinned live store; trustworthy only while no
+    /// trie-layer disk commit overlapped (`TrieReadContext::live_reads_consistent_since`).
+    Live(H256),
+    /// Unknown, synthetic, overlaid, or mismatched-flat-layer source: never trusted as a
+    /// canonical parent-state hint for merkleization.
+    Unverified,
+}
+
 /// A state cache kept below a [`CachingDatabase`] and across blocks, pinned at the state the
 /// block cache's backing database reads.
 ///
@@ -221,6 +235,10 @@ pub trait FlatStateLayer: Send + Sync {
     }
     /// Offers a slot value read from the backing database.
     fn fill_storage(&self, address: Address, key: H256, value: U256);
+    /// State root certified for this flat-state view, when known. Default: `None` (unverified).
+    fn state_root(&self) -> Option<H256> {
+        None
+    }
 }
 
 /// Touched-key snapshot returned by [`CachingDatabase::touched_keys_where`].
@@ -302,6 +320,10 @@ pub trait Database: Send + Sync {
     /// store. Default: `None`, for layers that keep nothing.
     fn cached_account_state(&self, _address: Address) -> Option<AccountState> {
         None
+    }
+    /// Provenance of parent-block state reads served by this database layer.
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        StateRootProvenance::Unverified
     }
     /// Like [`Self::cached_account_state`], also reporting whether the value was held by a
     /// cache that outlives the block (`resident`) in one lookup so concurrent eviction or
@@ -2017,6 +2039,20 @@ impl Database for CachingDatabase {
         self.cached_account_state_impl::<false>(address)
     }
 
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        let inner = self.inner.state_root_provenance();
+        if let Some(flat) = self.flat.get() {
+            let inner_root = match inner {
+                StateRootProvenance::Pinned(r) | StateRootProvenance::Live(r) => r,
+                StateRootProvenance::Unverified => return StateRootProvenance::Unverified,
+            };
+            if flat.state_root() != Some(inner_root) {
+                return StateRootProvenance::Unverified;
+            }
+        }
+        inner
+    }
+
     fn cached_account_state_with_residency(
         &self,
         address: Address,
@@ -2249,6 +2285,10 @@ impl Database for DirectFlatView {
 
     fn cached_account_state(&self, address: Address) -> Option<AccountState> {
         self.cache.cached_account_state_impl::<true>(address)
+    }
+
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        self.cache.state_root_provenance()
     }
 
     fn cached_account_state_with_residency(

@@ -1374,6 +1374,13 @@ impl VmDatabase for StoreVmDatabase {
         self.store.peek_account_code(code_hash)
     }
 
+    fn state_root_provenance(&self) -> ethrex_vm::backends::StateRootProvenance {
+        match &self.state_view {
+            Some(view) => ethrex_vm::backends::StateRootProvenance::Pinned(view.state_root()),
+            None => ethrex_vm::backends::StateRootProvenance::Live(self.state_root),
+        }
+    }
+
     fn get_storage_slots_batch(
         &self,
         keys: &[(Address, H256)],
