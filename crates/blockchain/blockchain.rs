@@ -9721,8 +9721,23 @@ struct SchedulerState {
     /// storage prefetch on idle peer shards.
     urgent_streak: u8,
     phase: SchedulerPhase,
+    /// Number of worker threads currently blocked inside `worker_cv.wait(...)`.
+    sleeping_workers: usize,
+    /// Number of `worker_cv` wakeups issued that have not yet been observed by a waking worker.
+    /// Inductive invariant: `pending_wakes <= sleeping_workers` and never exceeds the number of
+    /// sleepers already woken or guaranteed to wake from in-flight notifications.
+    pending_wakes: usize,
+    /// Number of coordinator threads currently blocked inside `completion_cv.wait(...)`.
+    completion_waiters: usize,
     error: Option<StoreError>,
     shutdown: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerWakePlan {
+    None,
+    One(usize),
+    All,
 }
 
 /// Fixed chunk capacity per segment inside [`SegmentedInbox`] so pushing onto a growing
@@ -9811,7 +9826,18 @@ struct MerkleScheduler {
     unrouted_shards: AtomicUsize,
     shutdown_flag: AtomicBool,
     state: std::sync::Mutex<SchedulerState>,
-    cvar: std::sync::Condvar,
+    /// Condition variable waited on exclusively by Merkle pool workers in `claim_next_shard`.
+    worker_cv: std::sync::Condvar,
+    /// Condition variable waited on exclusively by the coordinator in `wait_until_done`.
+    /// Kept separate from `worker_cv` so worker `notify_one()` calls can never wake the
+    /// coordinator instead of a worker.
+    completion_cv: std::sync::Condvar,
+    #[cfg(test)]
+    test_worker_notify_one_calls: AtomicUsize,
+    #[cfg(test)]
+    test_worker_notify_all_calls: AtomicUsize,
+    #[cfg(test)]
+    test_completion_notify_all_calls: AtomicUsize,
 }
 
 impl MerkleScheduler {
@@ -9849,10 +9875,20 @@ impl MerkleScheduler {
                 flush_rr_cursor: 0,
                 urgent_streak: 0,
                 phase: initial_phase,
+                sleeping_workers: 0,
+                pending_wakes: 0,
+                completion_waiters: 0,
                 error: None,
                 shutdown: false,
             }),
-            cvar: std::sync::Condvar::new(),
+            worker_cv: std::sync::Condvar::new(),
+            completion_cv: std::sync::Condvar::new(),
+            #[cfg(test)]
+            test_worker_notify_one_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_worker_notify_all_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_completion_notify_all_calls: AtomicUsize::new(0),
         }
     }
 
@@ -9887,55 +9923,141 @@ impl MerkleScheduler {
             .drain_into(dst, limit)
     }
 
+    /// Plans the minimal `worker_cv` notifications needed to saturate the current phase budget
+    /// across runnable shards, accounting for active workers, parked sleepers, and wakeups
+    /// already in flight (`st.pending_wakes`).
+    ///
+    /// Must be called while holding `self.state`. Execute the returned [`WorkerWakePlan`] via
+    /// [`Self::execute_worker_wake_plan`] AFTER releasing `self.state`.
+    #[inline]
+    fn plan_worker_wakes(&self, st: &mut SchedulerState) -> WorkerWakePlan {
+        debug_assert!(st.pending_wakes <= st.sleeping_workers);
+        if st.shutdown || st.completed_mask == 0xFFFF {
+            return WorkerWakePlan::None;
+        }
+        let unnotified_sleepers = st.sleeping_workers.saturating_sub(st.pending_wakes);
+        if unnotified_sleepers == 0 {
+            return WorkerWakePlan::None;
+        }
+        let active = st.running_mask.count_ones() as usize;
+        let budget = self.budgets.for_phase(st.phase);
+        let spare_budget = budget.saturating_sub(active);
+        if spare_budget == 0 {
+            return WorkerWakePlan::None;
+        }
+        let runnable = ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask)
+            .count_ones() as usize;
+        let desired_additional = spare_budget.min(runnable);
+        let to_wake = desired_additional
+            .saturating_sub(st.pending_wakes)
+            .min(unnotified_sleepers);
+        if to_wake == 0 {
+            return WorkerWakePlan::None;
+        }
+        st.pending_wakes += to_wake;
+        debug_assert!(st.pending_wakes <= st.sleeping_workers);
+        if to_wake > 1 && to_wake == unnotified_sleepers {
+            WorkerWakePlan::All
+        } else {
+            WorkerWakePlan::One(to_wake)
+        }
+    }
+
+    #[inline]
+    fn execute_worker_wake_plan(&self, plan: WorkerWakePlan) {
+        match plan {
+            WorkerWakePlan::None => {}
+            WorkerWakePlan::One(n) => {
+                #[cfg(test)]
+                self.test_worker_notify_one_calls
+                    .fetch_add(n, Ordering::Relaxed);
+                for _ in 0..n {
+                    self.worker_cv.notify_one();
+                }
+            }
+            WorkerWakePlan::All => {
+                #[cfg(test)]
+                self.test_worker_notify_all_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                self.worker_cv.notify_all();
+            }
+        }
+    }
+
+    #[inline]
+    fn notify_terminal(&self, wake_workers: bool, wake_completion: bool) {
+        if wake_workers {
+            #[cfg(test)]
+            self.test_worker_notify_all_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.worker_cv.notify_all();
+        }
+        if wake_completion {
+            #[cfg(test)]
+            self.test_completion_notify_all_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.completion_cv.notify_all();
+        }
+    }
+
     fn notify_urgent_mask(&self, mask: u16) {
         if mask == 0 {
             return;
         }
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let newly_runnable = mask & !st.running_mask & !st.completed_mask;
-        st.urgent_mask |= mask & !st.completed_mask;
-        if newly_runnable.count_ones() > 1 {
-            self.cvar.notify_all();
-        } else if newly_runnable != 0 {
-            self.cvar.notify_one();
-        }
-    }
-
-    fn notify_warming_done(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if st.phase == SchedulerPhase::ExecWarming {
-            st.phase = SchedulerPhase::ExecPostWarm;
-            st.flush_mask |= st.deferred_flush_mask;
-            st.deferred_flush_mask = 0;
-            self.cvar.notify_all();
-        }
-    }
-
-    fn enter_drain(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.phase = SchedulerPhase::Drain;
-        st.flush_mask |= st.deferred_flush_mask;
-        st.deferred_flush_mask = 0;
-        self.cvar.notify_all();
-    }
-
-    fn finish_shard_routing(&self) {
-        if self.unrouted_shards.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let wake_plan = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.urgent_mask |= !st.completed_mask;
-            self.cvar.notify_all();
+            st.urgent_mask |= mask & !st.completed_mask;
+            self.plan_worker_wakes(&mut st)
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn notify_warming_done(&self) {
+        let wake_plan = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.phase == SchedulerPhase::ExecWarming {
+                st.phase = SchedulerPhase::ExecPostWarm;
+                st.flush_mask |= st.deferred_flush_mask;
+                st.deferred_flush_mask = 0;
+                self.plan_worker_wakes(&mut st)
+            } else {
+                WorkerWakePlan::None
+            }
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn enter_drain(&self) {
+        let wake_plan = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.phase = SchedulerPhase::Drain;
+            st.flush_mask |= st.deferred_flush_mask;
+            st.deferred_flush_mask = 0;
+            self.plan_worker_wakes(&mut st)
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn finish_shard_routing(&self) {
+        if self.unrouted_shards.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let wake_plan = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.urgent_mask |= !st.completed_mask;
+                self.plan_worker_wakes(&mut st)
+            };
+            self.execute_worker_wake_plan(wake_plan);
         }
     }
 
@@ -9950,10 +10072,83 @@ impl MerkleScheduler {
         preferred: u8,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Option<(u8, SchedulerPhase)> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.claim_next_shard_locked(
+            st,
+            preferred,
+            #[cfg(test)]
+            test_counters,
+        )
+    }
+
+    /// Releases `shard` with `outcome` and immediately claims the next runnable shard under a
+    /// single `self.state` lock acquisition, eliminating the intermediate `active = budget - 1`
+    /// window that would otherwise ping-pong wake a sleeping worker on every worker step.
+    fn release_and_claim_next_shard(
+        &self,
+        shard: u8,
+        outcome: StepOutcome,
+        preferred: u8,
+        #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
+    ) -> Option<(u8, SchedulerPhase)> {
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Self::apply_release_locked(&mut st, shard, outcome) {
+            let wake_workers = !st.shutdown && st.sleeping_workers > 0;
+            let wake_completion = !st.shutdown && st.completion_waiters > 0;
+            drop(st);
+            self.notify_terminal(wake_workers, wake_completion);
+            return None;
+        }
+        self.claim_next_shard_locked(
+            st,
+            preferred,
+            #[cfg(test)]
+            test_counters,
+        )
+    }
+
+    /// Applies a shard release to `st`, returning `true` iff this release transitioned
+    /// `st.completed_mask` to `0xFFFF`.
+    #[inline]
+    fn apply_release_locked(st: &mut SchedulerState, shard: u8, outcome: StepOutcome) -> bool {
+        let bit = 1u16 << shard;
+        st.running_mask &= !bit;
+        if outcome.completed {
+            let was_all_completed = st.completed_mask == 0xFFFF;
+            st.completed_mask |= bit;
+            st.urgent_mask &= !bit;
+            st.flush_mask &= !bit;
+            st.deferred_flush_mask &= !bit;
+            return !was_all_completed && st.completed_mask == 0xFFFF;
+        }
+        if outcome.still_urgent {
+            st.urgent_mask |= bit;
+        }
+        if outcome.still_flush {
+            st.flush_mask |= bit;
+        }
+        if outcome.deferred_flush {
+            if st.phase == SchedulerPhase::ExecWarming {
+                st.deferred_flush_mask |= bit;
+            } else {
+                st.flush_mask |= bit;
+            }
+        }
+        false
+    }
+
+    fn claim_next_shard_locked(
+        &self,
+        mut st: std::sync::MutexGuard<'_, SchedulerState>,
+        preferred: u8,
+        #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
+    ) -> Option<(u8, SchedulerPhase)> {
         loop {
             if st.shutdown || st.completed_mask == 0xFFFF {
                 return None;
@@ -9993,13 +10188,14 @@ impl MerkleScheduler {
                 st.urgent_mask &= !bit;
                 st.flush_mask &= !bit;
                 st.deferred_flush_mask &= !bit;
+                let phase = st.phase;
                 #[cfg(test)]
                 if let Some(counters) = test_counters {
                     let now_active = st.running_mask.count_ones() as usize;
                     counters
                         .max_concurrent_workers
                         .fetch_max(now_active, Ordering::AcqRel);
-                    match st.phase {
+                    match phase {
                         SchedulerPhase::ExecWarming => {
                             counters
                                 .max_warming_concurrent_workers
@@ -10015,84 +10211,69 @@ impl MerkleScheduler {
                         SchedulerPhase::Drain => {}
                     }
                 }
-                return Some((shard, st.phase));
+                // Top up any remaining runnable work allowed by the current phase budget (for
+                // example after `release_and_claim_next_shard` re-queued a peer shard while
+                // `active < budget`).
+                let wake_plan = self.plan_worker_wakes(&mut st);
+                drop(st);
+                self.execute_worker_wake_plan(wake_plan);
+                return Some((shard, phase));
             }
 
             // Purely event-driven wait (zero timed polling): woken directly by
-            // `notify_urgent_mask`, `notify_warming_done`, `enter_drain`, `release_shard`,
-            // `finish_shard_routing`, `fail`, or `abort`.
+            // `notify_urgent_mask`, `notify_warming_done`, `enter_drain`,
+            // `release_and_claim_next_shard`, `finish_shard_routing`, `fail`, or `abort`.
+            st.sleeping_workers += 1;
             st = self
-                .cvar
+                .worker_cv
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    fn release_shard(&self, shard: u8, outcome: StepOutcome) {
-        let bit = 1u16 << shard;
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.running_mask &= !bit;
-        if outcome.completed {
-            st.completed_mask |= bit;
-            st.urgent_mask &= !bit;
-            st.flush_mask &= !bit;
-            st.deferred_flush_mask &= !bit;
-            if st.completed_mask == 0xFFFF {
-                self.cvar.notify_all();
-            } else if ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask)
-                != 0
-            {
-                self.cvar.notify_one();
-            }
-            return;
-        }
-        if outcome.still_urgent {
-            st.urgent_mask |= bit;
-        }
-        if outcome.still_flush {
-            st.flush_mask |= bit;
-        }
-        if outcome.deferred_flush {
-            if st.phase == SchedulerPhase::ExecWarming {
-                st.deferred_flush_mask |= bit;
-            } else {
-                st.flush_mask |= bit;
-            }
-        }
-        if ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask) != 0 {
-            self.cvar.notify_one();
+            st.sleeping_workers -= 1;
+            st.pending_wakes = st.pending_wakes.saturating_sub(1);
+            debug_assert!(st.pending_wakes <= st.sleeping_workers);
         }
     }
 
     fn fail(&self, shard: Option<u8>, err: StoreError) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(shard) = shard {
-            st.running_mask &= !(1u16 << shard);
-        }
-        if st.error.is_none() {
-            st.error = Some(err);
-        }
-        st.shutdown = true;
-        // Publish `shutdown_flag` AFTER storing `st.error` under `self.state` so any caller
-        // observing `is_shutdown() == true` is guaranteed to see `Some(err)` in `take_error()`.
-        self.shutdown_flag.store(true, Ordering::Release);
-        self.cvar.notify_all();
+        let (wake_workers, wake_completion) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_terminal = st.shutdown || st.completed_mask == 0xFFFF;
+            if let Some(shard) = shard {
+                st.running_mask &= !(1u16 << shard);
+            }
+            if st.error.is_none() {
+                st.error = Some(err);
+            }
+            st.shutdown = true;
+            // Publish `shutdown_flag` AFTER storing `st.error` under `self.state` so any caller
+            // observing `is_shutdown() == true` is guaranteed to see `Some(err)` in `take_error()`.
+            self.shutdown_flag.store(true, Ordering::Release);
+            (
+                !was_terminal && st.sleeping_workers > 0,
+                !was_terminal && st.completion_waiters > 0,
+            )
+        };
+        self.notify_terminal(wake_workers, wake_completion);
     }
 
     fn abort(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.shutdown = true;
-        self.shutdown_flag.store(true, Ordering::Release);
-        self.cvar.notify_all();
+        let (wake_workers, wake_completion) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_terminal = st.shutdown || st.completed_mask == 0xFFFF;
+            st.shutdown = true;
+            self.shutdown_flag.store(true, Ordering::Release);
+            (
+                !was_terminal && st.sleeping_workers > 0,
+                !was_terminal && st.completion_waiters > 0,
+            )
+        };
+        self.notify_terminal(wake_workers, wake_completion);
     }
 
     fn wait_until_done(&self) {
@@ -10101,10 +10282,12 @@ impl MerkleScheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !st.shutdown && st.completed_mask != 0xFFFF {
+            st.completion_waiters += 1;
             st = self
-                .cvar
+                .completion_cv
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.completion_waiters -= 1;
         }
     }
 
@@ -12062,11 +12245,12 @@ fn run_merkle_worker_loop(
 ) {
     let active_shard = std::cell::Cell::new(None::<u8>);
     let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        while let Some((shard_idx, phase)) = scheduler.claim_next_shard(
+        let mut next = scheduler.claim_next_shard(
             preferred_shard,
             #[cfg(test)]
             test_counters,
-        ) {
+        );
+        while let Some((shard_idx, phase)) = next {
             active_shard.set(Some(shard_idx));
             let step_result = {
                 let mut shard = scheduler.shards[shard_idx as usize]
@@ -12081,8 +12265,14 @@ fn run_merkle_worker_loop(
             };
             match step_result {
                 Ok(outcome) => {
-                    scheduler.release_shard(shard_idx, outcome);
                     active_shard.set(None);
+                    next = scheduler.release_and_claim_next_shard(
+                        shard_idx,
+                        outcome,
+                        preferred_shard,
+                        #[cfg(test)]
+                        test_counters,
+                    );
                 }
                 Err(err) => {
                     scheduler.fail(Some(shard_idx), err);
@@ -20107,5 +20297,598 @@ mod fcu_pool_maintenance_tests {
             "drop emitter count must equal 1"
         );
         drop(race_drop_worker);
+    }
+
+    /// Verifies Firedancer-style budget-gated `MerkleScheduler` signaling invariants:
+    /// - Zero `worker_cv` wakeups when `sleeping_workers == 0` or `active >= phase_budget`.
+    /// - Zero redundant wakeups while `pending_wakes` already saturates spare budget/demand.
+    /// - Exact `notify_one` counts on partial budget promotion (`ExecWarming -> ExecPostWarm`)
+    ///   and single `notify_all` when waking all remaining sleepers (`ExecPostWarm -> Drain`).
+    /// - Separate `completion_cv` so worker notifications never wake the coordinator, and
+    ///   post-completion `abort()` emits zero redundant broadcasts.
+    #[test]
+    fn merkle_scheduler_budget_gated_wakeup_counts() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("open trie_ctx");
+        let budgets = MerkleWorkerBudgets::for_host(6, 6);
+        assert_eq!(
+            budgets,
+            MerkleWorkerBudgets {
+                exec_warming: 1,
+                exec_post_warm: 3,
+                drain: 6,
+            }
+        );
+
+        // 1. Zero wakeups when no workers are parked (`sleeping_workers == 0`).
+        {
+            let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+            sched.notify_urgent_mask(0xFFFF);
+            sched.notify_warming_done();
+            sched.enter_drain();
+            for _ in 0..16 {
+                sched.finish_shard_routing();
+            }
+            assert_eq!(
+                sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                sched
+                    .test_completion_notify_all_calls
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+
+        // 2. Unit-check `plan_worker_wakes` + `pending_wakes` deduplication under lock.
+        {
+            let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+            let mut st = sched.state.lock().unwrap();
+            st.sleeping_workers = 5;
+            st.urgent_mask = 0xFFFF;
+            // ExecWarming budget = 1: wakes exactly 1, second call deduplicated by `pending_wakes`.
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(1));
+            assert_eq!(st.pending_wakes, 1);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+            // Promote to ExecPostWarm (budget = 3): wakes exactly 2 more (not `All`).
+            st.phase = SchedulerPhase::ExecPostWarm;
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(2));
+            assert_eq!(st.pending_wakes, 3);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+            // Promote to Drain (budget = 6) with 2 unnotified sleepers left: wakes all 2 in 1 `All`.
+            st.phase = SchedulerPhase::Drain;
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::All);
+            assert_eq!(st.pending_wakes, 5);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+        }
+
+        // 3. Live 6-worker + coordinator test verifying exact wake counts across every phase
+        //    transition and strict `worker_cv` / `completion_cv` separation.
+        let sched = Arc::new(MerkleScheduler::new(trie_ctx, budgets, false, false));
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let active_at_gate = Arc::new(AtomicUsize::new(0));
+
+        let wait_for = |pred: &dyn Fn() -> bool, msg: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(Instant::now() < deadline, "timed out waiting for: {msg}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let mut workers = Vec::new();
+        for worker_idx in 0..6u8 {
+            let sched_w = Arc::clone(&sched);
+            let gate_w = Arc::clone(&release_gate);
+            let active_w = Arc::clone(&active_at_gate);
+            workers.push(std::thread::spawn(move || {
+                let mut next = sched_w.claim_next_shard(worker_idx, None);
+                while let Some((shard_idx, _phase)) = next {
+                    active_w.fetch_add(1, Ordering::AcqRel);
+                    {
+                        let mut open = gate_w.0.lock().unwrap();
+                        while !*open {
+                            open = gate_w.1.wait(open).unwrap();
+                        }
+                    }
+                    active_w.fetch_sub(1, Ordering::AcqRel);
+                    next = sched_w.release_and_claim_next_shard(
+                        shard_idx,
+                        StepOutcome::completed(),
+                        worker_idx,
+                        None,
+                    );
+                }
+            }));
+        }
+
+        // Park coordinator on `completion_cv` before any worker notifications.
+        let coord_done = Arc::new(AtomicBool::new(false));
+        let coord_handle = {
+            let sched_c = Arc::clone(&sched);
+            let done_c = Arc::clone(&coord_done);
+            std::thread::spawn(move || {
+                sched_c.wait_until_done();
+                done_c.store(true, Ordering::Release);
+            })
+        };
+
+        wait_for(
+            &|| {
+                let st = sched.state.lock().unwrap();
+                st.sleeping_workers == 6 && st.completion_waiters == 1
+            },
+            "all 6 workers and coordinator parked",
+        );
+
+        // ExecWarming (budget = 1): notify 8 urgent shards -> wakes EXACTLY 1 worker.
+        sched.notify_urgent_mask(0x00FF);
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 1,
+            "1 worker active in ExecWarming",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // At budget (1/1): 50 urgent bursts MUST emit ZERO additional wakeups!
+        for _ in 0..50 {
+            sched.notify_urgent_mask(0xFFFF);
+        }
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+
+        // Promote ExecWarming (1) -> ExecPostWarm (3): wakes EXACTLY 2 more workers via `notify_one`.
+        sched.notify_warming_done();
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 3,
+            "3 workers active in ExecPostWarm",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+
+        // At ExecPostWarm budget (3/3): 50 urgent bursts MUST emit ZERO additional wakeups!
+        for _ in 0..50 {
+            sched.notify_urgent_mask(0xFFFF);
+        }
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+        assert!(!coord_done.load(Ordering::Acquire));
+
+        // Promote ExecPostWarm (3) -> Drain (6): wakes all 3 remaining sleepers via 1 `notify_all`.
+        sched.enter_drain();
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 6,
+            "all 6 workers active in Drain",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // Open gate so all 16 shards complete via `release_and_claim_next_shard`.
+        {
+            let mut open = release_gate.0.lock().unwrap();
+            *open = true;
+            release_gate.1.notify_all();
+        }
+        wait_for(
+            &|| coord_done.load(Ordering::Acquire),
+            "coordinator woken after all 16 shards complete",
+        );
+        for w in workers {
+            w.join().expect("worker join");
+        }
+        coord_handle.join().expect("coordinator join");
+        assert!(coord_done.load(Ordering::Acquire));
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            1,
+            "completion_cv must fire exactly once when all 16 shards finish"
+        );
+
+        // Post-completion `abort()` (as run by `SchedulerAbortGuard::drop`) must emit ZERO broadcasts.
+        let one_before = sched.test_worker_notify_one_calls.load(Ordering::Acquire);
+        let all_before = sched.test_worker_notify_all_calls.load(Ordering::Acquire);
+        let comp_before = sched
+            .test_completion_notify_all_calls
+            .load(Ordering::Acquire);
+        sched.abort();
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            one_before
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            all_before
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            comp_before
+        );
+
+        // 4. Deterministic parked-waiter verification for BOTH `abort()` and `fail()`:
+        //    ensure every worker AND the coordinator are genuinely blocked on `worker_cv` /
+        //    `completion_cv` BEFORE triggering terminal shutdown.
+        for trigger_fail in [false, true] {
+            let term_sched = Arc::new(MerkleScheduler::new(
+                store
+                    .open_trie_read_context(*EMPTY_TRIE_HASH)
+                    .expect("open trie_ctx"),
+                budgets,
+                false,
+                false,
+            ));
+            let mut term_workers = Vec::new();
+            let exited_workers = Arc::new(AtomicUsize::new(0));
+            for worker_idx in 0..6u8 {
+                let s = Arc::clone(&term_sched);
+                let ex = Arc::clone(&exited_workers);
+                term_workers.push(std::thread::spawn(move || {
+                    assert!(s.claim_next_shard(worker_idx, None).is_none());
+                    ex.fetch_add(1, Ordering::AcqRel);
+                }));
+            }
+            let term_coord_done = Arc::new(AtomicBool::new(false));
+            let term_coord = {
+                let s = Arc::clone(&term_sched);
+                let done = Arc::clone(&term_coord_done);
+                std::thread::spawn(move || {
+                    s.wait_until_done();
+                    done.store(true, Ordering::Release);
+                })
+            };
+            wait_for(
+                &|| {
+                    let st = term_sched.state.lock().unwrap();
+                    st.sleeping_workers == 6 && st.completion_waiters == 1
+                },
+                "parked workers and coordinator before terminal signal",
+            );
+            if trigger_fail {
+                term_sched.fail(None, StoreError::Custom("injected test error".to_string()));
+            } else {
+                term_sched.abort();
+            }
+            wait_for(
+                &|| {
+                    term_coord_done.load(Ordering::Acquire)
+                        && exited_workers.load(Ordering::Acquire) == 6
+                },
+                "all parked workers and coordinator woken by terminal signal",
+            );
+            for w in term_workers {
+                w.join().expect("term worker join");
+            }
+            term_coord.join().expect("term coord join");
+            assert_eq!(
+                term_sched
+                    .test_worker_notify_all_calls
+                    .load(Ordering::Acquire),
+                1
+            );
+            assert_eq!(
+                term_sched
+                    .test_completion_notify_all_calls
+                    .load(Ordering::Acquire),
+                1
+            );
+            if trigger_fail {
+                assert!(matches!(
+                    term_sched.take_error(),
+                    Some(StoreError::Custom(ref m)) if m == "injected test error"
+                ));
+            }
+        }
+    }
+
+    /// Exhaustive multi-thread stress test for budget-gated `MerkleScheduler` signaling across
+    /// 1-, 2-, 6-, and 16-thread pools: heavy urgent bursts, rapid concurrent phase promotions,
+    /// deferred flush transitions, zero-work blocks, mid-flight aborts, and mid-flight worker
+    /// panics — verifying zero lost wakeups and zero deadlocks.
+    #[test]
+    fn merkle_scheduler_stress_zero_lost_wakeups_and_deadlocks() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("open trie_ctx");
+
+        for num_threads in [1usize, 2, 6, 16] {
+            let budgets = MerkleWorkerBudgets::for_host(num_threads, num_threads);
+            let pool = Blockchain::build_merkle_pool_with_threads(num_threads);
+
+            // A. Heavy urgent bursts + rapid phase promotions + deferred flush handoff.
+            for round in 0..40usize {
+                let sched = Arc::new(MerkleScheduler::new(
+                    trie_ctx.clone(),
+                    budgets,
+                    false,
+                    false,
+                ));
+                let counters = Arc::new(SubtrieTestCounters::default());
+                let remaining_steps: Arc<[AtomicUsize; 16]> = Arc::new(std::array::from_fn(|i| {
+                    AtomicUsize::new(2 + ((round + i) % 5))
+                }));
+                let routing_done_by_shard: Arc<[AtomicBool; 16]> =
+                    Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
+
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_w = Arc::clone(&sched);
+                        let counters_w = Arc::clone(&counters);
+                        let steps_w = Arc::clone(&remaining_steps);
+                        let routed_w = Arc::clone(&routing_done_by_shard);
+                        s.spawn(move |_| {
+                            let mut next =
+                                sched_w.claim_next_shard(worker_idx as u8, Some(&counters_w));
+                            while let Some((shard_idx, phase)) = next {
+                                let idx = shard_idx as usize;
+                                let outcome = if phase == SchedulerPhase::Drain
+                                    && sched_w.all_routing_finished()
+                                    && steps_w[idx].load(Ordering::Acquire) == 0
+                                {
+                                    StepOutcome::completed()
+                                } else {
+                                    let prev = {
+                                        let mut cur = steps_w[idx].load(Ordering::Acquire);
+                                        loop {
+                                            let Some(next_val) = cur.checked_sub(1) else {
+                                                break 0;
+                                            };
+                                            match steps_w[idx].compare_exchange_weak(
+                                                cur,
+                                                next_val,
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                            ) {
+                                                Ok(v) => break v,
+                                                Err(actual) => cur = actual,
+                                            }
+                                        }
+                                    };
+                                    if phase == SchedulerPhase::Drain
+                                        && prev <= 1
+                                        && !routed_w[idx].swap(true, Ordering::AcqRel)
+                                    {
+                                        sched_w.finish_shard_routing();
+                                    }
+                                    match (round + idx + prev) % 4 {
+                                        0 => StepOutcome {
+                                            still_urgent: prev > 1,
+                                            still_flush: false,
+                                            deferred_flush: phase == SchedulerPhase::ExecWarming,
+                                            completed: false,
+                                        },
+                                        1 => StepOutcome {
+                                            still_urgent: false,
+                                            still_flush: prev > 1,
+                                            deferred_flush: false,
+                                            completed: false,
+                                        },
+                                        2 => StepOutcome {
+                                            still_urgent: prev > 1,
+                                            still_flush: prev > 1,
+                                            deferred_flush: false,
+                                            completed: false,
+                                        },
+                                        _ => StepOutcome {
+                                            still_urgent: phase == SchedulerPhase::Drain
+                                                && prev <= 1,
+                                            still_flush: false,
+                                            deferred_flush: prev > 1,
+                                            completed: false,
+                                        },
+                                    }
+                                };
+                                next = sched_w.release_and_claim_next_shard(
+                                    shard_idx,
+                                    outcome,
+                                    worker_idx as u8,
+                                    Some(&counters_w),
+                                );
+                            }
+                        });
+                    }
+
+                    // Concurrent warmer thread firing `notify_warming_done` while coordinator
+                    // hammers urgent masks and transitions into drain.
+                    let sched_warm = Arc::clone(&sched);
+                    let warm_thread = std::thread::spawn(move || {
+                        if round % 3 == 0 {
+                            std::thread::yield_now();
+                        }
+                        sched_warm.notify_warming_done();
+                    });
+
+                    for burst in 0..24u16 {
+                        let mask = 1u16 << ((burst as usize + round) & 15)
+                            | (1u16 << (((burst as usize) * 3 + round) & 15));
+                        sched.notify_urgent_mask(mask);
+                        if burst == 10 {
+                            sched.enter_drain();
+                        }
+                    }
+                    sched.enter_drain();
+                    sched.notify_urgent_mask(0xFFFF);
+                    let watchdog_done =
+                        Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                    let timed_out = Arc::new(AtomicBool::new(false));
+                    let watchdog = {
+                        let sched_wd = Arc::clone(&sched);
+                        let done_wd = Arc::clone(&watchdog_done);
+                        let to_wd = Arc::clone(&timed_out);
+                        std::thread::spawn(move || {
+                            let guard = done_wd.0.lock().unwrap();
+                            let (guard, wait_res) = done_wd
+                                .1
+                                .wait_timeout_while(guard, Duration::from_secs(10), |done| !*done)
+                                .unwrap();
+                            if !*guard && wait_res.timed_out() {
+                                to_wd.store(true, Ordering::Release);
+                                sched_wd.abort();
+                            }
+                        })
+                    };
+                    sched.wait_until_done();
+                    {
+                        let mut done = watchdog_done.0.lock().unwrap();
+                        *done = true;
+                        watchdog_done.1.notify_all();
+                    }
+                    watchdog.join().expect("watchdog join");
+                    warm_thread.join().expect("warm thread");
+                    assert!(
+                        !timed_out.load(Ordering::Acquire),
+                        "scheduler deadlocked/lost wakeup (threads={num_threads}, round={round})"
+                    );
+                });
+
+                let st = sched.state.lock().unwrap();
+                assert_eq!(
+                    st.completed_mask, 0xFFFF,
+                    "all 16 shards must complete (threads={num_threads}, round={round})"
+                );
+                assert_eq!(st.sleeping_workers, 0);
+                assert_eq!(st.completion_waiters, 0);
+                assert!(
+                    counters
+                        .max_warming_concurrent_workers
+                        .load(Ordering::Acquire)
+                        <= budgets.exec_warming
+                );
+                assert!(
+                    counters
+                        .max_post_warm_concurrent_workers
+                        .load(Ordering::Acquire)
+                        <= budgets.exec_post_warm
+                );
+                assert!(counters.max_concurrent_workers.load(Ordering::Acquire) <= budgets.drain);
+            }
+
+            // B. Zero-work blocks on real `run_merkle_worker_loop`.
+            for _ in 0..10 {
+                let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_ref = &sched;
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(sched_ref, worker_idx as u8, None);
+                        });
+                    }
+                    sched.enter_drain();
+                    for i in 0..16u8 {
+                        sched.push_request_unnotified(i, WorkerRequest::FinishRouting);
+                        sched.push_request_unnotified(i, WorkerRequest::CollectState);
+                    }
+                    sched.notify_urgent_mask(0xFFFF);
+                    sched.wait_until_done();
+                });
+                assert!(sched.take_error().is_none());
+                assert_eq!(sched.take_collected().expect("collected").len(), 16);
+            }
+
+            // C. Mid-flight abort while coordinator is waiting on `completion_cv`.
+            for round in 0..10usize {
+                let sched = Arc::new(MerkleScheduler::new(
+                    trie_ctx.clone(),
+                    budgets,
+                    false,
+                    false,
+                ));
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_w = Arc::clone(&sched);
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(&sched_w, worker_idx as u8, None);
+                        });
+                    }
+                    let sched_abort = Arc::clone(&sched);
+                    let aborter = std::thread::spawn(move || {
+                        if round % 2 == 0 {
+                            std::thread::yield_now();
+                        }
+                        sched_abort.abort();
+                    });
+                    sched.notify_urgent_mask(0x000F);
+                    sched.wait_until_done();
+                    aborter.join().expect("aborter");
+                });
+                assert!(sched.is_shutdown());
+            }
+
+            // D. Mid-flight worker panic with panicking payload Drop while coordinator waits.
+            for round in 0..10usize {
+                let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_ref = &sched;
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(sched_ref, worker_idx as u8, None);
+                        });
+                    }
+                    let panic_shard = (round % 16) as u8;
+                    sched.push_request_unnotified(
+                        panic_shard,
+                        WorkerRequest::TestPanicWithDroppingPayload,
+                    );
+                    sched.notify_urgent_mask(1u16 << panic_shard);
+                    sched.wait_until_done();
+                });
+                assert!(matches!(
+                    sched.take_error(),
+                    Some(StoreError::Custom(ref m)) if m.contains("panicked")
+                ));
+            }
+        }
     }
 }
