@@ -220,16 +220,14 @@ impl Hook for DefaultHook {
                 // Resolve a 7702-delegated recipient's target address (EELS
                 // `prepare_dispatch`: `get_delegated_code_address(recipient_code)`),
                 // evaluated post-auth so an auth on `tx.to` this tx is reflected.
+                // EIP-8141: an indicator at a protocol verifier names no delegate.
                 let recipient_delegated_target: Option<Address> =
                     if recipient_code_hash == *EMPTY_KECCAK_HASH {
                         None
                     } else {
-                        let code = vm.db.get_code(recipient_code_hash)?.code_bytes();
-                        if code_has_delegation(&code)? {
-                            Some(get_authorized_address_from_code(&code)?)
-                        } else {
-                            None
-                        }
+                        eip7702_peek_delegation(vm.db, &vm.substate, to, vm.env.config.fork)?
+                            .1
+                            .map(|(delegate, _)| delegate)
                     };
 
                 // If the recipient is EIP-161-empty and the tx transfers value, the

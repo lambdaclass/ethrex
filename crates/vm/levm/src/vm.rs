@@ -2373,7 +2373,11 @@ impl<'a> VM<'a> {
                     if let Some(recorder) = self.db.bal_recorder.as_mut() {
                         recorder.record_touched_address(auth_address);
                     }
-                    let code = self.db.get_account_code(auth_address)?.clone();
+                    let code = crate::utils::eip7702_delegate_code(
+                        self.db,
+                        auth_address,
+                        self.env.config.fork,
+                    )?;
                     (auth_address, code)
                 }
                 Some((auth_address, _)) => (auth_address, target_bytecode),
@@ -4197,6 +4201,15 @@ impl<'a> VM<'a> {
         gas_limit: u64,
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
+        // EIP-8141: a proof frame evaluates a protocol verifier through its own path, not this one.
+        // Any other message call to one halts in the callee, which consumes the gas it was given.
+        if precompiles::is_protocol_verifier(&code_address, self.env.config.fork) {
+            return Self::handle_precompile_result(
+                Err(ExceptionalHalt::ProtocolVerifierCall(code_address).into()),
+                gas_limit,
+                *gas_remaining,
+            );
+        }
         let result = precompiles::execute_precompile(
             code_address,
             calldata,

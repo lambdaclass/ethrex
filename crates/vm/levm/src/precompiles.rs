@@ -268,6 +268,10 @@ pub const LEANSPHINCS_VERIFIER: Precompile = Precompile {
     active_since_fork: Hegota,
 };
 
+/// The EIP-8141 protocol verifiers, which only a proof frame evaluates.
+pub const PROTOCOL_VERIFIERS: [Precompile; 3] =
+    [SECP256K1_VERIFIER, P256_VERIFIER, LEANSPHINCS_VERIFIER];
+
 pub const PRECOMPILES: [Precompile; 21] = [
     ECRECOVER,
     SHA2_256,
@@ -296,6 +300,16 @@ pub fn precompiles_for_fork(fork: Fork) -> impl Iterator<Item = Precompile> {
     PRECOMPILES
         .into_iter()
         .filter(move |precompile| precompile.active_since_fork <= fork)
+}
+
+/// Whether `address` is an EIP-8141 protocol verifier at `fork`.
+///
+/// Only a proof frame evaluates a protocol verifier.
+/// Any other message call to its address halts in the callee.
+pub fn is_protocol_verifier(address: &Address, fork: Fork) -> bool {
+    PROTOCOL_VERIFIERS
+        .iter()
+        .any(|verifier| verifier.active_since_fork <= fork && verifier.address == *address)
 }
 
 pub fn is_precompile(address: &Address, fork: Fork, vm_type: VMType) -> bool {

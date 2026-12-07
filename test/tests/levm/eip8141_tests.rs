@@ -3669,35 +3669,124 @@ mod proof_frame_tests {
         )
     }
 
-    /// EIP-8141 warms the protocol verifiers in a proof frame's access sets, and
-    /// only there: a contract verifier reaches one warm, a later frame cold.
+    /// Outside a proof frame, a call to a protocol verifier is charged as cold.
     #[test]
-    fn a_protocol_verifier_is_warm_only_in_a_proof_frame() {
-        // The verifier reverts unless its call to the protocol verifier cost at
-        // most 1000 gas, the warm charge and not the cold one.
-        let mut verifier_code = VERIFIER_CALL_COST.to_vec();
-        verifier_code.extend_from_slice(&[
-            0x61, 0x03, 0xE8, // PUSH2 1000
-            0x11, // GT
-            0x60, 0x18, 0x57, // PUSH1 warm; JUMPI
-            0x5F, 0x5F, 0xFD, // REVERT(0, 0)
-            0x5B, 0x00, // JUMPDEST (warm); STOP
-        ]);
-        assert_eq!(verifier_code[0x18], 0x5B);
-        // The reader stores what the same call costs it.
+    fn a_protocol_verifier_is_cold_outside_a_proof_frame() {
+        // The reader stores what a call with no gas to the protocol verifier costs it.
         let mut reader_code = VERIFIER_CALL_COST.to_vec();
         reader_code.extend_from_slice(&[0x5F, 0x55, 0x00]); // SSTORE(0, cost); STOP
 
         let (result, db) = run_with_proofs(
             vec![contract_proof_frame()],
             Bytes::from(reader_code),
-            &[(VERIFIER, U256::zero(), 1, Bytes::from(verifier_code))],
+            &[(VERIFIER, U256::zero(), 1, Bytes::from_static(&[0x00]))],
         );
-        result.expect("the claim holds: the protocol verifier is warm in the proof frame");
+        result.expect("the claim holds");
         assert!(
             storage_of(&db, READER, 0) > U256::from(1000),
             "outside a proof frame the protocol verifier is cold"
         );
+    }
+
+    /// EIP-8141 makes a protocol verifier claim-only, not an active precompile.
+    /// So the pure context halts on a `STATICCALL` to one, and the claim does not hold.
+    #[test]
+    fn the_pure_context_halts_on_a_staticcall_to_a_protocol_verifier() {
+        // The call targets `SECP256K1_VERIFIER`.
+        assert_eq!(VERIFIER_CALL_COST[6..8], FRAME_TX_SECP256K1_VERIFIER[18..]);
+        // The verifier stops whatever the call returns.
+        let mut code = VERIFIER_CALL_COST.to_vec();
+        code.push(0x00);
+        let result = run_contract_verifier(&code);
+        assert!(is_invalid_proof(&result), "got {result:?}");
+    }
+
+    /// A non-proof frame that targets an account delegating to a protocol verifier runs empty code.
+    /// Code stored at the verifier's address does not run.
+    #[test]
+    fn a_frame_through_a_delegation_to_a_protocol_verifier_runs_no_code() {
+        let delegator = Address::from_low_u64_be(0xDE1E);
+        let mut indicator = vec![0xEF, 0x01, 0x00];
+        indicator.extend_from_slice(FRAME_TX_SECP256K1_VERIFIER.as_bytes());
+        let frame = Frame {
+            mode: u8::from(FrameMode::Default),
+            flags: 0,
+            target: Some(delegator),
+            gas_limit: 50_000,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::new(),
+        };
+        let (result, _db) = run_frame_tx(
+            &[
+                (
+                    FUNDED_SENDER,
+                    AUTO_SEED_SENDER_BALANCE,
+                    0,
+                    Bytes::from(APPROVE_BOTH_CODE.to_vec()),
+                ),
+                (delegator, U256::zero(), 0, Bytes::from(indicator)),
+                // INVALID, which would fail the frame if it ran.
+                (
+                    FRAME_TX_SECP256K1_VERIFIER,
+                    U256::zero(),
+                    0,
+                    Bytes::from_static(&[0xFE]),
+                ),
+            ],
+            frame_tx_with_frames(vec![verify_frame(FUNDED_SENDER), frame]),
+        );
+        let report = result.expect("the transaction is valid");
+        let frames = report.frame_results.as_ref().expect("frame results");
+        assert_eq!(frames[1].0, FRAME_RECEIPT_STATUS_SUCCESS);
+    }
+
+    /// A non-proof frame that targets a protocol verifier halts.
+    /// It halts even with data that the verifier accepts.
+    #[test]
+    fn a_frame_targeting_a_protocol_verifier_halts() {
+        let (key, signer) = key_and_address(0x42);
+        let msg = H256::repeat_byte(0x11);
+        let (signature, recovery_id) = key.sign_prehash_recoverable(msg.as_bytes()).unwrap();
+        let mut data = H256::from(signer).as_bytes().to_vec();
+        data.extend_from_slice(msg.as_bytes());
+        data.push(recovery_id.to_byte());
+        data.extend_from_slice(&signature.to_bytes());
+        let claim = Frame {
+            mode: u8::from(FrameMode::Default),
+            flags: 0,
+            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            gas_limit: 50_000,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::from(data),
+        };
+
+        let mut gas = 50_000;
+        let accepted = ethrex_levm::precompiles::secp256k1_verifier(
+            &claim.data,
+            &mut gas,
+            Fork::Hegota,
+            &NativeCrypto,
+        );
+        assert!(
+            accepted.is_ok(),
+            "a proof frame's verifier accepts the data"
+        );
+
+        let (result, _db) = run_frame_tx(
+            &[(
+                FUNDED_SENDER,
+                AUTO_SEED_SENDER_BALANCE,
+                0,
+                Bytes::from(APPROVE_BOTH_CODE.to_vec()),
+            )],
+            frame_tx_with_frames(vec![verify_frame(FUNDED_SENDER), claim]),
+        );
+        let report = result.expect("the transaction is valid");
+        let frames = report.frame_results.as_ref().expect("frame results");
+        assert_eq!(frames[1].0, FRAME_RECEIPT_STATUS_FAILURE);
+        assert_eq!(frames[1].1, 50_000, "the frame keeps no gas");
     }
 
     #[test]

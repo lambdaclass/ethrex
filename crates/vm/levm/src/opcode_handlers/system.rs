@@ -121,7 +121,7 @@ impl OpcodeHandler for OpCallHandler {
                     .ok_or(ExceptionalHalt::OutOfGas)?,
             )?;
             vm.substate.add_accessed_address(auth_address);
-            vm.db.get_account_code(auth_address)?.clone()
+            eip7702_delegate_code(vm.db, auth_address, vm.env.config.fork)?
         } else {
             callee_code
         };
@@ -294,7 +294,7 @@ impl OpcodeHandler for OpCallCodeHandler {
                     .ok_or(ExceptionalHalt::OutOfGas)?,
             )?;
             vm.substate.add_accessed_address(auth_address);
-            vm.db.get_account_code(auth_address)?.clone()
+            eip7702_delegate_code(vm.db, auth_address, vm.env.config.fork)?
         } else {
             target_code
         };
@@ -417,7 +417,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
                     .ok_or(ExceptionalHalt::OutOfGas)?,
             )?;
             vm.substate.add_accessed_address(auth_address);
-            vm.db.get_account_code(auth_address)?.clone()
+            eip7702_delegate_code(vm.db, auth_address, vm.env.config.fork)?
         } else {
             target_code
         };
@@ -541,7 +541,7 @@ impl OpcodeHandler for OpStaticCallHandler {
                     .ok_or(ExceptionalHalt::OutOfGas)?,
             )?;
             vm.substate.add_accessed_address(auth_address);
-            vm.db.get_account_code(auth_address)?.clone()
+            eip7702_delegate_code(vm.db, auth_address, vm.env.config.fork)?
         } else {
             target_code
         };

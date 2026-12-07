@@ -84,6 +84,9 @@ pub enum ExceptionalHalt {
     /// sender's account nonce past `MAX_NONCE_SEQ`.
     #[error("Nonce Overflow")]
     NonceOverflow,
+    /// EIP-8141: a message call outside a proof frame reaches a protocol verifier.
+    #[error("Call to protocol verifier {0:#x}")]
+    ProtocolVerifierCall(Address),
     #[error("Precompile execution error: {0}")]
     Precompile(#[from] PrecompileError),
 }
