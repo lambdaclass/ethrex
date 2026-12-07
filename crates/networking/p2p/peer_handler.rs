@@ -176,9 +176,15 @@ impl PeerHandler {
     /// when populated and falling back to `latest_fcu_head` for standalone callers/tests.
     pub(crate) async fn current_fcu_head(&self) -> H256 {
         if let Some(head) = self.synced_fcu_head.load_full() {
+            return *head;
+        }
+        let fallback = *self.latest_fcu_head.lock().await;
+        // Re-check the mirror after awaiting `latest_fcu_head` in case `SyncManager::set_head`
+        // populated it for the first time while we waited on the mutex.
+        if let Some(head) = self.synced_fcu_head.load_full() {
             *head
         } else {
-            *self.latest_fcu_head.lock().await
+            fallback
         }
     }
 

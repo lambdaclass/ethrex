@@ -4811,9 +4811,6 @@ impl Store {
         {
             return Ok(());
         }
-        let has_put = storage_trie_nodes
-            .iter()
-            .any(|(_, nodes)| nodes.iter().any(|(_, data)| !data.is_empty()));
         // Capture the direct-trie session before spawning, but acquire the in-flight permit
         // inside the blocking task so a queued task never blocks `begin_drain_and_wait` on a
         // 1-thread blocking pool. If the replacement closes admission before this task executes,
@@ -4825,23 +4822,42 @@ impl Store {
             let (_permit, mark_snap_write) = snap_replacement
                 .try_enter_write(session)
                 .map_err(|msg| StoreError::Custom(msg.to_string()))?;
-            if !has_put {
-                // Delete-only batch: skip opening a write transaction (and avoid persisting
-                // `SNAP_STATE_TRIE_MUTATED_KEY`) if none of the target keys exist on disk.
-                let mut any_existing = false;
+            if mark_snap_write {
+                // Before `SNAP_STATE_TRIE_MUTATED_KEY` has been persisted for this replacement,
+                // verify that the batch actually changes at least one key on disk (skipping
+                // delete-nonexistent and byte-identical-put no-ops) so a crash after a no-op
+                // batch never discards a recoverable pre-snap deep-reorg marker.
+                let mut should_write = false;
                 {
                     let read = backend.begin_read()?;
-                    'check_existing: for (address_hash, nodes) in &storage_trie_nodes {
-                        for (node_path, _) in nodes {
-                            let key = apply_prefix(Some(*address_hash), node_path.clone());
-                            if read.get(STORAGE_TRIE_NODES, key.as_ref())?.is_some() {
-                                any_existing = true;
-                                break 'check_existing;
+                    if read
+                        .get(MISC_VALUES, SNAP_STATE_TRIE_MUTATED_KEY)?
+                        .is_some()
+                    {
+                        should_write = true;
+                    } else {
+                        let mut seen = std::collections::HashSet::new();
+                        'check_diff: for (address_hash, nodes) in storage_trie_nodes.iter().rev() {
+                            for (node_path, node_data) in nodes.iter().rev() {
+                                let key = apply_prefix(Some(*address_hash), node_path.clone());
+                                if !seen.insert(key.clone()) {
+                                    continue;
+                                }
+                                let existing = read.get(STORAGE_TRIE_NODES, key.as_ref())?;
+                                let changes_disk = if node_data.is_empty() {
+                                    existing.is_some()
+                                } else {
+                                    existing.as_deref() != Some(node_data.as_slice())
+                                };
+                                if changes_disk {
+                                    should_write = true;
+                                    break 'check_diff;
+                                }
                             }
                         }
                     }
                 }
-                if !any_existing {
+                if !should_write {
                     return Ok(());
                 }
             }
@@ -10703,71 +10719,86 @@ impl Store {
                     .to_string(),
             ));
         }
-        let fcu_guard = self.fcu_lock.clone().lock_owned().await;
+        // Detach the async `fcu_lock` wait + blocking commit into a spawned task that owns
+        // `replacement_guard`:
+        // - Acquiring `fcu_lock` asynchronously BEFORE `spawn_blocking` prevents blocking-pool
+        //   deadlocks on a 1-thread blocking pool.
+        // - Owning `replacement_guard` inside the detached task ensures cancelling the caller's
+        //   future while awaiting `fcu_lock` does not drop the guard prematurely before the pivot
+        //   commit finishes or cleanly aborts under `fcu_lock`.
         let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _fcu_guard = fcu_guard;
-            // Bind `replacement_guard` after `_fcu_guard` so any early return or error drops
-            // `replacement_guard` (releasing snap replacement exclusivity) BEFORE `_fcu_guard`.
-            let mut replacement_guard = replacement_guard;
-            // Permanently close write admission for this replacement generation BEFORE draining
-            // in-flight writes so no detached writer can enter after the drain returns.
-            store
-                .snap_replacement
-                .begin_drain_and_wait(replacement_guard.generation);
-            if !should_proceed() {
-                return Ok(None);
-            }
-            if let Some(expected) = expected_epoch
-                && store.canonical.epoch() != expected
-            {
-                return Ok(None);
-            }
-            let new_head = store
-                .get_block_header_by_hash(pivot_hash)?
-                .ok_or(StoreError::MissingLatestBlockNumber)?;
-            store.wait_for_persist_barrier_blocking()?;
-            // Hold `block_flush_lock` across both writing `FLUSHED_UPTO_KEY` and updating
-            // `block_data_buffer.flushed_upto`, then drop it BEFORE sending
-            // `ResetTrieCacheFromDisk` to the persist worker (avoiding any lock-order cycle).
-            let (outcome, committed_epoch) = {
-                let _flush_guard = store
-                    .block_flush_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let res = store.forkchoice_update_commit_durable_inner_sync(
-                    &new_canonical_blocks,
+        tokio::spawn(async move {
+            let fcu_guard = store.fcu_lock.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _fcu_guard = fcu_guard;
+                // Bind `replacement_guard` after `_fcu_guard` so any early return or error drops
+                // `replacement_guard` (releasing snap replacement exclusivity) BEFORE `_fcu_guard`.
+                let mut replacement_guard = replacement_guard;
+                // Permanently close write admission for this replacement generation BEFORE draining
+                // in-flight writes so no detached writer can enter after the drain returns.
+                store
+                    .snap_replacement
+                    .begin_drain_and_wait(replacement_guard.generation);
+                if !should_proceed() {
+                    return Ok(None);
+                }
+                if let Some(expected) = expected_epoch
+                    && store.canonical.epoch() != expected
+                {
+                    return Ok(None);
+                }
+                let new_head = store
+                    .get_block_header_by_hash(pivot_hash)?
+                    .ok_or(StoreError::MissingLatestBlockNumber)?;
+                store.wait_for_persist_barrier_blocking()?;
+                // Hold `block_flush_lock` across both writing `FLUSHED_UPTO_KEY` and updating
+                // `block_data_buffer.flushed_upto`, then drop it BEFORE sending
+                // `ResetTrieCacheFromDisk` to the persist worker (avoiding any lock-order cycle).
+                let (outcome, committed_epoch) = {
+                    let _flush_guard = store
+                        .block_flush_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let res = store.forkchoice_update_commit_durable_inner_sync(
+                        &new_canonical_blocks,
+                        pivot_number,
+                        pivot_hash,
+                        new_head,
+                        None,
+                        None,
+                        None,
+                        Some(pivot_number),
+                    )?;
+                    let _ = mutate_block_buffer(&store.block_data_buffer, |b| {
+                        if pivot_number > b.flushed_upto() {
+                            b.set_flushed_upto(pivot_number);
+                        }
+                    });
+                    res
+                };
+                on_committed(committed_epoch);
+                store.refresh_trie_cache_from_disk()?;
+                store
+                    .snap_replacement
+                    .finish_replacement(replacement_guard.generation);
+                replacement_guard.completed = true;
+                store.forkchoice_update_post_commit_inner_sync(
                     pivot_number,
-                    pivot_hash,
-                    new_head,
-                    None,
-                    None,
-                    None,
-                    Some(pivot_number),
+                    false,
+                    outcome,
+                    &mut replacement_guard.safe_commit_pause,
                 )?;
-                let _ = mutate_block_buffer(&store.block_data_buffer, |b| {
-                    if pivot_number > b.flushed_upto() {
-                        b.set_flushed_upto(pivot_number);
-                    }
-                });
-                res
-            };
-            on_committed(committed_epoch);
-            store.refresh_trie_cache_from_disk()?;
-            store
-                .snap_replacement
-                .finish_replacement(replacement_guard.generation);
-            replacement_guard.completed = true;
-            store.forkchoice_update_post_commit_inner_sync(
-                pivot_number,
-                false,
-                outcome,
-                &mut replacement_guard.safe_commit_pause,
-            )?;
-            Ok(Some(committed_epoch))
+                Ok(Some(committed_epoch))
+            })
+            .await
+            .map_err(|e| {
+                StoreError::Custom(format!("commit_snap_pivot_forkchoice panicked: {e}"))
+            })?
         })
         .await
-        .map_err(|e| StoreError::Custom(format!("commit_snap_pivot_forkchoice panicked: {e}")))?
+        .map_err(|e| {
+            StoreError::Custom(format!("commit_snap_pivot_forkchoice task panicked: {e}"))
+        })?
     }
 
     /// Takes a block hash and returns an iterator to its ancestors. Block headers are returned

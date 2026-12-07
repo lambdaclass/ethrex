@@ -482,6 +482,48 @@ impl TrieDB for BackendTrieDB {
             }
             None => (None, false),
         };
+        if mark_snap_write {
+            // Before `SNAP_STATE_TRIE_MUTATED_KEY` has been persisted for this replacement,
+            // verify that at least one entry in the batch changes on-disk bytes so a byte-identical
+            // no-op batch does not mark the trie mutated.
+            let mut should_write = false;
+            {
+                let read = self.db.begin_read().map_err(|e| {
+                    TrieError::DbError(anyhow::anyhow!("Failed to begin read transaction: {}", e))
+                })?;
+                if read
+                    .get(
+                        crate::api::tables::MISC_VALUES,
+                        crate::store::SNAP_STATE_TRIE_MUTATED_KEY,
+                    )
+                    .map_err(|e| {
+                        TrieError::DbError(anyhow::anyhow!("Failed to read snap write marker: {e}"))
+                    })?
+                    .is_some()
+                {
+                    should_write = true;
+                } else {
+                    let mut seen = std::collections::HashSet::new();
+                    for (key, value) in key_values.iter().rev() {
+                        let prefixed_key = self.make_key(key.clone());
+                        let table = self.table_for_key(&prefixed_key);
+                        if !seen.insert((table, prefixed_key.clone())) {
+                            continue;
+                        }
+                        let existing = read.get(table, &prefixed_key).map_err(|e| {
+                            TrieError::DbError(anyhow::anyhow!("Failed to read trie node: {e}"))
+                        })?;
+                        if existing.as_deref() != Some(value.as_slice()) {
+                            should_write = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !should_write {
+                return Ok(());
+            }
+        }
         let mut tx = self.db.begin_write().map_err(|e| {
             TrieError::DbError(anyhow::anyhow!("Failed to begin write transaction: {}", e))
         })?;
