@@ -805,15 +805,17 @@ fn shard_queue() -> Option<&'static ShardQueue> {
     }
     *last_start = Some(std::time::Instant::now());
     let target = shard_read_threads(ethrex_common::utils::effective_fast_cpus());
-    for i in 0..target {
-        let spawned = std::thread::Builder::new()
-            .name(format!("shard-read-{i}"))
-            .spawn(|| serve_shard_reads(&SHARD_QUEUE));
-        if spawned.is_err() {
-            break;
+    let _ = ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        for i in 0..target {
+            let spawned = std::thread::Builder::new()
+                .name(format!("shard-read-{i}"))
+                .spawn(|| serve_shard_reads(&SHARD_QUEUE));
+            if spawned.is_err() {
+                break;
+            }
+            SHARD_QUEUE.started.fetch_add(1, Ordering::Release);
         }
-        SHARD_QUEUE.started.fetch_add(1, Ordering::Release);
-    }
+    });
     (SHARD_QUEUE.started_threads() > 0).then_some(&SHARD_QUEUE)
 }
 

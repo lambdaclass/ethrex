@@ -989,15 +989,17 @@ pub(crate) mod batched_reads {
             *last_start = Some(Instant::now());
             let target = limit.min(self.configured_threads());
             let mut spawned_count = 0usize;
-            for i in 0..target {
-                let spawned = std::thread::Builder::new()
-                    .name(format!("{}-{i}", self.name))
-                    .spawn(move || self.serve());
-                if spawned.is_err() {
-                    break;
+            let _ = ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+                for i in 0..target {
+                    let spawned = std::thread::Builder::new()
+                        .name(format!("{}-{i}", self.name))
+                        .spawn(move || self.serve());
+                    if spawned.is_err() {
+                        break;
+                    }
+                    spawned_count += 1;
                 }
-                spawned_count += 1;
-            }
+            });
             self.started.store(spawned_count, Ordering::Release);
             spawned_count > 0
         }
