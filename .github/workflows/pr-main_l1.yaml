@@ -27,6 +27,7 @@ jobs:
     outputs:
       run_tests: ${{ steps.finish.outputs.run_tests }}
       storage_changed: ${{ steps.filter.outputs.storage }}
+      flat_state_cache_changed: ${{ steps.filter.outputs.flat_state_cache }}
     steps:
       - uses: actions/checkout@v6.1.0
       - uses: $/.github/actions/detect-changes
@@ -42,6 +43,16 @@ jobs:
               - 'crates/common/trie/**'
               - 'cmd/ethrex/initializers.rs'
               - 'cmd/ethrex/tests/storage_crash_matrix.rs'
+              - '.github/workflows/pr-main_l1.yaml'
+            flat_state_cache:
+              - 'crates/blockchain/**'
+              - 'crates/storage/**'
+              - 'crates/common/**'
+              - 'crates/vm/**'
+              - 'tooling/ef_tests/blockchain/**'
+              - 'tooling/ef_tests/.fixtures_url'
+              - 'tooling/Cargo.lock'
+              - 'Cargo.lock'
               - '.github/workflows/pr-main_l1.yaml'
       - name: finish
         id: finish
@@ -276,6 +287,33 @@ jobs:
       # every instruction and transaction type LEVM runs), the kept crashers, and the quick run.
       - name: Run fuzz-diff's tests and the quick differential run
         run: cargo test --release -p fuzz-diff -- --nocapture
+
+  # The Test job runs the blockchain EF tests on an in-memory store, whose flat state
+  # cache budget is zero, so blocks never go through the cache a node keeps across
+  # blocks. This runs them again with a cache of one slot and one account a shard,
+  # which fills, serves and evicts on nearly every block, and checks after each fixture
+  # that the cache holds the store's values. About two minutes of tests on its own
+  # runner, in parallel with Test, when a pull request touches the cache's inputs, and
+  # on pushes to main that change code.
+  ef-tests-flat-state-cache:
+    name: Blockchain EF tests (tiny flat state cache)
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs.detect-changes.outputs.flat_state_cache_changed == 'true') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l1
+
+      - name: Run Blockchain EF tests with a tiny flat state cache
+        run: make -C tooling/ef_tests/blockchain test-flat-state-cache
 
   engine-ef-tests:
     name: Engine EF tests
@@ -649,7 +687,7 @@ jobs:
     # "Integration Test" is a required check, don't change the name
     name: Integration Test
     runs-on: ubuntu-26.04
-    needs: [detect-changes, run-assertoor, run-hive, check-cargo-locks, engine-ef-tests]
+    needs: [detect-changes, run-assertoor, run-hive, check-cargo-locks, engine-ef-tests, ef-tests-flat-state-cache]
     if: ${{ always() && (needs.detect-changes.result != 'success' || needs.detect-changes.outputs.run_tests == 'true') }}
     steps:
       - name: Check change detection and dependency pins
@@ -682,6 +720,15 @@ jobs:
             echo "Engine EF tests did not succeed"
             exit 1
           fi
+
+          # Skipped when a pull request touches none of its paths.
+          case "${{ needs.ef-tests-flat-state-cache.result }}" in
+            success|skipped) ;;
+            *)
+              echo "Blockchain EF tests (tiny flat state cache) did not succeed"
+              exit 1
+              ;;
+          esac
 
   reorg-tests:
     name: Reorg Tests

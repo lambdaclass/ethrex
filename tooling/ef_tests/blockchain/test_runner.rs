@@ -25,7 +25,7 @@ use ethrex_common::{
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_rlp::structs::Encoder;
-use ethrex_storage::{EngineType, Store};
+use ethrex_storage::{EngineType, FlatStateCacheBudget, Store};
 use ethrex_vm::EvmError;
 use regex::Regex;
 
@@ -75,6 +75,9 @@ pub struct RunOptions {
     /// Without it a fixture's verdict depends only on which blocks it expects to be
     /// rejected.
     pub check_exception_names: bool,
+    /// Run blocks with a flat state cache of this budget kept across the fixture's blocks,
+    /// instead of the in-memory store's default of none. See [`flat_state_cache_from_env`].
+    pub flat_state_cache: Option<FlatStateCacheBudget>,
 }
 
 impl Default for RunOptions {
@@ -84,8 +87,63 @@ impl Default for RunOptions {
             withhold_access_lists: false,
             precompile_cache: true,
             check_exception_names: true,
+            flat_state_cache: None,
         }
     }
+}
+
+/// Environment variable that gives the blockchain tests a flat state cache: `tiny`, or the
+/// slot and account byte budgets as `SLOT_BYTES,ACCOUNT_BYTES`. Unset or empty runs without
+/// one, as the in-memory store does by default.
+pub const FLAT_STATE_CACHE_ENV: &str = "EF_TESTS_FLAT_STATE_CACHE";
+
+/// The `tiny` flat state cache budget: one storage slot and one account in each of the
+/// cache's 256 shards (about 125 KiB in all). A shard's index table takes 111 bytes and a
+/// slot entry 89 with its metadata byte, an account entry 161, so 200 bytes a shard hold one
+/// slot and 300 one account. Two keys landing in a shard evict one, so a fixture that touches
+/// more than a few keys evicts on almost every block.
+pub const TINY_FLAT_STATE_CACHE: FlatStateCacheBudget = FlatStateCacheBudget {
+    slot_bytes: 256 * 200,
+    account_bytes: 256 * 300,
+};
+
+/// The flat state cache budget [`FLAT_STATE_CACHE_ENV`] asks for. Panics on a value it cannot
+/// parse or that gives no budget, so a typo cannot quietly run without the cache.
+pub fn flat_state_cache_from_env() -> Option<FlatStateCacheBudget> {
+    let value = match std::env::var(FLAT_STATE_CACHE_ENV) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return None,
+        Err(e) => panic!("{FLAT_STATE_CACHE_ENV}: {e}"),
+    };
+    parse_flat_state_cache(&value).unwrap_or_else(|e| panic!("{FLAT_STATE_CACHE_ENV}={value}: {e}"))
+}
+
+fn parse_flat_state_cache(value: &str) -> Result<Option<FlatStateCacheBudget>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let budget = if value == "tiny" {
+        TINY_FLAT_STATE_CACHE
+    } else {
+        let (slots, accounts) = value
+            .split_once(',')
+            .ok_or("expected `tiny` or `SLOT_BYTES,ACCOUNT_BYTES`")?;
+        let parse = |bytes: &str| {
+            bytes
+                .trim()
+                .parse::<usize>()
+                .map_err(|e| format!("{bytes:?} is not a byte count: {e}"))
+        };
+        FlatStateCacheBudget {
+            slot_bytes: parse(slots)?,
+            account_bytes: parse(accounts)?,
+        }
+    };
+    if !budget.is_enabled() {
+        return Err("a zero budget runs without the cache; leave the variable unset".to_string());
+    }
+    Ok(Some(budget))
 }
 
 /// The `Blockchain` a fixture's blocks are imported with, set up as `options` say.
@@ -93,6 +151,15 @@ pub fn fixture_blockchain(store: Store, options: &RunOptions) -> Blockchain {
     let mut blockchain = Blockchain::for_test_harness_with_pool(store, merkle_pool());
     blockchain.options.bal_parallel_exec_enabled = options.bal_parallel_exec;
     blockchain.options.precompile_cache_enabled = options.precompile_cache;
+    if let Some(budget) = options.flat_state_cache {
+        blockchain = blockchain.with_flat_state_cache(budget);
+        // A budget too small for one entry a shard leaves the cache disabled, and the run
+        // would quietly test nothing.
+        assert!(
+            blockchain.flat_state_cache().is_enabled(),
+            "flat state cache budget {budget:?} holds no entry"
+        );
+    }
     blockchain
 }
 
@@ -137,6 +204,10 @@ pub fn parse_and_execute(
 ) -> datatest_stable::Result<()> {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let tests = parse_tests(path);
+    let options = RunOptions {
+        flat_state_cache: flat_state_cache_from_env(),
+        ..RunOptions::default()
+    };
 
     let mut failures = Vec::new();
     let mut executed = 0usize;
@@ -158,7 +229,7 @@ pub fn parse_and_execute(
             &test_key,
             &test,
             run_stateless,
-            &RunOptions::default(),
+            &options,
             &mut Vec::new(),
         ));
 
@@ -239,6 +310,9 @@ pub async fn run_ef_test(
     }
 
     run(test_key, test, &blockchain, &store, options, rejections).await?;
+    if options.flat_state_cache.is_some() {
+        check_flat_state_cache(test_key, test, &blockchain, &store)?;
+    }
 
     // For Amsterdam tests, exercise the parallel BAL execution path as a correctness check.
     // Two-pass approach: pass 1 collects the BAL produced by sequential execution, pass 2
@@ -282,6 +356,80 @@ pub async fn run_ef_test(
         re_run_stateless(blockchain, test, test_key).await?;
     };
 
+    Ok(())
+}
+
+/// With a flat state cache, checks after a fixture's blocks that the cache followed them
+/// and holds the store's values. A fixture with a block it expects to import must leave
+/// the cache at a block the store has (so blocks were applied to it, not skipped), and
+/// every account and storage slot the cache holds must equal the store's at that block.
+/// The fixture's own post-state check reads through the store, so without this a cache
+/// that was never attached, or held a stale entry no later block read, would go unseen.
+fn check_flat_state_cache(
+    test_key: &str,
+    test: &TestUnit,
+    blockchain: &Blockchain,
+    store: &Store,
+) -> Result<(), String> {
+    let cache = blockchain.flat_state_cache();
+    cache.settle();
+    let mut accounts = Vec::new();
+    let mut slots = Vec::new();
+    let tip = cache.for_each_entry(
+        |address, state| accounts.push((address, state)),
+        |address, key, value| slots.push((address, key, value)),
+    );
+    let Some(tip) = tip else {
+        if test.blocks.iter().any(|b| b.expect_exception.is_none()) {
+            return Err(format!(
+                "{test_key}: the flat state cache has no tip after importing the fixture's \
+                 blocks, so no block ran through it"
+            ));
+        }
+        return Ok(());
+    };
+    let root = store
+        .get_block_header_by_hash(tip)
+        .map_err(|e| format!("{test_key}: reading the cache tip's header: {e}"))?
+        .ok_or_else(|| {
+            format!("{test_key}: the flat state cache tip {tip:#x} is not a stored block")
+        })?
+        .state_root;
+    let (account_capacity, slot_capacity) = cache.capacity_entries();
+    if accounts.len() > account_capacity || slots.len() > slot_capacity {
+        return Err(format!(
+            "{test_key}: the flat state cache holds {} accounts and {} slots, over its capacity \
+             of {account_capacity} and {slot_capacity}",
+            accounts.len(),
+            slots.len()
+        ));
+    }
+    for (address, cached) in accounts {
+        let stored = store
+            .get_account_state_by_root(root, address)
+            .map_err(|e| format!("{test_key}: reading account {address:#x}: {e}"))?;
+        // `for_each_entry` hands an account cached as absent over as the default state.
+        let matches = stored == Some(cached)
+            || (stored.is_none() && cached == ethrex_common::types::AccountState::default());
+        if !matches {
+            return Err(format!(
+                "{test_key}: the flat state cache holds {cached:?} for account {address:#x} at \
+                 {tip:#x}, the store {stored:?}"
+            ));
+        }
+    }
+    for (address, key, cached) in slots {
+        let stored = store
+            .get_storage_at_root(root, address, key)
+            .map_err(|e| format!("{test_key}: reading slot {key:#x} of {address:#x}: {e}"))?
+            .unwrap_or_default();
+        if stored != cached {
+            return Err(format!(
+                "{test_key}: the flat state cache holds {cached} for slot {key:#x} of \
+                 {address:#x} at {tip:#x}, the store {stored}"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1320,6 +1468,50 @@ mod tests {
             .await
             .expect("Failed to add genesis");
         store
+    }
+
+    /// The values of `EF_TESTS_FLAT_STATE_CACHE` the runner accepts and rejects.
+    #[test]
+    fn flat_state_cache_env_values() {
+        assert_eq!(parse_flat_state_cache(""), Ok(None));
+        assert_eq!(parse_flat_state_cache("  "), Ok(None));
+        assert_eq!(
+            parse_flat_state_cache("tiny"),
+            Ok(Some(TINY_FLAT_STATE_CACHE))
+        );
+        assert_eq!(
+            parse_flat_state_cache("51200, 0"),
+            Ok(Some(FlatStateCacheBudget {
+                slot_bytes: 51200,
+                account_bytes: 0,
+            }))
+        );
+        assert!(parse_flat_state_cache("0,0").is_err());
+        assert!(parse_flat_state_cache("small").is_err());
+        assert!(parse_flat_state_cache("1,x").is_err());
+    }
+
+    /// The `tiny` budget gives the fixture's blockchain a cache of one slot and one account
+    /// a shard: enough to run, small enough that a second key in a shard evicts the first.
+    /// Fails if the cache's entry or table sizes change so that `tiny` holds none, or more
+    /// than one, of either.
+    #[tokio::test]
+    async fn tiny_flat_state_cache_holds_one_entry_a_shard() {
+        let options = RunOptions {
+            flat_state_cache: Some(TINY_FLAT_STATE_CACHE),
+            ..RunOptions::default()
+        };
+        let blockchain = fixture_blockchain(amsterdam_store().await, &options);
+        let cache = blockchain.flat_state_cache();
+        assert_eq!(cache.budget(), TINY_FLAT_STATE_CACHE);
+        let debug = format!("{cache:?}");
+        assert!(
+            debug.contains("slot_max_entries: 1,") && debug.contains("account_max_entries: 1,"),
+            "{debug}"
+        );
+        // Without the option the in-memory store's default leaves the cache off.
+        let blockchain = fixture_blockchain(amsterdam_store().await, &RunOptions::default());
+        assert!(!blockchain.flat_state_cache().is_enabled());
     }
 
     /// An empty Amsterdam block on top of genesis and the access list it commits to.

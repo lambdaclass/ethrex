@@ -1,4 +1,4 @@
-.PHONY: download-test-vectors clean-vectors test test-levm test-stateless zkevm-vectors zkevm-benchmark-vectors
+.PHONY: download-test-vectors clean-vectors test test-levm test-flat-state-cache test-stateless zkevm-vectors zkevm-benchmark-vectors
 
 VECTORS_ROOT := vectors
 FIXTURES_FILE := ../.fixtures_url
@@ -150,6 +150,12 @@ clean-vectors: ## 🗑️  Clean test vectors
 
 test-levm: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM
 	cargo test --profile release-fast
+
+# The same tests with a flat state cache of one slot and one account a shard, so it is
+# filled, read and evicted on nearly every block. The in-memory store's default runs
+# them without one. See "Flat state cache" in docs/developers/l1/testing/ef-tests.md.
+test-flat-state-cache: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM and a tiny flat state cache
+	EF_TESTS_FLAT_STATE_CACHE=tiny cargo test --profile release-fast --test all
 
 test-stateless: zkevm-vectors
 	cargo test --profile release-fast --features stateless
