@@ -246,12 +246,12 @@ P2P options:
 
 Storage options:
       --rocksdb.block-cache-size <BYTES>
-          RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB; where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
+          RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB (..=10 GiB when that memory is 8 to 32 GiB, where the flat state cache takes the difference); where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
           
           [env: ETHREX_ROCKSDB_BLOCK_CACHE_SIZE=]
 
       --code-cache-size <BYTES>
-          Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
+          Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts, or 1.25 GiB when the memory available to the process is 8 to 32 GiB; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
           
           [env: ETHREX_CODE_CACHE_SIZE=]
 

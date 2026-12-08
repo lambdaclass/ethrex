@@ -12,12 +12,13 @@ pub use backends::levm::check_2d_gas_allowance;
 /// Bounds the parallel Amsterdam path uses to reject an over-limit block early.
 pub use backends::levm::{
     CompletedGas, EarliestBalError, block_work_budget, check_minimum_block_work,
+    set_persistent_worker_start_hook,
 };
 pub use backends::{
     BlockExecutionResult, Evm, SimTxConfig, TxGasBreakdown, TxStatus, compute_burned_fees,
     log_gas_used_mismatch,
 };
-pub use db::{DynVmDatabase, VmDatabase};
+pub use db::{DynVmDatabase, VmAccountStateWithRootHint, VmDatabase, VmStorageRootHint};
 pub use errors::{EvmError, SimulationTxError};
 pub use ethrex_levm::StatelessValidator;
 /// Sentinel emitter address for `eth_simulateV1` traceTransfers logs,

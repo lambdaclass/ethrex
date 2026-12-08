@@ -16,10 +16,10 @@ use crate::{
 use ethereum_types::{Bloom, BloomInput};
 use ethrex_common::{
     H160, H256,
-    types::{BlockBody, BlockHeader, BlockNumber, Log, Receipt},
+    types::{BlockBody, BlockHash, BlockHeader, BlockNumber, Log, Receipt},
 };
 use ethrex_crypto::NativeCrypto;
-use ethrex_storage::Store;
+use ethrex_storage::{Store, error::StoreError};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::{
@@ -466,13 +466,14 @@ pub(crate) async fn fetch_logs_with_filter(
     fetch_logs(filter, storage, limits, None).await
 }
 
-/// [`fetch_logs_with_filter`], each of its blocking scan tasks started once a build permit
-/// of `builds` is free, when given.
+/// [`fetch_logs_with_filter`] with `result_cache`, when given: each of its blocking scan
+/// tasks started once a build permit of it is free, and the blocks' log headers and logs
+/// read from it and kept there.
 async fn fetch_logs(
     filter: &LogsFilter,
     storage: Store,
     limits: &LogQueryLimits,
-    builds: Option<&RpcResultCache>,
+    result_cache: Option<&Arc<RpcResultCache>>,
 ) -> Result<Vec<RpcLog>, RpcErr> {
     let address_filter = filter.address_set();
     // Derive the filter's address/topic blooms once, up front, so the per-block
@@ -495,9 +496,11 @@ async fn fetch_logs(
             ensure_history_retained(&storage, block_header.number).await?;
             if scan_filter.bloom.matches(&block_header.logs_bloom) {
                 let block_num = block_header.number;
+                let block = LogBlock::of(&block_header);
                 let (reader, scan_filter) = (storage.clone(), scan_filter.clone());
-                let scanned = run_scan_task(builds, move || {
-                    scan_block_logs(&reader, &block_header, &scan_filter)
+                let cache = result_cache.cloned();
+                let scanned = run_scan_task(result_cache, move || {
+                    scan_block_logs(&reader, &block, &scan_filter, cache.as_deref())
                 })
                 .await?;
                 match scanned {
@@ -549,7 +552,7 @@ async fn fetch_logs(
             // results, as in reth.
             let max_logs = limits.max_logs_per_response.filter(|_| from != to);
             let (range_logs, last_complete) =
-                scan_block_range(&storage, &scan_filter, from, to, max_logs, builds).await?;
+                scan_block_range(&storage, &scan_filter, from, to, max_logs, result_cache).await?;
             if let Some(max) = max_logs
                 && last_complete < to
             {
@@ -621,7 +624,9 @@ const PARALLEL_SCAN_MIN_BLOCKS: usize = 2;
 /// be split.
 ///
 /// The range is read in chunks of [`HEADER_CHUNK_SIZE`] blocks, each on a blocking thread
-/// that, with `builds`, first waits for a build permit, held until the chunk is done. A
+/// that, with `result_cache`, first waits for a build permit, held until the chunk is done,
+/// and reads the log headers and logs kept there before the store, keeping what it reads
+/// (see [`ChunkScan::matching_blocks`] and [`scan_block_logs`]). A
 /// chunk's headers are read and checked against the filter's bloom, in parallel on the RPC
 /// build pool for a chunk of many, and the blocks they let through are read in waves of
 /// [`LOG_SCAN_WAVE_BLOCKS`], each wave's in parallel there. Each block's outcome is kept
@@ -634,7 +639,7 @@ async fn scan_block_range(
     from: BlockNumber,
     to: BlockNumber,
     max_logs: Option<usize>,
-    builds: Option<&RpcResultCache>,
+    result_cache: Option<&Arc<RpcResultCache>>,
 ) -> Result<(Vec<RpcLog>, BlockNumber), RpcErr> {
     let mut logs = Vec::new();
     let mut chunk_start = from;
@@ -643,12 +648,13 @@ async fn scan_block_range(
         let chunk = ChunkScan {
             storage: storage.clone(),
             filter: filter.clone(),
+            cache: result_cache.cloned(),
             range_start: from,
             start: chunk_start,
             end: chunk_end,
             max_logs,
         };
-        let (scanned, end) = run_scan_task(builds, move || chunk.run(logs)).await?;
+        let (scanned, end) = run_scan_task(result_cache, move || chunk.run(logs)).await?;
         logs = scanned;
         match end {
             ChunkEnd::Complete => {}
@@ -665,7 +671,7 @@ async fn scan_block_range(
 
 /// Runs `scan` on a blocking thread, once a build permit of `builds` is free when given.
 async fn run_scan_task<T: Send + 'static>(
-    builds: Option<&RpcResultCache>,
+    builds: Option<&Arc<RpcResultCache>>,
     scan: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
 ) -> Result<T, RpcErr> {
     let _permit = match builds {
@@ -777,6 +783,9 @@ impl CompiledTopicPosition {
 struct ChunkScan {
     storage: Store,
     filter: Arc<LogScanFilter>,
+    /// Where the blocks' log headers and logs are kept, read before the store and filled
+    /// from it, when given.
+    cache: Option<Arc<RpcResultCache>>,
     /// The first block of the whole range, which is kept whole however many logs it has.
     range_start: BlockNumber,
     start: BlockNumber,
@@ -838,11 +847,8 @@ impl ChunkScan {
                 )
             })
             .collect();
-        let checked = map_each_in_order(&runs, 2, |&(first, last)| {
-            self.storage.get_block_headers_sync(first, last, |header| {
-                self.filter.bloom.matches(&header.logs_bloom)
-            })
-        });
+        let checked =
+            map_each_in_order(&runs, 2, |&(first, last)| self.matching_blocks(first, last));
         // Each run stops at its first missing header, so the first one reported, in block
         // order, is the first missing in the chunk.
         let mut matching = Vec::new();
@@ -856,11 +862,11 @@ impl ChunkScan {
             }
         }
         for wave in matching.chunks(LOG_SCAN_WAVE_BLOCKS) {
-            let scanned = map_each_in_order(wave, PARALLEL_SCAN_MIN_BLOCKS, |header| {
-                scan_block_logs(&self.storage, header, &self.filter)
+            let scanned = map_each_in_order(wave, PARALLEL_SCAN_MIN_BLOCKS, |block| {
+                scan_block_logs(&self.storage, block, &self.filter, self.cache.as_deref())
             });
-            for (header, scanned) in wave.iter().zip(scanned) {
-                let block_num = header.number;
+            for (block, scanned) in wave.iter().zip(scanned) {
+                let block_num = block.number;
                 let block_logs = match scanned? {
                     BlockScan::Logs(block_logs) => block_logs,
                     BlockScan::MissingBody => {
@@ -887,6 +893,70 @@ impl ChunkScan {
         }
         Ok((logs, ChunkEnd::Complete))
     }
+
+    /// The blocks of `first..=last` whose logs bloom matches the filter, in block order,
+    /// and the first of those blocks found without a header, where the read stops, as
+    /// [`Store::get_block_headers_sync`] reads them.
+    ///
+    /// With a cache, a block whose log header is kept, found by its canonical hash, is
+    /// checked there without reading its header, and each header read is kept.
+    fn matching_blocks(
+        &self,
+        first: BlockNumber,
+        last: BlockNumber,
+    ) -> Result<(Vec<LogBlock>, Option<BlockNumber>), StoreError> {
+        let Some(cache) = &self.cache else {
+            let (headers, missing) =
+                self.storage.get_block_headers_sync(first, last, |header| {
+                    self.filter.bloom.matches(&header.logs_bloom)
+                })?;
+            return Ok((headers.iter().map(LogBlock::of).collect(), missing));
+        };
+        let mut matching = Vec::new();
+        let (headers, missing) = self.storage.get_block_headers_sync_skipping(
+            first,
+            last,
+            |number, hash| {
+                let Some(header) = cache.cached_log_header(&hash) else {
+                    return false;
+                };
+                if self.filter.bloom.matches(&header.logs_bloom) {
+                    matching.push(LogBlock {
+                        hash,
+                        number,
+                        timestamp: header.timestamp,
+                    });
+                }
+                true
+            },
+            |header| {
+                cache.insert_log_header(header.hash(), header);
+                self.filter.bloom.matches(&header.logs_bloom)
+            },
+        )?;
+        matching.extend(headers.iter().map(LogBlock::of));
+        // The kept blocks and the ones read, each in block order, merged.
+        matching.sort_unstable_by_key(|block| block.number);
+        Ok((matching, missing))
+    }
+}
+
+/// A block whose logs a scan reads: what its logs report of it.
+#[derive(Debug, Clone, Copy)]
+struct LogBlock {
+    hash: BlockHash,
+    number: BlockNumber,
+    timestamp: u64,
+}
+
+impl LogBlock {
+    fn of(header: &BlockHeader) -> Self {
+        Self {
+            hash: header.hash(),
+            number: header.number,
+            timestamp: header.timestamp,
+        }
+    }
 }
 
 /// What [`scan_block_logs`] found of a block.
@@ -902,7 +972,7 @@ enum BlockScan {
 /// The logs of one block that match the filter's addresses and topics, pairing the block's
 /// transactions with their receipts by index, read on the calling thread.
 ///
-/// The receipts are scanned first, in one bulk read by the header's hash, with only the
+/// The receipts are scanned first, in one bulk read by the block's hash, with only the
 /// matching logs copied out of them. A block none of whose logs match, which the header
 /// bloom let through as a false positive, is done there without reading its body.
 /// Otherwise the body is read once, by the same hash, so a reorg after the header was read
@@ -910,27 +980,29 @@ enum BlockScan {
 /// transactions holding matching logs are decoded, for their hashes. A block without
 /// receipts is read body first, as only its body tells an empty block from one whose
 /// receipts are not kept.
+///
+/// With a cache, a block whose logs are kept is answered from there (see
+/// [`kept_block_logs`]), and one whose logs are not is scanned so that they are kept once
+/// its receipts are known to be all stored (see [`scan_and_keep_block_logs`]); either
+/// answers what the scan without a cache answers.
 fn scan_block_logs(
     storage: &Store,
-    block_header: &BlockHeader,
+    block: &LogBlock,
     filter: &LogScanFilter,
+    cache: Option<&RpcResultCache>,
 ) -> Result<BlockScan, RpcErr> {
-    let block_hash = block_header.hash();
-    let block_num = block_header.number;
+    if let Some(cache) = cache {
+        return match cache.cached_block_logs(&block.hash) {
+            Some(kept) => kept_block_logs(storage, block, filter, &kept),
+            None => scan_and_keep_block_logs(storage, block, filter, cache),
+        };
+    }
     let (receipt_count, matching) = storage
-        .scan_block_logs_sync(&block_hash, |address, topics| {
+        .scan_block_logs_sync(&block.hash, |address, topics| {
             filter.matches(&address, topics)
         })?;
     if receipt_count == 0 {
-        let Some(block_body) = storage.get_block_body_by_hash_sync(block_hash)? else {
-            return Ok(BlockScan::MissingBody);
-        };
-        // An empty block has no logs; any other has its first transaction's receipt
-        // missing.
-        if block_body.transactions.is_empty() {
-            return Ok(BlockScan::Logs(Vec::new()));
-        }
-        return Ok(BlockScan::MissingReceipts { found: 0 });
+        return scan_block_without_receipts(storage, block);
     }
     if matching.is_empty() {
         return Ok(BlockScan::Logs(Vec::new()));
@@ -938,7 +1010,7 @@ fn scan_block_logs(
     let mut tx_indices: Vec<usize> = matching.iter().map(|(tx_index, _, _)| *tx_index).collect();
     tx_indices.dedup();
     let Some((tx_count, transactions)) =
-        storage.get_block_transactions_at_sync(block_hash, &tx_indices)?
+        storage.get_block_transactions_at_sync(block.hash, &tx_indices)?
     else {
         return Ok(BlockScan::MissingBody);
     };
@@ -955,34 +1027,171 @@ fn scan_block_logs(
             Some((tx_index, transaction.as_ref()?.hash(&NativeCrypto)))
         })
         .collect();
-    let mut logs = Vec::with_capacity(matching.len());
-    for (tx_index, log_index, log) in matching {
-        // A receipt past the body's last transaction belongs to none of its transactions.
-        if tx_index >= tx_count {
-            break;
-        }
-        let transaction_hash = tx_hashes
+    block_rpc_logs(block, tx_count, matching, |tx_index| {
+        tx_hashes
             .binary_search_by_key(&tx_index, |(index, _)| *index)
             .ok()
             .and_then(|position| tx_hashes.get(position))
             .map(|(_, hash)| *hash)
-            .ok_or_else(|| {
-                RpcErr::Internal(format!(
-                    "Missing transaction for block {block_num} tx {tx_index}"
-                ))
-            })?;
+    })
+}
+
+/// What [`scan_block_logs`] finds of a block with no receipts stored: its body tells an
+/// empty block, which has no logs, from one whose first transaction's receipt is missing.
+fn scan_block_without_receipts(storage: &Store, block: &LogBlock) -> Result<BlockScan, RpcErr> {
+    let Some(block_body) = storage.get_block_body_by_hash_sync(block.hash)? else {
+        return Ok(BlockScan::MissingBody);
+    };
+    if block_body.transactions.is_empty() {
+        return Ok(BlockScan::Logs(Vec::new()));
+    }
+    Ok(BlockScan::MissingReceipts { found: 0 })
+}
+
+/// The block's logs `matching`, in order, each paired with the hash `tx_hash` gives for its
+/// transaction. A log of a receipt past the body's `tx_count` transactions belongs to none
+/// of them, and ends the logs.
+fn block_rpc_logs(
+    block: &LogBlock,
+    tx_count: usize,
+    matching: impl IntoIterator<Item = (usize, u64, Log)>,
+    tx_hash: impl Fn(usize) -> Option<H256>,
+) -> Result<BlockScan, RpcErr> {
+    let matching = matching.into_iter();
+    let mut logs = Vec::with_capacity(matching.size_hint().0);
+    for (tx_index, log_index, log) in matching {
+        if tx_index >= tx_count {
+            break;
+        }
+        let transaction_hash = tx_hash(tx_index).ok_or_else(|| {
+            RpcErr::Internal(format!(
+                "Missing transaction for block {} tx {tx_index}",
+                block.number
+            ))
+        })?;
         logs.push(RpcLog {
             log: log.into(),
             log_index,
             transaction_hash,
             transaction_index: tx_index as u64,
-            block_number: block_num,
-            block_hash,
-            block_timestamp: block_header.timestamp,
+            block_number: block.number,
+            block_hash: block.hash,
+            block_timestamp: block.timestamp,
             removed: false,
         });
     }
     Ok(BlockScan::Logs(logs))
+}
+
+/// [`scan_block_logs`] of a block whose logs are kept: they are filtered in memory, and the
+/// transactions holding matching logs whose hashes were not needed before are decoded
+/// from the body, read by the block's hash as the store answers it, and their hashes kept.
+/// The logs are kept only for a block whose receipts are all stored, so a block with
+/// matching logs is answered as the scan of its receipts answers it.
+fn kept_block_logs(
+    storage: &Store,
+    block: &LogBlock,
+    filter: &LogScanFilter,
+    kept: &crate::cache::BlockLogs,
+) -> Result<BlockScan, RpcErr> {
+    let matching: Vec<&(usize, u64, Log)> = kept
+        .logs
+        .iter()
+        .filter(|(_, _, log)| filter.matches(&log.address, &log.topics))
+        .collect();
+    if matching.is_empty() {
+        return Ok(BlockScan::Logs(Vec::new()));
+    }
+    let mut unhashed: Vec<usize> = matching
+        .iter()
+        .map(|(tx_index, _, _)| *tx_index)
+        .filter(|&tx_index| {
+            kept.tx_hashes
+                .get(tx_index)
+                .is_some_and(|hash| hash.get().is_none())
+        })
+        .collect();
+    unhashed.dedup();
+    if !unhashed.is_empty() {
+        let Some((_, transactions)) =
+            storage.get_block_transactions_at_sync(block.hash, &unhashed)?
+        else {
+            return Ok(BlockScan::MissingBody);
+        };
+        remember_tx_hashes(kept, &unhashed, &transactions);
+    }
+    block_rpc_logs(
+        block,
+        kept.tx_count,
+        matching.into_iter().cloned(),
+        |tx_index| kept.tx_hashes.get(tx_index)?.get().copied(),
+    )
+}
+
+/// Keeps the hashes of `transactions`, those at `indices` of the block `kept` holds the
+/// logs of; an index past its last transaction holds none.
+fn remember_tx_hashes(
+    kept: &crate::cache::BlockLogs,
+    indices: &[usize],
+    transactions: &[Option<ethrex_common::types::Transaction>],
+) {
+    for (&tx_index, transaction) in indices.iter().zip(transactions) {
+        if let (Some(slot), Some(transaction)) = (kept.tx_hashes.get(tx_index), transaction) {
+            let _ = slot.set(transaction.hash(&NativeCrypto));
+        }
+    }
+}
+
+/// [`scan_block_logs`] of a block whose logs are not kept, reading all its logs in the same
+/// pass and keeping them, with the hashes of the transactions it decodes, once the body
+/// shows that every transaction's receipt is stored: a block with receipts missing, or
+/// without a body, is answered as without a cache and not kept. The body is read even for a
+/// block none of whose logs match, for its transaction count, so that its logs can be kept;
+/// it is then answered as the scan without a cache answers it, whatever the body shows.
+fn scan_and_keep_block_logs(
+    storage: &Store,
+    block: &LogBlock,
+    filter: &LogScanFilter,
+    cache: &RpcResultCache,
+) -> Result<BlockScan, RpcErr> {
+    let (receipt_count, all_logs) = storage.scan_block_logs_sync(&block.hash, |_, _| true)?;
+    if receipt_count == 0 {
+        return scan_block_without_receipts(storage, block);
+    }
+    let matching: Vec<&(usize, u64, Log)> = all_logs
+        .iter()
+        .filter(|(_, _, log)| filter.matches(&log.address, &log.topics))
+        .collect();
+    let mut tx_indices: Vec<usize> = matching.iter().map(|(tx_index, _, _)| *tx_index).collect();
+    tx_indices.dedup();
+    let (tx_count, transactions) =
+        match storage.get_block_transactions_at_sync(block.hash, &tx_indices) {
+            Ok(Some(found)) => found,
+            // Nothing matches: answered as without a cache, which reads no body.
+            _ if matching.is_empty() => return Ok(BlockScan::Logs(Vec::new())),
+            Ok(None) => return Ok(BlockScan::MissingBody),
+            Err(error) => return Err(error.into()),
+        };
+    if receipt_count < tx_count {
+        return Ok(if matching.is_empty() {
+            BlockScan::Logs(Vec::new())
+        } else {
+            BlockScan::MissingReceipts {
+                found: receipt_count,
+            }
+        });
+    }
+    let matching: Vec<(usize, u64, Log)> = matching.into_iter().cloned().collect();
+    let kept = Arc::new(crate::cache::BlockLogs {
+        tx_count,
+        logs: all_logs,
+        tx_hashes: (0..tx_count).map(|_| std::sync::OnceLock::new()).collect(),
+    });
+    remember_tx_hashes(&kept, &tx_indices, &transactions);
+    cache.insert_block_logs(block.hash, kept.clone());
+    block_rpc_logs(block, tx_count, matching, |tx_index| {
+        kept.tx_hashes.get(tx_index)?.get().copied()
+    })
 }
 
 /// [`scan_block_range`] one block at a time, every block read on its own and in order: the
@@ -2984,9 +3193,22 @@ mod tests {
     async fn assert_scans_match(
         storage: &Store,
         filter: &Value,
-        (from, to): (u64, u64),
+        range: (u64, u64),
         max_logs: Option<usize>,
         with_permits: bool,
+    ) -> ScanOutcome {
+        let cache = with_permits.then(|| Arc::new(RpcResultCache::default()));
+        assert_scans_match_with(storage, filter, range, max_logs, cache.as_ref()).await
+    }
+
+    /// [`assert_scans_match`], the parallel scan with `cache`'s build permits and its log
+    /// headers and logs when given.
+    async fn assert_scans_match_with(
+        storage: &Store,
+        filter: &Value,
+        (from, to): (u64, u64),
+        max_logs: Option<usize>,
+        cache: Option<&Arc<RpcResultCache>>,
     ) -> ScanOutcome {
         let parsed =
             LogsFilter::parse(&crate::test_utils::raw_params(&Some(vec![filter.clone()]))).unwrap();
@@ -3003,18 +3225,10 @@ mod tests {
         )
         .await
         .map_err(|error| format!("{error:?}"));
-        let builds = RpcResultCache::default();
         let scan_filter = Arc::new(LogScanFilter::new(&addresses, &parsed.topics));
-        let parallel = scan_block_range(
-            storage,
-            &scan_filter,
-            from,
-            to,
-            max_logs,
-            with_permits.then_some(&builds),
-        )
-        .await
-        .map_err(|error| format!("{error:?}"));
+        let parallel = scan_block_range(storage, &scan_filter, from, to, max_logs, cache)
+            .await
+            .map_err(|error| format!("{error:?}"));
         let shape = |outcome: &ScanOutcome| {
             outcome
                 .as_ref()
@@ -3165,19 +3379,44 @@ mod tests {
             // Cut at block 6, before the first missing block.
             (&everything, (1, 59), Some(5), ""),
         ];
-        for (filter, range, max_logs, error) in cases {
-            for with_permits in [false, true] {
-                let outcome =
-                    assert_scans_match(&storage, filter, range, max_logs, with_permits).await;
-                match outcome {
-                    Ok(_) => assert!(error.is_empty(), "{filter} {range:?}"),
-                    Err(message) => assert!(
-                        !error.is_empty() && message.contains(error),
-                        "{filter} {range:?}: {message}"
-                    ),
+        // A cache shared by every scan, so the later ones find the complete blocks' logs
+        // kept and the others read again.
+        let shared = Arc::new(RpcResultCache::default());
+        for _ in 0..2 {
+            for (filter, range, max_logs, error) in &cases {
+                for cache in [
+                    None,
+                    Some(Arc::new(RpcResultCache::default())),
+                    Some(shared.clone()),
+                ] {
+                    let outcome = assert_scans_match_with(
+                        &storage,
+                        filter,
+                        *range,
+                        *max_logs,
+                        cache.as_ref(),
+                    )
+                    .await;
+                    match outcome {
+                        Ok(_) => assert!(error.is_empty(), "{filter} {range:?}"),
+                        Err(message) => assert!(
+                            !error.is_empty() && message.contains(error),
+                            "{filter} {range:?}: {message}"
+                        ),
+                    }
                 }
             }
         }
+        // Only complete blocks were kept: never the ones missing a body or receipts.
+        for number in [10, 20, 30, 40] {
+            let hash = storage.get_canonical_block_hash(number).await.unwrap();
+            assert!(
+                hash.is_none_or(|hash| shared.cached_block_logs(&hash).is_none()),
+                "{number}"
+            );
+        }
+        let complete = storage.get_canonical_block_hash(41).await.unwrap().unwrap();
+        assert!(shared.cached_block_logs(&complete).is_some());
         // At the earliest block, the receipts missing are pruned history.
         storage.update_earliest_block_number(30).await.unwrap();
         let message = assert_scans_match(&storage, &everything, (30, 59), None, true)
@@ -3188,6 +3427,167 @@ mod tests {
                 && message.contains("receipts of block 30 are unavailable"),
             "{message}"
         );
+    }
+
+    /// Scans sharing a cache SHALL answer what the serial scan answers, logs, their order,
+    /// hashes and indices, and the last block covered, the first time a block is read and
+    /// every time after it from the log headers and logs kept, for unfiltered, address,
+    /// topic, dense and bloom false positive filters, with and without results limits.
+    #[tokio::test]
+    async fn cached_scans_match_the_serial_scan_cold_and_warm() {
+        let storage = store_with_blocks(&varied_chain(300)).await;
+        let a = |n: u64| format!("{:#x}", addr(n));
+        let t = |n: u64| format!("{:#x}", topic(n));
+        let filters = [
+            json!({}),
+            json!({"address": a(1)}),
+            json!({"address": [a(2), a(3)]}),
+            json!({"topics": [t(1)]}),
+            json!({"topics": [null, [t(2), t(5)]]}),
+            json!({"address": a(1), "topics": [t(1)]}),
+            json!({"address": a(9)}),
+        ];
+        let cache = Arc::new(RpcResultCache::default());
+        for pass in 0..2 {
+            for filter in &filters {
+                for range in [(0, 299), (5, 150), (64, 64), (100, 103)] {
+                    for max_logs in [None, Some(10), Some(300)] {
+                        assert_scans_match_with(&storage, filter, range, max_logs, Some(&cache))
+                            .await
+                            .unwrap_or_else(|error| panic!("pass {pass}: {error}"));
+                    }
+                }
+            }
+        }
+        // Blocks below the head had their log headers kept, and the blocks with logs their
+        // logs, with the hashes of the transactions that logged.
+        let block = storage.get_canonical_block_hash(5).await.unwrap().unwrap();
+        assert!(cache.cached_log_header(&block).is_some());
+        let mut kept_logs = 0;
+        for number in 0..300 {
+            let hash = storage
+                .get_canonical_block_hash(number)
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(kept) = cache.cached_block_logs(&hash) {
+                kept_logs += 1;
+                for (tx_index, _, _) in &kept.logs {
+                    assert!(kept.tx_hashes[*tx_index].get().is_some(), "{number}");
+                }
+            }
+        }
+        assert!(kept_logs > 100, "{kept_logs}");
+    }
+
+    /// On a chain longer than the store keeps canonical hashes of, scans sharing a cache
+    /// SHALL answer what the serial scan answers over old heights too, cold and warm, and
+    /// the cold scan SHALL keep the log headers it read for them.
+    #[tokio::test]
+    async fn cached_scans_cover_heights_older_than_the_kept_canonical_hashes() {
+        let blocks = 4_400u64;
+        let chain: Vec<Vec<TestTx>> = (0..blocks)
+            .map(|n| {
+                if n % 37 == 0 {
+                    vec![(true, vec![(n % 3 + 1, vec![n % 5 + 1])])]
+                } else {
+                    vec![]
+                }
+            })
+            .collect();
+        let storage = store_with_blocks(&chain).await;
+        let cache = Arc::new(RpcResultCache::default());
+        let filters = [json!({}), json!({"address": format!("{:#x}", addr(2))})];
+        for _ in 0..2 {
+            for filter in &filters {
+                for range in [(0, 499), (100, 140), (blocks - 300, blocks - 1)] {
+                    assert_scans_match_with(&storage, filter, range, None, Some(&cache))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        for number in [0, 250, 499] {
+            let hash = storage
+                .get_canonical_block_hash(number)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(cache.cached_log_header(&hash).is_some(), "{number}");
+        }
+    }
+
+    /// After a reorg, scans sharing a cache filled before it SHALL answer what the serial
+    /// scan answers on the new chain: what is kept is kept by block hash, and the blocks of
+    /// the new chain have other hashes.
+    #[tokio::test]
+    async fn cached_scans_follow_a_reorg() {
+        use ethrex_common::types::{
+            Block, LegacyTransaction, Receipt, Transaction, TxType, bloom_from_logs,
+        };
+        let storage = store_with_blocks(&varied_chain(120)).await;
+        let a = |n: u64| format!("{:#x}", addr(n));
+        let filters = [
+            json!({}),
+            json!({"address": a(1)}),
+            json!({"address": a(4)}),
+        ];
+        let cache = Arc::new(RpcResultCache::default());
+        for filter in &filters {
+            assert_scans_match_with(&storage, filter, (0, 119), None, Some(&cache))
+                .await
+                .unwrap();
+        }
+
+        // Blocks 80 to 125 replaced by others with other logs.
+        let mut canonical = Vec::new();
+        for number in 80..=125u64 {
+            let logs = vec![Log {
+                address: addr(number % 4 + 1),
+                topics: vec![topic(number % 7 + 1)],
+                data: Default::default(),
+            }];
+            let header = BlockHeader {
+                number,
+                timestamp: number * 12 + 1,
+                logs_bloom: bloom_from_logs(&logs, &NativeCrypto),
+                extra_data: vec![0xb].into(),
+                ..Default::default()
+            };
+            let transaction = Transaction::LegacyTransaction(LegacyTransaction {
+                nonce: 1_000_000 + number,
+                ..Default::default()
+            });
+            let block = Block::new(
+                header,
+                BlockBody {
+                    transactions: vec![transaction],
+                    ommers: Default::default(),
+                    withdrawals: Default::default(),
+                },
+            );
+            let hash = block.hash();
+            storage.add_block(block).await.unwrap();
+            storage
+                .add_receipts(hash, vec![Receipt::new(TxType::Legacy, true, 21000, logs)])
+                .await
+                .unwrap();
+            canonical.push((number, hash));
+        }
+        let (head_number, head_hash) = *canonical.last().unwrap();
+        storage
+            .forkchoice_update(canonical, head_number, head_hash, None, None)
+            .await
+            .unwrap();
+        for filter in &filters {
+            for _ in 0..2 {
+                let (logs, _) =
+                    assert_scans_match_with(&storage, filter, (0, 125), None, Some(&cache))
+                        .await
+                        .unwrap();
+                assert!(logs.iter().any(|log| log.block_number > 80) || *filter != json!({}));
+            }
+        }
     }
 
     /// Logs serialized in parallel SHALL be byte for byte what `serde_json::to_vec` gives,

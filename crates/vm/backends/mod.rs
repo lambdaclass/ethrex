@@ -15,8 +15,13 @@ use ethrex_common::{Address, U256, types::fee_config::FeeConfig};
 use ethrex_crypto::Crypto;
 pub use ethrex_levm::StatelessValidator;
 pub use ethrex_levm::call_frame::CallFrameBackup;
+pub use ethrex_levm::db::gen_db::DeferredDatabaseCaches;
 use ethrex_levm::db::gen_db::GeneralizedDatabase;
-pub use ethrex_levm::db::{BLOATED_BATCH_THRESHOLD, CachingDatabase, Database as LevmDatabase};
+pub use ethrex_levm::db::{
+    BLOATED_BATCH_THRESHOLD, CachingDatabase, Database as LevmDatabase,
+    DeferredCachingDatabaseCaches, DirectFlatView, FlatAccount, FlatStateLayer,
+    StateRootProvenance, alloc_size_bound, code_heap_bytes, hash_map_table_bytes,
+};
 pub use ethrex_levm::errors::{self, InternalError, VMError};
 use ethrex_levm::errors::{ExecutionReport, TxResult};
 pub use ethrex_levm::vm::VMType;
@@ -72,6 +77,21 @@ impl Evm {
     /// precompile dispatch bit-identical to the static table.
     pub fn set_precompile_moves(&mut self, moves: PrecompileMoves) {
         self.db.precompile_moves = (!moves.is_empty()).then(|| Arc::new(moves));
+    }
+
+    /// Drops the backing database handles, crypto provider, and stateless validator
+    /// synchronously on the caller's thread and returns only the owned in-memory caches
+    /// for deferred deallocation.
+    pub fn into_caches_for_drop(self) -> DeferredDatabaseCaches {
+        let Self {
+            db,
+            vm_type: _,
+            crypto,
+            stateless_validator,
+        } = self;
+        drop(crypto);
+        drop(stateless_validator);
+        db.into_caches_for_drop()
     }
 
     /// Creates a new EVM instance, but with block hash in zero, so if we want to execute a block or transaction we have to set it.
@@ -594,7 +614,8 @@ impl TxGasBreakdown {
 
 /// Emit a structured per-tx gas-dimension dump. Called from the block-validation
 /// site when `block_gas_used` disagrees with `header.gas_used`. If `breakdowns` is
-/// empty (paths that don't populate it, e.g. L2 producer), a one-liner is logged.
+/// empty (paths that omit detailed per-tx breakdowns, e.g. L2 producer or pre-Amsterdam
+/// sequential pipeline unless `ETHREX_GAS_DIAGNOSTICS=1` is set), a one-liner is logged.
 pub fn log_gas_used_mismatch(
     breakdowns: &[TxGasBreakdown],
     block_number: u64,

@@ -2,11 +2,12 @@ use crate::{
     constants::*,
     errors::{ContextResult, ExceptionalHalt, InternalError, TxResult, VMError},
     gas_cost::{CODE_DEPOSIT_COST, CODE_DEPOSIT_REGULAR_COST_PER_WORD},
+    memory::ReturnData,
     vm::VM,
 };
 
 use bytes::Bytes;
-use ethrex_common::types::{Code, Fork};
+use ethrex_common::types::Fork;
 
 impl<'a> VM<'a> {
     pub fn handle_precompile_result(
@@ -23,7 +24,7 @@ impl<'a> VM<'a> {
                     result: TxResult::Success,
                     gas_used,
                     gas_spent: gas_used, // Will be updated in finalize_execution
-                    output,
+                    output: ReturnData::from_bytes(output),
                 })
             }
             Err(error) => {
@@ -35,7 +36,7 @@ impl<'a> VM<'a> {
                     result: TxResult::Revert(error),
                     gas_used: gas_limit,
                     gas_spent: gas_limit, // Will be updated in finalize_execution
-                    output: Bytes::new(),
+                    output: ReturnData::default(),
                 })
             }
         }
@@ -74,14 +75,17 @@ impl<'a> VM<'a> {
                     result: TxResult::Revert(error),
                     gas_used,
                     gas_spent: gas_used, // Will be updated in finalize_execution
-                    output: Bytes::new(),
+                    output: ReturnData::default(),
                 });
             }
 
             // Set bytecode to the newly created contract.
             let contract_address = self.current_call_frame.to;
-            let code = self.current_call_frame.output.clone();
-            self.update_account_bytecode(contract_address, Code::from_bytecode(code, self.crypto))?;
+            let code_obj = self.db.build_deployed_code(
+                &self.current_call_frame.output.clone().into_bytes(),
+                self.crypto,
+            );
+            self.update_account_bytecode(contract_address, code_obj)?;
         }
 
         #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
@@ -185,7 +189,7 @@ impl<'a> VM<'a> {
                 result: TxResult::Revert(ExceptionalHalt::AddressAlreadyOccupied.into()),
                 gas_used: self.env.gas_limit,
                 gas_spent: self.env.gas_limit, // Will be updated in finalize_execution
-                output: Bytes::new(),
+                output: ReturnData::default(),
             }));
         }
 

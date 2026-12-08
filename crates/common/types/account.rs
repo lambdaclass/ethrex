@@ -914,8 +914,63 @@ impl RLPEncode for AccountState {
 
     #[inline]
     fn encode_to_vec(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(self.length());
-        self.encode(&mut buf);
+        let nonce_start = if self.nonce < 0x80 {
+            8
+        } else {
+            (self.nonce.leading_zeros() / 8) as usize
+        };
+        let nonce_enc_len = if self.nonce < 0x80 {
+            1
+        } else {
+            1 + (8 - nonce_start)
+        };
+
+        let balance_lz = self.balance.leading_zeros();
+        let balance_single = balance_lz >= 249;
+        let balance_start = if balance_single {
+            32
+        } else {
+            (balance_lz / 8) as usize
+        };
+        let balance_enc_len = if balance_single {
+            1
+        } else {
+            1 + (32 - balance_start)
+        };
+
+        // Two 32-byte hashes (storage_root, code_hash): each is 0xa0 + 32 bytes = 33 bytes.
+        // payload_len is always in [68, 108], so the list header is always [0xf8, payload_len].
+        let payload_len = nonce_enc_len + balance_enc_len + 66;
+        let mut buf = Vec::with_capacity(2 + payload_len);
+        buf.push(0xf8);
+        buf.push(payload_len as u8);
+
+        if self.nonce == 0 {
+            buf.push(0x80);
+        } else if self.nonce < 0x80 {
+            buf.push(self.nonce as u8);
+        } else {
+            let nonce_be = self.nonce.to_be_bytes();
+            let suffix = &nonce_be[nonce_start..];
+            buf.push(0x80 + suffix.len() as u8);
+            buf.extend_from_slice(suffix);
+        }
+
+        if balance_lz == 256 {
+            buf.push(0x80);
+        } else if balance_single {
+            buf.push(self.balance.low_u32() as u8);
+        } else {
+            let balance_be = self.balance.to_big_endian();
+            let suffix = &balance_be[balance_start..];
+            buf.push(0x80 + suffix.len() as u8);
+            buf.extend_from_slice(suffix);
+        }
+
+        buf.push(0xa0);
+        buf.extend_from_slice(self.storage_root.as_bytes());
+        buf.push(0xa0);
+        buf.extend_from_slice(self.code_hash.as_bytes());
         buf
     }
 }
@@ -1409,5 +1464,60 @@ mod test {
         let rebuilt = Code::from_initcode_buffer(code.into_initcode_buffer());
 
         assert!(rebuilt.is_empty());
+    }
+
+    #[test]
+    fn account_state_encode_to_vec_matches_rlp_encode_across_edge_cases() {
+        let mut nonces = vec![0u64, 1, 2, 0x7e, 0x7f, 0x80, 0x81, u64::MAX];
+        for bytes in 1..8u32 {
+            let boundary = 1u64 << (bytes * 8);
+            nonces.push(boundary - 1);
+            nonces.push(boundary);
+            nonces.push(boundary + 1);
+        }
+
+        let mut balances = vec![
+            U256::zero(),
+            U256::from(1u64),
+            U256::from(0x7eu64),
+            U256::from(0x7fu64),
+            U256::from(0x80u64),
+            U256::from(0x81u64),
+            U256::MAX,
+        ];
+        for bytes in 1..32usize {
+            let boundary = U256::one() << (bytes * 8);
+            balances.push(boundary - U256::one());
+            balances.push(boundary);
+            balances.push(boundary + U256::one());
+        }
+
+        let mut storage_bytes = [0u8; 32];
+        let mut code_bytes = [0u8; 32];
+        for i in 0..32 {
+            storage_bytes[i] = i as u8;
+            code_bytes[i] = (0x80 + i) as u8;
+        }
+        let storage_root = H256(storage_bytes);
+        let code_hash = H256(code_bytes);
+
+        for &nonce in &nonces {
+            for &balance in &balances {
+                let state = AccountState {
+                    nonce,
+                    balance,
+                    storage_root,
+                    code_hash,
+                };
+                let mut generic = Vec::new();
+                state.encode(&mut generic);
+                let fast = state.encode_to_vec();
+                assert_eq!(
+                    fast, generic,
+                    "AccountState::encode_to_vec mismatch for nonce={nonce}, balance={balance}"
+                );
+                assert_eq!(fast.len(), state.length());
+            }
+        }
     }
 }

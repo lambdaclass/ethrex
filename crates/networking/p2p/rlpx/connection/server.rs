@@ -13,7 +13,7 @@ use crate::{
     peer_table::{PeerTable, PeerTableServerProtocol as _},
     rlpx::{
         Message,
-        connection::{codec::RLPxCodec, handshake},
+        connection::handshake,
         error::PeerConnectionError,
         eth::{
             block_access_lists::{BlockAccessLists, GetBlockAccessLists},
@@ -45,8 +45,9 @@ use crate::{
     },
     snap::constants::{BAL_MAX_REQUEST_HASHES, BAL_RESPONSE_SOFT_CAP_BYTES},
     snap::{
-        process_account_range_request, process_byte_codes_request, process_storage_ranges_request,
-        process_trie_nodes_request,
+        SnapError, SnapServingLimiter, process_account_range_request_bounded,
+        process_byte_codes_request_bounded, process_storage_ranges_request_bounded,
+        process_trie_nodes_request_bounded, run_snap_blocking,
     },
     tx_broadcaster::{TxBroadcaster, TxBroadcasterProtocol as _, send_tx_hashes},
     types::Node,
@@ -64,7 +65,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{Store, error::StoreError};
 use ethrex_trie::TrieError;
-use futures::{SinkExt as _, Stream, stream::SplitSink};
+use futures::{Sink, SinkExt as _, Stream};
 use rand::random;
 use rustc_hash::FxHashMap;
 use secp256k1::{PublicKey, SecretKey};
@@ -87,7 +88,7 @@ use tokio::{
     task::{self, Id},
 };
 use tokio_stream::StreamExt;
-use tokio_util::codec::Framed;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, trace, warn};
 
 const PING_INTERVAL: Duration = Duration::from_secs(10);
@@ -357,6 +358,20 @@ impl WindowCounter {
     }
 }
 
+/// Maximum time `send_disconnect_message` waits for the outbound writer to flush
+/// a terminal `Disconnect` frame before the actor stops and cancels the connection.
+const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Item carried over the bounded per-connection outbound queue to [`spawn_outbound_writer`].
+#[derive(Debug)]
+pub(crate) struct OutboundItem {
+    pub(crate) message: Message,
+    /// Optional flush acknowledgement used for terminal `Disconnect` frames during
+    /// orderly teardown so the actor waits briefly for the wire write before cancelling
+    /// `connection_closed`.
+    pub(crate) flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 #[derive(Debug)]
 pub struct Established {
     pub(crate) signer: SecretKey,
@@ -364,10 +379,16 @@ pub struct Established {
     // A bounded queue + dropping the peer on overflow keeps per-connection outbound buffering
     // bounded instead of letting the actor mailbox grow when a peer can't keep up. The receiving
     // part of the TcpStream is owned by the stream listen loop task. See `spawn_outbound_writer`.
-    pub(crate) outbound_tx: tokio::sync::mpsc::Sender<Message>,
+    pub(crate) outbound_tx: tokio::sync::mpsc::Sender<OutboundItem>,
     /// Set by the writer task when it exits because a single send exceeded `OUTBOUND_SEND_TIMEOUT`
     /// (a wedged peer), so `send` can surface `OutboundSendTimeout` once the bounded queue closes.
     pub(crate) outbound_writer_timed_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared node-wide FIFO limiter and shutdown drainer bounding concurrent snap serving
+    /// blocking jobs across all inbound and outbound connections.
+    pub(crate) snap_serving_limiter: SnapServingLimiter,
+    /// Cancelled when this connection's reader/writer closes or the actor stops, so queued
+    /// snap serving permit waits abort promptly instead of waiting for a dead peer.
+    pub(crate) connection_closed: CancellationToken,
     pub(crate) node: Node,
     // Whether the remote peer initiated this connection (we acted as Receiver).
     // `false` when we initiated it (we acted as Initiator).
@@ -570,12 +591,13 @@ impl PeerConnectionServer {
             }
         };
         match handshake_result {
-            Ok((mut established_state, stream)) => {
+            Ok((mut established_state, stream, peer_socket)) => {
                 trace!(peer=%established_state.node, "Starting RLPx connection");
                 if let Err(reason) = initialize_connection(
                     ctx,
                     &mut established_state,
                     stream,
+                    peer_socket,
                     eth_version,
                     snap_version,
                 )
@@ -633,6 +655,7 @@ impl PeerConnectionServer {
     async fn stopped(&mut self, _ctx: &Context<Self>) {
         match std::mem::replace(&mut self.state, ConnectionState::HandshakeFailed) {
             ConnectionState::Established(mut established_state) => {
+                established_state.connection_closed.cancel();
                 trace!(peer=%established_state.node, "Closing connection with established peer");
                 if established_state.is_validated {
                     // If its validated the peer was connected, so we record the disconnection.
@@ -1048,6 +1071,7 @@ async fn initialize_connection<S>(
     ctx: &Context<PeerConnectionServer>,
     state: &mut Established,
     mut stream: S,
+    peer_socket: Arc<TcpStream>,
     eth_version: Arc<RwLock<EthCapVersion>>,
     snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
 ) -> Result<(), PeerConnectionError>
@@ -1166,30 +1190,14 @@ where
     }
 
     let listener = ctx.clone();
+    let connection_closed = state.connection_closed.clone();
     let incoming_permits = Arc::new(Semaphore::new(MAX_BUFFERED_INCOMING_MESSAGES));
-    let bounded_incoming = futures::stream::unfold(
-        (stream, incoming_permits, listener),
-        |(mut stream, permits, listener)| async move {
-            // Acquire a mailbox permit before pulling the next frame off the socket so a
-            // peer cannot flood the unbounded actor mailbox while the actor awaits
-            // offloaded work (such as KZG verification).
-            let permit = Arc::clone(&permits).acquire_owned().await.ok()?;
-            match stream.next().await {
-                Some(Ok(msg)) => Some((
-                    peer_connection_server_protocol::IncomingMessage {
-                        message: msg,
-                        permit,
-                    },
-                    (stream, permits, listener),
-                )),
-                Some(Err(e)) => {
-                    debug!(error=?e, "Error receiving RLPx message; closing connection");
-                    listener.stop();
-                    None
-                }
-                None => None,
-            }
-        },
+    let bounded_incoming = build_bounded_incoming_stream(
+        stream,
+        Some(peer_socket),
+        incoming_permits,
+        connection_closed,
+        move || listener.stop(),
     );
     spawn_listener(ctx.clone(), bounded_incoming);
 
@@ -1327,15 +1335,29 @@ where
 }
 
 async fn send_disconnect_message(state: &mut Established, reason: Option<DisconnectReason>) {
-    send(state, Message::Disconnect(DisconnectMessage { reason }))
-        .await
-        .unwrap_or_else(|_| {
-            debug!(
-                peer=%state.node,
-                ?reason,
-                "Could not send Disconnect message",
-            );
-        });
+    let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+    if let Err(_) = send_with_ack(
+        state,
+        Message::Disconnect(DisconnectMessage { reason }),
+        Some(flushed_tx),
+    )
+    .await
+    {
+        debug!(
+            peer=%state.node,
+            ?reason,
+            "Could not send Disconnect message",
+        );
+        return;
+    }
+    // Wait briefly for the writer task to flush the terminal `Disconnect` frame before
+    // `stopped()` cancels `connection_closed` and drops the transport. Abrupt cancellation
+    // still wakes this select immediately without delaying teardown.
+    tokio::select! {
+        biased;
+        _ = state.connection_closed.cancelled() => {}
+        _ = tokio::time::timeout(DISCONNECT_FLUSH_TIMEOUT, flushed_rx) => {}
+    }
 }
 
 async fn connection_failed(state: &mut Established, error_text: &str, error: &PeerConnectionError) {
@@ -1506,6 +1528,17 @@ pub(crate) async fn send(
     state: &mut Established,
     message: Message,
 ) -> Result<(), PeerConnectionError> {
+    send_with_ack(state, message, None).await
+}
+
+async fn send_with_ack(
+    state: &mut Established,
+    message: Message,
+    flushed_tx: Option<tokio::sync::oneshot::Sender<()>>,
+) -> Result<(), PeerConnectionError> {
+    if state.connection_closed.is_cancelled() {
+        return Err(PeerConnectionError::Disconnected);
+    }
     #[cfg(feature = "metrics")]
     {
         use ethrex_metrics::p2p::METRICS_P2P;
@@ -1515,7 +1548,10 @@ pub(crate) async fn send(
     // decouples the actor's serial drain from the network write, so a slow/wedged peer can
     // never back up the (unbounded) actor mailbox. If the bounded queue is full the peer
     // can't keep up: surface OutboundQueueFull so `process_cast_error` drops it.
-    match state.outbound_tx.try_send(message) {
+    match state.outbound_tx.try_send(OutboundItem {
+        message,
+        flushed_tx,
+    }) {
         Ok(()) => Ok(()),
         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
             // The peer can't drain our outbound fast enough. Attribute the drop as `UselessPeer`
@@ -1545,38 +1581,201 @@ pub(crate) async fn send(
     }
 }
 
+/// Wraps an inbound RLPx message stream with bounded mailbox permits while monitoring
+/// both `closed` cancellation and peer TCP `READ_CLOSED` (`EPOLLRDHUP` / `EV_EOF`).
+///
+/// Observing `Interest::READ_CLOSED | Interest::ERROR` on `peer_socket` while parked on
+/// mailbox capacity ensures that a peer disconnect cancels `closed` and stops the actor
+/// promptly even when the inbound mailbox is full AND unread buffered frames sit ahead
+/// of EOF in the kernel receive buffer.
+fn build_bounded_incoming_stream<S, F>(
+    stream: S,
+    peer_socket: Option<Arc<TcpStream>>,
+    incoming_permits: Arc<Semaphore>,
+    connection_closed: CancellationToken,
+    on_close: F,
+) -> impl Stream<Item = peer_connection_server_protocol::IncomingMessage> + Send + 'static
+where
+    S: Unpin + Send + Stream<Item = Result<Message, PeerConnectionError>> + 'static,
+    F: Fn() + Send + 'static,
+{
+    futures::stream::unfold(
+        (
+            stream,
+            peer_socket,
+            incoming_permits,
+            connection_closed,
+            on_close,
+        ),
+        |(mut stream, peer_socket, permits, closed, on_close)| async move {
+            // Acquire one of the `MAX_BUFFERED_INCOMING_MESSAGES` permits BEFORE polling
+            // `stream.next()` so a saturated connection never decodes or buffers an extra
+            // frame beyond the limit, while still watching `peer_socket` for `READ_CLOSED`
+            // / `ERROR` so remote disconnects cancel waiting snap work promptly.
+            let mut sock_poll_backoff = false;
+            let permit = loop {
+                if let Some(ref sock) = peer_socket {
+                    if sock_poll_backoff {
+                        tokio::select! {
+                            biased;
+                            _ = closed.cancelled() => return None,
+                            acquired = Arc::clone(&permits).acquire_owned() => match acquired {
+                                Ok(p) => break p,
+                                Err(_) => return None,
+                            },
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                                sock_poll_backoff = false;
+                            }
+                        }
+                        continue;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = closed.cancelled() => return None,
+                        acquired = Arc::clone(&permits).acquire_owned() => match acquired {
+                            Ok(p) => break p,
+                            Err(_) => return None,
+                        },
+                        ready = sock.ready(
+                            tokio::io::Interest::READABLE | tokio::io::Interest::ERROR,
+                        ) => {
+                            match ready {
+                                Ok(r) if r.is_read_closed() || r.is_error() => {
+                                    debug!("Peer socket closed while inbound mailbox was full; cancelling connection");
+                                    closed.cancel();
+                                    on_close();
+                                    return None;
+                                }
+                                Ok(_) => {
+                                    // Unread bytes are buffered while mailbox is full; back off briefly
+                                    // instead of spinning on cached READABLE readiness so we still observe
+                                    // READ_CLOSED (EPOLLRDHUP) promptly once the peer closes.
+                                    sock_poll_backoff = true;
+                                }
+                                Err(_) => {
+                                    closed.cancel();
+                                    on_close();
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = closed.cancelled() => return None,
+                        acquired = Arc::clone(&permits).acquire_owned() => match acquired {
+                            Ok(p) => break p,
+                            Err(_) => return None,
+                        },
+                    }
+                }
+            };
+            let next_item = tokio::select! {
+                biased;
+                _ = closed.cancelled() => return None,
+                item = stream.next() => item,
+            };
+            match next_item {
+                Some(Ok(msg)) => Some((
+                    peer_connection_server_protocol::IncomingMessage {
+                        message: msg,
+                        permit,
+                    },
+                    (stream, peer_socket, permits, closed, on_close),
+                )),
+                Some(Err(e)) => {
+                    debug!(error=?e, "Error receiving RLPx message; closing connection");
+                    closed.cancel();
+                    on_close();
+                    None
+                }
+                None => {
+                    closed.cancel();
+                    on_close();
+                    None
+                }
+            }
+        },
+    )
+}
+
 /// Spawns the per-connection writer task that owns the `sink` and drains a bounded outbound
 /// queue into it. Keeping the network write off the actor thread means the actor's mailbox is
 /// never gated on a slow peer; the only outbound buffer is this bounded channel (capacity
-/// `OUTBOUND_QUEUE_CAP`). The task exits — closing the socket — when the connection is dropped
-/// (all senders gone), when a send errors, or when a single send exceeds `OUTBOUND_SEND_TIMEOUT`
-/// (a wedged peer). Once it exits, further `send()`s observe a closed queue and the peer is dropped.
-pub(crate) fn spawn_outbound_writer(
-    mut sink: SplitSink<Framed<TcpStream, RLPxCodec>, Message>,
+/// `OUTBOUND_QUEUE_CAP`). The task exits — closing the socket — when `connection_closed` is
+/// cancelled, when the connection is dropped (all senders gone), when a send errors, or when
+/// a single send exceeds `OUTBOUND_SEND_TIMEOUT` (a wedged peer). Once it exits, further
+/// `send()`s observe a closed queue and the peer is dropped.
+pub(crate) fn spawn_outbound_writer<S, E>(
+    mut sink: S,
+    connection_closed: CancellationToken,
 ) -> (
-    tokio::sync::mpsc::Sender<Message>,
+    tokio::sync::mpsc::Sender<OutboundItem>,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(OUTBOUND_QUEUE_CAP);
+)
+where
+    S: Sink<Message, Error = E> + Unpin + Send + 'static,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<OutboundItem>(OUTBOUND_QUEUE_CAP);
     // Set when the writer exits because a single send exceeded `OUTBOUND_SEND_TIMEOUT` (a wedged
     // peer), so `send` can surface `OutboundSendTimeout` instead of a generic `Disconnected` once
     // the bounded queue closes.
     let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_timed_out = timed_out.clone();
     tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
-            match tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, sink.send(message)).await {
-                Ok(Ok(())) => {}
+        let mut abrupt_cancel = false;
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = connection_closed.cancelled() => {
+                    abrupt_cancel = true;
+                    break;
+                }
+                msg = rx.recv() => match msg {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
+            if connection_closed.is_cancelled() {
+                abrupt_cancel = true;
+                break;
+            }
+            let OutboundItem {
+                message,
+                flushed_tx,
+            } = item;
+            let send_result = tokio::select! {
+                biased;
+                _ = connection_closed.cancelled() => {
+                    abrupt_cancel = true;
+                    break;
+                }
+                res = tokio::time::timeout(OUTBOUND_SEND_TIMEOUT, sink.send(message)) => res,
+            };
+            match send_result {
+                Ok(Ok(())) => {
+                    if let Some(tx) = flushed_tx {
+                        let _ = tx.send(());
+                    }
+                }
                 // Send error: the socket is gone; let the closed queue surface as `Disconnected`.
                 Ok(Err(_)) => break,
                 // The send itself timed out: the peer is wedged. Flag it so the drop is attributed.
                 Err(_) => {
                     writer_timed_out.store(true, std::sync::atomic::Ordering::Release);
+                    abrupt_cancel = true;
                     break;
                 }
             }
         }
-        let _ = sink.close().await;
+        connection_closed.cancel();
+        // On abrupt cancellation or send timeout, drop `sink` directly instead of calling
+        // `sink.close().await`, which in `tokio_util::codec::Framed` flushes buffered bytes
+        // outside `OUTBOUND_SEND_TIMEOUT` and could emit a reply after cancellation.
+        if !abrupt_cancel {
+            let _ = sink.close().await;
+        }
     });
     (tx, timed_out)
 }
@@ -1822,7 +2021,16 @@ async fn handle_incoming_message(
             };
         }
         Message::GetAccountRange(req) => {
-            let response = process_account_range_request(req, state.storage.clone()).await?;
+            let response = process_account_range_request_bounded(
+                req,
+                state.storage.clone(),
+                &state.snap_serving_limiter,
+                &state.connection_closed,
+            )
+            .await?;
+            if state.connection_closed.is_cancelled() {
+                return Err(PeerConnectionError::Disconnected);
+            }
             send(state, Message::AccountRange(response)).await?
         }
         Message::Transactions(txs) if peer_supports_eth => {
@@ -2547,24 +2755,59 @@ async fn handle_incoming_message(
             }
         }
         Message::GetStorageRanges(req) => {
-            let response = process_storage_ranges_request(req, state.storage.clone()).await?;
+            let response = process_storage_ranges_request_bounded(
+                req,
+                state.storage.clone(),
+                &state.snap_serving_limiter,
+                &state.connection_closed,
+            )
+            .await?;
+            if state.connection_closed.is_cancelled() {
+                return Err(PeerConnectionError::Disconnected);
+            }
             send(state, Message::StorageRanges(response)).await?
         }
         Message::GetByteCodes(req) => {
             let storage_clone = state.storage.clone();
-            let response = process_byte_codes_request(req, storage_clone)
-                .await
-                .map_err(|_| {
-                    PeerConnectionError::InternalError(
-                        "Failed to execute bytecode retrieval task".to_string(),
-                    )
-                })?;
+            let response = process_byte_codes_request_bounded(
+                req,
+                storage_clone,
+                &state.snap_serving_limiter,
+                &state.connection_closed,
+            )
+            .await
+            .map_err(|e| match e {
+                SnapError::Cancelled => PeerConnectionError::Disconnected,
+                _ if state.connection_closed.is_cancelled() => PeerConnectionError::Disconnected,
+                _ => PeerConnectionError::InternalError(
+                    "Failed to execute bytecode retrieval task".to_string(),
+                ),
+            })?;
+            if state.connection_closed.is_cancelled() {
+                return Err(PeerConnectionError::Disconnected);
+            }
             send(state, Message::ByteCodes(response)).await?
         }
         Message::GetTrieNodes(req) => {
             let id = req.id;
-            match process_trie_nodes_request(req, state.storage.clone()).await {
-                Ok(response) => send(state, Message::TrieNodes(response)).await?,
+            match process_trie_nodes_request_bounded(
+                req,
+                state.storage.clone(),
+                &state.snap_serving_limiter,
+                &state.connection_closed,
+            )
+            .await
+            {
+                Ok(response) => {
+                    if state.connection_closed.is_cancelled() {
+                        return Err(PeerConnectionError::Disconnected);
+                    }
+                    send(state, Message::TrieNodes(response)).await?
+                }
+                Err(SnapError::Cancelled) => return Err(PeerConnectionError::Disconnected),
+                Err(_) if state.connection_closed.is_cancelled() => {
+                    return Err(PeerConnectionError::Disconnected);
+                }
                 Err(_) => send(state, Message::TrieNodes(TrieNodes { id, nodes: vec![] })).await?,
             }
         }
@@ -2580,13 +2823,19 @@ async fn handle_incoming_message(
                     DisconnectReason::ProtocolError,
                 ));
             }
-            // Offload synchronous storage/RLP work off the connection task
-            // so other peers/messages keep flowing on this tokio worker.
+            // Acquire a shared snap-serving permit after capability validation and move it
+            // into the blocking closure so it stays held until storage reads complete and is
+            // released before outbound socket writes.
             let storage = state.storage.clone();
-            let response =
-                tokio::task::spawn_blocking(move || build_snap2_bal_response(req, &storage))
-                    .await
-                    .map_err(|e| PeerConnectionError::InternalError(e.to_string()))??;
+            let response = run_snap_blocking(
+                &state.snap_serving_limiter,
+                &state.connection_closed,
+                move |cancel| build_snap2_bal_response_cancellable(req, &storage, cancel),
+            )
+            .await?;
+            if state.connection_closed.is_cancelled() {
+                return Err(PeerConnectionError::Disconnected);
+            }
             send(state, Message::Snap2BlockAccessLists(response)).await?
         }
         #[cfg(feature = "l2")]
@@ -2701,6 +2950,20 @@ pub fn build_snap2_bal_response(
     req: Snap2GetBlockAccessLists,
     storage: &ethrex_storage::Store,
 ) -> Result<Snap2BlockAccessLists, PeerConnectionError> {
+    let never = CancellationToken::new();
+    match build_snap2_bal_response_cancellable(req, storage, &never) {
+        Ok(resp) => Ok(resp),
+        Err(SnapError::Protocol(err)) => Err(err),
+        Err(err) => Err(PeerConnectionError::InternalError(err.to_string())),
+    }
+}
+
+/// Cooperatively cancellable `snap/2` `GetBlockAccessLists` response builder.
+pub(crate) fn build_snap2_bal_response_cancellable(
+    req: Snap2GetBlockAccessLists,
+    storage: &ethrex_storage::Store,
+    cancel: &CancellationToken,
+) -> Result<Snap2BlockAccessLists, SnapError> {
     let cap = if req.response_bytes == 0 {
         BAL_RESPONSE_SOFT_CAP_BYTES
     } else {
@@ -2724,13 +2987,16 @@ pub fn build_snap2_bal_response(
     let mut bytes_used: u64 = 0;
 
     for hash in hashes {
+        if cancel.is_cancelled() {
+            return Err(SnapError::Cancelled);
+        }
         // Keep at least one entry then stop once cap is exceeded.
         if !bals.is_empty() && bytes_used >= cap {
             break;
         }
         let raw_bal = storage
             .get_block_access_list(*hash)
-            .map_err(|e| PeerConnectionError::InternalError(e.to_string()))?;
+            .map_err(|e| SnapError::Protocol(PeerConnectionError::InternalError(e.to_string())))?;
 
         bytes_used += match &raw_bal {
             Some(bal) => bal.length() as u64,
@@ -3371,7 +3637,7 @@ mod tx_announcement_tests {
 
     /// An established, synced session with a peer speaking `eth_version`, and the receiving end
     /// of its outbound queue, to see what the handler sends back.
-    fn session(eth_version: u8) -> (Established, mpsc::Receiver<Message>) {
+    fn session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
         let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
         let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
         blockchain.set_synced();
@@ -3392,6 +3658,8 @@ mod tx_announcement_tests {
             signer,
             outbound_tx,
             outbound_writer_timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            snap_serving_limiter: SnapServingLimiter::new(2),
+            connection_closed: CancellationToken::new(),
             node,
             is_inbound: true,
             storage: store,
@@ -3471,13 +3739,13 @@ mod tx_announcement_tests {
     /// Flushes the queued requests and returns what was sent, as (request id, hashes).
     async fn flush_requests(
         state: &mut Established,
-        outbound: &mut mpsc::Receiver<Message>,
+        outbound: &mut mpsc::Receiver<OutboundItem>,
     ) -> Vec<(u64, Vec<H256>)> {
         flush_pending_tx_requests(state).await.expect("flush");
         flush_pending_tx_requests_72(state).await.expect("flush");
         let mut requests = Vec::new();
-        while let Ok(message) = outbound.try_recv() {
-            if let Message::GetPooledTransactions(request) = message {
+        while let Ok(item) = outbound.try_recv() {
+            if let Message::GetPooledTransactions(request) = item.message {
                 requests.push((request.id, request.transaction_hashes));
             }
         }
@@ -3628,7 +3896,7 @@ mod tx_announcement_tests {
                 }
             }
             assert!(matches!(
-                outbound.try_recv(),
+                outbound.try_recv().map(|item| item.message),
                 Ok(Message::Disconnect(DisconnectMessage {
                     reason: Some(DisconnectReason::UselessPeer)
                 }))
@@ -3705,7 +3973,7 @@ mod tx_announcement_tests {
     }
 
     /// `session(72)` with blob sampling on, as on a node that offers eth/72.
-    fn sampling_session() -> (Established, mpsc::Receiver<Message>) {
+    fn sampling_session() -> (Established, mpsc::Receiver<OutboundItem>) {
         let (mut state, outbound) = session(72);
         let blockchain = Blockchain::new(
             state.storage.clone(),
@@ -4006,6 +4274,354 @@ mod tx_announcement_tests {
                 "eth/{eth_version}: got {result:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn snap2_bal_rejects_unnegotiated_peer_before_acquiring_permit() {
+        let (mut state, _outbound) = session(72);
+        // Drain all snap serving permits so any attempt to acquire one would block.
+        let _held = state
+            .snap_serving_limiter
+            .permits()
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .expect("drain permits");
+        state.negotiated_snap_capability = Some(Capability::snap(1));
+
+        let req = Message::Snap2GetBlockAccessLists(Snap2GetBlockAccessLists {
+            id: 7,
+            block_hashes: vec![H256::zero()],
+            response_bytes: 1024,
+        });
+        let res = tokio::time::timeout(
+            Duration::from_millis(200),
+            handle_incoming_message(&mut state, req),
+        )
+        .await
+        .expect("capability rejection must not wait for snap serving permit");
+        assert!(matches!(
+            res,
+            Err(PeerConnectionError::DisconnectSent(
+                DisconnectReason::ProtocolError
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn snap_handlers_return_disconnected_without_empty_reply_on_connection_close() {
+        let (mut state, mut outbound) = session(72);
+        state.negotiated_snap_capability = Some(Capability::snap(2));
+        let _held = state
+            .snap_serving_limiter
+            .permits()
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .expect("drain permits");
+        state.connection_closed.cancel();
+
+        let trie_req = Message::GetTrieNodes(crate::rlpx::snap::GetTrieNodes {
+            id: 99,
+            root_hash: H256::zero(),
+            paths: vec![vec![bytes::Bytes::new()]],
+            bytes: 1024,
+        });
+        let res = handle_incoming_message(&mut state, trie_req).await;
+        assert!(matches!(res, Err(PeerConnectionError::Disconnected)));
+
+        let bal_req = Message::Snap2GetBlockAccessLists(Snap2GetBlockAccessLists {
+            id: 100,
+            block_hashes: vec![H256::zero()],
+            response_bytes: 1024,
+        });
+        let res = handle_incoming_message(&mut state, bal_req).await;
+        assert!(matches!(res, Err(PeerConnectionError::Disconnected)));
+
+        // Neither cancelled request may fabricate an empty response frame.
+        assert!(outbound.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_incoming_cancels_on_peer_eof_with_buffered_frames_and_full_mailbox() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let connect_fut = tokio::net::TcpStream::connect(addr);
+        let accept_fut = listener.accept();
+        let (client_res, accept_res) = tokio::join!(connect_fut, accept_fut);
+        let mut client = client_res.expect("client connect");
+        let (server, _) = accept_res.expect("server accept");
+        let server = Arc::new(server);
+
+        // Simulate an inbound mailbox that is completely full (0 permits available)
+        // while the reader already pulled a decoded frame ahead of unread bytes + EOF!
+        let permits = Arc::new(Semaphore::new(0));
+        let closed = CancellationToken::new();
+        let on_close_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on_close_flag = Arc::clone(&on_close_called);
+
+        let fake_stream = futures::stream::iter(vec![
+            Ok(Message::Ping(PingMessage {})),
+            Ok(Message::Ping(PingMessage {})),
+        ]);
+        let mut bounded = Box::pin(build_bounded_incoming_stream(
+            fake_stream,
+            Some(Arc::clone(&server)),
+            permits,
+            closed.clone(),
+            move || on_close_flag.store(true, std::sync::atomic::Ordering::SeqCst),
+        ));
+
+        // Write buffered bytes ahead of EOF first while keeping peer open: must NOT cancel yet.
+        client
+            .write_all(b"buffered-frame-bytes-ahead-of-eof")
+            .await
+            .expect("write buffered bytes");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), bounded.next())
+                .await
+                .is_err(),
+            "live peer with buffered bytes and full mailbox must stay open"
+        );
+        assert!(!closed.is_cancelled());
+
+        // Now close the peer's write half (TCP FIN) while unread bytes still sit in the socket.
+        client.shutdown().await.expect("send TCP FIN");
+        drop(client);
+
+        // Even with 0 mailbox permits and unread bytes sitting ahead of EOF in the kernel
+        // receive buffer, `bounded_incoming` must observe `READ_CLOSED`, cancel `closed`,
+        // invoke `on_close`, and end the stream promptly!
+        let next = tokio::time::timeout(Duration::from_secs(2), bounded.next())
+            .await
+            .expect("bounded_incoming must detect peer EOF without waiting for mailbox permit");
+        assert!(next.is_none());
+        assert!(closed.is_cancelled());
+        assert!(on_close_called.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn outbound_writer_honors_connection_cancellation_and_drops_queued_replies() {
+        let written = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let written_sink = Arc::clone(&written);
+        let sink = Box::pin(futures::sink::unfold(
+            written_sink,
+            |acc, msg: Message| async move {
+                acc.lock().expect("lock").push(format!("{msg}"));
+                Ok::<_, std::io::Error>(acc)
+            },
+        ));
+        let closed = CancellationToken::new();
+        let (tx, _timed_out) = spawn_outbound_writer(sink, closed.clone());
+
+        // Cancel before enqueueing/draining: writer must exit without writing the reply.
+        closed.cancel();
+        let _ = tx.try_send(OutboundItem {
+            message: Message::TrieNodes(TrieNodes {
+                id: 77,
+                nodes: vec![],
+            }),
+            flushed_tx: None,
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !tx.is_closed() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("writer should exit promptly on cancellation");
+
+        assert!(
+            written.lock().expect("lock").is_empty(),
+            "cancelled outbound writer must not emit queued snap replies"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_writer_drops_transport_on_mid_flush_cancel_without_calling_close() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+        use std::task::{Context as TaskCtx, Poll};
+
+        struct StallingFlushSink {
+            flush_entered: Arc<tokio::sync::Notify>,
+            close_called: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for StallingFlushSink {
+            fn drop(&mut self) {
+                self.dropped.store(true, AtomicOrd::SeqCst);
+            }
+        }
+
+        impl Sink<Message> for StallingFlushSink {
+            type Error = std::io::Error;
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskCtx<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskCtx<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.flush_entered.notify_one();
+                Poll::Pending
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskCtx<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.close_called.store(true, AtomicOrd::SeqCst);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let flush_entered = Arc::new(tokio::sync::Notify::new());
+        let close_called = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let sink = StallingFlushSink {
+            flush_entered: Arc::clone(&flush_entered),
+            close_called: Arc::clone(&close_called),
+            dropped: Arc::clone(&dropped),
+        };
+        let closed = CancellationToken::new();
+        let (tx, _timed_out) = spawn_outbound_writer(sink, closed.clone());
+
+        tx.try_send(OutboundItem {
+            message: Message::TrieNodes(TrieNodes {
+                id: 88,
+                nodes: vec![],
+            }),
+            flushed_tx: None,
+        })
+        .expect("enqueue reply");
+        tokio::time::timeout(Duration::from_secs(2), flush_entered.notified())
+            .await
+            .expect("writer should enter pending flush");
+
+        // Cancel while flush is pending: writer must abort and drop sink WITHOUT calling poll_close.
+        closed.cancel();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !dropped.load(AtomicOrd::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("writer should drop transport promptly on mid-flush cancellation");
+
+        assert!(
+            !close_called.load(AtomicOrd::SeqCst),
+            "abrupt cancellation must not call sink.close() and flush buffered bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_disconnect_message_waits_for_flush_before_teardown_cancel() {
+        let (mut state, _unused_rx) = session(68);
+        let written = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let written_sink = Arc::clone(&written);
+        let sink = Box::pin(futures::sink::unfold(
+            written_sink,
+            |acc, msg: Message| async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                acc.lock().expect("lock").push(format!("{msg}"));
+                Ok::<_, std::io::Error>(acc)
+            },
+        ));
+        let (tx, timed_out) = spawn_outbound_writer(sink, state.connection_closed.clone());
+        state.outbound_tx = tx;
+        state.outbound_writer_timed_out = timed_out;
+
+        // Orderly teardown: send_disconnect_message waits for the Disconnect frame flush
+        // before the actor stops and cancels connection_closed.
+        send_disconnect_message(&mut state, Some(DisconnectReason::ClientQuitting)).await;
+        state.connection_closed.cancel();
+
+        let frames = written.lock().expect("lock");
+        assert_eq!(
+            frames.len(),
+            1,
+            "orderly teardown must flush Disconnect frame before cancelling connection"
+        );
+        assert!(frames[0].contains("Disconnect"));
+    }
+
+    #[tokio::test]
+    async fn bounded_incoming_stream_acquires_permit_before_polling_next_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+
+        let polled = Arc::new(AtomicUsize::new(0));
+        let polled_stream = Arc::clone(&polled);
+        let source = Box::pin(futures::stream::unfold(0u64, move |idx| {
+            let polled_stream = Arc::clone(&polled_stream);
+            async move {
+                if idx >= 12 {
+                    return None;
+                }
+                polled_stream.fetch_add(1, AtomicOrd::SeqCst);
+                Some((Ok(Message::Ping(crate::rlpx::p2p::PingMessage {})), idx + 1))
+            }
+        }));
+        let permits = Arc::new(Semaphore::new(MAX_BUFFERED_INCOMING_MESSAGES));
+        let closed = CancellationToken::new();
+        let mut bounded = Box::pin(build_bounded_incoming_stream(
+            source,
+            None,
+            Arc::clone(&permits),
+            closed.clone(),
+            || {},
+        ));
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_BUFFERED_INCOMING_MESSAGES {
+            let msg = bounded.next().await.expect("expected message");
+            held.push(msg);
+        }
+        assert_eq!(
+            polled.load(AtomicOrd::SeqCst),
+            MAX_BUFFERED_INCOMING_MESSAGES
+        );
+
+        // Attempt to poll a 9th frame while all 8 permits are held: source must NOT be polled.
+        let ninth = tokio::time::timeout(Duration::from_millis(50), bounded.next()).await;
+        assert!(
+            ninth.is_err(),
+            "9th frame must wait for permit availability"
+        );
+        assert_eq!(
+            polled.load(AtomicOrd::SeqCst),
+            MAX_BUFFERED_INCOMING_MESSAGES,
+            "reader must not decode a 9th frame while all 8 inbound permits are held"
+        );
+
+        // Releasing one permit lets exactly one more frame decode.
+        held.pop();
+        let msg = tokio::time::timeout(Duration::from_secs(1), bounded.next())
+            .await
+            .expect("should receive 9th frame once permit released")
+            .expect("stream still open");
+        held.push(msg);
+        assert_eq!(
+            polled.load(AtomicOrd::SeqCst),
+            MAX_BUFFERED_INCOMING_MESSAGES + 1
+        );
+        closed.cancel();
     }
 }
 

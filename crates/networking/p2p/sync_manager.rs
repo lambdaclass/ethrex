@@ -266,6 +266,8 @@ impl SyncManager {
     /// Updates the last fcu head. This may be used on the next sync cycle if needed
     fn set_head(&self, fcu_head: H256) {
         self.fcu_head.store(Arc::new(fcu_head));
+        // `eth_syncing` compares the head with this target.
+        self.store.forget_synced();
         if let Ok(mut latest_fcu_head) = self.last_fcu_head.try_lock() {
             *latest_fcu_head = fcu_head;
         } else {

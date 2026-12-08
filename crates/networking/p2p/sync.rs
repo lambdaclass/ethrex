@@ -248,8 +248,17 @@ impl Syncer {
     /// [WARNING] Sync is done optimistically, so headers and bodies may be stored even if their data has not been fully synced if the sync is aborted halfway
     /// [WARNING] Sync is currenlty simplified and will not download bodies + receipts previous to the pivot during snap sync
     pub async fn start_sync(&mut self, sync_head: H256, store: Store) {
+        // Keep speculative warm-start paused across the entire sync cycle (full sync,
+        // snap/1, and snap/2 download + reconstruction).
+        let _sync_fg_guard = self.blockchain.enter_foreground_activity();
         let start_time = Instant::now();
-        match self.sync_cycle(sync_head, store).await {
+        let sync_res = self.sync_cycle(sync_head, store.clone()).await;
+        let (head_version, head_header) = store.canonical_head_snapshot();
+        if head_version > 0 {
+            self.blockchain
+                .notify_canonical_head_advanced(head_version, head_header);
+        }
+        match sync_res {
             Ok(()) => {
                 self.diagnostics.write().await.current_phase = "idle".to_string();
                 info!(

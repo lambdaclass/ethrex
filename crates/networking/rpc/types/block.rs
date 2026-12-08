@@ -8,12 +8,15 @@ use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
     cache::{map_in_order, to_vec_exact},
+    types::flat::{HexU64, serialize_block_header_fields},
     utils::RpcErr,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::value::RawValue;
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Serialized by hand, with the header's fields written inline as the header writes them
+/// (see [`serialize_block_header_fields`]); deserialized with them flattened.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcBlock {
     pub hash: H256,
@@ -25,27 +28,68 @@ pub struct RpcBlock {
     pub body: BlockBodyWrapper,
 }
 
-/// An [`RpcBlock`] with full transactions, each already serialized, laid out as
-/// `RpcBlock` is so that it serializes to the same bytes.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+impl Serialize for RpcBlock {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The header's fields vary with its fork, so the length is not given.
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("hash", &self.hash)?;
+        map.serialize_entry("size", &HexU64(self.size))?;
+        serialize_block_header_fields(&self.header, &mut map)?;
+        match &self.body {
+            BlockBodyWrapper::Full(body) => {
+                map.serialize_entry("transactions", &body.transactions)?;
+                map.serialize_entry("uncles", &body.uncles)?;
+                map.serialize_entry("withdrawals", &body.withdrawals)?;
+            }
+            BlockBodyWrapper::OnlyHashes(body) => {
+                map.serialize_entry("transactions", &body.transactions)?;
+                map.serialize_entry("uncles", &body.uncles)?;
+                map.serialize_entry("withdrawals", &body.withdrawals)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// An [`RpcBlock`] with full transactions, each already serialized, written as `RpcBlock`
+/// writes one so that it serializes to the same bytes.
 struct HydratedBlockJson<'a> {
     hash: H256,
-    #[serde(with = "serde_utils::u64::hex_str")]
     size: u64,
-    #[serde(flatten)]
     header: &'a BlockHeader,
     transactions: &'a [Box<RawValue>],
     uncles: &'a [H256],
     withdrawals: &'a [Withdrawal],
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+impl Serialize for HydratedBlockJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("hash", &self.hash)?;
+        map.serialize_entry("size", &HexU64(self.size))?;
+        serialize_block_header_fields(self.header, &mut map)?;
+        map.serialize_entry("transactions", self.transactions)?;
+        map.serialize_entry("uncles", self.uncles)?;
+        map.serialize_entry("withdrawals", self.withdrawals)?;
+        map.end()
+    }
+}
+
+/// A header with its hash, the header's fields written inline as the header writes them
+/// (see [`serialize_block_header_fields`]).
+#[derive(Debug)]
 pub struct RpcHeader {
     pub hash: H256,
-    #[serde(flatten)]
     pub header: BlockHeader,
+}
+
+impl Serialize for RpcHeader {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("hash", &self.hash)?;
+        serialize_block_header_fields(&self.header, &mut map)?;
+        map.end()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -490,5 +534,151 @@ mod test {
         let header: BlockHeader = serde_json::from_value(fixture).unwrap();
         assert!(header.parent_beacon_block_root.is_none());
         assert!(header.blob_gas_used.is_none());
+    }
+
+    /// The block as it serialized when derived with its header and body flattened: the
+    /// oracle its hand-written serialization must match byte for byte.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FlattenedBlock<'a> {
+        hash: H256,
+        #[serde(with = "serde_utils::u64::hex_str")]
+        size: u64,
+        #[serde(flatten)]
+        header: &'a BlockHeader,
+        #[serde(flatten)]
+        body: &'a BlockBodyWrapper,
+    }
+
+    /// The header with its hash as it serialized when derived with the header flattened.
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FlattenedHeader<'a> {
+        hash: H256,
+        #[serde(flatten)]
+        header: &'a BlockHeader,
+    }
+
+    /// A header of each shape the forks give it: before London, London, Shanghai, Cancun,
+    /// Prague, Amsterdam, and with the burned fees field.
+    fn headers_of_each_fork() -> Vec<BlockHeader> {
+        let before_london = BlockHeader {
+            parent_hash: H256::repeat_byte(1),
+            ommers_hash: H256::repeat_byte(2),
+            coinbase: Address::repeat_byte(3),
+            state_root: H256::repeat_byte(4),
+            transactions_root: H256::repeat_byte(5),
+            receipts_root: H256::repeat_byte(6),
+            logs_bloom: Bloom::repeat_byte(7),
+            difficulty: U256::from(0x20000),
+            number: 0x1b4,
+            gas_limit: 30_000_000,
+            gas_used: 21_000,
+            timestamp: 1_700_000_000,
+            extra_data: Bytes::from_static(b"extra"),
+            prev_randao: H256::repeat_byte(8),
+            nonce: 0x42,
+            ..Default::default()
+        };
+        let london = BlockHeader {
+            base_fee_per_gas: Some(7),
+            ..before_london.clone()
+        };
+        let shanghai = BlockHeader {
+            withdrawals_root: Some(H256::repeat_byte(9)),
+            ..london.clone()
+        };
+        let cancun = BlockHeader {
+            blob_gas_used: Some(0x20000),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(H256::repeat_byte(10)),
+            ..shanghai.clone()
+        };
+        let prague = BlockHeader {
+            requests_hash: Some(H256::repeat_byte(11)),
+            ..cancun.clone()
+        };
+        let amsterdam = BlockHeader {
+            block_access_list_hash: Some(H256::repeat_byte(12)),
+            slot_number: Some(99),
+            ..prague.clone()
+        };
+        let with_burned_fees = BlockHeader {
+            burned_fees: Some(123_456),
+            ..amsterdam.clone()
+        };
+        vec![
+            before_london,
+            london,
+            shanghai,
+            cancun,
+            prague,
+            amsterdam,
+            with_burned_fees,
+        ]
+    }
+
+    /// Every header shape, alone and in a block with and without transactions, hydrated
+    /// or not, SHALL serialize byte for byte as it did with the header and body flattened;
+    /// a block SHALL read back to one that serializes to the same bytes, and a hydrated
+    /// block serialized in parallel SHALL match the built one.
+    #[test]
+    fn blocks_and_headers_serialize_as_with_their_parts_flattened() {
+        for header in headers_of_each_fork() {
+            let hash = header.hash();
+            let rpc_header = RpcHeader {
+                hash,
+                header: header.clone(),
+            };
+            assert_eq!(
+                serde_json::to_vec(&rpc_header).unwrap(),
+                serde_json::to_vec(&FlattenedHeader {
+                    hash,
+                    header: &header
+                })
+                .unwrap()
+            );
+            for count in [0, 3, 7] {
+                for withdrawals in [None, Some(vec![])] {
+                    let body = BlockBody {
+                        transactions: (0..count).map(transaction_of_each_type).collect(),
+                        ommers: if count == 3 {
+                            vec![headers_of_each_fork().remove(0)]
+                        } else {
+                            vec![]
+                        },
+                        withdrawals,
+                    };
+                    for hydrated in [false, true] {
+                        let block =
+                            RpcBlock::build(header.clone(), body.clone(), hash, hydrated).unwrap();
+                        let written = serde_json::to_vec(&block).unwrap();
+                        let expected = serde_json::to_vec(&FlattenedBlock {
+                            hash: block.hash,
+                            size: block.size,
+                            header: &block.header,
+                            body: &block.body,
+                        })
+                        .unwrap();
+                        assert_eq!(
+                            String::from_utf8(written.clone()).unwrap(),
+                            String::from_utf8(expected).unwrap(),
+                            "{count} transactions, hydrated: {hydrated}"
+                        );
+                        let read: RpcBlock = serde_json::from_slice(&written).unwrap();
+                        assert_eq!(serde_json::to_vec(&read).unwrap(), written);
+                        if hydrated {
+                            let parallel = RpcBlock::serialize_hydrated_in_parallel(
+                                header.clone(),
+                                body.clone(),
+                                hash,
+                            )
+                            .unwrap();
+                            assert_eq!(parallel, written);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

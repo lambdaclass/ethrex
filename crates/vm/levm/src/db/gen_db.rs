@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ethrex_common::Address;
 use ethrex_common::H256;
@@ -279,6 +279,83 @@ impl AccountSnapshot {
     }
 }
 
+/// Bounded per-tx / per-block cache deduplicating identical deployed runtime bytecodes
+/// (`bytes -> Code`) so repeated factory, proxy, or clone deployments and EIP-7702 delegations
+/// skip redundant `keccak256`, `compute_jumpdests`, and padded buffer allocations.
+///
+/// Uses a compact move-to-front list (`<= 16` entries, `<= 256 KiB` logical code bytes) keyed by
+/// a fast 64-bit tag verified with exact byte-slice equality. Allocates nothing when empty.
+#[derive(Clone, Default)]
+pub(crate) struct DeployedCodeCache {
+    entries: Vec<(u64, Code)>,
+    total_bytes: usize,
+}
+
+impl DeployedCodeCache {
+    const MAX_ENTRIES: usize = 16;
+    const MAX_TOTAL_BYTES: usize = 256 * 1024;
+    const MAX_ENTRY_BYTES: usize = 64 * 1024;
+
+    #[inline]
+    fn fast_tag(bytes: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = rustc_hash::FxHasher::default();
+        h.write_usize(bytes.len());
+        h.write(bytes);
+        h.finish()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    pub(crate) fn get_or_build(
+        &mut self,
+        code: &ethrex_common::Bytes,
+        crypto: &dyn ethrex_crypto::Crypto,
+    ) -> Code {
+        if !crypto.is_native_crypto() {
+            return Code::from_bytecode(code.clone(), crypto);
+        }
+        let raw = code.as_ref();
+        if raw.is_empty() {
+            return Code::default();
+        }
+        let tag = Self::fast_tag(raw);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(t, cached)| *t == tag && cached.code() == raw)
+        {
+            if pos > 0 {
+                let entry = self.entries.remove(pos);
+                let cloned = entry.1.clone();
+                self.entries.insert(0, entry);
+                return cloned;
+            }
+            if let Some((_, cached)) = self.entries.first() {
+                return cached.clone();
+            }
+        }
+        let built = Code::from_bytecode(code.clone(), crypto);
+        let len = raw.len();
+        if len <= Self::MAX_ENTRY_BYTES {
+            while self.entries.len() >= Self::MAX_ENTRIES
+                || self.total_bytes.saturating_add(len) > Self::MAX_TOTAL_BYTES
+            {
+                let Some((_, evicted)) = self.entries.pop() else {
+                    break;
+                };
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.code().len());
+            }
+            self.entries.insert(0, (tag, built.clone()));
+            self.total_bytes = self.total_bytes.saturating_add(len);
+        }
+        built
+    }
+}
+
 #[derive(Clone)]
 pub struct GeneralizedDatabase {
     pub store: Arc<dyn Database>,
@@ -308,6 +385,8 @@ pub struct GeneralizedDatabase {
     pub shared_base: Option<Arc<CacheDB>>,
     /// Seeded: deployed code is called by hash, and its deployer can grind the hash.
     pub codes: SeededHashMap<H256, Code>,
+    /// Bounded per-tx/per-block deduplication cache for freshly deployed runtime bytecodes.
+    pub(crate) deployed_code_cache: DeployedCodeCache,
     /// Hashes of the codes the block access list provided to `codes`. A frame revert keeps
     /// these entries even when the frame inserted them (see [`Self::evict_reverted_code`]).
     pub(crate) bal_seeded_code_hashes: SeededHashSet<H256>,
@@ -333,12 +412,224 @@ pub struct GeneralizedDatabase {
     /// Optional BAL cursor for lazy per-read prefix materialization.
     /// When set, account loads and storage reads consult the BAL before hitting the store.
     pub lazy_bal: Option<LazyBalCursor>,
+    /// Parent-state `(storage_root, hashed_address)` hints returned by
+    /// [`Database::get_account_state_with_root_hint`], kept locally so cold storage faults can
+    /// still pass the storage root and address hash down even if an intermediate flat cache
+    /// evicts the account between the account load and the first cold slot read.
+    ///
+    /// Bound to `parent_storage_meta_store` (`Weak::upgrade` + `Arc::ptr_eq`, ABA-free) so
+    /// replacing `self.store` with a different snapshot can never reuse stale hints.
+    parent_storage_meta: SeededHashMap<Address, super::StorageRootHint>,
+    parent_storage_meta_store: Option<Weak<dyn Database>>,
     /// Simulation-only precompile relocations (`movePrecompileToAddress`).
     /// `None` on every consensus path, where dispatch is unchanged.
     pub precompile_moves: Option<Arc<PrecompileMoves>>,
+    /// High-water marks of capacities recorded before `.remove()` calls on tables that delete
+    /// entries, so hashbrown tombstones never understate allocated bucket tables on drop.
+    current_accounts_peak_cap: usize,
+    codes_peak_cap: usize,
+    parent_storage_meta_peak_cap: usize,
+}
+
+/// Owned pure-memory caches extracted from a [`GeneralizedDatabase`] for deferred deallocation.
+///
+/// Holds no [`Database`] (`Arc<dyn Database>` or `Weak<dyn Database>`) handles, and retains only
+/// the collections whose heap allocations are accounted for in [`Self::estimated_bytes`], so
+/// callers can safely offload its drop to a bounded background drop queue without keeping RocksDB
+/// snapshots alive or bypassing byte-budget accounting.
+#[must_use]
+pub struct DeferredDatabaseCaches {
+    current_accounts_state: CacheDB,
+    initial_accounts_state: CacheDB,
+    dirty_accounts: Vec<Address>,
+    dirty_storage: Vec<(Address, H256)>,
+    shared_base: Option<Arc<CacheDB>>,
+    codes: SeededHashMap<H256, Code>,
+    bal_seeded_code_hashes: SeededHashSet<H256>,
+    code_metadata: SeededHashMap<H256, CodeMetadata>,
+    accessed_accounts: Option<SeededHashSet<Address>>,
+    parent_storage_meta: SeededHashMap<Address, super::StorageRootHint>,
+    current_accounts_peak_cap: usize,
+    codes_peak_cap: usize,
+    parent_storage_meta_peak_cap: usize,
+}
+
+impl DeferredDatabaseCaches {
+    /// O(1) lower bound covering all outer backing arrays and hash tables before walking
+    /// per-account storage maps or cached bytecodes.
+    pub fn fixed_table_bytes(&self) -> Option<usize> {
+        const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
+        let mut total = super::alloc_size_bound(
+            self.dirty_accounts
+                .capacity()
+                .saturating_mul(core::mem::size_of::<Address>()),
+        )
+        .checked_add(super::alloc_size_bound(
+            self.dirty_storage
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(Address, H256)>()),
+        ))?
+        .checked_add(super::hash_map_table_bytes::<H256, Code>(
+            self.codes_peak_cap.max(self.codes.capacity()),
+        ))?
+        .checked_add(super::hash_map_table_bytes::<H256, ()>(
+            self.bal_seeded_code_hashes.capacity(),
+        ))?
+        .checked_add(super::hash_map_table_bytes::<H256, CodeMetadata>(
+            self.code_metadata.capacity(),
+        ))?
+        .checked_add(self.accessed_accounts.as_ref().map_or(0, |s| {
+            super::hash_map_table_bytes::<Address, ()>(s.capacity())
+        }))?
+        .checked_add(
+            super::hash_map_table_bytes::<Address, super::StorageRootHint>(
+                self.parent_storage_meta_peak_cap
+                    .max(self.parent_storage_meta.capacity()),
+            ),
+        )?
+        .checked_add(super::hash_map_table_bytes::<Address, LevmAccount>(
+            self.current_accounts_peak_cap
+                .max(self.current_accounts_state.capacity()),
+        ))?
+        .checked_add(super::hash_map_table_bytes::<Address, LevmAccount>(
+            self.initial_accounts_state.capacity(),
+        ))?;
+        if let Some(base) = self.shared_base.as_deref() {
+            total = total
+                .checked_add(super::alloc_size_bound(
+                    ARC_HEADER_BYTES.saturating_add(core::mem::size_of::<CacheDB>()),
+                ))?
+                .checked_add(super::hash_map_table_bytes::<Address, LevmAccount>(
+                    base.capacity(),
+                ))?;
+        }
+        Some(total)
+    }
+
+    /// Estimates per-entry heap bytes (per-account storage maps and cached bytecodes), excluding
+    /// [`Self::fixed_table_bytes`], stopping early and returning `None` once `budget` is exceeded.
+    pub fn estimated_entries_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let mut total = cache_db_entries_bytes_bounded(&self.current_accounts_state, budget)?;
+        let init_bytes = cache_db_entries_bytes_bounded(
+            &self.initial_accounts_state,
+            budget.checked_sub(total)?,
+        )?;
+        total = total.checked_add(init_bytes)?;
+        if let Some(base) = self.shared_base.as_deref() {
+            let base_bytes = cache_db_entries_bytes_bounded(base, budget.checked_sub(total)?)?;
+            total = total.checked_add(base_bytes)?;
+        }
+        for code in self.codes.values() {
+            total = total.checked_add(super::code_heap_bytes(code))?;
+            if total > budget {
+                return None;
+            }
+        }
+        Some(total)
+    }
+
+    /// Estimates heap bytes retained by these extracted VM caches (excluding `size_of::<Self>()`,
+    /// which the enclosing drop queue charges once), stopping early and returning `None` as soon
+    /// as the running total exceeds `budget`.
+    pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let fixed = self.fixed_table_bytes()?;
+        if fixed > budget {
+            return None;
+        }
+        let entries = self.estimated_entries_bytes_bounded(budget.checked_sub(fixed)?)?;
+        fixed.checked_add(entries)
+    }
+
+    /// Estimates heap bytes retained by these extracted VM caches (excluding `size_of::<Self>()`,
+    /// which the enclosing drop queue charges once), computed on demand so inline fallbacks pay
+    /// zero sizing overhead.
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes_bounded(usize::MAX)
+            .unwrap_or(usize::MAX)
+    }
+}
+
+const _: fn() = || {
+    fn assert_send_static<T: Send + 'static>() {}
+    assert_send_static::<DeferredDatabaseCaches>();
+};
+
+fn cache_db_entries_bytes_bounded(db: &CacheDB, budget: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for account in db.values() {
+        total = total.checked_add(super::hash_map_table_bytes::<H256, U256>(
+            account.storage.capacity(),
+        ))?;
+        if total > budget {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 impl GeneralizedDatabase {
+    /// Drops the backing [`Database`] handles (`store` and `parent_storage_meta_store`) and
+    /// transient per-tx/recorder fields synchronously on the caller's thread, returning only
+    /// the owned in-memory caches for bounded deferred deallocation.
+    pub fn into_caches_for_drop(self) -> DeferredDatabaseCaches {
+        let Self {
+            store,
+            current_accounts_state,
+            initial_accounts_state,
+            dirty_accounts,
+            dirty_storage,
+            dirty_storage_overflowed: _,
+            track_dirty_storage: _,
+            shared_base,
+            codes,
+            bal_seeded_code_hashes,
+            code_metadata,
+            tx_backup,
+            bal_recorder,
+            skip_initial_tracking: _,
+            accessed_accounts,
+            tx_reads,
+            reads_paused: _,
+            tx_touched,
+            lazy_bal,
+            parent_storage_meta,
+            parent_storage_meta_store,
+            precompile_moves,
+            current_accounts_peak_cap,
+            codes_peak_cap,
+            parent_storage_meta_peak_cap,
+            deployed_code_cache,
+        } = self;
+        // Release all database / snapshot references and transient fields synchronously on this
+        // thread (normally `None` at block end; dropping inline on error paths ensures zero
+        // uncharged heap allocations enter the background drop queue).
+        drop(store);
+        drop(parent_storage_meta_store);
+        drop(tx_backup);
+        drop(bal_recorder);
+        drop(tx_reads);
+        drop(tx_touched);
+        drop(lazy_bal);
+        drop(precompile_moves);
+        drop(deployed_code_cache);
+
+        DeferredDatabaseCaches {
+            current_accounts_state,
+            initial_accounts_state,
+            dirty_accounts,
+            dirty_storage,
+            shared_base,
+            codes,
+            bal_seeded_code_hashes,
+            code_metadata,
+            accessed_accounts,
+            parent_storage_meta,
+            current_accounts_peak_cap,
+            codes_peak_cap,
+            parent_storage_meta_peak_cap,
+        }
+    }
+
     pub fn new(store: Arc<dyn Database>) -> Self {
         Self {
             store,
@@ -351,6 +642,7 @@ impl GeneralizedDatabase {
             shared_base: None,
             tx_backup: None,
             codes: Default::default(),
+            deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),
             code_metadata: Default::default(),
             bal_recorder: None,
@@ -360,7 +652,12 @@ impl GeneralizedDatabase {
             reads_paused: false,
             tx_touched: None,
             lazy_bal: None,
+            parent_storage_meta: Default::default(),
+            parent_storage_meta_store: None,
             precompile_moves: None,
+            current_accounts_peak_cap: 0,
+            codes_peak_cap: 0,
+            parent_storage_meta_peak_cap: 0,
         }
     }
 
@@ -390,6 +687,7 @@ impl GeneralizedDatabase {
             shared_base: Some(shared_base),
             tx_backup: None,
             codes: SeededHashMap::with_capacity_and_hasher(capacity / 4, Default::default()),
+            deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),
             code_metadata: Default::default(),
             bal_recorder: None,
@@ -399,7 +697,12 @@ impl GeneralizedDatabase {
             reads_paused: false,
             tx_touched: None,
             lazy_bal: None,
+            parent_storage_meta: Default::default(),
+            parent_storage_meta_store: None,
             precompile_moves: None,
+            current_accounts_peak_cap: 0,
+            codes_peak_cap: 0,
+            parent_storage_meta_peak_cap: 0,
         }
     }
 
@@ -462,6 +765,7 @@ impl GeneralizedDatabase {
             shared_base: None,
             tx_backup: None,
             codes,
+            deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),
             code_metadata: Default::default(),
             bal_recorder: None,
@@ -471,8 +775,24 @@ impl GeneralizedDatabase {
             reads_paused: false,
             tx_touched: None,
             lazy_bal: None,
+            parent_storage_meta: Default::default(),
+            parent_storage_meta_store: None,
             precompile_moves: None,
+            current_accounts_peak_cap: 0,
+            codes_peak_cap: 0,
+            parent_storage_meta_peak_cap: 0,
         }
+    }
+
+    /// Builds (or reuses from the bounded per-tx/per-block cache) a [`Code`] object for newly
+    /// deployed runtime bytecode or EIP-7702 delegation bytes.
+    #[inline]
+    pub fn build_deployed_code(
+        &mut self,
+        code: &ethrex_common::Bytes,
+        crypto: &dyn ethrex_crypto::Crypto,
+    ) -> Code {
+        self.deployed_code_cache.get_or_build(code, crypto)
     }
 
     // ================== Account related functions =====================
@@ -636,7 +956,27 @@ impl GeneralizedDatabase {
         }
 
         // Store fallback.
-        let state = self.store.get_account_state(address)?;
+        let (state, root_hint) = self.store.get_account_state_with_root_hint(address)?;
+        let same_store = self
+            .parent_storage_meta_store
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|s| Arc::ptr_eq(&s, &self.store));
+        if !same_store {
+            self.parent_storage_meta.clear();
+            self.parent_storage_meta_store = Some(Arc::downgrade(&self.store));
+        }
+        match root_hint {
+            Some(hint) => {
+                self.parent_storage_meta.insert(address, hint);
+            }
+            None => {
+                self.parent_storage_meta_peak_cap = self
+                    .parent_storage_meta_peak_cap
+                    .max(self.parent_storage_meta.capacity());
+                self.parent_storage_meta.remove(&address);
+            }
+        }
         let account = LevmAccount::from(state);
         if !self.skip_initial_tracking {
             self.initial_accounts_state.insert(address, account.clone());
@@ -653,6 +993,15 @@ impl GeneralizedDatabase {
     /// Maximum `(address, key)` entries buffered in `dirty_storage` before compacting or
     /// falling back to a full per-account storage scan for the current flush (~200 KiB cap).
     const MAX_DIRTY_STORAGE_LOG: usize = 4096;
+
+    #[inline]
+    pub fn pending_dirty_storage_len(&self) -> usize {
+        if self.dirty_storage_overflowed {
+            Self::MAX_DIRTY_STORAGE_LOG
+        } else {
+            self.dirty_storage.len()
+        }
+    }
 
     /// Opts this database into write-only dirty-slot tracking for streaming
     /// [`Self::get_state_transitions_tx`] flushes. Seeds any already-present non-unmodified
@@ -794,6 +1143,7 @@ impl GeneralizedDatabase {
     #[inline]
     pub(crate) fn evict_reverted_code(&mut self, code_hash: &H256) {
         if !self.bal_seeded_code_hashes.contains(code_hash) {
+            self.codes_peak_cap = self.codes_peak_cap.max(self.codes.capacity());
             self.codes.remove(code_hash);
         }
     }
@@ -1009,7 +1359,27 @@ impl GeneralizedDatabase {
         address: Address,
         key: H256,
     ) -> Result<U256, InternalError> {
-        let value = self.store.get_storage_value(address, key)?;
+        let same_store = self
+            .parent_storage_meta_store
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|s| Arc::ptr_eq(&s, &self.store));
+        if !same_store && !self.parent_storage_meta.is_empty() {
+            self.parent_storage_meta.clear();
+            self.parent_storage_meta_store = None;
+        }
+        let value = match same_store
+            .then(|| self.parent_storage_meta.get(&address).copied())
+            .flatten()
+        {
+            Some((storage_root, hashed_address)) => self.store.get_storage_value_with_root(
+                address,
+                key,
+                storage_root,
+                hashed_address,
+            )?,
+            None => self.store.get_storage_value(address, key)?,
+        };
         if self.skip_initial_tracking {
             return Ok(value);
         }
@@ -1161,42 +1531,59 @@ impl GeneralizedDatabase {
         }
         self.initial_accounts_state.clear();
         self.current_accounts_state.clear();
+        self.parent_storage_meta.clear();
+        self.parent_storage_meta_store = None;
         self.dirty_accounts.clear();
         self.dirty_storage.clear();
         self.dirty_storage_overflowed = false;
         self.codes.clear();
+        self.deployed_code_cache.clear();
         self.bal_seeded_code_hashes.clear();
         self.code_metadata.clear();
         Ok(account_updates)
     }
 
     pub fn get_state_transitions_tx(&mut self) -> Result<Vec<AccountUpdate>, VMError> {
+        if self.dirty_accounts.is_empty() {
+            self.dirty_storage.clear();
+            self.dirty_storage_overflowed = false;
+            return Ok(Vec::new());
+        }
         let mut dirty_addresses = std::mem::take(&mut self.dirty_accounts);
         let mut dirty_storage = std::mem::take(&mut self.dirty_storage);
         let dirty_storage_overflowed = std::mem::replace(&mut self.dirty_storage_overflowed, false);
         let use_dirty_storage = self.track_dirty_storage && !dirty_storage_overflowed;
-        if use_dirty_storage && dirty_storage.len() > 1 {
-            dirty_storage.sort_unstable();
-            dirty_storage.dedup();
+        if use_dirty_storage && !dirty_storage.is_empty() {
+            if dirty_addresses.len() > 1 {
+                dirty_addresses.sort_unstable();
+                dirty_addresses.dedup();
+            }
+            if dirty_storage.len() > 1 {
+                dirty_storage.sort_unstable();
+                dirty_storage.dedup();
+            }
         }
         let mut account_updates: Vec<AccountUpdate> = Vec::with_capacity(dirty_addresses.len());
+        let mut storage_cursor = 0usize;
 
         for &address in &dirty_addresses {
             let Some(new_state_account) = self.current_accounts_state.get_mut(&address) else {
                 continue;
             };
             if new_state_account.is_unmodified() {
-                // Already flushed earlier in this loop (duplicate entry) or reverted back
-                // to unmodified; keep resident in `current_accounts_state`.
+                // Reverted back to unmodified; keep resident in `current_accounts_state`.
                 continue;
             }
-            // [LIE] In case the account is not in immutable_cache (rare) we search for it in the actual database.
+            // Single mutable lookup into the diff baseline avoids a second hash probe when
+            // folding modified info/slots back into `initial_accounts_state` below.
             let initial_state_account =
-                self.initial_accounts_state.get(&address).ok_or_else(|| {
-                    VMError::from(InternalError::Custom(format!(
-                        "Failed to get account {address} from immutable cache",
-                    )))
-                })?;
+                self.initial_accounts_state
+                    .get_mut(&address)
+                    .ok_or_else(|| {
+                        VMError::from(InternalError::Custom(format!(
+                            "Failed to get account {address} from immutable cache",
+                        )))
+                    })?;
 
             let mut acc_info_updated = false;
             let mut storage_updated = false;
@@ -1244,7 +1631,7 @@ impl GeneralizedDatabase {
             let removed_storage = destroyed_this_batch && initial_state_account.has_storage;
 
             // 2. Storage has been updated if the current value is different from the one before execution.
-            let mut added_storage: SeededHashMap<_, _> = Default::default();
+            let mut added_storage: Option<SeededHashMap<H256, U256>> = None;
 
             if destroyed_this_batch || baseline_destroyed {
                 for (key, new_value) in &new_state_account.storage {
@@ -1259,47 +1646,72 @@ impl GeneralizedDatabase {
                     };
 
                     if *new_value != old_value {
-                        added_storage.insert(*key, *new_value);
+                        added_storage
+                            .get_or_insert_with(SeededHashMap::default)
+                            .insert(*key, *new_value);
                         storage_updated = true;
                     }
                 }
             } else if use_dirty_storage {
                 // Normal non-destroyed account with streaming dirty-slot tracking enabled:
-                // inspect only distinct slots written during this flush window so read-only
-                // `SLOAD` slots are never scanned or evicted from `current_accounts_state`.
-                let start = dirty_storage.partition_point(|&(a, _)| a < address);
-                #[expect(
-                    clippy::indexing_slicing,
-                    reason = "partition_point returns an index in 0..=dirty_storage.len()"
-                )]
-                for &(addr, key) in &dirty_storage[start..] {
-                    if addr != address {
-                        break;
+                // advance the sorted merge cursor (skipping EOAs / slotless accounts in O(1))
+                // and fold differing slots into `initial_state_account.storage` in place.
+                if !new_state_account.storage.is_empty()
+                    && let Some(tail) = dirty_storage.get(storage_cursor..)
+                    && let Some(&(first_addr, _)) = tail.first()
+                {
+                    if first_addr < address {
+                        storage_cursor = storage_cursor.saturating_add(1);
+                        if let Some(rest) = dirty_storage.get(storage_cursor..)
+                            && rest.first().is_some_and(|&(a, _)| a < address)
+                        {
+                            storage_cursor = storage_cursor
+                                .saturating_add(rest.partition_point(|&(a, _)| a < address));
+                        }
                     }
-                    let Some(&new_value) = new_state_account.storage.get(&key) else {
-                        continue;
-                    };
-                    let old_value = *initial_state_account.storage.get(&key).ok_or_else(|| {
-                        VMError::from(InternalError::Custom(format!(
-                            "Failed to get old value from account's initial storage for address: {address}"
-                        )))
-                    })?;
-                    if new_value != old_value {
-                        added_storage.insert(key, new_value);
-                        storage_updated = true;
+                    let start = storage_cursor;
+                    while dirty_storage
+                        .get(storage_cursor)
+                        .is_some_and(|&(a, _)| a == address)
+                    {
+                        storage_cursor = storage_cursor.saturating_add(1);
+                    }
+                    if let Some(slot_slice) = dirty_storage.get(start..storage_cursor) {
+                        for &(_, key) in slot_slice {
+                            let Some(&new_value) = new_state_account.storage.get(&key) else {
+                                continue;
+                            };
+                            let old_value =
+                                initial_state_account.storage.get_mut(&key).ok_or_else(|| {
+                                    VMError::from(InternalError::Custom(format!(
+                                        "Failed to get old value from account's initial storage for address: {address}"
+                                    )))
+                                })?;
+                            if new_value != *old_value {
+                                added_storage
+                                    .get_or_insert_with(SeededHashMap::default)
+                                    .insert(key, new_value);
+                                *old_value = new_value;
+                                storage_updated = true;
+                            }
+                        }
                     }
                 }
             } else {
-                // Non-streaming fallback when `enable_streaming_dirty_storage()` was not called:
-                // scan cached slots directly.
+                // Non-streaming fallback when `enable_streaming_dirty_storage()` was not called
+                // (or `dirty_storage` overflowed): scan cached slots directly and fold differing
+                // values into `initial_state_account.storage` in place.
                 for (key, new_value) in &new_state_account.storage {
-                    let old_value = *initial_state_account.storage.get(key).ok_or_else(|| {
+                    let old_value = initial_state_account.storage.get_mut(key).ok_or_else(|| {
                         VMError::from(InternalError::Custom(format!(
                             "Failed to get old value from account's initial storage for address: {address}"
                         )))
                     })?;
-                    if *new_value != old_value {
-                        added_storage.insert(*key, *new_value);
+                    if *new_value != *old_value {
+                        added_storage
+                            .get_or_insert_with(SeededHashMap::default)
+                            .insert(*key, *new_value);
+                        *old_value = *new_value;
                         storage_updated = true;
                     }
                 }
@@ -1308,7 +1720,9 @@ impl GeneralizedDatabase {
             if baseline_destroyed && currently_destroyed {
                 for (key, old_value) in &initial_state_account.storage {
                     if !old_value.is_zero() && !new_state_account.storage.contains_key(key) {
-                        added_storage.insert(*key, ZERO_U256);
+                        added_storage
+                            .get_or_insert_with(SeededHashMap::default)
+                            .insert(*key, ZERO_U256);
                         storage_updated = true;
                     }
                 }
@@ -1343,58 +1757,48 @@ impl GeneralizedDatabase {
                     }
                     new_state_account.status = AccountStatus::Unmodified;
                 } else {
+                    self.current_accounts_peak_cap = self
+                        .current_accounts_peak_cap
+                        .max(self.current_accounts_state.capacity());
                     self.current_accounts_state.remove(&address);
                 }
                 continue;
             }
 
             if currently_destroyed || baseline_destroyed || removed {
-                if let Some(new_state_account) = self.current_accounts_state.remove(&address) {
-                    match self.initial_accounts_state.get_mut(&address) {
-                        Some(initial_account)
-                            if !matches!(
-                                new_state_account.status,
-                                AccountStatus::Destroyed | AccountStatus::DestroyedModified
-                            ) =>
-                        {
-                            initial_account.info = new_state_account.info;
-                            initial_account.status = AccountStatus::Unmodified;
-                            initial_account.has_storage = new_state_account.has_storage;
-                            initial_account.exists = new_state_account.exists;
-                            initial_account.storage.extend(new_state_account.storage);
-                        }
-                        _ => {
-                            self.initial_accounts_state
-                                .insert(address, new_state_account);
-                        }
+                self.current_accounts_peak_cap = self
+                    .current_accounts_peak_cap
+                    .max(self.current_accounts_state.capacity());
+                if let Some(removed_account) = self.current_accounts_state.remove(&address) {
+                    if !matches!(
+                        removed_account.status,
+                        AccountStatus::Destroyed | AccountStatus::DestroyedModified
+                    ) {
+                        initial_state_account.info = removed_account.info;
+                        initial_state_account.status = AccountStatus::Unmodified;
+                        initial_state_account.has_storage = removed_account.has_storage;
+                        initial_state_account.exists = removed_account.exists;
+                        initial_state_account
+                            .storage
+                            .extend(removed_account.storage);
+                    } else {
+                        *initial_state_account = removed_account;
                     }
                 }
             } else {
-                // Fold only this flush's modified state into the diff baseline in place while
-                // keeping the account entry warm in `current_accounts_state`. When streaming
-                // dirty-slot tracking is disabled (e.g. L2), drain the slot map in place so
-                // fee-token DB clones do not copy retained slots; when enabled, keep slots
-                // resident up to `MAX_RETAINED_SLOTS_PER_ACCOUNT`.
-                if let Some(initial_account) = self.initial_accounts_state.get_mut(&address) {
-                    if acc_info_updated {
-                        initial_account.info = new_state_account.info.clone();
-                    }
-                    initial_account.status = AccountStatus::Unmodified;
-                    initial_account.has_storage = new_state_account.has_storage;
-                    initial_account.exists = new_state_account.exists;
-                    if !self.track_dirty_storage {
-                        initial_account
-                            .storage
-                            .extend(new_state_account.storage.drain());
-                    } else {
-                        for (&key, &val) in &added_storage {
-                            initial_account.storage.insert(key, val);
-                        }
-                    }
+                // Modified slots were already folded into `initial_state_account.storage` in
+                // place above; update the baseline header fields and keep `new_state_account`
+                // warm in `current_accounts_state` (capped to `MAX_RETAINED_SLOTS_PER_ACCOUNT`
+                // when streaming, or cleared when non-streaming so L2 DB clones stay lean).
+                if acc_info_updated {
+                    initial_state_account.info = new_state_account.info.clone();
                 }
-                if self.track_dirty_storage
-                    && new_state_account.storage.len() > MAX_RETAINED_SLOTS_PER_ACCOUNT
-                {
+                initial_state_account.status = AccountStatus::Unmodified;
+                initial_state_account.has_storage = new_state_account.has_storage;
+                initial_state_account.exists = new_state_account.exists;
+                if !self.track_dirty_storage {
+                    new_state_account.storage.clear();
+                } else if new_state_account.storage.len() > MAX_RETAINED_SLOTS_PER_ACCOUNT {
                     new_state_account.storage = Default::default();
                 }
                 new_state_account.status = AccountStatus::Unmodified;
@@ -1405,7 +1809,7 @@ impl GeneralizedDatabase {
                 removed,
                 info,
                 code,
-                added_storage,
+                added_storage: added_storage.unwrap_or_default(),
                 removed_storage,
             });
         }
@@ -1823,6 +2227,290 @@ mod tx_reads_tests {
         assert_eq!(
             updates2[0].added_storage.get(&write_key),
             Some(&U256::from(5))
+        );
+    }
+
+    #[test]
+    fn streaming_flush_dedups_dirty_accounts_and_folds_multi_account_storage_in_place() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.enable_streaming_dirty_storage();
+
+        // Empty flush fast path clears stray dirty_storage and returns empty.
+        db.dirty_storage.push((holder(), H256::from_low_u64_be(1)));
+        assert!(db.get_state_transitions_tx().unwrap().is_empty());
+        assert!(db.dirty_storage.is_empty());
+
+        let eoa = Address::repeat_byte(0x02);
+        let contract = holder();
+        let slot_a = H256::from_low_u64_be(1);
+        let slot_b = H256::from_low_u64_be(2);
+        let slot_reverted = H256::from_low_u64_be(3);
+
+        // Load EOA + contract slots (baseline == 5 from OneAccount).
+        db.get_account(eoa).unwrap();
+        db.get_account(contract).unwrap();
+        assert_eq!(db.storage_value(contract, slot_a).unwrap(), U256::from(5));
+        assert_eq!(db.storage_value(contract, slot_b).unwrap(), U256::from(5));
+        assert_eq!(
+            db.storage_value(contract, slot_reverted).unwrap(),
+            U256::from(5)
+        );
+
+        // Mutate EOA balance + contract storage, including duplicate dirty_accounts pushes
+        // and a slot written to a new value then reverted back to baseline (5).
+        {
+            let eoa_acc = db.get_account_mut(eoa).unwrap();
+            eoa_acc.info.balance = U256::from(100);
+            eoa_acc.mark_modified();
+        }
+        db.dirty_accounts.push(eoa);
+        {
+            let c_acc = db.get_account_mut(contract).unwrap();
+            c_acc.storage.insert(slot_a, U256::from(11));
+            c_acc.storage.insert(slot_b, U256::from(22));
+            c_acc.storage.insert(slot_reverted, U256::from(5));
+            c_acc.mark_modified();
+        }
+        db.dirty_accounts.push(contract);
+        db.mark_storage_dirty(contract, slot_b);
+        db.mark_storage_dirty(contract, slot_a);
+        db.mark_storage_dirty(contract, slot_reverted);
+        db.mark_storage_dirty(contract, slot_a);
+
+        let updates = db.get_state_transitions_tx().unwrap();
+        assert_eq!(updates.len(), 2);
+        let c_upd = updates.iter().find(|u| u.address == contract).unwrap();
+        assert_eq!(c_upd.added_storage.len(), 2);
+        assert_eq!(c_upd.added_storage.get(&slot_a), Some(&U256::from(11)));
+        assert_eq!(c_upd.added_storage.get(&slot_b), Some(&U256::from(22)));
+        assert!(!c_upd.added_storage.contains_key(&slot_reverted));
+        let e_upd = updates.iter().find(|u| u.address == eoa).unwrap();
+        assert_eq!(e_upd.info.as_ref().unwrap().balance, U256::from(100));
+        assert!(e_upd.added_storage.is_empty());
+
+        // Subsequent flush modifying only `slot_a` to 11 (same as folded baseline) emits nothing;
+        // modifying `slot_b` to 33 emits only `slot_b`.
+        {
+            let c_acc = db.get_account_mut(contract).unwrap();
+            c_acc.storage.insert(slot_a, U256::from(11));
+            c_acc.storage.insert(slot_b, U256::from(33));
+            c_acc.mark_modified();
+        }
+        db.mark_storage_dirty(contract, slot_a);
+        db.mark_storage_dirty(contract, slot_b);
+        let updates2 = db.get_state_transitions_tx().unwrap();
+        assert_eq!(updates2.len(), 1);
+        assert_eq!(updates2[0].added_storage.len(), 1);
+        assert_eq!(
+            updates2[0].added_storage.get(&slot_b),
+            Some(&U256::from(33))
+        );
+    }
+
+    #[test]
+    fn into_caches_for_drop_releases_store_synchronously() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SentinelStore {
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for SentinelStore {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Database for SentinelStore {
+            fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::from(7))
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+            fn get_account_state_with_root_hint(
+                &self,
+                address: Address,
+            ) -> Result<(AccountState, Option<crate::db::StorageRootHint>), DatabaseError>
+            {
+                Ok((
+                    self.get_account_state(address)?,
+                    Some((H256::repeat_byte(0x11), Some(H256::repeat_byte(0x22)))),
+                ))
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let store: Arc<dyn Database> = Arc::new(SentinelStore {
+            dropped: Arc::clone(&dropped),
+        });
+        let mut db = GeneralizedDatabase::new(Arc::clone(&store));
+        // Populate both account/storage maps and `parent_storage_meta_store` Weak handle.
+        let _ = db.get_account(holder()).unwrap();
+        let _ = db
+            .storage_value(holder(), H256::from_low_u64_be(1))
+            .unwrap();
+        assert_eq!(Arc::strong_count(&store), 2);
+        assert_eq!(Arc::weak_count(&store), 1);
+
+        let deferred = db.into_caches_for_drop();
+        // Keep `store` alive long enough to observe both strong and weak counts drop to 1 / 0
+        // (Arc::weak_count reports 0 once strong_count reaches 0 even if Weak handles remained).
+        assert_eq!(Arc::strong_count(&store), 1);
+        assert_eq!(Arc::weak_count(&store), 0);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        drop(store);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "backing store must drop while DeferredDatabaseCaches is still alive"
+        );
+        assert!(deferred.estimated_bytes() > 0);
+        drop(deferred);
+    }
+
+    #[test]
+    fn deployed_code_cache_dedups_identical_bytecode_and_respects_bounds_and_custom_crypto() {
+        use ethrex_common::Bytes;
+        use ethrex_crypto::{Crypto, NativeCrypto};
+
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        assert!(db.deployed_code_cache.entries.is_empty());
+
+        // Empty bytecode fast-paths to `Code::default()` without populating the cache.
+        let empty = db.build_deployed_code(&Bytes::new(), &NativeCrypto);
+        assert_eq!(empty, Code::default());
+        assert!(db.deployed_code_cache.entries.is_empty());
+
+        // Identical proxy/clone bytecode hits the cache and shares the exact padded Bytes + hash.
+        let proxy = Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52, 0x5b, 0x00]);
+        let first = db.build_deployed_code(&proxy, &NativeCrypto);
+        let second = db.build_deployed_code(&proxy, &NativeCrypto);
+        assert_eq!(first, second);
+        assert_eq!(first, Code::from_bytecode(proxy.clone(), &NativeCrypto));
+        assert_eq!(
+            first.dispatch_buf().as_ptr(),
+            second.dispatch_buf().as_ptr()
+        );
+        assert_eq!(db.deployed_code_cache.entries.len(), 1);
+
+        // Distinct bytecodes stay bounded by `MAX_ENTRIES` and `MAX_TOTAL_BYTES`.
+        for i in 0u8..24 {
+            let bc = Bytes::from(vec![0x60, i, 0x5b, 0x00]);
+            let built = db.build_deployed_code(&bc, &NativeCrypto);
+            assert_eq!(built, Code::from_bytecode(bc, &NativeCrypto));
+            assert!(db.deployed_code_cache.entries.len() <= DeployedCodeCache::MAX_ENTRIES);
+            assert!(db.deployed_code_cache.total_bytes <= DeployedCodeCache::MAX_TOTAL_BYTES);
+        }
+
+        // Oversized bytecode (> MAX_ENTRY_BYTES) bypasses cache admission without evicting
+        // existing cached entries.
+        let count_before_oversized = db.deployed_code_cache.entries.len();
+        let bytes_before_oversized = db.deployed_code_cache.total_bytes;
+        let oversized = Bytes::from(vec![0x5b; DeployedCodeCache::MAX_ENTRY_BYTES + 1]);
+        let oversized_built = db.build_deployed_code(&oversized, &NativeCrypto);
+        assert_eq!(
+            oversized_built,
+            Code::from_bytecode(oversized, &NativeCrypto)
+        );
+        assert_eq!(db.deployed_code_cache.entries.len(), count_before_oversized);
+        assert_eq!(db.deployed_code_cache.total_bytes, bytes_before_oversized);
+
+        // Large distinct bytecodes (5 * 60 KiB = 300 KiB > 256 KiB MAX_TOTAL_BYTES) trigger
+        // byte-budget eviction well below MAX_ENTRIES (16).
+        db.deployed_code_cache.clear();
+        let mut large_codes = Vec::new();
+        for i in 0u8..5 {
+            let mut raw = vec![0x5b; 60 * 1024];
+            raw[0] = 0x60;
+            raw[1] = i;
+            let bc = Bytes::from(raw);
+            let built = db.build_deployed_code(&bc, &NativeCrypto);
+            assert_eq!(built, Code::from_bytecode(bc.clone(), &NativeCrypto));
+            assert!(db.deployed_code_cache.total_bytes <= DeployedCodeCache::MAX_TOTAL_BYTES);
+            assert!(db.deployed_code_cache.entries.len() <= 4);
+            large_codes.push((bc, built));
+        }
+        // The oldest 60 KiB entry (index 0) was evicted by the 5th insert, while the most recent
+        // entry (index 4) hits the cache and shares the exact padded dispatch buffer.
+        let hit_recent = db.build_deployed_code(&large_codes[4].0, &NativeCrypto);
+        assert_eq!(
+            hit_recent.dispatch_buf().as_ptr(),
+            large_codes[4].1.dispatch_buf().as_ptr()
+        );
+        let miss_evicted = db.build_deployed_code(&large_codes[0].0, &NativeCrypto);
+        assert_eq!(miss_evicted.hash, large_codes[0].1.hash);
+        assert_ne!(
+            miss_evicted.dispatch_buf().as_ptr(),
+            large_codes[0].1.dispatch_buf().as_ptr()
+        );
+
+        // Custom non-native Crypto provider bypasses the cache completely.
+        #[derive(Debug)]
+        struct CustomHashCrypto;
+        impl Crypto for CustomHashCrypto {
+            fn keccak256(&self, _input: &[u8]) -> [u8; 32] {
+                [0xAA; 32]
+            }
+        }
+        let custom = db.build_deployed_code(&proxy, &CustomHashCrypto);
+        assert_eq!(custom.hash, H256::repeat_byte(0xAA));
+
+        // `get_state_transitions` clears the deployed code cache cleanly.
+        let _ = db.get_state_transitions().unwrap();
+        assert!(db.deployed_code_cache.entries.is_empty());
+        assert_eq!(db.deployed_code_cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn pending_dirty_storage_len_normal() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.track_dirty_storage = true;
+        assert_eq!(db.pending_dirty_storage_len(), 0);
+
+        let addr = holder();
+        db.dirty_storage.push((addr, H256::from_low_u64_be(1)));
+        db.dirty_storage.push((addr, H256::from_low_u64_be(2)));
+        assert_eq!(db.pending_dirty_storage_len(), 2);
+    }
+
+    #[test]
+    fn pending_dirty_storage_len_deduplicated() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.track_dirty_storage = true;
+
+        let addr = holder();
+        let slot = H256::from_low_u64_be(42);
+        db.dirty_storage.push((addr, slot));
+        db.dirty_storage.push((addr, slot));
+        assert_eq!(db.pending_dirty_storage_len(), 2);
+    }
+
+    #[test]
+    fn pending_dirty_storage_len_overflowed() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.track_dirty_storage = true;
+        db.dirty_storage_overflowed = true;
+        db.dirty_storage.clear();
+        assert_eq!(
+            db.pending_dirty_storage_len(),
+            GeneralizedDatabase::MAX_DIRTY_STORAGE_LOG
         );
     }
 }

@@ -46,6 +46,10 @@ inputs:
     description: "Whether to write cache to GHCR registry (set to false for fork PRs)"
     required: false
     default: "true"
+  pgo:
+    description: "Whether to enable 2-pass Rust PGO ('0' or '1')"
+    required: false
+    default: "0"
 
 outputs:
   artifact_path:
@@ -62,7 +66,12 @@ runs:
 
     - id: cache-config
       shell: bash
+      env:
+        BUILD_ARGS: ${{ inputs.build_args }}
+        VARIANT: ${{ inputs.variant }}
+        PGO: ${{ inputs.pgo }}
       run: |
+        set -euo pipefail
         # Sanitize platform for use in image tags (replace / with -)
         PLATFORM_SAFE=$(echo "${{ inputs.platforms }}" | tr '/' '-')
         echo "platform_safe=$PLATFORM_SAFE" >> $GITHUB_OUTPUT
@@ -81,9 +90,153 @@ runs:
         fi
         echo "cache_scope=$CACHE_SCOPE" >> $GITHUB_OUTPUT
 
-        # Build cache tag components
-        VARIANT="${{ inputs.variant }}"
-        echo "Cache scope: $CACHE_SCOPE, variant: $VARIANT, platform: $PLATFORM_SAFE"
+        # Require PGO to be configured via the dedicated `pgo` input so cache
+        # separation and Dockerfile PGO mode can never diverge. Action-generated
+        # args (`PGO`, `GIT_SHA`, `GIT_BRANCH`, `VERSION`) are placed BEFORE
+        # `inputs.build_args` (so caller formatting cannot swallow them). Parse
+        # `inputs.build_args` using @docker/actions-toolkit's CSV semantics
+        # (`ignoreComma: true`, `relaxQuotes: true`, `relaxColumnCount: true`,
+        # auto-detected record delimiter), reject reserved keys, and emit each
+        # validated record as a quoted RFC-4180 CSV field so Docker receives the
+        # exact same records the validator checked (even under mixed line endings).
+        python3 - <<'PY'
+        import csv, io, os, pathlib, sys
+        raw = os.environ.get("BUILD_ARGS", "")
+        js_ws = " \t\n\r\v\f\xa0\ufeff\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+        def detect_record_delim(s):
+            i, n = 0, len(s)
+            quoting = False
+            at_field_start = True
+            while i < n:
+                ch = s[i]
+                if quoting:
+                    if ch == '"':
+                        if i + 1 < n and s[i + 1] == '"':
+                            i += 2
+                            continue
+                        quoting = False
+                    i += 1
+                    continue
+                if at_field_start and ch == '"':
+                    quoting = True
+                    at_field_start = False
+                    i += 1
+                    continue
+                if ch == ",":
+                    at_field_start = True
+                    i += 1
+                    continue
+                if ch == "\r":
+                    return "\r\n" if i + 1 < n and s[i + 1] == "\n" else "\r"
+                if ch == "\n":
+                    return "\n"
+                at_field_start = False
+                i += 1
+            return "\n"
+
+        def parse_docker_csv(s, delim):
+            rows = []
+            if not s:
+                return rows
+            i, n, dlen = 0, len(s), len(delim)
+            row = []
+
+            def is_delim(pos):
+                return s[pos:pos + dlen] == delim
+
+            while i <= n:
+                if i < n and s[i] == '"':
+                    i += 1
+                    buf = []
+                    closed = False
+                    while i < n:
+                        if s[i] == '"':
+                            if i + 1 < n and s[i + 1] == '"':
+                                buf.append('"')
+                                i += 2
+                            elif i + 1 == n or s[i + 1] == "," or is_delim(i + 1):
+                                i += 1
+                                closed = True
+                                break
+                            else:
+                                # relaxQuotes (csv-parse): restore opening quote, exit quoting
+                                # without rewinding, and scan unquoted to `,`, delim, or EOF.
+                                buf.insert(0, '"')
+                                buf.append('"')
+                                i += 1
+                                tail_start = i
+                                while i < n and s[i] != "," and not is_delim(i):
+                                    i += 1
+                                buf.append(s[tail_start:i])
+                                closed = True
+                                break
+                        else:
+                            buf.append(s[i])
+                            i += 1
+                    if not closed:
+                        sys.exit("::error::Invalid CSV in 'build_args': unterminated quoted field")
+                    row.append("".join(buf))
+                else:
+                    start = i
+                    while i < n and s[i] != "," and not is_delim(i):
+                        i += 1
+                    row.append(s[start:i])
+                if i == n:
+                    rows.append(row)
+                    break
+                if s[i] == ",":
+                    i += 1
+                else:
+                    rows.append(row)
+                    row = []
+                    i += dlen
+            return rows
+
+        reserved = {"PGO", "GIT_SHA", "GIT_BRANCH", "VERSION"}
+        trimmed_raw = raw.strip(js_ws)
+        delim = detect_record_delim(trimmed_raw)
+        rows = parse_docker_csv(trimmed_raw, delim)
+        encoded_records = []
+        for row in rows:
+            rec = ",".join(row)
+            trimmed = rec.strip(js_ws)
+            if not trimmed:
+                continue
+            key = trimmed.split("=", 1)[0].strip(js_ws)
+            if key in reserved:
+                sys.exit(f"::error::'{key}' is managed by build-docker and must not be passed in 'build_args'")
+            buf = io.StringIO()
+            csv.writer(buf, lineterminator="", quoting=csv.QUOTE_ALL).writerow([rec])
+            encoded_records.append(buf.getvalue())
+        normalized_args = "\n".join(encoded_records)
+        out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+        with out_path.open("a", encoding="utf-8") as fh:
+            if normalized_args:
+                eof = "ETHREX_BUILD_ARGS_EOF"
+                while eof in normalized_args:
+                    eof += "_X"
+                fh.write(f"trimmed_build_args<<{eof}\n")
+                fh.write(normalized_args + "\n")
+                fh.write(f"{eof}\n")
+            else:
+                fh.write("trimmed_build_args=\n")
+        PY
+
+        case "$PGO" in
+          0)
+            CACHE_VARIANT="$VARIANT"
+            ;;
+          1)
+            CACHE_VARIANT="${VARIANT}-pgo"
+            ;;
+          *)
+            echo "::error::Invalid pgo input '$PGO' (expected '0' or '1')"
+            exit 1
+            ;;
+        esac
+        echo "cache_variant=$CACHE_VARIANT" >> $GITHUB_OUTPUT
+        echo "Cache scope: $CACHE_SCOPE, variant: $VARIANT, cache_variant: $CACHE_VARIANT, pgo: $PGO, platform: $PLATFORM_SAFE"
 
     - id: imgmeta
       shell: bash
@@ -94,7 +247,15 @@ runs:
         SHA: ${{ github.sha }}
       # Derives the channel + version (see image-meta.sh for the why);
       # unit-tested across ref types in .github/workflows/pr_lint_gha.yaml.
-      run: bash "$GITHUB_ACTION_PATH/image-meta.sh"
+      run: |
+        set -euo pipefail
+        bash "$GITHUB_ACTION_PATH/image-meta.sh"
+        channel="$(sed -n 's/^channel=//p' "$GITHUB_OUTPUT" | tail -n 1)"
+        # CSV-encode the full `GIT_BRANCH=...` arg as one RFC-4180 field so
+        # branch names containing commas or quotes survive docker/build-push-action's
+        # CSV parser verbatim.
+        git_branch_arg="$(python3 -c 'import csv, io, sys; buf = io.StringIO(); csv.writer(buf, lineterminator="", quoting=csv.QUOTE_ALL).writerow([f"GIT_BRANCH={sys.argv[1]}"]); print(buf.getvalue(), end="")' "$channel")"
+        echo "git_branch_arg=$git_branch_arg" >> "$GITHUB_OUTPUT"
 
     - name: Login to DockerHub (for rate limiting)
       if: inputs.dockerhub_username != '' && inputs.dockerhub_password != ''
@@ -124,14 +285,16 @@ runs:
         tags: ${{ inputs.tags }}
         outputs: ${{ inputs.push == 'false' && format('type=docker,dest={0}', steps.vars.outputs.artifact_path) || '' }}
         cache-from: |
-          type=registry,ref=${{ inputs.registry }}/${{ github.repository }}:cache-${{ steps.cache-config.outputs.cache_scope }}-${{ inputs.variant }}-${{ steps.cache-config.outputs.platform_safe }}
-          type=registry,ref=${{ inputs.registry }}/${{ github.repository }}:cache-main-${{ inputs.variant }}-${{ steps.cache-config.outputs.platform_safe }}
-        cache-to: ${{ inputs.cache_write == 'true' && format('type=registry,ref={0}/{1}:cache-{2}-{3}-{4},mode=max', inputs.registry, github.repository, steps.cache-config.outputs.cache_scope, inputs.variant, steps.cache-config.outputs.platform_safe) || format('type=gha,mode=max,scope={0}-{1}-{2}', steps.cache-config.outputs.cache_scope, inputs.variant, steps.cache-config.outputs.platform_safe) }}
+          type=registry,ref=${{ inputs.registry }}/${{ github.repository }}:cache-${{ steps.cache-config.outputs.cache_scope }}-${{ steps.cache-config.outputs.cache_variant }}-${{ steps.cache-config.outputs.platform_safe }}
+          type=registry,ref=${{ inputs.registry }}/${{ github.repository }}:cache-main-${{ steps.cache-config.outputs.cache_variant }}-${{ steps.cache-config.outputs.platform_safe }}
+          ${{ inputs.cache_write == 'false' && format('type=gha,scope={0}-{1}-{2}', steps.cache-config.outputs.cache_scope, steps.cache-config.outputs.cache_variant, steps.cache-config.outputs.platform_safe) || '' }}
+        cache-to: ${{ inputs.cache_write == 'true' && format('type=registry,ref={0}/{1}:cache-{2}-{3}-{4},mode=max', inputs.registry, github.repository, steps.cache-config.outputs.cache_scope, steps.cache-config.outputs.cache_variant, steps.cache-config.outputs.platform_safe) || format('type=gha,mode=max,scope={0}-{1}-{2}', steps.cache-config.outputs.cache_scope, steps.cache-config.outputs.cache_variant, steps.cache-config.outputs.platform_safe) }}
         build-args: |
-          ${{ inputs.build_args }}
+          PGO=${{ inputs.pgo }}
           GIT_SHA=${{ github.sha }}
-          GIT_BRANCH=${{ steps.imgmeta.outputs.channel }}
+          ${{ steps.imgmeta.outputs.git_branch_arg }}
           VERSION=${{ steps.imgmeta.outputs.version }}
+          ${{ steps.cache-config.outputs.trimmed_build_args }}
         platforms: ${{ inputs.platforms }}
 
     # Since we're exporting the image as a tar, we need to load it manually as well

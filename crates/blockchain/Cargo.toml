@@ -28,8 +28,13 @@ bytes.workspace = true
 rustc-hash.workspace = true
 crossbeam.workspace = true
 rayon.workspace = true
+arc-swap.workspace = true
+hashbrown = { version = "0.16.1", default-features = false }
 tokio = { workspace = true, features = ["time", "rt", "sync", "macros"] }
 tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

@@ -21,6 +21,7 @@ spawned-concurrency.workspace = true
 
 # ethrex
 ethrex-common.workspace = true
+ethrex-crypto = { workspace = true, default-features = true }
 libssz.workspace = true
 ethrex-vm.workspace = true
 ethrex-rlp.workspace = true

@@ -195,6 +195,177 @@ pub enum NodeRef {
 }
 
 impl NodeRef {
+    #[inline]
+    fn single_node_in_memory_bytes(node: &Node) -> Option<usize> {
+        const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
+        #[inline]
+        fn alloc_bound(bytes: usize) -> usize {
+            if bytes == 0 {
+                0
+            } else {
+                let overhead = if bytes >= 64 * 1024 { 4096 } else { 32 };
+                bytes
+                    .max(16)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(overhead)
+            }
+        }
+        let arc_node_bytes =
+            alloc_bound(ARC_HEADER_BYTES.saturating_add(core::mem::size_of::<Node>()));
+        match node {
+            Node::Branch(branch) => {
+                let box_branch_bytes = alloc_bound(core::mem::size_of::<BranchNode>());
+                arc_node_bytes
+                    .checked_add(box_branch_bytes)?
+                    .checked_add(alloc_bound(branch.value.capacity()))
+            }
+            Node::Extension(ext) => arc_node_bytes.checked_add(ext.prefix.heap_bytes()),
+            Node::Leaf(leaf) => arc_node_bytes
+                .checked_add(leaf.partial.heap_bytes())?
+                .checked_add(alloc_bound(leaf.value.capacity())),
+        }
+    }
+
+    /// O(1) lower bound on [`Self::estimated_in_memory_bytes_bounded`]: returns the heap bytes
+    /// retained by the root node itself (excluding descendants), or `Some(0)` for `NodeRef::Hash`.
+    /// Returns `None` on arithmetic overflow.
+    #[inline]
+    pub fn root_self_in_memory_bytes(&self) -> Option<usize> {
+        let NodeRef::Node(root, _) = self else {
+            return Some(0);
+        };
+        Self::single_node_in_memory_bytes(root.as_ref())
+    }
+
+    /// Estimates the heap bytes retained by in-memory [`NodeRef::Node`] subtrees reachable from
+    /// `self`, stopping early and returning `None` as soon as the running total exceeds `budget`.
+    ///
+    /// Never performs database reads (`NodeRef::Hash` contributes 0 bytes) and uses an explicit
+    /// iterative stack (inline for shallow tries, spilling to a `Vec` for deep ones) so deep
+    /// tries cannot overflow the call stack while small tries avoid heap allocation.
+    pub fn estimated_in_memory_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        self.estimated_in_memory_bytes_bounded_nodes(budget, usize::MAX)
+    }
+
+    /// Like [`Self::estimated_in_memory_bytes_bounded`], but also stops early and returns `None`
+    /// if the traversal visits more than `max_nodes` in-memory nodes so bounded-quantum workers
+    /// never spend unbounded time sizing an unusually large subtree.
+    pub fn estimated_in_memory_bytes_bounded_nodes(
+        &self,
+        budget: usize,
+        max_nodes: usize,
+    ) -> Option<usize> {
+        let NodeRef::Node(root, _) = self else {
+            return Some(0);
+        };
+        if max_nodes == 0 {
+            return None;
+        }
+        let mut visited = 1usize;
+        let mut total = Self::single_node_in_memory_bytes(root.as_ref())?;
+        if total > budget {
+            return None;
+        }
+        if matches!(root.as_ref(), Node::Leaf(_)) {
+            return Some(total);
+        }
+        if let Node::Extension(ext) = root.as_ref()
+            && !matches!(ext.child, NodeRef::Node(_, _))
+        {
+            return Some(total);
+        }
+
+        let mut inline_stack: [Option<&Node>; 64] = [None; 64];
+        let mut inline_len = 0usize;
+        let mut spill_stack: Vec<&Node> = Vec::new();
+        #[inline]
+        fn push<'a>(
+            child: &'a Node,
+            inline_stack: &mut [Option<&'a Node>; 64],
+            inline_len: &mut usize,
+            spill_stack: &mut Vec<&'a Node>,
+        ) {
+            if let Some(slot) = inline_stack.get_mut(*inline_len) {
+                *slot = Some(child);
+                *inline_len += 1;
+            } else {
+                spill_stack.push(child);
+            }
+        }
+
+        match root.as_ref() {
+            Node::Branch(branch) => {
+                for child in &branch.choices {
+                    if let NodeRef::Node(child_node, _) = child {
+                        push(
+                            child_node.as_ref(),
+                            &mut inline_stack,
+                            &mut inline_len,
+                            &mut spill_stack,
+                        );
+                    }
+                }
+            }
+            Node::Extension(ext) => {
+                if let NodeRef::Node(child_node, _) = &ext.child {
+                    push(
+                        child_node.as_ref(),
+                        &mut inline_stack,
+                        &mut inline_len,
+                        &mut spill_stack,
+                    );
+                }
+            }
+            Node::Leaf(_) => {}
+        }
+
+        while let Some(node) = spill_stack.pop().or_else(|| {
+            if inline_len > 0 {
+                inline_len -= 1;
+                inline_stack.get_mut(inline_len).and_then(Option::take)
+            } else {
+                None
+            }
+        }) {
+            visited = visited.checked_add(1)?;
+            if visited > max_nodes {
+                return None;
+            }
+            let node_bytes = Self::single_node_in_memory_bytes(node)?;
+            total = total.checked_add(node_bytes)?;
+            if total > budget {
+                return None;
+            }
+            match node {
+                Node::Branch(branch) => {
+                    for child in &branch.choices {
+                        if let NodeRef::Node(child_node, _) = child {
+                            push(
+                                child_node.as_ref(),
+                                &mut inline_stack,
+                                &mut inline_len,
+                                &mut spill_stack,
+                            );
+                        }
+                    }
+                }
+                Node::Extension(ext) => {
+                    if let NodeRef::Node(child_node, _) = &ext.child {
+                        push(
+                            child_node.as_ref(),
+                            &mut inline_stack,
+                            &mut inline_len,
+                            &mut spill_stack,
+                        );
+                    }
+                }
+                Node::Leaf(_) => {}
+            }
+        }
+        Some(total)
+    }
+
     /// Gets a shared reference to the inner node.
     /// Requires that the trie is in a consistent state, ie that all leaves being pointed are in the database.
     /// Outside of snapsync this should always be the case.
@@ -498,6 +669,176 @@ impl NodeRef {
             collected.push((depth, node_path, node, hash_lock));
         }
 
+        Self::commit_collected_nodes_simd(collected, max_depth, &depth_counts, acc, crypto);
+        root_hash.get().copied().unwrap_or_default()
+    }
+
+    /// Ensures uniqueness (`Arc::make_mut`) only along the bounded post-order dirty frontier
+    /// of up to `remaining` dirty nodes. Returns `true` iff this entire subtree was covered
+    /// within the remaining budget.
+    fn ensure_unique_dirty_budgeted(&mut self, remaining: &mut usize) -> bool {
+        let NodeRef::Node(arc, hash) = self else {
+            return true;
+        };
+        if hash.get().is_some() {
+            return true;
+        }
+        if *remaining == 0 {
+            return false;
+        }
+        if matches!(arc.as_ref(), Node::Leaf(_)) {
+            *remaining -= 1;
+            return true;
+        }
+        let node = Arc::make_mut(arc);
+        let mut all_children_done = true;
+        match node {
+            Node::Branch(branch) => {
+                for child in &mut branch.choices {
+                    if matches!(child, NodeRef::Node(_, ch) if ch.get().is_none())
+                        && (*remaining == 0 || !child.ensure_unique_dirty_budgeted(remaining))
+                    {
+                        all_children_done = false;
+                        break;
+                    }
+                }
+            }
+            Node::Extension(ext) => {
+                if matches!(&ext.child, NodeRef::Node(_, ch) if ch.get().is_none()) {
+                    all_children_done = ext.child.ensure_unique_dirty_budgeted(remaining);
+                }
+            }
+            Node::Leaf(_) => {}
+        }
+        if all_children_done && *remaining > 0 {
+            *remaining -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Collects up to `remaining` dirty nodes in post-order such that every collected node's
+    /// children are either already hashed or also in `out` at a strictly greater depth.
+    fn collect_dirty_budgeted<'a>(
+        &'a self,
+        depth: usize,
+        node_path: Nibbles,
+        remaining: &mut usize,
+        out: &mut Vec<(usize, Nibbles, &'a Node, &'a OnceLock<NodeHash>)>,
+    ) -> bool {
+        let NodeRef::Node(arc, hash) = self else {
+            return true;
+        };
+        if hash.get().is_some() {
+            return true;
+        }
+        if *remaining == 0 {
+            return false;
+        }
+        let mut all_children_done = true;
+        match arc.as_ref() {
+            Node::Branch(branch) => {
+                for (choice, child) in branch.choices.iter().enumerate() {
+                    if matches!(child, NodeRef::Node(_, ch) if ch.get().is_none())
+                        && (*remaining == 0
+                            || !child.collect_dirty_budgeted(
+                                depth + 1,
+                                node_path.append_new(choice as u8),
+                                remaining,
+                                out,
+                            ))
+                    {
+                        all_children_done = false;
+                        break;
+                    }
+                }
+            }
+            Node::Extension(ext) => {
+                if matches!(&ext.child, NodeRef::Node(_, ch) if ch.get().is_none()) {
+                    all_children_done = ext.child.collect_dirty_budgeted(
+                        depth + 1,
+                        node_path.concat(&ext.prefix),
+                        remaining,
+                        out,
+                    );
+                }
+            }
+            Node::Leaf(_) => {}
+        }
+        if all_children_done && *remaining > 0 {
+            *remaining -= 1;
+            out.push((depth, node_path, arc.as_ref(), hash));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` iff this `NodeRef` holds an in-memory `Node` whose hash has not yet been
+    /// committed/memoized.
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        matches!(self, NodeRef::Node(_, h) if h.get().is_none())
+    }
+
+    /// Incrementally commits at most `max_nodes` dirty nodes in this subtrie bottom-up
+    /// using 8-way SIMD Keccak batching, returning `true` once the entire subtrie is committed.
+    ///
+    /// When `max_nodes == 0`, commits zero nodes and returns `!self.is_dirty()`.
+    /// Already-committed subtrees have their `OnceLock<NodeHash>` populated and are skipped in
+    /// O(1) on subsequent calls, so each call touches at most `max_nodes + depth` dirty nodes and
+    /// produces the exact same hashes and emitted `(Nibbles, Vec<u8>)` set as `commit_sequential`.
+    pub fn commit_sequential_budgeted(
+        &mut self,
+        root_path: Nibbles,
+        acc: &mut Vec<(Nibbles, Vec<u8>)>,
+        max_nodes: usize,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> bool {
+        if max_nodes == 0 {
+            return !self.is_dirty();
+        }
+        let budget = max_nodes;
+        let mut unique_rem = budget;
+        let _ = self.ensure_unique_dirty_budgeted(&mut unique_rem);
+
+        let NodeRef::Node(_, root_hash) = self else {
+            return true;
+        };
+        if root_hash.get().is_some() {
+            return true;
+        }
+
+        let mut collected: Vec<(usize, Nibbles, &Node, &OnceLock<NodeHash>)> =
+            Vec::with_capacity(budget.min(64));
+        let mut collect_rem = budget;
+        let done = self.collect_dirty_budgeted(0, root_path, &mut collect_rem, &mut collected);
+
+        let mut max_depth = 0usize;
+        let mut depth_counts = [0usize; 66];
+        for &(depth, _, _, _) in &collected {
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            if depth < depth_counts.len() {
+                depth_counts[depth] += 1;
+            }
+        }
+        Self::commit_collected_nodes_simd(collected, max_depth, &depth_counts, acc, crypto);
+        done
+    }
+
+    fn commit_collected_nodes_simd(
+        mut collected: Vec<(usize, Nibbles, &Node, &OnceLock<NodeHash>)>,
+        max_depth: usize,
+        depth_counts: &[usize; 66],
+        acc: &mut Vec<(Nibbles, Vec<u8>)>,
+        crypto: &(impl Crypto + ?Sized),
+    ) {
+        if collected.is_empty() {
+            return;
+        }
         if collected.len() <= 2 || max_depth >= depth_counts.len() {
             collected.sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
             for (_, node_path, node, hash_lock) in collected {
@@ -509,7 +850,7 @@ impl NodeRef {
                 }
                 acc.push((node_path, buf));
             }
-            return root_hash.get().copied().unwrap_or_default();
+            return;
         }
 
         let mut offsets = [0usize; 67];
@@ -586,8 +927,6 @@ impl NodeRef {
                 }
             }
         }
-
-        root_hash.get().copied().unwrap_or_default()
     }
 
     /// Commits a batch of independent dirty subtrees sequentially on one thread,
@@ -660,6 +999,83 @@ impl NodeRef {
             }
         }
 
+        Self::commit_many_collected_simd(collected, max_depth, &depth_counts, accs, crypto);
+    }
+
+    /// Incrementally commits at most `max_nodes` dirty nodes across a batch of independent
+    /// subtrees, pooling dirty nodes at equal depths across the batch for 4/8-way SIMD Keccak
+    /// batching and returning the exact number of dirty nodes committed (`<= max_nodes`).
+    ///
+    /// When `max_nodes == 0`, commits zero nodes and returns `0`.
+    /// Already-committed subtrees (`!root.is_dirty()`) are skipped in O(1), so callers can call
+    /// this repeatedly across worker claims until every root in the batch has `!root.is_dirty()`,
+    /// producing the exact same hashes and emitted `(Nibbles, Vec<u8>)` sets as
+    /// [`Self::commit_many_sequential`].
+    pub fn commit_many_sequential_budgeted(
+        roots: &mut [(Nibbles, &mut NodeRef)],
+        accs: &mut [Vec<(Nibbles, Vec<u8>)>],
+        max_nodes: usize,
+        crypto: &(impl Crypto + ?Sized),
+    ) -> usize {
+        assert_eq!(
+            roots.len(),
+            accs.len(),
+            "roots and accumulators must have equal length"
+        );
+        if roots.is_empty() || max_nodes == 0 {
+            return 0;
+        }
+        let budget = max_nodes;
+        let mut unique_rem = budget;
+        for (_, root_ref) in roots.iter_mut() {
+            if unique_rem == 0 {
+                break;
+            }
+            if root_ref.is_dirty() {
+                let _ = root_ref.ensure_unique_dirty_budgeted(&mut unique_rem);
+            }
+        }
+
+        let mut collected: Vec<(usize, usize, Nibbles, &Node, &OnceLock<NodeHash>)> =
+            Vec::with_capacity(budget.min(64));
+        let mut scratch: Vec<(usize, Nibbles, &Node, &OnceLock<NodeHash>)> =
+            Vec::with_capacity(budget.min(64));
+        let mut collect_rem = budget;
+        let mut depth_counts = [0usize; 67];
+        let mut max_depth = 0usize;
+
+        for (trie_idx, (path, root_ref)) in roots.iter().enumerate() {
+            if collect_rem == 0 {
+                break;
+            }
+            if !root_ref.is_dirty() {
+                continue;
+            }
+            scratch.clear();
+            let _ =
+                root_ref.collect_dirty_budgeted(0, path.clone(), &mut collect_rem, &mut scratch);
+            for (depth, node_path, node, hash_lock) in scratch.drain(..) {
+                if depth > max_depth {
+                    max_depth = depth;
+                }
+                if depth < depth_counts.len() {
+                    depth_counts[depth] += 1;
+                }
+                collected.push((trie_idx, depth, node_path, node, hash_lock));
+            }
+        }
+        let committed = collected.len();
+        Self::commit_many_collected_simd(collected, max_depth, &depth_counts, accs, crypto);
+        committed
+    }
+
+    fn commit_many_collected_simd(
+        mut collected: Vec<(usize, usize, Nibbles, &Node, &OnceLock<NodeHash>)>,
+        max_depth: usize,
+        depth_counts: &[usize; 67],
+        accs: &mut [Vec<(Nibbles, Vec<u8>)>],
+        crypto: &(impl Crypto + ?Sized),
+    ) {
         if collected.is_empty() {
             return;
         }
@@ -1505,6 +1921,102 @@ mod commit_many_tests {
             let exp_map: BTreeMap<Nibbles, Vec<u8>> = expected_accs[i].iter().cloned().collect();
             let act_map: BTreeMap<Nibbles, Vec<u8>> = actual_accs[i].iter().cloned().collect();
             assert_eq!(actual_accs[i].len(), expected_accs[i].len());
+            assert_eq!(act_map, exp_map);
+        }
+    }
+
+    #[test]
+    fn commit_budgeted_honors_zero_budget_and_matches_sequential() {
+        let mut single_ref = make_trie_node_ref(7, 24);
+        let mut single_budgeted = make_trie_node_ref(7, 24);
+        let root_path = Nibbles::from_hex(vec![7]);
+
+        // Zero budget on a dirty trie must commit nothing and return false.
+        let mut acc = Vec::new();
+        assert!(!single_budgeted.commit_sequential_budgeted(
+            root_path.clone(),
+            &mut acc,
+            0,
+            &NativeCrypto,
+        ));
+        assert!(acc.is_empty());
+        assert!(single_budgeted.is_dirty());
+
+        // Incremental budgeted commits with small budgets must match `commit_sequential`.
+        while !single_budgeted.commit_sequential_budgeted(
+            root_path.clone(),
+            &mut acc,
+            3,
+            &NativeCrypto,
+        ) {}
+        assert!(!single_budgeted.is_dirty());
+        // Zero budget on an already-clean trie returns true and emits nothing.
+        let len_before = acc.len();
+        assert!(single_budgeted.commit_sequential_budgeted(
+            root_path.clone(),
+            &mut acc,
+            0,
+            &NativeCrypto,
+        ));
+        assert_eq!(acc.len(), len_before);
+
+        let mut expected_acc = Vec::new();
+        let expected_hash =
+            single_ref.commit_sequential(root_path, &mut expected_acc, &NativeCrypto);
+        assert_eq!(single_budgeted.compute_hash(&NativeCrypto), expected_hash);
+        let exp_map: BTreeMap<Nibbles, Vec<u8>> = expected_acc.iter().cloned().collect();
+        let act_map: BTreeMap<Nibbles, Vec<u8>> = acc.iter().cloned().collect();
+        assert_eq!(acc.len(), expected_acc.len());
+        assert_eq!(act_map, exp_map);
+
+        // `commit_many_sequential_budgeted` with max_nodes == 0 commits zero nodes and returns 0.
+        let mut batch = [make_trie_node_ref(1, 10), make_trie_node_ref(2, 12)];
+        let mut batch_ref = [make_trie_node_ref(1, 10), make_trie_node_ref(2, 12)];
+        let paths = [Nibbles::from_hex(vec![1]), Nibbles::from_hex(vec![2])];
+        let mut batch_accs = vec![Vec::new(); 2];
+        {
+            let mut pairs: Vec<(Nibbles, &mut NodeRef)> =
+                paths.iter().cloned().zip(batch.iter_mut()).collect();
+            assert_eq!(
+                NodeRef::commit_many_sequential_budgeted(
+                    &mut pairs,
+                    &mut batch_accs,
+                    0,
+                    &NativeCrypto
+                ),
+                0
+            );
+        }
+        assert!(batch_accs.iter().all(Vec::is_empty));
+        assert!(batch.iter().all(NodeRef::is_dirty));
+
+        while batch.iter().any(NodeRef::is_dirty) {
+            let mut pairs: Vec<(Nibbles, &mut NodeRef)> =
+                paths.iter().cloned().zip(batch.iter_mut()).collect();
+            let committed = NodeRef::commit_many_sequential_budgeted(
+                &mut pairs,
+                &mut batch_accs,
+                5,
+                &NativeCrypto,
+            );
+            assert!(committed > 0 && committed <= 5);
+        }
+
+        let mut expected_batch_accs = vec![Vec::new(); 2];
+        {
+            let mut pairs: Vec<(Nibbles, &mut NodeRef)> =
+                paths.iter().cloned().zip(batch_ref.iter_mut()).collect();
+            NodeRef::commit_many_sequential(&mut pairs, &mut expected_batch_accs, &NativeCrypto);
+        }
+        for i in 0..2 {
+            assert_eq!(
+                batch[i].compute_hash(&NativeCrypto),
+                batch_ref[i].compute_hash(&NativeCrypto)
+            );
+            let exp_map: BTreeMap<Nibbles, Vec<u8>> =
+                expected_batch_accs[i].iter().cloned().collect();
+            let act_map: BTreeMap<Nibbles, Vec<u8>> = batch_accs[i].iter().cloned().collect();
+            assert_eq!(batch_accs[i].len(), expected_batch_accs[i].len());
             assert_eq!(act_map, exp_map);
         }
     }
