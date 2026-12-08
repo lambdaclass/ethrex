@@ -7,9 +7,10 @@
 //! decoded per-slot `CachingDatabase` is handed to `execute_block_pipeline`
 //! when the parent state and fork match (see `Blockchain::prewarmed`), the
 //! reads populate the persistent caches underneath (RocksDB block cache,
-//! code cache), and `warm_dirty_trie_nodes` prefetches the dirty accounts' and
-//! storage slots' trie paths via `Store::prefetch_trie_nodes_with_depth_ranges` so
-//! the merkleizer finds interior nodes warm. Strictly read-only:
+//! code cache), and `warm_dirty_trie_nodes_chunked` prepares authenticated,
+//! owned decoded trie nodes for the dirty accounts' and storage slots' trie
+//! paths via `Store::prepare_decoded_trie_handoff` so the merkleizer
+//! consumes decoded nodes directly. Strictly read-only:
 //! speculative execution results are discarded and never reach shared
 //! state, so a wrong prediction costs wasted I/O, never incorrect state.
 
@@ -590,13 +591,29 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // `PrewarmedCache`). Re-check cancellation and deadline INSIDE the handoff
     // mutex so setup racing with `engine_newPayload` cannot publish a dead
     // pinned RocksDB snapshot, and drop any displaced entry strictly off-lock.
+    if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+        debug!(
+            "Prewarm pass for child of block {} cancelled during setup; skipping publication",
+            req.parent_header.number
+        );
+        return;
+    }
     let prewarmed_txs = Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new());
+    let constrained_memory = ethrex_storage::detected_memory_limit_bytes()
+        .is_some_and(|limit| limit <= ethrex_storage::CONSTRAINED_MEMORY_MAX_BYTES);
+    // Reserve a bounded reclamation permit BEFORE publishing a trie handoff so neither
+    // prewarm slot replacement nor block import can ever drop a populated handoff inline
+    // when the reclamation worker is saturated.
+    let published_handoff =
+        crate::try_create_published_trie_handoff(parent.state_root, constrained_memory);
+    let prewarmed_trie_nodes = published_handoff.as_ref().map(|p| p.handoff());
     let (published, displaced) = if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
         if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
             (false, None)
         } else {
             let prev = slot.replace(PrewarmedEntry {
                 parent_hash: parent.hash(),
+                parent_state_root: parent.state_root,
                 fork: warmed_fork,
                 deadline_unix: req.deadline_unix,
                 cache: cache.clone(),
@@ -604,12 +621,16 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                 commit_generation,
                 #[cfg(feature = "rayon")]
                 prewarmed_txs: prewarmed_txs.clone(),
+                #[cfg(feature = "rayon")]
+                prewarmed_trie_nodes: published_handoff,
             });
             (true, prev)
         }
     } else {
         (false, None)
     };
+    // Dropping `displaced` outside the slot lock runs `PublishedTrieHandoff::drop`, which
+    // seals and submits any non-empty previous handoff via its pre-reserved permit.
     drop(displaced);
     if !published {
         debug!(
@@ -711,7 +732,12 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         // Retry previously failed trie-warm keys with finer chunk granularity, exponential
         // backoff, and a hard slot-wide cap so persistent read errors never replay healthy
         // prefixes or repeatedly consume the slot's speculative I/O budget.
-        if blockchain.storage.has_read_cache() && !sweep_should_stop() {
+        if let Some(ref prewarmed_trie_nodes) = prewarmed_trie_nodes
+            && blockchain.storage.has_read_cache()
+            && !sweep_should_stop()
+            && !prewarmed_trie_nodes.is_sealed()
+            && prewarmed_trie_nodes.has_budget()
+        {
             merkle_paths += sweep_state.try_flush_retry(
                 Instant::now(),
                 &should_stop,
@@ -719,6 +745,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                 |slots, accounts, slot_chunk, acct_chunk, walked_s, walked_a| {
                     let (nodes, ok) = warm_dirty_trie_nodes_chunked(
                         &blockchain.storage,
+                        parent.state_root,
+                        prewarmed_trie_nodes,
                         slots,
                         accounts,
                         slot_chunk,
@@ -881,7 +909,12 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         // Flush any newly collected or cooldown-buffered dirty trie keys in one throttled,
         // cancellable sweep once `min_sweep_interval` has elapsed and while outside the
         // pre-payload quiet window.
-        if blockchain.storage.has_read_cache() && !sweep_should_stop() {
+        if let Some(ref prewarmed_trie_nodes) = prewarmed_trie_nodes
+            && blockchain.storage.has_read_cache()
+            && !sweep_should_stop()
+            && !prewarmed_trie_nodes.is_sealed()
+            && prewarmed_trie_nodes.has_budget()
+        {
             merkle_paths += sweep_state.try_flush_pending(
                 Instant::now(),
                 &should_stop,
@@ -889,6 +922,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                 |slots, accounts, slot_chunk, acct_chunk, walked_s, walked_a| {
                     let (nodes, ok) = warm_dirty_trie_nodes_chunked(
                         &blockchain.storage,
+                        parent.state_root,
+                        prewarmed_trie_nodes,
                         slots,
                         accounts,
                         slot_chunk,
@@ -1405,14 +1440,6 @@ impl Default for PrewarmTrieSweepPolicy {
     }
 }
 
-/// Global state-trie and per-contract storage-trie depth bounds during inter-slot prewarming:
-/// idle-slot warming covers full `0..=8` storage depths (shallow contract roots + deep large-token
-/// branches) while skipping the globally hot top 3 levels of the global state trie (`3..=8`).
-#[cfg(feature = "rayon")]
-const PREWARM_ACCOUNT_TRIE_MIN_DEPTH: usize = 3;
-#[cfg(feature = "rayon")]
-const PREWARM_TRIE_MAX_DEPTH: usize = 8;
-
 #[cfg(feature = "rayon")]
 #[derive(Default)]
 struct PassDirtyTrieKeys {
@@ -1596,16 +1623,22 @@ fn filter_unwalked_dirty_trie_keys(
     )
 }
 
-/// Prefetches the backend trie-node CFs (`STORAGE_TRIE_NODES` depths `0..=8`, `ACCOUNT_TRIE_NODES`
-/// depths `3..=8`) for dynamically discovered dirty mempool writes in bounded, cancellable and
-/// deadline-bounded chunks via `Store::prefetch_trie_nodes_with_depth_ranges_checked`. Records
-/// keys into `walked_slots` / `walked_accounts` only after each chunk completes cleanly
-/// (`outcome.completed && !should_stop()`) so failed, panicked, expired, or cancelled chunks
-/// remain retryable and eligible for in-block fallback. Returns `(warmed_nodes, completed_ok)`.
+/// Prepares authenticated, owned decoded trie nodes for dynamically discovered dirty mempool
+/// writes in bounded, cancellable and deadline-bounded chunks via
+/// `Store::prepare_decoded_trie_handoff`.
+///
+/// Walks state-trie accounts before storage slots so one storage-heavy contract cannot exhaust
+/// the decoded handoff budget before state-trie nodes are prepared. Records only keys whose
+/// traversal reached a proven terminal state cleanly into `walked_accounts` / `walked_slots`.
+/// Capacity exhaustion and handoff sealing stop further work without flagging retriable backend
+/// errors (while leaving unwalked keys unmarked so `trie_warmed` is never falsely asserted).
+/// Returns `(admitted_nodes, retriable_ok)`.
 #[cfg(all(test, feature = "rayon"))]
 #[allow(clippy::too_many_arguments)]
 fn warm_dirty_trie_nodes(
     storage: &ethrex_storage::Store,
+    parent_state_root: H256,
+    handoff: &ethrex_storage::PrewarmedTrieHandoff,
     slots: &[(Address, H256)],
     accounts: &[Address],
     walked_slots: &mut SeededHashSet<(Address, H256)>,
@@ -1616,6 +1649,8 @@ fn warm_dirty_trie_nodes(
 ) -> (u64, bool) {
     warm_dirty_trie_nodes_chunked(
         storage,
+        parent_state_root,
+        handoff,
         slots,
         accounts,
         PREWARM_TRIE_CHUNK_SLOTS,
@@ -1632,10 +1667,12 @@ fn warm_dirty_trie_nodes(
 #[allow(clippy::too_many_arguments)]
 fn warm_dirty_trie_nodes_chunked(
     storage: &ethrex_storage::Store,
+    parent_state_root: H256,
+    handoff: &ethrex_storage::PrewarmedTrieHandoff,
     slots: &[(Address, H256)],
     accounts: &[Address],
-    slot_chunk_size: usize,
-    acct_chunk_size: usize,
+    _slot_chunk_size: usize,
+    _acct_chunk_size: usize,
     walked_slots: &mut SeededHashSet<(Address, H256)>,
     walked_accounts: &mut SeededHashSet<Address>,
     cancel_flag: &Arc<AtomicBool>,
@@ -1645,74 +1682,41 @@ fn warm_dirty_trie_nodes_chunked(
     if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
         return (0, false);
     }
+    if handoff.is_sealed() || !handoff.has_budget() {
+        return (0, true);
+    }
     if slots.is_empty() && accounts.is_empty() {
         return (0, true);
     }
-    let mut warmed_nodes: u64 = 0;
-    let mut all_ok = true;
-    for s_chunk in slots.chunks(slot_chunk_size.max(1)) {
-        if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
-            all_ok = false;
-            break;
-        }
-        match storage.prefetch_trie_nodes_with_depth_ranges_checked(
-            s_chunk,
-            &[],
-            0..=PREWARM_TRIE_MAX_DEPTH,
-            PREWARM_ACCOUNT_TRIE_MIN_DEPTH..=PREWARM_TRIE_MAX_DEPTH,
-            Some(cancel_flag),
-            deadline,
-        ) {
-            Ok(outcome) => {
-                warmed_nodes = warmed_nodes.saturating_add(outcome.hits as u64);
-                if outcome.completed && !should_stop() {
-                    for &slot in s_chunk {
-                        walked_slots.insert(slot);
-                    }
-                } else {
-                    all_ok = false;
-                    if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
-                        break;
-                    }
+    // Run one unified authenticated state-then-storage BFS over one short-lived non-blocking
+    // snapshot bind so upper trie levels are visited once and disk misses batch across all
+    // pending accounts and contracts while honoring cancel/seal/deadline on every BFS level
+    // and speculative read shard.
+    match storage.prepare_decoded_trie_handoff(
+        parent_state_root,
+        handoff,
+        slots,
+        accounts,
+        Some(cancel_flag),
+        deadline,
+    ) {
+        Ok(outcome) => {
+            let admitted_nodes = outcome.admitted_nodes as u64;
+            if !should_stop() {
+                for acct in outcome.walked_accounts {
+                    walked_accounts.insert(acct);
+                }
+                for slot in outcome.walked_slots {
+                    walked_slots.insert(slot);
                 }
             }
-            Err(_) => {
-                all_ok = false;
+            if outcome.budget_exhausted || outcome.sealed {
+                return (admitted_nodes, !should_stop());
             }
+            (admitted_nodes, outcome.completed && !should_stop())
         }
+        Err(_) => (0, false),
     }
-    for a_chunk in accounts.chunks(acct_chunk_size.max(1)) {
-        if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
-            all_ok = false;
-            break;
-        }
-        match storage.prefetch_trie_nodes_with_depth_ranges_checked(
-            &[],
-            a_chunk,
-            0..=PREWARM_TRIE_MAX_DEPTH,
-            PREWARM_ACCOUNT_TRIE_MIN_DEPTH..=PREWARM_TRIE_MAX_DEPTH,
-            Some(cancel_flag),
-            deadline,
-        ) {
-            Ok(outcome) => {
-                warmed_nodes = warmed_nodes.saturating_add(outcome.hits as u64);
-                if outcome.completed && !should_stop() {
-                    for &acct in a_chunk {
-                        walked_accounts.insert(acct);
-                    }
-                } else {
-                    all_ok = false;
-                    if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
-                        break;
-                    }
-                }
-            }
-            Err(_) => {
-                all_ok = false;
-            }
-        }
-    }
-    (warmed_nodes, all_ok && !should_stop())
 }
 
 #[cfg(test)]
@@ -2010,8 +2014,10 @@ mod tests {
     #[cfg(feature = "rayon")]
     #[test]
     fn warm_dirty_trie_nodes_warms_storage_and_honors_cancel() {
-        use ethrex_storage::{EngineType, Store};
+        use ethrex_common::constants::EMPTY_TRIE_HASH;
+        use ethrex_storage::{EngineType, PrewarmedTrieHandoff, Store};
         let store = Store::new("", EngineType::InMemory).unwrap();
+        let handoff = PrewarmedTrieHandoff::for_host(*EMPTY_TRIE_HASH, false);
         let cancel = PrewarmCancel::new();
         let cancel_flag = cancel.cancel_flag();
         let mut walked_slots = SeededHashSet::default();
@@ -2023,6 +2029,8 @@ mod tests {
         // and records keys as walked only after completion.
         let (warmed, ok) = warm_dirty_trie_nodes(
             &store,
+            *EMPTY_TRIE_HASH,
+            &handoff,
             &[(c, s)],
             &[c],
             &mut walked_slots,
@@ -2042,6 +2050,8 @@ mod tests {
         assert!(cancel.is_cancelled());
         let (cancelled, cancelled_ok) = warm_dirty_trie_nodes(
             &store,
+            *EMPTY_TRIE_HASH,
+            &handoff,
             &[(c, s2)],
             &[],
             &mut walked_slots,
@@ -2059,6 +2069,8 @@ mod tests {
         let active_flag = active_cancel.cancel_flag();
         let (expired_hits, expired_ok) = warm_dirty_trie_nodes(
             &store,
+            *EMPTY_TRIE_HASH,
+            &handoff,
             &[(c, s2)],
             &[],
             &mut walked_slots,
@@ -2678,12 +2690,14 @@ mod tests {
         });
         let make_entry = |parent_hash: H256, fork: Fork, deadline_unix: u64| PrewarmedEntry {
             parent_hash,
+            parent_state_root: H256::zero(),
             fork,
             deadline_unix,
             cache: Arc::new(CachingDatabase::new(Arc::clone(&db), false)),
             flat_view: None,
             commit_generation: 0,
             prewarmed_txs: Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new()),
+            prewarmed_trie_nodes: None,
         };
 
         let slot = PrewarmedCache::default();

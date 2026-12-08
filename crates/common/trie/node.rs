@@ -429,12 +429,13 @@ impl NodeRef {
                     unreachable!()
                 }
             }
-            NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
+            NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                let expected = *expected;
                 let path = path_fn();
-                let Some(node) = db.get_decoded(path.as_ref())? else {
+                let Some(node) = db.get_decoded_expected(path.as_ref(), expected)? else {
                     return Ok(None);
                 };
-                *self = NodeRef::Node(Arc::new(node), OnceLock::from(*hash));
+                *self = NodeRef::Node(Arc::new(node), OnceLock::from(NodeHash::Hashed(expected)));
                 if let NodeRef::Node(node, _) = self {
                     Ok(Some(Arc::make_mut(node)))
                 } else {
@@ -462,11 +463,12 @@ impl NodeRef {
                 *self = NodeRef::Node(Arc::new(node), OnceLock::from(*hash));
                 self.get_node_mut(db, path)
             }
-            NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
-                let Some(node) = db.get_decoded(path.as_ref())? else {
+            NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                let expected = *expected;
+                let Some(node) = db.get_decoded_expected(path.as_ref(), expected)? else {
                     return Ok(None);
                 };
-                *self = NodeRef::Node(Arc::new(node), OnceLock::from(*hash));
+                *self = NodeRef::Node(Arc::new(node), OnceLock::from(NodeHash::Hashed(expected)));
                 self.get_node_mut(db, path)
             }
         }
@@ -1458,6 +1460,16 @@ pub enum Node {
     Branch(Box<BranchNode>),
     Extension(ExtensionNode),
     Leaf(LeafNode),
+}
+
+impl Node {
+    /// Conservative upper-bound estimate of the heap bytes owned by this single decoded [`Node`]
+    /// (excluding unresolved child hashes and descendant subtrees), matching
+    /// [`NodeRef::estimated_in_memory_bytes_bounded`].
+    #[inline]
+    pub fn estimated_in_memory_bytes(&self) -> Option<usize> {
+        NodeRef::single_node_in_memory_bytes(self)
+    }
 }
 
 impl Default for Node {

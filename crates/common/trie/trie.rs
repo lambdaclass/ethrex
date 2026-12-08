@@ -596,6 +596,7 @@ impl Trie {
         // Defensive guard against a malformed/cyclic trie: legitimate paths
         // are at most 65 nibbles (64 nibbles + leaf terminator) deep.
         const MAX_LEVELS: usize = 68;
+        let wants_expected = self.db.wants_expected_hashes();
 
         for _ in 0..MAX_LEVELS {
             // Clone the root's Arc (cheap refcount bump) so the following
@@ -607,24 +608,52 @@ impl Trie {
                 _ => break,
             };
 
-            let mut to_fetch: Vec<Nibbles> = Vec::new();
-            collect_prefetch_targets(&root_node, &Nibbles::default(), paths, &mut to_fetch);
-            // Release the extra strong ref to the root before the mutable
-            // install pass, so `Arc::make_mut` below sees strong count 1 (the
-            // common single-owner case) and does not clone the resolved path.
-            drop(root_node);
-            if to_fetch.is_empty() {
-                break;
-            }
-
-            let fetched = self.db.multi_get_decoded(&to_fetch);
-            if fetched.len() != to_fetch.len() {
-                return Err(TrieError::DbError(anyhow::anyhow!(
-                    "TrieDB::multi_get_decoded returned {} results for {} keys",
-                    fetched.len(),
-                    to_fetch.len()
-                )));
-            }
+            let fetched = if wants_expected {
+                let mut to_fetch: Vec<(Nibbles, H256)> = Vec::new();
+                collect_prefetch_targets_expected(
+                    &root_node,
+                    &Nibbles::default(),
+                    paths,
+                    &mut to_fetch,
+                );
+                // Release the extra strong ref to the root before the mutable
+                // install pass, so `Arc::make_mut` below sees strong count 1 (the
+                // common single-owner case) and does not clone the resolved path.
+                drop(root_node);
+                if to_fetch.is_empty() {
+                    break;
+                }
+                let expected_len = to_fetch.len();
+                let fetched = self.db.multi_get_decoded_expected(&to_fetch);
+                if fetched.len() != expected_len {
+                    return Err(TrieError::DbError(anyhow::anyhow!(
+                        "TrieDB::multi_get_decoded_expected returned {} results for {} keys",
+                        fetched.len(),
+                        expected_len
+                    )));
+                }
+                fetched
+            } else {
+                let mut to_fetch: Vec<Nibbles> = Vec::new();
+                collect_prefetch_targets(&root_node, &Nibbles::default(), paths, &mut to_fetch);
+                // Release the extra strong ref to the root before the mutable
+                // install pass, so `Arc::make_mut` below sees strong count 1 (the
+                // common single-owner case) and does not clone the resolved path.
+                drop(root_node);
+                if to_fetch.is_empty() {
+                    break;
+                }
+                let expected_len = to_fetch.len();
+                let fetched = self.db.multi_get_decoded(&to_fetch);
+                if fetched.len() != expected_len {
+                    return Err(TrieError::DbError(anyhow::anyhow!(
+                        "TrieDB::multi_get_decoded returned {} results for {} keys",
+                        fetched.len(),
+                        expected_len
+                    )));
+                }
+                fetched
+            };
             let mut results = fetched.into_iter();
 
             let NodeRef::Node(root_arc, _) = &mut self.root else {
@@ -1484,6 +1513,64 @@ fn collect_prefetch_targets(
             }
         }
         // Terminal: leaves have no children to prefetch.
+        Node::Leaf(_) => {}
+    }
+}
+
+/// Like [`collect_prefetch_targets`], also recording each unresolved child's expected
+/// `NodeHash::Hashed` for [`TrieDB::multi_get_decoded_expected`].
+fn collect_prefetch_targets_expected(
+    node: &Node,
+    path: &Nibbles,
+    sorted_paths: &[Nibbles],
+    out: &mut Vec<(Nibbles, H256)>,
+) {
+    match node {
+        Node::Branch(branch) => {
+            let depth = path.len();
+            let mut idx = sorted_paths.partition_point(|n| n.as_ref().len() <= depth);
+            while idx < sorted_paths.len() {
+                let nibble = sorted_paths[idx].as_ref()[depth];
+                let mut end = idx + 1;
+                while end < sorted_paths.len() && sorted_paths[end].as_ref()[depth] == nibble {
+                    end += 1;
+                }
+                if nibble < 16 {
+                    let child_path = path.append_new(nibble);
+                    match &branch.choices[nibble as usize] {
+                        NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                            out.push((child_path, *expected));
+                        }
+                        NodeRef::Node(child, _) => {
+                            collect_prefetch_targets_expected(
+                                child,
+                                &child_path,
+                                &sorted_paths[idx..end],
+                                out,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                idx = end;
+            }
+        }
+        Node::Extension(ext) => {
+            let matched = matching_prefix_subslice(sorted_paths, path.len(), ext.prefix.as_ref());
+            if matched.is_empty() {
+                return;
+            }
+            let child_path = path.concat(&ext.prefix);
+            match &ext.child {
+                NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                    out.push((child_path, *expected));
+                }
+                NodeRef::Node(child, _) => {
+                    collect_prefetch_targets_expected(child, &child_path, matched, out);
+                }
+                _ => {}
+            }
+        }
         Node::Leaf(_) => {}
     }
 }

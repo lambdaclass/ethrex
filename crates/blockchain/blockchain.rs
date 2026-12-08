@@ -1122,6 +1122,269 @@ fn defer_drop_trie(trie: Trie) {
     DROP_QUEUE.defer_trie(trie);
 }
 
+/// Maximum number of sealed [`PrewarmedTrieHandoff`] containers allowed in flight (reserved,
+/// queued, or actively dropping) on [`HANDOFF_DROP_QUEUE`]. Dedicated from [`DROP_QUEUE`] so a
+/// large handoff never crowds out VM/block cache deferred drops and accepted handoffs always have
+/// a pre-reserved reclamation slot.
+#[cfg(feature = "rayon")]
+const MAX_PENDING_HANDOFF_DROPS: usize = 3;
+
+#[cfg(any(feature = "rayon", test))]
+enum HandoffDropItem {
+    #[cfg(feature = "rayon")]
+    Handoff(Arc<ethrex_storage::PrewarmedTrieHandoff>),
+    #[cfg(test)]
+    Test(Box<dyn Send>),
+}
+
+#[cfg(any(feature = "rayon", test))]
+struct HandoffDropState {
+    queue: std::collections::VecDeque<HandoffDropItem>,
+    cap: usize,
+    reserved: usize,
+    in_flight: usize,
+    closed: bool,
+    shutdown: bool,
+}
+
+#[cfg(any(feature = "rayon", test))]
+struct HandoffDropInner {
+    state: std::sync::Mutex<HandoffDropState>,
+    condvar: std::sync::Condvar,
+}
+
+#[cfg(any(feature = "rayon", test))]
+struct HandoffDropQueue {
+    inner: Arc<HandoffDropInner>,
+}
+
+#[cfg(any(feature = "rayon", test))]
+impl Drop for HandoffDropQueue {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.shutdown = true;
+        self.inner.condvar.notify_all();
+    }
+}
+
+#[cfg(any(feature = "rayon", test))]
+struct HandoffDropPermit {
+    inner: Arc<HandoffDropInner>,
+    armed: bool,
+}
+
+#[cfg(any(feature = "rayon", test))]
+impl HandoffDropPermit {
+    /// Enqueues `handoff` into the pre-reserved slot without blocking and without dropping inline
+    /// on the calling thread.
+    #[cfg(feature = "rayon")]
+    fn submit(mut self, handoff: Arc<ethrex_storage::PrewarmedTrieHandoff>) {
+        self.submit_item(HandoffDropItem::Handoff(handoff));
+    }
+
+    fn submit_item(&mut self, item: HandoffDropItem) {
+        self.armed = false;
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.reserved = state.reserved.saturating_sub(1);
+        if state.closed {
+            drop(state);
+            drop(item);
+            return;
+        }
+        state.queue.push_back(item);
+        drop(state);
+        self.inner.condvar.notify_one();
+    }
+}
+
+#[cfg(any(feature = "rayon", test))]
+impl Drop for HandoffDropPermit {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.reserved = state.reserved.saturating_sub(1);
+        }
+    }
+}
+
+/// Owned handle to a published [`PrewarmedTrieHandoff`] paired with its pre-reserved
+/// [`HandoffDropPermit`].
+///
+/// Because a `PublishedTrieHandoff` can only be constructed after reserving a bounded
+/// reclamation slot on [`HANDOFF_DROP_QUEUE`], EVERY disposal path — mismatched parent/fork,
+/// witness collection, synthesized BAL, slot overwrite, normal merkle completion, early error,
+/// or stack unwind — seals the handoff and enqueues it onto the background drop thread without
+/// ever blocking or running its destructor inline on the payload thread.
+#[cfg(feature = "rayon")]
+pub(crate) struct PublishedTrieHandoff {
+    handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
+    permit: Option<HandoffDropPermit>,
+}
+
+#[cfg(feature = "rayon")]
+impl PublishedTrieHandoff {
+    #[inline]
+    pub(crate) fn handoff(&self) -> Arc<ethrex_storage::PrewarmedTrieHandoff> {
+        Arc::clone(
+            self.handoff
+                .as_ref()
+                .expect("PublishedTrieHandoff live before Drop"),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn seal(&self) {
+        if let Some(h) = &self.handoff {
+            h.seal();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.handoff.as_ref().is_none_or(|h| h.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn parent_state_root(&self) -> Option<H256> {
+        self.handoff.as_ref().map(|h| h.parent_state_root())
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for PublishedTrieHandoff {
+    fn drop(&mut self) {
+        if let Some(h) = self.handoff.take() {
+            h.seal();
+            if h.is_empty() {
+                // Empty shell has zero heap maps; drop it cheaply and release the permit right
+                // away so the reclamation slot returns to the pool immediately.
+                drop(h);
+                drop(self.permit.take());
+            } else if let Some(permit) = self.permit.take() {
+                permit.submit(h);
+            }
+        }
+    }
+}
+
+#[cfg(any(feature = "rayon", test))]
+fn handoff_drop_worker_loop(inner: Arc<HandoffDropInner>) {
+    loop {
+        let item = {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(item) = state.queue.pop_front() {
+                    state.in_flight += 1;
+                    break Some(item);
+                }
+                if state.shutdown {
+                    break None;
+                }
+                state = inner.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(item) = item else {
+            return;
+        };
+        let disposed = match item {
+            #[cfg(feature = "rayon")]
+            HandoffDropItem::Handoff(h) => drop_panic_safe(h),
+            #[cfg(test)]
+            HandoffDropItem::Test(t) => drop_panic_safe(t),
+        };
+        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if !disposed {
+            state.closed = true;
+            state.shutdown = true;
+        }
+    }
+}
+
+#[cfg(any(feature = "rayon", test))]
+impl HandoffDropQueue {
+    fn new(cap: usize) -> Self {
+        Self::new_with_spawner(cap, |inner| {
+            std::thread::Builder::new()
+                .name("handoff_drop_thread".to_string())
+                .spawn(move || handoff_drop_worker_loop(inner))
+        })
+    }
+
+    fn new_with_spawner<F>(cap: usize, spawn: F) -> Self
+    where
+        F: FnOnce(Arc<HandoffDropInner>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    {
+        let inner = Arc::new(HandoffDropInner {
+            state: std::sync::Mutex::new(HandoffDropState {
+                queue: std::collections::VecDeque::with_capacity(cap),
+                cap,
+                reserved: 0,
+                in_flight: 0,
+                closed: false,
+                shutdown: false,
+            }),
+            condvar: std::sync::Condvar::new(),
+        });
+        if let Err(err) = spawn(Arc::clone(&inner)) {
+            warn!("Failed to spawn handoff drop thread ({err}); disabling trie handoff offload");
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+        }
+        Self { inner }
+    }
+
+    /// Reserves a guaranteed reclamation slot before constructing/publishing a handoff.
+    /// Returns `None` when the bounded queue is saturated or closed so the producer skips
+    /// allocating a handoff rather than risking inline teardown on the payload thread.
+    fn try_reserve(&self) -> Option<HandoffDropPermit> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let occupied = state
+            .queue
+            .len()
+            .saturating_add(state.in_flight)
+            .saturating_add(state.reserved);
+        if state.closed || occupied >= state.cap {
+            return None;
+        }
+        state.reserved += 1;
+        Some(HandoffDropPermit {
+            inner: Arc::clone(&self.inner),
+            armed: true,
+        })
+    }
+
+    #[cfg(feature = "rayon")]
+    fn try_create_published(
+        &self,
+        parent_state_root: H256,
+        constrained_memory: bool,
+    ) -> Option<PublishedTrieHandoff> {
+        let permit = self.try_reserve()?;
+        let handoff = Arc::new(ethrex_storage::PrewarmedTrieHandoff::for_host(
+            parent_state_root,
+            constrained_memory,
+        ));
+        Some(PublishedTrieHandoff {
+            handoff: Some(handoff),
+            permit: Some(permit),
+        })
+    }
+}
+
+#[cfg(feature = "rayon")]
+static HANDOFF_DROP_QUEUE: std::sync::LazyLock<HandoffDropQueue> =
+    std::sync::LazyLock::new(|| HandoffDropQueue::new(MAX_PENDING_HANDOFF_DROPS));
+
+#[cfg(feature = "rayon")]
+pub(crate) fn try_create_published_trie_handoff(
+    parent_state_root: H256,
+    constrained_memory: bool,
+) -> Option<PublishedTrieHandoff> {
+    HANDOFF_DROP_QUEUE.try_create_published(parent_state_root, constrained_memory)
+}
+
 /// Releases all backing database, snapshot, and flat-state handles held by the block pipeline
 /// synchronously on the caller's thread and offloads only the owned pure-memory maps to `queue`.
 fn teardown_pipeline_caches(
@@ -2518,6 +2781,9 @@ pub(crate) struct PrewarmedCache(pub(crate) std::sync::Mutex<Option<PrewarmedEnt
 pub(crate) struct PrewarmedEntry {
     /// Parent block the cache was built on.
     pub(crate) parent_hash: H256,
+    /// Parent state root the cache and decoded trie handoff were built on.
+    #[cfg(feature = "rayon")]
+    pub(crate) parent_state_root: H256,
     /// Fork the cache was warmed under.
     pub(crate) fork: Fork,
     /// Unix timestamp (seconds) after which a non-matching entry is considered stale and
@@ -2532,6 +2798,8 @@ pub(crate) struct PrewarmedEntry {
     pub(crate) commit_generation: u64,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
+    #[cfg(feature = "rayon")]
+    pub(crate) prewarmed_trie_nodes: Option<PublishedTrieHandoff>,
 }
 
 impl PrewarmedCache {
@@ -3634,7 +3902,8 @@ impl Blockchain {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let prewarmed = if collect_witness {
+        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))]
+        let mut prewarmed = if collect_witness {
             // Witness execution starts cold, but still evicts any expired entry off-lock so
             // repeated witness blocks cannot pin an old RocksDB snapshot across slots.
             #[cfg(feature = "rayon")]
@@ -3655,6 +3924,20 @@ impl Blockchain {
         let discovery = true;
         #[cfg(feature = "rayon")]
         let prewarmed_txs = prewarmed.as_ref().map(|e| e.prewarmed_txs.clone());
+        #[cfg(feature = "rayon")]
+        let mut prewarmed_trie_nodes: Option<PublishedTrieHandoff> =
+            prewarmed.as_mut().and_then(|e| {
+                let published = e.prewarmed_trie_nodes.take()?;
+                published.seal();
+                if published.is_empty() || e.parent_state_root != parent_header.state_root {
+                    // Dropping `published` submits non-empty handoffs via their pre-reserved
+                    // permit or releases the permit immediately if empty.
+                    drop(published);
+                    None
+                } else {
+                    Some(published)
+                }
+            });
         // The flat state cache keeps account states and slots across blocks (see
         // `FlatStateCache`). Witness collection must see every read reach the logger beneath
         // the block cache, so it runs without it, and a block with an access list reads
@@ -3943,6 +4226,32 @@ impl Blockchain {
         #[cfg(feature = "rayon")]
         let bal_cold_sampler_ref = bal_cold_sampler.as_ref();
 
+        // Only attach the decoded trie handoff on the non-witness streaming path (skipping
+        // synthesized BAL, witness collection, empty handoffs, and mismatched parent roots).
+        // Keep `_handoff_guard` (`Option<PublishedTrieHandoff>`) alive on the payload thread
+        // across `std::thread::scope` so worker `drop(scheduler)` never deallocates remaining
+        // handoff maps inside `merkle_drain`, and `PublishedTrieHandoff::drop` always enqueues
+        // via its pre-reserved permit on normal completion, early error, or unwind.
+        #[cfg(feature = "rayon")]
+        let (streaming_trie_handoff, _handoff_guard) = match prewarmed_trie_nodes.take() {
+            Some(published)
+                if !collect_witness
+                    && !merkleizes_synthesized_updates
+                    && !published.is_empty()
+                    && published.parent_state_root() == Some(parent_header.state_root) =>
+            {
+                let for_merkle = published.handoff();
+                (Some(for_merkle), Some(published))
+            }
+            Some(published) => {
+                drop(published);
+                (None, None)
+            }
+            None => (None, None),
+        };
+        #[cfg(not(feature = "rayon"))]
+        let streaming_trie_handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>> = None;
+
         let block_cache_ref = block_cache.as_ref();
         let (execution_result, merkleization_result, warmer_timing) = std::thread::scope(
             |s| -> Result<_, ChainError> {
@@ -4197,10 +4506,11 @@ impl Blockchain {
                                     )?;
                                 (list, None, storage_roots, Vec::new(), Vec::new())
                             }
-                            Some(rx) => self.handle_merkleization(
+                            Some(rx) => self.handle_merkleization_with_handoff(
                                 rx,
                                 parent_header_ref,
                                 Some(parent_trie_ctx),
+                                streaming_trie_handoff,
                                 queue_length_ref,
                                 max_queue_length_ref,
                                 collect_witness,
@@ -4392,6 +4702,8 @@ impl Blockchain {
         drop(caching_store);
         drop(flat_view);
         teardown_pipeline_caches(vm, original_store, block_cache, warmed_owned, &DROP_QUEUE);
+        #[cfg(feature = "rayon")]
+        drop(_handoff_guard);
 
         let (
             account_updates_list,
@@ -4450,12 +4762,7 @@ impl Blockchain {
         ))
     }
 
-    #[instrument(
-        level = "trace",
-        name = "Trie update",
-        skip_all,
-        fields(namespace = "block_execution")
-    )]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn handle_merkleization(
         &self,
@@ -4470,10 +4777,47 @@ impl Blockchain {
         block_cache: &CachingDatabase,
         cache_commit_gen: u64,
     ) -> Result<StreamingMerkleOutput, StoreError> {
-        self.handle_merkleization_inner(
+        self.handle_merkleization_with_handoff(
             rx,
             parent_header,
             preopened_ctx,
+            None,
+            queue_length,
+            max_queue_length,
+            collect_witness,
+            warming_done,
+            report_storage_roots,
+            block_cache,
+            cache_commit_gen,
+        )
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Trie update",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_merkleization_with_handoff(
+        &self,
+        rx: Receiver<Vec<AccountUpdate>>,
+        parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
+        prewarmed_trie_nodes: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
+        queue_length: &AtomicUsize,
+        max_queue_length: &mut usize,
+        collect_witness: bool,
+        warming_done: &WarmingSignal,
+        report_storage_roots: bool,
+        block_cache: &CachingDatabase,
+        cache_commit_gen: u64,
+    ) -> Result<StreamingMerkleOutput, StoreError> {
+        self.handle_merkleization_inner_with_handoff(
+            rx,
+            parent_header,
+            preopened_ctx,
+            prewarmed_trie_nodes,
             queue_length,
             max_queue_length,
             collect_witness,
@@ -4489,11 +4833,46 @@ impl Blockchain {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn handle_merkleization_inner(
         &self,
         rx: Receiver<Vec<AccountUpdate>>,
         parent_header: &BlockHeader,
         preopened_ctx: Option<TrieReadContext>,
+        queue_length: &AtomicUsize,
+        max_queue_length: &mut usize,
+        collect_witness: bool,
+        warming_done: &WarmingSignal,
+        report_storage_roots: bool,
+        block_cache: &CachingDatabase,
+        cache_commit_gen: u64,
+        test_counters: Option<&SubtrieTestCounters>,
+        budgets_override: Option<MerkleWorkerBudgets>,
+    ) -> Result<StreamingMerkleOutput, StoreError> {
+        self.handle_merkleization_inner_with_handoff(
+            rx,
+            parent_header,
+            preopened_ctx,
+            None,
+            queue_length,
+            max_queue_length,
+            collect_witness,
+            warming_done,
+            report_storage_roots,
+            block_cache,
+            cache_commit_gen,
+            test_counters,
+            budgets_override,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_merkleization_inner_with_handoff(
+        &self,
+        rx: Receiver<Vec<AccountUpdate>>,
+        parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
+        prewarmed_trie_nodes: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
         queue_length: &AtomicUsize,
         max_queue_length: &mut usize,
         collect_witness: bool,
@@ -4512,6 +4891,13 @@ impl Blockchain {
             }
             None => self.storage.open_trie_read_context(parent_state_root)?,
         };
+        let active_handoff = (!collect_witness && !trie_ctx.overlay_serves())
+            .then_some(prewarmed_trie_nodes)
+            .flatten()
+            .filter(|h| !h.is_empty() && h.parent_state_root() == trie_ctx.state_root());
+        if let Some(ref h) = active_handoff {
+            h.seal();
+        }
 
         // Host-sized runnable worker budget across execution warming, post-warm overlap,
         // and post-execution drain: keeps 16 logical nibble shards while never oversubscribing
@@ -4523,8 +4909,9 @@ impl Blockchain {
             .unwrap_or_else(|| MerkleWorkerBudgets::for_host(fast_cpus, pool_threads));
         #[cfg(not(test))]
         let budgets = MerkleWorkerBudgets::for_host(fast_cpus, pool_threads);
-        let scheduler = Arc::new(MerkleScheduler::new(
+        let scheduler = Arc::new(MerkleScheduler::new_with_handoff(
             trie_ctx.clone(),
+            active_handoff,
             budgets,
             report_storage_roots,
             warming_done.is_done(),
@@ -9080,14 +9467,21 @@ impl PendingStateCommit {
 fn get_or_open_storage_trie<'a>(
     storage_tries: &'a mut std::collections::BTreeMap<H256, ShardStorageTrie>,
     trie_ctx: &TrieReadContext,
+    handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
     prefix: H256,
     storage_root: H256,
 ) -> Result<&'a mut ShardStorageTrie, StoreError> {
     match storage_tries.entry(prefix) {
         std::collections::btree_map::Entry::Occupied(e) => Ok(e.into_mut()),
-        std::collections::btree_map::Entry::Vacant(e) => Ok(e.insert(ShardStorageTrie::new(
-            trie_ctx.open_storage_trie(prefix, storage_root)?,
-        ))),
+        std::collections::btree_map::Entry::Vacant(e) => {
+            let trie = match handoff {
+                Some(h) => {
+                    trie_ctx.open_storage_trie_with_handoff(prefix, storage_root, h, true)?
+                }
+                None => trie_ctx.open_storage_trie(prefix, storage_root)?,
+            };
+            Ok(e.insert(ShardStorageTrie::new(trie)))
+        }
     }
 }
 
@@ -9192,13 +9586,15 @@ fn prefetch_sharded_keys(
 fn prefetch_sharded_buffer(
     storage_tries: &mut std::collections::BTreeMap<H256, ShardStorageTrie>,
     trie_ctx: &TrieReadContext,
+    handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
     prefix: H256,
     buf: &mut ShardedStorageBuffer,
 ) -> Result<(), StoreError> {
     if buf.unprefetched_keys.is_empty() {
         return Ok(());
     }
-    let entry = get_or_open_storage_trie(storage_tries, trie_ctx, prefix, buf.storage_root)?;
+    let entry =
+        get_or_open_storage_trie(storage_tries, trie_ctx, handoff, prefix, buf.storage_root)?;
     prefetch_sharded_keys(
         &mut entry.trie,
         &mut buf.unprefetched_keys,
@@ -9663,12 +10059,13 @@ impl PendingShardedFinalize {
     fn from_buffer(
         storage_tries: &mut std::collections::BTreeMap<H256, ShardStorageTrie>,
         trie_ctx: &TrieReadContext,
+        handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
         prefix: H256,
         buf: ShardedStorageBuffer,
         failed_payload: &mut Option<Box<dyn Send>>,
     ) -> Result<Self, StoreError> {
         if let Err(err) =
-            get_or_open_storage_trie(storage_tries, trie_ctx, prefix, buf.storage_root)
+            get_or_open_storage_trie(storage_tries, trie_ctx, handoff, prefix, buf.storage_root)
         {
             park_failed_payload(buf, failed_payload);
             return Err(err);
@@ -9736,6 +10133,7 @@ struct LocalStorageAccount {
 /// without mutating or collapsing any trie branches during execution overlap.
 fn flush_local_storage_account(
     trie_ctx: &TrieReadContext,
+    handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
     prefix: H256,
     local: &mut LocalStorageAccount,
 ) -> Result<(), StoreError> {
@@ -9744,9 +10142,18 @@ fn flush_local_storage_account(
     }
     let trie = match local.trie.as_mut() {
         Some(t) => t,
-        None => local
-            .trie
-            .insert(trie_ctx.open_storage_trie(prefix, local.storage_root)?),
+        None => {
+            // Non-destructive handoff lookup during pre-finalization local overlap: if this
+            // account later crosses `STREAM_LOCAL_STORAGE_SHARD_THRESHOLD` and promotes to
+            // sharded workers, the promoted shards still find their nodes in `handoff`.
+            let opened = match handoff {
+                Some(h) => {
+                    trie_ctx.open_storage_trie_with_handoff(prefix, local.storage_root, h, false)?
+                }
+                None => trie_ctx.open_storage_trie(prefix, local.storage_root)?,
+            };
+            local.trie.insert(opened)
+        }
     };
     if !local.wiped && local.storage_root != *EMPTY_TRIE_HASH {
         let keys: Vec<H256> = local.all_slots[local.prefetched_len..]
@@ -9763,19 +10170,31 @@ fn flush_local_storage_account(
 /// `Trie` and return a [`PendingLocalCommit`] ready for node-budgeted SIMD commit.
 fn finalize_local_storage_account(
     trie_ctx: &TrieReadContext,
+    handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
     prefix: H256,
     local: LocalStorageAccount,
     failed_payload: &mut Option<Box<dyn Send>>,
 ) -> Result<PendingLocalCommit, StoreError> {
     let mut trie = match local.trie {
         Some(t) => t,
-        None => match trie_ctx.open_storage_trie(prefix, local.storage_root) {
-            Ok(t) => t,
-            Err(err) => {
-                park_failed_payload(local.all_slots, failed_payload);
-                return Err(err);
+        None => {
+            let opened = match handoff {
+                Some(h) => {
+                    // Use non-destructive shared reads so local-storage finalization never takes
+                    // exclusive locks on `storage_shards` while sibling workers concurrently probe
+                    // other contracts in the same shard buckets.
+                    trie_ctx.open_storage_trie_with_handoff(prefix, local.storage_root, h, false)
+                }
+                None => trie_ctx.open_storage_trie(prefix, local.storage_root),
+            };
+            match opened {
+                Ok(t) => t,
+                Err(err) => {
+                    park_failed_payload(local.all_slots, failed_payload);
+                    return Err(err);
+                }
             }
-        },
+        }
     };
     if !local.all_slots.is_empty() {
         let prefetch_threshold = if local.prefetched_len < local.all_slots.len() {
@@ -10079,8 +10498,25 @@ struct MerkleScheduler {
 }
 
 impl MerkleScheduler {
+    #[cfg(test)]
     fn new(
         trie_ctx: TrieReadContext,
+        budgets: MerkleWorkerBudgets,
+        report_storage_roots: bool,
+        initially_warming_done: bool,
+    ) -> Self {
+        Self::new_with_handoff(
+            trie_ctx,
+            None,
+            budgets,
+            report_storage_roots,
+            initially_warming_done,
+        )
+    }
+
+    fn new_with_handoff(
+        trie_ctx: TrieReadContext,
+        handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
         budgets: MerkleWorkerBudgets,
         report_storage_roots: bool,
         initially_warming_done: bool,
@@ -10094,9 +10530,10 @@ impl MerkleScheduler {
             budgets,
             inboxes: std::array::from_fn(|_| std::sync::Mutex::new(SegmentedInbox::default())),
             shards: std::array::from_fn(|i| {
-                std::sync::Mutex::new(ShardState::new(
+                std::sync::Mutex::new(ShardState::new_with_handoff(
                     i as u8,
                     trie_ctx.clone(),
+                    handoff.clone(),
                     report_storage_roots,
                 ))
             }),
@@ -10722,6 +11159,7 @@ struct PendingSlotRouting {
 struct ShardState {
     index: u8,
     trie_ctx: TrieReadContext,
+    handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
     report_storage_roots: bool,
     state_trie: Option<Trie>,
     state_tombstones: std::collections::BTreeSet<H256>,
@@ -10783,10 +11221,21 @@ struct ShardState {
 }
 
 impl ShardState {
+    #[cfg(test)]
     fn new(index: u8, trie_ctx: TrieReadContext, report_storage_roots: bool) -> Self {
+        Self::new_with_handoff(index, trie_ctx, None, report_storage_roots)
+    }
+
+    fn new_with_handoff(
+        index: u8,
+        trie_ctx: TrieReadContext,
+        handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
+        report_storage_roots: bool,
+    ) -> Self {
         Self {
             index,
             trie_ctx,
+            handoff,
             report_storage_roots,
             state_trie: None,
             state_tombstones: Default::default(),
@@ -10968,7 +11417,13 @@ impl ShardState {
         let did_prefetch =
             allow_inline_prefetch && buf.unprefetched_keys.len() >= STREAM_STORAGE_FLUSH_BATCH;
         if did_prefetch {
-            prefetch_sharded_buffer(&mut self.storage_tries, &self.trie_ctx, prefix, buf)?;
+            prefetch_sharded_buffer(
+                &mut self.storage_tries,
+                &self.trie_ctx,
+                self.handoff.as_ref(),
+                prefix,
+                buf,
+            )?;
             #[cfg(test)]
             if let Some(counters) = test_counters {
                 counters
@@ -11143,7 +11598,11 @@ impl ShardState {
 
     fn state_trie_mut(&mut self) -> Result<&mut Trie, StoreError> {
         if self.state_trie.is_none() {
-            self.state_trie = Some(self.trie_ctx.open_state_trie()?);
+            let trie = match self.handoff.as_ref() {
+                Some(h) => self.trie_ctx.open_state_trie_with_handoff(h)?,
+                None => self.trie_ctx.open_state_trie()?,
+            };
+            self.state_trie = Some(trie);
         }
         Ok(self.state_trie.as_mut().expect("state_trie initialized"))
     }
@@ -11171,7 +11630,10 @@ impl ShardState {
     fn take_or_open_state_trie(&mut self) -> Result<Trie, StoreError> {
         match self.state_trie.take() {
             Some(trie) => Ok(trie),
-            None => self.trie_ctx.open_state_trie(),
+            None => match self.handoff.as_ref() {
+                Some(h) => self.trie_ctx.open_state_trie_with_handoff(h),
+                None => self.trie_ctx.open_state_trie(),
+            },
         }
     }
 
@@ -11391,6 +11853,7 @@ impl ShardState {
                     .expect("checked peek");
                 let pending = finalize_local_storage_account(
                     &self.trie_ctx,
+                    self.handoff.as_ref(),
                     prefix,
                     local,
                     &mut self.failed_payload,
@@ -11771,6 +12234,7 @@ impl ShardState {
                     self.pending_sharded_finalize = Some(PendingShardedFinalize::from_buffer(
                         &mut self.storage_tries,
                         &self.trie_ctx,
+                        self.handoff.as_ref(),
                         prefix,
                         buf,
                         &mut self.failed_payload,
@@ -11978,7 +12442,13 @@ impl ShardState {
             if let Some(buf) = self.storage_buffer.get_mut(&prefix)
                 && !buf.unprefetched_keys.is_empty()
             {
-                prefetch_sharded_buffer(&mut self.storage_tries, &self.trie_ctx, prefix, buf)?;
+                prefetch_sharded_buffer(
+                    &mut self.storage_tries,
+                    &self.trie_ctx,
+                    self.handoff.as_ref(),
+                    prefix,
+                    buf,
+                )?;
                 let remaining = buf.unprefetched_keys.len();
                 if remaining > 0 {
                     self.update_sharded_prefetch_pending(prefix, remaining);
@@ -12008,7 +12478,7 @@ impl ShardState {
                 break;
             };
             if let Some(local) = self.local_accounts.get_mut(&prefix) {
-                flush_local_storage_account(&self.trie_ctx, prefix, local)?;
+                flush_local_storage_account(&self.trie_ctx, self.handoff.as_ref(), prefix, local)?;
                 local_flushed += 1;
                 #[cfg(test)]
                 if let Some(counters) = test_counters {
@@ -12411,6 +12881,23 @@ impl ShardState {
                                     for (i, choice) in root.choices.iter_mut().enumerate() {
                                         if (received & (1u16 << i)) == 0 {
                                             *choice = NodeRef::default();
+                                        }
+                                    }
+                                    Ok(())
+                                } else if let Some(parent_root_node) =
+                                    self.handoff.as_ref().and_then(|h| {
+                                        h.take_or_clone_node(
+                                            Some(prefix),
+                                            &[],
+                                            parent_storage_root,
+                                            false,
+                                        )
+                                    })
+                                {
+                                    let mut parent_branch = branchify(parent_root_node);
+                                    for (i, choice) in root.choices.iter_mut().enumerate() {
+                                        if (received & (1u16 << i)) == 0 {
+                                            *choice = std::mem::take(&mut parent_branch.choices[i]);
                                         }
                                     }
                                     Ok(())
@@ -21708,6 +22195,442 @@ mod fcu_pool_maintenance_tests {
                     Some(StoreError::Custom(ref m)) if m.contains("panicked")
                 ));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_merkleization_with_decoded_handoff_matches_canonical_across_promotion_wipes_and_witness()
+     {
+        use ethrex_common::types::{Genesis, GenesisAccount};
+        use ethrex_storage::{EngineType, PrewarmedTrieHandoff};
+
+        let hot_contract = Address::from_low_u64_be(0xA001);
+        let local_contract = Address::from_low_u64_be(0xA002);
+        let wipe_contract = Address::from_low_u64_be(0xA003);
+        let eoa = Address::from_low_u64_be(0xA004);
+
+        let mut alloc = std::collections::BTreeMap::new();
+        let mut hot_storage = std::collections::BTreeMap::new();
+        for i in 1u64..=40 {
+            hot_storage.insert(U256::from(i), U256::from(i * 10));
+        }
+        alloc.insert(
+            hot_contract,
+            GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: hot_storage,
+                balance: U256::from(10_000u64),
+                nonce: 1,
+            },
+        );
+        let mut local_storage = std::collections::BTreeMap::new();
+        for i in 1u64..=6 {
+            local_storage.insert(U256::from(i), U256::from(i * 5));
+        }
+        alloc.insert(
+            local_contract,
+            GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: local_storage,
+                balance: U256::from(5_000u64),
+                nonce: 2,
+            },
+        );
+        let mut wipe_storage = std::collections::BTreeMap::new();
+        for i in 1u64..=4 {
+            wipe_storage.insert(U256::from(i), U256::from(77));
+        }
+        alloc.insert(
+            wipe_contract,
+            GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: wipe_storage,
+                balance: U256::from(9_000u64),
+                nonce: 3,
+            },
+        );
+        alloc.insert(
+            eoa,
+            GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: std::collections::BTreeMap::new(),
+                balance: U256::from(1_000_000u64),
+                nonce: 4,
+            },
+        );
+
+        let genesis = Genesis {
+            alloc,
+            ..Default::default()
+        };
+        let mut store = Store::new("", EngineType::InMemory).expect("store");
+        let parent_state_root = genesis.compute_state_root();
+        store.add_initial_state(genesis).await.expect("init state");
+        let parent_header = store.get_block_header(0).expect("hdr").expect("genesis");
+        assert_eq!(parent_header.state_root, parent_state_root);
+
+        let blockchain = Blockchain::default_with_store(store.clone());
+
+        // Build multi-batch updates triggering:
+        // 1) local -> sharded promotion on `hot_contract` (>= 16 slots across 2 batches) + zero-write tombstones
+        // 2) small local account on `local_contract` (< 16 slots)
+        // 3) wipe + recreate on `wipe_contract`
+        // 4) EOA balance/nonce update
+        let make_batches = || -> Vec<Vec<AccountUpdate>> {
+            let mut b1 = Vec::new();
+            let mut u_hot_1 = AccountUpdate::new(hot_contract);
+            for i in 1u64..=6 {
+                u_hot_1
+                    .added_storage
+                    .insert(H256::from_low_u64_be(i), U256::from(i * 100));
+            }
+            // Batch 1 dirties ONLY `hot_contract` (6 slots -> local) so waiting for
+            // `local_idle_flushes >= 1` deterministically proves `hot_contract`'s local trie
+            // flushed non-destructively BEFORE batch 2 triggers sharded promotion.
+            b1.push(u_hot_1);
+
+            let mut b2 = Vec::new();
+            let mut u_local = AccountUpdate::new(local_contract);
+            u_local
+                .added_storage
+                .insert(H256::from_low_u64_be(1), U256::zero()); // tombstone
+            u_local
+                .added_storage
+                .insert(H256::from_low_u64_be(2), U256::from(999));
+            u_local
+                .added_storage
+                .insert(H256::from_low_u64_be(99), U256::from(12345)); // new slot
+            b2.push(u_local);
+            let mut u_hot_2 = AccountUpdate::new(hot_contract);
+            for i in 5u64..=30 {
+                let val = if i % 5 == 0 {
+                    U256::zero()
+                } else {
+                    U256::from(i * 777)
+                };
+                u_hot_2.added_storage.insert(H256::from_low_u64_be(i), val);
+            }
+            b2.push(u_hot_2);
+
+            let mut u_wipe = AccountUpdate::new(wipe_contract);
+            u_wipe.removed_storage = true;
+            u_wipe.info = Some(AccountInfo {
+                balance: U256::from(42u64),
+                nonce: 10,
+                ..Default::default()
+            });
+            u_wipe
+                .added_storage
+                .insert(H256::from_low_u64_be(1), U256::from(555));
+            b2.push(u_wipe);
+
+            let mut u_eoa = AccountUpdate::new(eoa);
+            u_eoa.info = Some(AccountInfo {
+                balance: U256::from(999_000u64),
+                nonce: 5,
+                ..Default::default()
+            });
+            b2.push(u_eoa);
+            vec![b1, b2]
+        };
+
+        let run_merkle_staged = |handoff: Option<Arc<PrewarmedTrieHandoff>>,
+                                 collect_witness: bool,
+                                 wait_for_local_idle_flush: bool| {
+            let (tx, rx) = channel();
+            let mut batches = make_batches();
+            let b1 = batches.remove(0);
+            let b2 = batches.remove(0);
+            let qlen = AtomicUsize::new(1);
+            tx.send(b1).expect("send b1");
+            let counters = Arc::new(SubtrieTestCounters::default());
+            let hashed_hot = keccak(hot_contract);
+            // Record one depth-1 storage node key+hash that exists in `handoff` for `hot_contract`
+            // so we can verify non-destructive retention across local idle flush and destructive
+            // move upon sharded promotion.
+            let probed_hot_child = if wait_for_local_idle_flush {
+                let h = handoff
+                    .as_ref()
+                    .expect("wait_for_local_idle_flush requires handoff");
+                let ctx = store
+                    .open_trie_read_context(parent_state_root)
+                    .expect("ctx");
+                let st = ctx.open_state_trie().expect("state trie");
+                let rlp = st.get(hashed_hot.as_bytes()).expect("get").expect("acct");
+                let sr = AccountState::decode(&rlp).expect("decode").storage_root;
+                let root_node = h
+                    .take_or_clone_node(Some(hashed_hot), &[], sr, false)
+                    .expect("hot_contract storage root must be in handoff");
+                let mut found = None;
+                if let ethrex_trie::Node::Branch(b) = root_node {
+                    for (nib, child) in b.choices.iter().enumerate() {
+                        if let ethrex_trie::NodeRef::Hash(ethrex_trie::NodeHash::Hashed(ch)) = child
+                        {
+                            let p = vec![nib as u8];
+                            if h.take_or_clone_node(Some(hashed_hot), &p, *ch, false)
+                                .is_some()
+                            {
+                                found = Some((p, *ch));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Some(found.expect("hot_contract must have a depth-1 hashed child in handoff"))
+            } else {
+                None
+            };
+
+            let counters_sender = Arc::clone(&counters);
+            let handoff_sender = handoff.clone();
+            let probed_sender = probed_hot_child.clone();
+            let sender_thread = std::thread::spawn(move || {
+                if wait_for_local_idle_flush {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while counters_sender.local_idle_flushes.load(Ordering::Acquire) < 1 {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for hot_contract local idle flush before promotion"
+                        );
+                        std::thread::yield_now();
+                    }
+                    // After `hot_contract`'s local idle flush ran, its depth-1 storage node MUST
+                    // still be present in `handoff` (non-destructive local read!).
+                    let h = handoff_sender.as_ref().expect("handoff");
+                    let (p, ch) = probed_sender.as_ref().expect("probed child");
+                    assert!(
+                        h.take_or_clone_node(Some(hashed_hot), p, *ch, false)
+                            .is_some(),
+                        "local idle flush must NOT destructively remove storage nodes before possible promotion"
+                    );
+                }
+                tx.send(b2).expect("send b2");
+                drop(tx);
+            });
+
+            let mut max_q = 0usize;
+            let warming_done = WarmingSignal::new(true);
+            let vm_db = StoreVmDatabase::new(store.clone(), parent_header.clone()).expect("vmdb");
+            let cache =
+                CachingDatabase::new(Arc::new(Box::new(vm_db) as ethrex_vm::DynVmDatabase), false);
+            let commit_gen = store.trie_commit_generation();
+            let res = blockchain
+                .handle_merkleization_inner_with_handoff(
+                    rx,
+                    &parent_header,
+                    None,
+                    handoff.clone(),
+                    &qlen,
+                    &mut max_q,
+                    collect_witness,
+                    &warming_done,
+                    true,
+                    &cache,
+                    commit_gen,
+                    Some(counters.as_ref()),
+                    Some(MerkleWorkerBudgets::for_host(6, 6)),
+                )
+                .expect("merkleization");
+            sender_thread.join().expect("sender thread");
+            if wait_for_local_idle_flush {
+                let h = handoff.as_ref().expect("handoff");
+                let (p, ch) = probed_hot_child.as_ref().expect("probed child");
+                assert!(
+                    h.take_or_clone_node(Some(hashed_hot), p, *ch, false)
+                        .is_none(),
+                    "promoted sharded storage worker should destructively move the depth-1 node"
+                );
+            }
+            res
+        };
+
+        let (base_list, _, mut base_sr, mut base_prior, _) = run_merkle_staged(None, false, false);
+
+        // Prepare authenticated decoded handoff covering hot_contract, local_contract, wipe_contract, eoa.
+        let handoff = Arc::new(PrewarmedTrieHandoff::for_host(parent_state_root, false));
+        let mut dirty_slots = Vec::new();
+        for i in 1u64..=30 {
+            dirty_slots.push((hot_contract, H256::from_low_u64_be(i)));
+        }
+        for i in 1u64..=3 {
+            dirty_slots.push((local_contract, H256::from_low_u64_be(i)));
+        }
+        dirty_slots.push((wipe_contract, H256::from_low_u64_be(1)));
+        let prep = store
+            .prepare_decoded_trie_handoff(
+                parent_state_root,
+                &handoff,
+                &dirty_slots,
+                &[hot_contract, local_contract, wipe_contract, eoa],
+                None,
+                None,
+            )
+            .expect("prepare");
+        assert!(prep.completed);
+        assert!(prep.admitted_nodes > 0);
+        handoff.seal();
+
+        // Exercise true local idle flush (non-destructive) followed by sharded promotion (destructive).
+        let (hand_list, _, mut hand_sr, mut hand_prior, _) =
+            run_merkle_staged(Some(Arc::clone(&handoff)), false, true);
+
+        // Exact consensus & diff equivalence: state_trie_hash, state_updates, storage_updates, storage_roots.
+        assert_eq!(hand_list.state_trie_hash, base_list.state_trie_hash);
+        let mut base_state_nodes = base_list.state_updates;
+        let mut hand_state_nodes = hand_list.state_updates;
+        base_state_nodes.sort();
+        hand_state_nodes.sort();
+        assert_eq!(hand_state_nodes, base_state_nodes);
+
+        let normalize_storage = |mut v: Vec<(H256, Vec<TrieNode>)>| {
+            for (_, nodes) in &mut v {
+                nodes.sort();
+            }
+            v.sort_by_key(|(h, _)| *h);
+            v
+        };
+        assert_eq!(
+            normalize_storage(hand_list.storage_updates),
+            normalize_storage(base_list.storage_updates)
+        );
+        base_sr.sort();
+        hand_sr.sort();
+        assert_eq!(hand_sr, base_sr);
+        base_prior.sort();
+        hand_prior.sort();
+        assert_eq!(hand_prior, base_prior);
+
+        // Witness collection and wrong-parent handoff MUST leave the handoff completely untouched
+        // and still produce the exact same canonical state root.
+        let witness_handoff = Arc::new(PrewarmedTrieHandoff::for_host(parent_state_root, false));
+        let _ = store
+            .prepare_decoded_trie_handoff(
+                parent_state_root,
+                &witness_handoff,
+                &dirty_slots,
+                &[hot_contract, eoa],
+                None,
+                None,
+            )
+            .expect("prepare witness");
+        let (wit_list, wit_updates, _, _, _) =
+            run_merkle_staged(Some(Arc::clone(&witness_handoff)), true, false);
+        assert_eq!(wit_list.state_trie_hash, base_list.state_trie_hash);
+        assert!(wit_updates.is_some());
+        assert!(!witness_handoff.is_sealed());
+
+        let wrong_root_handoff = Arc::new(PrewarmedTrieHandoff::for_host(
+            H256::from_low_u64_be(0xbad1),
+            false,
+        ));
+        let (wrong_list, _, _, _, _) = run_merkle_staged(Some(wrong_root_handoff), false, false);
+        assert_eq!(wrong_list.state_trie_hash, base_list.state_trie_hash);
+    }
+
+    #[test]
+    fn handoff_drop_queue_guarantees_enqueue_and_declines_when_stalled() {
+        use std::sync::Barrier;
+
+        let queue = HandoffDropQueue::new(2);
+        let worker_entered = Arc::new(Barrier::new(2));
+        let release_worker = Arc::new(Barrier::new(2));
+        let dropped_on_worker = Arc::new(AtomicBool::new(false));
+        let caller_tid = std::thread::current().id();
+
+        struct StalledDrop {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl Drop for StalledDrop {
+            fn drop(&mut self) {
+                self.entered.wait();
+                self.release.wait();
+            }
+        }
+        struct TrackedDrop {
+            caller_tid: std::thread::ThreadId,
+            dropped_off_caller: Arc<AtomicBool>,
+        }
+        impl Drop for TrackedDrop {
+            fn drop(&mut self) {
+                if std::thread::current().id() != self.caller_tid {
+                    self.dropped_off_caller.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        // Slot 1: stall the background handoff drop worker.
+        let mut p1 = queue.try_reserve().expect("slot 1 available");
+        p1.submit_item(HandoffDropItem::Test(Box::new(StalledDrop {
+            entered: Arc::clone(&worker_entered),
+            release: Arc::clone(&release_worker),
+        })));
+        worker_entered.wait();
+
+        // Slot 2: published handoff owns its pre-reserved permit from creation time.
+        #[cfg(feature = "rayon")]
+        let published = queue
+            .try_create_published(H256::from_low_u64_be(99), false)
+            .expect("slot 2 available for PublishedTrieHandoff");
+        #[cfg(not(feature = "rayon"))]
+        let mut p2 = queue.try_reserve().expect("slot 2 available");
+
+        // Queue is now full (1 in_flight + 1 reserved == cap 2): further producer reservations
+        // MUST decline so no unpermitted handoff is ever published!
+        assert!(
+            queue.try_reserve().is_none(),
+            "saturated handoff drop queue must decline new reservations"
+        );
+        #[cfg(feature = "rayon")]
+        assert!(
+            queue
+                .try_create_published(H256::from_low_u64_be(100), false)
+                .is_none(),
+            "saturated queue must prevent publishing a new handoff without a drop permit"
+        );
+
+        // Even while the worker is stalled AND the queue is saturated, rejecting/dropping an
+        // already-published handoff (e.g. mismatched parent/fork or witness path) seals and
+        // offloads via its embedded permit without blocking or dropping inline!
+        #[cfg(feature = "rayon")]
+        {
+            let h_arc = published.handoff();
+            drop(published);
+            assert!(h_arc.is_sealed());
+            // Re-reserve slot 2 (since empty published handoff released its permit cleanly) and
+            // enqueue a tracked non-empty item while worker is still stalled.
+            let mut p2 = queue.try_reserve().expect("empty handoff released permit");
+            p2.submit_item(HandoffDropItem::Test(Box::new(TrackedDrop {
+                caller_tid,
+                dropped_off_caller: Arc::clone(&dropped_on_worker),
+            })));
+        }
+        #[cfg(not(feature = "rayon"))]
+        p2.submit_item(HandoffDropItem::Test(Box::new(TrackedDrop {
+            caller_tid,
+            dropped_off_caller: Arc::clone(&dropped_on_worker),
+        })));
+        // Tracked item was NOT dropped inline on the caller thread!
+        assert!(!dropped_on_worker.load(Ordering::SeqCst));
+
+        // Release worker: item 2 drops on the background thread and frees capacity again.
+        release_worker.wait();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dropped_on_worker.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for background drop"
+            );
+            std::thread::yield_now();
+        }
+        // Capacity is restored once the worker finishes.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queue.try_reserve().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for slot release"
+            );
+            std::thread::yield_now();
         }
     }
 }
