@@ -46,15 +46,14 @@ use crate::{
     db::gen_db::{AccountSnapshot, GeneralizedDatabase},
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
-    memory::{CallData, calculate_memory_size},
+    memory::{CallData, ReturnData, calculate_memory_size},
     opcode_handlers::{
         arithmetic::{sign_extend, wrapping_mul},
         bitwise_comparison::{shift_left, shift_right},
     },
     utils::{size_offset_to_usize, u256_to_usize},
-    vm::VM,
+    vm::{SubstateJournalEntry, VM},
 };
-use bytes::Bytes;
 use ethrex_common::{
     U256,
     types::{BYTECODE_PADDING, Fork},
@@ -73,6 +72,14 @@ const FORK_SHANGHAI: u8 = 0;
 const FORK_CANCUN: u8 = 1;
 const FORK_OSAKA: u8 = 2;
 
+const CANCEL_NONE: u8 = 0;
+const CANCEL_ATOMIC: u8 = 1;
+const CANCEL_CALLBACK: u8 = 2;
+
+const CANCEL_EXIT_CALLBACK: u8 = 0;
+const CANCEL_EXIT_ATOMIC_SPILL: u8 = 1;
+const CANCEL_EXIT_ATOMIC_PROGRESS: u8 = 2;
+
 /// Return code from a TCO handler chain back to the outer `VM::run_dispatch_tco` driver loop.
 #[repr(u8)]
 enum TcoExit {
@@ -87,6 +94,9 @@ enum TcoExit {
     OutOfGas = 3,
     /// `REVERT` opcode executed cleanly; output and register state have been spilled.
     Revert = 4,
+    /// Backing memory buffer could not be refreshed due to an active `RefCell` borrow conflict;
+    /// the exact pre-jump checkpoint spilled by `check_cancelled_cold` is preserved intact.
+    MemoryBorrowed = 5,
 }
 
 type TcoHandlerFn = extern "rust-preserve-none" fn(
@@ -130,14 +140,24 @@ macro_rules! bail_cold {
 /// Guaranteed tail-call jump to a validated `JUMPDEST` at `$dest`, fusing `JUMPDEST` (1 gas) and
 /// checkpointing deferred gas debt on every taken jump edge.
 ///
-/// When `CHECK_CANCEL` is true:
-/// - Polls cancellation at most once (when `pre_gas >= $jump_cost`).
-/// - Refreshes `Memory::cached_base` if the callback returns `false`.
-/// - If `pre_gas == $jump_cost` (0 gas left for the landing `JUMPDEST`), halts directly with
-///   `OutOfGas` without re-executing the jump or polling cancellation a second time.
+/// Cancellation modes:
+/// - `CANCEL_NONE`: zero cancellation overhead (canonical execution).
+/// - `CANCEL_ATOMIC`: inline relaxed atomic stop-flag checks on every taken jump + amortized
+///   64-jump progress heartbeat. Keeps jump superinstructions active and skips register spills,
+///   `Memory::cached_base` refreshes, and `tco_cache` slot clears unless actually cancelled.
+///   On cancellation inside a fused jump superinstruction, spills a consistent, resumable
+///   fusion-entry checkpoint (`pc = cur_ip - 1`, `gas_remaining = pre_gas`, `stack.offset` from
+///   `pre_sp`).
+/// - `CANCEL_CALLBACK`: general callback contract (`check_cancelled_cold`) that disables jump
+///   superinstructions, spills exact pre-jump checkpoints, refreshes `Memory::cached_base`, and
+///   clears `tco_cache` slot pointers.
+///
+/// On both cancel modes, if `pre_gas == $jump_cost` (0 gas left for the landing `JUMPDEST`) and
+/// cancellation did not fire, execution halts directly with `OutOfGas` without re-executing the
+/// jump or polling cancellation a second time.
 macro_rules! jump_valid_dest {
     (
-        $check_cancel:expr,
+        $cancel_mode:expr,
         $vm:expr,
         $code_ptr:expr,
         $cur_ip:expr,
@@ -150,15 +170,70 @@ macro_rules! jump_valid_dest {
         $table:expr
     ) => {{
         let pre_gas: i64 = $pre_gas;
-        if $check_cancel {
+        if $cancel_mode == CANCEL_CALLBACK {
             if pre_gas >= $jump_cost {
-                if check_cancelled_cold($vm) {
-                    become op_cancelled(
+                let status = check_cancelled_cold($vm, $code_ptr, $cur_ip, pre_gas, $pre_sp);
+                if status != 0 {
+                    if status == 1 {
+                        become op_cancelled::<CANCEL_EXIT_CALLBACK>(
+                            $vm, $code_ptr, $cur_ip, pre_gas, $pre_sp, $stack_end, $table,
+                        )
+                    }
+                    become op_memory_borrowed(
                         $vm, $code_ptr, $cur_ip, pre_gas, $pre_sp, $stack_end, $table,
                     )
                 }
                 let gas_after_dest = pre_gas - ($jump_cost + 1);
                 let after_dest_ip = $code_ptr.add(($dest).wrapping_add(1));
+                if gas_after_dest >= 0 {
+                    dispatch_next!(
+                        $vm,
+                        $code_ptr,
+                        after_dest_ip,
+                        gas_after_dest,
+                        $post_sp,
+                        $stack_end,
+                        $table
+                    )
+                }
+                become op_cold_sync(
+                    $vm,
+                    $code_ptr,
+                    after_dest_ip,
+                    gas_after_dest,
+                    $post_sp,
+                    $stack_end,
+                    $table,
+                )
+            }
+            bail_cold!(
+                $vm, $code_ptr, $cur_ip, pre_gas, $pre_sp, $stack_end, $table
+            )
+        } else if $cancel_mode == CANCEL_ATOMIC {
+            if pre_gas >= $jump_cost {
+                let gas_after_dest = pre_gas - ($jump_cost + 1);
+                let after_dest_ip = $code_ptr.add(($dest).wrapping_add(1));
+                if let Some(atomic) = (*addr_of!((*$vm).cancel_atomic)).as_ref() {
+                    if atomic.is_cancelled() {
+                        become op_cancelled::<CANCEL_EXIT_ATOMIC_SPILL>(
+                            $vm, $code_ptr, $cur_ip, pre_gas, $pre_sp, $stack_end, $table,
+                        )
+                    }
+                    let countdown = addr_of_mut!((*$vm).tco_cache.progress_countdown);
+                    let rem = (*countdown).wrapping_sub(1);
+                    *countdown = rem;
+                    if rem == 0 {
+                        become op_cancelled::<CANCEL_EXIT_ATOMIC_PROGRESS>(
+                            $vm,
+                            $code_ptr,
+                            after_dest_ip,
+                            gas_after_dest,
+                            $post_sp,
+                            $stack_end,
+                            $table,
+                        )
+                    }
+                }
                 if gas_after_dest >= 0 {
                     dispatch_next!(
                         $vm,
@@ -316,23 +391,52 @@ unsafe fn spill_regs(
 }
 
 /// Polls cooperative cancellation and unconditionally refreshes `Memory::cached_base` (and
-/// clears cached storage-slot pointers) on both return (`true` or `false`) and unwind, so a
-/// user callback that mutates a retained `Memory` clone can never leave `Memory`'s backing
-/// buffer shorter than its logical length.
+/// clears cached storage-slot pointers) on both return (`true` or `false`) and unwind.
+///
+/// Spills the exact pre-jump checkpoint (`pc = cur_ip - 1`, `gas_remaining = pre_gas`,
+/// `stack.offset` from `pre_sp`) BEFORE invoking the user callback so that if `cancel_check`
+/// cancels or panics after an earlier in-chain warm `SSTORE`/`TSTORE` and the caller inspects or
+/// resumes the VM, frame registers match committed state instead of replaying earlier writes.
+/// Returns `0` to continue, `1` if `cancel_check` cancelled execution, or `2` if the backing
+/// memory buffer is still actively borrowed and cannot be refreshed (preserving the exact
+/// pre-jump checkpoint spilled before the callback).
 #[cold]
 #[inline(never)]
-unsafe fn check_cancelled_cold(vm: *mut VM<'_>) -> bool {
+unsafe fn check_cancelled_cold(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    cur_ip: *const u8,
+    pre_gas: i64,
+    pre_sp: isize,
+) -> u8 {
     struct CancelCleanupGuard<'a>(*mut VM<'a>);
     impl Drop for CancelCleanupGuard<'_> {
         fn drop(&mut self) {
             unsafe {
-                (*addr_of_mut!((*self.0).current_call_frame.memory)).refresh_cached_base();
+                // Zero-allocation refresh during Drop (safe on panic unwind).
+                (*addr_of_mut!((*self.0).current_call_frame.memory)).refresh_cached_base_no_alloc();
                 (*addr_of_mut!((*self.0).tco_cache)).clear_slot_pointers();
             }
         }
     }
-    let _guard = CancelCleanupGuard(vm);
-    unsafe { (*addr_of!((*vm).cancel_check)).is_some_and(|check| check()) }
+    unsafe {
+        let cancelled = {
+            let _guard = CancelCleanupGuard(vm);
+            spill_regs(vm, code_ptr, cur_ip.sub(1), pre_gas, pre_sp);
+            (*addr_of!((*vm).cancel_atomic)).is_some_and(|a| a.poll_with_progress())
+                || (*addr_of!((*vm).cancel_check)).is_some_and(|check| check())
+        };
+        // Outside Drop: ensure the backing buffer covers `0..current_base+len` using a checked
+        // borrow before resuming TCO.
+        let refresh_res = (*addr_of_mut!((*vm).current_call_frame.memory)).refresh_cached_base();
+        if cancelled {
+            return 1;
+        }
+        if refresh_res.is_err() {
+            return 2;
+        }
+        0
+    }
 }
 
 // ============================================================================
@@ -379,21 +483,57 @@ extern "rust-preserve-none" fn op_cold_sync(
 
 #[cold]
 #[inline(never)]
-extern "rust-preserve-none" fn op_cancelled(
+extern "rust-preserve-none" fn op_cancelled<const ACTION: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
     gas_rem: i64,
     sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    unsafe {
+        if ACTION == CANCEL_EXIT_ATOMIC_PROGRESS {
+            // Cold tail-call trampoline: keeps every hot `CANCEL_ATOMIC` jump handler call-free
+            // and prologue-free (zero stack frame / zero register spill on the 63/64 hot path).
+            if let Some(atomic) = (*addr_of!((*vm).cancel_atomic)).as_ref() {
+                let countdown = addr_of_mut!((*vm).tco_cache.progress_countdown);
+                atomic.record_progress_and_reset(&mut *countdown);
+            }
+            if gas_rem >= 0 {
+                dispatch_next!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            }
+            become op_cold_sync(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+        }
+        if gas_rem < 0 {
+            spill_regs(vm, code_ptr, ip, 0, sp_bytes);
+            return TcoExit::OutOfGas;
+        }
+        // When `ACTION == CANCEL_EXIT_ATOMIC_SPILL`, spill the consistent fusion-entry checkpoint
+        // (`pc = cur_ip - 1`, `gas_remaining = pre_gas`, `stack.offset` from `pre_sp`) so the
+        // frame can be cleanly inspected or resumed by replaying any pure fused prefix.
+        // When `ACTION == CANCEL_EXIT_CALLBACK`, preserve the exact `JUMP`/`JUMPI` checkpoint
+        // already spilled by `check_cancelled_cold`.
+        if ACTION == CANCEL_EXIT_ATOMIC_SPILL {
+            spill_regs(vm, code_ptr, ip.sub(1), gas_rem, sp_bytes);
+        }
+    }
+    TcoExit::Cancelled
+}
+
+#[cold]
+#[inline(never)]
+extern "rust-preserve-none" fn op_memory_borrowed(
+    _vm: *mut VM<'_>,
+    _code_ptr: *const u8,
+    _ip: *const u8,
+    _gas_rem: i64,
+    _sp_bytes: isize,
     _stack_end: *mut U256,
     _table: *const TcoHandler,
 ) -> TcoExit {
-    if gas_rem < 0 {
-        unsafe { spill_regs(vm, code_ptr, ip, 0, sp_bytes) };
-        return TcoExit::OutOfGas;
-    }
-    unsafe { spill_regs(vm, code_ptr, ip, gas_rem, sp_bytes) };
-    TcoExit::Cancelled
+    // Preserve the exact pre-jump checkpoint already spilled by `check_cancelled_cold`.
+    TcoExit::MemoryBorrowed
 }
 
 // ============================================================================
@@ -403,26 +543,40 @@ extern "rust-preserve-none" fn op_cancelled(
 /// Cheap fixed-cost binary op using branchless deferred gas.
 macro_rules! def_binop_u256 {
     ($name:ident, $gas:expr, |$lhs:ident, $rhs:ident| $body:block) => {
-        extern "rust-preserve-none" fn $name(
-            vm: *mut VM<'_>,
-            code_ptr: *const u8,
-            ip: *const u8,
-            gas_rem: i64,
-            sp_bytes: isize,
-            stack_end: *mut U256,
-            table: *const TcoHandler,
+        def_binop_u256!(
+            @impl $name,
+            [],
+            $gas,
+            |_vm, _code_ptr, _ip, _gas_rem, _sp_bytes, _stack_end, _table, $lhs, $rhs| $body
+        );
+    };
+    (
+        @impl $name:ident,
+        [$($generics:tt)*],
+        $gas:expr,
+        |$vm:ident, $code_ptr:ident, $ip:ident, $gas_rem:ident, $sp_bytes:ident, $stack_end:ident, $table:ident, $lhs:ident, $rhs:ident| $body:block
+    ) => {
+        #[cfg_attr(target_arch = "x86_64", rustc_align(64))]
+        extern "rust-preserve-none" fn $name<$($generics)*>(
+            $vm: *mut VM<'_>,
+            $code_ptr: *const u8,
+            $ip: *const u8,
+            $gas_rem: i64,
+            $sp_bytes: isize,
+            $stack_end: *mut U256,
+            $table: *const TcoHandler,
         ) -> TcoExit {
-            if sp_bytes < -WORD_BYTES {
-                let new_gas = gas_rem - $gas;
-                let new_sp = sp_bytes + WORD_BYTES;
+            if $sp_bytes < -WORD_BYTES {
+                let new_gas = $gas_rem - $gas;
+                let new_sp = $sp_bytes + WORD_BYTES;
                 unsafe {
-                    let $lhs = *slot_ptr(stack_end, sp_bytes);
-                    let $rhs = &mut *slot_ptr(stack_end, new_sp);
+                    let $lhs = *slot_ptr($stack_end, $sp_bytes);
+                    let $rhs = &mut *slot_ptr($stack_end, new_sp);
                     $body
-                    dispatch_next!(vm, code_ptr, ip, new_gas, new_sp, stack_end, table)
+                    dispatch_next!($vm, $code_ptr, $ip, new_gas, new_sp, $stack_end, $table)
                 }
             } else {
-                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                bail_cold!($vm, $code_ptr, $ip, $gas_rem, $sp_bytes, $stack_end, $table)
             }
         }
     };
@@ -533,9 +687,98 @@ def_binop_u256!(op_sgt, gas_cost::SGT as i64, |lhs, slot| {
     };
     store_u64(slot, res);
 });
-def_binop_u256!(op_eq, gas_cost::EQ as i64, |lhs, rhs| {
-    store_u64(rhs, u64::from(lhs == *rhs));
-});
+def_binop_u256!(
+    @impl op_eq,
+    [const CANCEL_MODE: u8],
+    gas_cost::EQ as i64,
+    |vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table, lhs, rhs| {
+        const { assert!(BYTECODE_PADDING > 32) };
+        let is_eq = lhs == *rhs;
+        // Superinstruction: EQ + PUSH1/PUSH2 + JUMPI (+ JUMPDEST fusion on taken jump).
+        // `EQ` reduces stack depth by 1 (`d <= 1024 => d - 1 <= 1023`), so the subsequent
+        // `PUSH1/PUSH2` can never overflow the 1024-item stack. Active on both canonical
+        // (`CANCEL_NONE`) and atomic-cancel (`CANCEL_ATOMIC`) dispatch; disabled only for
+        // arbitrary `CANCEL_CALLBACK` closures so every taken `JUMPI` polls at the exact boundary.
+        if CANCEL_MODE != CANCEL_CALLBACK {
+            let next_op = *ip;
+            if next_op == 0x61 && *ip.add(3) == 0x57 {
+                let imm = ((*ip.add(1) as usize) << 8) | (*ip.add(2) as usize);
+                if !is_eq {
+                    let fused_gas = gas_rem - 16;
+                    if fused_gas >= 0 {
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(4),
+                            fused_gas,
+                            sp_bytes + 2 * WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
+                    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) {
+                    jump_valid_dest!(
+                        CANCEL_MODE,
+                        vm,
+                        code_ptr,
+                        ip,
+                        imm,
+                        gas_rem,
+                        16,
+                        sp_bytes,
+                        sp_bytes + 2 * WORD_BYTES,
+                        stack_end,
+                        table
+                    )
+                }
+            } else if next_op == 0x60 && *ip.add(2) == 0x57 {
+                let imm = *ip.add(1) as usize;
+                if !is_eq {
+                    let fused_gas = gas_rem - 16;
+                    if fused_gas >= 0 {
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(3),
+                            fused_gas,
+                            sp_bytes + 2 * WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
+                    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) {
+                    jump_valid_dest!(
+                        CANCEL_MODE,
+                        vm,
+                        code_ptr,
+                        ip,
+                        imm,
+                        gas_rem,
+                        16,
+                        sp_bytes,
+                        sp_bytes + 2 * WORD_BYTES,
+                        stack_end,
+                        table
+                    )
+                }
+            }
+            store_u64(rhs, u64::from(is_eq));
+            let next_handler = *table.add(usize::from(next_op));
+            become (next_handler.0)(
+                vm,
+                code_ptr,
+                ip.add(1),
+                gas_rem - (gas_cost::EQ as i64),
+                sp_bytes + WORD_BYTES,
+                stack_end,
+                table,
+            )
+        }
+        store_u64(rhs, u64::from(is_eq));
+    }
+);
 def_binop_u256!(op_and, gas_cost::AND as i64, |lhs, rhs| {
     *rhs = lhs & *rhs;
 });
@@ -624,16 +867,26 @@ extern "rust-preserve-none" fn op_mulmod(
             let modulus = *out;
             if modulus.is_zero() || multiplicand.is_zero() || multiplier.is_zero() {
                 store_u64(out, 0);
-            } else {
+            } else if *addr_of!((*vm).tco_cache.is_native_keccak) {
+                // `is_native_keccak` is cached from the sealed inherent `(dyn Crypto)::is_native_keccak256()`
+                // pointer-identity check, which returns `true` ONLY for the process-wide
+                // `NativeCrypto` singleton (no custom provider override is possible). Call
+                // `NativeCrypto::mulmod256` directly without vtable indirection.
                 let a_bytes = multiplicand.to_big_endian();
                 let b_bytes = multiplier.to_big_endian();
                 let m_bytes = modulus.to_big_endian();
-                let result_bytes =
-                    (*addr_of!((*vm).crypto)).mulmod256(&a_bytes, &b_bytes, &m_bytes);
-                // Reacquire cached_base in case a custom Crypto implementation interacted with a
-                // cloned Memory buffer.
-                (*addr_of_mut!((*vm).current_call_frame.memory)).refresh_cached_base();
+                let result_bytes = ethrex_crypto::Crypto::mulmod256(
+                    &ethrex_crypto::NativeCrypto,
+                    &a_bytes,
+                    &b_bytes,
+                    &m_bytes,
+                );
                 *out = U256::from_big_endian(&result_bytes);
+            } else {
+                // Custom Crypto providers may touch a retained Memory clone or unwind: bail to
+                // the cold path so exact pre-opcode registers are spilled and `tco_cache` is
+                // cleared before invoking user code.
+                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
             }
             dispatch_next!(vm, code_ptr, ip, new_gas, new_sp, stack_end, table)
         }
@@ -682,7 +935,7 @@ extern "rust-preserve-none" fn op_clz(
     }
 }
 
-extern "rust-preserve-none" fn op_iszero<const CHECK_CANCEL: bool>(
+extern "rust-preserve-none" fn op_iszero<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -691,14 +944,14 @@ extern "rust-preserve-none" fn op_iszero<const CHECK_CANCEL: bool>(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
+    const { assert!(BYTECODE_PADDING > 32) };
     if sp_bytes < 0 {
         unsafe {
             // Superinstruction: ISZERO + PUSH1/PUSH2 + JUMPI (+ JUMPDEST fusion on taken jump).
-            // Under cooperative cancellation (non-consensus speculative prewarmer abort), this
-            // preserves identical Ok(Halt)/Err(Cancelled) outcomes at every gas boundary, though
-            // discarded frame state after Err(Cancelled) may differ from `run_dispatch_fast` when
-            // `run_dispatch_fast` absorbs ISZERO into a preceding basic block.
-            if sp_bytes > -STACK_BYTES {
+            // Active on canonical (`CANCEL_NONE`) and atomic-cancel (`CANCEL_ATOMIC`) dispatch;
+            // disabled only for arbitrary `CANCEL_CALLBACK` closures so every taken `JUMPI` polls
+            // at the exact `JUMPI` opcode boundary.
+            if CANCEL_MODE != CANCEL_CALLBACK && sp_bytes > -STACK_BYTES {
                 let next_op = *ip;
                 if next_op == 0x61 && *ip.add(3) == 0x57 {
                     let imm = ((*ip.add(1) as usize) << 8) | (*ip.add(2) as usize);
@@ -720,7 +973,7 @@ extern "rust-preserve-none" fn op_iszero<const CHECK_CANCEL: bool>(
                     } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm)
                     {
                         jump_valid_dest!(
-                            CHECK_CANCEL,
+                            CANCEL_MODE,
                             vm,
                             code_ptr,
                             ip,
@@ -753,7 +1006,7 @@ extern "rust-preserve-none" fn op_iszero<const CHECK_CANCEL: bool>(
                     } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm)
                     {
                         jump_valid_dest!(
-                            CHECK_CANCEL,
+                            CANCEL_MODE,
                             vm,
                             code_ptr,
                             ip,
@@ -1487,18 +1740,32 @@ extern "rust-preserve-none" fn op_calldatacopy(
                 }
                 bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
             }
-            // Fast-path only owned calldata (strictly separate allocation); delegate CallerMemory
-            // to canonical Memory::store_calldata which copies within the shared buffer safely.
-            if let CallData::Owned(src) = &*addr_of!((*vm).current_call_frame.calldata)
-                && let Ok((len, dst)) = size_offset_to_usize(len_u256, dst_u256)
-            {
+            if let Ok((len, dst)) = size_offset_to_usize(len_u256, dst_u256) {
                 let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
                 if dst.checked_add(len).is_some_and(|e| e <= mem.len()) {
                     let words = len.div_ceil(32) as i64;
                     let new_gas = gas_rem - (3 + 3 * words);
                     if new_gas >= 0 {
                         let src_offset = u256_to_usize(src_u256).unwrap_or(usize::MAX);
-                        mem.store_slice_zero_padded_cached(dst, src, src_offset, len);
+                        match &*addr_of!((*vm).current_call_frame.calldata) {
+                            CallData::Owned(src) => {
+                                mem.store_slice_zero_padded_cached(dst, src, src_offset, len);
+                            }
+                            CallData::CallerMemory(range)
+                                if std::rc::Rc::ptr_eq(&range.buffer, &mem.buffer) =>
+                            {
+                                if !mem
+                                    .try_copy_caller_calldata_in_bounds(dst, range, src_offset, len)
+                                {
+                                    bail_cold!(
+                                        vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table
+                                    )
+                                }
+                            }
+                            _ => {
+                                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                            }
+                        }
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -1632,7 +1899,7 @@ extern "rust-preserve-none" fn op_returndatacopy(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
-extern "rust-preserve-none" fn op_jump<const CHECK_CANCEL: bool>(
+extern "rust-preserve-none" fn op_jump<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -1650,7 +1917,7 @@ extern "rust-preserve-none" fn op_jump<const CHECK_CANCEL: bool>(
                 let dest = dest_u256.0[0] as usize;
                 if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
                     jump_valid_dest!(
-                        CHECK_CANCEL,
+                        CANCEL_MODE,
                         vm,
                         code_ptr,
                         ip,
@@ -1669,7 +1936,8 @@ extern "rust-preserve-none" fn op_jump<const CHECK_CANCEL: bool>(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
-extern "rust-preserve-none" fn op_jumpi<const CHECK_CANCEL: bool>(
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
+extern "rust-preserve-none" fn op_jumpi<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -1702,7 +1970,7 @@ extern "rust-preserve-none" fn op_jumpi<const CHECK_CANCEL: bool>(
                 let dest = dest_u256.0[0] as usize;
                 if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
                     jump_valid_dest!(
-                        CHECK_CANCEL,
+                        CANCEL_MODE,
                         vm,
                         code_ptr,
                         ip,
@@ -1820,7 +2088,8 @@ extern "rust-preserve-none" fn op_push0(
     }
 }
 
-extern "rust-preserve-none" fn op_push1<const CHECK_CANCEL: bool>(
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
+extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -1874,9 +2143,11 @@ extern "rust-preserve-none" fn op_push1<const CHECK_CANCEL: bool>(
                     }
                 }
                 // PUSH1 + JUMP (3 + 8 = 11 gas, plus 1 gas fused JUMPDEST)
-                0x56 if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) => {
+                0x56 if CANCEL_MODE != CANCEL_CALLBACK
+                    && (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) =>
+                {
                     jump_valid_dest!(
-                        CHECK_CANCEL,
+                        CANCEL_MODE,
                         vm,
                         code_ptr,
                         ip,
@@ -1890,7 +2161,7 @@ extern "rust-preserve-none" fn op_push1<const CHECK_CANCEL: bool>(
                     )
                 }
                 // PUSH1 + JUMPI (3 + 10 = 13 gas, plus 1 gas fused JUMPDEST on taken branch)
-                0x57 if sp_bytes < 0 => {
+                0x57 if CANCEL_MODE != CANCEL_CALLBACK && sp_bytes < 0 => {
                     if (*slot_ptr(stack_end, sp_bytes)).is_zero() {
                         let new_gas = gas_rem - 13;
                         if new_gas >= 0 {
@@ -1908,7 +2179,7 @@ extern "rust-preserve-none" fn op_push1<const CHECK_CANCEL: bool>(
                     } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm)
                     {
                         jump_valid_dest!(
-                            CHECK_CANCEL,
+                            CANCEL_MODE,
                             vm,
                             code_ptr,
                             ip,
@@ -1941,7 +2212,8 @@ extern "rust-preserve-none" fn op_push1<const CHECK_CANCEL: bool>(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
-extern "rust-preserve-none" fn op_push2<const CHECK_CANCEL: bool>(
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
+extern "rust-preserve-none" fn op_push2<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -1957,9 +2229,11 @@ extern "rust-preserve-none" fn op_push2<const CHECK_CANCEL: bool>(
             let next_op = *ip.add(2);
             match next_op {
                 // PUSH2 + JUMP (3 + 8 = 11 gas, plus 1 gas fused JUMPDEST)
-                0x56 if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) => {
+                0x56 if CANCEL_MODE != CANCEL_CALLBACK
+                    && (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm) =>
+                {
                     jump_valid_dest!(
-                        CHECK_CANCEL,
+                        CANCEL_MODE,
                         vm,
                         code_ptr,
                         ip,
@@ -1973,7 +2247,7 @@ extern "rust-preserve-none" fn op_push2<const CHECK_CANCEL: bool>(
                     )
                 }
                 // PUSH2 + JUMPI (3 + 10 = 13 gas, plus 1 gas fused JUMPDEST on taken branch)
-                0x57 if sp_bytes < 0 => {
+                0x57 if CANCEL_MODE != CANCEL_CALLBACK && sp_bytes < 0 => {
                     if (*slot_ptr(stack_end, sp_bytes)).is_zero() {
                         let new_gas = gas_rem - 13;
                         if new_gas >= 0 {
@@ -1991,7 +2265,7 @@ extern "rust-preserve-none" fn op_push2<const CHECK_CANCEL: bool>(
                     } else if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(imm)
                     {
                         jump_valid_dest!(
-                            CHECK_CANCEL,
+                            CANCEL_MODE,
                             vm,
                             code_ptr,
                             ip,
@@ -2070,6 +2344,7 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2083,6 +2358,38 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
     if sp_bytes > -STACK_BYTES && sp_bytes < -depth_bytes {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
+            if DEPTH == 1 {
+                let next_op = *ip;
+                // DUP2 + SWAP1 fusion: transforms [top, second, ...] into [top, second, second, ...]
+                // in one dispatch without a store-to-load forwarding stall on the pushed slot.
+                if next_op == 0x90 {
+                    let top = *slot_ptr(stack_end, sp_bytes);
+                    let second = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                    *slot_ptr(stack_end, new_sp) = top;
+                    *slot_ptr(stack_end, sp_bytes) = second;
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(1),
+                        gas_rem - 6,
+                        new_sp,
+                        stack_end,
+                        table
+                    )
+                }
+                let val = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                *slot_ptr(stack_end, new_sp) = val;
+                let next_handler = *table.add(usize::from(next_op));
+                become (next_handler.0)(
+                    vm,
+                    code_ptr,
+                    ip.add(1),
+                    gas_rem - 3,
+                    new_sp,
+                    stack_end,
+                    table,
+                )
+            }
             let val = *slot_ptr(stack_end, sp_bytes + depth_bytes);
             *slot_ptr(stack_end, new_sp) = val;
             dispatch_next!(vm, code_ptr, ip, gas_rem - 3, new_sp, stack_end, table)
@@ -2092,6 +2399,7 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_swap1(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2139,6 +2447,7 @@ extern "rust-preserve-none" fn op_swap1(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_swap<const DEPTH: usize>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2454,6 +2763,11 @@ unsafe fn sstore_warm_pre_amsterdam(
         // --- Infallible commit phase ---
         if (*access_ptr).original.is_none() {
             (*access_ptr).original = Some(original_value);
+            if !(*addr_of!((*vm).substate.checkpoints)).is_empty() {
+                let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
+                (*addr_of_mut!((*vm).substate.journal))
+                    .push(SubstateJournalEntry::SlotOriginal(to, key));
+            }
         }
 
         if !hit_cache {
@@ -2696,7 +3010,7 @@ extern "rust-preserve-none" fn op_exit_mem<const IS_REVERT: bool>(
                         mem.cached_base.add(off as usize),
                         len as usize,
                     );
-                    *addr_of_mut!((*vm).current_call_frame.output) = Bytes::copy_from_slice(slice);
+                    *addr_of_mut!((*vm).current_call_frame.output) = ReturnData::from_slice(slice);
                     spill_regs(vm, code_ptr, ip, gas_rem, sp_bytes + 2 * WORD_BYTES);
                     return if IS_REVERT {
                         TcoExit::Revert
@@ -2714,7 +3028,7 @@ extern "rust-preserve-none" fn op_exit_mem<const IS_REVERT: bool>(
 // Compact 2 KiB Fork-Specialized Dispatch Tables (256 entries)
 // ============================================================================
 
-const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHandler; 256] {
+const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandler; 256] {
     let mut t = [TcoHandler(op_cold_sync); 256];
     t[0x00] = TcoHandler(op_stop);
     t[0x01] = TcoHandler(op_add);
@@ -2731,8 +3045,8 @@ const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHan
     t[0x11] = TcoHandler(op_gt);
     t[0x12] = TcoHandler(op_slt);
     t[0x13] = TcoHandler(op_sgt);
-    t[0x14] = TcoHandler(op_eq);
-    t[0x15] = TcoHandler(op_iszero::<CHECK_CANCEL>);
+    t[0x14] = TcoHandler(op_eq::<CANCEL_MODE>);
+    t[0x15] = TcoHandler(op_iszero::<CANCEL_MODE>);
     t[0x16] = TcoHandler(op_and);
     t[0x17] = TcoHandler(op_or);
     t[0x18] = TcoHandler(op_xor);
@@ -2776,8 +3090,8 @@ const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHan
     t[0x53] = TcoHandler(op_mstore8);
     t[0x54] = TcoHandler(op_sload);
     t[0x55] = TcoHandler(op_sstore);
-    t[0x56] = TcoHandler(op_jump::<CHECK_CANCEL>);
-    t[0x57] = TcoHandler(op_jumpi::<CHECK_CANCEL>);
+    t[0x56] = TcoHandler(op_jump::<CANCEL_MODE>);
+    t[0x57] = TcoHandler(op_jumpi::<CANCEL_MODE>);
     t[0x58] = TcoHandler(op_pc);
     t[0x59] = TcoHandler(op_msize);
     t[0x5A] = TcoHandler(op_gas);
@@ -2789,8 +3103,8 @@ const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHan
     }
     t[0x5F] = TcoHandler(op_push0);
 
-    t[0x60] = TcoHandler(op_push1::<CHECK_CANCEL>);
-    t[0x61] = TcoHandler(op_push2::<CHECK_CANCEL>);
+    t[0x60] = TcoHandler(op_push1::<CANCEL_MODE>);
+    t[0x61] = TcoHandler(op_push2::<CANCEL_MODE>);
     t[0x62] = TcoHandler(op_push::<3>);
     t[0x63] = TcoHandler(op_push::<4>);
     t[0x64] = TcoHandler(op_push::<5>);
@@ -2862,22 +3176,32 @@ const fn build_table<const FORK_TIER: u8, const CHECK_CANCEL: bool>() -> [TcoHan
     t
 }
 
-static TCO_TABLE_SHANGHAI: [TcoHandler; 256] = build_table::<FORK_SHANGHAI, false>();
-static TCO_TABLE_CANCUN: [TcoHandler; 256] = build_table::<FORK_CANCUN, false>();
-static TCO_TABLE_OSAKA: [TcoHandler; 256] = build_table::<FORK_OSAKA, false>();
-static TCO_TABLE_SHANGHAI_CANCEL: [TcoHandler; 256] = build_table::<FORK_SHANGHAI, true>();
-static TCO_TABLE_CANCUN_CANCEL: [TcoHandler; 256] = build_table::<FORK_CANCUN, true>();
-static TCO_TABLE_OSAKA_CANCEL: [TcoHandler; 256] = build_table::<FORK_OSAKA, true>();
+static TCO_TABLE_SHANGHAI: [TcoHandler; 256] = build_table::<FORK_SHANGHAI, CANCEL_NONE>();
+static TCO_TABLE_CANCUN: [TcoHandler; 256] = build_table::<FORK_CANCUN, CANCEL_NONE>();
+static TCO_TABLE_OSAKA: [TcoHandler; 256] = build_table::<FORK_OSAKA, CANCEL_NONE>();
+static TCO_TABLE_SHANGHAI_ATOMIC_CANCEL: [TcoHandler; 256] =
+    build_table::<FORK_SHANGHAI, CANCEL_ATOMIC>();
+static TCO_TABLE_CANCUN_ATOMIC_CANCEL: [TcoHandler; 256] =
+    build_table::<FORK_CANCUN, CANCEL_ATOMIC>();
+static TCO_TABLE_OSAKA_ATOMIC_CANCEL: [TcoHandler; 256] =
+    build_table::<FORK_OSAKA, CANCEL_ATOMIC>();
+static TCO_TABLE_SHANGHAI_CANCEL: [TcoHandler; 256] =
+    build_table::<FORK_SHANGHAI, CANCEL_CALLBACK>();
+static TCO_TABLE_CANCUN_CANCEL: [TcoHandler; 256] = build_table::<FORK_CANCUN, CANCEL_CALLBACK>();
+static TCO_TABLE_OSAKA_CANCEL: [TcoHandler; 256] = build_table::<FORK_OSAKA, CANCEL_CALLBACK>();
 
 #[inline(always)]
-fn select_tco_table(fork: Fork, check_cancel: bool) -> *const TcoHandler {
-    match (fork >= Fork::Osaka, fork >= Fork::Cancun, check_cancel) {
-        (true, _, false) => TCO_TABLE_OSAKA.as_ptr(),
-        (true, _, true) => TCO_TABLE_OSAKA_CANCEL.as_ptr(),
-        (false, true, false) => TCO_TABLE_CANCUN.as_ptr(),
-        (false, true, true) => TCO_TABLE_CANCUN_CANCEL.as_ptr(),
-        (false, false, false) => TCO_TABLE_SHANGHAI.as_ptr(),
-        (false, false, true) => TCO_TABLE_SHANGHAI_CANCEL.as_ptr(),
+fn select_tco_table(fork: Fork, cancel_mode: u8) -> *const TcoHandler {
+    match (fork >= Fork::Osaka, fork >= Fork::Cancun, cancel_mode) {
+        (true, _, CANCEL_NONE) => TCO_TABLE_OSAKA.as_ptr(),
+        (true, _, CANCEL_ATOMIC) => TCO_TABLE_OSAKA_ATOMIC_CANCEL.as_ptr(),
+        (true, _, _) => TCO_TABLE_OSAKA_CANCEL.as_ptr(),
+        (false, true, CANCEL_NONE) => TCO_TABLE_CANCUN.as_ptr(),
+        (false, true, CANCEL_ATOMIC) => TCO_TABLE_CANCUN_ATOMIC_CANCEL.as_ptr(),
+        (false, true, _) => TCO_TABLE_CANCUN_CANCEL.as_ptr(),
+        (false, false, CANCEL_NONE) => TCO_TABLE_SHANGHAI.as_ptr(),
+        (false, false, CANCEL_ATOMIC) => TCO_TABLE_SHANGHAI_ATOMIC_CANCEL.as_ptr(),
+        (false, false, _) => TCO_TABLE_SHANGHAI_CANCEL.as_ptr(),
     }
 }
 
@@ -2891,7 +3215,16 @@ impl VM<'_> {
     pub(crate) fn run_dispatch_tco(&mut self) -> Result<ContextResult, VMError> {
         let mut error = OnceCell::<VMError>::new();
         let opcode_table = self.opcode_table;
-        let tco_table = select_tco_table(self.env.config.fork, self.cancel_check.is_some());
+        let cancel_mode = if self.cancel_check.is_some() {
+            CANCEL_CALLBACK
+        } else if let Some(atomic) = self.cancel_atomic {
+            self.tco_cache.progress_countdown = if atomic.has_progress() { 1 } else { u32::MAX };
+            CANCEL_ATOMIC
+        } else {
+            self.tco_cache.progress_countdown = 0;
+            CANCEL_NONE
+        };
+        let tco_table = select_tco_table(self.env.config.fork, cancel_mode);
         self.tco_cache.is_native_keccak = self.crypto.is_native_keccak256();
         self.tco_cache.clear_pointers();
 
@@ -2900,7 +3233,7 @@ impl VM<'_> {
             // (a child call or slow op may have reallocated the shared backing Vec<u8> or
             // rehashed DB maps). Capture `has_tx_reads` BEFORE creating `db_ptr` so in-chain
             // env opcodes never touch `VM::db` directly while `db_ptr` is live.
-            self.current_call_frame.memory.refresh_cached_base();
+            self.current_call_frame.memory.refresh_cached_base()?;
             self.tco_cache.enter_chain(self.db);
 
             // Invalidate all per-TCO-chain raw pointers on both normal exit and panic unwind
@@ -2937,6 +3270,11 @@ impl VM<'_> {
                 TcoExit::Cancelled => {
                     return Err(VMError::from(InternalError::Custom(
                         "execution cancelled".to_string(),
+                    )));
+                }
+                TcoExit::MemoryBorrowed => {
+                    return Err(VMError::from(InternalError::Custom(
+                        "EVM memory backing buffer is actively borrowed".to_owned(),
                     )));
                 }
                 TcoExit::Stop => OpcodeResult::Halt,
@@ -5891,23 +6229,33 @@ mod tests {
         let sender = Address::from_low_u64_be(0x1001);
         let target = Address::from_low_u64_be(0x7401);
 
-        // Pre-populated memory [0..64] + warm storage slot 1 (0xCAFE):
-        // 1. Cold SSTORE(1, 0xCAFE) -> warms slot 1 and writes 0xCAFE.
-        // 2. Warm SLOAD(1); POP -> populates cached_to_account, last_slot_ptr, last_access_ptr.
-        // 3. Taken JUMP -> polls check_cancelled_cold while all 3 slot pointers are non-null.
-        // 4. Immediately reads refreshed cached_base via native KECCAK256(0, 64), performs another
-        //    warm SLOAD(1) after slot pointers were cleared, and returns (hash || slot1).
+        // Pre-populated memory [0..64] + warm storage slot 1:
+        // 1. Cold SSTORE(1, 0xCAFE) -> canonical warms slot 1 and writes 0xCAFE.
+        // 2. Warm SSTORE(1, 0xBEEF) in the TCO chain -> mutates storage + populates TcoSlotCache!
+        // 3. PUSH2 0x4242 -> non-empty stack at the jump checkpoint!
+        // 4. Taken JUMP -> polls check_cancelled_cold while all 3 slot pointers are non-null,
+        //    with an in-chain warm write committed and 1 live word on the stack.
+        // 5. Immediately reads refreshed cached_base via native KECCAK256(0, 64), performs another
+        //    warm SLOAD(1) (0xBEEF), stores the live stack word (0x4242), and returns 96 bytes.
+        // Byte offsets:
+        //   0..6:   61 CA FE 60 01 55       (cold SSTORE(1, 0xCAFE))
+        //   6..12:  61 BE EF 60 01 55       (in-chain warm SSTORE(1, 0xBEEF))
+        //   12..15: 61 42 42                (PUSH2 0x4242 — live stack word)
+        //   15..18: 60 12 56                (PUSH1 18; JUMP)
+        //   18:     5B                      (JUMPDEST)
         let bc = vec![
             0x61, 0xCA, 0xFE, 0x60, 0x01, 0x55, // cold SSTORE(1, 0xCAFE) -> warms slot 1
-            0x60, 0x01, 0x54, 0x50, // warm SLOAD(1); POP -> populates TcoSlotCache pointers
-            0x60, 0x0D, 0x56, // PUSH1 13; JUMP (taken jump -> check_cancelled_cold)
-            0x5B, // JUMPDEST (pc = 13)
+            0x61, 0xBE, 0xEF, 0x60, 0x01, 0x55, // warm SSTORE(1, 0xBEEF) in TCO chain
+            0x61, 0x42, 0x42, // PUSH2 0x4242 (live stack word across checkpoint)
+            0x60, 0x12, 0x56, // PUSH1 18; JUMP (taken jump -> check_cancelled_cold)
+            0x5B, // JUMPDEST (pc = 18)
+            0x60, 0x40, 0x52, // MSTORE(0x40, 0x4242) — consumes live stack word
             0x60, 0x40, 0x5F, 0x20, // KECCAK256(0, 64) — immediately reads cached_base!
             0x5F, 0x52, // MSTORE(0, hash)
             0x60, 0x01,
             0x54, // warm SLOAD(1) after check_cancelled_cold cleared slot pointers
-            0x60, 0x20, 0x52, // MSTORE(0x20, 0xCAFE)
-            0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64) — immediately reads cached_base!
+            0x60, 0x20, 0x52, // MSTORE(0x20, 0xBEEF)
+            0x60, 0x60, 0x5F, 0xF3, // RETURN(0, 96) — immediately reads cached_base!
         ];
         let code = Code::from_bytecode_unchecked(
             Bytes::copy_from_slice(&bc),
@@ -5950,9 +6298,12 @@ mod tests {
         )
         .unwrap();
         vm_tco.prepare_execution().unwrap();
-        let initial_bytes: [u8; 64] =
+        // Seed 96 logical bytes so the first post-callback `MSTORE(0x40, 0x4242)` is ALREADY
+        // in-bounds (`0x40 + 32 = 96 <= 96`) and writes directly through `cached_base` refreshed
+        // by `CancelCleanupGuard` (never triggering a memory-growth refresh).
+        let initial_bytes: [u8; 96] =
             core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
-        let replacement_bytes: [u8; 64] =
+        let replacement_bytes: [u8; 96] =
             core::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(9));
         vm_tco
             .current_call_frame
@@ -6018,16 +6369,26 @@ mod tests {
         assert_eq!(res_tco, res_fast);
         assert_eq!(
             &res_tco.output[0..32],
-            &ethrex_crypto::keccak::keccak_hash(replacement_bytes)[..]
+            &ethrex_crypto::keccak::keccak_hash(&replacement_bytes[..64])[..]
         );
         assert_eq!(
             U256::from_big_endian(&res_tco.output[32..64]),
-            U256::from(0xCAFE)
+            U256::from(0xBEEF)
+        );
+        assert_eq!(
+            U256::from_big_endian(&res_tco.output[64..96]),
+            U256::from(0x4242)
         );
 
-        // Also verify `cancel_check` returning `true` OR panicking after `reset_for_reuse()` on a
-        // retained `Memory` clone leaves the live frame memory intact and clears all populated
-        // `tco_cache` pointers (cached_to_account, last_slot_ptr, last_access_ptr, db_ptr).
+        // Also verify `cancel_check` returning `true` OR panicking after swapping the backing
+        // `Vec<u8>` to a distinct address:
+        // 1. `CancelCleanupGuard` refreshes `cached_base` to the new buffer address on BOTH
+        //    cancellation (`true`) and unwind (`panic!`).
+        // 2. All populated `tco_cache` pointers are cleared on exit / unwind.
+        // 3. On panic unwind, `check_cancelled_cold` spilled the exact pre-jump checkpoint
+        //    (`pc == 15`, after the in-chain `SSTORE(1, 0xBEEF)` and `PUSH2 0x4242`), so catching
+        //    the panic and resuming `run_dispatch_tco()` completes cleanly without replaying the
+        //    pre-jump `SSTORE` and matches canonical `res_fast`.
         for should_panic in [false, true] {
             let mut db_cb = GeneralizedDatabase::new(Arc::new(MultiContractDb {
                 sender,
@@ -6049,18 +6410,22 @@ mod tests {
                 .memory
                 .store_data(0, &initial_bytes)
                 .unwrap();
+            let old_addr = vm_cb.current_call_frame.memory.buffer_addr();
             RETAINED_MEM.with(|cell| {
                 *cell.borrow_mut() = Some(vm_cb.current_call_frame.memory.clone());
             });
             let cb = || {
                 RETAINED_MEM.with(|cell| {
                     if let Some(m) = cell.borrow_mut().as_mut() {
-                        m.reset_for_reuse();
+                        let replacement = replacement_bytes.to_vec();
+                        let old_buf = std::mem::replace(&mut *m.buffer.borrow_mut(), replacement);
+                        assert_ne!(old_buf.as_ptr().addr(), m.buffer.borrow().as_ptr().addr());
+                        drop(old_buf);
                     }
                 });
                 #[allow(clippy::panic)]
                 if should_panic {
-                    panic!("simulated cancel_check panic after memory reset");
+                    panic!("simulated cancel_check panic after backing buffer swap");
                 }
                 true
             };
@@ -6081,8 +6446,2190 @@ mod tests {
             assert!(vm_cb.tco_cache.cached_to_account.is_null());
             assert!(vm_cb.tco_cache.last_slot_ptr.is_null());
             assert!(vm_cb.tco_cache.last_access_ptr.is_null());
-            let recovered = vm_cb.current_call_frame.memory.load_range(0, 64).unwrap();
-            assert_eq!(recovered.as_ref(), &initial_bytes[..]);
+            let new_addr = vm_cb.current_call_frame.memory.buffer_addr();
+            assert_ne!(old_addr, new_addr);
+            assert_eq!(
+                vm_cb.current_call_frame.memory.cached_base.addr(),
+                new_addr,
+                "CancelCleanupGuard must refresh cached_base on both cancel and unwind"
+            );
+            let recovered = vm_cb.current_call_frame.memory.load_range(0, 96).unwrap();
+            assert_eq!(recovered.as_ref(), &replacement_bytes[..]);
+            // Both cancellation (`false`) and panic unwind (`true`) must preserve the exact
+            // pre-jump checkpoint (`pc == 17`, at `JUMP` itself, strictly after cold
+            // `SSTORE(1, 0xCAFE)`, in-chain warm `SSTORE(1, 0xBEEF)`, `PUSH2 0x4242`, and
+            // `PUSH1 18`), with `[18, 0x4242]` on the stack so resuming matches `res_fast`.
+            assert_eq!(vm_cb.current_call_frame.pc, 17);
+            assert_eq!(vm_cb.current_call_frame.stack.len(), 2);
+            assert_eq!(
+                *vm_cb.current_call_frame.stack.top_mut().unwrap(),
+                U256::from(18)
+            );
+            vm_cb.cancel_check = None;
+            let resumed = vm_cb.run_dispatch_tco().unwrap();
+            assert_eq!(resumed, res_fast);
+        }
+
+        // Also verify `cancel_check` truncating the shared backing `Vec<u8>` via a retained clone
+        // and returning `false`: `check_cancelled_cold` restores the backing buffer outside `Drop`
+        // so the subsequent in-bounds `MSTORE` + `KECCAK256` + `RETURN` stay memory-safe.
+        let mut db_trunc = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+            sender,
+            contracts: vec![(target, code)],
+        }));
+        let mut vm_trunc = VM::new(
+            make_env(),
+            &mut db_trunc,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_trunc.prepare_execution().unwrap();
+        vm_trunc
+            .current_call_frame
+            .memory
+            .store_data(0, &initial_bytes)
+            .unwrap();
+        RETAINED_MEM.with(|cell| {
+            *cell.borrow_mut() = Some(vm_trunc.current_call_frame.memory.clone());
+        });
+        let trunc_cb = || {
+            RETAINED_MEM.with(|cell| {
+                if let Some(m) = cell.borrow_mut().as_mut() {
+                    m.buffer.borrow_mut().clear();
+                }
+            });
+            false
+        };
+        vm_trunc.cancel_check = Some(&trunc_cb);
+        let res_trunc = vm_trunc.run_dispatch_tco().unwrap();
+        RETAINED_MEM.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        assert_eq!(
+            &res_trunc.output[0..32],
+            &ethrex_crypto::keccak::keccak_hash([0u8; 64])[..]
+        );
+        assert_eq!(
+            U256::from_big_endian(&res_trunc.output[32..64]),
+            U256::from(0xBEEF)
+        );
+        assert_eq!(
+            U256::from_big_endian(&res_trunc.output[64..96]),
+            U256::from(0x4242)
+        );
+    }
+
+    #[test]
+    fn tco_custom_mulmod_panic_spills_registers_and_refreshes_memory() {
+        use ethrex_crypto::{Crypto, NativeCrypto};
+        use std::cell::RefCell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        thread_local! {
+            static MULMOD_MEM: RefCell<Option<crate::memory::Memory>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Debug)]
+        struct PanicMulModCrypto {
+            should_panic: AtomicBool,
+        }
+        impl Crypto for PanicMulModCrypto {
+            fn mulmod256(&self, a: &[u8; 32], b: &[u8; 32], m: &[u8; 32]) -> [u8; 32] {
+                if self.should_panic.load(Ordering::Relaxed) {
+                    MULMOD_MEM.with(|cell| {
+                        if let Some(mem) = cell.borrow_mut().as_mut() {
+                            let replacement = vec![0x5Au8; 64];
+                            let old = std::mem::replace(&mut *mem.buffer.borrow_mut(), replacement);
+                            assert_ne!(old.as_ptr().addr(), mem.buffer.borrow().as_ptr().addr());
+                            drop(old);
+                        }
+                    });
+                    #[allow(clippy::panic)]
+                    {
+                        panic!("simulated custom mulmod256 panic after memory swap");
+                    }
+                }
+                NativeCrypto.mulmod256(a, b, m)
+            }
+        }
+
+        let sender = Address::from_low_u64_be(0x1004);
+        let target = Address::from_low_u64_be(0x8004);
+        // 0..6:   PUSH2 0xCAFE; PUSH1 1; SSTORE (cold)
+        // 6..12:  PUSH2 0xBEEF; PUSH1 1; SSTORE (warm in-chain)
+        // 12..15: PUSH2 0x7777 (live word on stack)
+        // 15..22: PUSH1 11; PUSH1 7; PUSH1 5; MULMOD (at pc=21; result = (5*7)%11 = 2)
+        // 22..24: PUSH0; MSTORE (mem[0..32] = 2)
+        // 24..27: PUSH1 32; MSTORE (mem[32..64] = 0x7777)
+        // 27..31: PUSH1 64; PUSH0; RETURN
+        let bc = vec![
+            0x61, 0xCA, 0xFE, 0x60, 0x01, 0x55, // 0..6
+            0x61, 0xBE, 0xEF, 0x60, 0x01, 0x55, // 6..12
+            0x61, 0x77, 0x77, // 12..15
+            0x60, 0x0B, 0x60, 0x07, 0x60, 0x05, 0x09, // 15..22 (MULMOD at pc=21)
+            0x5F, 0x52, // 22..24
+            0x60, 0x20, 0x52, // 24..27
+            0x60, 0x40, 0x5F, 0xF3, // 27..31
+        ];
+        let code = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&bc),
+            H256(ethrex_crypto::keccak::keccak_hash(&bc)),
+        );
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 1,
+            gas_limit: 500_000,
+            to: TxKind::Call(target),
+            ..Default::default()
+        });
+        let make_env = || {
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: 500_000,
+                block_gas_limit: 30_000_000,
+                ..Default::default()
+            };
+            env.config.fork = Fork::Osaka;
+            env
+        };
+
+        let mut db_fast = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+            sender,
+            contracts: vec![(target, code.clone())],
+        }));
+        let mut vm_fast = VM::new(
+            make_env(),
+            &mut db_fast,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_fast.prepare_execution().unwrap();
+        vm_fast
+            .current_call_frame
+            .memory
+            .store_data(0, &[0x5Au8; 64])
+            .unwrap();
+        let res_fast = vm_fast.run_dispatch_fast().unwrap();
+
+        let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+            sender,
+            contracts: vec![(target, code)],
+        }));
+        let crypto = PanicMulModCrypto {
+            should_panic: AtomicBool::new(true),
+        };
+        let mut vm = VM::new(
+            make_env(),
+            &mut db,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            &crypto,
+            None,
+        )
+        .unwrap();
+        vm.prepare_execution().unwrap();
+        vm.current_call_frame
+            .memory
+            .store_data(0, &[0x11u8; 64])
+            .unwrap();
+        let old_addr = vm.current_call_frame.memory.buffer_addr();
+        MULMOD_MEM.with(|cell| {
+            *cell.borrow_mut() = Some(vm.current_call_frame.memory.clone());
+        });
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = vm.run_dispatch_tco();
+        }));
+        MULMOD_MEM.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        assert!(caught.is_err(), "expected simulated custom mulmod256 panic");
+
+        // All TCO cache pointers must be cleared, `cached_base` refreshed to the new buffer, and
+        // `pc` / `stack` / `gas_remaining` preserved at an exact retryable pre-`MULMOD` checkpoint
+        // (`pc == 21`, stack `[5, 7, 11, 0x7777]`, prior warm `SSTORE(1, 0xBEEF)` committed).
+        assert!(vm.tco_cache.db_ptr.is_null());
+        assert!(vm.tco_cache.cached_to_account.is_null());
+        assert!(vm.tco_cache.last_slot_ptr.is_null());
+        assert!(vm.tco_cache.last_access_ptr.is_null());
+        let new_addr = vm.current_call_frame.memory.buffer_addr();
+        assert_ne!(old_addr, new_addr);
+        assert_eq!(vm.current_call_frame.memory.cached_base.addr(), new_addr);
+        assert_eq!(vm.current_call_frame.pc, 21);
+        assert_eq!(vm.current_call_frame.stack.len(), 4);
+        assert_eq!(
+            *vm.current_call_frame.stack.top_mut().unwrap(),
+            U256::from(5)
+        );
+        let slot_val = vm
+            .db
+            .current_accounts_state
+            .get(&target)
+            .and_then(|acc| acc.storage.get(&H256::from_low_u64_be(1)))
+            .copied();
+        assert_eq!(slot_val, Some(U256::from(0xBEEF)));
+
+        // Disabling the panic flag and resuming `run_dispatch_tco()` must retry `MULMOD` cleanly
+        // without replaying prior state writes and match canonical `res_fast` identically.
+        crypto.should_panic.store(false, Ordering::Relaxed);
+        let resumed = vm.run_dispatch_tco().unwrap();
+        assert_eq!(resumed, res_fast);
+        assert_eq!(U256::from_big_endian(&resumed.output[0..32]), U256::from(2));
+        assert_eq!(
+            U256::from_big_endian(&resumed.output[32..64]),
+            U256::from(0x7777)
+        );
+    }
+
+    #[test]
+    fn all_three_dispatchers_match_on_jump_and_jumpi_cancel_unwind_and_resume() {
+        let sender = Address::from_low_u64_be(0x1005);
+        let target = Address::from_low_u64_be(0x8005);
+
+        // Four cases covering valid `JUMP`, valid taken `JUMPI`, quickened basic-block
+        // `PUSH0; DUP1; ISZERO; PUSH1; JUMPI`, and invalid-destination `JUMP` (cold path). Every
+        // case performs a prior `MSTORE(0, 0xCAFE)` and pushes a live stack word `0x1234` before
+        // the jump so a stale checkpoint would replay writes or diverge.
+        let cases: &[(&str, Vec<u8>, bool)] = &[
+            (
+                "valid_jump",
+                vec![
+                    0x61, 0xCA, 0xFE, 0x5F, 0x52, // MSTORE(0, 0xCAFE)
+                    0x61, 0x12, 0x34, // PUSH2 0x1234 (live word across jump)
+                    0x60, 0x0B, 0x56, // PUSH1 11; JUMP
+                    0x5B, // JUMPDEST (pc = 11)
+                    0x60, 0x20, 0x52, // MSTORE(0x20, 0x1234)
+                    0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+                ],
+                true,
+            ),
+            (
+                "taken_jumpi",
+                vec![
+                    0x61, 0xCA, 0xFE, 0x5F, 0x52, // MSTORE(0, 0xCAFE)
+                    0x61, 0x12, 0x34, // PUSH2 0x1234
+                    0x60, 0x01, // PUSH1 1 (cond = true)
+                    0x60, 0x0D, 0x57, // PUSH1 13; JUMPI
+                    0x5B, // JUMPDEST (pc = 13)
+                    0x60, 0x20, 0x52, // MSTORE(0x20, 0x1234)
+                    0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+                ],
+                true,
+            ),
+            (
+                "iszero_push1_jumpi_quickened",
+                vec![
+                    0x61, 0xCA, 0xFE, 0x5F, 0x52, // MSTORE(0, 0xCAFE)
+                    0x61, 0x12, 0x34, // PUSH2 0x1234
+                    0x5F, 0x80, 0x15, // PUSH0; DUP1; ISZERO (quickened basic block!)
+                    0x60, 0x0E, 0x57, // PUSH1 14; JUMPI
+                    0x5B, // JUMPDEST (pc = 14)
+                    0x50, // POP extra 0 from DUP1
+                    0x60, 0x20, 0x52, // MSTORE(0x20, 0x1234)
+                    0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+                ],
+                true,
+            ),
+            (
+                "invalid_jump_cold",
+                vec![
+                    0x61, 0xCA, 0xFE, 0x5F, 0x52, // MSTORE(0, 0xCAFE)
+                    0x61, 0x12, 0x34, // PUSH2 0x1234
+                    0x60, 0x7F, 0x56, // PUSH1 0x7F (invalid dest); JUMP (cold path)
+                ],
+                false,
+            ),
+        ];
+
+        for (label, bc, expect_success) in cases {
+            let code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(bc),
+                H256(ethrex_crypto::keccak::keccak_hash(bc)),
+            );
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 200_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            });
+            let make_env = || {
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 200_000,
+                    block_gas_limit: 30_000_000,
+                    ..Default::default()
+                };
+                env.config.fork = Fork::Osaka;
+                env
+            };
+
+            // Baseline canonical result + struct-log trace (no cancel callback).
+            let mut db_ref = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code.clone())],
+            }));
+            let mut vm_ref = VM::new(
+                make_env(),
+                &mut db_ref,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_ref.opcode_tracer.active = true;
+            vm_ref.opcode_tracer.cfg.disable_storage = true;
+            vm_ref.prepare_execution().unwrap();
+            let baseline = vm_ref.run_execution().unwrap();
+            let step_key = |steps: &[ethrex_common::tracing::OpcodeStep]| {
+                steps
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.pc,
+                            s.op,
+                            s.gas,
+                            s.gas_cost,
+                            s.depth,
+                            s.refund,
+                            s.error.clone(),
+                            s.stack.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let baseline_logs = step_key(&vm_ref.opcode_tracer.take_result().steps);
+            assert_eq!(baseline.is_success(), *expect_success, "{label}");
+
+            for should_panic in [false, true] {
+                let mut snapshots = Vec::new();
+                for mode in ["canonical", "fast", "tco"] {
+                    let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                        sender,
+                        contracts: vec![(target, code.clone())],
+                    }));
+                    let mut vm = VM::new(
+                        make_env(),
+                        &mut db,
+                        &tx,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )
+                    .unwrap();
+                    if mode == "canonical" {
+                        vm.opcode_tracer.active = true;
+                        vm.opcode_tracer.cfg.disable_storage = true;
+                    }
+                    vm.prepare_execution().unwrap();
+                    let cb = || {
+                        #[allow(clippy::panic)]
+                        if should_panic {
+                            panic!("simulated cancel_check panic");
+                        }
+                        true
+                    };
+                    vm.cancel_check = Some(&cb);
+                    let run_once = |vm: &mut VM<'_>| match mode {
+                        "canonical" => vm.run_execution(),
+                        "fast" => vm.run_dispatch_fast(),
+                        "tco" => vm.run_dispatch_tco(),
+                        _ => unreachable!(),
+                    };
+                    if should_panic {
+                        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _ = run_once(&mut vm);
+                        }));
+                        assert!(caught.is_err(), "{label}/{mode}: expected panic");
+                    } else {
+                        let err = run_once(&mut vm).unwrap_err();
+                        assert!(
+                            format!("{err:?}").contains("cancelled"),
+                            "{label}/{mode}: expected cancel error, got {err:?}"
+                        );
+                    }
+                    // Capture exact post-cancel/post-unwind checkpoint, clear callback, and resume.
+                    let checkpoint = (
+                        vm.current_call_frame.pc,
+                        vm.current_call_frame.gas_remaining,
+                        vm.current_call_frame.stack.clone(),
+                    );
+                    vm.cancel_check = None;
+                    let resumed = run_once(&mut vm).unwrap();
+                    assert_eq!(
+                        resumed, baseline,
+                        "{label}/{mode} (panic={should_panic}): resumed result diverged from baseline"
+                    );
+                    if mode == "canonical" {
+                        let resumed_logs = step_key(&vm.opcode_tracer.take_result().steps);
+                        assert_eq!(
+                            resumed_logs, baseline_logs,
+                            "{label} (panic={should_panic}): resumed canonical trace must have no incomplete or duplicate steps"
+                        );
+                    }
+                    snapshots.push((mode, checkpoint));
+                }
+                // All THREE dispatchers (`canonical`, `fast` with quickening, and `tco`) must
+                // expose the exact same pre-jump `(pc, gas_remaining, stack)` checkpoint on BOTH
+                // cancellation and panic unwind for every case!
+                assert_eq!(
+                    snapshots[0].1, snapshots[1].1,
+                    "{label} (panic={should_panic}): canonical vs fast checkpoint mismatch"
+                );
+                assert_eq!(
+                    snapshots[1].1, snapshots[2].1,
+                    "{label} (panic={should_panic}): fast vs tco checkpoint mismatch"
+                );
+            }
+        }
+
+        // Nested child-frame truncating-panic resume parity: a parent frame passes caller-memory
+        // calldata into a child frame with nonempty memory; `cancel_check` clears the shared
+        // backing `Vec<u8>` and panics. Catching the panic, clearing `cancel_check`, and resuming
+        // into `JUMPDEST; CALLDATALOAD` must repair the backing buffer identically across ALL
+        // THREE dispatchers (`canonical`, `fast`, `tco`).
+        {
+            let child_addr = Address::from_low_u64_be(0x8006);
+            // Child: MSTORE(0, 0xAAAA); PUSH1 10; JUMP; JUMPDEST; PUSH0; CALLDATALOAD; PUSH0; MSTORE; RETURN(0, 32)
+            let child_bc = vec![
+                0x61, 0xAA, 0xAA, 0x5F, 0x52, // MSTORE(0, 0xAAAA) (nonempty child memory)
+                0x60, 0x08, 0x56, // PUSH1 8; JUMP
+                0x5B, // JUMPDEST (pc = 8)
+                0x5F, 0x35, // CALLDATALOAD(0) from CallerMemory
+                0x5F, 0x52, // MSTORE(0, word)
+                0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+            ];
+            // Parent: MSTORE(0, 0x1122); STATICCALL(gas, child, 0, 32, 0x40, 32); RETURN(0x40, 32)
+            let parent_bc = vec![
+                0x61, 0x11, 0x22, 0x5F, 0x52, // MSTORE(0, 0x1122)
+                0x60, 0x20, 0x60, 0x40, // retSize = 32, retOffset = 0x40
+                0x60, 0x20, 0x5F, // argsSize = 32, argsOffset = 0
+                0x61, 0x80, 0x06, // child address 0x8006
+                0x5A, 0xFA, // GAS; STATICCALL
+                0x50, // POP ok
+                0x60, 0x20, 0x60, 0x40, 0xF3, // RETURN(0x40, 32)
+            ];
+            let child_code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&child_bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&child_bc)),
+            );
+            let parent_code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&parent_bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&parent_bc)),
+            );
+            let nested_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 200_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            });
+            thread_local! {
+                static NESTED_MEM: std::cell::RefCell<Option<crate::memory::Memory>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let mut results = Vec::new();
+            for mode in ["canonical", "fast", "tco"] {
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![
+                        (target, parent_code.clone()),
+                        (child_addr, child_code.clone()),
+                    ],
+                }));
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 200_000,
+                    block_gas_limit: 30_000_000,
+                    ..Default::default()
+                };
+                env.config.fork = Fork::Osaka;
+                let mut vm = VM::new(
+                    env,
+                    &mut db,
+                    &nested_tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                if mode == "canonical" {
+                    vm.opcode_tracer.active = true;
+                    vm.opcode_tracer.cfg.disable_storage = true;
+                }
+                vm.prepare_execution().unwrap();
+                NESTED_MEM.with(|cell| {
+                    *cell.borrow_mut() = Some(vm.current_call_frame.memory.clone());
+                });
+                let cb = || {
+                    NESTED_MEM.with(|cell| {
+                        if let Some(m) = cell.borrow_mut().as_mut() {
+                            m.buffer.borrow_mut().clear();
+                        }
+                    });
+                    #[allow(clippy::panic)]
+                    {
+                        panic!("simulated nested-frame truncating cancel_check panic");
+                    }
+                };
+                vm.cancel_check = Some(&cb);
+                let run_once = |vm: &mut VM<'_>| match mode {
+                    "canonical" => vm.run_execution(),
+                    "fast" => vm.run_dispatch_fast(),
+                    "tco" => vm.run_dispatch_tco(),
+                    _ => unreachable!(),
+                };
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = run_once(&mut vm);
+                }));
+                NESTED_MEM.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                assert!(caught.is_err(), "{mode}: expected truncating panic");
+                // Child frame is active with cleared shared buffer (`buf.len() == 0`).
+                assert_eq!(vm.current_call_frame.memory.buffer.borrow().len(), 0);
+                vm.cancel_check = None;
+                let resumed = run_once(&mut vm).unwrap();
+                assert!(resumed.is_success(), "{mode}: expected success on resume");
+                assert_eq!(resumed.output.as_ref(), &[0u8; 32]);
+                results.push(resumed);
+            }
+            assert_eq!(results[0], results[1], "canonical vs fast nested resume");
+            assert_eq!(results[1], results[2], "fast vs tco nested resume");
+        }
+
+        // Zero-output precompile truncation parity: a nested frame executes a zero-return-size
+        // `STATICCALL` to `SHA2_256` whose custom `Crypto::sha256` clears the shared backing
+        // buffer through a retained `Memory` clone, then immediately executes `CALLDATALOAD(0)`.
+        // All THREE dispatchers (`canonical` with tracing, `fast`, and `tco`) must repair the
+        // backing buffer after the precompile returns and produce identical results.
+        {
+            use ethrex_crypto::{Crypto, NativeCrypto};
+            thread_local! {
+                static PRECOMPILE_TRUNC_MEM: std::cell::RefCell<Option<crate::memory::Memory>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            #[derive(Debug)]
+            struct TruncatingShaCrypto;
+            impl Crypto for TruncatingShaCrypto {
+                fn sha256(&self, input: &[u8]) -> [u8; 32] {
+                    PRECOMPILE_TRUNC_MEM.with(|cell| {
+                        if let Some(m) = cell.borrow_mut().as_mut() {
+                            m.buffer.borrow_mut().clear();
+                        }
+                    });
+                    NativeCrypto.sha256(input)
+                }
+            }
+            let child_addr = Address::from_low_u64_be(0x8007);
+            // Child: STATICCALL(gas, SHA2_256, 0, 32, 0, 0) [retSize = 0!]; CALLDATALOAD(0); MSTORE(0); RETURN(0, 32)
+            let child_bc = vec![
+                0x5F, 0x5F, // retSize = 0, retOffset = 0
+                0x60, 0x20, 0x5F, // argsSize = 32, argsOffset = 0
+                0x60, 0x02, // precompile 0x02 (SHA2_256)
+                0x5A, 0xFA, // GAS; STATICCALL
+                0x50, // POP ok
+                0x5F, 0x35, // CALLDATALOAD(0) from CallerMemory
+                0x5F, 0x52, // MSTORE(0, word)
+                0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+            ];
+            let parent_bc = vec![
+                0x61, 0x11, 0x22, 0x5F, 0x52, // MSTORE(0, 0x1122)
+                0x60, 0x20, 0x60, 0x40, // retSize = 32, retOffset = 0x40
+                0x60, 0x20, 0x5F, // argsSize = 32, argsOffset = 0
+                0x61, 0x80, 0x07, // child address 0x8007
+                0x5A, 0xFA, // GAS; STATICCALL
+                0x50, // POP ok
+                0x60, 0x20, 0x60, 0x40, 0xF3, // RETURN(0x40, 32)
+            ];
+            let child_code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&child_bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&child_bc)),
+            );
+            let parent_code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&parent_bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&parent_bc)),
+            );
+            let trunc_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 200_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            });
+            let mut results = Vec::new();
+            for mode in ["canonical", "fast", "tco"] {
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![
+                        (target, parent_code.clone()),
+                        (child_addr, child_code.clone()),
+                    ],
+                }));
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 200_000,
+                    block_gas_limit: 30_000_000,
+                    ..Default::default()
+                };
+                env.config.fork = Fork::Osaka;
+                let mut vm = VM::new(
+                    env,
+                    &mut db,
+                    &trunc_tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    &TruncatingShaCrypto,
+                    None,
+                )
+                .unwrap();
+                if mode == "canonical" {
+                    vm.opcode_tracer.active = true;
+                    vm.opcode_tracer.cfg.disable_storage = true;
+                }
+                vm.prepare_execution().unwrap();
+                PRECOMPILE_TRUNC_MEM.with(|cell| {
+                    *cell.borrow_mut() = Some(vm.current_call_frame.memory.clone());
+                });
+                let res = match mode {
+                    "canonical" => vm.run_execution().unwrap(),
+                    "fast" => vm.run_dispatch_fast().unwrap(),
+                    "tco" => vm.run_dispatch_tco().unwrap(),
+                    _ => unreachable!(),
+                };
+                PRECOMPILE_TRUNC_MEM.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                assert!(res.is_success(), "{mode}: expected success");
+                assert_eq!(res.output.as_ref(), &[0u8; 32]);
+                results.push(res);
+            }
+            assert_eq!(
+                results[0], results[1],
+                "canonical vs fast zero-output precompile truncation"
+            );
+            assert_eq!(
+                results[1], results[2],
+                "fast vs tco zero-output precompile truncation"
+            );
+        }
+
+        // Panicking precompile callback unwind + resume parity across ALL THREE dispatchers:
+        // a custom `Crypto::sha256` clears the shared buffer and panics inside `STATICCALL`;
+        // `PrecompileCallUnwindGuard` pushes `FAIL` (0), clears `last_opcode_gas_cost`, finalizes
+        // the `STATICCALL` step cleanly, and refreshes memory on resume so all three dispatchers
+        // complete identically without stack underflow or leaked CALL gas-cost overrides.
+        {
+            use ethrex_crypto::{Crypto, NativeCrypto};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            thread_local! {
+                static PRECOMPILE_PANIC_MEM: std::cell::RefCell<Option<crate::memory::Memory>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            #[derive(Debug)]
+            struct PanickingShaCrypto {
+                should_panic: AtomicBool,
+            }
+            impl Crypto for PanickingShaCrypto {
+                fn sha256(&self, input: &[u8]) -> [u8; 32] {
+                    if self.should_panic.load(Ordering::Relaxed) {
+                        PRECOMPILE_PANIC_MEM.with(|cell| {
+                            if let Some(m) = cell.borrow_mut().as_mut() {
+                                m.buffer.borrow_mut().clear();
+                            }
+                        });
+                        #[allow(clippy::panic)]
+                        {
+                            panic!("simulated panicking precompile callback");
+                        }
+                    }
+                    NativeCrypto.sha256(input)
+                }
+            }
+            // STATICCALL(gas, SHA2_256, 0, 32, 0, 0) -> stack pushes ok (0 on panic unwind);
+            // PUSH0; MSTORE (stores ok=0); RETURN(0, 32)
+            let panic_call_bc = vec![
+                0x61, 0x11, 0x22, 0x5F, 0x52, // MSTORE(0, 0x1122)
+                0x5F, 0x5F, // retSize = 0, retOffset = 0
+                0x60, 0x20, 0x5F, // argsSize = 32, argsOffset = 0
+                0x60, 0x02, // precompile 0x02 (SHA2_256)
+                0x5A, 0xFA, // GAS; STATICCALL
+                0x5F, 0x52, // MSTORE(0, ok) — consumes pushed FAIL(0) cleanly!
+                0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+            ];
+            let panic_call_code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&panic_call_bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&panic_call_bc)),
+            );
+            let panic_call_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 200_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            });
+            let mut results = Vec::new();
+            for mode in ["canonical", "fast", "tco"] {
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, panic_call_code.clone())],
+                }));
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 200_000,
+                    block_gas_limit: 30_000_000,
+                    ..Default::default()
+                };
+                env.config.fork = Fork::Osaka;
+                let crypto = PanickingShaCrypto {
+                    should_panic: AtomicBool::new(true),
+                };
+                let mut vm = VM::new(
+                    env,
+                    &mut db,
+                    &panic_call_tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    &crypto,
+                    None,
+                )
+                .unwrap();
+                if mode == "canonical" {
+                    vm.opcode_tracer.active = true;
+                    vm.opcode_tracer.cfg.disable_storage = true;
+                }
+                vm.prepare_execution().unwrap();
+                PRECOMPILE_PANIC_MEM.with(|cell| {
+                    *cell.borrow_mut() = Some(vm.current_call_frame.memory.clone());
+                });
+                let run_once = |vm: &mut VM<'_>| match mode {
+                    "canonical" => vm.run_execution(),
+                    "fast" => vm.run_dispatch_fast(),
+                    "tco" => vm.run_dispatch_tco(),
+                    _ => unreachable!(),
+                };
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = run_once(&mut vm);
+                }));
+                PRECOMPILE_PANIC_MEM.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                assert!(caught.is_err(), "{mode}: expected precompile panic");
+                // Guard must have pushed FAIL (0) and cleared pending CALL gas-cost override.
+                assert_eq!(vm.current_call_frame.stack.len(), 1);
+                assert_eq!(
+                    *vm.current_call_frame.stack.top_mut().unwrap(),
+                    U256::zero()
+                );
+                assert!(vm.opcode_tracer.last_opcode_gas_cost.is_none());
+                crypto.should_panic.store(false, Ordering::Relaxed);
+                let resumed = run_once(&mut vm).unwrap();
+                assert!(resumed.is_success(), "{mode}: expected success on resume");
+                assert_eq!(resumed.output.as_ref(), &[0u8; 32]);
+                if mode == "canonical" {
+                    // Verify the resumed `PUSH0` after `STATICCALL` was charged its own 2 gas
+                    // (not the leaked STATICCALL gas-cost override).
+                    let steps = vm.opcode_tracer.take_result().steps;
+                    let push0_step = steps.iter().find(|s| s.pc == 14).unwrap();
+                    assert_eq!(push0_step.gas_cost, 2);
+                }
+                results.push(resumed);
+            }
+            assert_eq!(
+                results[0], results[1],
+                "canonical vs fast precompile panic resume"
+            );
+            assert_eq!(
+                results[1], results[2],
+                "fast vs tco precompile panic resume"
+            );
+        }
+
+        // Active-borrow error path (`TcoExit::MemoryBorrowed` / `InnerExit::Error` /
+        // `poll_jump_cancel`): a `cancel_check` callback retains a live `RefCell` borrow on the
+        // shared backing buffer and returns `false`. All THREE dispatchers must reject execution
+        // with `VMError::Internal` ("actively borrowed") while preserving the exact pre-jump
+        // `(pc, gas_remaining, stack)` checkpoint, and after releasing the borrow all three must
+        // resume cleanly and match baseline (including canonical struct-log trace).
+        {
+            use std::rc::Rc;
+            thread_local! {
+                static ACTIVE_BORROW_SRC: std::cell::RefCell<Option<&'static std::cell::RefCell<Vec<u8>>>> =
+                    const { std::cell::RefCell::new(None) };
+                static ACTIVE_BORROW_GUARD: std::cell::RefCell<Option<std::cell::Ref<'static, Vec<u8>>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let bc = vec![
+                0x61, 0xCA, 0xFE, 0x5F, 0x52, // MSTORE(0, 0xCAFE)
+                0x61, 0x12, 0x34, // PUSH2 0x1234
+                0x60, 0x0B, 0x56, // PUSH1 11; JUMP (pc = 10)
+                0x5B, // JUMPDEST (pc = 11)
+                0x60, 0x20, 0x52, // MSTORE(0x20, 0x1234)
+                0x60, 0x40, 0x5F, 0xF3, // RETURN(0, 64)
+            ];
+            let code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&bc)),
+            );
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 200_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            });
+            let make_env = || {
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 200_000,
+                    block_gas_limit: 30_000_000,
+                    ..Default::default()
+                };
+                env.config.fork = Fork::Osaka;
+                env
+            };
+            let mut db_ref = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code.clone())],
+            }));
+            let mut vm_ref = VM::new(
+                make_env(),
+                &mut db_ref,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_ref.opcode_tracer.active = true;
+            vm_ref.opcode_tracer.cfg.disable_storage = true;
+            vm_ref.prepare_execution().unwrap();
+            let baseline = vm_ref.run_execution().unwrap();
+            let step_key = |steps: &[ethrex_common::tracing::OpcodeStep]| {
+                steps
+                    .iter()
+                    .map(|s| (s.pc, s.op, s.gas, s.gas_cost, s.error.clone()))
+                    .collect::<Vec<_>>()
+            };
+            let baseline_steps = step_key(&vm_ref.opcode_tracer.take_result().steps);
+
+            let mut checkpoints = Vec::new();
+            for mode in ["canonical", "fast", "tco"] {
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code.clone())],
+                }));
+                let mut vm = VM::new(
+                    make_env(),
+                    &mut db,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                if mode == "canonical" {
+                    vm.opcode_tracer.active = true;
+                    vm.opcode_tracer.cfg.disable_storage = true;
+                }
+                vm.prepare_execution().unwrap();
+                // Leak a cloned `Rc` handle solely for this test so `Ref<'static, Vec<u8>>` can
+                // stay borrowed across `cancel_check` return without any `unsafe`.
+                let leaked_rc: &'static Rc<std::cell::RefCell<Vec<u8>>> =
+                    Box::leak(Box::new(Rc::clone(&vm.current_call_frame.memory.buffer)));
+                ACTIVE_BORROW_SRC.with(|cell| {
+                    *cell.borrow_mut() = Some(leaked_rc.as_ref());
+                });
+                let borrow_cb = || {
+                    ACTIVE_BORROW_SRC.with(|src_cell| {
+                        if let Some(rc_ref) = *src_cell.borrow() {
+                            ACTIVE_BORROW_GUARD.with(|g_cell| {
+                                *g_cell.borrow_mut() = Some(rc_ref.borrow());
+                            });
+                        }
+                    });
+                    false
+                };
+                vm.cancel_check = Some(&borrow_cb);
+                let run_once = |vm: &mut VM<'_>| match mode {
+                    "canonical" => vm.run_execution(),
+                    "fast" => vm.run_dispatch_fast(),
+                    "tco" => vm.run_dispatch_tco(),
+                    _ => unreachable!(),
+                };
+                let err = run_once(&mut vm).unwrap_err();
+                // Release the active borrow before inspecting/resuming.
+                ACTIVE_BORROW_GUARD.with(|g_cell| {
+                    *g_cell.borrow_mut() = None;
+                });
+                ACTIVE_BORROW_SRC.with(|src_cell| {
+                    *src_cell.borrow_mut() = None;
+                });
+                assert!(
+                    format!("{err:?}").contains("actively borrowed"),
+                    "{mode}: expected actively-borrowed internal error, got {err:?}"
+                );
+                let cp = (
+                    vm.current_call_frame.pc,
+                    vm.current_call_frame.gas_remaining,
+                    vm.current_call_frame.stack.clone(),
+                );
+                assert_eq!(cp.0, 10, "{mode}: must preserve pre-JUMP pc");
+                vm.cancel_check = None;
+                let resumed = run_once(&mut vm).unwrap();
+                assert_eq!(resumed, baseline, "{mode}: resumed result mismatch");
+                if mode == "canonical" {
+                    let resumed_steps = step_key(&vm.opcode_tracer.take_result().steps);
+                    assert_eq!(resumed_steps, baseline_steps);
+                }
+                checkpoints.push(cp);
+            }
+            assert_eq!(
+                checkpoints[0], checkpoints[1],
+                "canonical vs fast borrow cp"
+            );
+            assert_eq!(checkpoints[1], checkpoints[2], "fast vs tco borrow cp");
+        }
+
+        // Active-borrow error during precompile `STATICCALL` with active call tracer:
+        // `PrecompileCallUnwindGuard` must balance `stack` (`FAIL` pushed) and `tracer.exit_context`
+        // on non-panicking `Err` from `refresh_cached_base()` as well as on panic unwind.
+        {
+            use ethrex_crypto::{Crypto, NativeCrypto};
+            use std::rc::Rc;
+            thread_local! {
+                static PC_BORROW_SRC: std::cell::RefCell<Option<&'static std::cell::RefCell<Vec<u8>>>> =
+                    const { std::cell::RefCell::new(None) };
+                static PC_BORROW_GUARD: std::cell::RefCell<Option<std::cell::Ref<'static, Vec<u8>>>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            #[derive(Debug)]
+            struct BorrowingShaCrypto;
+            impl Crypto for BorrowingShaCrypto {
+                fn sha256(&self, input: &[u8]) -> [u8; 32] {
+                    PC_BORROW_SRC.with(|src_cell| {
+                        if let Some(rc_ref) = *src_cell.borrow() {
+                            PC_BORROW_GUARD.with(|g_cell| {
+                                *g_cell.borrow_mut() = Some(rc_ref.borrow());
+                            });
+                        }
+                    });
+                    NativeCrypto.sha256(input)
+                }
+            }
+            let call_bc = vec![
+                0x61, 0x11, 0x22, 0x5F, 0x52, // MSTORE(0, 0x1122)
+                0x5F, 0x5F, // retSize = 0, retOffset = 0
+                0x60, 0x20, 0x5F, // argsSize = 32, argsOffset = 0
+                0x60, 0x02, // precompile 0x02 (SHA2_256)
+                0x5A, 0xFA, // GAS; STATICCALL
+                0x5F, 0x52, // MSTORE(0, ok)
+                0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+            ];
+            let call_code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&call_bc),
+                H256(ethrex_crypto::keccak::keccak_hash(&call_bc)),
+            );
+            let call_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 200_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            });
+            let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, call_code)],
+            }));
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: 200_000,
+                block_gas_limit: 30_000_000,
+                ..Default::default()
+            };
+            env.config.fork = Fork::Osaka;
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &call_tx,
+                crate::tracing::LevmCallTracer::new(false, false, 0),
+                VMType::L1,
+                &BorrowingShaCrypto,
+                None,
+            )
+            .unwrap();
+            vm.prepare_execution().unwrap();
+            let leaked_rc: &'static Rc<std::cell::RefCell<Vec<u8>>> =
+                Box::leak(Box::new(Rc::clone(&vm.current_call_frame.memory.buffer)));
+            PC_BORROW_SRC.with(|cell| {
+                *cell.borrow_mut() = Some(leaked_rc.as_ref());
+            });
+            let err = vm.run_execution().unwrap_err();
+            PC_BORROW_GUARD.with(|g_cell| {
+                *g_cell.borrow_mut() = None;
+            });
+            PC_BORROW_SRC.with(|src_cell| {
+                *src_cell.borrow_mut() = None;
+            });
+            assert!(
+                format!("{err:?}").contains("actively borrowed"),
+                "expected actively-borrowed internal error, got {err:?}"
+            );
+            // Stack has FAIL(0) pushed and call tracer frame is balanced so resuming succeeds cleanly.
+            assert_eq!(vm.current_call_frame.stack.len(), 1);
+            assert_eq!(
+                *vm.current_call_frame.stack.top_mut().unwrap(),
+                U256::zero()
+            );
+            let resumed = vm.run_execution().unwrap();
+            assert!(resumed.is_success());
+            assert_eq!(resumed.output.as_ref(), &[0u8; 32]);
+            vm.tracer.exit_context(&resumed, true).unwrap();
+        }
+    }
+
+    /// Runs a contract across canonical `run_execution`, `run_dispatch_fast`, TCO `CANCEL_NONE`,
+    /// TCO `CANCEL_ATOMIC` (single flag + periodic extras/heartbeat), and TCO `CANCEL_CALLBACK`,
+    /// asserting bit-identical `ExecutionReport` across all five paths.
+    fn assert_all_dispatch_modes_match(
+        bc: &[u8],
+        fork: Fork,
+        gas_limit: u64,
+        calldata: &[u8],
+        label: &str,
+    ) -> crate::errors::ExecutionReport {
+        use crate::vm::{AtomicCancel, AtomicPositionCutoff, AtomicProgressHeartbeat};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let sender = Address::from_low_u64_be(0x1001);
+        let target = Address::from_low_u64_be(0x7001);
+        let code = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(bc),
+            H256(ethrex_crypto::keccak::keccak_hash(bc)),
+        );
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: 1,
+            gas_limit,
+            to: TxKind::Call(target),
+            data: Bytes::copy_from_slice(calldata),
+            ..Default::default()
+        });
+        let make_env = || {
+            let mut env = Environment {
+                origin: sender,
+                gas_limit,
+                block_gas_limit: 30_000_000,
+                block_number: 22_000_123,
+                chain_id: U256::from(1),
+                ..Default::default()
+            };
+            env.config.fork = fork;
+            env
+        };
+        let make_db = || {
+            GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code.clone())],
+            }))
+        };
+
+        // 1. Canonical reference (traced -> run_dispatch)
+        let mut db_ref = make_db();
+        let mut vm_ref = VM::new(
+            make_env(),
+            &mut db_ref,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_ref.opcode_tracer.active = true;
+        vm_ref.opcode_tracer.cfg.disable_storage = true;
+        let ref_report = vm_ref.execute().unwrap();
+
+        // 2. TCO CANCEL_NONE
+        let mut db_tco = make_db();
+        let mut vm_tco = VM::new(
+            make_env(),
+            &mut db_tco,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        let tco_report = vm_tco.execute().unwrap();
+
+        // 3. TCO CANCEL_ATOMIC (single flag)
+        let flag = AtomicBool::new(false);
+        let mut db_atomic1 = make_db();
+        let mut vm_atomic1 = VM::new(
+            make_env(),
+            &mut db_atomic1,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_atomic1.cancel_atomic = Some(AtomicCancel::from_flag(&flag));
+        let atomic1_report = vm_atomic1.execute().unwrap();
+
+        // 4. TCO CANCEL_ATOMIC (extras + cutoff + progress heartbeat)
+        let extra1 = AtomicBool::new(false);
+        let extra2 = AtomicBool::new(false);
+        let armed = AtomicUsize::new(usize::MAX);
+        let executed = AtomicUsize::new(0);
+        let hb_slot = AtomicU64::new(1u64 << 32);
+        let mut db_atomic2 = make_db();
+        let mut vm_atomic2 = VM::new(
+            make_env(),
+            &mut db_atomic2,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_atomic2.cancel_atomic = Some(AtomicCancel {
+            primary: &flag,
+            extra: [Some(&extra1), Some(&extra2), None],
+            cutoff: Some(AtomicPositionCutoff {
+                armed: &armed,
+                executed: &executed,
+                position: 5,
+            }),
+            progress: Some(AtomicProgressHeartbeat {
+                slot: &hb_slot,
+                generation: 1,
+                epoch: std::time::Instant::now(),
+            }),
+        });
+        let atomic2_report = vm_atomic2.execute().unwrap();
+
+        // 5. TCO CANCEL_CALLBACK
+        let never = || false;
+        let mut db_cb = make_db();
+        let mut vm_cb = VM::new(
+            make_env(),
+            &mut db_cb,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_cb.cancel_check = Some(&never);
+        let cb_report = vm_cb.execute().unwrap();
+
+        for (mode, report) in [
+            ("tco_none", &tco_report),
+            ("tco_atomic_flag", &atomic1_report),
+            ("tco_atomic_full", &atomic2_report),
+            ("tco_callback", &cb_report),
+        ] {
+            assert_eq!(
+                report.result, ref_report.result,
+                "{label} ({fork:?}, {mode}): result mismatch"
+            );
+            assert_eq!(
+                report.gas_used, ref_report.gas_used,
+                "{label} ({fork:?}, {mode}): gas_used mismatch"
+            );
+            assert_eq!(
+                report.gas_spent, ref_report.gas_spent,
+                "{label} ({fork:?}, {mode}): gas_spent mismatch"
+            );
+            assert_eq!(
+                report.output, ref_report.output,
+                "{label} ({fork:?}, {mode}): output mismatch"
+            );
+        }
+
+        // Also compare raw `run_dispatch_fast` with `CANCEL_ATOMIC` against canonical `run_execution`.
+        let mut db_fast = make_db();
+        let mut vm_fast = VM::new(
+            make_env(),
+            &mut db_fast,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_fast.cancel_atomic = Some(AtomicCancel::from_flag(&flag));
+        let fast_prep = vm_fast.prepare_execution();
+        let mut db_can = make_db();
+        let mut vm_can = VM::new(
+            make_env(),
+            &mut db_can,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_can.opcode_tracer.active = true;
+        vm_can.opcode_tracer.cfg.disable_storage = true;
+        let can_prep = vm_can.prepare_execution();
+        if fast_prep.is_ok() && can_prep.is_ok() {
+            let fast_ctx = vm_fast.run_dispatch_fast().unwrap();
+            let can_ctx = vm_can.run_execution().unwrap();
+            assert_eq!(
+                fast_ctx, can_ctx,
+                "{label} ({fork:?}, fast_atomic): ContextResult mismatch"
+            );
+        }
+
+        ref_report
+    }
+
+    #[test]
+    fn tco_eq_push1_push2_jumpi_fusion_differential_all_edges() {
+        // 1. EQ + PUSH1 + JUMPI taken & untaken + GAS verification + calldata selector dispatch
+        // CALLDATALOAD(0); PUSH1 0x42; EQ; PUSH1 16; JUMPI; GAS; PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN;
+        // [16]: JUMPDEST; GAS; PUSH1 0xAA; ADD; PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN
+        let bc_eq_push1 = vec![
+            0x5F, 0x35, // 0..2: PUSH0; CALLDATALOAD
+            0x60, 0x42, // 2..4: PUSH1 0x42
+            0x14, // 4: EQ
+            0x60, 0x10, // 5..7: PUSH1 16
+            0x57, // 7: JUMPI
+            0x5A, 0x5F, 0x52, 0x60, 0x20, 0x5F,
+            0xF3, // 8..15: GAS; PUSH0; MSTORE; RETURN(0,32)
+            0x00, // 15: STOP
+            0x5B, // 16: JUMPDEST
+            0x5A, 0x60, 0xAA, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ];
+        let mut cd_match = [0u8; 32];
+        cd_match[31] = 0x42;
+        let cd_miss = [0u8; 32];
+        for fork in [Fork::Shanghai, Fork::Cancun, Fork::Prague, Fork::Osaka] {
+            let r_taken = assert_all_dispatch_modes_match(
+                &bc_eq_push1,
+                fork,
+                100_000,
+                &cd_match,
+                "eq_push1_taken",
+            );
+            assert!(r_taken.is_success());
+            let r_untaken = assert_all_dispatch_modes_match(
+                &bc_eq_push1,
+                fork,
+                100_000,
+                &cd_miss,
+                "eq_push1_untaken",
+            );
+            assert!(r_untaken.is_success());
+            assert_ne!(r_taken.output, r_untaken.output);
+        }
+
+        // 2. EQ + PUSH2 + JUMPI with target >= 256 (0x0110 = 272)
+        let mut bc_eq_push2 = vec![
+            0x5F, 0x35, // PUSH0; CALLDATALOAD
+            0x60, 0x42, // PUSH1 0x42
+            0x14, // EQ
+            0x61, 0x01, 0x10, // PUSH2 0x0110 (272)
+            0x57, // JUMPI
+            0x5A, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // untaken
+        ];
+        bc_eq_push2.resize(0x0110, 0x00);
+        bc_eq_push2.extend_from_slice(&[
+            0x5B, // JUMPDEST at 0x0110
+            0x5A, 0x60, 0xBB, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+        ]);
+        for fork in [Fork::Shanghai, Fork::Cancun, Fork::Osaka] {
+            let r1 = assert_all_dispatch_modes_match(
+                &bc_eq_push2,
+                fork,
+                100_000,
+                &cd_match,
+                "eq_push2_taken",
+            );
+            assert!(r1.is_success());
+            let r2 = assert_all_dispatch_modes_match(
+                &bc_eq_push2,
+                fork,
+                100_000,
+                &cd_miss,
+                "eq_push2_untaken",
+            );
+            assert!(r2.is_success());
+            assert_ne!(r1.output, r2.output);
+        }
+
+        // 3. Exact step-by-step OOG sweep across EQ + PUSH1/2 + JUMPI (taken valid, untaken,
+        //    taken invalid jumpdest, and deferred gas debt before EQ).
+        let bc_oog_push1_taken = vec![
+            0x60, 0x07, 0x60, 0x07, // PUSH1 7; PUSH1 7 (6 gas)
+            0x14, 0x60, 0x09, 0x57, // EQ; PUSH1 9; JUMPI (16 gas)
+            0x00, // STOP
+            0x5B, 0x00, // JUMPDEST (1 gas); STOP
+        ];
+        let bc_oog_push1_untaken = vec![
+            0x60, 0x07, 0x60, 0x08, // PUSH1 7; PUSH1 8
+            0x14, 0x60, 0x09, 0x57, // EQ; PUSH1 9; JUMPI
+            0x5A, 0x50, 0x00, // GAS; POP; STOP
+        ];
+        let bc_oog_push2_invalid = vec![
+            0x60, 0x07, 0x60, 0x07, // PUSH1 7; PUSH1 7
+            0x14, 0x61, 0x00, 0x01, 0x57, // EQ; PUSH2 1 (invalid JUMPDEST); JUMPI
+            0x00,
+        ];
+        let bc_oog_push2_oob = vec![
+            0x60, 0x07, 0x60, 0x07, 0x14, 0x61, 0x0F, 0xFF, 0x57, // target past end
+        ];
+        for (label, bc) in [
+            ("eq_push1_taken_oog", &bc_oog_push1_taken),
+            ("eq_push1_untaken_oog", &bc_oog_push1_untaken),
+            ("eq_push2_invalid_oog", &bc_oog_push2_invalid),
+            ("eq_push2_oob_oog", &bc_oog_push2_oob),
+        ] {
+            for extra_gas in 0u64..=35 {
+                assert_all_dispatch_modes_match(
+                    bc,
+                    Fork::Osaka,
+                    21_000 + extra_gas,
+                    &[],
+                    &format!("{label}_g{extra_gas}"),
+                );
+            }
+        }
+
+        // 4. Stack underflow (0 items, 1 item) and full stack depth 1024 (EQ reduces 1024 -> 1023,
+        //    so PUSH1/PUSH2 + JUMPI MUST succeed without StackOverflow!).
+        let bc_underflow_0 = vec![0x14, 0x60, 0x04, 0x57, 0x5B];
+        let bc_underflow_1 = vec![0x5F, 0x14, 0x60, 0x05, 0x57, 0x5B];
+        assert_all_dispatch_modes_match(
+            &bc_underflow_0,
+            Fork::Osaka,
+            100_000,
+            &[],
+            "eq_underflow_0",
+        );
+        assert_all_dispatch_modes_match(
+            &bc_underflow_1,
+            Fork::Osaka,
+            100_000,
+            &[],
+            "eq_underflow_1",
+        );
+
+        let mut bc_full_1024 = vec![0x5F; 1024]; // 1024 zeros on stack
+        let dest = (bc_full_1024.len() + 6) as u16;
+        bc_full_1024.extend_from_slice(&[
+            0x14, // EQ (1024 -> 1023)
+            0x61,
+            (dest >> 8) as u8,
+            (dest & 0xFF) as u8, // PUSH2 dest (1023 -> 1024)
+            0x57,                // JUMPI (1024 -> 1022, taken!)
+            0xFE,                // unreachable INVALID
+            0x5B,                // JUMPDEST at `dest`
+            0x50,
+            0x50,
+            0x50,
+            0x5A,
+            0x5F,
+            0x52,
+            0x60,
+            0x20,
+            0x5F,
+            0xF3,
+        ]);
+        let r_1024 = assert_all_dispatch_modes_match(
+            &bc_full_1024,
+            Fork::Osaka,
+            100_000,
+            &[],
+            "eq_push2_jumpi_depth_1024",
+        );
+        assert!(r_1024.is_success());
+
+        // 5. End-of-bytecode truncations
+        for (label, bc) in [
+            ("eq_eof", vec![0x5F, 0x5F, 0x14]),
+            ("eq_push1_trunc", vec![0x5F, 0x5F, 0x14, 0x60]),
+            ("eq_push2_trunc1", vec![0x5F, 0x5F, 0x14, 0x61]),
+            ("eq_push2_trunc2", vec![0x5F, 0x5F, 0x14, 0x61, 0x05]),
+            (
+                "eq_push1_jumpi_eof_untaken",
+                vec![0x60, 0x01, 0x60, 0x02, 0x14, 0x60, 0x00, 0x57],
+            ),
+            (
+                "eq_push2_jumpi_eof_untaken",
+                vec![0x60, 0x01, 0x60, 0x02, 0x14, 0x61, 0x00, 0x00, 0x57],
+            ),
+        ] {
+            assert_all_dispatch_modes_match(&bc, Fork::Osaka, 100_000, &[], label);
+        }
+    }
+
+    #[test]
+    fn tco_dup2_swap1_fusion_and_push20_and_differential_all_edges() {
+        // 1. DUP2 + SWAP1 normal execution: start with [B=0x22, A=0x11] (top=A, second=B).
+        //    After DUP2 + SWAP1: stack top-to-bottom MUST be [A=0x11, B=0x22, B=0x22].
+        let bc_dup2_swap1 = vec![
+            0x60, 0x22, // push B
+            0x60, 0x11, // push A (top)
+            0x81, 0x90, // DUP2; SWAP1
+            0x60, 0x00, 0x52, // MSTORE(0, top)   -> 0x11
+            0x60, 0x20, 0x52, // MSTORE(32, next) -> 0x22
+            0x60, 0x40, 0x52, // MSTORE(64, next) -> 0x22
+            0x5A, 0x60, 0x60, 0x52, // MSTORE(96, GAS)
+            0x60, 0x80, 0x5F, 0xF3, // RETURN(0, 128)
+        ];
+        for fork in [Fork::Shanghai, Fork::Cancun, Fork::Osaka] {
+            let r = assert_all_dispatch_modes_match(
+                &bc_dup2_swap1,
+                fork,
+                100_000,
+                &[],
+                "dup2_swap1_ok",
+            );
+            assert!(r.is_success());
+            assert_eq!(U256::from_big_endian(&r.output[0..32]), U256::from(0x11));
+            assert_eq!(U256::from_big_endian(&r.output[32..64]), U256::from(0x22));
+            assert_eq!(U256::from_big_endian(&r.output[64..96]), U256::from(0x22));
+        }
+
+        // DUP2 + SWAP1 OOG sweep, underflow (depth 0 & 1), depth 1023 (succeeds), depth 1024 (overflow!), EOF
+        let bc_dup2_swap1_oog = vec![0x60, 0x22, 0x60, 0x11, 0x81, 0x90, 0x00];
+        for extra_gas in 0u64..=20 {
+            assert_all_dispatch_modes_match(
+                &bc_dup2_swap1_oog,
+                Fork::Osaka,
+                21_000 + extra_gas,
+                &[],
+                &format!("dup2_swap1_oog_g{extra_gas}"),
+            );
+        }
+        assert_all_dispatch_modes_match(&[0x81, 0x90], Fork::Osaka, 100_000, &[], "dup2_uf0");
+        assert_all_dispatch_modes_match(&[0x5F, 0x81, 0x90], Fork::Osaka, 100_000, &[], "dup2_uf1");
+        let mut bc_dup2_1023 = vec![0x5F; 1023];
+        bc_dup2_1023.extend_from_slice(&[0x81, 0x90, 0x00]); // depth 1023 -> 1024 OK!
+        let r_1023 = assert_all_dispatch_modes_match(
+            &bc_dup2_1023,
+            Fork::Osaka,
+            100_000,
+            &[],
+            "dup2_swap1_1023",
+        );
+        assert!(r_1023.is_success());
+        let mut bc_dup2_1024 = vec![0x5F; 1024];
+        bc_dup2_1024.extend_from_slice(&[0x81, 0x90, 0x00]); // depth 1024 -> StackOverflow!
+        let r_1024 = assert_all_dispatch_modes_match(
+            &bc_dup2_1024,
+            Fork::Osaka,
+            100_000,
+            &[],
+            "dup2_swap1_1024",
+        );
+        assert!(!r_1024.is_success());
+
+        // 2. PUSH20 + AND (Solidity address mask + arbitrary 20-byte mask + unfused PUSH20)
+        let mut bc_push20_and = vec![0x5F, 0x35]; // CALLDATALOAD(0)
+        bc_push20_and.push(0x73); // PUSH20
+        bc_push20_and.extend_from_slice(&[
+            0xF0, 0xE1, 0xD2, 0xC3, 0xB4, 0xA5, 0x96, 0x87, 0x78, 0x69, 0x5A, 0x4B, 0x3C, 0x2D,
+            0x1E, 0x0F, 0xAA, 0xBB, 0xCC, 0xDD,
+        ]);
+        bc_push20_and.push(0x16); // AND
+        bc_push20_and.extend_from_slice(&[0x5F, 0x52]); // MSTORE(0, masked)
+        // Also test unfused PUSH20 (followed by MSTORE, not AND)
+        bc_push20_and.push(0x73);
+        bc_push20_and.extend_from_slice(&[
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E,
+            0x0F, 0x10, 0x11, 0x12, 0x13, 0x14,
+        ]);
+        bc_push20_and.extend_from_slice(&[0x60, 0x20, 0x52]); // MSTORE(32, unfused)
+        bc_push20_and.extend_from_slice(&[0x5A, 0x60, 0x40, 0x52]); // MSTORE(64, GAS)
+        bc_push20_and.extend_from_slice(&[0x60, 0x60, 0x5F, 0xF3]); // RETURN(0, 96)
+        let cd_all_ff = [0xFFu8; 32];
+        for fork in [Fork::Shanghai, Fork::Cancun, Fork::Osaka] {
+            let r = assert_all_dispatch_modes_match(
+                &bc_push20_and,
+                fork,
+                100_000,
+                &cd_all_ff,
+                "push20_and_ok",
+            );
+            assert!(r.is_success());
+            assert_eq!(&r.output[0..12], &[0u8; 12]);
+            assert_eq!(
+                &r.output[12..32],
+                &[
+                    0xF0, 0xE1, 0xD2, 0xC3, 0xB4, 0xA5, 0x96, 0x87, 0x78, 0x69, 0x5A, 0x4B, 0x3C,
+                    0x2D, 0x1E, 0x0F, 0xAA, 0xBB, 0xCC, 0xDD
+                ]
+            );
+        }
+
+        // PUSH20 + AND edge cases: depth 0 (AND underflows!), depth 1023 (OK!), depth 1024 (PUSH20
+        // MUST StackOverflow!), OOG sweep, truncated PUSH20 at EOF!
+        let mut bc_p20_uf = vec![0x73];
+        bc_p20_uf.extend_from_slice(&[0xFF; 20]);
+        bc_p20_uf.push(0x16);
+        let r_uf =
+            assert_all_dispatch_modes_match(&bc_p20_uf, Fork::Osaka, 100_000, &[], "push20_and_uf");
+        assert!(!r_uf.is_success());
+
+        let mut bc_p20_1023 = vec![0x5F; 1023];
+        bc_p20_1023.push(0x73);
+        bc_p20_1023.extend_from_slice(&[0xFF; 20]);
+        bc_p20_1023.extend_from_slice(&[0x16, 0x00]);
+        let r_p20_1023 = assert_all_dispatch_modes_match(
+            &bc_p20_1023,
+            Fork::Osaka,
+            100_000,
+            &[],
+            "push20_and_1023",
+        );
+        assert!(r_p20_1023.is_success());
+
+        let mut bc_p20_1024 = vec![0x5F; 1024];
+        bc_p20_1024.push(0x73);
+        bc_p20_1024.extend_from_slice(&[0xFF; 20]);
+        bc_p20_1024.extend_from_slice(&[0x16, 0x00]);
+        let r_p20_1024 = assert_all_dispatch_modes_match(
+            &bc_p20_1024,
+            Fork::Osaka,
+            100_000,
+            &[],
+            "push20_and_1024",
+        );
+        assert!(!r_p20_1024.is_success());
+
+        let mut bc_p20_oog = vec![0x60, 0xFF, 0x73];
+        bc_p20_oog.extend_from_slice(&[0xFF; 20]);
+        bc_p20_oog.extend_from_slice(&[0x16, 0x00]);
+        for extra_gas in 0u64..=16 {
+            assert_all_dispatch_modes_match(
+                &bc_p20_oog,
+                Fork::Osaka,
+                21_000 + extra_gas,
+                &[],
+                &format!("push20_and_oog_g{extra_gas}"),
+            );
+        }
+
+        // Truncated PUSH20 at EOF (only 7 immediate bytes after 0x73)
+        let bc_p20_trunc = vec![0x60, 0xFF, 0x73, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        assert_all_dispatch_modes_match(
+            &bc_p20_trunc,
+            Fork::Osaka,
+            100_000,
+            &[],
+            "push20_trunc_eof",
+        );
+    }
+
+    #[test]
+    fn tco_atomic_cancel_covers_fused_jumps_extras_cutoff_heartbeat_and_resume() {
+        use crate::vm::{AtomicCancel, AtomicPositionCutoff, AtomicProgressHeartbeat};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let sender = Address::from_low_u64_be(0x1001);
+        let target = Address::from_low_u64_be(0x7002);
+        let make_tx = |gas_limit: u64| {
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit,
+                to: TxKind::Call(target),
+                ..Default::default()
+            })
+        };
+        let make_env = |gas_limit: u64| {
+            let mut env = Environment {
+                origin: sender,
+                gas_limit,
+                block_gas_limit: 30_000_000,
+                ..Default::default()
+            };
+            env.config.fork = Fork::Osaka;
+            env
+        };
+
+        struct HookedBlockHashDb<F: Fn() + Send + Sync> {
+            inner: MultiContractDb,
+            on_blockhash: F,
+        }
+        impl<F: Fn() + Send + Sync> Database for HookedBlockHashDb<F> {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                self.inner.get_account_state(addr)
+            }
+            fn get_storage_value(&self, addr: Address, key: H256) -> Result<U256, DatabaseError> {
+                self.inner.get_storage_value(addr, key)
+            }
+            fn get_block_hash(&self, block_number: u64) -> Result<H256, DatabaseError> {
+                (self.on_blockhash)();
+                self.inner.get_block_hash(block_number)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                self.inner.get_chain_config()
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                self.inner.get_account_code(code_hash)
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                self.inner.get_code_metadata(code_hash)
+            }
+        }
+
+        let make_env_bn = |gas_limit: u64| {
+            let mut env = make_env(gas_limit);
+            env.block_number = 10;
+            env
+        };
+
+        // 1. Deterministic between-jump-1-and-jump-2 cancellation across ALL 8 fused jump forms.
+        //    Each contract executes: <jump #1 -> dest>; STOP; [dest]: JUMPDEST; PUSH1 1; BLOCKHASH;
+        //    POP; <jump #2 -> dest>. The intervening `STOP` proves jump #1 was taken (never
+        //    fallthrough), and `BLOCKHASH` synchronously flips `primary` right between jump #1 and
+        //    jump #2 so jump #2 MUST cancel immediately at its exact fusion-entry PC.
+        let two_jump_programs: [(&str, Vec<u8>, usize); 8] = [
+            // [0..3]: PUSH1 4; JUMP; [3]: STOP; [4]: JUMPDEST; [5..9]: PUSH1 1; BLOCKHASH; POP; [9]: PUSH1 4; JUMP
+            (
+                "push1_jump",
+                vec![
+                    0x60, 0x04, 0x56, 0x00, 0x5B, 0x60, 0x01, 0x40, 0x50, 0x60, 0x04, 0x56,
+                ],
+                9,
+            ),
+            // [0..4]: PUSH2 5; JUMP; [4]: STOP; [5]: JUMPDEST; [6..10]: PUSH1 1; BLOCKHASH; POP; [10]: PUSH2 5; JUMP
+            (
+                "push2_jump",
+                vec![
+                    0x61, 0x00, 0x05, 0x56, 0x00, 0x5B, 0x60, 0x01, 0x40, 0x50, 0x61, 0x00, 0x05,
+                    0x56,
+                ],
+                10,
+            ),
+            // [0..5]: PUSH1 1; PUSH1 6; JUMPI; [5]: STOP; [6]: JUMPDEST; [7..11]: PUSH1 1; BLOCKHASH; POP; [11..13]: PUSH1 1; [13]: PUSH1 6; JUMPI
+            (
+                "push1_jumpi",
+                vec![
+                    0x60, 0x01, 0x60, 0x06, 0x57, 0x00, 0x5B, 0x60, 0x01, 0x40, 0x50, 0x60, 0x01,
+                    0x60, 0x06, 0x57,
+                ],
+                13,
+            ),
+            // [0..6]: PUSH1 1; PUSH2 7; JUMPI; [6]: STOP; [7]: JUMPDEST; [8..12]: PUSH1 1; BLOCKHASH; POP; [12..14]: PUSH1 1; [14]: PUSH2 7; JUMPI
+            (
+                "push2_jumpi",
+                vec![
+                    0x60, 0x01, 0x61, 0x00, 0x07, 0x57, 0x00, 0x5B, 0x60, 0x01, 0x40, 0x50, 0x60,
+                    0x01, 0x61, 0x00, 0x07, 0x57,
+                ],
+                14,
+            ),
+            // [0..5]: PUSH0; ISZERO; PUSH1 6; JUMPI; [5]: STOP; [6]: JUMPDEST; [7..11]: PUSH1 1; BLOCKHASH; POP; [11]: PUSH0; [12]: ISZERO; PUSH1 6; JUMPI
+            (
+                "iszero_push1_jumpi",
+                vec![
+                    0x5F, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5B, 0x60, 0x01, 0x40, 0x50, 0x5F, 0x15,
+                    0x60, 0x06, 0x57,
+                ],
+                12,
+            ),
+            // [0..6]: PUSH0; ISZERO; PUSH2 7; JUMPI; [6]: STOP; [7]: JUMPDEST; [8..12]: PUSH1 1; BLOCKHASH; POP; [12]: PUSH0; [13]: ISZERO; PUSH2 7; JUMPI
+            (
+                "iszero_push2_jumpi",
+                vec![
+                    0x5F, 0x15, 0x61, 0x00, 0x07, 0x57, 0x00, 0x5B, 0x60, 0x01, 0x40, 0x50, 0x5F,
+                    0x15, 0x61, 0x00, 0x07, 0x57,
+                ],
+                13,
+            ),
+            // [0..6]: PUSH0; PUSH0; EQ; PUSH1 7; JUMPI; [6]: STOP; [7]: JUMPDEST; [8..12]: PUSH1 1; BLOCKHASH; POP; [12..14]: PUSH0; PUSH0; [14]: EQ; PUSH1 7; JUMPI
+            (
+                "eq_push1_jumpi",
+                vec![
+                    0x5F, 0x5F, 0x14, 0x60, 0x07, 0x57, 0x00, 0x5B, 0x60, 0x01, 0x40, 0x50, 0x5F,
+                    0x5F, 0x14, 0x60, 0x07, 0x57,
+                ],
+                14,
+            ),
+            // [0..7]: PUSH0; PUSH0; EQ; PUSH2 8; JUMPI; [7]: STOP; [8]: JUMPDEST; [9..13]: PUSH1 1; BLOCKHASH; POP; [13..15]: PUSH0; PUSH0; [15]: EQ; PUSH2 8; JUMPI
+            (
+                "eq_push2_jumpi",
+                vec![
+                    0x5F, 0x5F, 0x14, 0x61, 0x00, 0x08, 0x57, 0x00, 0x5B, 0x60, 0x01, 0x40, 0x50,
+                    0x5F, 0x5F, 0x14, 0x61, 0x00, 0x08, 0x57,
+                ],
+                15,
+            ),
+        ];
+
+        for (label, bc, expected_jump2_pc) in &two_jump_programs {
+            let code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(bc),
+                H256(ethrex_crypto::keccak::keccak_hash(bc)),
+            );
+            let flag = Arc::new(AtomicBool::new(false));
+            let hook_calls = Arc::new(AtomicUsize::new(0));
+            let flag_cb = flag.clone();
+            let calls_cb = hook_calls.clone();
+            let mut db = GeneralizedDatabase::new(Arc::new(HookedBlockHashDb {
+                inner: MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code)],
+                },
+                on_blockhash: move || {
+                    calls_cb.fetch_add(1, Ordering::Relaxed);
+                    flag_cb.store(true, Ordering::Relaxed);
+                },
+            }));
+            let tx = make_tx(100_000);
+            let mut vm = VM::new(
+                make_env_bn(100_000),
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm.cancel_atomic = Some(AtomicCancel::from_flag(&flag));
+            vm.prepare_execution().unwrap();
+            let err = vm.run_dispatch_tco().unwrap_err();
+            assert!(
+                format!("{err:?}").contains("execution cancelled"),
+                "{label}: expected execution cancelled, got {err:?}"
+            );
+            assert_eq!(
+                hook_calls.load(Ordering::Relaxed),
+                1,
+                "{label}: must cancel immediately on jump #2 without re-entering BLOCKHASH"
+            );
+            assert_eq!(
+                vm.current_call_frame.pc, *expected_jump2_pc,
+                "{label}: must stop at jump #2 fusion-entry PC"
+            );
+        }
+
+        // 1b. Deterministic zero-lag cancellation for EVERY secondary flag slot (`extra[0..3]`)
+        //     and BOTH cutoff conditions (`armed == position`, `executed > position`) flipped
+        //     strictly between jump #1 and jump #2 (would fail if any stop check had 63-jump lag).
+        {
+            let (_, ref bc_eq, expected_jump2_pc) = two_jump_programs[7];
+            let code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(bc_eq),
+                H256(ethrex_crypto::keccak::keccak_hash(bc_eq)),
+            );
+            for case in [
+                "extra_0",
+                "extra_1",
+                "extra_2",
+                "cutoff_armed",
+                "cutoff_executed",
+            ] {
+                let primary = AtomicBool::new(false);
+                let extra0 = Arc::new(AtomicBool::new(false));
+                let extra1 = Arc::new(AtomicBool::new(false));
+                let extra2 = Arc::new(AtomicBool::new(false));
+                let armed = Arc::new(AtomicUsize::new(usize::MAX));
+                let executed = Arc::new(AtomicUsize::new(0));
+                let hook_calls = Arc::new(AtomicUsize::new(0));
+                let e0 = extra0.clone();
+                let e1 = extra1.clone();
+                let e2 = extra2.clone();
+                let a_cb = armed.clone();
+                let x_cb = executed.clone();
+                let calls_cb = hook_calls.clone();
+                let mut db = GeneralizedDatabase::new(Arc::new(HookedBlockHashDb {
+                    inner: MultiContractDb {
+                        sender,
+                        contracts: vec![(target, code.clone())],
+                    },
+                    on_blockhash: move || {
+                        calls_cb.fetch_add(1, Ordering::Relaxed);
+                        match case {
+                            "extra_0" => e0.store(true, Ordering::Relaxed),
+                            "extra_1" => e1.store(true, Ordering::Relaxed),
+                            "extra_2" => e2.store(true, Ordering::Relaxed),
+                            "cutoff_armed" => a_cb.store(3, Ordering::Release),
+                            "cutoff_executed" => x_cb.store(4, Ordering::Release),
+                            _ => unreachable!(),
+                        }
+                    },
+                }));
+                let tx = make_tx(100_000);
+                let mut vm = VM::new(
+                    make_env_bn(100_000),
+                    &mut db,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm.cancel_atomic = Some(AtomicCancel {
+                    primary: &primary,
+                    extra: [Some(&extra0), Some(&extra1), Some(&extra2)],
+                    cutoff: Some(AtomicPositionCutoff {
+                        armed: &armed,
+                        executed: &executed,
+                        position: 3,
+                    }),
+                    progress: None,
+                });
+                vm.prepare_execution().unwrap();
+                let err = vm.run_dispatch_tco().unwrap_err();
+                assert!(
+                    format!("{err:?}").contains("execution cancelled"),
+                    "{case}: expected execution cancelled, got {err:?}"
+                );
+                assert_eq!(
+                    hook_calls.load(Ordering::Relaxed),
+                    1,
+                    "{case}: must cancel immediately on jump #2 (zero polling lag)"
+                );
+                assert_eq!(vm.current_call_frame.pc, expected_jump2_pc);
+            }
+        }
+
+        // 2. Progress heartbeat + secondary flag + position cutoff on a 200-iteration loop
+        //    (PUSH1 200; [2]: JUMPDEST; PUSH1 1; SWAP1; SUB; DUP1; PUSH1 2; JUMPI; STOP)
+        let bc_loop_200 = vec![
+            0x60, 0xC8, // PUSH1 200
+            0x5B, // 2: JUMPDEST
+            0x60, 0x01, 0x90, 0x03, // PUSH1 1; SWAP1; SUB  (n = n - 1)
+            0x80, // DUP1
+            0x60, 0x02, 0x57, // PUSH1 2; JUMPI
+            0x50, 0x00, // POP; STOP
+        ];
+        let code_loop_200 = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&bc_loop_200),
+            H256(ethrex_crypto::keccak::keccak_hash(&bc_loop_200)),
+        );
+        // 2a. Progress heartbeat records on jump #1 and every ATOMIC_CANCEL_STRIDE (64) taken
+        //     jumps thereafter (jumps 1, 65, 129 — never on intermediate jumps 2..=64 or 66..=128).
+        //     Loop runs 131 iterations (130 taken jumps), executing `PUSH1 1; BLOCKHASH; POP` right
+        //     after each landing JUMPDEST so the hook inspects `hb_slot` immediately after jump #k.
+        {
+            let bc_cadence = vec![
+                0x60, 0x83, // 0..2: PUSH1 131
+                0x5B, // 2: JUMPDEST
+                0x60, 0x01, 0x40, 0x50, // 3..7: PUSH1 1; BLOCKHASH; POP
+                0x60, 0x01, 0x90, 0x03, // 7..11: PUSH1 1; SWAP1; SUB
+                0x80, // 11: DUP1
+                0x60, 0x02, 0x57, // 12..15: PUSH1 2; JUMPI (130 taken jumps)
+                0x50, 0x00, // 15..17: POP; STOP
+            ];
+            let code_cadence = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&bc_cadence),
+                H256(ethrex_crypto::keccak::keccak_hash(&bc_cadence)),
+            );
+            let primary = AtomicBool::new(false);
+            let hb_slot = Arc::new(AtomicU64::new(7u64 << 32));
+            let hb_cb = hb_slot.clone();
+            let call_idx = Arc::new(AtomicUsize::new(0));
+            let idx_cb = call_idx.clone();
+            let sampled_jumps = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+            let jumps_cb = sampled_jumps.clone();
+            let mut db = GeneralizedDatabase::new(Arc::new(HookedBlockHashDb {
+                inner: MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code_cadence)],
+                },
+                on_blockhash: move || {
+                    // `k == 0` is before jump #1; `k >= 1` is immediately after taken jump #k.
+                    let k = idx_cb.fetch_add(1, Ordering::Relaxed);
+                    let packed = hb_cb.load(Ordering::Relaxed);
+                    assert_eq!(packed >> 32, 7, "generation tag must be preserved");
+                    if (packed & 0xffff_ffff) > 0 {
+                        jumps_cb.lock().unwrap().push(k);
+                        // Clear timestamp back to 0 so only a genuinely rearmed sample re-sets it.
+                        hb_cb.store(7u64 << 32, Ordering::Relaxed);
+                    }
+                },
+            }));
+            let tx = make_tx(200_000);
+            let mut vm = VM::new(
+                make_env_bn(200_000),
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm.cancel_atomic = Some(AtomicCancel {
+                primary: &primary,
+                extra: [None, None, None],
+                cutoff: None,
+                progress: Some(AtomicProgressHeartbeat {
+                    slot: &hb_slot,
+                    generation: 7,
+                    epoch: std::time::Instant::now(),
+                }),
+            });
+            let report = vm.execute().unwrap();
+            assert!(report.is_success());
+            assert_eq!(
+                *sampled_jumps.lock().unwrap(),
+                vec![1, 65, 129],
+                "heartbeat must sample on jump #1 and every 64 taken jumps thereafter"
+            );
+        }
+        // 2b. Secondary flag already true cancels on jump #1; position cutoff also cancels!
+        for (label, extra_set, armed_pos, exec_pos) in [
+            ("extra_flag", true, usize::MAX, 0),
+            ("cutoff_armed", false, 3, 0),
+            ("cutoff_executed", false, usize::MAX, 4),
+        ] {
+            let primary = AtomicBool::new(false);
+            let extra = AtomicBool::new(extra_set);
+            let armed = AtomicUsize::new(armed_pos);
+            let executed = AtomicUsize::new(exec_pos);
+            let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code_loop_200.clone())],
+            }));
+            let tx = make_tx(100_000);
+            let mut vm = VM::new(
+                make_env(100_000),
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm.cancel_atomic = Some(AtomicCancel {
+                primary: &primary,
+                extra: [Some(&extra), None, None],
+                cutoff: Some(AtomicPositionCutoff {
+                    armed: &armed,
+                    executed: &executed,
+                    position: 3,
+                }),
+                progress: None,
+            });
+            let err = vm.execute().unwrap_err();
+            assert!(
+                format!("{err:?}").contains("execution cancelled"),
+                "{label}: expected cancelled, got {err:?}"
+            );
+        }
+
+        // 3. Exact OOG vs Cancelled ordering on `CANCEL_ATOMIC` + clean resume after clearing flag!
+        //    EQ + PUSH1 9 + JUMPI (cost 16) + JUMPDEST (cost 1):
+        //    - pre_gas == 15 -> OutOfGas even when `primary == true`
+        //    - pre_gas == 16 -> Cancelled when `primary == true`, OutOfGas when `primary == false`
+        //    - pre_gas >= 17 with `primary == true` -> Cancelled; clearing `cancel_atomic = None`
+        //      and resuming produces the exact same `ContextResult` as uncanceled canonical!
+        let bc_exact = vec![
+            0x60, 0x05, 0x60, 0x05, // 6 gas
+            0x14, 0x60, 0x09, 0x57, // EQ; PUSH1 9; JUMPI (16 gas)
+            0x00, // 8: STOP
+            0x5B, // 9: JUMPDEST (1 gas)
+            0x60, 0x77, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // RETURN(0x77)
+        ];
+        let code_exact = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&bc_exact),
+            H256(ethrex_crypto::keccak::keccak_hash(&bc_exact)),
+        );
+        let flag_true = AtomicBool::new(true);
+        // 3a. pre_gas = 15 (total exec gas = 6 + 15 = 21) -> OOG, NOT Cancelled!
+        {
+            let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code_exact.clone())],
+            }));
+            let tx = make_tx(21_000 + 21);
+            let mut vm = VM::new(
+                make_env(21_000 + 21),
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm.cancel_atomic = Some(AtomicCancel::from_flag(&flag_true));
+            let report = vm.execute().unwrap();
+            assert!(!report.is_success(), "must OOG before polling cancel");
+        }
+        // 3b. pre_gas = 16 (total exec gas = 6 + 16 = 22) -> Cancelled when flag_true!
+        {
+            let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code_exact.clone())],
+            }));
+            let tx = make_tx(21_000 + 22);
+            let mut vm = VM::new(
+                make_env(21_000 + 22),
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm.cancel_atomic = Some(AtomicCancel::from_flag(&flag_true));
+            let err = vm.execute().unwrap_err();
+            assert!(format!("{err:?}").contains("execution cancelled"));
+        }
+        // 3c. Clean resume after atomic cancel on fused EQ+PUSH1+JUMPI, asserting the exact
+        //     fusion-entry checkpoint (`pc = 4` at `EQ`, `gas_remaining = 79_000 - 6`, 2 stack items).
+        {
+            let mut db_res = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code_exact.clone())],
+            }));
+            let tx = make_tx(100_000);
+            let mut vm_res = VM::new(
+                make_env(100_000),
+                &mut db_res,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_res.cancel_atomic = Some(AtomicCancel::from_flag(&flag_true));
+            vm_res.prepare_execution().unwrap();
+            let initial_gas = vm_res.current_call_frame.gas_remaining;
+            let err = vm_res.run_dispatch_tco().unwrap_err();
+            assert!(format!("{err:?}").contains("execution cancelled"));
+            assert_eq!(
+                vm_res.current_call_frame.pc, 4,
+                "fusion-entry checkpoint PC must point at EQ (offset 4)"
+            );
+            assert_eq!(
+                vm_res.current_call_frame.gas_remaining,
+                initial_gas - 6,
+                "fusion-entry checkpoint gas must reflect only the two preceding PUSH1s (6 gas)"
+            );
+            assert_eq!(
+                vm_res.current_call_frame.stack.len(),
+                2,
+                "fusion-entry checkpoint stack must retain both EQ operands"
+            );
+            vm_res.cancel_atomic = None;
+            let resumed = vm_res.run_dispatch_tco().unwrap();
+            assert!(resumed.is_success());
+            assert_eq!(U256::from_big_endian(&resumed.output), U256::from(0x77));
+
+            let mut db_ref = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code_exact)],
+            }));
+            let mut vm_ref = VM::new(
+                make_env(100_000),
+                &mut db_ref,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_ref.opcode_tracer.active = true;
+            vm_ref.opcode_tracer.cfg.disable_storage = true;
+            vm_ref.prepare_execution().unwrap();
+            let canonical = vm_ref.run_execution().unwrap();
+            assert_eq!(resumed, canonical, "resumed TCO must match canonical");
+        }
+
+        // 4. Canonical dispatch (`run_execution` with tracer active) records atomic progress
+        //    heartbeats immediately for TWO consecutive 1-jump claims on the same worker thread
+        //    (verifying claim B never waits 63 polls behind claim A's thread-local tick).
+        {
+            let bc_one_jump = vec![0x60, 0x03, 0x56, 0x5B, 0x00]; // PUSH1 3; JUMP; JUMPDEST; STOP
+            let code_one_jump = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(&bc_one_jump),
+                H256(ethrex_crypto::keccak::keccak_hash(&bc_one_jump)),
+            );
+            let primary = AtomicBool::new(false);
+            for gen_id in [9u32, 10u32] {
+                let hb_slot = AtomicU64::new(u64::from(gen_id) << 32);
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code_one_jump.clone())],
+                }));
+                let tx = make_tx(100_000);
+                let mut vm = VM::new(
+                    make_env(100_000),
+                    &mut db,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm.opcode_tracer.active = true;
+                vm.opcode_tracer.cfg.disable_storage = true;
+                vm.cancel_atomic = Some(AtomicCancel {
+                    primary: &primary,
+                    extra: [None, None, None],
+                    cutoff: None,
+                    progress: Some(AtomicProgressHeartbeat {
+                        slot: &hb_slot,
+                        generation: gen_id,
+                        epoch: std::time::Instant::now(),
+                    }),
+                });
+                let report = vm.execute().unwrap();
+                assert!(report.is_success());
+                let packed = hb_slot.load(Ordering::Relaxed);
+                assert_eq!(packed >> 32, u64::from(gen_id));
+                assert!(
+                    (packed & 0xffff_ffff) > 0,
+                    "claim gen={gen_id}: canonical OpJumpHandler must record first progress sample immediately"
+                );
+            }
         }
     }
 }

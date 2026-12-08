@@ -526,6 +526,27 @@ impl Nibbles {
         self.data.is_empty()
     }
 
+    /// Estimated heap bytes currently allocated by `self.data` and `self.already_consumed`,
+    /// accounting for power-of-two allocator size classes plus allocator metadata/page overhead.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        #[inline]
+        fn alloc_bound(bytes: usize) -> usize {
+            if bytes == 0 {
+                0
+            } else {
+                let overhead = if bytes >= 64 * 1024 { 4096 } else { 32 };
+                bytes
+                    .max(16)
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(overhead)
+            }
+        }
+        alloc_bound(self.data.capacity())
+            .saturating_add(alloc_bound(self.already_consumed.capacity()))
+    }
+
     /// If `prefix` is a prefix of self, move the offset after
     /// the prefix and return true, otherwise return false.
     pub fn skip_prefix(&mut self, prefix: &Nibbles) -> bool {

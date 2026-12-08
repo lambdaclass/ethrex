@@ -12,7 +12,25 @@
 
 ## Perf
 
+### 2026-12-08
+
+- Reduce merkle drain by flushing streaming updates based on gas and pending storage writes, batching shard messages, and prefetching while peers finish routing: 2,000-block mainnet replay with 24 threads and warm caches improves block time 13.01 → 12.845 ms (−1.27%); a 375-block paired live mainnet soak on a node limited to 31 GiB RAM improves block time 19.87 → 19.29 ms (−2.91%, 95% CI [−4.02%, −1.83%]), with merkle drain down 9.12% and block-time p99 down 7.82%.
+
+- Reduce LEVM return-data allocation and dispatch overhead by storing returns of up to 64 bytes inline and handling caller-memory `CALLDATACOPY` within TCO: 2,000-block mainnet replay with 24 threads and warm caches improves block time 13.06 → 12.81 ms (−1.91%); paired live mainnet execution improves 11.88 → 11.57 ms (−2.65%, 95% CI [−3.84%, −1.48%]), with block-time p99 down 4.41% on a node limited to 31 GiB RAM.
+
+- Reduce LEVM call and transaction overhead by combining memory expansion with calldata views, reusing callee lookups, skipping disabled-tracer storage allocation and canonical empty-code snapshots, and separating transient-storage undo entries from the main journal: 2,000-block mainnet replay with 24 threads and warm caches improves block time 13.09 → 12.93 ms (−1.18%); a 377-block paired live mainnet soak improves 15.27 → 14.53 ms (−4.85%, 95% CI [−7.40%, −2.18%]), with p99 down 6.32% on a node limited to 31 GiB RAM.
+
+### 2026-12-07
+
+- Keep `STORAGE_FLATKEYVALUE` reads enabled on upgraded legacy unversioned databases (`last_written == [0xff]` without `fkv_wipe_clean_version` and with no active deep-reorg marker) instead of falling back permanently to storage trie walks, while preserving `storage_flat_reads_wipe_safe()` accuracy, deep-reorg invalidation/clean rebuilds, unrecognized-version guards, and opt-in strict mode via `ETHREX_STRICT_FKV_WIPE_CLEAN=1`.
+
 ### 2026-12-06
+
+- Allow the publishing first transaction of a split heavy-sender group and prelaunched heavy tail transactions to trigger Wave-1 Tier-3 read-ahead, and raise same-sender chain lookahead from 3 to 5 follow-up transactions.
+
+- Read ahead past guards and along a sender's chain of heavy transactions: a read-ahead now continues after its first round unless zero new keys were found or budgets fell short (partial grant), and after up to three low-yield rounds in which every rerun failed, as up-front discovery does, so a transaction that checks one or two owner or configuration slots against values a rerun cannot make up no longer ends its read-ahead at those slots. A warming run of a sender's whole group now posts each of its heavy transactions for a Wave-1 read-ahead, not only lone ones, and Wave 1's direct read-ahead posts get one block's gas and 16 permits per block (was half a block and 8). Each serviced post that finds a transaction cold then discovers, two rounds each and on the same lane's budgets (refunding unattempted batches on preemption and releasing claims if discovery cannot start), up to three of the same sender's next heavy transactions within 64 positions that are not yet warmed, executed, or claimed by another read-ahead, yielding at once when execution—or Wave 1 on its own lane—posts a transaction.
+
+- Use RocksDB hybrid Ribbon filters on the bottommost level (`L6`, `bloom_before_level = 6`, 10-bit Bloom equivalent) with `optimize_filters_for_memory = true` for `account_trie_nodes`, `storage_trie_nodes`, `account_flatkeyvalue`, and `storage_flatkeyvalue` (opt-out back to plain Bloom via `ETHREX_ROCKSDB_RIBBON_FILTER=0`), trimming L6 filter memory by ~28.6% (~1.5 GiB freed inside the bounded HyperClockCache on 32 GiB mainnet nodes) while keeping L0–L5 and steady-state L0→base drain on fast Bloom and preserving bidirectional Bloom/Ribbon SST compatibility.
 
 - On Linux, lower CPU (`nice +19`) and I/O (`IOPRIO_CLASS_IDLE`) priority on RocksDB's process-wide default `Env` `LOW` background compaction thread pool after opening the database (leaving the `HIGH` memtable-flush pool at normal priority; process-wide opt-out at startup via `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY=0`), so background compactions yield to foreground `newPayload` bursts and cut tail latency across both high-core and low-core hosts.
 

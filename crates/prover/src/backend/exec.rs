@@ -1,10 +1,8 @@
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
 use ethrex_common::types::prover::{ProofBytes, ProofFormat, ProverOutput, ProverType};
-use ethrex_guest_program::crypto::NativeCrypto;
 use ethrex_guest_program::{input::ProgramInput, output::ProgramOutput};
 
 use crate::backend::{BackendError, ProverBackend};
@@ -30,7 +28,7 @@ impl ExecBackend {
     fn execute_core(input: ProgramInput) -> Result<ProgramOutput, BackendError> {
         use libssz::SszDecode;
 
-        let crypto = Arc::new(NativeCrypto);
+        let crypto = ethrex_crypto::native_crypto_arc();
         let output_bytes = ethrex_guest_program::l1::run_stateless_guest(&input, crypto);
         let output = ProgramOutput::from_ssz_bytes(&output_bytes)
             .map_err(|e| BackendError::execution(format!("output decode: {e:?}")))?;
@@ -45,7 +43,7 @@ impl ExecBackend {
     /// Core execution - runs the L2 batch guest directly.
     #[cfg(feature = "l2")]
     fn execute_core(input: ProgramInput) -> Result<ProgramOutput, BackendError> {
-        let crypto = Arc::new(NativeCrypto);
+        let crypto = ethrex_crypto::native_crypto_arc();
         ethrex_guest_program::execution::execution_program(input, crypto)
             .map_err(BackendError::execution)
     }

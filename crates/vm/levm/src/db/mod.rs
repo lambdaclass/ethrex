@@ -1,7 +1,7 @@
 use crate::{errors::DatabaseError, precompiles::PrecompileCache};
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 use ethrex_common::{
-    Address, H256, U256,
+    Address, Bytes, H256, U256,
     constants::EMPTY_KECCAK_HASH,
     types::{AccountState, AccountUpdate, ChainConfig, Code, CodeMetadata},
 };
@@ -200,6 +200,20 @@ pub struct FlatAccount {
     pub hashed_address: H256,
 }
 
+/// Provenance of parent-block state reads served by a [`Database`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateRootProvenance {
+    /// Every read is served from a snapshot pinned at `H256` (immune to concurrent FCU
+    /// trie-layer disk commits while rejecting mismatched or reorged roots).
+    Pinned(H256),
+    /// Reads target `H256` through an unpinned live store; trustworthy only while no
+    /// trie-layer disk commit overlapped (`TrieReadContext::live_reads_consistent_since`).
+    Live(H256),
+    /// Unknown, synthetic, overlaid, or mismatched-flat-layer source: never trusted as a
+    /// canonical parent-state hint for merkleization.
+    Unverified,
+}
+
 /// A state cache kept below a [`CachingDatabase`] and across blocks, pinned at the state the
 /// block cache's backing database reads.
 ///
@@ -221,6 +235,10 @@ pub trait FlatStateLayer: Send + Sync {
     }
     /// Offers a slot value read from the backing database.
     fn fill_storage(&self, address: Address, key: H256, value: U256);
+    /// State root certified for this flat-state view, when known. Default: `None` (unverified).
+    fn state_root(&self) -> Option<H256> {
+        None
+    }
 }
 
 /// Touched-key snapshot returned by [`CachingDatabase::touched_keys_where`].
@@ -302,6 +320,10 @@ pub trait Database: Send + Sync {
     /// store. Default: `None`, for layers that keep nothing.
     fn cached_account_state(&self, _address: Address) -> Option<AccountState> {
         None
+    }
+    /// Provenance of parent-block state reads served by this database layer.
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        StateRootProvenance::Unverified
     }
     /// Like [`Self::cached_account_state`], also reporting whether the value was held by a
     /// cache that outlives the block (`resident`) in one lookup so concurrent eviction or
@@ -701,6 +723,193 @@ pub struct DirectFlatView {
     cache: Arc<CachingDatabase>,
 }
 
+/// Estimated heap-byte charge for a requested `bytes` allocation: rounds up to the next power
+/// of two (minimum 16 bytes) and adds allocator metadata/page headroom (32 bytes for small
+/// chunks, 4096 bytes for large >= 64 KiB allocations to account for glibc `mmap` page headers
+/// as well as jemalloc/mimalloc size classes). Returns `0` for zero-sized allocations.
+#[inline]
+pub fn alloc_size_bound(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        let overhead = if bytes >= 64 * 1024 { 4096 } else { 32 };
+        bytes
+            .max(16)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+            .saturating_add(overhead)
+    }
+}
+
+/// Estimated heap-byte charge for an owned/freshly-built [`Bytes`] value (such as copied
+/// precompile calldata/output, EVM return data, or log payloads that are not small slices into
+/// an unrelated large buffer), including its allocator-rounded backing buffer and shared/owned
+/// control block.
+#[inline]
+pub fn bytes_heap_bytes(b: &Bytes) -> usize {
+    const BYTES_CONTROL_OVERHEAD: usize = 64;
+    if b.is_empty() {
+        0
+    } else {
+        alloc_size_bound(b.len()).saturating_add(BYTES_CONTROL_OVERHEAD)
+    }
+}
+
+/// Estimated heap-byte charge for a compact/deployed [`Code`] value (i.e. not an over-allocated
+/// reusable `InitcodeBuffer` slice): its padded `bytecode` buffer + `Bytes` control block, plus
+/// its `jumpdests` `Arc<[u8]>` refcount header + bitmap (always charging the `Arc` header even
+/// for zero-length bitmaps because RocksDB decoding can allocate a fresh empty `Arc<[u8]>`).
+#[inline]
+pub fn code_heap_bytes(code: &Code) -> usize {
+    const BYTES_CONTROL_OVERHEAD: usize = 64;
+    const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
+    let bytecode_bytes = {
+        let len = code.dispatch_buf().len();
+        if len == 0 {
+            0
+        } else {
+            alloc_size_bound(len).saturating_add(BYTES_CONTROL_OVERHEAD)
+        }
+    };
+    let jumpdests_bytes = alloc_size_bound(ARC_HEADER_BYTES.saturating_add(code.jumpdests().len()));
+    bytecode_bytes.saturating_add(jumpdests_bytes)
+}
+
+/// Conservative upper bound on allocator-rounded hashbrown table bytes (entries + control bytes +
+/// alignment/group padding) for a `HashMap`/`HashSet` with capacity `cap`.
+#[inline]
+pub fn hash_map_table_bytes<K, V>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = if cap < 4 {
+        4
+    } else if cap < 8 {
+        8
+    } else {
+        cap.saturating_mul(8)
+            .saturating_div(7)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX / 2)
+    };
+    let raw = buckets
+        .saturating_mul(core::mem::size_of::<(K, V)>().saturating_add(1))
+        .saturating_add(16)
+        .saturating_add(core::mem::align_of::<(K, V)>());
+    alloc_size_bound(raw)
+}
+
+/// Owned in-memory caches extracted from a [`CachingDatabase`] for deferred deallocation.
+///
+/// Holds no [`Database`] or [`FlatStateLayer`] handles, so callers can safely offload its drop
+/// to a background thread without keeping storage snapshots or flat-state views alive.
+#[must_use]
+pub struct DeferredCachingDatabaseCaches {
+    accounts: [AccountCache; CACHE_SHARDS],
+    storage: [StorageCache; CACHE_SHARDS],
+    code: CodeCache,
+    code_metadata: SeededHashMap<H256, CodeMetadata>,
+    precompile_cache: Option<PrecompileCache>,
+    block_writes: Vec<AccountUpdate>,
+}
+
+impl DeferredCachingDatabaseCaches {
+    /// O(1) lower bound covering all shard hash tables, outer maps, `block_writes` backing array,
+    /// and outer precompile-cache shard tables before walking per-entry payloads.
+    pub fn fixed_table_bytes(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for shard in &self.accounts {
+            total = total.checked_add(hash_map_table_bytes::<Address, AccountCacheEntry>(
+                shard.capacity(),
+            ))?;
+        }
+        for shard in &self.storage {
+            total = total.checked_add(
+                hash_map_table_bytes::<(Address, H256), CacheEntry<U256>>(shard.capacity()),
+            )?;
+        }
+        total = total
+            .checked_add(hash_map_table_bytes::<H256, Code>(self.code.capacity()))?
+            .checked_add(hash_map_table_bytes::<H256, CodeMetadata>(
+                self.code_metadata.capacity(),
+            ))?
+            .checked_add(alloc_size_bound(
+                self.block_writes
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<AccountUpdate>()),
+            ))?;
+        if let Some(precompile_cache) = &self.precompile_cache {
+            total = total.checked_add(precompile_cache.fixed_table_bytes()?)?;
+        }
+        Some(total)
+    }
+
+    /// Estimates per-entry heap bytes (precompile entries, cached bytecodes, and `block_writes`
+    /// storage/code), excluding [`Self::fixed_table_bytes`], stopping early once `budget` is
+    /// exceeded.
+    pub fn estimated_entries_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let mut total = 0usize;
+        if let Some(precompile_cache) = &self.precompile_cache {
+            let pc_bytes =
+                precompile_cache.estimated_entries_bytes_bounded(budget.checked_sub(total)?)?;
+            total = total.checked_add(pc_bytes)?;
+            if total > budget {
+                return None;
+            }
+        }
+        for cached_code in self.code.values() {
+            total = total.checked_add(code_heap_bytes(cached_code))?;
+            if total > budget {
+                return None;
+            }
+        }
+        for update in &self.block_writes {
+            total = total
+                .checked_add(hash_map_table_bytes::<H256, U256>(
+                    update.added_storage.capacity(),
+                ))?
+                .checked_add(update.code.as_ref().map_or(0, code_heap_bytes))?;
+            if total > budget {
+                return None;
+            }
+        }
+        Some(total)
+    }
+
+    /// O(1) lower bound on [`Self::estimated_entries_bytes_bounded`], derived from the atomic
+    /// precompile-cache `used_bytes` counter so oversized caches reject before walking entries.
+    pub fn min_entries_bytes(&self) -> usize {
+        self.precompile_cache
+            .as_ref()
+            .map_or(0, PrecompileCache::min_entries_bytes)
+    }
+
+    /// Estimates heap bytes retained by these extracted caches (excluding `size_of::<Self>()`,
+    /// which the enclosing drop queue charges once), stopping early and returning `None` as soon
+    /// as the running total exceeds `budget`.
+    pub fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        let fixed = self.fixed_table_bytes()?;
+        if fixed.checked_add(self.min_entries_bytes())? > budget {
+            return None;
+        }
+        let entries = self.estimated_entries_bytes_bounded(budget.checked_sub(fixed)?)?;
+        fixed.checked_add(entries)
+    }
+
+    /// Estimates heap bytes retained by these extracted caches (excluding `size_of::<Self>()`,
+    /// which the enclosing drop queue charges once), computed on demand so inline fallbacks pay
+    /// zero sizing overhead.
+    pub fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes_bounded(usize::MAX)
+            .unwrap_or(usize::MAX)
+    }
+}
+
+const _: fn() = || {
+    fn assert_send_static<T: Send + 'static>() {}
+    assert_send_static::<DeferredCachingDatabaseCaches>();
+};
+
 impl CachingDatabase {
     pub fn new(inner: Arc<dyn Database>, precompile_cache_enabled: bool) -> Self {
         Self {
@@ -726,6 +935,50 @@ impl CachingDatabase {
     pub fn direct_flat_view(self: &Arc<Self>) -> DirectFlatView {
         DirectFlatView {
             cache: Arc::clone(self),
+        }
+    }
+
+    /// Drops the backing [`Database`] and [`FlatStateLayer`] handles synchronously on the
+    /// caller's thread and returns only the owned in-memory caches for deferred deallocation.
+    ///
+    /// Guarantees that any storage snapshot or flat-state view held by `self` is released
+    /// inline before the returned heap maps are handed to a background drop queue.
+    pub fn into_caches_for_drop(self) -> DeferredCachingDatabaseCaches {
+        let Self {
+            inner,
+            flat,
+            record_writes: _,
+            accounts,
+            storage,
+            cold_accounts: _,
+            cold_storage: _,
+            has_unverified_roots: _,
+            code,
+            code_metadata,
+            code_bytes: _,
+            precompile_cache,
+            chain_config: _,
+            block_writes,
+        } = self;
+        // Release backing store and flat-state view handles synchronously on this thread.
+        drop(inner);
+        drop(flat);
+
+        let accounts = accounts.map(|lock| lock.into_inner().unwrap_or_else(|e| e.into_inner()));
+        let storage = storage.map(|lock| lock.into_inner().unwrap_or_else(|e| e.into_inner()));
+        let code = code.into_inner().unwrap_or_else(|e| e.into_inner());
+        let code_metadata = code_metadata
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let block_writes = block_writes.into_inner().unwrap_or_else(|e| e.into_inner());
+
+        DeferredCachingDatabaseCaches {
+            accounts,
+            storage,
+            code,
+            code_metadata,
+            precompile_cache,
+            block_writes,
         }
     }
 
@@ -1786,6 +2039,20 @@ impl Database for CachingDatabase {
         self.cached_account_state_impl::<false>(address)
     }
 
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        let inner = self.inner.state_root_provenance();
+        if let Some(flat) = self.flat.get() {
+            let inner_root = match inner {
+                StateRootProvenance::Pinned(r) | StateRootProvenance::Live(r) => r,
+                StateRootProvenance::Unverified => return StateRootProvenance::Unverified,
+            };
+            if flat.state_root() != Some(inner_root) {
+                return StateRootProvenance::Unverified;
+            }
+        }
+        inner
+    }
+
     fn cached_account_state_with_residency(
         &self,
         address: Address,
@@ -2018,6 +2285,10 @@ impl Database for DirectFlatView {
 
     fn cached_account_state(&self, address: Address) -> Option<AccountState> {
         self.cache.cached_account_state_impl::<true>(address)
+    }
+
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        self.cache.state_root_provenance()
     }
 
     fn cached_account_state_with_residency(
@@ -3510,5 +3781,129 @@ mod rooted_read_tests {
             assert_eq!(overlay.rooted_slot_reads.load(Ordering::Relaxed), 0);
             assert_eq!(overlay.plain_slot_reads.load(Ordering::Relaxed), 3);
         }
+    }
+
+    #[test]
+    fn caching_database_into_caches_for_drop_releases_inner_and_flat_synchronously() {
+        use std::sync::atomic::AtomicBool;
+
+        struct SentinelDb {
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for SentinelDb {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Database for SentinelDb {
+            fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        struct SentinelFlat {
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for SentinelFlat {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl FlatStateLayer for SentinelFlat {
+            fn account(&self, _address: Address) -> Option<FlatAccount> {
+                None
+            }
+            fn storage(&self, _address: Address, _key: H256) -> Option<U256> {
+                None
+            }
+            fn fill_account(&self, _address: Address, _state: AccountState) {}
+            fn fill_storage(&self, _address: Address, _key: H256, _value: U256) {}
+        }
+
+        let db_dropped = Arc::new(AtomicBool::new(false));
+        let flat_dropped = Arc::new(AtomicBool::new(false));
+        let cache = CachingDatabase::new(
+            Arc::new(SentinelDb {
+                dropped: Arc::clone(&db_dropped),
+            }),
+            true,
+        );
+        assert!(cache.attach_flat_state(Arc::new(SentinelFlat {
+            dropped: Arc::clone(&flat_dropped),
+        })));
+        let _ = cache.get_account_state(address(1)).unwrap();
+        let _ = cache.get_storage_value(address(1), key(2)).unwrap();
+        let precompile_addr = Address::from_low_u64_be(4);
+        let precompile = cache.precompile_cache().unwrap();
+        let empty_pc_bytes = precompile.estimated_bytes();
+        precompile.insert(
+            precompile_addr,
+            ethrex_common::types::Fork::Prague,
+            &[0x01],
+            &[0x02],
+            15,
+        );
+        // Cloning via `get` promotes the cached `Bytes` to a shared refcounted header.
+        let hit = precompile
+            .get(
+                &precompile_addr,
+                ethrex_common::types::Fork::Prague,
+                &[0x01],
+            )
+            .unwrap();
+        assert_eq!(hit.0.as_ref(), &[0x02]);
+        let populated_pc_bytes = precompile.estimated_bytes();
+        assert!(
+            populated_pc_bytes >= empty_pc_bytes + 128,
+            "precompile estimate must include outer/inner tables and shared Bytes header overhead"
+        );
+        assert!(!db_dropped.load(Ordering::SeqCst));
+        assert!(!flat_dropped.load(Ordering::SeqCst));
+
+        let expected_account_table = hash_map_table_bytes::<Address, AccountCacheEntry>(
+            cache
+                .accounts
+                .iter()
+                .map(|s| s.read().unwrap().capacity())
+                .max()
+                .unwrap(),
+        );
+        let deferred = cache.into_caches_for_drop();
+        assert!(
+            db_dropped.load(Ordering::SeqCst),
+            "CachingDatabase::into_caches_for_drop must drop inner Database inline"
+        );
+        assert!(
+            flat_dropped.load(Ordering::SeqCst),
+            "CachingDatabase::into_caches_for_drop must drop FlatStateLayer inline"
+        );
+        assert!(
+            deferred.estimated_bytes() >= populated_pc_bytes + expected_account_table,
+            "deferred cache byte charge must size account shards with AccountCacheEntry"
+        );
+        drop(deferred);
     }
 }

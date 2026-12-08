@@ -25,6 +25,10 @@ pub struct BackendTrieDB {
     /// Storage trie address prefix (for storage tries)
     /// None for state tries, Some(address) for storage tries
     address_prefix: Option<H256>,
+    /// Whether flat-KV leaf shortcuts are permitted on this trie view. Disabled by
+    /// `new_for_storages_trie_only_with_view` so callers can verify membership strictly
+    /// against the cryptographic storage trie rooted at `storage_root`.
+    flatkeyvalue_enabled: bool,
 }
 
 impl BackendTrieDB {
@@ -51,6 +55,7 @@ impl BackendTrieDB {
             nodes_table: ACCOUNT_TRIE_NODES,
             fkv_table: ACCOUNT_FLATKEYVALUE,
             address_prefix: None,
+            flatkeyvalue_enabled: true,
         })
     }
 
@@ -77,7 +82,26 @@ impl BackendTrieDB {
             nodes_table: STORAGE_TRIE_NODES,
             fkv_table: STORAGE_FLATKEYVALUE,
             address_prefix: None,
+            flatkeyvalue_enabled: true,
         })
+    }
+
+    /// Create a new BackendTrieDB for storage tries with flat-KV leaf shortcuts disabled.
+    /// Every lookup walks the cryptographic Merkle-Patricia trie rooted at `storage_root`,
+    /// ignoring any stale rows left in `STORAGE_FLATKEYVALUE` or older flat diff-layers.
+    pub fn new_for_storages_trie_only_with_view(
+        db: Arc<dyn StorageBackend>,
+        read_view: Arc<dyn StorageReadView>,
+    ) -> Self {
+        Self {
+            db,
+            read_view,
+            last_computed_flatkeyvalue: Nibbles::default(),
+            nodes_table: STORAGE_TRIE_NODES,
+            fkv_table: STORAGE_FLATKEYVALUE,
+            address_prefix: None,
+            flatkeyvalue_enabled: false,
+        }
     }
 
     /// Create a new BackendTrieDB for a specific storage trie
@@ -105,6 +129,7 @@ impl BackendTrieDB {
             nodes_table: STORAGE_TRIE_NODES,
             fkv_table: STORAGE_FLATKEYVALUE,
             address_prefix: Some(address_prefix),
+            flatkeyvalue_enabled: true,
         })
     }
 
@@ -141,13 +166,16 @@ pub fn classify_trie_key(key_len: usize) -> (bool, bool) {
 
 impl TrieDB for BackendTrieDB {
     fn flatkeyvalue_computed(&self, key: Nibbles) -> bool {
+        if !self.flatkeyvalue_enabled {
+            return false;
+        }
         let key = apply_prefix(self.address_prefix, key);
         self.last_computed_flatkeyvalue >= key
     }
 
     #[inline]
     fn supports_flatkeyvalue(&self) -> bool {
-        true
+        self.flatkeyvalue_enabled
     }
 
     fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {

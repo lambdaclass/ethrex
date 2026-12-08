@@ -96,9 +96,9 @@ impl_native_crypto!(NativeCryptoHandle);
 #[repr(C)]
 struct NativeCryptoBox {
     /// Leading guard byte guarantees `inner` sits at offset >= 1 (never one-past-the-end of a
-    /// preceding object). When 8-bit atomics are available (all host and RV64 targets),
-    /// `AtomicU8` adds interior mutability so LLVM/linker ICF cannot merge this static into
-    /// read-only `.rodata`.
+    /// preceding object). When 8-bit atomics are available (`target_has_atomic = "8"`, such as all
+    /// host targets), `AtomicU8` adds interior mutability so LLVM/linker ICF cannot merge this
+    /// static into read-only `.rodata`.
     #[cfg(target_has_atomic = "8")]
     _guard_before: core::sync::atomic::AtomicU8,
     #[cfg(not(target_has_atomic = "8"))]
@@ -128,7 +128,9 @@ static NATIVE_CRYPTO_ARC: std::sync::OnceLock<std::sync::Arc<dyn Crypto>> =
 /// Returns a `'static` reference to the process-wide native [`Crypto`] singleton.
 ///
 /// Recognized by `dyn Crypto::is_native_keccak256` in O(1) with zero user callbacks and without
-/// requiring `Crypto: 'static`.
+/// requiring `Crypto: 'static` on targets with 8-bit atomics (`target_has_atomic = "8"`, such as
+/// all host targets). On `no_std` targets without 8-bit atomics (e.g. `riscv64im-unknown-none-elf`),
+/// `is_native_keccak256` conservatively returns `false` so callers fall back to `Crypto::keccak256`.
 #[inline]
 pub fn native_crypto() -> &'static dyn Crypto {
     &NATIVE_CRYPTO_BOX.inner
@@ -163,21 +165,29 @@ pub(crate) fn is_native_crypto_ref(crypto: &dyn Crypto) -> bool {
     {
         return false;
     }
-    let data = core::ptr::from_ref(crypto).cast::<()>();
-    #[cfg(target_has_atomic = "8")]
-    let matches_static = core::ptr::addr_eq(
-        data,
-        core::ptr::from_ref(&NATIVE_CRYPTO_BOX.inner).cast::<()>(),
-    );
-    #[cfg(not(target_has_atomic = "8"))]
-    let matches_static = false;
-    #[cfg(feature = "std")]
-    let matches_arc = NATIVE_CRYPTO_ARC.get().is_some_and(|arc| {
-        core::ptr::addr_eq(data, core::ptr::from_ref(arc.as_ref()).cast::<()>())
-    });
-    #[cfg(not(feature = "std"))]
-    let matches_arc = false;
-    matches_static || matches_arc
+    #[cfg(not(any(target_has_atomic = "8", feature = "std")))]
+    {
+        let _ = crypto;
+        false
+    }
+    #[cfg(any(target_has_atomic = "8", feature = "std"))]
+    {
+        let data = core::ptr::from_ref(crypto).cast::<()>();
+        #[cfg(target_has_atomic = "8")]
+        let matches_static = core::ptr::addr_eq(
+            data,
+            core::ptr::from_ref(&NATIVE_CRYPTO_BOX.inner).cast::<()>(),
+        );
+        #[cfg(not(target_has_atomic = "8"))]
+        let matches_static = false;
+        #[cfg(feature = "std")]
+        let matches_arc = NATIVE_CRYPTO_ARC.get().is_some_and(|arc| {
+            core::ptr::addr_eq(data, core::ptr::from_ref(arc.as_ref()).cast::<()>())
+        });
+        #[cfg(not(feature = "std"))]
+        let matches_arc = false;
+        matches_static || matches_arc
+    }
 }
 
 #[cfg(test)]
@@ -186,7 +196,10 @@ mod tests {
 
     #[test]
     fn native_singletons_identify_only_themselves_and_allow_borrowed_providers() {
-        assert!(native_crypto().is_native_keccak256());
+        assert_eq!(
+            native_crypto().is_native_keccak256(),
+            cfg!(target_has_atomic = "8")
+        );
         #[cfg(feature = "std")]
         assert!(native_crypto_arc().as_ref().is_native_keccak256());
 

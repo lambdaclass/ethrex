@@ -14,7 +14,7 @@
 use crate::{
     errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
-    memory::calculate_memory_size,
+    memory::{ReturnData, calculate_memory_size},
     opcode_handlers::OpcodeHandler,
     utils::size_offset_to_usize,
     vm::VM,
@@ -231,7 +231,9 @@ impl OpcodeHandler for OpApproveHandler {
         // Copy memory to output (like RETURN)
         if length != 0 {
             vm.current_call_frame.output =
-                vm.current_call_frame.memory.load_range(offset, length)?;
+                vm.current_call_frame
+                    .memory
+                    .with_range(offset, length, ReturnData::from_slice)?;
         }
 
         Ok(OpcodeResult::Halt)

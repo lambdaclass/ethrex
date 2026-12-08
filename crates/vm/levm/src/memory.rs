@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, fmt, rc::Rc};
 
 use crate::{
     constants::{MEMORY_EXPANSION_QUOTIENT, WORD_SIZE_IN_BYTES_U64, WORD_SIZE_IN_BYTES_USIZE},
@@ -28,12 +28,25 @@ pub enum CallData {
 
 /// A range of a calling frame's memory, built only by [`Memory::calldata_view`] so that it
 /// always lies in a region that stays unchanged while the callee runs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CallerRange {
-    buffer: Rc<RefCell<Vec<u8>>>,
+    pub(crate) buffer: Rc<RefCell<Vec<u8>>>,
     /// Offset of the range in the shared buffer, not relative to the caller's base.
     start: usize,
     len: usize,
+}
+
+impl core::fmt::Debug for CallerRange {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Release any `RefCell` borrow BEFORE calling into `fmt::Formatter` so a custom
+        // `fmt::Write` cannot reentrantly observe a live borrow on the shared backing buffer.
+        let buffer_len = self.buffer.try_borrow().ok().map(|b| b.len());
+        f.debug_struct("CallerRange")
+            .field("start", &self.start)
+            .field("len", &self.len)
+            .field("buffer_len", &buffer_len)
+            .finish()
+    }
 }
 
 impl Default for CallData {
@@ -69,7 +82,11 @@ impl CallData {
         match self {
             Self::Owned(bytes) => Ok(f(bytes)),
             Self::CallerMemory(range) => {
-                let buffer = range.buffer.borrow();
+                let buffer = range.buffer.try_borrow().map_err(|_| {
+                    InternalError::Custom(
+                        "EVM memory backing buffer is actively mutably borrowed".to_owned(),
+                    )
+                })?;
                 let end = range.start.checked_add(range.len).ok_or(OutOfBounds)?;
                 // The buffer never shrinks below a live frame's memory, so this only fails
                 // if that invariant is broken.
@@ -90,14 +107,16 @@ impl CallData {
         }
     }
 
-    /// Fast bounds-checked slice access for hot TCO `CALLDATALOAD` paths, avoiding `RefCell::borrow`.
+    /// Fast bounds-checked slice access for hot TCO `CALLDATALOAD` paths.
     ///
-    /// Returns `None` if a retained `CallerMemory` range is out of bounds of its backing buffer.
+    /// Returns `None` if a retained `CallerMemory` backing buffer is currently mutably borrowed or
+    /// its range is out of bounds of its backing buffer.
     ///
     /// # Safety
-    /// Single active call frame; no live mutable reference (`RefMut`, `&mut Vec<u8>`, or
-    /// `&mut [u8]`) to the shared backing buffer may exist when this method is called or while the
-    /// returned slice is live, and the backing buffer must not be mutated while the slice is live.
+    /// Single active call frame; no untracked overlapping mutable reference (`&mut Vec<u8>` or
+    /// `&mut [u8]` created outside `RefCell`'s borrow tracking) may exist when this method is
+    /// called or while the returned slice is live, and the backing buffer must not be mutated
+    /// while the slice is live.
     #[inline(always)]
     #[allow(dead_code, reason = "used by nightly-tco fast dispatch")]
     #[expect(
@@ -108,6 +127,11 @@ impl CallData {
         match self {
             Self::Owned(bytes) => Some(bytes),
             Self::CallerMemory(range) => {
+                // Guard against aliasing a live `RefMut` (e.g. if a host hook leaked a mutable
+                // borrow and `Memory::next_memory` fell back to a detached callee buffer).
+                if range.buffer.try_borrow().is_err() {
+                    return None;
+                }
                 let buf = unsafe { &*range.buffer.as_ptr() };
                 let end = range.start.checked_add(range.len)?;
                 buf.get(range.start..end)
@@ -134,10 +158,168 @@ impl CallData {
     }
 }
 
+const RETURN_DATA_INLINE_CAP: usize = 64;
+
+static ZERO_WORD: [u8; 32] = [0u8; 32];
+static ONE_WORD: [u8; 32] = {
+    let mut w = [0u8; 32];
+    w[31] = 1;
+    w
+};
+
+#[derive(Clone)]
+pub struct ReturnData(ReturnDataInner);
+
+#[derive(Clone)]
+enum ReturnDataInner {
+    Inline {
+        buf: [u8; RETURN_DATA_INLINE_CAP],
+        len: u8,
+    },
+    Heap(Bytes),
+}
+
+impl Default for ReturnData {
+    #[inline]
+    fn default() -> Self {
+        Self(ReturnDataInner::Inline {
+            buf: [0u8; RETURN_DATA_INLINE_CAP],
+            len: 0,
+        })
+    }
+}
+
+impl ReturnData {
+    #[inline]
+    pub fn from_slice(slice: &[u8]) -> Self {
+        if let Ok(len) = u8::try_from(slice.len())
+            && usize::from(len) <= RETURN_DATA_INLINE_CAP
+        {
+            let mut buf = [0u8; RETURN_DATA_INLINE_CAP];
+            buf.get_mut(..usize::from(len))
+                .unwrap_or(&mut [])
+                .copy_from_slice(slice);
+            return Self(ReturnDataInner::Inline { buf, len });
+        }
+        Self(ReturnDataInner::Heap(Bytes::copy_from_slice(slice)))
+    }
+
+    #[inline]
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        Self(ReturnDataInner::Heap(bytes))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            ReturnDataInner::Inline { buf, len } => buf.get(..usize::from(*len)).unwrap_or(&[]),
+            ReturnDataInner::Heap(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            ReturnDataInner::Inline { len, .. } => usize::from(*len),
+            ReturnDataInner::Heap(b) => b.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        match &mut self.0 {
+            ReturnDataInner::Inline { len, .. } => *len = 0,
+            ReturnDataInner::Heap(b) => b.clear(),
+        }
+    }
+
+    #[inline]
+    pub fn into_bytes(self) -> Bytes {
+        match self.0 {
+            ReturnDataInner::Inline { len: 0, .. } => Bytes::new(),
+            ReturnDataInner::Inline { buf, len } => {
+                let n = usize::from(len);
+                if n == 32
+                    && let Some(word) = buf.get(..32)
+                {
+                    if word == ZERO_WORD.as_slice() {
+                        return Bytes::from_static(&ZERO_WORD);
+                    }
+                    if word == ONE_WORD.as_slice() {
+                        return Bytes::from_static(&ONE_WORD);
+                    }
+                }
+                Bytes::copy_from_slice(buf.get(..n).unwrap_or(&[]))
+            }
+            ReturnDataInner::Heap(b) => b,
+        }
+    }
+}
+
+impl core::ops::Deref for ReturnData {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for ReturnData {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for ReturnData {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for ReturnData {}
+
+impl fmt::Debug for ReturnData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            ReturnDataInner::Inline { len, .. } => f
+                .debug_struct("ReturnData::Inline")
+                .field("len", &usize::from(*len))
+                .field("data", &self.as_slice())
+                .finish(),
+            ReturnDataInner::Heap(b) => f
+                .debug_struct("ReturnData::Heap")
+                .field("len", &b.len())
+                .field("data", &b.as_ref())
+                .finish(),
+        }
+    }
+}
+
+impl From<Bytes> for ReturnData {
+    #[inline]
+    fn from(b: Bytes) -> Self {
+        Self::from_bytes(b)
+    }
+}
+
+impl From<ReturnData> for Bytes {
+    #[inline]
+    fn from(rd: ReturnData) -> Self {
+        rd.into_bytes()
+    }
+}
+
 /// A cheaply clonable callframe-shared memory buffer.
 ///
 /// When a new callframe is created a RC clone of this memory is made, with the current base offset at the length of the buffer at that time.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Memory {
     pub(crate) buffer: Rc<RefCell<Vec<u8>>>,
     pub(crate) len: usize,
@@ -146,6 +328,35 @@ pub struct Memory {
     /// avoiding the `Rc -> RefCell<Vec<u8>> -> ptr + current_base` pointer chase.
     /// Null when `len == 0`; refreshed on resize and upon every TCO chain entry.
     pub(crate) cached_base: *mut u8,
+}
+
+impl core::fmt::Debug for Memory {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Release any `RefCell` borrow BEFORE calling into `fmt::Formatter` so a custom
+        // `fmt::Write` cannot reentrantly mutate a retained `Memory` clone while a borrow is live.
+        let buffer_len = self.buffer.try_borrow().ok().map(|b| b.len());
+        f.debug_struct("Memory")
+            .field("len", &self.len)
+            .field("current_base", &self.current_base)
+            .field("buffer_len", &buffer_len)
+            .finish()
+    }
+}
+
+#[inline]
+fn grow_zeroed(buffer: &mut Vec<u8>, new_size: usize) {
+    if new_size <= buffer.len() {
+        return;
+    }
+    let additional = new_size.saturating_sub(buffer.len());
+    if new_size > buffer.capacity() && buffer.try_reserve(additional).is_err() {
+        // Prefer amortized growth, but fall back to exact reservation if doubling would overflow
+        // `isize::MAX` (e.g. near 2 GiB on 32-bit targets); actual host heap exhaustion uses
+        // standard allocation abort uniformly across all buffers so hosts with different RAM
+        // limits can never diverge in consensus.
+        buffer.reserve_exact(additional);
+    }
+    buffer.resize(new_size, 0);
 }
 
 impl Memory {
@@ -166,28 +377,123 @@ impl Memory {
         }
     }
 
-    /// Refreshes [`Self::cached_base`] after a child frame returns, after host callbacks, or
-    /// before entering TCO. Also ensures the backing buffer covers `current_base..current_base+len`
-    /// even if a retained clone cleared or truncated the shared `Vec<u8>`.
+    /// Allocation-free refresh of [`Self::cached_base`] for use inside `Drop` / unwind guards.
+    ///
+    /// If the backing buffer already covers `current_base..current_base+self.len` (the common
+    /// case, including after a callback swaps the `Vec<u8>` to a replacement buffer of sufficient
+    /// length), updates `cached_base` in place without allocating. If the buffer was truncated
+    /// shorter than `current_base + self.len`, leaves `self.len` untouched and nulls `cached_base`
+    /// without allocating so unwinding can never abort on OOM; callers restore the backing buffer
+    /// outside `Drop` via [`Self::refresh_cached_base`].
     #[inline(always)]
-    #[allow(dead_code, reason = "used by nightly-tco fast dispatch")]
     #[expect(
         unsafe_code,
-        reason = "buffer length is checked/restored to >= current_base + self.len before offsetting"
+        reason = "buffer length is checked >= current_base + len before offsetting"
     )]
-    pub(crate) fn refresh_cached_base(&mut self) {
-        self.cached_base = if self.len == 0 {
+    fn cached_base_from_buf(
+        buf: &mut Vec<u8>,
+        current_base: usize,
+        len: usize,
+        required: usize,
+    ) -> *mut u8 {
+        if len == 0 || buf.len() < required {
             core::ptr::null_mut()
-        } else if let Some(required) = self.current_base.checked_add(self.len) {
-            let buf = self.buf_mut();
-            if buf.len() < required {
-                buf.resize(required, 0);
-            }
-            unsafe { buf.as_mut_ptr().add(self.current_base) }
         } else {
-            self.len = 0;
-            core::ptr::null_mut()
+            unsafe { buf.as_mut_ptr().add(current_base) }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn refresh_cached_base_no_alloc(&mut self) {
+        let Some(required) = self.current_base.checked_add(self.len) else {
+            self.cached_base = core::ptr::null_mut();
+            return;
         };
+        // Use a checked borrow so unwinding while another borrow of `buffer` is still active
+        // simply invalidates `cached_base` without aliasing or panicking.
+        let Ok(mut buf) = self.buffer.try_borrow_mut() else {
+            self.cached_base = core::ptr::null_mut();
+            return;
+        };
+        // Drop any unused tail appended past `current_base + self.len` (e.g. if a host callback
+        // called `next_memory().store_data()` on a retained clone) while preserving Vec capacity.
+        if buf.len() > required {
+            buf.truncate(required);
+        }
+        let ptr = Self::cached_base_from_buf(&mut buf, self.current_base, self.len, required);
+        drop(buf);
+        self.cached_base = ptr;
+    }
+
+    /// Checks that expanding to `new_size` bytes fits within the host's `Vec` capacity
+    /// (accounting for `current_base` and word rounding) before charging gas.
+    #[inline]
+    pub(crate) fn check_host_capacity(&self, new_size: u64) -> Result<usize, VMError> {
+        let new_size = usize::try_from(new_size).map_err(|_| {
+            VMError::from(InternalError::Custom(
+                "EVM memory size exceeds host capacity".to_owned(),
+            ))
+        })?;
+        let target_len = self.len.max(new_size);
+        let max_vec_len = usize::try_from(isize::MAX).unwrap_or(usize::MAX / 2);
+        if target_len > max_vec_len.saturating_sub(self.current_base) {
+            return Err(
+                InternalError::Custom("EVM memory size exceeds host capacity".to_owned()).into(),
+            );
+        }
+        Ok(new_size)
+    }
+
+    /// Returns the base offset of this frame's slice inside the shared backing buffer.
+    #[inline(always)]
+    pub(crate) fn current_base(&self) -> usize {
+        self.current_base
+    }
+
+    /// Refreshes [`Self::cached_base`] after a child frame returns, after host callbacks, or
+    /// before entering a dispatch loop. Also ensures the backing buffer covers
+    /// `0..current_base+len` (restoring both ancestor and current-frame backing even when
+    /// `self.len == 0` in a child frame) if a retained clone cleared or truncated the shared
+    /// `Vec<u8>`.
+    ///
+    /// Uses a checked `RefCell::try_borrow_mut` for the entire repair so an active borrow on
+    /// `self.buffer` returns `Err(InternalError)` instead of aliasing through `buf_mut()`.
+    #[inline(always)]
+    pub(crate) fn refresh_cached_base(&mut self) -> Result<(), VMError> {
+        let Some(required) = self.current_base.checked_add(self.len) else {
+            self.cached_base = core::ptr::null_mut();
+            return Err(InternalError::Overflow.into());
+        };
+        let max_vec_len = usize::try_from(isize::MAX).unwrap_or(usize::MAX / 2);
+        if required > max_vec_len {
+            self.cached_base = core::ptr::null_mut();
+            return Err(
+                InternalError::Custom("EVM memory size exceeds host capacity".to_owned()).into(),
+            );
+        }
+        let Ok(mut buf) = self.buffer.try_borrow_mut() else {
+            self.cached_base = core::ptr::null_mut();
+            return Err(InternalError::Custom(
+                "EVM memory backing buffer is actively borrowed".to_owned(),
+            )
+            .into());
+        };
+        if required == 0 {
+            if !buf.is_empty() {
+                buf.clear();
+            }
+            self.cached_base = core::ptr::null_mut();
+            return Ok(());
+        }
+        if buf.len() < required {
+            grow_zeroed(&mut buf, required);
+        } else if buf.len() > required {
+            buf.truncate(required);
+        }
+        let ptr = Self::cached_base_from_buf(&mut buf, self.current_base, self.len, required);
+        drop(buf);
+        self.cached_base = ptr;
+        Ok(())
     }
 
     /// Resets this memory so its buffer can be reused from a pool by the next transaction:
@@ -214,8 +520,15 @@ impl Memory {
     /// Gets the Memory for the next children callframe.
     #[inline]
     pub fn next_memory(&self) -> Memory {
+        let Ok(buf) = self.buffer.try_borrow() else {
+            // Backing buffer is currently mutably borrowed: detach into a fresh private buffer
+            // so the child frame can never overlap live caller memory or alias the active borrow.
+            return Memory::new();
+        };
+        let buf_len = buf.len();
+        drop(buf);
         let mut mem = self.clone();
-        mem.current_base = self.buf().len();
+        mem.current_base = buf_len.max(self.current_base.saturating_add(self.len));
         mem.len = 0;
         mem.cached_base = core::ptr::null_mut();
         mem
@@ -226,12 +539,11 @@ impl Memory {
     /// On the callframe that is about to be dropped.
     #[inline]
     pub fn clean_from_base(&self) {
-        #[expect(unsafe_code)]
-        unsafe {
-            self.buffer
-                .borrow_mut()
-                .get_unchecked_mut(self.current_base..(self.current_base.wrapping_add(self.len)))
-                .fill(0);
+        let mut buf = self.buffer.borrow_mut();
+        let start = self.current_base;
+        let end = start.saturating_add(self.len).min(buf.len());
+        if let Some(slice) = buf.get_mut(start..end) {
+            slice.fill(0);
         }
     }
 
@@ -240,7 +552,9 @@ impl Memory {
     /// without unbounded monotonic growth or eager zeroing.
     #[inline]
     pub(crate) fn truncate_to_base(&self) {
-        self.buf_mut().truncate(self.current_base);
+        if let Ok(mut buf) = self.buffer.try_borrow_mut() {
+            buf.truncate(self.current_base);
+        }
     }
 
     /// Unchecked shared access to the backing buffer, skipping `RefCell`'s runtime
@@ -308,30 +622,31 @@ impl Memory {
             .ok_or(OutOfBounds)?;
 
         let current_len = self.len();
-
-        if new_memory_size <= current_len {
-            return Ok(());
+        let target_len = current_len.max(new_memory_size);
+        let max_vec_len = usize::try_from(isize::MAX).unwrap_or(usize::MAX / 2);
+        if target_len > max_vec_len.saturating_sub(self.current_base) {
+            // Host address-space limit (e.g. >= 2 GiB on 32-bit targets, including when
+            // `target_len + current_base` would overflow `usize` on 32-bit): propagate as a
+            // non-consensus `InternalError` rather than an EVM `OutOfBounds` halt so 32-bit and
+            // 64-bit hosts can never accept divergent transaction results.
+            return Err(
+                InternalError::Custom("EVM memory size exceeds host capacity".to_owned()).into(),
+            );
         }
-
-        self.len = new_memory_size;
-
-        let buffer = self.buf_mut();
-
-        #[allow(clippy::arithmetic_side_effects)]
-        let real_new_memory_size = new_memory_size + self.current_base;
-
-        if real_new_memory_size > buffer.len() {
-            // when resizing, avoid really small resizes.
-            let new_size = real_new_memory_size.next_multiple_of(64);
-            buffer.resize(new_size, 0);
+        let real_target_len = target_len.wrapping_add(self.current_base);
+        let mut buffer = self.buffer.try_borrow_mut().map_err(|_| {
+            VMError::from(InternalError::Custom(
+                "memory buffer is currently borrowed".to_owned(),
+            ))
+        })?;
+        if real_target_len > buffer.len() {
+            grow_zeroed(&mut buffer, real_target_len);
         }
-        #[expect(
-            unsafe_code,
-            reason = "current_base < real_new_memory_size <= buffer.len()"
-        )]
-        {
-            self.cached_base = unsafe { buffer.as_mut_ptr().add(self.current_base) };
-        }
+        #[expect(unsafe_code, reason = "current_base < real_target_len <= buffer.len()")]
+        let new_cached_base = unsafe { buffer.as_mut_ptr().add(self.current_base) };
+        drop(buffer);
+        self.len = target_len;
+        self.cached_base = new_cached_base;
 
         Ok(())
     }
@@ -375,6 +690,32 @@ impl Memory {
             buffer: Rc::clone(&self.buffer),
             start: self.current_base.checked_add(offset).ok_or(OutOfBounds)?,
             len: size,
+        }))
+    }
+
+    /// Resize memory AND build a [`CallData`] view in a single `try_borrow_mut()`. Used by
+    /// CALL-family opcodes to replace the separate `resize()` + `calldata_view()` calls.
+    #[inline]
+    pub fn resize_and_calldata_view(
+        &mut self,
+        new_memory_size: usize,
+        args_offset: usize,
+        args_len: usize,
+    ) -> Result<CallData, VMError> {
+        if args_len == 0 {
+            self.resize(new_memory_size)?;
+            return Ok(CallData::default());
+        }
+        let args_end = args_offset.checked_add(args_len).ok_or(OutOfBounds)?;
+        let effective = new_memory_size.max(args_end);
+        self.resize(effective)?;
+        Ok(CallData::CallerMemory(CallerRange {
+            buffer: Rc::clone(&self.buffer),
+            start: self
+                .current_base
+                .checked_add(args_offset)
+                .ok_or(OutOfBounds)?,
+            len: args_len,
         }))
     }
 
@@ -451,19 +792,26 @@ impl Memory {
         let new_size = offset.checked_add(size).ok_or(OutOfBounds)?;
         self.resize(new_size)?;
 
-        let true_offset = offset.wrapping_add(self.current_base);
+        let true_offset = offset.checked_add(self.current_base).ok_or(OutOfBounds)?;
+        let end = true_offset.checked_add(size).ok_or(OutOfBounds)?;
 
-        let buf = self.buf();
-
-        // SAFETY: resize already makes sure bounds are correct.
-        #[allow(unsafe_code)]
-        let range = unsafe { buf.get_unchecked(true_offset..(true_offset.wrapping_add(size))) };
+        // Hold a shared `RefCell` borrow across `f` so safe code inside `f` cannot reallocate
+        // or mutate the backing buffer through a retained `Memory` clone while `range` is live.
+        let buf = self.buffer.try_borrow().map_err(|_| {
+            VMError::from(InternalError::Custom(
+                "EVM memory backing buffer is actively borrowed".to_owned(),
+            ))
+        })?;
+        let range = buf.get(true_offset..end).ok_or(OutOfBounds)?;
         Ok(f(range))
     }
 
     /// Load N bytes from the given offset.
     #[inline(always)]
     pub fn load_range_const<const N: usize>(&mut self, offset: usize) -> Result<[u8; N], VMError> {
+        if N == 0 {
+            return Ok([0u8; N]);
+        }
         let new_size = offset.checked_add(N).ok_or(OutOfBounds)?;
         self.resize(new_size)?;
 
@@ -525,6 +873,26 @@ impl Memory {
             return Ok(());
         }
         let new_size = offset.checked_add(data.len()).ok_or(OutOfBounds)?;
+        if new_size <= self.len
+            && let Some(required) = self.current_base.checked_add(self.len)
+            && let Some(real_end) = self.current_base.checked_add(new_size)
+        {
+            let mut buffer = self.buffer.try_borrow_mut().map_err(|_| {
+                VMError::from(InternalError::Custom(
+                    "memory buffer is currently borrowed".to_owned(),
+                ))
+            })?;
+            if buffer.len() >= required
+                && let Some(dst) = buffer.get_mut(self.current_base.wrapping_add(offset)..real_end)
+            {
+                dst.copy_from_slice(data);
+                let ptr =
+                    Self::cached_base_from_buf(&mut buffer, self.current_base, self.len, required);
+                drop(buffer);
+                self.cached_base = ptr;
+                return Ok(());
+            }
+        }
         self.resize(new_size)?;
         self.store(data, offset, data.len())
     }
@@ -593,24 +961,31 @@ impl Memory {
             return Ok(());
         }
         let current_len = self.len();
-        if new_memory_size <= current_len {
-            return Ok(());
+        let target_len = current_len.max(new_memory_size);
+        let max_vec_len = usize::try_from(isize::MAX).unwrap_or(usize::MAX / 2);
+        if target_len > max_vec_len.saturating_sub(self.current_base) {
+            // Host address-space limit (e.g. >= 2 GiB on 32-bit targets, including when
+            // `target_len + current_base` would overflow `usize` on 32-bit): propagate as a
+            // non-consensus `InternalError` rather than an EVM `OutOfBounds` halt so 32-bit and
+            // 64-bit hosts can never accept divergent transaction results.
+            return Err(
+                InternalError::Custom("EVM memory size exceeds host capacity".to_owned()).into(),
+            );
         }
-        self.len = new_memory_size;
-        let buffer = self.buf_mut();
-        #[allow(clippy::arithmetic_side_effects)]
-        let real_new_memory_size = new_memory_size + self.current_base;
-        if real_new_memory_size > buffer.len() {
-            let new_size = real_new_memory_size.next_multiple_of(64);
-            buffer.resize(new_size, 0);
+        let real_target_len = target_len.wrapping_add(self.current_base);
+        let mut buffer = self.buffer.try_borrow_mut().map_err(|_| {
+            VMError::from(InternalError::Custom(
+                "memory buffer is currently borrowed".to_owned(),
+            ))
+        })?;
+        if real_target_len > buffer.len() {
+            grow_zeroed(&mut buffer, real_target_len);
         }
-        #[expect(
-            unsafe_code,
-            reason = "current_base < real_new_memory_size <= buffer.len()"
-        )]
-        {
-            self.cached_base = unsafe { buffer.as_mut_ptr().add(self.current_base) };
-        }
+        #[expect(unsafe_code, reason = "current_base < real_target_len <= buffer.len()")]
+        let new_cached_base = unsafe { buffer.as_mut_ptr().add(self.current_base) };
+        drop(buffer);
+        self.len = target_len;
+        self.cached_base = new_cached_base;
         Ok(())
     }
 
@@ -746,14 +1121,34 @@ impl Memory {
     ///
     /// # Safety
     /// The caller must guarantee `offset.checked_add(32).is_some_and(|end| end <= self.len())`
-    /// so `current_base + offset .. current_base + offset + 32` lies within the backing buffer.
+    /// and that no mutable reference into `self.buffer` is live.
     #[inline(always)]
-    #[expect(unsafe_code, reason = "caller verifies offset + 32 <= self.len()")]
+    #[expect(
+        unsafe_code,
+        reason = "bounds checked against buf.len() before unchecked read"
+    )]
     pub(crate) unsafe fn load_word_in_bounds(&self, offset: usize) -> U256 {
-        let true_offset = self.current_base.wrapping_add(offset);
+        let Some(true_offset) = self.current_base.checked_add(offset) else {
+            return U256::zero();
+        };
+        let Some(end) = true_offset.checked_add(WORD_SIZE_IN_BYTES_USIZE) else {
+            return U256::zero();
+        };
         let buf = self.buf();
+        if end > buf.len() {
+            // Backing buffer was externally truncated (e.g. via a retained clone). Preserve any
+            // surviving prefix in `[true_offset..buf.len()]` and zero-pad the truncated tail.
+            let mut value = [0u8; WORD_SIZE_IN_BYTES_USIZE];
+            if let Some(tail) = buf.get(true_offset..) {
+                let copy_len = tail.len().min(WORD_SIZE_IN_BYTES_USIZE);
+                if let (Some(dst), Some(src)) = (value.get_mut(..copy_len), tail.get(..copy_len)) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            return u256_from_big_endian_const(value);
+        }
         let value: [u8; WORD_SIZE_IN_BYTES_USIZE] = unsafe {
-            *buf.get_unchecked(true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)))
+            *buf.get_unchecked(true_offset..end)
                 .as_ptr()
                 .cast::<[u8; WORD_SIZE_IN_BYTES_USIZE]>()
         };
@@ -764,18 +1159,31 @@ impl Memory {
     ///
     /// # Safety
     /// The caller must guarantee `offset.checked_add(32).is_some_and(|end| end <= self.len())`
-    /// so `current_base + offset .. current_base + offset + 32` lies within the backing buffer.
+    /// and that no other reference into `self.buffer` is live.
     #[inline(always)]
-    #[expect(unsafe_code, reason = "caller verifies offset + 32 <= self.len()")]
+    #[expect(
+        unsafe_code,
+        reason = "bounds checked and restored against buf.len() before unchecked write"
+    )]
     pub(crate) unsafe fn store_word_in_bounds(&mut self, offset: usize, word: U256) {
-        let true_offset = self.current_base.wrapping_add(offset);
+        let Some(true_offset) = self.current_base.checked_add(offset) else {
+            return;
+        };
+        let Some(end) = true_offset.checked_add(WORD_SIZE_IN_BYTES_USIZE) else {
+            return;
+        };
         let bytes = u256_to_big_endian(word);
+        if end > self.buf().len() {
+            // Backing buffer was externally truncated (e.g. via a retained clone). Restore it
+            // through `current_base + self.len` before writing.
+            if self.refresh_cached_base().is_err() || end > self.buf().len() {
+                return;
+            }
+        }
         let buf = self.buf_mut();
         unsafe {
-            buf.get_unchecked_mut(
-                true_offset..(true_offset.wrapping_add(WORD_SIZE_IN_BYTES_USIZE)),
-            )
-            .copy_from_slice(&bytes);
+            buf.get_unchecked_mut(true_offset..end)
+                .copy_from_slice(&bytes);
         }
     }
 
@@ -879,6 +1287,64 @@ impl Memory {
 
         Ok(())
     }
+
+    #[allow(dead_code, reason = "used by nightly-tco fast dispatch")]
+    pub(crate) fn try_copy_caller_calldata_in_bounds(
+        &mut self,
+        dst_offset: usize,
+        range: &CallerRange,
+        src_offset: usize,
+        size: usize,
+    ) -> bool {
+        if size == 0 {
+            return true;
+        }
+        if !Rc::ptr_eq(&range.buffer, &self.buffer) {
+            return false;
+        }
+        let Ok(mut buf) = self.buffer.try_borrow_mut() else {
+            return false;
+        };
+        let Some(frame_end) = self.current_base.checked_add(self.len) else {
+            return false;
+        };
+        let Some(to) = self.current_base.checked_add(dst_offset) else {
+            return false;
+        };
+        let Some(to_end) = to.checked_add(size) else {
+            return false;
+        };
+        if frame_end > buf.len() || to_end > frame_end {
+            return false;
+        }
+        let copied = range.len.saturating_sub(src_offset).min(size);
+        if copied > 0 {
+            let Some(from) = range.start.checked_add(src_offset) else {
+                return false;
+            };
+            let Some(from_end) = from.checked_add(copied) else {
+                return false;
+            };
+            if from_end > buf.len() {
+                return false;
+            }
+            buf.copy_within(from..from_end, to);
+        }
+        if copied < size {
+            if let Some(zeros_start) = to.checked_add(copied) {
+                if let Some(zeros) = buf.get_mut(zeros_start..to_end) {
+                    zeros.fill(0);
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        drop(buf);
+        self.refresh_cached_base_no_alloc();
+        true
+    }
 }
 
 impl Default for Memory {
@@ -901,21 +1367,48 @@ pub fn expansion_cost(new_memory_size: usize, current_memory_size: usize) -> Res
     Ok(cost)
 }
 
+/// Host-independent `u64` memory expansion cost used before narrowing an allocation target to
+/// `usize` so 32-bit and 64-bit hosts agree on `OutOfGas` vs host-capacity failures.
+#[inline]
+pub(crate) fn expansion_cost_u64(
+    new_memory_size: u64,
+    current_memory_size: u64,
+) -> Result<u64, VMError> {
+    if new_memory_size <= current_memory_size {
+        Ok(0)
+    } else {
+        let diff = cost_u128(new_memory_size)?
+            .checked_sub(cost_u128(current_memory_size)?)
+            .ok_or(InternalError::Underflow)?;
+        u64::try_from(diff).map_err(|_| ExceptionalHalt::OutOfGas.into())
+    }
+}
+
+/// The total cost for a given `u64` memory size in `u128` to avoid premature overflow before
+/// subtracting incremental expansion costs.
+#[inline]
+fn cost_u128(memory_size: u64) -> Result<u128, VMError> {
+    let words = u128::from(memory_size.div_ceil(WORD_SIZE_IN_BYTES_U64));
+    let quad = words
+        .saturating_mul(words)
+        .checked_div(u128::from(MEMORY_EXPANSION_QUOTIENT))
+        .ok_or(InternalError::DivisionByZero)?;
+    let linear = words.saturating_mul(3);
+    Ok(quad.saturating_add(linear))
+}
+
+/// The total cost for a given `u64` memory size, computed in `u128` to avoid premature overflow.
+#[inline]
+fn cost_u64(memory_size: u64) -> Result<u64, VMError> {
+    u64::try_from(cost_u128(memory_size)?).map_err(|_| ExceptionalHalt::OutOfGas.into())
+}
+
 /// The total cost for a given memory size.
 /// Gas cost should always be computed in u64
 #[inline]
 fn cost(memory_size: usize) -> Result<u64, VMError> {
     let memory_size = u64::try_from(memory_size).map_err(|_| InternalError::TypeConversion)?;
-
-    // memory size measured in 32 byte words
-    let words = memory_size.div_ceil(WORD_SIZE_IN_BYTES_U64);
-
-    // Cost(words) ≈ floor(words^2 / q) + 3 * words
-    // For this to overflow memory size in words should be 2^32, which is impossible.
-    #[expect(clippy::arithmetic_side_effects)]
-    let gas_cost = words * words / MEMORY_EXPANSION_QUOTIENT + 3 * words;
-
-    Ok(gas_cost)
+    cost_u64(memory_size)
 }
 
 #[inline]
@@ -930,10 +1423,54 @@ pub fn calculate_memory_size(offset: usize, size: usize) -> Result<usize, VMErro
         .ok_or(OutOfBounds.into())
 }
 
+/// Host-independent `u64` rounded memory size used before `check_gas` so 32-bit and 64-bit hosts
+/// agree on `OutOfGas` (and witness side effects like `observe_cold_check`) before narrowing to
+/// `usize`.
+#[inline]
+pub(crate) fn calculate_memory_size_u64(offset: u64, size: u64) -> Result<u64, VMError> {
+    if size == 0 {
+        return Ok(0);
+    }
+
+    offset
+        .checked_add(size)
+        .and_then(|sum| sum.checked_next_multiple_of(WORD_SIZE_IN_BYTES_U64))
+        .ok_or(OutOfBounds.into())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn caller_range(c: &CallData) -> Option<&CallerRange> {
+        if let CallData::CallerMemory(r) = c {
+            Some(r)
+        } else {
+            None
+        }
+    }
+
+    struct OwnedDropFlag {
+        dropped: Arc<AtomicBool>,
+        data: Vec<u8>,
+    }
+
+    impl AsRef<[u8]> for OwnedDropFlag {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for OwnedDropFlag {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn caller_memory_try_as_slice_returns_none_after_reset_or_truncation() {
@@ -975,17 +1512,30 @@ mod tests {
             unsafe_code,
             reason = "single-threaded test; checking detached view stays valid then stale bounds"
         )]
-        let (parent_after_reset, parent_after_clear) = unsafe {
+        let (parent_after_reset, while_mut_borrowed, parent_after_clear) = unsafe {
             let after_reset = view.try_as_slice().map(<[u8]>::to_vec);
-            shared_buf.borrow_mut().clear();
+            let while_borrowed = {
+                let mut guard = shared_buf.borrow_mut();
+                let res = view.try_as_slice().map(<[u8]>::to_vec);
+                guard.clear();
+                res
+            };
             let after_clear = view.try_as_slice().map(<[u8]>::to_vec);
-            (after_reset, after_clear)
+            (after_reset, while_borrowed, after_clear)
         };
         assert_eq!(
             parent_after_reset.as_deref(),
             Some(&[0x11, 0x22, 0x33, 0x44][..])
         );
+        assert_eq!(while_mut_borrowed, None);
         assert_eq!(parent_after_clear, None);
+        // Live mutable borrow on the shared buffer must return `VMError::Internal` from
+        // `CallData::with_slice` rather than panicking on `RefCell::borrow()`.
+        let _mut_guard = shared_buf.borrow_mut();
+        assert!(matches!(
+            view.with_slice(|s| s.len()),
+            Err(VMError::Internal(_))
+        ));
     }
 
     #[test]
@@ -998,7 +1548,7 @@ mod tests {
         assert_eq!(frame_mem.buffer.borrow().len(), 0);
         assert_eq!(frame_mem.len(), 32);
 
-        frame_mem.refresh_cached_base();
+        frame_mem.refresh_cached_base().unwrap();
         assert!(frame_mem.buffer.borrow().len() >= 32);
         #[expect(
             unsafe_code,
@@ -1019,7 +1569,7 @@ mod tests {
         child_clone.buffer.borrow_mut().clear();
         assert_eq!(child.buffer.borrow().len(), 0);
 
-        child.refresh_cached_base();
+        child.refresh_cached_base().unwrap();
         assert!(child.buffer.borrow().len() >= child_base.saturating_add(32));
         #[expect(
             unsafe_code,
@@ -1048,8 +1598,463 @@ mod tests {
         retained.reset_for_reuse();
         assert_eq!(retained.len(), 0);
         // Refreshing the empty child must not leave parent's buffer truncated.
-        empty_child.refresh_cached_base();
+        empty_child.refresh_cached_base().unwrap();
         let parent_bytes = parent.load_range(0, 64).unwrap();
         assert_eq!(parent_bytes.as_ref(), &[0xAB; 64]);
+    }
+
+    #[test]
+    fn retained_child_memory_clone_stays_safe_after_truncate_to_base() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0x11; 64]).unwrap();
+        let mut child = parent.next_memory();
+        child.store_data(0, &[0x22; 64]).unwrap();
+        let mut retained_child = child.clone();
+
+        // Each accessor gets a freshly truncated backing buffer so recovery is tested
+        // independently on `load_range`, `load_word`, `load_word_prerounded`, and
+        // `load_range_const::<0>`.
+        child.truncate_to_base();
+        assert_eq!(retained_child.len(), 64);
+        let backing_len_before = retained_child.buffer.borrow().len();
+        assert_eq!(retained_child.load_range_const::<0>(0).unwrap(), [0u8; 0]);
+        assert_eq!(
+            retained_child.load_range_const::<0>(usize::MAX).unwrap(),
+            [0u8; 0]
+        );
+        assert_eq!(retained_child.len(), 64);
+        assert_eq!(retained_child.buffer.borrow().len(), backing_len_before);
+        let range = retained_child.load_range(0, 32).unwrap();
+        assert_eq!(range.as_ref(), &[0u8; 32]);
+        assert_eq!(retained_child.len(), 64);
+        // Full logical range (all 64 bytes past current_base) must be physically backed after
+        // resizing a smaller prefix (32 bytes), so unchecked access to the tail [32..64] is valid.
+        let tail_start = retained_child.current_base.saturating_add(32);
+        let tail_end = retained_child.current_base.saturating_add(64);
+        assert!(retained_child.buffer.borrow().len() >= tail_end);
+        assert_eq!(
+            retained_child.buffer.borrow().get(tail_start..tail_end),
+            Some(&[0u8; 32][..])
+        );
+
+        // Partial backing prefix: store nonzero bytes into the first 32 bytes while logical len
+        // is 64, then truncate the tail and verify `clean_from_base` still clears the prefix.
+        retained_child.store_data(0, &[0x77; 32]).unwrap();
+        let partial_end = retained_child.current_base.saturating_add(32);
+        retained_child.buffer.borrow_mut().truncate(partial_end);
+        retained_child.clean_from_base();
+        assert_eq!(
+            retained_child
+                .buffer
+                .borrow()
+                .get(retained_child.current_base..partial_end),
+            Some(&[0u8; 32][..])
+        );
+
+        child.truncate_to_base();
+        assert_eq!(retained_child.load_word(32).unwrap(), U256::zero());
+
+        child.truncate_to_base();
+        assert_eq!(
+            retained_child.load_word_prerounded(0, 32).unwrap(),
+            U256::zero()
+        );
+        assert!(
+            retained_child.buffer.borrow().len() >= retained_child.current_base.saturating_add(64)
+        );
+
+        // Direct `load_word_in_bounds` / `store_word_in_bounds` must also stay safe when the
+        // backing buffer was externally truncated (full truncation and partial-word truncation).
+        child.truncate_to_base();
+        #[expect(
+            unsafe_code,
+            reason = "testing load_word_in_bounds and store_word_in_bounds truncation safety"
+        )]
+        unsafe {
+            assert_eq!(retained_child.load_word_in_bounds(0), U256::zero());
+            retained_child.store_word_in_bounds(0, U256::from(0xDEAD_BEEFu64));
+            assert_eq!(
+                retained_child.load_word_in_bounds(0),
+                U256::from(0xDEAD_BEEFu64)
+            );
+            // Partial-word truncation: keep first 16 bytes of a stored word, truncate the tail.
+            retained_child.store_data(0, &[0xAB; 32]).unwrap();
+            retained_child
+                .buffer
+                .borrow_mut()
+                .truncate(retained_child.current_base.saturating_add(16));
+            let mut expected_partial = [0u8; 32];
+            expected_partial[..16].fill(0xAB);
+            assert_eq!(
+                retained_child.load_word_in_bounds(0),
+                u256_from_big_endian_const(expected_partial)
+            );
+        }
+
+        // Parent's memory region below child's base stays completely intact.
+        assert_eq!(parent.load_range(0, 64).unwrap().as_ref(), &[0x11; 64]);
+
+        // Word-rounding overflow returns deterministic EVM `OutOfBounds`, while exceeding the
+        // host `isize::MAX` address-space cap propagates as `VMError::Internal` (never a
+        // consensus-divergent EVM revert), without mutating `self.len`.
+        let mut fresh_overflow = Memory::new();
+        assert!(matches!(
+            fresh_overflow.resize(usize::MAX - 30),
+            Err(VMError::ExceptionalHalt(OutOfBounds))
+        ));
+        assert_eq!(fresh_overflow.len(), 0);
+
+        let over_isize = usize::try_from(isize::MAX).unwrap().saturating_add(1);
+        for bad_size in [usize::MAX - 31, over_isize] {
+            let mut fresh = Memory::new();
+            assert!(matches!(fresh.resize(bad_size), Err(VMError::Internal(_))));
+            assert_eq!(fresh.len(), 0);
+            let mut fresh_pre = Memory::new();
+            assert!(matches!(
+                fresh_pre.resize_prerounded(bad_size),
+                Err(VMError::Internal(_))
+            ));
+            assert_eq!(fresh_pre.len(), 0);
+        }
+    }
+
+    #[test]
+    fn store_data_fast_path_vs_growth_path() {
+        let mut mem = Memory::new();
+        mem.store_data(0, &[0xAA; 64]).unwrap();
+        assert_eq!(mem.len(), 64);
+
+        mem.store_data(0, &[0xBB; 32]).unwrap();
+        assert_eq!(mem.len(), 64);
+        let loaded = mem.load_range(0, 32).unwrap();
+        assert_eq!(loaded.as_ref(), &[0xBB; 32]);
+        let tail = mem.load_range(32, 32).unwrap();
+        assert_eq!(tail.as_ref(), &[0xAA; 32]);
+
+        mem.store_data(60, &[0xCC; 8]).unwrap();
+        assert!(mem.len() >= 68);
+        let loaded = mem.load_range(60, 8).unwrap();
+        assert_eq!(loaded.as_ref(), &[0xCC; 8]);
+    }
+
+    #[test]
+    fn resize_and_calldata_view_zero_len() {
+        let mut mem = Memory::new();
+        let cd = mem.resize_and_calldata_view(64, 0, 0).unwrap();
+        assert!(mem.len() >= 64);
+        assert_eq!(cd.len(), 0);
+    }
+
+    #[test]
+    fn resize_and_calldata_view_builds_caller_range() {
+        let mut mem = Memory::new();
+        mem.store_data(0, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+            .unwrap();
+        let cd = mem.resize_and_calldata_view(64, 2, 4).unwrap();
+        assert!(mem.len() >= 64);
+        assert_eq!(cd.len(), 4);
+        cd.with_slice(|s| {
+            assert_eq!(s, &[0x33, 0x44, 0x55, 0x66]);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn resize_and_calldata_view_enlarges_to_cover_args() {
+        let mut mem = Memory::new();
+        let cd = mem.resize_and_calldata_view(32, 60, 8).unwrap();
+        assert!(mem.len() >= 68);
+        assert_eq!(cd.len(), 8);
+    }
+
+    #[test]
+    fn return_data_inline_stores_small_slices_without_heap() {
+        let rd = ReturnData::from_slice(&[1, 2, 3]);
+        assert!(matches!(rd.0, ReturnDataInner::Inline { len: 3, .. }));
+        assert_eq!(rd.as_slice(), &[1, 2, 3]);
+        assert_eq!(rd.len(), 3);
+        assert!(!rd.is_empty());
+    }
+
+    #[test]
+    fn return_data_inline_stores_exactly_64_bytes() {
+        let data: Vec<u8> = (0..64).collect();
+        let rd = ReturnData::from_slice(&data);
+        assert!(matches!(rd.0, ReturnDataInner::Inline { len: 64, .. }));
+        assert_eq!(rd.as_slice(), data.as_slice());
+    }
+
+    #[test]
+    fn return_data_heap_stores_65_bytes() {
+        let data: Vec<u8> = (0..65).collect();
+        let rd = ReturnData::from_slice(&data);
+        assert!(matches!(rd.0, ReturnDataInner::Heap(_)));
+        assert_eq!(rd.as_slice(), data.as_slice());
+        assert_eq!(rd.len(), 65);
+    }
+
+    #[test]
+    fn return_data_empty_default_is_inline() {
+        let rd = ReturnData::default();
+        assert!(matches!(rd.0, ReturnDataInner::Inline { len: 0, .. }));
+        assert!(rd.is_empty());
+        assert_eq!(rd.len(), 0);
+        assert!(rd.as_slice().is_empty());
+    }
+
+    #[test]
+    fn return_data_clear_resets_to_empty_inline() {
+        let mut rd = ReturnData::from_slice(&[1, 2, 3]);
+        rd.clear();
+        assert!(rd.is_empty());
+        assert!(matches!(rd.0, ReturnDataInner::Inline { len: 0, .. }));
+    }
+
+    #[test]
+    fn return_data_into_bytes_empty_returns_empty_bytes() {
+        let rd = ReturnData::default();
+        let b = rd.into_bytes();
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn return_data_into_bytes_canonical_zero_word_is_static() {
+        let rd = ReturnData::from_slice(&[0u8; 32]);
+        let b = rd.into_bytes();
+        assert_eq!(b.len(), 32);
+        assert_eq!(b.as_ref(), &[0u8; 32]);
+    }
+
+    #[test]
+    fn return_data_into_bytes_canonical_one_word_is_static() {
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        let rd = ReturnData::from_slice(&one);
+        let b = rd.into_bytes();
+        assert_eq!(b.len(), 32);
+        assert_eq!(b.as_ref(), &one);
+    }
+
+    #[test]
+    fn return_data_into_bytes_non_canonical_32_bytes_copies() {
+        let mut data = [0u8; 32];
+        data[0] = 0xFF;
+        let rd = ReturnData::from_slice(&data);
+        let b = rd.into_bytes();
+        assert_eq!(b.as_ref(), data.as_slice());
+    }
+
+    #[test]
+    fn return_data_into_bytes_heap_passthrough() {
+        let data: Vec<u8> = (0..100).collect();
+        let original = Bytes::copy_from_slice(&data);
+        let rd = ReturnData(ReturnDataInner::Heap(original.clone()));
+        let b = rd.into_bytes();
+        assert_eq!(b, original);
+    }
+
+    #[test]
+    fn return_data_from_bytes_empty_preserves_bytes() {
+        let rd = ReturnData::from_bytes(Bytes::new());
+        assert!(rd.is_empty());
+        assert!(rd.as_slice().is_empty());
+        assert!(matches!(rd.0, ReturnDataInner::Heap(_)));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let owner = OwnedDropFlag {
+            dropped: dropped.clone(),
+            data: vec![],
+        };
+        let bytes = Bytes::from_owner(owner);
+        let rd = ReturnData::from_bytes(bytes);
+        assert!(rd.is_empty());
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(rd);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn return_data_from_bytes_non_empty_is_heap() {
+        let rd = ReturnData::from_bytes(Bytes::from_static(&[1, 2, 3]));
+        assert!(matches!(rd.0, ReturnDataInner::Heap(_)));
+        assert_eq!(rd.as_slice(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn return_data_equality_across_variants() {
+        let inline = ReturnData::from_slice(&[1, 2, 3]);
+        let heap = ReturnData(ReturnDataInner::Heap(Bytes::from_static(&[1, 2, 3])));
+        assert_eq!(inline, heap);
+    }
+
+    #[test]
+    fn return_data_deref_enables_slice_ops() {
+        let rd = ReturnData::from_slice(&[10, 20, 30, 40]);
+        assert_eq!(rd.get(1..3), Some(&[20u8, 30][..]));
+        assert_eq!(rd.first(), Some(&10u8));
+    }
+
+    #[test]
+    fn return_data_clone_preserves_data() {
+        let rd = ReturnData::from_slice(&[5, 6, 7]);
+        let rd2 = rd.clone();
+        assert_eq!(rd, rd2);
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_basic() {
+        let mut parent = Memory::new();
+        parent
+            .store_data(0, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+            .unwrap();
+        let view = parent.calldata_view(0, 8).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut child = parent.next_memory();
+        child.resize(64).unwrap();
+        assert!(child.try_copy_caller_calldata_in_bounds(0, range, 0, 8));
+        let result = child.load_range(0, 8).unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+        );
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_zero_pad() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0xAA, 0xBB, 0xCC]).unwrap();
+        let view = parent.calldata_view(0, 3).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut child = parent.next_memory();
+        child.resize(64).unwrap();
+        assert!(child.try_copy_caller_calldata_in_bounds(0, range, 1, 8));
+        let result = child.load_range(0, 8).unwrap();
+        assert_eq!(result.as_ref(), &[0xBB, 0xCC, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_src_past_range() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0x11, 0x22]).unwrap();
+        let view = parent.calldata_view(0, 2).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut child = parent.next_memory();
+        child.resize(64).unwrap();
+        assert!(child.try_copy_caller_calldata_in_bounds(0, range, 10, 4));
+        let result = child.load_range(0, 4).unwrap();
+        assert_eq!(result.as_ref(), &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_dst_out_of_bounds() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0x11]).unwrap();
+        let view = parent.calldata_view(0, 1).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut child = parent.next_memory();
+        child.resize(32).unwrap();
+        assert!(!child.try_copy_caller_calldata_in_bounds(30, range, 0, 8));
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_active_borrow() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0x11]).unwrap();
+        let view = parent.calldata_view(0, 1).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut child = parent.next_memory();
+        child.resize(32).unwrap();
+        let buf_clone = Rc::clone(&child.buffer);
+        let _guard = buf_clone.borrow_mut();
+        assert!(!child.try_copy_caller_calldata_in_bounds(0, range, 0, 1));
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_different_rc() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0x11]).unwrap();
+        let view = parent.calldata_view(0, 1).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut unrelated = Memory::new();
+        unrelated.resize(32).unwrap();
+        assert!(!unrelated.try_copy_caller_calldata_in_bounds(0, range, 0, 1));
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_zero_size() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0x11]).unwrap();
+        let view = parent.calldata_view(0, 1).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut child = parent.next_memory();
+        assert!(child.try_copy_caller_calldata_in_bounds(0, range, 0, 0));
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_overlapping() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let view = parent.calldata_view(0, 8).unwrap();
+        let range = caller_range(&view).unwrap();
+        assert!(parent.try_copy_caller_calldata_in_bounds(2, range, 0, 6));
+        let result = parent.load_range(0, 8).unwrap();
+        assert_eq!(result.as_ref(), &[1, 2, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn return_data_clear_heap_preserves_owner() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let owner = OwnedDropFlag {
+            dropped: dropped.clone(),
+            data: vec![1, 2, 3, 4],
+        };
+        let bytes = Bytes::from_owner(owner);
+        let mut rd = ReturnData::from_bytes(bytes);
+        assert_eq!(rd.len(), 4);
+        rd.clear();
+        assert!(rd.is_empty());
+        assert!(rd.as_slice().is_empty());
+        assert!(matches!(rd.0, ReturnDataInner::Heap(_)));
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(rd);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_rejects_truncated_frame_backing() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0xAA; 32]).unwrap();
+        let view = parent.calldata_view(0, 32).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut child = parent.next_memory();
+        child.resize(64).unwrap();
+        child.store_data(0, &[0xBB; 64]).unwrap();
+        let snapshot: Vec<u8> = child.buffer.borrow().clone();
+        child
+            .buffer
+            .borrow_mut()
+            .truncate(child.current_base.saturating_add(32));
+        assert!(!child.try_copy_caller_calldata_in_bounds(0, range, 0, 8));
+        assert_eq!(
+            *child.buffer.borrow(),
+            *snapshot
+                .get(..child.current_base.saturating_add(32))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn try_copy_caller_calldata_in_bounds_rejects_dst_past_frame_end() {
+        let mut parent = Memory::new();
+        parent.store_data(0, &[0xAA; 8]).unwrap();
+        let view = parent.calldata_view(0, 8).unwrap();
+        let range = caller_range(&view).unwrap();
+        let mut child = parent.next_memory();
+        child.resize(32).unwrap();
+        child
+            .buffer
+            .borrow_mut()
+            .resize(child.current_base.saturating_add(64), 0);
+        assert!(!child.try_copy_caller_calldata_in_bounds(30, range, 0, 8));
     }
 }

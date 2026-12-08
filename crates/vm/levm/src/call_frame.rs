@@ -3,10 +3,9 @@ use crate::{
     constants::STACK_LIMIT,
     db::gen_db::GeneralizedDatabase,
     errors::{ExceptionalHalt, InternalError, VMError},
-    memory::{CallData, Memory},
+    memory::{CallData, Memory, ReturnData},
     vm::VM,
 };
-use bytes::Bytes;
 use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_common::types::{AccountInfo, block_access_list::BlockAccessListCheckpoint};
 use ethrex_common::{Address, H256, U256, types::Code};
@@ -41,6 +40,17 @@ impl Stack {
     #[inline]
     pub fn offset(&self) -> usize {
         self.offset
+    }
+
+    #[inline]
+    pub fn peek<const N: usize>(&self) -> Result<&[U256; N], ExceptionalHalt> {
+        const {
+            assert!(N <= STACK_LIMIT);
+        }
+        self.values
+            .get(self.offset..)
+            .and_then(|s| s.first_chunk::<N>())
+            .ok_or(ExceptionalHalt::StackUnderflow)
     }
 
     #[inline]
@@ -390,9 +400,9 @@ pub struct CallFrame {
     /// Value sent along the transaction
     pub msg_value: U256,
     /// Return data of the CURRENT CONTEXT (see docs for more details)
-    pub output: Bytes,
+    pub output: ReturnData,
     /// Return data of the SUB-CONTEXT (see docs for more details)
-    pub sub_return_data: Bytes,
+    pub sub_return_data: ReturnData,
     /// Call stack current depth
     pub depth: usize,
     /// This is set to true if the function that created this callframe is CREATE or CREATE2
@@ -842,9 +852,9 @@ impl CallFrame {
             stack,
             memory,
             journal_checkpoint: StateJournalCheckpoint::default(),
-            output: Bytes::default(),
+            output: ReturnData::default(),
             pc: 0,
-            sub_return_data: Bytes::default(),
+            sub_return_data: ReturnData::default(),
             state_gas_used_at_entry: 0,
             frame_state_gas_spilled: 0,
             target_alive: false,
@@ -871,9 +881,14 @@ impl CallFrame {
     /// Increases gas consumption of CallFrame and Environment, returning an error if the callframe gas limit is reached.
     #[inline(always)]
     #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
-    #[expect(clippy::arithmetic_side_effects, reason = "arithmethic checked")]
     pub fn increase_consumed_gas(&mut self, gas: u64) -> Result<(), ExceptionalHalt> {
-        self.gas_remaining -= gas as i64;
+        // Reject costs > i64::MAX before narrowing to signed gas so release builds cannot wrap
+        // large u64 costs into a negative i64 (crediting gas) and debug builds cannot panic.
+        if gas > i64::MAX as u64 {
+            self.gas_remaining = -1;
+            return Err(ExceptionalHalt::OutOfGas);
+        }
+        self.gas_remaining = self.gas_remaining.saturating_sub(gas as i64);
 
         if self.gas_remaining < 0 {
             return Err(ExceptionalHalt::OutOfGas);

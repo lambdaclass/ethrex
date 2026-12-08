@@ -4,6 +4,7 @@ use ethrex_common::{
     Address, H256, U256,
     types::{AccountState, ChainConfig, Code, CodeMetadata},
 };
+pub use ethrex_levm::db::StateRootProvenance;
 
 /// Backing-state `(storage_root, optional keccak(address))` hint certified by a [`VmDatabase`]
 /// for [`VmDatabase::get_storage_slot_with_root`].
@@ -45,6 +46,14 @@ pub trait VmDatabase: Send + Sync + DynClone {
     /// Default: `None`; a wrapper that answers some reads itself, or records them, keeps it.
     fn peek_account_code(&self, _code_hash: H256) -> Option<Code> {
         None
+    }
+    /// Provenance of parent-block state reads served by this database.
+    ///
+    /// Default returns [`StateRootProvenance::Unverified`] so unknown, synthetic, and
+    /// state-mutating wrappers (e.g. overlays/overrides) are never trusted as canonical
+    /// parent-state hints for merkleization.
+    fn state_root_provenance(&self) -> StateRootProvenance {
+        StateRootProvenance::Unverified
     }
     fn get_block_hash(&self, block_number: u64) -> Result<H256, EvmError>;
     fn get_chain_config(&self) -> Result<ChainConfig, EvmError>;

@@ -4,6 +4,7 @@ use ethrex::{
     initializers::{init_l1, init_tracing},
     utils::{NodeConfigFile, get_client_version, is_memory_datadir, store_node_config_file},
 };
+use ethrex_blockchain::Blockchain;
 use ethrex_p2p::{peer_table::PeerTable, types::SharedLocalNode};
 use ethrex_storage::Store;
 use serde::Deserialize;
@@ -59,6 +60,7 @@ pub static malloc_conf: MallocConf = MallocConf(
     c"prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000".as_ptr(),
 );
 
+#[allow(clippy::too_many_arguments)]
 async fn server_shutdown(
     datadir: &Path,
     cancel_token: &CancellationToken,
@@ -66,8 +68,16 @@ async fn server_shutdown(
     peer_table: PeerTable,
     shared_local_node: SharedLocalNode,
     store: &Store,
+    blockchain: &Blockchain,
+    p2p_context: &ethrex_p2p::network::P2PContext,
 ) {
     info!("Server shut down started...");
+    let shutdown_started = std::time::Instant::now();
+    // Close warm-start, payload-builder, and snap-serving admission and cancel all active
+    // work immediately (before Auth-RPC teardown) so blocking jobs unwind in parallel.
+    blockchain.begin_warm_start_shutdown();
+    blockchain.begin_payload_build_shutdown().await;
+    p2p_context.begin_snap_serving_shutdown();
     // Stop feeding new blocks before draining, so the persist queue can't grow.
     cancel_token.cancel();
     // Wait for Auth-RPC (bounded connection drain, handler cancellation, detached
@@ -88,9 +98,53 @@ async fn server_shutdown(
     // buffered block-data tail and leaves the DB needing WAL recovery on next
     // start. In-memory trie diff-layers are intentionally left uncommitted and
     // re-executed on the next start (see `Store::shutdown`).
-    info!("Flushing database to disk...");
-    if let Err(err) = store.shutdown().await {
-        error!("Failed to flush database on shutdown: {err}");
+    // Wait in parallel for all payload-builder workers and runtime-independent blocking
+    // closures, plus all admitted blocking snap serving jobs, to exit before flushing
+    // storage. Enforce both drain results at the flush boundary so `store.shutdown()`
+    // never overlaps live blocking storage readers/builders.
+    let (payload_drained, snap_drained) = tokio::join!(
+        blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
+        p2p_context.drain_snap_serving(Duration::from_secs(5)),
+    );
+    if !payload_drained {
+        tracing::error!(
+            "Active payload-building blocking work did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
+        );
+    }
+    if !snap_drained {
+        tracing::error!(
+            "Active snap-serving blocking work did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
+        );
+    }
+    // Drain any in-flight warm-start DB read so it releases its `Store` handle before DB flush.
+    blockchain
+        .drain_warm_start_db_reads(Duration::from_millis(500))
+        .await;
+    let store_shutdown_ok = if payload_drained && snap_drained {
+        info!("Flushing database to disk...");
+        match store.shutdown().await {
+            Ok(()) => true,
+            Err(err) => {
+                error!("Failed to flush database on shutdown: {err}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    // Best-effort keys-only warm-start checkpoint *after* database durability succeeds,
+    // strictly bounded by the remaining shutdown grace budget (capped at 2s) and coordinated
+    // via an atomic commit-state handoff so a timed-out write never renames after exit.
+    if store_shutdown_ok && !is_memory_datadir(datadir) {
+        let total_grace = ethrex_rpc::AUTHRPC_MAX_SHUTDOWN_TIMEOUT + Duration::from_secs(5);
+        let remaining = total_grace
+            .saturating_sub(shutdown_started.elapsed())
+            .min(Duration::from_secs(2));
+        if remaining >= Duration::from_millis(50) {
+            let _ = blockchain
+                .checkpoint_warm_start_keys_until(std::time::Instant::now() + remaining)
+                .await;
+        }
     }
     if !is_memory_datadir(datadir) {
         let node_config_path = datadir.join("node_config.json");
@@ -250,6 +304,7 @@ fn default_tokio_threads(fast_cpus: usize) -> usize {
 }
 
 fn main() -> eyre::Result<()> {
+    let _ = ethrex_metrics::init_boot_instant();
     let CLI { opts, command } = CLI::parse();
 
     let fast_cpus = ethrex_common::utils::effective_fast_cpus();
@@ -267,6 +322,12 @@ fn main() -> eyre::Result<()> {
     // high `RAYON_NUM_THREADS` override cannot starve persistent `merkle-worker` or `shard-read`
     // threads of process-wide inline batched-read slots.
     const MAX_REGISTERED_RAYON_WORKERS: usize = 16;
+
+    // Register LEVM's process-lifetime warming workers (`read-ahead` and `warm-rewarm`) for
+    // inline RocksDB batched reads (`io_uring`) before any pool can be lazily initialized.
+    ethrex_vm::set_persistent_worker_start_hook(|| {
+        ethrex_storage::read_batches_on_this_thread();
+    });
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
@@ -315,8 +376,16 @@ async fn async_main(
     );
     tokio::spawn(periodically_check_version_update());
 
-    let (datadir, cancel_token, authrpc_done, peer_table, shared_local_node, store) =
-        init_l1(opts, Some(log_filter_handler)).await?;
+    let (
+        datadir,
+        cancel_token,
+        authrpc_done,
+        peer_table,
+        shared_local_node,
+        store,
+        blockchain,
+        p2p_context,
+    ) = init_l1(opts, Some(log_filter_handler)).await?;
 
     let mut signal_terminate = signal(SignalKind::terminate())?;
 
@@ -324,14 +393,14 @@ async fn async_main(
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context).await;
         }
         _ = signal_terminate.recv() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context).await;
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
         _ = cancel_token.cancelled() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain, &p2p_context).await;
         }
     }
 

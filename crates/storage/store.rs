@@ -19,7 +19,7 @@ use crate::{
     error::StoreError,
     journal::{FlatDiff, JournalEntry},
     layering::{
-        Overlay, OverlayCf, TrieLayerCache, TrieWrapper, account_leaf_key,
+        Overlay, OverlayCf, PinnedTrieRoot, TrieLayerCache, TrieWrapper, account_leaf_key,
         prefixed_storage_leaf_key,
     },
     recent_headers::{RECENT_HEADER_SLOTS, RecentHeaders},
@@ -49,8 +49,10 @@ use ethrex_rlp::{
     encode::RLPEncode,
     error::RLPDecodeError,
 };
-use ethrex_trie::{EMPTY_TRIE_HASH, Nibbles, Trie, TrieLogger, TrieNode, TrieWitness};
-use ethrex_trie::{Node, NodeRLP};
+use ethrex_trie::{
+    EMPTY_TRIE_HASH, Nibbles, Node, NodeHash, NodeRLP, NodeRef, Trie, TrieDB, TrieLogger, TrieNode,
+    TrieWitness,
+};
 use indexmap::IndexMap;
 use lru::LruCache;
 use rayon::prelude::*;
@@ -63,11 +65,12 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, TryRecvError, sync_channel},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 use tracing::{debug, error, info, warn};
 
@@ -168,12 +171,18 @@ fn flat_read_cache_cloned() {
     }
 }
 
-/// What a batched flat-table read reads through: the flat key-value frontier, the layer cache
-/// and a disk snapshot, describing one state.
+/// What a batched flat-table read reads through: the flat key-value frontier, the layer cache,
+/// snapshot-bound flat-KV completion and wipe-clean trust bits, and a disk snapshot, describing
+/// one state.
 struct FlatReadView {
     last_written: Vec<u8>,
+    fkv_complete: bool,
+    storage_flat_trusted: bool,
+    fkv_table_gen: u64,
     trie_cache: Arc<TrieLayerCache>,
     disk: Arc<dyn StorageReadView>,
+    commit_generation: u64,
+    reaches_disk_root: bool,
 }
 
 #[cfg(test)]
@@ -346,11 +355,15 @@ fn fire_speculative_hold_wait_hook() {
     }
 }
 
-/// Result of a speculative trie-node prefetch pass, separating cache hits from whether every
-/// lookup completed without error, panic, or cancellation/deadline expiry.
+/// Result of a speculative trie-node prefetch pass, separating cache hits and actually
+/// attempted probes from whether every lookup completed without error, panic, or expiry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrieWarmOutcome {
     pub hits: usize,
+    pub attempted: usize,
+    /// `true` iff at least one shard had already started executing on a background worker when
+    /// expiry caused an early return, so callers must not re-enqueue the batch.
+    pub in_flight: bool,
     pub completed: bool,
 }
 
@@ -1805,6 +1818,47 @@ fn number_or_dash(number: Option<BlockNumber>) -> String {
 /// Key used to persist the `flushed_upto` block number in `MISC_VALUES`.
 pub(crate) const FLUSHED_UPTO_KEY: &[u8] = b"bodies_flushed_upto";
 
+/// Key prefix in `MISC_VALUES` for blocks stashed via Engine API `ACCEPTED` without execution.
+/// Stored atomically alongside `HEADERS`/`BODIES` in [`Store::stash_accepted_block`], cleared in
+/// `flush_block_data` once the executed block flushes, and reloaded on startup so restarts never
+/// treat an unexecuted stashed block as validated.
+const STASHED_ACCEPTED_PREFIX: &[u8] = b"stashed_accepted:";
+
+fn stashed_accepted_key(block_hash: BlockHash) -> [u8; 49] {
+    let mut key = [0u8; 49];
+    key[..17].copy_from_slice(STASHED_ACCEPTED_PREFIX);
+    key[17..].copy_from_slice(block_hash.as_bytes());
+    key
+}
+
+/// `MISC_VALUES` markers proving the on-disk `STORAGE_FLATKEYVALUE` table was generated from
+/// a clean empty table and maintained under wipe-safe deletion barriers (preventing legacy
+/// upgraded databases that may hold pre-wipe flat-KV rows from diverging between cold flat
+/// reads and trie-verified warm-start reads).
+const FKV_WIPE_CLEAN_GEN_KEY: &[u8] = b"fkv_wipe_clean_gen";
+const FKV_WIPE_CLEAN_VERSION_KEY: &[u8] = b"fkv_wipe_clean_version";
+/// Highest block number committed on disk when clean FKV generation finished. Any deep-reorg
+/// unwind reaching `to_block <= complete_height` may cross blocks committed before flat-KV
+/// journaling covered the whole keyspace, so reconciliation atomically invalidates flat-KV trust.
+const FKV_COMPLETE_AT_HEIGHT_KEY: &[u8] = b"fkv_complete_at_height";
+const FKV_WIPE_CLEAN_VERSION: u8 = 1;
+
+/// When `ETHREX_STRICT_FKV_WIPE_CLEAN=1` (or `true`), upgraded legacy databases without
+/// `fkv_wipe_clean_version` fall back to walking the storage trie instead of using their
+/// existing `STORAGE_FLATKEYVALUE` table.
+fn strict_fkv_wipe_clean_enabled() -> bool {
+    std::env::var_os("ETHREX_STRICT_FKV_WIPE_CLEAN")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+/// Maximum historical storage slots swept into a single journaled wipe entry on the persist
+/// worker; larger historical wipes fall back to O(1) `delete_range` plus flat-KV invalidation
+/// so the single persist worker never stalls while preserving rollback safety.
+const MAX_JOURNALED_WIPE_SLOTS: usize = 4_096;
+/// Pre-allocated entry capacity installed (from outside the shard mutex) into an empty
+/// [`CodeCache`] shard before speculative bytecode admission so speculative inserts never
+/// reallocate or rehash `IndexMap` under a foreground shard lock.
+const CODE_CACHE_SPECULATIVE_PREALLOC: usize = 512;
+
 /// Single key under which the bounded list of bad blocks is stored in `BAD_BLOCKS`.
 const BAD_BLOCKS_KEY: &[u8] = b"bad_blocks";
 
@@ -1860,10 +1914,20 @@ impl Default for CodeCache {
     }
 }
 
+enum TryInsertCodeOutcome {
+    AlreadyPresent,
+    Admitted(u64),
+    NoSpace,
+}
+
 impl CodeCache {
     /// What one cached `code` costs against `max_size`.
     fn entry_size(code: &Code) -> u64 {
         (code.size() as u64).saturating_add(CODE_CACHE_ENTRY_OVERHEAD)
+    }
+
+    fn has_headroom(&self, min_bytes: u64) -> bool {
+        self.cache_size.saturating_add(min_bytes) <= self.max_size
     }
 
     fn get(&self, code_hash: &H256) -> Result<Option<Code>, StoreError> {
@@ -1872,6 +1936,24 @@ impl CodeCache {
 
     fn contains(&self, code_hash: &H256) -> bool {
         self.entries.contains_key(code_hash)
+    }
+
+    /// Admits `code` only when it fits within this shard's remaining free space AND existing
+    /// pre-reserved `IndexMap` capacity without evicting, reallocating, or rehashing under lock.
+    fn try_insert_without_eviction(&mut self, code: &Code) -> TryInsertCodeOutcome {
+        if self.entries.contains_key(&code.hash) {
+            return TryInsertCodeOutcome::AlreadyPresent;
+        }
+        if self.entries.len() >= self.entries.capacity() {
+            return TryInsertCodeOutcome::NoSpace;
+        }
+        let size = Self::entry_size(code);
+        if self.cache_size.saturating_add(size) > self.max_size {
+            return TryInsertCodeOutcome::NoSpace;
+        }
+        self.cache_size += size;
+        self.entries.insert(code.hash, code.clone());
+        TryInsertCodeOutcome::Admitted(size)
     }
 
     fn insert(&mut self, code: &Code) -> Result<(), StoreError> {
@@ -1979,6 +2061,14 @@ impl ShardedCodeCache {
             .map_err(|_| StoreError::LockError)
     }
 
+    fn try_shard(&self, code_hash: &H256) -> Result<Option<MutexGuard<'_, CodeCache>>, StoreError> {
+        match self.shards[self.shard_index(code_hash)].try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => Err(StoreError::LockError),
+        }
+    }
+
     fn is_poisoned(&self) -> bool {
         self.shards.iter().any(|shard| shard.is_poisoned())
     }
@@ -2067,8 +2157,22 @@ impl TrieCommits {
         *self.lock()
     }
 
+    fn try_marker(&self) -> Option<TrieCommitMarker> {
+        self.inner.try_lock().ok().map(|guard| *guard)
+    }
+
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Advances the generation by 2 (preserving evenness) when the layer cache's overlay state
+    /// changes (`install_overlay_for_reorg`, `clear_reorg_overlay`, `abort_reorg`), invalidating
+    /// any concurrent [`TrieReadContext::live_reads_consistent_since`] check and forcing any
+    /// overlapping snapshot bind to retry against the post-swap cache.
+    fn bump_epoch(&self) {
+        let mut marker = self.lock();
+        marker.generation += 2;
+        self.generation.store(marker.generation, Ordering::Release);
     }
 }
 
@@ -2092,15 +2196,255 @@ impl TrieCommitMarker {
     }
 }
 
+std::thread_local! {
+    /// Cumulative microseconds the calling thread has blocked in
+    /// `PendingTrieRoots::wait_until_ready`, isolating per-block and per-request correlation
+    /// from unrelated concurrent RPC readers.
+    static THREAD_TRIE_ROOT_WAIT_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Cumulative microseconds the calling thread has blocked waiting for an in-flight trie
+/// diff-layer to install. Read before and after a synchronous import or pre-enqueue check
+/// to obtain the exact thread-local wait without cross-thread pollution.
+#[inline]
+pub fn thread_trie_root_wait_us() -> u64 {
+    THREAD_TRIE_ROOT_WAIT_US.with(std::cell::Cell::get)
+}
+
+/// Dependency-free function-pointer hooks installed once on [`PersistStats`] so the persist
+/// worker and pending-root gate can publish every completion and every wait directly to
+/// Prometheus histograms without loss, duplication, locks, or allocations.
+#[derive(Clone, Copy)]
+pub struct PersistTelemetryHooks {
+    /// Invoked on the persist worker thread when a `PersistMessage::Block` finishes.
+    pub on_block_persisted: fn(persist: Duration, queue_wait: Duration),
+    /// Invoked immediately when a reader finishes waiting on an in-flight trie diff-layer.
+    pub on_trie_root_wait: fn(waited: Duration),
+}
+
+impl Debug for PersistTelemetryHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistTelemetryHooks").finish()
+    }
+}
+
+/// Coherent lock-free snapshot of [`PersistStats`] captured at a point in time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PersistStatsSnapshot {
+    /// Submitted `Block` persist jobs not yet finished by the worker (including any job
+    /// currently awaiting bounded-channel admission, queued in the channel, or running).
+    pub backlog: usize,
+    /// Monotonically increasing count of finished `Block` messages.
+    pub completed_blocks: u64,
+    /// Duration the worker spent on its most recently finished `Block` message.
+    pub last_block_persist: Duration,
+    /// Total handoff wait from submission (including any bounded-channel backpressure)
+    /// until the worker began its most recently finished `Block` message.
+    pub last_block_queue_wait: Duration,
+}
+
+/// Live atomic counters of the persist worker. Block import reads them to tell whether a
+/// block started while earlier blocks were still being persisted in the background, and
+/// installed [`PersistTelemetryHooks`] observe every completed persist job and every
+/// pending-trie-root wait directly at the source.
+///
+/// Tracking is opt-in via [`Self::enable_telemetry`] or [`Self::install_hooks`]; when both
+/// Prometheus metrics and performance logs are disabled, storage paths skip clock reads,
+/// backlog atomics, completion seqlock updates, and thread-local wait accounting.
+#[derive(Debug, Default)]
+pub struct PersistStats {
+    /// Set once by [`Self::enable_telemetry`] or [`Self::install_hooks`] when a telemetry
+    /// consumer (Prometheus metrics or performance logs) is active.
+    enabled: AtomicBool,
+    /// Single-writer seqlock sequence incremented by the persist worker around completion
+    /// publication (even = stable, odd = update in progress) so [`Self::try_snapshot`] never
+    /// pairs `backlog`/`completed_blocks` from one completion with timings from another.
+    completion_seq: AtomicU64,
+    /// Submitted `Block` messages not yet finished by the persist worker (awaiting bounded
+    /// channel admission, queued in the channel, or currently running).
+    backlog: AtomicUsize,
+    /// Packed `(persist_us: u32) << 32 | (queue_wait_us: u32)` for the most recently finished
+    /// `Block` message (saturating at `u32::MAX` ≈ 71.5 min) so readers observe a coherent pair
+    /// in one atomic load without locks.
+    last_block_timings: AtomicU64,
+    /// Monotonically increasing count of finished `Block` messages; stored with `Release` after
+    /// `last_block_timings` so an `Acquire` load guarantees visibility of the latest timings.
+    completed_blocks: AtomicU64,
+    /// Optional lock-free telemetry hooks installed once at node/blockchain initialization.
+    hooks: OnceLock<PersistTelemetryHooks>,
+}
+
+impl PersistStats {
+    /// Enables persistence timing, backlog tracking, and pending-root wait accounting on
+    /// this `Store`. Safe to call multiple times.
+    pub fn enable_telemetry(&self) {
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    /// Whether persistence telemetry is enabled on this `Store`.
+    #[inline]
+    pub fn is_telemetry_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Installs lock-free telemetry hooks on this `Store`'s persist stats and enables
+    /// persistence telemetry. Subsequent calls still ensure telemetry is enabled; hooks use
+    /// `OnceLock` semantics.
+    pub fn install_hooks(&self, hooks: PersistTelemetryHooks) {
+        let _ = self.hooks.set(hooks);
+        self.enable_telemetry();
+    }
+
+    /// Submitted `Block` jobs not yet finished by the worker (awaiting channel admission,
+    /// queued, or running).
+    pub fn backlog(&self) -> usize {
+        self.backlog.load(Ordering::Acquire)
+    }
+
+    /// How long the worker spent on the most recently finished block.
+    pub fn last_block_persist(&self) -> Duration {
+        let packed = self.last_block_timings.load(Ordering::Relaxed);
+        Duration::from_micros(packed >> 32)
+    }
+
+    /// How long the most recently finished block waited from submission (including any
+    /// bounded-channel backpressure) until worker pickup.
+    pub fn last_block_queue_wait(&self) -> Duration {
+        let packed = self.last_block_timings.load(Ordering::Relaxed);
+        Duration::from_micros(packed & u64::from(u32::MAX))
+    }
+
+    /// Total `Block` messages completed by the persist worker so far.
+    pub fn completed_blocks(&self) -> u64 {
+        self.completed_blocks.load(Ordering::Acquire)
+    }
+
+    /// Attempts to read a coherent lock-free snapshot of the persist worker's live counters
+    /// using the single-writer completion seqlock with bounded retries. Returns `None` if a
+    /// completion publication stays in progress across all retry attempts (so callers never
+    /// spin indefinitely behind a descheduled persist worker).
+    pub fn try_snapshot(&self) -> Option<PersistStatsSnapshot> {
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 64;
+        for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let seq1 = self.completion_seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let backlog = self.backlog.load(Ordering::Relaxed);
+            let completed_blocks = self.completed_blocks.load(Ordering::Relaxed);
+            let packed = self.last_block_timings.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = self.completion_seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return Some(PersistStatsSnapshot {
+                    backlog,
+                    completed_blocks,
+                    last_block_persist: Duration::from_micros(packed >> 32),
+                    last_block_queue_wait: Duration::from_micros(packed & u64::from(u32::MAX)),
+                });
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+
+    fn enqueued(&self) {
+        self.backlog.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Undoes [`Self::enqueued`] for a message that never reached the worker.
+    fn not_sent(&self) {
+        self.backlog.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    fn record_trie_root_wait(&self, waited: Duration) {
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        THREAD_TRIE_ROOT_WAIT_US.with(|cell| cell.set(cell.get().saturating_add(us)));
+        if let Some(hooks) = self.hooks.get() {
+            (hooks.on_trie_root_wait)(waited);
+        }
+    }
+
+    /// Marks one `Block` message as finished when the returned guard drops, on every exit
+    /// path of the worker's handling, and records both submission-to-pickup wait and
+    /// persist duration. Called exclusively by the single persist worker thread.
+    fn start_block(&self, enqueued_at: Instant) -> PersistBlockGuard<'_> {
+        let started = Instant::now();
+        let queue_wait = started.saturating_duration_since(enqueued_at);
+        PersistBlockGuard {
+            stats: self,
+            started,
+            queue_wait,
+        }
+    }
+
+    /// Publishes one completed block's timings and counters under the single-writer seqlock
+    /// and notifies any installed completion hook outside the seqlock window.
+    fn publish_completion(&self, persist: Duration, queue_wait: Duration) {
+        let persist_us = u32::try_from(persist.as_micros()).unwrap_or(u32::MAX);
+        let queue_wait_us = u32::try_from(queue_wait.as_micros()).unwrap_or(u32::MAX);
+        let packed = (u64::from(persist_us) << 32) | u64::from(queue_wait_us);
+        // Single-writer seqlock publication: mark odd + Release fence before updating the
+        // completion fields, then mark even with Release so `try_snapshot()` never observes
+        // a torn combination of `backlog`, `completed_blocks`, and `last_block_timings`.
+        let seq = self.completion_seq.load(Ordering::Relaxed);
+        self.completion_seq
+            .store(seq.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.last_block_timings.store(packed, Ordering::Relaxed);
+        self.completed_blocks.fetch_add(1, Ordering::Release);
+        self.backlog.fetch_sub(1, Ordering::Release);
+        self.completion_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
+        if let Some(hooks) = self.hooks.get() {
+            (hooks.on_block_persisted)(persist, queue_wait);
+        }
+    }
+}
+
+struct PersistBlockGuard<'a> {
+    stats: &'a PersistStats,
+    started: Instant,
+    queue_wait: Duration,
+}
+
+impl Drop for PersistBlockGuard<'_> {
+    fn drop(&mut self) {
+        let persist = self.started.elapsed();
+        self.stats.publish_completion(persist, self.queue_wait);
+    }
+}
+
 /// Main storage interface for the ethrex client.
 ///
 /// `Store` is `Clone` and thread-safe; all clones share the same backend and
 /// caches via `Arc`. Reads consult an in-memory block-data buffer before disk
 /// so not-yet-flushed blocks are always visible.
+/// Bounded in-memory cache of unexecuted `ACCEPTED` block hashes, paired with an overflow flag.
+/// When `overflowed` is `false` (steady state), `is_block_stashed_accepted` is a pure O(1) memory
+/// lookup; if more than `MAX_STASHED_TRACKED` distinct unexecuted hashes are ever stashed, evicted
+/// hashes remain durable in `MISC_VALUES` and `is_block_stashed_accepted` falls back to disk on
+/// memory misses so no unexecuted block marker is ever lost.
+type StashedAcceptedBlocks = Arc<
+    RwLock<(
+        SeededHashSet<BlockHash>,
+        std::collections::VecDeque<BlockHash>,
+        bool,
+    )>,
+>;
+
+const MAX_STASHED_TRACKED: usize = 16_384;
+
 #[derive(Debug, Clone)]
 pub struct Store {
     /// Path to the database directory.
     db_path: PathBuf,
+    /// Anchored directory file descriptor opened once when the Store initializes `db_path`,
+    /// allowing subsystems (e.g. keys-only warm-start) to operate on the exact datadir opened
+    /// by this Store without re-resolving `db_path` by pathname.
+    #[cfg(unix)]
+    datadir_fd: Option<Arc<rustix::fd::OwnedFd>>,
     /// Storage backend (InMemory or RocksDB).
     backend: Arc<dyn StorageBackend>,
     /// Chain configuration (fork schedule, chain ID, etc.).
@@ -2122,6 +2466,8 @@ pub struct Store {
     /// worker; drained on the next `apply_updates`, `Ping`, or `Shutdown` so live-path
     /// disk failures are never silently dropped.
     last_flush_error: Arc<Mutex<Option<StoreError>>>,
+    /// Backlog and timing of the persist worker, for metrics.
+    persist_stats: Arc<PersistStats>,
     /// Roots whose trie diff-layer is being built but not yet installed in
     /// `trie_cache`. Trie opens block on these so a just-added block's state is
     /// never read as stale before its layer lands.
@@ -2137,12 +2483,38 @@ pub struct Store {
     /// Latched to `true` once FlatKeyValue generation has durably reached `[0xff]`.
     /// Enables lock-free, zero-allocation direct FlatKeyValue reads on `Store`.
     fkv_complete: Arc<std::sync::atomic::AtomicBool>,
+    /// `true` iff the on-disk flat key-value table carries the wipe-clean version marker.
+    fkv_wipe_clean: Arc<std::sync::atomic::AtomicBool>,
+    /// `true` iff an upgraded legacy unversioned `STORAGE_FLATKEYVALUE` table (`last_written ==
+    /// [0xff]`, `fkv_wipe_clean_version` absent, and strict mode off) is eligible to serve flat
+    /// storage reads while no deep-reorg marker is active, until any deep-reorg or large-wipe
+    /// invalidation forces a clean rebuild.
+    fkv_legacy_storage_reads_allowed: Arc<std::sync::atomic::AtomicBool>,
+    /// `true` while `MISC_VALUES[DEEP_REORG_MARKER_KEY]` is active on disk (or being published by
+    /// `forkchoice_update_inner_with`). Suppresses legacy unversioned flat storage reads
+    /// independently of `fkv_legacy_storage_reads_allowed` without overlapping `FkvTableGenGuard`.
+    deep_reorg_marker_active: Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes `DEEP_REORG_MARKER_KEY` publication in `forkchoice_update_inner_with` with its
+    /// deletion in `commit_to_disk_with_fkv_trust` so `deep_reorg_marker_active` never diverges
+    /// from durable disk state. Only acquired on deep-reorg marker transitions.
+    deep_reorg_marker_lock: Arc<Mutex<()>>,
+    /// Seqlock-style generation counter for flat-KV table clears/invalidations: even while
+    /// quiescent, odd while a clear or deep-reorg invalidation is in flight. Snapshot binders
+    /// and live flat reads check this counter across reads so no reader ever trusts stale
+    /// completion flags against a cleared or invalidated flat table.
+    fkv_table_gen: Arc<AtomicU64>,
+    /// Set to `true` when a deep reorg invalidates flat-KV trust, forcing `flatkeyvalue_generator`
+    /// to clear both flat tables and rebuild cleanly from scratch before certifying again.
+    fkv_rebuild_required: Arc<std::sync::atomic::AtomicBool>,
     /// Default budget of the flat state cache kept by block execution above this store.
     flat_state_cache_budget: FlatStateCacheBudget,
     /// `true` iff `INVALID_CHAINS` may hold any entry. On a live node `INVALID_CHAINS` is
     /// almost always empty, so checking this atomic avoids spawning a blocking RocksDB read
     /// transaction on every `engine_newPayload`.
     has_invalid_chains: Arc<std::sync::atomic::AtomicBool>,
+    /// Block hashes stashed via the Engine API `ACCEPTED` path without execution (with FIFO
+    /// eviction order). Cleared once the block is executed and persisted via `apply_trie_phase1`.
+    stashed_accepted_blocks: StashedAcceptedBlocks,
 
     /// Cache for account bytecodes, keyed by the bytecode hash.
     /// Note that we don't remove entries on account code changes, since
@@ -2232,6 +2604,9 @@ pub struct UpdateBatch {
     pub account_updates: Vec<TrieNode>,
     /// Storage trie updates per account (keyed by hashed address).
     pub storage_updates: Vec<(H256, Vec<TrieNode>)>,
+    /// Hashed account addresses whose storage trie was wiped (`removed || removed_storage`)
+    /// in this update batch.
+    pub wiped_storages: Vec<H256>,
     /// Blocks to store.
     pub blocks: Vec<Block>,
     /// Receipts to store, grouped by block hash.
@@ -2287,6 +2662,8 @@ pub struct AccountUpdatesList {
     pub state_updates: Vec<(Nibbles, Vec<u8>)>,
     /// Storage trie updates per account.
     pub storage_updates: StorageUpdates,
+    /// Hashed account addresses whose storage trie was wiped (`removed || removed_storage`).
+    pub wiped_storages: Vec<H256>,
     /// New contract bytecode deployments.
     pub code_updates: Vec<(H256, Code)>,
 }
@@ -3274,6 +3651,27 @@ impl Store {
         self.fkv_complete.load(Ordering::Acquire)
     }
 
+    /// Whether `STORAGE_FLATKEYVALUE` was built from a clean empty table and maintained under
+    /// wipe-safe deletion barriers (`fkv_complete && fkv_wipe_clean`).
+    pub fn storage_flat_reads_wipe_safe(&self) -> bool {
+        self.fkv_complete.load(Ordering::Acquire) && self.fkv_wipe_clean.load(Ordering::Acquire)
+    }
+
+    /// Whether `STORAGE_FLATKEYVALUE` reads are enabled for this store: either the table is
+    /// provably wipe-clean ([`Self::storage_flat_reads_wipe_safe`]) or it is a completed legacy
+    /// unversioned table opened without `ETHREX_STRICT_FKV_WIPE_CLEAN=1` and without an active
+    /// deep-reorg marker. Any subsequent deep-reorg or large-wipe invalidation atomically clears
+    /// both flags under `fkv_table_gen`, requiring a clean rebuild before flat storage reads
+    /// resume.
+    pub fn storage_flat_reads_enabled(&self) -> bool {
+        self.fkv_complete.load(Ordering::Acquire)
+            && (self.fkv_wipe_clean.load(Ordering::Acquire)
+                || (self
+                    .fkv_legacy_storage_reads_allowed
+                    .load(Ordering::Acquire)
+                    && !self.deep_reorg_marker_active.load(Ordering::Acquire)))
+    }
+
     /// The bytecode for `code_hash` if it sits in memory (the write buffer or the bytecode
     /// cache), without reading the database.
     pub fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
@@ -3286,6 +3684,194 @@ impl Store {
             .get(&code_hash)
             .ok()
             .flatten()
+    }
+
+    /// Speculative warm-start bytecode lookup and non-evicting admission into `ShardedCodeCache`.
+    ///
+    /// - Never blocks on foreground buffer or code-cache locks (`try_read` / `try_lock`).
+    /// - Checks `should_cancel` before disk I/O AND before/under shard admission so foreground
+    ///   admission can immediately prevent speculative mutations.
+    /// - Reports already-resident code as [`SpeculativeCodeWarm::ResidentHit`] without disk I/O.
+    /// - Reads misses with `fill_cache = false` (`get_pinned_no_cache_with`) so speculative code
+    ///   warming never pollutes RocksDB's shared block cache, and does not spawn legacy backfill
+    ///   writes.
+    /// - Admits a decoded contract only when its actual entry charge fits both `max_charge_bytes`
+    ///   and the target shard's remaining free space (zero eviction of resident contracts).
+    /// - Reports `disk_read = true` (including on error via `Err((err, disk_read))`) iff an
+    ///   actual backend lookup was issued, so callers never charge pre-I/O failures against the
+    ///   disk-attempt cap.
+    pub fn warm_account_code_speculative(
+        &self,
+        code_hash: H256,
+        max_charge_bytes: u64,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<SpeculativeCodeWarmOutcome, (StoreError, bool)> {
+        if should_cancel() {
+            return Ok(SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Cancelled,
+                disk_read: false,
+            });
+        }
+        match self.block_data_buffer.try_read() {
+            Ok(buffer) => {
+                if buffer.get_code(&code_hash).is_some() {
+                    return Ok(SpeculativeCodeWarmOutcome {
+                        status: SpeculativeCodeWarm::ResidentHit,
+                        disk_read: false,
+                    });
+                }
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Ok(SpeculativeCodeWarmOutcome {
+                    status: SpeculativeCodeWarm::SkippedContended,
+                    disk_read: false,
+                });
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err((StoreError::LockError, false));
+            }
+        }
+
+        let prealloc_cap: Option<usize> = {
+            let Some(shard) = self
+                .account_code_cache
+                .try_shard(&code_hash)
+                .map_err(|e| (e, false))?
+            else {
+                return Ok(SpeculativeCodeWarmOutcome {
+                    status: SpeculativeCodeWarm::SkippedContended,
+                    disk_read: false,
+                });
+            };
+            if shard.contains(&code_hash) {
+                return Ok(SpeculativeCodeWarmOutcome {
+                    status: SpeculativeCodeWarm::ResidentHit,
+                    disk_read: false,
+                });
+            }
+            if !shard.has_headroom(CODE_CACHE_ENTRY_OVERHEAD) {
+                return Ok(SpeculativeCodeWarmOutcome {
+                    status: SpeculativeCodeWarm::SkippedShardFull,
+                    disk_read: false,
+                });
+            }
+            if shard.entries.is_empty() && shard.entries.capacity() == 0 {
+                let cap = usize::try_from(shard.max_size / CODE_CACHE_ENTRY_OVERHEAD)
+                    .unwrap_or(CODE_CACHE_SPECULATIVE_PREALLOC)
+                    .clamp(1, CODE_CACHE_SPECULATIVE_PREALLOC);
+                Some(cap)
+            } else if shard.entries.len() >= shard.entries.capacity() {
+                // Never trigger an `IndexMap` rehash under the foreground shard mutex.
+                return Ok(SpeculativeCodeWarmOutcome {
+                    status: SpeculativeCodeWarm::SkippedShardFull,
+                    disk_read: false,
+                });
+            } else {
+                None
+            }
+        };
+
+        if should_cancel() {
+            return Ok(SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Cancelled,
+                disk_read: false,
+            });
+        }
+
+        // Allocate the initial empty `IndexMap` table strictly OUTSIDE the shard mutex.
+        let mut preallocated_map = prealloc_cap.map(|cap| {
+            IndexMap::<H256, Code, SeededState>::with_capacity_and_hasher(
+                cap,
+                SeededState::default(),
+            )
+        });
+
+        // Recheck cancellation after allocation and right before issuing backend I/O.
+        if should_cancel() {
+            return Ok(SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Cancelled,
+                disk_read: false,
+            });
+        }
+
+        let mut decoded: Option<Result<Code, StoreError>> = None;
+        self.backend
+            .get_pinned_no_cache_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |bytes| {
+                decoded = Some((|| {
+                    let (bytecode_slice, _jumpdests) = decode_bytes(bytes)?;
+                    // Cryptographically authenticate bytecode against the trie-authenticated
+                    // `code_hash` AND recompute jumpdest metadata from the verified bytecode so
+                    // speculative warming can NEVER populate `account_code_cache` with a
+                    // corrupted disk row or corrupted jumpdest bitmap.
+                    let rebuilt = Code::from_bytecode(
+                        bytes::Bytes::copy_from_slice(bytecode_slice),
+                        &ethrex_crypto::NativeCrypto,
+                    );
+                    if rebuilt.hash != code_hash {
+                        return Err(StoreError::Custom(format!(
+                            "speculative code hash mismatch: expected {code_hash:#x}, got {:#x}",
+                            rebuilt.hash
+                        )));
+                    }
+                    Ok(rebuilt)
+                })());
+            })
+            .map_err(|e| (e, true))?;
+        let Some(res) = decoded else {
+            return Ok(SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Missing,
+                disk_read: true,
+            });
+        };
+        let code = res.map_err(|e| (e, true))?;
+        let charge_bytes = CodeCache::entry_size(&code);
+        if charge_bytes > max_charge_bytes {
+            return Ok(SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::SkippedBudget { charge_bytes },
+                disk_read: true,
+            });
+        }
+
+        if should_cancel() {
+            return Ok(SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Cancelled,
+                disk_read: true,
+            });
+        }
+
+        let Some(mut shard) = self
+            .account_code_cache
+            .try_shard(&code_hash)
+            .map_err(|e| (e, true))?
+        else {
+            return Ok(SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::SkippedContended,
+                disk_read: true,
+            });
+        };
+        if should_cancel() {
+            return Ok(SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Cancelled,
+                disk_read: true,
+            });
+        }
+        if shard.entries.is_empty()
+            && shard.entries.capacity() == 0
+            && let Some(fresh_map) = preallocated_map.take()
+        {
+            shard.entries = fresh_map;
+        }
+        let status = match shard.try_insert_without_eviction(&code) {
+            TryInsertCodeOutcome::AlreadyPresent => SpeculativeCodeWarm::ResidentHit,
+            TryInsertCodeOutcome::Admitted(charge_bytes) => {
+                SpeculativeCodeWarm::Admitted { charge_bytes }
+            }
+            TryInsertCodeOutcome::NoSpace => SpeculativeCodeWarm::SkippedShardFull,
+        };
+        Ok(SpeculativeCodeWarmOutcome {
+            status,
+            disk_read: true,
+        })
     }
 
     pub fn get_account_code(&self, code_hash: H256) -> Result<Option<Code>, StoreError> {
@@ -4034,6 +4620,25 @@ impl Store {
         Ok(self.latest_block_header.number())
     }
 
+    /// Returns a lock-free, atomically versioned snapshot of the last durably committed
+    /// canonical head header (never a provisional pre-write header) so subscribers (e.g.
+    /// warm-start) can discard out-of-order notifications from concurrent sync vs FCU updates.
+    pub fn canonical_head_snapshot(&self) -> (u64, BlockHeader) {
+        self.latest_block_header.committed_snapshot()
+    }
+
+    /// Returns the anchored directory descriptor captured when this Store opened `db_path`,
+    /// or `None` for in-memory stores.
+    #[cfg(unix)]
+    pub fn datadir_fd(&self) -> Option<Arc<rustix::fd::OwnedFd>> {
+        self.datadir_fd.clone()
+    }
+
+    /// Returns the database directory path configured on this Store.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
     /// The latest canonical block header, from memory.
     pub fn get_latest_block_header(&self) -> Arc<BlockHeader> {
         self.latest_block_header.get()
@@ -4171,6 +4776,8 @@ impl Store {
         let db = self.backend.clone();
         let journal_pruning_paused = self.journal_pruning_paused.clone();
         let canonical = self.canonical.clone();
+        let deep_reorg_marker_active = self.deep_reorg_marker_active.clone();
+        let deep_reorg_marker_lock = self.deep_reorg_marker_lock.clone();
         // The stored latest and finalized numbers, when kept in memory: the caller holds
         // `fcu_lock`, and only a forkchoice update writes them while the node runs, so what
         // the last one committed is what the database holds. Read from the database
@@ -4214,12 +4821,6 @@ impl Store {
             let head_key = head_number.to_le_bytes();
             let head_value = head_hash.encode_to_vec();
             txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
-
-            // A deep reorg becomes canonical before the state on disk follows it: record
-            // how to get the state back, until the reconciliation commit moves it.
-            if let Some(marker) = &reorg_marker {
-                txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
-            }
 
             // Update chain data
             let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
@@ -4335,6 +4936,46 @@ impl Store {
                 .iter()
                 .copied()
                 .chain(std::iter::once((head_number, head_hash)));
+            // Stage `DEEP_REORG_MARKER_KEY` after all other fallible FCU work, serialized under
+            // `deep_reorg_marker_lock` with `commit_to_disk_with_fkv_trust`'s deletion so the
+            // durable marker and `deep_reorg_marker_active` stay totally ordered. If `txn.put` or
+            // `txn.commit` fails, re-sync `deep_reorg_marker_active` from the backend's actual
+            // marker state (handling both RocksDB rollback and `InMemoryBackend` immediate writes).
+            struct MarkerPublishGuard<'a> {
+                db: &'a dyn StorageBackend,
+                active: &'a std::sync::atomic::AtomicBool,
+                disarmed: bool,
+            }
+            impl Drop for MarkerPublishGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.disarmed {
+                        let still_present = self
+                            .db
+                            .begin_read()
+                            .ok()
+                            .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
+                            .is_none_or(|v| v.is_some());
+                        self.active.store(still_present, Ordering::SeqCst);
+                    }
+                }
+            }
+            let _marker_lock = reorg_marker.as_ref().map(|_| {
+                deep_reorg_marker_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            let mut marker_publish_guard = if let Some(marker) = &reorg_marker {
+                deep_reorg_marker_active.store(true, Ordering::SeqCst);
+                let guard = MarkerPublishGuard {
+                    db: db.as_ref(),
+                    active: &deep_reorg_marker_active,
+                    disarmed: false,
+                };
+                txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
+                Some(guard)
+            } else {
+                None
+            };
             if let Err(err) = txn.commit() {
                 // The heights this write touched are read from the table again.
                 canonical.invalidate(
@@ -4344,6 +4985,11 @@ impl Store {
                 );
                 return Err(err);
             }
+            if let Some(guard) = marker_publish_guard.as_mut() {
+                guard.disarmed = true;
+            }
+            drop(marker_publish_guard);
+            drop(_marker_lock);
             crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
             let epoch = canonical.committed(written, (head_number + 1)..=latest);
             canonical.set_forkchoice_numbers(safe, finalized);
@@ -4906,6 +5552,11 @@ impl Store {
         ))
     }
 
+    /// Backlog and timing of the background persist worker.
+    pub fn persist_stats(&self) -> &PersistStats {
+        &self.persist_stats
+    }
+
     /// Single path for all updates: stage block data and hand the trie diff + disk flush to
     /// the SINGLE persist worker. `commit_depth` selects the commit gate; `wait_for_flush`
     /// selects whether the caller blocks for the flush ack (`true`) or stages inline and
@@ -4922,6 +5573,7 @@ impl Store {
         let UpdateBatch {
             account_updates,
             storage_updates,
+            wiped_storages,
             blocks,
             receipts,
             code_updates,
@@ -4985,7 +5637,7 @@ impl Store {
                 return Err(e);
             }
 
-            if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
+            let mut job = Box::new(BlockPersist {
                 blocks: Vec::new(),
                 codes: Vec::new(),
                 blocks_already_staged: true,
@@ -4993,12 +5645,23 @@ impl Store {
                 child_state_root: last_state_root,
                 account_updates,
                 storage_updates,
+                wiped_storages,
                 commit_depth,
                 wait_for_flush: false,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
+                enqueued_at: None,
                 ack: None,
-            }))) {
+            });
+            let tracked = self.persist_stats.is_telemetry_enabled();
+            if tracked {
+                job.enqueued_at = Some(Instant::now());
+                self.persist_stats.enqueued();
+            }
+            if let Err(e) = tx.send(PersistMessage::Block(job)) {
+                if tracked {
+                    self.persist_stats.not_sent();
+                }
                 let _ = mutate_block_buffer(&self.block_data_buffer, |b| {
                     b.rollback_staged(&staged_entries);
                 });
@@ -5018,7 +5681,7 @@ impl Store {
                 StoreError::Custom("store persist worker is shutting down".to_string())
             })?;
             self.pending_trie_roots.register(last_state_root)?;
-            if let Err(e) = tx.send(PersistMessage::Block(Box::new(BlockPersist {
+            let mut job = Box::new(BlockPersist {
                 blocks: blocks_with_receipts,
                 codes: code_updates,
                 blocks_already_staged: false,
@@ -5026,12 +5689,23 @@ impl Store {
                 child_state_root: last_state_root,
                 account_updates,
                 storage_updates,
+                wiped_storages,
                 commit_depth,
                 wait_for_flush: true,
                 block_number: last_block_number,
                 block_hash: last_block_hash,
+                enqueued_at: None,
                 ack: Some(ack_tx),
-            }))) {
+            });
+            let tracked = self.persist_stats.is_telemetry_enabled();
+            if tracked {
+                job.enqueued_at = Some(Instant::now());
+                self.persist_stats.enqueued();
+            }
+            if let Err(e) = tx.send(PersistMessage::Block(job)) {
+                if tracked {
+                    self.persist_stats.not_sent();
+                }
                 self.pending_trie_roots.clear(last_state_root);
                 return Err(StoreError::Custom(format!(
                     "failed to send block persist: {e}"
@@ -5202,17 +5876,55 @@ impl Store {
         commit_threshold: usize,
         persist_channel_capacity: usize,
     ) -> Result<Self, StoreError> {
+        Self::from_backend_inner(
+            backend,
+            db_path,
+            commit_threshold,
+            persist_channel_capacity,
+            strict_fkv_wipe_clean_enabled(),
+        )
+    }
+
+    fn from_backend_inner(
+        backend: Arc<dyn StorageBackend>,
+        db_path: PathBuf,
+        commit_threshold: usize,
+        persist_channel_capacity: usize,
+        strict_fkv_wipe_clean: bool,
+    ) -> Result<Self, StoreError> {
         debug!("Initializing Store with {commit_threshold} in-memory diff-layers");
         let (fkv_tx, fkv_rx) = std::sync::mpsc::sync_channel(0);
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
         let (persist_tx, persist_rx) = std::sync::mpsc::sync_channel(persist_cap);
 
-        let (last_written, fkv_is_complete, initial_flushed_upto, initial_has_invalid_chains) = {
+        let (
+            last_written,
+            fkv_is_complete,
+            fkv_is_wipe_clean,
+            fkv_legacy_allowed,
+            has_deep_reorg_marker,
+            initial_flushed_upto,
+            initial_has_invalid_chains,
+            raw_stashed_hashes,
+        ) = {
             let tx = backend.begin_read()?;
             let last_written = tx
                 .get(MISC_VALUES, "last_written".as_bytes())?
                 .unwrap_or_else(|| vec![0u8; 64]);
             let fkv_is_complete = last_written == [0xff];
+            let fkv_wipe_clean_raw = tx.get(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY)?;
+            let fkv_is_wipe_clean = fkv_is_complete
+                && fkv_wipe_clean_raw
+                    .as_deref()
+                    .is_some_and(|v| v == [FKV_WIPE_CLEAN_VERSION]);
+            let has_deep_reorg_marker = tx.get(MISC_VALUES, DEEP_REORG_MARKER_KEY)?.is_some();
+            // Upgraded legacy databases have `last_written == [0xff]` with no version marker and
+            // park `flatkeyvalue_generator` on boot instead of running an intrusive multi-hour
+            // rebuild. Keep serving their existing `STORAGE_FLATKEYVALUE` table unless strict
+            // mode is requested, an unrecognized version marker is present, or a deep-reorg
+            // marker is active (tracked separately in `deep_reorg_marker_state`).
+            let fkv_legacy_allowed =
+                fkv_is_complete && fkv_wipe_clean_raw.is_none() && !strict_fkv_wipe_clean;
             let last_written = if fkv_is_complete {
                 vec![0xff; 64]
             } else {
@@ -5223,20 +5935,56 @@ impl Store {
                 None => 0,
             };
             let initial_has_invalid_chains = tx.last_key(INVALID_CHAINS)?.is_some();
+            let mut raw_stashed_hashes = Vec::new();
+            for item in tx.prefix_iterator(MISC_VALUES, STASHED_ACCEPTED_PREFIX)? {
+                let (key, _) = item?;
+                if !key.starts_with(STASHED_ACCEPTED_PREFIX) {
+                    break;
+                }
+                if key.len() == 49 {
+                    raw_stashed_hashes.push(BlockHash::from_slice(&key[17..]));
+                }
+            }
             (
                 last_written,
                 fkv_is_complete,
+                fkv_is_wipe_clean,
+                fkv_legacy_allowed,
+                has_deep_reorg_marker,
                 initial_flushed_upto,
                 initial_has_invalid_chains,
+                raw_stashed_hashes,
             )
         };
+        if fkv_legacy_allowed && !has_deep_reorg_marker {
+            info!(
+                "Legacy unversioned FlatKeyValue table detected; keeping STORAGE_FLATKEYVALUE reads enabled (set ETHREX_STRICT_FKV_WIPE_CLEAN=1 to require clean regeneration)"
+            );
+        }
         let mut initial_buffer = BlockDataBuffer::new();
         initial_buffer.set_flushed_upto(initial_flushed_upto);
 
         let mut background_threads = Vec::new();
         let safe_commit_root = Arc::new(RwLock::new(H256::zero()));
+        #[cfg(unix)]
+        let datadir_fd = if !db_path.as_os_str().is_empty() {
+            rustix::fs::open(
+                &db_path,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .ok()
+            .map(Arc::new)
+        } else {
+            None
+        };
         let mut store = Self {
             db_path,
+            #[cfg(unix)]
+            datadir_fd,
             backend,
             chain_config: Default::default(),
             latest_block_header: Default::default(),
@@ -5250,12 +5998,28 @@ impl Store {
             block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
             persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
             last_flush_error: Arc::new(Mutex::new(None)),
+            persist_stats: Arc::default(),
             pending_trie_roots: Arc::new(PendingTrieRoots::default()),
             last_computed_flatkeyvalue: Arc::new(RwLock::new(last_written)),
             fkv_complete: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_complete)),
+            fkv_wipe_clean: Arc::new(std::sync::atomic::AtomicBool::new(fkv_is_wipe_clean)),
+            fkv_legacy_storage_reads_allowed: Arc::new(std::sync::atomic::AtomicBool::new(
+                fkv_legacy_allowed,
+            )),
+            deep_reorg_marker_active: Arc::new(std::sync::atomic::AtomicBool::new(
+                has_deep_reorg_marker,
+            )),
+            deep_reorg_marker_lock: Arc::new(Mutex::new(())),
+            fkv_table_gen: Arc::new(AtomicU64::new(0)),
+            fkv_rebuild_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
                 initial_has_invalid_chains,
             )),
+            stashed_accepted_blocks: Arc::new(RwLock::new((
+                SeededHashSet::default(),
+                std::collections::VecDeque::new(),
+                false,
+            ))),
             account_code_cache: Arc::new(ShardedCodeCache::new(CODE_CACHE_MAX_SIZE)),
             flat_state_cache_budget: FlatStateCacheBudget::default(),
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
@@ -5266,9 +6030,33 @@ impl Store {
             canonical: Arc::default(),
             background_threads: Default::default(),
         };
+        // Hydrate durable `ACCEPTED` markers using `Store::is_canonical_sync` (so canonical-chain
+        // key/value encodings match `Store` exactly). Cap in-memory entries at `MAX_STASHED_TRACKED`
+        // and flip `overflowed` if more durable markers exist on disk.
+        if !raw_stashed_hashes.is_empty()
+            && let Ok(mut guard) = store.stashed_accepted_blocks.write()
+        {
+            let (set, order, overflowed) = &mut *guard;
+            for hash in raw_stashed_hashes {
+                if store.is_canonical_sync(hash)? {
+                    continue;
+                }
+                if set.len() >= MAX_STASHED_TRACKED {
+                    *overflowed = true;
+                    break;
+                }
+                if set.insert(hash) {
+                    order.push_back(hash);
+                }
+            }
+        }
         let backend_clone = store.backend.clone();
         let last_computed_fkv = store.last_computed_flatkeyvalue.clone();
         let fkv_complete_clone = store.fkv_complete.clone();
+        let fkv_wipe_clean_clone = store.fkv_wipe_clean.clone();
+        let fkv_legacy_allowed_clone = store.fkv_legacy_storage_reads_allowed.clone();
+        let fkv_table_gen_clone = store.fkv_table_gen.clone();
+        let fkv_rebuild_clone = store.fkv_rebuild_required.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = fkv_rx;
             // Wait for the first Continue to start generation
@@ -5287,6 +6075,10 @@ impl Store {
                 &backend_clone,
                 &last_computed_fkv,
                 &fkv_complete_clone,
+                &fkv_wipe_clean_clone,
+                &fkv_legacy_allowed_clone,
+                &fkv_table_gen_clone,
+                &fkv_rebuild_clone,
                 &rx,
             )
             .inspect_err(|err| error!("Error while generating FlatKeyValue: {err}"));
@@ -5299,13 +6091,24 @@ impl Store {
         let persist_trie_cache = store.trie_cache.clone();
         let persist_trie_commits = store.trie_commits.clone();
         let persist_pending_roots = store.pending_trie_roots.clone();
+        let persist_stashed_accepted = store.stashed_accepted_blocks.clone();
         let persist_fkv_ctl = store.flatkeyvalue_control_tx.clone();
+        let persist_last_fkv = store.last_computed_flatkeyvalue.clone();
+        let persist_fkv_complete = store.fkv_complete.clone();
+        let persist_fkv_wipe_clean = store.fkv_wipe_clean.clone();
+        let persist_fkv_legacy_allowed = store.fkv_legacy_storage_reads_allowed.clone();
+        let persist_deep_reorg_marker_active = store.deep_reorg_marker_active.clone();
+        let persist_deep_reorg_marker_lock = store.deep_reorg_marker_lock.clone();
+        let persist_fkv_table_gen = store.fkv_table_gen.clone();
+        let persist_fkv_rebuild = store.fkv_rebuild_required.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
+        let persist_stats = store.persist_stats.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = persist_rx;
             loop {
                 match rx.recv() {
                     Ok(PersistMessage::Block(bp)) => {
+                        let mut finished = bp.enqueued_at.map(|at| persist_stats.start_block(at));
                         let bp = *bp;
                         if !bp.blocks_already_staged {
                             let staged = mutate_block_buffer(&persist_buffer, move |b| {
@@ -5316,6 +6119,7 @@ impl Store {
                             });
                             if let Err(e) = staged {
                                 persist_pending_roots.clear(bp.child_state_root);
+                                drop(finished.take());
                                 if let Some(ack) = bp.ack {
                                     let _ = ack.send(Err(e));
                                 } else {
@@ -5325,24 +6129,31 @@ impl Store {
                             }
                         }
                         // Build + install the trie layer; clear the read gate.
-                        if let Err(err) = apply_trie_phase1(
+                        let needs_durable_stash_clear = match apply_trie_phase1(
+                            persist_backend.as_ref(),
                             &persist_trie_cache,
                             &persist_pending_roots,
+                            &persist_stashed_accepted,
                             bp.parent_state_root,
                             bp.child_state_root,
                             bp.block_number,
                             bp.block_hash,
                             bp.account_updates,
                             bp.storage_updates,
+                            bp.wiped_storages,
                         ) {
-                            error!("persist worker trie phase-1 failed: {err}");
-                            if let Some(ack) = bp.ack {
-                                let _ = ack.send(Err(err));
-                            } else {
-                                record_flush_error(&persist_last_flush_error, err);
+                            Ok(needs_clear) => needs_clear,
+                            Err(err) => {
+                                error!("persist worker trie phase-1 failed: {err}");
+                                drop(finished.take());
+                                if let Some(ack) = bp.ack {
+                                    let _ = ack.send(Err(err));
+                                } else {
+                                    record_flush_error(&persist_last_flush_error, err);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
+                        };
                         // Flush block data + commit bottom trie layer when due.
                         let flushed = flush_block_data(
                             persist_backend.as_ref(),
@@ -5351,16 +6162,42 @@ impl Store {
                         )
                         .inspect_err(|err| error!("flush_block_data failed: {err}"))
                         .and_then(|_| {
+                            if needs_durable_stash_clear {
+                                // Clear any durable ACCEPTED marker AFTER `flush_block_data`
+                                // succeeds (so a crash before block-data flush preserves recovery,
+                                // while an early flush of this block's buffer entry still clears
+                                // any marker written before phase 1 completed).
+                                let mut tx = persist_backend.begin_write()?;
+                                tx.delete(MISC_VALUES, &stashed_accepted_key(bp.block_hash))?;
+                                tx.commit()?;
+                            }
+                            Ok(())
+                        })
+                        .and_then(|_| {
                             commit_trie_if_due(
                                 persist_backend.as_ref(),
                                 &persist_trie_cache,
                                 &persist_trie_commits,
                                 &persist_fkv_ctl,
+                                Some(FkvTrustRefs {
+                                    last_computed: &persist_last_fkv,
+                                    complete: &persist_fkv_complete,
+                                    wipe_clean: &persist_fkv_wipe_clean,
+                                    legacy_allowed: &persist_fkv_legacy_allowed,
+                                    deep_reorg_marker_active: &persist_deep_reorg_marker_active,
+                                    deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
+                                    table_gen: &persist_fkv_table_gen,
+                                    rebuild_required: &persist_fkv_rebuild,
+                                }),
                                 bp.parent_state_root,
                                 bp.commit_depth,
                                 bp.wait_for_flush,
                             )
                         });
+                        // Publish completion timings & decremented backlog *before* sending
+                        // the flush ACK so waking callers observe the updated snapshot and
+                        // post-ACK descheduling is never charged to persist duration.
+                        drop(finished.take());
                         // ACK-AFTER-FLUSH: fold in any prior deferred error. Live path
                         // (`ack: None`): stash any failure for the next caller/ping/shutdown.
                         if let Some(ack) = bp.ack {
@@ -5376,11 +6213,21 @@ impl Store {
                             drop(guard);
                             // Forkchoice-driven flush is the live (non-batch) path, so
                             // journaling is enabled: pass `is_batch = false`.
-                            let _ = commit_to_disk(
+                            let _ = commit_to_disk_with_fkv_trust(
                                 persist_backend.as_ref(),
                                 &persist_fkv_ctl,
                                 &persist_trie_cache,
                                 &persist_trie_commits,
+                                Some(FkvTrustRefs {
+                                    last_computed: &persist_last_fkv,
+                                    complete: &persist_fkv_complete,
+                                    wipe_clean: &persist_fkv_wipe_clean,
+                                    legacy_allowed: &persist_fkv_legacy_allowed,
+                                    deep_reorg_marker_active: &persist_deep_reorg_marker_active,
+                                    deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
+                                    table_gen: &persist_fkv_table_gen,
+                                    rebuild_required: &persist_fkv_rebuild,
+                                }),
                                 &trie,
                                 root,
                                 false,
@@ -5399,9 +6246,12 @@ impl Store {
                         // Drain any in-flight messages that raced into the channel right
                         // before `persist_closed` was observed, so no accepted block is left
                         // unflushed or with an uncleared pending trie root.
+                        let mut shutdown_durable_clears: Vec<BlockHash> = Vec::new();
                         while let Ok(msg) = rx.try_recv() {
                             match msg {
                                 PersistMessage::Block(bp) => {
+                                    let mut finished =
+                                        bp.enqueued_at.map(|at| persist_stats.start_block(at));
                                     let bp = *bp;
                                     if !bp.blocks_already_staged {
                                         let staged =
@@ -5417,6 +6267,7 @@ impl Store {
                                             });
                                         if let Err(e) = staged {
                                             persist_pending_roots.clear(bp.child_state_root);
+                                            drop(finished.take());
                                             if let Some(block_ack) = bp.ack {
                                                 let _ = block_ack.send(Err(e));
                                             } else {
@@ -5425,23 +6276,36 @@ impl Store {
                                             continue;
                                         }
                                     }
-                                    if let Err(err) = apply_trie_phase1(
+                                    match apply_trie_phase1(
+                                        persist_backend.as_ref(),
                                         &persist_trie_cache,
                                         &persist_pending_roots,
+                                        &persist_stashed_accepted,
                                         bp.parent_state_root,
                                         bp.child_state_root,
                                         bp.block_number,
                                         bp.block_hash,
                                         bp.account_updates,
                                         bp.storage_updates,
+                                        bp.wiped_storages,
                                     ) {
-                                        if let Some(block_ack) = bp.ack {
-                                            let _ = block_ack.send(Err(err));
-                                        } else {
-                                            record_flush_error(&persist_last_flush_error, err);
+                                        Ok(needs_clear) => {
+                                            if needs_clear {
+                                                shutdown_durable_clears.push(bp.block_hash);
+                                            }
+                                            drop(finished.take());
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Ok(()));
+                                            }
                                         }
-                                    } else if let Some(block_ack) = bp.ack {
-                                        let _ = block_ack.send(Ok(()));
+                                        Err(err) => {
+                                            drop(finished.take());
+                                            if let Some(block_ack) = bp.ack {
+                                                let _ = block_ack.send(Err(err));
+                                            } else {
+                                                record_flush_error(&persist_last_flush_error, err);
+                                            }
+                                        }
                                     }
                                 }
                                 PersistMessage::Ping(ping_ack) => {
@@ -5461,7 +6325,17 @@ impl Store {
                             persist_backend.as_ref(),
                             &persist_buffer,
                             &persist_recent_headers,
-                        );
+                        )
+                        .and_then(|_| {
+                            if !shutdown_durable_clears.is_empty() {
+                                let mut tx = persist_backend.begin_write()?;
+                                for hash in shutdown_durable_clears {
+                                    tx.delete(MISC_VALUES, &stashed_accepted_key(hash))?;
+                                }
+                                tx.commit()?;
+                            }
+                            Ok(())
+                        });
                         let prior = take_last_flush_error(&persist_last_flush_error);
                         let _ = ack.send(prior.and(result));
                         // No more work will follow a shutdown request.
@@ -5619,13 +6493,18 @@ impl Store {
         block_hash: BlockHash,
         account_updates: &[AccountUpdate],
     ) -> Result<Option<AccountUpdatesList>, StoreError> {
-        let Some(mut state_trie) = self.state_trie(block_hash)? else {
+        let Some(header) = self.get_block_header_by_hash(block_hash)? else {
             return Ok(None);
         };
-
-        Ok(Some(self.apply_account_updates_from_trie_batch(
+        let Some(view) = self.extendable_state_view(header.state_root)? else {
+            return Ok(None);
+        };
+        let ctx = view.trie_read_context();
+        let mut state_trie = ctx.open_state_trie()?;
+        Ok(Some(self.apply_account_updates_from_trie_batch_with_ctx(
             &mut state_trie,
             account_updates,
+            Some(&ctx),
         )?))
     }
 
@@ -5633,6 +6512,15 @@ impl Store {
         &self,
         state_trie: &mut Trie,
         account_updates: impl IntoIterator<Item = &'a AccountUpdate>,
+    ) -> Result<AccountUpdatesList, StoreError> {
+        self.apply_account_updates_from_trie_batch_with_ctx(state_trie, account_updates, None)
+    }
+
+    fn apply_account_updates_from_trie_batch_with_ctx<'a>(
+        &self,
+        state_trie: &mut Trie,
+        account_updates: impl IntoIterator<Item = &'a AccountUpdate>,
+        trie_ctx: Option<&TrieReadContext>,
     ) -> Result<AccountUpdatesList, StoreError> {
         let updates: Vec<&'a AccountUpdate> = account_updates.into_iter().collect();
         let state_root = state_trie.hash_no_commit(&NativeCrypto);
@@ -5654,14 +6542,61 @@ impl Store {
             }
         }
 
-        let mut ret_storage_updates = Vec::with_capacity(storage_accounts);
+        let mut ret_storage_updates: Vec<(H256, Vec<ethrex_trie::TrieNode>)> =
+            Vec::with_capacity(storage_accounts);
+        let mut wiped_storages = Vec::new();
         let mut code_updates = Vec::new();
+        // When no caller-provided `TrieReadContext` was supplied, check read-only BEFORE mutating
+        // `state_trie` whether any update needs to open a non-empty pre-existing storage trie.
+        // If so, require a checked `TrieReadContext` (propagating errors cleanly without mutating
+        // `state_trie` or silently falling back to a different fork's disk state). Updates whose
+        // accounts all start at `EMPTY_TRIE_HASH` need no DB snapshot at all.
+        let owned_ctx = if trie_ctx.is_none() {
+            let mut needs_db_storage = false;
+            let mut wiped_or_removed: SeededHashSet<H256> = SeededHashSet::default();
+            for update in &updates {
+                let hashed_address = hash_address_fixed(&update.address);
+                if update.removed || update.removed_storage {
+                    wiped_or_removed.insert(hashed_address);
+                    continue;
+                }
+                if !update.added_storage.is_empty() && !wiped_or_removed.contains(&hashed_address) {
+                    if let Some(encoded) = state_trie.get(hashed_address.as_bytes())?
+                        && AccountState::decode(&encoded)?.storage_root != EMPTY_TRIE_HASH
+                    {
+                        needs_db_storage = true;
+                        break;
+                    }
+                    // Subsequent updates to this same address reuse the working trie.
+                    wiped_or_removed.insert(hashed_address);
+                }
+            }
+            if needs_db_storage {
+                Some(self.open_trie_read_context(state_root)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let active_ctx = trie_ctx.or(owned_ctx.as_ref());
+        let open_storage_for_batch =
+            |hashed_address: H256, storage_root: H256| -> Result<Trie, StoreError> {
+                if storage_root == EMPTY_TRIE_HASH {
+                    Ok(Trie::new_temp())
+                } else {
+                    active_ctx
+                        .expect("active TrieReadContext for non-empty storage")
+                        .open_storage_trie(hashed_address, storage_root)
+                }
+            };
 
         if all_unique && storage_accounts > 1 {
             let mut storage_work = Vec::with_capacity(storage_accounts);
             for update in updates {
                 let hashed_address = hash_address_fixed(&update.address);
                 if update.removed {
+                    wiped_storages.push(hashed_address);
                     state_trie.remove(hashed_address.as_bytes())?;
                     continue;
                 }
@@ -5670,6 +6605,7 @@ impl Store {
                     None => AccountState::default(),
                 };
                 if update.removed_storage {
+                    wiped_storages.push(hashed_address);
                     account_state.storage_root = EMPTY_TRIE_HASH;
                 }
                 if let Some(info) = &update.info {
@@ -5690,24 +6626,11 @@ impl Store {
                 }
             }
 
-            // Acquire layer cache BEFORE opening the storage read view (matching serial
-            // `open_storage_trie`) so a concurrent layer flush cannot pair an older DB
-            // view with a pruned cache.
-            let cache = self.gated_snapshot(state_root)?;
-            let read_view = self.backend.begin_read()?;
-            let last_written = self.last_written()?;
-
             let computed = storage_work
                 .into_par_iter()
                 .map(|(hashed_address, mut account_state, added_storage)| {
-                    let mut storage_trie = self.open_storage_trie_shared(
-                        hashed_address,
-                        state_root,
-                        account_state.storage_root,
-                        read_view.clone(),
-                        cache.clone(),
-                        last_written.clone(),
-                    )?;
+                    let mut storage_trie =
+                        open_storage_for_batch(hashed_address, account_state.storage_root)?;
                     for (storage_key, storage_value) in added_storage {
                         let hashed_key = hash_key_fixed(storage_key);
                         if storage_value.is_zero() {
@@ -5732,9 +6655,23 @@ impl Store {
                 )?;
             }
         } else {
+            // Retain live per-account working storage tries across repeated updates to the same
+            // address so subsequent updates build on in-batch writes/wipes instead of reopening
+            // uncommitted intermediate roots from the pre-batch DB. Preserve any explicit slot
+            // deletions (`pending_removal`) drained when a later same-batch wipe replaces a
+            // working trie.
+            let mut working_storage_tries: SeededHashMap<H256, Trie> = SeededHashMap::default();
+            let mut preserved_removals: SeededHashMap<H256, Vec<ethrex_trie::TrieNode>> =
+                SeededHashMap::default();
             for update in updates {
                 let hashed_address = hash_address_fixed(&update.address);
                 if update.removed {
+                    if let Some(mut prev) = working_storage_tries.remove(&hashed_address) {
+                        prev.drain_pending_removals(
+                            preserved_removals.entry(hashed_address).or_default(),
+                        );
+                    }
+                    wiped_storages.push(hashed_address);
                     // Remove account from trie
                     state_trie.remove(hashed_address.as_bytes())?;
                     continue;
@@ -5746,6 +6683,14 @@ impl Store {
                     None => AccountState::default(),
                 };
                 if update.removed_storage {
+                    if let Some(mut prev) =
+                        working_storage_tries.insert(hashed_address, Trie::new_temp())
+                    {
+                        prev.drain_pending_removals(
+                            preserved_removals.entry(hashed_address).or_default(),
+                        );
+                    }
+                    wiped_storages.push(hashed_address);
                     account_state.storage_root = EMPTY_TRIE_HASH;
                 }
                 if let Some(info) = &update.info {
@@ -5757,13 +6702,15 @@ impl Store {
                         code_updates.push((info.code_hash, code.clone()));
                     }
                 }
-                // Store the added storage in the account's storage trie and compute its new root
+                // Store the added storage in the account's live working storage trie
                 if !update.added_storage.is_empty() {
-                    let mut storage_trie = self.open_storage_trie(
-                        hashed_address,
-                        state_root,
-                        account_state.storage_root,
-                    )?;
+                    let storage_trie = match working_storage_tries.entry(hashed_address) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => e.insert(open_storage_for_batch(
+                            hashed_address,
+                            account_state.storage_root,
+                        )?),
+                    };
                     for (storage_key, storage_value) in &update.added_storage {
                         let hashed_key = hash_key_fixed(storage_key);
                         if storage_value.is_zero() {
@@ -5773,23 +6720,54 @@ impl Store {
                                 .insert(hashed_key.to_vec(), storage_value.encode_to_vec())?;
                         }
                     }
-                    let (storage_hash, storage_updates) =
-                        storage_trie.collect_changes_since_last_hash(&NativeCrypto);
-                    account_state.storage_root = storage_hash;
-                    ret_storage_updates.push((hashed_address, storage_updates));
                 }
                 state_trie.insert(
                     hashed_address.as_bytes().to_vec(),
                     account_state.encode_to_vec(),
                 )?;
             }
+            for (hashed_address, mut storage_trie) in working_storage_tries {
+                let (storage_hash, mut storage_updates) =
+                    storage_trie.collect_changes_since_last_hash(&NativeCrypto);
+                if let Some(prior_tombstones) = preserved_removals.remove(&hashed_address) {
+                    let emitted: SeededHashSet<Nibbles> = storage_updates
+                        .iter()
+                        .filter(|(nib, _)| nib.is_leaf())
+                        .map(|(nib, _)| nib.clone())
+                        .collect();
+                    storage_updates.extend(
+                        prior_tombstones
+                            .into_iter()
+                            .filter(|(nib, _)| !emitted.contains(nib)),
+                    );
+                }
+                ret_storage_updates.push((hashed_address, storage_updates));
+                let mut account_state = match state_trie.get(hashed_address.as_bytes())? {
+                    Some(encoded_state) => AccountState::decode(&encoded_state)?,
+                    None => continue,
+                };
+                if account_state.storage_root != storage_hash {
+                    account_state.storage_root = storage_hash;
+                    state_trie.insert(
+                        hashed_address.as_bytes().to_vec(),
+                        account_state.encode_to_vec(),
+                    )?;
+                }
+            }
+            for (hashed_address, prior_tombstones) in preserved_removals {
+                if !prior_tombstones.is_empty() {
+                    ret_storage_updates.push((hashed_address, prior_tombstones));
+                }
+            }
         }
+
         let (state_trie_hash, state_updates) = collect_state_trie_changes(state_trie);
 
         Ok(AccountUpdatesList {
             state_trie_hash,
             state_updates,
             storage_updates: ret_storage_updates,
+            wiped_storages,
             code_updates,
         })
     }
@@ -5798,11 +6776,27 @@ impl Store {
     ///  but also returns the used storage tries with witness recorded
     pub fn apply_account_updates_from_trie_with_witness(
         &self,
+        state_trie: Trie,
+        account_updates: &[AccountUpdate],
+        storage_tries: StorageTries,
+    ) -> Result<(StorageTries, AccountUpdatesList), StoreError> {
+        self.apply_account_updates_from_trie_with_witness_in_ctx(
+            state_trie,
+            account_updates,
+            storage_tries,
+            None,
+        )
+    }
+
+    pub fn apply_account_updates_from_trie_with_witness_in_ctx(
+        &self,
         mut state_trie: Trie,
         account_updates: &[AccountUpdate],
         mut storage_tries: StorageTries,
+        trie_ctx: Option<&TrieReadContext>,
     ) -> Result<(StorageTries, AccountUpdatesList), StoreError> {
-        let mut ret_storage_updates = Vec::new();
+        let mut ret_storage_updates: Vec<(H256, Vec<ethrex_trie::TrieNode>)> = Vec::new();
+        let mut wiped_storages = Vec::new();
 
         let mut code_updates = Vec::new();
 
@@ -5813,12 +6807,23 @@ impl Store {
         // left with one child loads that child. Both lists are built from seeded maps, so
         // only a sort keeps the two sides touching the same nodes.
         let mut ordered: Vec<&AccountUpdate> = account_updates.iter().collect();
-        ordered.sort_unstable_by_key(|update| update.address);
+        ordered.sort_by_key(|update| update.address);
 
         for update in ordered {
             let hashed_address = hash_address(&update.address);
+            let acct_hash = H256::from_slice(&hashed_address);
 
             if update.removed {
+                if let Some((_, existing_trie)) = storage_tries.get_mut(&update.address) {
+                    // Reset the working trie while preserving already-logged pre-state witness nodes.
+                    *existing_trie = Trie::new_temp();
+                }
+                for (addr, nodes) in &mut ret_storage_updates {
+                    if *addr == acct_hash {
+                        nodes.retain(|(nib, val)| nib.is_leaf() && val.is_empty());
+                    }
+                }
+                wiped_storages.push(acct_hash);
                 // Remove account from trie
                 state_trie.remove(&hashed_address)?;
 
@@ -5833,6 +6838,17 @@ impl Store {
             };
 
             if update.removed_storage {
+                if let Some((_, existing_trie)) = storage_tries.get_mut(&update.address) {
+                    // Reset the working trie so post-wipe writes start from an empty trie while
+                    // keeping pre-wipe witness nodes logged in the existing `TrieWitness`.
+                    *existing_trie = Trie::new_temp();
+                }
+                for (addr, nodes) in &mut ret_storage_updates {
+                    if *addr == acct_hash {
+                        nodes.retain(|(nib, val)| nib.is_leaf() && val.is_empty());
+                    }
+                }
+                wiped_storages.push(acct_hash);
                 account_state.storage_root = EMPTY_TRIE_HASH;
             }
 
@@ -5854,11 +6870,16 @@ impl Store {
                 let (_witness, storage_trie) = match storage_tries.entry(update.address) {
                     Entry::Occupied(value) => value.into_mut(),
                     Entry::Vacant(vacant) => {
-                        let trie = self.open_storage_trie(
-                            H256::from_slice(&hashed_address),
-                            state_root,
-                            account_state.storage_root,
-                        )?;
+                        let trie = match trie_ctx {
+                            Some(ctx) => {
+                                ctx.open_storage_trie(acct_hash, account_state.storage_root)?
+                            }
+                            None => self.open_storage_trie(
+                                acct_hash,
+                                state_root,
+                                account_state.storage_root,
+                            )?,
+                        };
                         vacant.insert(TrieLogger::open_trie(trie))
                     }
                 };
@@ -5878,7 +6899,7 @@ impl Store {
 
                 account_state.storage_root = storage_hash;
 
-                ret_storage_updates.push((H256::from_slice(&hashed_address), storage_updates));
+                ret_storage_updates.push((acct_hash, storage_updates));
             }
 
             state_trie.insert(hashed_address, account_state.encode_to_vec())?;
@@ -5890,6 +6911,7 @@ impl Store {
             state_trie_hash,
             state_updates,
             storage_updates: ret_storage_updates,
+            wiped_storages,
             code_updates,
         };
 
@@ -6256,22 +7278,35 @@ impl Store {
         address: Address,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        // Pre-acquire shared resources once for both trie opens
+        // Bind a snapshot-consistent read context under `fkv_table_gen` so flat-KV reads can
+        // never observe a concurrent flat-table clear; fall back to trie-only when unreachable.
+        if let Ok(ctx) = self.open_trie_read_context(state_root) {
+            return self.storage_at_with(
+                state_root,
+                address,
+                storage_key,
+                ctx.read_view,
+                ctx.cache,
+                ctx.last_written,
+                ctx.storage_flat_trusted,
+            );
+        }
         let read_view = self.backend.begin_read()?;
         let cache = self.gated_snapshot(state_root)?;
-        let last_written = self.last_written()?;
         self.storage_at_with(
             state_root,
             address,
             storage_key,
             read_view,
             cache,
-            last_written,
+            Vec::new(),
+            false,
         )
     }
 
     /// [`Self::get_storage_at_root`] over resources the caller already holds,
     /// such as a [`StateView`]'s.
+    #[allow(clippy::too_many_arguments)]
     fn storage_at_with(
         &self,
         state_root: H256,
@@ -6280,15 +7315,13 @@ impl Store {
         read_view: Arc<dyn StorageReadView>,
         cache: Arc<TrieLayerCache>,
         last_written: Vec<u8>,
+        storage_flat_trusted: bool,
     ) -> Result<Option<U256>, StoreError> {
         let account_hash = hash_address_fixed(&address);
-        // While a deep-reorg overlay serves this root, flat-KV reads must
-        // go through the trie: journal entries written while the FKV generator was
-        // running lack pre-images for keys past the generator frontier, so disk
-        // flat-KV may hold the generator's stale values. `TrieWrapper` already
-        // forces the trie-node read path in this window; mirror the gate here so
-        // the EMPTY_TRIE_HASH shortcut doesn't bypass it.
-        let use_fkv = Self::flatkeyvalue_computed_with_last_written(account_hash, &last_written)
+        // While a deep-reorg overlay serves this root or `STORAGE_FLATKEYVALUE` is not proven
+        // wipe-clean (`!storage_flat_trusted`), storage flat-KV reads must go through the trie.
+        let use_fkv = storage_flat_trusted
+            && Self::flatkeyvalue_computed_with_last_written(account_hash, &last_written)
             && !cache.overlay_serves(state_root);
 
         let storage_root = if use_fkv {
@@ -6307,13 +7340,18 @@ impl Store {
             let account = AccountState::decode(&encoded_account)?;
             account.storage_root
         };
+        let storage_last_written = if storage_flat_trusted {
+            last_written
+        } else {
+            Vec::new()
+        };
         let storage_trie = self.open_storage_trie_shared(
             account_hash,
             state_root,
             storage_root,
             read_view,
             cache,
-            last_written,
+            storage_last_written,
         )?;
 
         let hashed_key = hash_key_fixed(&storage_key);
@@ -6339,84 +7377,66 @@ impl Store {
         if state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
             return Ok(None);
         }
-        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
-        // and no deep-reorg overlay serves `state_root`.
-        if self.fkv_complete.load(Ordering::Acquire) {
-            let cache = self.gated_snapshot(state_root)?;
-            if !cache.overlay_serves(state_root) {
-                let hashed_key = hash_key_fixed(&storage_key);
-                let mut key = [0u8; 131];
-                for (i, &b) in account_hash.as_bytes().iter().enumerate() {
-                    key[i * 2] = b >> 4;
-                    key[i * 2 + 1] = b & 0x0f;
-                }
-                key[64] = 16;
-                key[65] = 17;
-                for (i, &b) in hashed_key.iter().enumerate() {
-                    key[66 + i * 2] = b >> 4;
-                    key[66 + i * 2 + 1] = b & 0x0f;
-                }
-                key[130] = 16;
-                if let Some(decoded) = cache.get_with(state_root, &key, |bytes| {
-                    if bytes.is_empty() {
-                        Ok(None)
-                    } else {
-                        U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
-                    }
-                }) {
-                    return decoded;
-                }
-                let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
-                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                    .then(std::time::Instant::now);
-                let mut io_elapsed = None;
-                let _ = self
-                    .backend
-                    .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
-                        if let Some(start) = io_start {
-                            io_elapsed = Some(start.elapsed());
+        // Bind a snapshot-consistent read context under `trie_commits` and `fkv_table_gen` so
+        // neither flat-KV nor storage-trie reads can observe a concurrent disk commit or
+        // flat-table clear; propagate binding errors rather than falling back to an unbound trie
+        // read against a newer disk state.
+        let ctx = self.open_trie_read_context(state_root)?;
+        if ctx.storage_flat_trusted && !ctx.cache.overlay_serves(state_root) {
+            let hashed_key = hash_key_fixed(&storage_key);
+            let mut key = [0u8; 131];
+            for (i, &b) in account_hash.as_bytes().iter().enumerate() {
+                key[i * 2] = b >> 4;
+                key[i * 2 + 1] = b & 0x0f;
+            }
+            key[64] = 16;
+            key[65] = 17;
+            for (i, &b) in hashed_key.iter().enumerate() {
+                key[66 + i * 2] = b >> 4;
+                key[66 + i * 2 + 1] = b & 0x0f;
+            }
+            key[130] = 16;
+            if let Some(decoded) =
+                ctx.cache
+                    .get_storage_slot_with(state_root, account_hash, &key, |bytes| {
+                        if bytes.is_empty() {
+                            Ok(None)
+                        } else {
+                            U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
                         }
-                        if !bytes.is_empty() {
-                            decoded = U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
-                        }
-                    })?;
-                if let Some(start) = io_start {
-                    ethrex_common::utils::backend_read_metrics::record_duration(
-                        io_elapsed.unwrap_or_else(|| start.elapsed()),
-                    );
-                }
+                    })
+            {
                 return decoded;
             }
+            let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
+            let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                .then(std::time::Instant::now);
+            let mut io_elapsed = None;
+            let _ = ctx
+                .read_view
+                .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
+                    if let Some(start) = io_start {
+                        io_elapsed = Some(start.elapsed());
+                    }
+                    if !bytes.is_empty() {
+                        decoded = U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
+                    }
+                })?;
+            if let Some(start) = io_start {
+                ethrex_common::utils::backend_read_metrics::record_duration(
+                    io_elapsed.unwrap_or_else(|| start.elapsed()),
+                );
+            }
+            return decoded;
         }
-
-        let cache = self.gated_snapshot(state_root)?;
-        let last_written = self.last_written()?;
-        // When FKV is active the real storage root is in the flatkeyvalue store,
-        // not in the account's RLP-encoded storage_root field. Use EMPTY_TRIE_HASH
-        // so open_storage_trie_shared falls through to the FKV path. While a
-        // deep-reorg overlay serves this root, keep the real root instead:
-        // disk flat-KV may hold stale generator values, so reads must go through
-        // the trie (see `TrieWrapper::flatkeyvalue_computed`).
-        let use_fkv = Self::flatkeyvalue_computed_with_last_written(account_hash, &last_written)
-            && !cache.overlay_serves(state_root);
-        if !use_fkv && storage_root == EMPTY_TRIE_HASH {
-            return Ok(None);
-        }
-        let read_view = self.backend.begin_read()?;
-        let storage_root = if use_fkv {
-            EMPTY_TRIE_HASH
-        } else {
-            storage_root
-        };
         let storage_trie = self.open_storage_trie_shared(
             account_hash,
             state_root,
             storage_root,
-            read_view,
-            cache,
-            last_written,
+            ctx.read_view,
+            ctx.cache,
+            Vec::new(),
         )?;
-
         let hashed_key = hash_key_fixed(&storage_key);
         storage_trie
             .get(&hashed_key)?
@@ -6554,7 +7574,7 @@ impl Store {
         // write fails — otherwise the cache would point at a block the DB does
         // not consider canonical.
         let previous_head = self.latest_block_header.get();
-        self.latest_block_header.update(new_head);
+        self.latest_block_header.update(new_head.clone());
         let epoch = match self
             .forkchoice_update_inner_with(
                 new_canonical_blocks,
@@ -6572,6 +7592,9 @@ impl Store {
                 return Err(err);
             }
         };
+        // Only publish the versioned canonical snapshot AFTER the DB write succeeded so
+        // subscribers (`canonical_head_snapshot`) can never observe a provisional head.
+        self.latest_block_header.commit_canonical(new_head);
         self.canonical
             .set_committed_head(head_number, head_hash, epoch);
         self.notify_sync_status_changed();
@@ -6745,9 +7768,11 @@ impl Store {
         state_root: H256,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
-        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete
-        // and no deep-reorg overlay serves `state_root`.
-        if self.fkv_complete.load(Ordering::Acquire) {
+        // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete,
+        // no table clear/invalidation overlaps (`fkv_table_gen` seqlock), and no deep-reorg
+        // overlay serves `state_root`.
+        let fkv_gen_before = self.fkv_table_gen.load(Ordering::SeqCst);
+        if fkv_gen_before.is_multiple_of(2) && self.flat_key_values_complete() {
             let cache = self.gated_snapshot(state_root)?;
             if !cache.overlay_serves(state_root) {
                 let hashed_address = hash_address_fixed(&address);
@@ -6789,11 +7814,27 @@ impl Store {
                         io_elapsed.unwrap_or_else(|| start.elapsed()),
                     );
                 }
-                return decoded;
+                // Revalidate `fkv_table_gen` and `flat_key_values_complete` after the live read
+                // so a table clear/invalidation can never turn an existing account into None.
+                if self.fkv_table_gen.load(Ordering::SeqCst) == fkv_gen_before
+                    && self.flat_key_values_complete()
+                {
+                    return decoded;
+                }
             }
         }
 
-        let state_trie = self.open_state_trie(state_root)?;
+        // Fallback walks the authoritative state trie with flat-KV leaf shortcuts disabled.
+        let trie_db = TrieWrapper::new(
+            state_root,
+            self.gated_snapshot(state_root)?,
+            Box::new(BackendTrieDB::new_for_accounts(
+                self.backend.clone(),
+                Vec::new(),
+            )?),
+            None,
+        );
+        let state_trie = Trie::open(Box::new(trie_db), state_root);
         self.get_account_state_from_trie(&state_trie, address)
     }
 
@@ -6862,15 +7903,20 @@ impl Store {
 
         let FlatReadView {
             last_written,
+            fkv_complete: _,
+            storage_flat_trusted: _,
             trie_cache,
             disk: read_view,
+            ..
         } = self.bind_flat_reads(state_root)?;
+        let flat_bound = !trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH);
+        let last_written = if flat_bound { last_written } else { Vec::new() };
 
         self.get_account_states_batch_with_view(
             state_root,
             addresses,
             measure_io,
-            true,
+            flat_bound,
             &last_written,
             &trie_cache,
             &read_view,
@@ -6929,19 +7975,23 @@ impl Store {
         // reorged away (journal entries written during generation lack
         // past-frontier flat-KV pre-images). The per-address trie fallback goes
         // through `TrieWrapper`, which routes reads through the overlay.
-        let overlay_active = trie_cache.overlay_serves(state_root);
+        let pinned_root = trie_cache.pin_root(state_root);
+        let overlay_active = pinned_root.overlay_serves();
         let fkv_cursor: &[u8] = last_written;
         for (i, path) in leaf_paths.iter().enumerate() {
-            if let Some(decoded) = trie_cache.get_with(state_root, path.as_slice(), |value| {
-                if value.is_empty() {
-                    Ok(None)
-                } else {
-                    AccountState::decode(value).map(Some)
-                }
-            }) {
+            if flat_bound
+                && let Some(decoded) = pinned_root.get_with(path.as_slice(), |value| {
+                    if value.is_empty() {
+                        Ok(None)
+                    } else {
+                        AccountState::decode(value).map(Some)
+                    }
+                })
+            {
                 results[i] = decoded?;
                 continue;
             }
+            // Account flat-KV is unaffected by storage wipes; only `fkv_cursor` and overlay gate it.
             if flat_bound && !overlay_active && fkv_cursor >= path.as_slice() {
                 fkv_indices.push(i);
             } else {
@@ -7156,15 +8206,21 @@ impl Store {
 
         let FlatReadView {
             last_written,
+            fkv_complete: _,
+            storage_flat_trusted,
             trie_cache,
             disk: read_view,
+            ..
         } = self.bind_flat_reads(state_root)?;
+        let flat_bound = !trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH);
+        let last_written = if flat_bound { last_written } else { Vec::new() };
 
         self.get_storage_values_batch_with_view(
             state_root,
             slots,
             measure_io,
-            true,
+            flat_bound,
+            storage_flat_trusted,
             &last_written,
             &trie_cache,
             &read_view,
@@ -7178,6 +8234,7 @@ impl Store {
         slots: &[(H256, H256, H256)],
         measure_io: bool,
         flat_bound: bool,
+        storage_flat_trusted: bool,
         last_written: &[u8],
         trie_cache: &Arc<TrieLayerCache>,
         read_view: &Arc<dyn StorageReadView>,
@@ -7224,7 +8281,8 @@ impl Store {
         // pre-images). The per-slot trie fallback reads through `TrieWrapper`, which
         // routes through the overlay. Mirrors the gate in
         // `get_storage_at_root` and `get_account_states_batch_by_root`.
-        let overlay_active = trie_cache.overlay_serves(state_root);
+        let pinned_root = trie_cache.pin_root(state_root);
+        let overlay_active = pinned_root.overlay_serves();
         let fkv_cursor: &[u8] = last_written;
         for (i, path) in leaf_paths.iter().enumerate() {
             // A storage trie with the empty root holds no slot, whatever the flat tables still
@@ -7236,17 +8294,27 @@ impl Store {
             // key at this state root, overriding both FKV and trie. Mirror the
             // cache-first semantics of `TrieWrapper::get` / the account batch:
             // an empty cached value means the slot was deleted -> None.
-            if let Some(decoded) = trie_cache.get_with(state_root, path.as_slice(), |value| {
-                if value.is_empty() {
-                    Ok(None)
-                } else {
-                    U256::decode(value).map(Some).map_err(StoreError::RLPDecode)
-                }
-            }) {
+            // Gate on `flat_bound` so roots whose layer chain passes through a
+            // retained `EMPTY_TRIE_HASH` layer walk the committed `storage_root`
+            // instead of crossing `EMPTY_TRIE_HASH` into older cached layers.
+            if flat_bound
+                && let Some(decoded) =
+                    pinned_root.get_storage_slot_with(slots[i].0, path.as_slice(), |value| {
+                        if value.is_empty() {
+                            Ok(None)
+                        } else {
+                            U256::decode(value).map(Some).map_err(StoreError::RLPDecode)
+                        }
+                    })
+            {
                 results[i] = decoded?;
                 continue;
             }
-            if flat_bound && !overlay_active && fkv_cursor >= path.as_slice() {
+            if flat_bound
+                && storage_flat_trusted
+                && !overlay_active
+                && fkv_cursor >= path.as_slice()
+            {
                 fkv_indices.push(i);
             } else {
                 trie_indices.push(i);
@@ -7299,13 +8367,18 @@ impl Store {
             // no `io_uring` ring behind on these short-lived threads.
             // Score each individual backend read inside its worker so cache-only trie
             // walks record 0 and parallel workers never dilute cold reads.
+            let storage_last_written: &[u8] = if storage_flat_trusted {
+                last_written
+            } else {
+                &[]
+            };
             let trie_counts = if trie_indices.len() <= 1 {
                 let scope =
                     measure_io.then(ethrex_common::utils::backend_read_metrics::Scope::enter);
                 let i = trie_indices[0];
                 let (account_hash, storage_root, slot) = slots[i];
                 results[i] = self.storage_from_trie_in_view(
-                    (read_view, trie_cache, last_written),
+                    (read_view, trie_cache, storage_last_written),
                     flat_bound,
                     state_root,
                     account_hash,
@@ -7319,7 +8392,7 @@ impl Store {
             } else {
                 let workers = trie_indices.len().min(8);
                 let chunk = trie_indices.len().div_ceil(workers);
-                let view = (read_view, trie_cache, last_written);
+                let view = (read_view, trie_cache, storage_last_written);
                 let (entries, worker_counts) = std::thread::scope(|scope| {
                     let handles: Vec<_> = trie_indices
                         .chunks(chunk)
@@ -7506,10 +8579,7 @@ impl Store {
     ) -> Result<TrieWarmOutcome, StoreError> {
         let expiry = SpeculativeExpiry::from_parts(cancel, deadline);
         if expiry.is_expired() {
-            return Ok(TrieWarmOutcome {
-                hits: 0,
-                completed: false,
-            });
+            return Ok(TrieWarmOutcome::default());
         }
         // Probe band ceiling: 8 nibbles covers tries up to ~16^8 entries near-fully; any deeper
         // node is simply cold-read by the walk, so under-covering only loses a little warming,
@@ -7533,9 +8603,11 @@ impl Store {
         const MAX_EXPAND_ACCOUNTS: usize = 1_024;
 
         let mut total_hits = 0usize;
+        let mut total_attempted = 0usize;
         let mut all_completed = true;
 
         // STORAGE_TRIE_NODES: prefixes of apply_prefix(hashed_addr, hashed_slot).
+        let mut any_in_flight = false;
         let storage_range = intersect(storage_depths);
         if let Some((storage_min, storage_max)) = storage_range {
             let storage_span = storage_max - storage_min + 1;
@@ -7543,6 +8615,8 @@ impl Store {
                 if expiry.is_expired() {
                     return Ok(TrieWarmOutcome {
                         hits: total_hits,
+                        attempted: total_attempted,
+                        in_flight: any_in_flight,
                         completed: false,
                     });
                 }
@@ -7553,6 +8627,8 @@ impl Store {
                     if i.is_multiple_of(32) && expiry.is_expired() {
                         return Ok(TrieWarmOutcome {
                             hits: total_hits,
+                            attempted: total_attempted,
+                            in_flight: any_in_flight,
                             completed: false,
                         });
                     }
@@ -7581,10 +8657,14 @@ impl Store {
                     &expiry,
                 )?;
                 total_hits += out.hits;
+                total_attempted += out.attempted;
+                any_in_flight |= out.in_flight;
                 all_completed &= out.completed;
                 if expiry.is_expired() {
                     return Ok(TrieWarmOutcome {
                         hits: total_hits,
+                        attempted: total_attempted,
+                        in_flight: any_in_flight,
                         completed: false,
                     });
                 }
@@ -7599,6 +8679,8 @@ impl Store {
                 if expiry.is_expired() {
                     return Ok(TrieWarmOutcome {
                         hits: total_hits,
+                        attempted: total_attempted,
+                        in_flight: any_in_flight,
                         completed: false,
                     });
                 }
@@ -7608,6 +8690,8 @@ impl Store {
                     if i.is_multiple_of(32) && expiry.is_expired() {
                         return Ok(TrieWarmOutcome {
                             hits: total_hits,
+                            attempted: total_attempted,
+                            in_flight: any_in_flight,
                             completed: false,
                         });
                     }
@@ -7626,10 +8710,14 @@ impl Store {
                     &expiry,
                 )?;
                 total_hits += out.hits;
+                total_attempted += out.attempted;
+                any_in_flight |= out.in_flight;
                 all_completed &= out.completed;
                 if expiry.is_expired() {
                     return Ok(TrieWarmOutcome {
                         hits: total_hits,
+                        attempted: total_attempted,
+                        in_flight: any_in_flight,
                         completed: false,
                     });
                 }
@@ -7638,6 +8726,8 @@ impl Store {
 
         Ok(TrieWarmOutcome {
             hits: total_hits,
+            attempted: total_attempted,
+            in_flight: any_in_flight,
             completed: all_completed && !expiry.is_expired(),
         })
     }
@@ -7664,42 +8754,49 @@ impl Store {
     fn warm_trie_node_keys_with_expiry(
         &self,
         table: &'static str,
-        mut keys: Vec<Vec<u8>>,
+        keys: Vec<Vec<u8>>,
         expiry: &SpeculativeExpiry,
     ) -> Result<TrieWarmOutcome, StoreError> {
         if expiry.is_expired() {
-            return Ok(TrieWarmOutcome {
-                hits: 0,
-                completed: false,
-            });
+            return Ok(TrieWarmOutcome::default());
         }
         if keys.is_empty() {
             return Ok(TrieWarmOutcome {
                 hits: 0,
+                attempted: 0,
+                in_flight: false,
+                completed: true,
+            });
+        }
+        let Some(read_view_res) = catch_shard_unwind(|| self.backend.begin_read()) else {
+            return Ok(TrieWarmOutcome::default());
+        };
+        let read_view = read_view_res?;
+        self.warm_trie_node_keys_with_read_view_and_expiry(read_view, table, keys, expiry)
+    }
+
+    fn warm_trie_node_keys_with_read_view_and_expiry(
+        &self,
+        read_view: Arc<dyn StorageReadView>,
+        table: &'static str,
+        mut keys: Vec<Vec<u8>>,
+        expiry: &SpeculativeExpiry,
+    ) -> Result<TrieWarmOutcome, StoreError> {
+        if expiry.is_expired() {
+            return Ok(TrieWarmOutcome::default());
+        }
+        if keys.is_empty() {
+            return Ok(TrieWarmOutcome {
+                hits: 0,
+                attempted: 0,
+                in_flight: false,
                 completed: true,
             });
         }
         keys.sort_unstable();
         keys.dedup();
         if expiry.is_expired() {
-            return Ok(TrieWarmOutcome {
-                hits: 0,
-                completed: false,
-            });
-        }
-
-        let Some(read_view_res) = catch_shard_unwind(|| self.backend.begin_read()) else {
-            return Ok(TrieWarmOutcome {
-                hits: 0,
-                completed: false,
-            });
-        };
-        let read_view = read_view_res?;
-        if expiry.is_expired() {
-            return Ok(TrieWarmOutcome {
-                hits: 0,
-                completed: false,
-            });
+            return Ok(TrieWarmOutcome::default());
         }
         #[cfg(test)]
         let unavailable = TRIE_WARM_POOL_UNAVAILABLE.get() || SHARD_READ_THREADS_UNAVAILABLE.get();
@@ -7707,26 +8804,23 @@ impl Store {
         let unavailable = false;
         let queue = (!unavailable).then(shard_queue).flatten();
         let Some(queue) = queue else {
-            // Skip synchronous point-read fallback when a cancellation flag or deadline is
-            // attached so a stalled backend read cannot hold the caller past its deadline.
             if expiry.has_expiry() {
-                return Ok(TrieWarmOutcome {
-                    hits: 0,
-                    completed: false,
-                });
+                return Ok(TrieWarmOutcome::default());
             }
-            // Point reads create no `io_uring` ring on whatever thread runs this; contain panics
-            // identically to shard workers so a failing fallback returns an incomplete chunk.
             let rv = read_view.as_ref();
             let mut hits = 0usize;
+            let mut attempted = 0usize;
             let mut all_ok = true;
             for key in &keys {
                 if expiry.is_expired() {
                     return Ok(TrieWarmOutcome {
                         hits,
+                        attempted,
+                        in_flight: false,
                         completed: false,
                     });
                 }
+                attempted += 1;
                 match catch_shard_unwind(|| rv.get(table, key)) {
                     Some(Ok(Some(_))) => hits += 1,
                     Some(Ok(None)) => {}
@@ -7735,18 +8829,27 @@ impl Store {
             }
             return Ok(TrieWarmOutcome {
                 hits,
+                attempted,
+                in_flight: false,
                 completed: all_ok && !expiry.is_expired(),
             });
         };
 
         let started_threads = queue.started_threads().max(1);
         let max_in_flight = speculative_worker_limit(started_threads).max(1);
-        // Fixed-size 256-key sorted shards so large seeded or BAL flushes never issue oversized
-        // `MultiGet`s that pin speculative workers past cancellation/deadline boundaries;
-        // `max_in_flight` bounds concurrent worker occupancy.
         let total_keys = keys.len();
         let num_shards = total_keys.div_ceil(KEYS_PER_SHARD);
         let keys_arc = Arc::new(keys);
+        let shard_started: Arc<Vec<std::sync::atomic::AtomicBool>> = Arc::new(
+            (0..num_shards)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
+        );
+        let shard_attempted: Arc<Vec<std::sync::atomic::AtomicUsize>> = Arc::new(
+            (0..num_shards)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
+        );
         let outputs =
             run_shards_in_lane_with_expiry(num_shards, max_in_flight, false, true, expiry, |i| {
                 let start = i * KEYS_PER_SHARD;
@@ -7754,31 +8857,53 @@ impl Store {
                 let keys_ref = Arc::clone(&keys_arc);
                 let rv = Arc::clone(&read_view);
                 let shard_expiry = expiry.clone();
-                Box::new(move || -> Option<(usize, bool)> {
+                let started_flags = Arc::clone(&shard_started);
+                let attempted_counters = Arc::clone(&shard_attempted);
+                Box::new(move || -> Option<(usize, usize, bool)> {
                     if shard_expiry.is_expired() {
                         return None;
                     }
+                    started_flags[i].store(true, Ordering::Release);
                     let refs: Vec<&[u8]> = keys_ref[start..end].iter().map(Vec::as_slice).collect();
-                    // Warm-only: keep cache population without copying pinned slices, poll expiry
-                    // between point reads, and report error status so callers distinguish absent
-                    // nodes from failed or aborted reads.
-                    Some(rv.warm_multi_get_until(table, &refs, &|| shard_expiry.is_expired()))
+                    let (shard_hits, shard_att, ok) = rv.warm_multi_get_until(
+                        table,
+                        &refs,
+                        &|| shard_expiry.is_expired(),
+                        Some(&attempted_counters[i]),
+                    );
+                    Some((shard_hits, shard_att, ok))
                 })
             });
         let mut hits = 0usize;
+        let mut attempted = 0usize;
+        let mut in_flight = false;
         let mut all_completed = outputs.len() == num_shards;
-        for out in outputs {
+        for (i, out) in outputs.into_iter().enumerate() {
             match out {
-                Some(Some((shard_hits, true))) => hits += shard_hits,
-                Some(Some((shard_hits, false))) => {
+                Some(Some((shard_hits, shard_att, true))) => {
                     hits += shard_hits;
+                    attempted += shard_att;
+                }
+                Some(Some((shard_hits, shard_att, false))) => {
+                    hits += shard_hits;
+                    attempted += shard_att;
                     all_completed = false;
                 }
-                _ => all_completed = false,
+                _ => {
+                    all_completed = false;
+                    // Exact reads actually issued to the backend by this shard so far (never
+                    // conflating unissued suffix keys in point-read fallback with reservations).
+                    attempted += shard_attempted[i].load(Ordering::Acquire);
+                    if shard_started[i].load(Ordering::Acquire) {
+                        in_flight = true;
+                    }
+                }
             }
         }
         Ok(TrieWarmOutcome {
             hits,
+            attempted,
+            in_flight,
             completed: all_completed && !expiry.is_expired(),
         })
     }
@@ -8003,8 +9128,20 @@ impl Store {
     /// taking it at trie-open time guarantees the snapshot contains the layer, so
     /// a just-added block's state is never read as stale. Roots that are not
     /// pending (already installed, historical/committed, genesis) never block.
+    fn wait_for_pending_trie_root(&self, state_root: H256) -> Result<(), StoreError> {
+        // Defer checking `is_telemetry_enabled()` until a reader has confirmed it must wait
+        // so the zero-pending fast path adds zero extra atomic loads.
+        if let Some(waited) = self
+            .pending_trie_roots
+            .wait_until_ready(state_root, || self.persist_stats.is_telemetry_enabled())?
+        {
+            self.persist_stats.record_trie_root_wait(waited);
+        }
+        Ok(())
+    }
+
     fn gated_snapshot(&self, state_root: H256) -> Result<Arc<TrieLayerCache>, StoreError> {
-        self.pending_trie_roots.wait_until_ready(state_root)?;
+        self.wait_for_pending_trie_root(state_root)?;
         Ok(self
             .trie_cache
             .read()
@@ -8016,12 +9153,15 @@ impl Store {
     /// Doesn't check if the state root is valid
     /// Used for internal store operations
     pub fn open_state_trie(&self, state_root: H256) -> Result<Trie, StoreError> {
+        if let Ok(ctx) = self.open_trie_read_context(state_root) {
+            return ctx.open_state_trie();
+        }
         let trie_db = TrieWrapper::new(
             state_root,
             self.gated_snapshot(state_root)?,
             Box::new(BackendTrieDB::new_for_accounts(
                 self.backend.clone(),
-                self.last_written()?,
+                Vec::new(),
             )?),
             None,
         );
@@ -8035,7 +9175,7 @@ impl Store {
         Ok(Trie::open(
             Box::new(BackendTrieDB::new_for_accounts(
                 self.backend.clone(),
-                self.last_written()?,
+                Vec::new(),
             )?),
             state_root,
         ))
@@ -8045,12 +9185,15 @@ impl Store {
     /// Doesn't check if the state root is valid
     /// Used for internal store operations
     pub fn open_locked_state_trie(&self, state_root: H256) -> Result<Trie, StoreError> {
+        if let Ok(ctx) = self.open_trie_read_context(state_root) {
+            return ctx.open_state_trie();
+        }
         let trie_db = TrieWrapper::new(
             state_root,
             self.gated_snapshot(state_root)?,
             Box::new(state_trie_locked_backend(
                 self.backend.as_ref(),
-                self.last_written()?,
+                Vec::new(),
             )?),
             None,
         );
@@ -8058,19 +9201,25 @@ impl Store {
     }
 
     /// Obtain a storage trie from the given address and storage_root.
-    /// Doesn't check if the account is stored
+    /// Doesn't check if the account is stored. Uses a snapshot-bound [`TrieReadContext`] when
+    /// `state_root` is reachable (binding flat-KV trust cleanly to the snapshot under
+    /// `fkv_table_gen`), or falls back to trie-only (`Vec::new()` frontier) so a live unpinned
+    /// handle can NEVER read a flat table across a clear/invalidation.
     pub fn open_storage_trie(
         &self,
         account_hash: H256,
         state_root: H256,
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
+        if let Ok(ctx) = self.open_trie_read_context(state_root) {
+            return ctx.open_storage_trie(account_hash, storage_root);
+        }
         let trie_db = TrieWrapper::new(
             state_root,
             self.gated_snapshot(state_root)?,
             Box::new(BackendTrieDB::new_for_storages(
                 self.backend.clone(),
-                self.last_written()?,
+                Vec::new(),
             )?),
             Some(account_hash),
         );
@@ -8084,36 +9233,15 @@ impl Store {
         self.trie_commits.generation()
     }
 
-    /// Acquire shared read resources for opening multiple state and storage tries at
-    /// `state_root` (e.g. a merkleization worker opening one state trie and many storage tries).
-    ///
-    /// Pairs a pinned backend snapshot, the layer cache, and the flat-KV frontier consistently
-    /// against `state_root` (retrying across overlapping commits):
-    /// - When `state_root` reaches the pinned disk root (or is served by a deep-reorg overlay),
-    ///   disk and flat-KV reads are enabled against that pinned snapshot.
-    /// - When `state_root` is `EMPTY_TRIE_HASH` or an in-memory layer chain terminating at
-    ///   `EMPTY_TRIE_HASH` (even when disk holds a different non-empty root), reads are served
-    ///   exclusively from the in-memory layers with an empty disk view and empty flat-KV frontier
-    ///   so unrelated disk nodes or flat-KV rows can never leak into the branch.
-    pub fn open_trie_read_context(&self, state_root: H256) -> Result<TrieReadContext, StoreError> {
-        if state_root == EMPTY_TRIE_HASH {
-            let cache = self.gated_snapshot(state_root)?;
-            let commit_generation = self.trie_commits.generation();
-            return Ok(TrieReadContext {
-                store: self.clone(),
-                state_root,
-                read_view: Arc::new(EmptyReadView),
-                cache,
-                last_written: Vec::new(),
-                commit_generation,
-                reaches_disk: false,
-            });
-        }
-        self.pending_trie_roots.wait_until_ready(state_root)?;
+    /// Commit-consistent snapshot binding for `EMPTY_TRIE_HASH`: preserves the pinned `disk`
+    /// snapshot when `disk_root == EMPTY_TRIE_HASH` (so pre-seeded storage tries on an
+    /// empty-account store remain readable), and isolates with [`EmptyReadView`] when disk holds
+    /// a non-empty state root.
+    fn bind_empty_state_snapshot(&self) -> Result<FlatReadView, StoreError> {
+        self.wait_for_pending_trie_root(EMPTY_TRIE_HASH)?;
         let mut attempts = 0u32;
         loop {
             let start = self.trie_commits.marker();
-            let last_written = self.last_written()?;
             let trie_cache = self
                 .trie_cache
                 .read()
@@ -8121,7 +9249,7 @@ impl Store {
                 .clone();
             let disk = self.backend.begin_snapshot_read()?;
             let consistent = start.binds_one_state(self.trie_commits.marker(), |committing| {
-                trie_cache.chain_passes_through(state_root, committing)
+                trie_cache.chain_passes_through(EMPTY_TRIE_HASH, committing)
             });
             #[cfg(test)]
             let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
@@ -8135,40 +9263,110 @@ impl Store {
                 continue;
             }
             let disk_root = disk_state_root(disk.as_ref())?;
-            let reaches_disk = trie_cache.chain_passes_through(state_root, disk_root)
-                || trie_cache.overlay().is_some_and(|overlay| {
-                    trie_cache.overlay_serves(state_root)
-                        && trie_cache.chain_passes_through(state_root, overlay.serves_root())
-                });
-            #[cfg(test)]
-            let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
-            if reaches_disk {
-                return Ok(TrieReadContext {
-                    store: self.clone(),
-                    state_root,
-                    read_view: disk,
-                    cache: trie_cache,
-                    last_written,
-                    commit_generation: start.generation,
-                    reaches_disk: true,
-                });
-            }
-            if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
-                return Ok(TrieReadContext {
-                    store: self.clone(),
-                    state_root,
-                    read_view: Arc::new(EmptyReadView),
-                    cache: trie_cache,
-                    last_written: Vec::new(),
-                    commit_generation: start.generation,
-                    reaches_disk: false,
-                });
-            }
-            return Err(StoreError::Custom(format!(
-                "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
-                 which its layers do not lead to"
-            )));
+            let read_view: Arc<dyn StorageReadView> = if disk_root == EMPTY_TRIE_HASH {
+                disk
+            } else {
+                Arc::new(EmptyReadView)
+            };
+            return Ok(FlatReadView {
+                last_written: Vec::new(),
+                fkv_complete: false,
+                storage_flat_trusted: false,
+                fkv_table_gen: 0,
+                trie_cache,
+                disk: read_view,
+                commit_generation: start.generation,
+                reaches_disk_root: false,
+            });
         }
+    }
+
+    /// Pre-acquire shared read resources (`TrieLayerCache`, `StorageReadView`, `last_written`)
+    /// for opening multiple state/storage tries against `state_root`.
+    ///
+    /// Uses the same commit-checked snapshot-binding invariant as [`Self::pin_state`] and
+    /// [`Self::has_state_root`]:
+    /// - For `EMPTY_TRIE_HASH`, disables flat-KV (`last_written = Vec::new()`,
+    ///   `live_reads_safe = false`) and isolates from non-empty disk state via `EmptyReadView`
+    ///   (preserving `disk` when `disk_root == EMPTY_TRIE_HASH` so pre-seeded storage tries on an
+    ///   empty-account store remain readable).
+    /// - Any non-empty root must reach `disk_root` or an active deep-reorg overlay pivot (and
+    ///   disables flat-KV when its chain passes through `EMPTY_TRIE_HASH` on an empty disk);
+    ///   unreachable / orphaned layers are rejected consistently with [`Self::has_state_root`] and
+    ///   [`Self::pin_state`].
+    pub fn open_trie_read_context(&self, state_root: H256) -> Result<TrieReadContext, StoreError> {
+        if state_root == EMPTY_TRIE_HASH {
+            let FlatReadView {
+                last_written,
+                trie_cache: cache,
+                disk: read_view,
+                commit_generation,
+                ..
+            } = self.bind_empty_state_snapshot()?;
+            let pinned_root = cache.pin_root(state_root);
+            return Ok(TrieReadContext {
+                store: self.clone(),
+                state_root,
+                read_view,
+                cache,
+                pinned_root,
+                last_written,
+                storage_flat_trusted: false,
+                commit_generation,
+                live_reads_safe: false,
+            });
+        }
+        let FlatReadView {
+            last_written,
+            fkv_complete: _,
+            storage_flat_trusted,
+            fkv_table_gen: _,
+            trie_cache,
+            disk,
+            commit_generation,
+            reaches_disk_root,
+        } = self.bind_flat_reads(state_root)?;
+        // For an uncached overlay pivot (`!reaches_disk_root && !trie_cache.contains(state_root)`),
+        // verify that the overlay actually reconstructs `state_root` (matching
+        // `has_state_root` and `pin_state`).
+        if !reaches_disk_root && !trie_cache.contains(state_root) {
+            let check_trie = self.open_state_trie_shared(
+                state_root,
+                disk.clone(),
+                trie_cache.clone(),
+                Vec::new(),
+            )?;
+            if !trie_holds_root(&check_trie, state_root)? {
+                return Err(StoreError::Custom(format!(
+                    "cannot read state {state_root:#x}: overlay does not reconstruct root"
+                )));
+            }
+        }
+        // Even when `disk_root == EMPTY_TRIE_HASH`, a descendant whose layer chain passes through
+        // `EMPTY_TRIE_HASH` must disable flat-KV and live-read cache reuse so stale flat-KV rows
+        // from a previously-emptied disk state never leak into recreated accounts.
+        let (last_written, storage_flat_trusted, live_reads_safe) =
+            if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+                (Vec::new(), false, false)
+            } else {
+                (
+                    last_written,
+                    storage_flat_trusted,
+                    reaches_disk_root && trie_cache.overlay().is_none(),
+                )
+            };
+        let pinned_root = trie_cache.pin_root(state_root);
+        Ok(TrieReadContext {
+            store: self.clone(),
+            state_root,
+            read_view: disk,
+            cache: trie_cache,
+            pinned_root,
+            last_written,
+            storage_flat_trusted,
+            commit_generation,
+            live_reads_safe,
+        })
     }
 
     /// Open a state trie using pre-acquired shared resources.
@@ -8181,9 +9379,19 @@ impl Store {
         cache: Arc<TrieLayerCache>,
         last_written: Vec<u8>,
     ) -> Result<Trie, StoreError> {
-        let trie_db = TrieWrapper::new(
-            state_root,
-            cache,
+        let pinned_root = cache.pin_root(state_root);
+        self.open_state_trie_pinned(state_root, read_view, pinned_root, last_written)
+    }
+
+    fn open_state_trie_pinned(
+        &self,
+        state_root: H256,
+        read_view: Arc<dyn StorageReadView>,
+        pinned_root: PinnedTrieRoot,
+        last_written: Vec<u8>,
+    ) -> Result<Trie, StoreError> {
+        let trie_db = TrieWrapper::new_pinned(
+            pinned_root,
             Box::new(BackendTrieDB::new_for_accounts_with_view(
                 self.backend.clone(),
                 read_view,
@@ -8204,9 +9412,26 @@ impl Store {
         cache: Arc<TrieLayerCache>,
         last_written: Vec<u8>,
     ) -> Result<Trie, StoreError> {
-        let trie_db = TrieWrapper::new(
-            state_root,
-            cache,
+        let pinned_root = cache.pin_root(state_root);
+        self.open_storage_trie_pinned(
+            account_hash,
+            storage_root,
+            read_view,
+            pinned_root,
+            last_written,
+        )
+    }
+
+    fn open_storage_trie_pinned(
+        &self,
+        account_hash: H256,
+        storage_root: H256,
+        read_view: Arc<dyn StorageReadView>,
+        pinned_root: PinnedTrieRoot,
+        last_written: Vec<u8>,
+    ) -> Result<Trie, StoreError> {
+        let trie_db = TrieWrapper::new_pinned(
+            pinned_root,
             Box::new(BackendTrieDB::new_for_storages_with_view(
                 self.backend.clone(),
                 read_view,
@@ -8228,7 +9453,7 @@ impl Store {
             Box::new(BackendTrieDB::new_for_account_storage(
                 self.backend.clone(),
                 account_hash,
-                self.last_written()?,
+                Vec::new(),
             )?),
             storage_root,
         ))
@@ -8242,12 +9467,15 @@ impl Store {
         state_root: H256,
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
+        if let Ok(ctx) = self.open_trie_read_context(state_root) {
+            return ctx.open_storage_trie(account_hash, storage_root);
+        }
         let trie_db = TrieWrapper::new(
             state_root,
             self.gated_snapshot(state_root)?,
             Box::new(state_trie_locked_backend(
                 self.backend.as_ref(),
-                self.last_written()?,
+                Vec::new(),
             )?),
             Some(account_hash),
         );
@@ -8255,28 +9483,34 @@ impl Store {
     }
 
     pub fn has_state_root(&self, state_root: H256) -> Result<bool, StoreError> {
-        // Empty state trie is always available
+        // Empty state trie is always readable in isolation.
         if state_root == EMPTY_TRIE_HASH {
             return Ok(true);
         }
-        // Fast path: wait for any in-flight layer install for `state_root`, then check the
-        // in-memory `TrieLayerCache` directly before opening a RocksDB read transaction and
-        // RLP-decoding + hashing the root node.
-        let cache = self.gated_snapshot(state_root)?;
-        if cache.contains(state_root) {
-            return Ok(true);
+        self.can_extend_state_root(state_root)
+    }
+
+    /// Returns `true` iff `state_root` is materialized AND reachable from the current disk root
+    /// or active deep-reorg overlay so a new child layer built on `state_root` can be stored,
+    /// extended, and committed to disk.
+    ///
+    /// Differs from [`Self::has_state_root`] only for `EMPTY_TRIE_HASH` on a store whose disk
+    /// holds a different non-empty root with no matching layer chain or reorg overlay: while the
+    /// empty state is always readable in isolation, executing a fork child against it without a
+    /// reorg overlay would install an unreachable layer that cannot be extended or flushed.
+    pub fn can_extend_state_root(&self, state_root: H256) -> Result<bool, StoreError> {
+        if let Some(bound) = self.try_bind_flat_reads(state_root)? {
+            if bound.trie_cache.contains(state_root) {
+                return Ok(true);
+            }
+            if state_root == EMPTY_TRIE_HASH && bound.reaches_disk_root {
+                return Ok(true);
+            }
+            let state_trie =
+                self.open_state_trie_shared(state_root, bound.disk, bound.trie_cache, Vec::new())?;
+            return trie_holds_root(&state_trie, state_root);
         }
-        let trie_db = TrieWrapper::new(
-            state_root,
-            cache,
-            Box::new(BackendTrieDB::new_for_accounts(
-                self.backend.clone(),
-                self.last_written()?,
-            )?),
-            None,
-        );
-        let trie = Trie::open(Box::new(trie_db), state_root);
-        trie_holds_root(&trie, state_root)
+        Ok(false)
     }
 
     /// Opens a [`StateView`] of `state_root`, or `None` when the node does not
@@ -8303,13 +9537,89 @@ impl Store {
     /// `latest_block_header`'s recent-state table (avoiding `HeadStateReads` lock overhead
     /// for block execution and prewarming, which keep their own caches).
     pub fn unshared_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
-        let Some(pinned) = self.pin_state(state_root)? else {
-            return Ok(None);
-        };
-        Ok(Some(StateView {
-            store: self.clone(),
-            pinned: Arc::new(pinned),
-        }))
+        match self.pin_state_inner(state_root, false, false, None)? {
+            PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
+                store: self.clone(),
+                pinned: Arc::from(pinned),
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Opens a caller-private pinned [`StateView`] whose backend reads use `fill_cache = false`
+    /// from the very first lookup (including disk-root binding and root existence verification),
+    /// preventing speculative warm-start setup from polluting RocksDB's shared block cache.
+    pub fn state_view_no_cache(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
+        match self.pin_state_inner(state_root, false, true, None)? {
+            PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
+                store: self.clone(),
+                pinned: Arc::from(pinned),
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Bounded, non-blocking, cancellable variant of [`Self::state_view_no_cache`] for
+    /// speculative warm-start. Distinguishes retryable states (`Pending`, `Contended`,
+    /// `Cancelled`) from genuine `Unavailable` so callers never park indefinitely on transient
+    /// persistence or lock contention.
+    pub fn try_state_view_no_cache(
+        &self,
+        state_root: H256,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<TryStateViewOutcome, StoreError> {
+        if should_stop() {
+            return Ok(TryStateViewOutcome::Cancelled);
+        }
+        match self.pin_state_inner(state_root, false, true, Some(should_stop))? {
+            PinStateOutcome::Ready(pinned) => Ok(TryStateViewOutcome::Ready(Box::new(StateView {
+                store: self.clone(),
+                pinned: Arc::from(pinned),
+            }))),
+            PinStateOutcome::Unavailable => Ok(TryStateViewOutcome::Unavailable),
+            PinStateOutcome::Pending => Ok(TryStateViewOutcome::Pending),
+            PinStateOutcome::Contended => Ok(TryStateViewOutcome::Contended),
+            PinStateOutcome::Cancelled => Ok(TryStateViewOutcome::Cancelled),
+        }
+    }
+
+    /// Reads a canonical block hash directly from storage using `fill_cache = false` so
+    /// speculative warm-start startup never pollutes RocksDB's block cache.
+    pub fn get_canonical_block_hash_no_cache(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<Option<BlockHash>, StoreError> {
+        let mut decoded: Option<Result<BlockHash, StoreError>> = None;
+        self.backend.get_pinned_no_cache_with(
+            CANONICAL_BLOCK_HASHES,
+            block_number.to_le_bytes().as_slice(),
+            &mut |bytes| {
+                decoded = Some(H256::decode(bytes).map_err(StoreError::from));
+            },
+        )?;
+        decoded.transpose()
+    }
+
+    /// Like [`Self::unshared_state_view`], but requires `state_root` to be extendable on the
+    /// current disk root or active deep-reorg overlay (matching [`Self::can_extend_state_root`]).
+    ///
+    /// For `EMPTY_TRIE_HASH` on a store whose disk holds an unrelated non-empty root with no
+    /// matching layer chain or reorg overlay, returns `Ok(None)` so block execution never builds
+    /// an unreachable child layer on top of an isolated `EmptyReadView`.
+    pub fn extendable_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
+        match self.pin_state_inner(state_root, true, false, None)? {
+            PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
+                store: self.clone(),
+                pinned: Arc::from(pinned),
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    fn pinned_storage_flat_reads_valid(&self, pinned: &PinnedState) -> bool {
+        !pinned.storage_flat_trusted
+            || (self.storage_flat_reads_enabled()
+                && self.fkv_table_gen.load(Ordering::Acquire) == pinned.fkv_table_gen)
     }
 
     fn open_state_view(
@@ -8318,7 +9628,9 @@ impl Store {
         or_unshared: bool,
     ) -> Result<Option<StateView>, StoreError> {
         let head = &self.latest_block_header;
-        if let Some(pinned) = head.pinned_state(state_root) {
+        if let Some(pinned) = head.pinned_state(state_root)
+            && self.pinned_storage_flat_reads_valid(&pinned)
+        {
             return Ok(Some(StateView {
                 store: self.clone(),
                 pinned,
@@ -8334,6 +9646,7 @@ impl Store {
         };
         if refresh.is_some()
             && let Some(pinned) = head.pinned_state(state_root)
+            && self.pinned_storage_flat_reads_valid(&pinned)
         {
             return Ok(Some(StateView {
                 store: self.clone(),
@@ -8368,66 +9681,162 @@ impl Store {
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
     /// node does not hold that state.
     fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
-        // The empty state holds no accounts or slots; never consult the flat-KV tables or
-        // disk layers for it (disk may hold a newer, non-empty state).
-        if state_root == EMPTY_TRIE_HASH {
-            let read_view = self.backend.begin_snapshot_read()?;
-            let cache = self.gated_snapshot(state_root)?;
-            let last_written = Vec::new();
-            let state_trie = self.open_state_trie_shared(
+        match self.pin_state_inner(state_root, false, false, None)? {
+            PinStateOutcome::Ready(pinned) => Ok(Some(*pinned)),
+            _ => Ok(None),
+        }
+    }
+
+    fn pin_state_inner(
+        &self,
+        state_root: H256,
+        require_extendable: bool,
+        no_cache: bool,
+        should_stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<PinStateOutcome, StoreError> {
+        if should_stop.is_some_and(|f| f()) {
+            return Ok(PinStateOutcome::Cancelled);
+        }
+        // For read-only callers (`!require_extendable`), the empty state is always readable in
+        // isolation; never consult flat-KV tables or non-empty disk layers for it.
+        // Execution callers (`require_extendable == true`) instead go through `try_bind_flat_reads`
+        // below so a fork off `EMPTY_TRIE_HASH` over a non-empty disk without an overlay is
+        // rejected cleanly before execution rather than installing an unextendable child layer.
+        if state_root == EMPTY_TRIE_HASH && !require_extendable {
+            let (last_written, cache, read_view, commit_generation) = if should_stop.is_some() {
+                match self.pending_trie_roots.try_is_pending(state_root) {
+                    PendingCheck::Pending => return Ok(PinStateOutcome::Pending),
+                    PendingCheck::Contended => return Ok(PinStateOutcome::Contended),
+                    PendingCheck::Ready => {}
+                }
+                let Some(start) = self.trie_commits.try_marker() else {
+                    return Ok(PinStateOutcome::Contended);
+                };
+                let cache = match self.trie_cache.try_read() {
+                    Ok(guard) => guard.clone(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Ok(PinStateOutcome::Contended);
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::LockError);
+                    }
+                };
+                if should_stop.is_some_and(|f| f()) {
+                    return Ok(PinStateOutcome::Cancelled);
+                }
+                let raw_view = self.backend.begin_snapshot_read()?;
+                let read_view: Arc<dyn StorageReadView> = if no_cache {
+                    Arc::new(NoCacheReadView(raw_view))
+                } else {
+                    raw_view
+                };
+                (Vec::new(), cache, read_view, start.generation)
+            } else {
+                let FlatReadView {
+                    last_written,
+                    trie_cache: cache,
+                    disk,
+                    commit_generation,
+                    ..
+                } = self.bind_empty_state_snapshot()?;
+                let read_view: Arc<dyn StorageReadView> = if no_cache {
+                    Arc::new(NoCacheReadView(disk))
+                } else {
+                    disk
+                };
+                (last_written, cache, read_view, commit_generation)
+            };
+            let pinned_root = cache.pin_root(state_root);
+            let state_trie = self.open_state_trie_pinned(
                 state_root,
                 read_view.clone(),
-                cache.clone(),
+                pinned_root.clone(),
                 last_written.clone(),
             )?;
-            return Ok(Some(PinnedState {
+            return Ok(PinStateOutcome::Ready(Box::new(PinnedState {
                 id: NEXT_PINNED_STATE_ID.fetch_add(1, Ordering::Relaxed),
                 state_root,
                 read_view,
                 cache,
+                pinned_root,
                 last_written,
                 flat_bound: false,
                 fkv_complete: false,
+                storage_flat_trusted: false,
+                fkv_table_gen: 0,
+                commit_generation,
+                live_reads_safe: false,
                 state_trie,
                 reads: None,
-            }));
+            })));
         }
-        // Snapshot `fkv_complete` BEFORE taking the RocksDB snapshot so a generator that
-        // finishes after the snapshot was opened never causes reads to assume flat-KV covers
-        // keys absent from `read_view`.
-        let fkv_complete = self.fkv_complete.load(Ordering::Acquire);
-        // Require a compatible `(disk, trie_cache, last_written)` binding whose layer chain
-        // reaches the snapshot's disk root (or active deep-reorg overlay): because both trie
-        // and flat-KV tables are path-keyed, an incompatible snapshot would read unchanged
-        // keys from a different chain's disk state.
-        let Some(FlatReadView {
+        // Require a compatible `(disk, trie_cache, last_written, fkv_complete, storage_flat_trusted)`
+        // binding whose layer chain reaches the snapshot's disk root (or active deep-reorg overlay),
+        // with `fkv_table_gen` seqlock verification inside `try_bind_flat_reads_inner` so a table
+        // clear/invalidation can never leave stale completion flags attached to the opened snapshot.
+        let FlatReadView {
             last_written,
+            fkv_complete,
+            storage_flat_trusted,
+            fkv_table_gen,
             trie_cache: cache,
             disk: read_view,
-        }) = self.try_bind_flat_reads(state_root)?
-        else {
-            return Ok(None);
+            commit_generation,
+            reaches_disk_root,
+        } = match self.try_bind_flat_reads_inner(state_root, false, no_cache, should_stop)? {
+            BindFlatReadsOutcome::Ready(view) => view,
+            BindFlatReadsOutcome::Unavailable => return Ok(PinStateOutcome::Unavailable),
+            BindFlatReadsOutcome::Pending => return Ok(PinStateOutcome::Pending),
+            BindFlatReadsOutcome::Contended => return Ok(PinStateOutcome::Contended),
+            BindFlatReadsOutcome::Cancelled => return Ok(PinStateOutcome::Cancelled),
         };
-        let state_trie = self.open_state_trie_shared(
+        if should_stop.is_some_and(|f| f()) {
+            return Ok(PinStateOutcome::Cancelled);
+        }
+        // Even when `disk_root == EMPTY_TRIE_HASH`, an in-memory descendant of `EMPTY_TRIE_HASH`
+        // must disable flat-KV and live-read cache reuse so stale flat-KV rows from a
+        // previously-emptied disk state never leak into recreated accounts.
+        let (last_written, flat_bound, fkv_complete, storage_flat_trusted, live_reads_safe) =
+            if cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+                (Vec::new(), false, false, false, false)
+            } else {
+                (
+                    last_written,
+                    true,
+                    fkv_complete,
+                    fkv_complete && storage_flat_trusted,
+                    reaches_disk_root && cache.overlay().is_none(),
+                )
+            };
+        let pinned_root = cache.pin_root(state_root);
+        let state_trie = self.open_state_trie_pinned(
             state_root,
             read_view.clone(),
-            cache.clone(),
+            pinned_root.clone(),
             last_written.clone(),
         )?;
         if !trie_holds_root(&state_trie, state_root)? {
-            return Ok(None);
+            return Ok(PinStateOutcome::Unavailable);
         }
-        Ok(Some(PinnedState {
+        if should_stop.is_some_and(|f| f()) {
+            return Ok(PinStateOutcome::Cancelled);
+        }
+        Ok(PinStateOutcome::Ready(Box::new(PinnedState {
             id: NEXT_PINNED_STATE_ID.fetch_add(1, Ordering::Relaxed),
             state_root,
             read_view,
             cache,
+            pinned_root,
             last_written,
-            flat_bound: true,
+            flat_bound,
             fkv_complete,
+            storage_flat_trusted,
+            fkv_table_gen,
+            commit_generation,
+            live_reads_safe,
             state_trie,
             reads: None,
-        }))
+        })))
     }
 
     // ===========================================================================
@@ -8445,6 +9854,224 @@ impl Store {
             .map_err(|_| StoreError::LockError)?
             .clone();
         Ok(trie.contains(state_root))
+    }
+
+    /// Returns `true` if the in-memory layer cache holds a layer for `state_root` recorded for
+    /// `block_hash` (waiting for any in-flight layer installation for `state_root`).
+    pub fn is_block_state_in_layer_cache(
+        &self,
+        state_root: H256,
+        block_hash: BlockHash,
+    ) -> Result<bool, StoreError> {
+        let trie = self.gated_snapshot(state_root)?;
+        Ok(trie.contains_block(state_root, block_hash))
+    }
+
+    /// Records `block_hash` as stashed without execution (`ACCEPTED`), so neither `newPayload`
+    /// resubmission nor forkchoice can treat it as validated until execution persists it.
+    pub fn mark_block_stashed_accepted(&self, block_hash: BlockHash) {
+        let _ = self.mark_block_stashed_accepted_inner(block_hash);
+    }
+
+    fn mark_block_stashed_accepted_inner(&self, block_hash: BlockHash) -> bool {
+        let Ok(mut guard) = self.stashed_accepted_blocks.write() else {
+            return false;
+        };
+        // Never mark an already-validated or already-canonical block as unexecuted even if
+        // a delayed stash races with concurrent execution (`apply_trie_phase1` publishes
+        // `validated_blocks` into `trie_cache` before acquiring `stashed_accepted_blocks`,
+        // so checking under this lock is linearizable and deadlock-free).
+        if self.is_canonical_sync(block_hash).unwrap_or(false)
+            || self
+                .trie_cache
+                .read()
+                .is_ok_and(|t| t.has_validated_block(block_hash))
+        {
+            return false;
+        }
+        let (set, order, overflowed) = &mut *guard;
+        if set.insert(block_hash) {
+            order.push_back(block_hash);
+            // Compact already-executed hashes from `order` BEFORE checking eviction so stale
+            // deque entries never evict still-unexecuted ACCEPTED blocks below the live cap.
+            if order.len() > MAX_STASHED_TRACKED {
+                order.retain(|h| set.contains(h));
+            }
+            while set.len() > MAX_STASHED_TRACKED {
+                if let Some(oldest) = order.pop_front() {
+                    if set.remove(&oldest) {
+                        // Keep the durable marker on disk in `MISC_VALUES` and record overflow so
+                        // `is_block_stashed_accepted` checks disk on misses instead of losing
+                        // evidence of an unexecuted block.
+                        *overflowed = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    /// Atomically persists an unexecuted `ACCEPTED` block (`HEADERS`, `BODIES`, `BLOCK_NUMBERS`)
+    /// together with its durable `STASHED_ACCEPTED_PREFIX` marker in `MISC_VALUES` so restarts
+    /// never treat an unexecuted stashed block as validated before execution flushes it.
+    pub async fn stash_accepted_block(&self, block: Block) -> Result<(), StoreError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let block_hash = block.hash();
+            // Hold `stashed_accepted_blocks.write()` across checking validated/canonical status,
+            // committing `write_block_data` + `MISC_VALUES`, AND updating the in-memory set.
+            // Auth-RPC Tokio workers call `is_block_stashed_accepted_async` (`try_read()` fast
+            // path with `spawn_blocking` fallback on contention or overflow), so holding this lock
+            // across disk I/O never stalls Tokio workers, while strictly serializing with
+            // `apply_trie_phase1` (which publishes `validated_blocks` and drops
+            // `trie_cache.write()` BEFORE acquiring `stashed_accepted_blocks.write()`):
+            // no reader can observe the committed header and then a missing stash marker (stash
+            // lookups acquire this lock before answering), a failed commit leaves zero in-memory
+            // residue, no concurrent eviction can drop the marker before commit, and no delayed
+            // stash can recreate a marker after execution clears it.
+            let mut guard = store
+                .stashed_accepted_blocks
+                .write()
+                .map_err(|_| StoreError::LockError)?;
+            let already_validated = store.is_canonical_sync(block_hash).unwrap_or(false)
+                || store
+                    .trie_cache
+                    .read()
+                    .is_ok_and(|t| t.has_validated_block(block_hash));
+            let mut tx = store.backend.begin_write()?;
+            write_block_data(
+                tx.as_mut(),
+                block.header.number,
+                block_hash,
+                &block.header,
+                &block.body,
+            )?;
+            if !already_validated {
+                tx.put(MISC_VALUES, &stashed_accepted_key(block_hash), &[1])?;
+            }
+            tx.commit()?;
+            if !already_validated {
+                let (set, order, overflowed) = &mut *guard;
+                if set.insert(block_hash) {
+                    order.push_back(block_hash);
+                    if order.len() > MAX_STASHED_TRACKED {
+                        order.retain(|h| set.contains(h));
+                    }
+                    while set.len() > MAX_STASHED_TRACKED {
+                        if let Some(oldest) = order.pop_front() {
+                            if set.remove(&oldest) {
+                                *overflowed = true;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
+    }
+
+    /// Returns `true` iff `block_hash` was stashed as `ACCEPTED` and has not since been executed.
+    pub fn is_block_stashed_accepted(&self, block_hash: BlockHash) -> bool {
+        let (in_mem, overflowed) = match self.stashed_accepted_blocks.read() {
+            Ok(guard) => (guard.0.contains(&block_hash), guard.2),
+            Err(_) => (false, true),
+        };
+        if in_mem {
+            return true;
+        }
+        if !overflowed {
+            return false;
+        }
+        if self.is_canonical_sync(block_hash).unwrap_or(false)
+            || self
+                .trie_cache
+                .read()
+                .is_ok_and(|t| t.has_validated_block(block_hash))
+        {
+            return false;
+        }
+        self.backend
+            .begin_read()
+            .and_then(|tx| tx.get(MISC_VALUES, &stashed_accepted_key(block_hash)))
+            .is_ok_and(|v| v.is_some())
+    }
+
+    /// Async variant of [`Self::is_block_stashed_accepted`] for Auth-RPC Tokio workers: uses a
+    /// non-blocking `try_read()` fast path when uncontended and not overflowed, offloading lock
+    /// waits (during a concurrent `stash_accepted_block` commit) or overflow disk lookups to
+    /// `spawn_blocking` so Tokio workers never block.
+    pub async fn is_block_stashed_accepted_async(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<bool, StoreError> {
+        if let Ok(guard) = self.stashed_accepted_blocks.try_read() {
+            if guard.0.contains(&block_hash) {
+                return Ok(true);
+            }
+            if !guard.2 {
+                return Ok(false);
+            }
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.is_block_stashed_accepted(block_hash))
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))
+    }
+
+    /// Returns `true` iff `(block_number, block_hash, state_root)` has been validated (either
+    /// present on the canonical chain or recorded in `TrieLayerCache::validated_blocks` by an
+    /// executed block persist) and is not currently marked as an unexecuted `ACCEPTED` stash.
+    pub fn is_block_validated(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        state_root: H256,
+    ) -> Result<bool, StoreError> {
+        if self.get_canonical_block_hash_sync(block_number)? == Some(block_hash) {
+            return Ok(true);
+        }
+        if self.is_block_stashed_accepted(block_hash) {
+            return Ok(false);
+        }
+        self.is_block_state_in_layer_cache(state_root, block_hash)
+    }
+
+    /// Async variant of [`Self::is_block_validated`] for Auth-RPC Tokio workers: avoids blocking
+    /// Tokio worker threads on canonical DB misses, contended/overflowed stash checks, or pending
+    /// trie-layer waits.
+    pub async fn is_block_validated_async(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        state_root: H256,
+    ) -> Result<bool, StoreError> {
+        if self.get_canonical_block_hash(block_number).await? == Some(block_hash) {
+            return Ok(true);
+        }
+        if self.is_block_stashed_accepted_async(block_hash).await? {
+            return Ok(false);
+        }
+        // Non-blocking fast path: observing `count == 0` with `Acquire` synchronizes-with every
+        // prior `pending_trie_roots.clear()` (`Release`, after `*trie_cache.write()`), so a
+        // subsequent non-blocking `trie_cache.try_read()` sees every previously-installed layer
+        // without ever waiting on a condvar or blocking a Tokio worker.
+        if self.pending_trie_roots.count.load(Ordering::Acquire) == 0
+            && let Ok(trie) = self.trie_cache.try_read()
+        {
+            return Ok(trie.contains_block(state_root, block_hash));
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.is_block_state_in_layer_cache(state_root, block_hash)
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
     /// Returns the highest block number with a `STATE_HISTORY` entry; the cache
@@ -8555,7 +10182,13 @@ impl Store {
         to_block: BlockNumber,
         expected_hash: impl Fn(BlockNumber) -> Option<H256>,
     ) -> Result<(), StoreError> {
-        // Build the overlay first so any failure aborts before mutating the cache.
+        // Wait for the persist worker to be idle BEFORE reading STATE_HISTORY so any
+        // queued commit (and its journal entries) has already landed on disk (see
+        // [`Self::rendezvous_persist_worker`]).
+        self.rendezvous_persist_worker("install_overlay_for_reorg")?;
+
+        // Build the overlay before mutating the cache so any failure leaves the existing
+        // layer cache intact.
         let overlay =
             Overlay::from_journal(self.backend.as_ref(), from_block, to_block, expected_hash)
                 .map_err(|e| StoreError::Custom(format!("overlay construction failed: {e}")))?;
@@ -8570,12 +10203,13 @@ impl Store {
             TrieLayerCache::new_with_safe_commit(threshold, self.safe_commit_root.clone());
         fresh.set_overlay(Arc::new(overlay));
 
-        // Wait for the persist worker to be idle before swapping the cache (see
-        // [`Self::rendezvous_persist_worker`]).
+        // Rendezvous a second time after scanning STATE_HISTORY so any block enqueued during
+        // the journal scan drains before swapping `trie_cache`.
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
 
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         *guard = Arc::new(fresh);
+        self.trie_commits.bump_epoch();
         Ok(())
     }
 
@@ -8665,6 +10299,7 @@ impl Store {
         let mut updated = (**guard).clone();
         updated.clear_overlay();
         *guard = Arc::new(updated);
+        self.trie_commits.bump_epoch();
         Ok(())
     }
 
@@ -8688,6 +10323,7 @@ impl Store {
             threshold,
             self.safe_commit_root.clone(),
         ));
+        self.trie_commits.bump_epoch();
         Ok(())
     }
 
@@ -8869,44 +10505,138 @@ impl Store {
     /// Keys the flat tables cannot answer are read from the trie through the same view, so
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
-        self.try_bind_flat_reads_inner(state_root, true)?
-            .ok_or_else(|| {
-                StoreError::Custom(format!(
-                    "cannot read state {state_root:#x}: its layers do not lead to the disk root"
-                ))
-            })
+        match self.try_bind_flat_reads_inner(state_root, true, false, None)? {
+            BindFlatReadsOutcome::Ready(view) => Ok(view),
+            _ => Err(StoreError::Custom(format!(
+                "cannot read state {state_root:#x}: its layers do not lead to the disk root"
+            ))),
+        }
     }
 
     fn try_bind_flat_reads(&self, state_root: H256) -> Result<Option<FlatReadView>, StoreError> {
-        self.try_bind_flat_reads_inner(state_root, false)
+        match self.try_bind_flat_reads_inner(state_root, false, false, None)? {
+            BindFlatReadsOutcome::Ready(view) => Ok(Some(view)),
+            _ => Ok(None),
+        }
     }
 
     fn try_bind_flat_reads_inner(
         &self,
         state_root: H256,
         err_on_unreachable: bool,
-    ) -> Result<Option<FlatReadView>, StoreError> {
-        // A root whose layer is still being built is read once the layer is in the cache.
-        self.pending_trie_roots.wait_until_ready(state_root)?;
+        no_cache: bool,
+        should_stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<BindFlatReadsOutcome, StoreError> {
+        let non_blocking = should_stop.is_some();
+        if non_blocking {
+            match self.pending_trie_roots.try_is_pending(state_root) {
+                PendingCheck::Pending => return Ok(BindFlatReadsOutcome::Pending),
+                PendingCheck::Contended => return Ok(BindFlatReadsOutcome::Contended),
+                PendingCheck::Ready => {}
+            }
+        } else {
+            self.wait_for_pending_trie_root(state_root)?;
+        }
         let mut attempts = 0u32;
         loop {
-            let start = self.trie_commits.marker();
-            let last_written = self.last_written()?;
-            let trie_cache = self
-                .trie_cache
-                .read()
-                .map_err(|_| StoreError::LockError)?
-                .clone();
+            if should_stop.is_some_and(|f| f()) {
+                return Ok(BindFlatReadsOutcome::Cancelled);
+            }
+            let start = if non_blocking {
+                let Some(marker) = self.trie_commits.try_marker() else {
+                    return Ok(BindFlatReadsOutcome::Contended);
+                };
+                marker
+            } else {
+                self.trie_commits.marker()
+            };
+            let fkv_gen_before = self.fkv_table_gen.load(Ordering::SeqCst);
+            let mut fkv_complete =
+                fkv_gen_before.is_multiple_of(2) && self.fkv_complete.load(Ordering::SeqCst);
+            let fkv_wipe_clean_before = self.fkv_wipe_clean.load(Ordering::SeqCst);
+            let fkv_legacy_before = self.fkv_legacy_storage_reads_allowed.load(Ordering::SeqCst)
+                && !self.deep_reorg_marker_active.load(Ordering::SeqCst);
+            let mut storage_flat_trusted =
+                fkv_complete && (fkv_wipe_clean_before || fkv_legacy_before);
+            let mut last_written = if !fkv_gen_before.is_multiple_of(2) {
+                Vec::new()
+            } else if non_blocking {
+                match self.last_computed_flatkeyvalue.try_read() {
+                    Ok(guard) => guard.clone(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Ok(BindFlatReadsOutcome::Contended);
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::LockError);
+                    }
+                }
+            } else {
+                self.last_written()?
+            };
+            let trie_cache = if non_blocking {
+                match self.trie_cache.try_read() {
+                    Ok(guard) => guard.clone(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Ok(BindFlatReadsOutcome::Contended);
+                    }
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        return Err(StoreError::LockError);
+                    }
+                }
+            } else {
+                self.trie_cache
+                    .read()
+                    .map_err(|_| StoreError::LockError)?
+                    .clone()
+            };
+            if should_stop.is_some_and(|f| f()) {
+                return Ok(BindFlatReadsOutcome::Cancelled);
+            }
             #[cfg(test)]
             flat_read_cache_cloned();
-            let disk = self.backend.begin_snapshot_read()?;
-            let consistent = start.binds_one_state(self.trie_commits.marker(), |committing| {
+            let raw_disk = self.backend.begin_snapshot_read()?;
+            let disk: Arc<dyn StorageReadView> = if no_cache {
+                Arc::new(NoCacheReadView(raw_disk))
+            } else {
+                raw_disk
+            };
+            // Verify `fkv_table_gen` did not advance while opening the snapshot; if a flat-KV
+            // clear or reorg invalidation overlapped, disable all flat-KV reads on this view so
+            // it never trusts stale flags against a cleared table. Also re-check
+            // `deep_reorg_marker_active` after opening the snapshot so any marker published before
+            // the snapshot suppresses legacy unversioned flat storage reads.
+            if self.fkv_table_gen.load(Ordering::SeqCst) != fkv_gen_before {
+                fkv_complete = false;
+                storage_flat_trusted = false;
+                last_written.clear();
+            } else if storage_flat_trusted
+                && !fkv_wipe_clean_before
+                && self.deep_reorg_marker_active.load(Ordering::SeqCst)
+            {
+                storage_flat_trusted = false;
+            }
+            let end_marker = if non_blocking {
+                let Some(marker) = self.trie_commits.try_marker() else {
+                    return Ok(BindFlatReadsOutcome::Contended);
+                };
+                marker
+            } else {
+                self.trie_commits.marker()
+            };
+            let consistent = start.binds_one_state(end_marker, |committing| {
                 trie_cache.chain_passes_through(state_root, committing)
             });
             #[cfg(test)]
             let consistent = consistent || FLAT_READ_CHECKS_OFF.get();
             if !consistent {
-                // A commit overlapped the binding; the next attempt waits for one still writing.
+                if should_stop.is_some_and(|f| f()) {
+                    return Ok(BindFlatReadsOutcome::Cancelled);
+                }
+                if non_blocking {
+                    // Single attempt on the speculative non-blocking path so setup op accounting
+                    // is exact (1:1) and retries never hide extra snapshot opens.
+                    return Ok(BindFlatReadsOutcome::Contended);
+                }
                 attempts += 1;
                 if attempts <= 3 {
                     std::thread::yield_now();
@@ -8915,29 +10645,34 @@ impl Store {
                 }
                 continue;
             }
+            if should_stop.is_some_and(|f| f()) {
+                return Ok(BindFlatReadsOutcome::Cancelled);
+            }
             let disk_root = disk_state_root(disk.as_ref())?;
-            let reaches_disk = trie_cache.chain_passes_through(state_root, disk_root)
-                || trie_cache.overlay().is_some_and(|overlay| {
-                    trie_cache.overlay_serves(state_root)
-                        && trie_cache.chain_passes_through(state_root, overlay.serves_root())
-                });
+            let reaches_disk_root = trie_cache.chain_passes_through(state_root, disk_root);
             #[cfg(test)]
-            let reaches_disk = reaches_disk || FLAT_READ_CHECKS_OFF.get();
-            if !reaches_disk {
+            let reaches_disk_root = reaches_disk_root || FLAT_READ_CHECKS_OFF.get();
+            let reaches_overlay = trie_cache.overlay_serves(state_root);
+            if !(reaches_disk_root || reaches_overlay) {
                 if err_on_unreachable {
                     return Err(StoreError::Custom(format!(
                         "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
                          which its layers do not lead to"
                     )));
                 }
-                return Ok(None);
+                return Ok(BindFlatReadsOutcome::Unavailable);
             }
             #[cfg(test)]
             flat_read_view_bound();
-            return Ok(Some(FlatReadView {
+            return Ok(BindFlatReadsOutcome::Ready(FlatReadView {
                 last_written,
+                fkv_complete,
+                storage_flat_trusted,
+                fkv_table_gen: fkv_gen_before,
                 trie_cache,
                 disk,
+                commit_generation: start.generation,
+                reaches_disk_root,
             }));
         }
     }
@@ -8979,6 +10714,9 @@ impl Store {
     }
 
     fn flatkeyvalue_computed_with_last_written(account: H256, last_written: &[u8]) -> bool {
+        if last_written.len() < 64 {
+            return false;
+        }
         let account_nibbles = Nibbles::from_bytes(account.as_bytes());
         &last_written[0..64] > account_nibbles.as_ref()
     }
@@ -9137,7 +10875,9 @@ impl Store {
                 }
             }
         };
-        self.latest_block_header.update(latest_block_header);
+        self.latest_block_header.update(latest_block_header.clone());
+        self.latest_block_header
+            .commit_canonical(latest_block_header);
 
         // Re-anchor the persisted head when we moved below `latest`, and (re)write
         // the marker to the resolved head: an absent marker is seeded to the
@@ -9249,6 +10989,7 @@ struct BlockPersist {
     child_state_root: H256,
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
+    wiped_storages: Vec<H256>,
     commit_depth: Option<usize>,
     wait_for_flush: bool,
     /// Number of the block whose layer this update represents (the last block in
@@ -9265,6 +11006,9 @@ struct BlockPersist {
     block_number: BlockNumber,
     /// Hash of the block whose layer this update represents (see `block_number`).
     block_hash: H256,
+    /// When this persist job was submitted to `tx.send(...)`, stamped after heap allocation
+    /// to measure submission-to-pickup wait (including any bounded-channel backpressure).
+    enqueued_at: Option<Instant>,
     ack: Option<std::sync::mpsc::SyncSender<Result<(), StoreError>>>,
 }
 
@@ -9353,6 +11097,8 @@ fn flush_block_data(
     for b in &to_flush {
         let hash = b.header.hash();
         write_block_data(tx.as_mut(), b.number, hash, &b.header, &b.body)?;
+        // Clear any durable `ACCEPTED` stash marker once the executed block flushes to disk.
+        tx.delete(MISC_VALUES, &stashed_accepted_key(hash))?;
         for (index, receipt) in b.receipts.iter().enumerate() {
             tx.put(
                 RECEIPTS_V2,
@@ -9407,6 +11153,9 @@ struct PendingTrieRoots {
     count: AtomicUsize,
     roots: Mutex<HashSet<H256>>,
     ready: Condvar,
+    /// Number of threads currently inside the condvar wait loop (for deterministic tests).
+    #[cfg(test)]
+    waiting_threads: AtomicUsize,
 }
 
 impl PendingTrieRoots {
@@ -9419,6 +11168,22 @@ impl PendingTrieRoots {
             self.count.fetch_add(1, Ordering::Release);
         }
         Ok(())
+    }
+
+    fn try_is_pending(&self, root: H256) -> PendingCheck {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return PendingCheck::Ready;
+        }
+        match self.roots.try_lock() {
+            Ok(roots) => {
+                if roots.contains(&root) {
+                    PendingCheck::Pending
+                } else {
+                    PendingCheck::Ready
+                }
+            }
+            Err(_) => PendingCheck::Contended,
+        }
     }
 
     /// Mark `root` as installed and wake any waiting readers. MUST be called only
@@ -9436,16 +11201,38 @@ impl PendingTrieRoots {
     }
 
     /// Block until `root` is no longer in-flight (its layer is installed). Returns
-    /// immediately on the fast path when nothing is pending.
-    fn wait_until_ready(&self, root: H256) -> Result<(), StoreError> {
+    /// `Ok(None)` immediately on the fast path when nothing is pending or `root` is not
+    /// pending (without calling `record_wait`), or when `record_wait()` returns `false`.
+    /// Returns `Ok(Some(elapsed))` only when `record_wait()` is `true` and the caller
+    /// actually waited on the condvar.
+    fn wait_until_ready(
+        &self,
+        root: H256,
+        record_wait: impl FnOnce() -> bool,
+    ) -> Result<Option<Duration>, StoreError> {
         if self.count.load(Ordering::Acquire) == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut roots = self.roots.lock().map_err(|_| StoreError::LockError)?;
-        while roots.contains(&root) {
-            roots = self.ready.wait(roots).map_err(|_| StoreError::LockError)?;
+        if !roots.contains(&root) {
+            return Ok(None);
         }
-        Ok(())
+        let started = record_wait().then(Instant::now);
+        #[cfg(test)]
+        self.waiting_threads.fetch_add(1, Ordering::Release);
+        while roots.contains(&root) {
+            roots = match self.ready.wait(roots) {
+                Ok(guard) => guard,
+                Err(_) => {
+                    #[cfg(test)]
+                    self.waiting_threads.fetch_sub(1, Ordering::Release);
+                    return Err(StoreError::LockError);
+                }
+            };
+        }
+        #[cfg(test)]
+        self.waiting_threads.fetch_sub(1, Ordering::Release);
+        Ok(started.map(|s| s.elapsed()))
     }
 }
 
@@ -9485,10 +11272,95 @@ fn disk_state_root(view: &dyn StorageReadView) -> Result<H256, StoreError> {
     root_of_row(view.get(ACCOUNT_TRIE_NODES, &[])?.as_deref())
 }
 
-/// A read-only view containing no keys. Used by [`TrieReadContext`] when reading
-/// `EMPTY_TRIE_HASH` or an in-memory layer chain terminating at `EMPTY_TRIE_HASH` on a store
-/// whose disk holds an unrelated state root, so neither trie-node nor flat-KV lookups can leak
-/// rows from disk.
+/// Outcome of [`Store::warm_account_code_speculative`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeculativeCodeWarm {
+    /// Code was already resident in memory (write buffer or code cache); no disk read occurred.
+    ResidentHit,
+    /// Code was read from disk (`fill_cache = false`) and admitted without evicting any entry.
+    Admitted { charge_bytes: u64 },
+    /// Code exceeded the caller's remaining session byte allowance and was not inserted.
+    SkippedBudget { charge_bytes: u64 },
+    /// Target shard had insufficient free space to admit without eviction.
+    SkippedShardFull,
+    /// Target shard or buffer lock was contended by foreground work; skipped without blocking.
+    SkippedContended,
+    /// Aborted because foreground activity or shutdown cancelled speculative work.
+    Cancelled,
+    /// Code hash does not exist in storage.
+    Missing,
+}
+
+/// Result returned by [`Store::warm_account_code_speculative`], distinguishing actual backend
+/// disk reads from in-memory short-circuits for exact disk-attempt budgeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeculativeCodeWarmOutcome {
+    pub status: SpeculativeCodeWarm,
+    pub disk_read: bool,
+}
+
+/// Read-view adapter that routes every point lookup through `get_pinned_no_cache_with`
+/// (`fill_cache = false` on RocksDB) and never enters batched foreground `multi_get` pools.
+struct NoCacheReadView(Arc<dyn StorageReadView>);
+
+impl StorageReadView for NoCacheReadView {
+    fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut out = None;
+        self.0.get_pinned_no_cache_with(table, key, &mut |bytes| {
+            out = Some(bytes.to_vec());
+        })?;
+        Ok(out)
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.0.get_pinned_no_cache_with(table, key, f)
+    }
+
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.0.get_pinned_no_cache_with(table, key, f)
+    }
+
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
+        self.0
+            .warm_multi_get_until(table, keys, should_stop, attempted_counter)
+    }
+
+    fn prefix_iterator(
+        &self,
+        table: &'static str,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError> {
+        self.0.prefix_iterator(table, prefix)
+    }
+
+    fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.first_key(table)
+    }
+
+    fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.last_key(table)
+    }
+}
+
+/// A read-only view containing no keys. Used by [`TrieReadContext`] and [`StateView`] when
+/// reading `EMPTY_TRIE_HASH` on a store whose disk holds a non-empty state root, so neither
+/// trie-node nor flat-KV lookups can leak rows from disk.
 struct EmptyReadView;
 
 impl StorageReadView for EmptyReadView {
@@ -9525,12 +11397,16 @@ pub struct TrieReadContext {
     state_root: H256,
     read_view: Arc<dyn StorageReadView>,
     cache: Arc<TrieLayerCache>,
+    pinned_root: PinnedTrieRoot,
     last_written: Vec<u8>,
+    /// Snapshot-bound wipe-clean trust bit for storage flat-KV leaf shortcuts.
+    storage_flat_trusted: bool,
     /// Commit generation observed when this context was bound.
     commit_generation: u64,
-    /// True iff `state_root` reaches the pinned disk root (or overlay), meaning live flat-KV
-    /// reads on `Store` observe the same disk state as this context while no commit occurs.
-    reaches_disk: bool,
+    /// True iff `state_root` reaches the pinned disk root directly (with no deep-reorg overlay
+    /// active), meaning live flat-KV reads on `Store` observe the same disk state as this
+    /// context while no commit or overlay swap occurs.
+    live_reads_safe: bool,
 }
 
 impl TrieReadContext {
@@ -9539,17 +11415,17 @@ impl TrieReadContext {
         self.state_root
     }
 
-    /// Returns `true` iff this context reads through disk (`reaches_disk`), no trie commit was
-    /// in progress at `since_generation`, and no trie commit has started or finished between
-    /// `since_generation` and now.
+    /// Returns `true` iff this context reads directly through disk (`live_reads_safe`), no trie
+    /// commit was in progress at `since_generation`, and no trie commit or deep-reorg overlay
+    /// swap has occurred between `since_generation` and now.
     ///
     /// Callers that read an account state cached from a live point-read DB (`CachingDatabase` /
     /// `Store::get_account_state_by_root`) MUST call this **after** reading the cached entry:
-    /// because commits advance the generation counter before their first write to disk, an
-    /// unchanged even generation guarantees the cached read observed the exact same disk state
-    /// as this pinned snapshot.
+    /// because commits and overlay swaps advance the generation counter before/with their state
+    /// transition, an unchanged even generation guarantees the cached read observed the exact
+    /// same disk state as this pinned snapshot.
     pub fn live_reads_consistent_since(&self, since_generation: u64) -> bool {
-        self.reaches_disk
+        self.live_reads_safe
             && since_generation.is_multiple_of(2)
             && self.commit_generation == since_generation
             && self.store.trie_commit_generation() == since_generation
@@ -9557,34 +11433,34 @@ impl TrieReadContext {
 
     /// Open a state trie backed by the shared read resources.
     pub fn open_state_trie(&self) -> Result<Trie, StoreError> {
-        self.store.open_state_trie_shared(
+        self.store.open_state_trie_pinned(
             self.state_root,
             self.read_view.clone(),
-            self.cache.clone(),
+            self.pinned_root.clone(),
             self.last_written.clone(),
         )
     }
 
     /// Open a storage trie for `account_hash` backed by the shared read resources.
     ///
-    /// When `storage_root == EMPTY_TRIE_HASH`, passes an empty flat-KV frontier so `Trie::get`
-    /// never falls through to stale `STORAGE_FLATKEYVALUE` rows from before a storage wipe.
+    /// When `storage_root == EMPTY_TRIE_HASH` or `!self.storage_flat_trusted`, passes an empty
+    /// flat-KV frontier so `Trie::get` never falls through to untrusted or stale
+    /// `STORAGE_FLATKEYVALUE` rows.
     pub fn open_storage_trie(
         &self,
         account_hash: H256,
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
-        let last_written = if storage_root == EMPTY_TRIE_HASH {
+        let last_written = if storage_root == EMPTY_TRIE_HASH || !self.storage_flat_trusted {
             Vec::new()
         } else {
             self.last_written.clone()
         };
-        self.store.open_storage_trie_shared(
+        self.store.open_storage_trie_pinned(
             account_hash,
-            self.state_root,
             storage_root,
             self.read_view.clone(),
-            self.cache.clone(),
+            self.pinned_root.clone(),
             last_written,
         )
     }
@@ -9600,6 +11476,57 @@ pub struct StateView {
 
 /// What a [`StateView`] reads through. Holds no [`Store`], so the store can keep the
 /// recent heads' own (see [`LatestBlockHeader::recent_states`]) without holding itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCheck {
+    Ready,
+    Pending,
+    Contended,
+}
+
+enum BindFlatReadsOutcome {
+    Ready(FlatReadView),
+    Unavailable,
+    Pending,
+    Contended,
+    Cancelled,
+}
+
+enum PinStateOutcome {
+    Ready(Box<PinnedState>),
+    Unavailable,
+    Pending,
+    Contended,
+    Cancelled,
+}
+
+/// Outcome of [`Store::try_state_view_no_cache`], separating transient retryable conditions
+/// from genuine unavailability.
+pub enum TryStateViewOutcome {
+    Ready(Box<StateView>),
+    Unavailable,
+    Pending,
+    Contended,
+    Cancelled,
+}
+
+/// Outcome of [`StateView::verified_account_state_no_cache`]. Missing or hash-mismatched state
+/// trie nodes return `Err`, never `Absent`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VerifiedAccountLookup {
+    Present(AccountState),
+    Absent,
+    Cancelled,
+}
+
+/// Outcome of [`StateView::verified_storage_slot_no_cache`]. Missing or hash-mismatched trie
+/// nodes return `Err`, never `Absent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedSlotLookup {
+    Present(U256),
+    Absent,
+    Cancelled,
+}
+
 struct PinnedState {
     /// Unique to this pin for the life of the process, unlike its address, which a later
     /// pin may reuse once this one is freed.
@@ -9607,12 +11534,23 @@ struct PinnedState {
     state_root: H256,
     read_view: Arc<dyn StorageReadView>,
     cache: Arc<TrieLayerCache>,
+    pinned_root: PinnedTrieRoot,
     last_written: Vec<u8>,
     /// Whether `(read_view, cache, last_written)` was bound via `bind_flat_reads` and is
     /// therefore proven consistent for direct flat-KV reads (both point and batch).
     flat_bound: bool,
     /// Snapshot of `Store::fkv_complete` observed before `read_view` was opened.
     fkv_complete: bool,
+    /// Snapshot of `Store::storage_flat_reads_enabled()` bound atomically with `read_view`.
+    storage_flat_trusted: bool,
+    /// `Store::fkv_table_gen` generation observed when `read_view` was bound; invalidates reuse
+    /// of cached flat-trusted pins across any subsequent table clear or rebuild.
+    fkv_table_gen: u64,
+    /// Commit generation observed when this state was bound.
+    commit_generation: u64,
+    /// True iff `state_root` reaches the pinned disk root directly (with no deep-reorg overlay
+    /// active and without passing through `EMPTY_TRIE_HASH`).
+    live_reads_safe: bool,
     state_trie: Trie,
     /// The reads made through a recent head's pinned state, kept for the views that share
     /// it. `None` on a view opened for one caller.
@@ -9623,6 +11561,27 @@ impl StateView {
     /// The state root this view reads.
     pub fn state_root(&self) -> H256 {
         self.pinned.state_root
+    }
+
+    /// Builds a [`TrieReadContext`] backed by this view's exact pinned database snapshot,
+    /// trie-layer cache, flat-KV frontier, and commit generation.
+    ///
+    /// Sharing this context between block execution and merkleization guarantees both stages read
+    /// the exact same parent snapshot even if a competing canonical flush advances disk state
+    /// mid-block.
+    pub fn trie_read_context(&self) -> TrieReadContext {
+        let pinned = &self.pinned;
+        TrieReadContext {
+            store: self.store.clone(),
+            state_root: pinned.state_root,
+            read_view: pinned.read_view.clone(),
+            cache: pinned.cache.clone(),
+            pinned_root: pinned.pinned_root.clone(),
+            last_written: pinned.last_written.clone(),
+            storage_flat_trusted: pinned.storage_flat_trusted,
+            commit_generation: pinned.commit_generation,
+            live_reads_safe: pinned.live_reads_safe,
+        }
     }
 
     /// Identifies the pinned state this view shares, the head's or a recent head's: views
@@ -9642,31 +11601,29 @@ impl StateView {
         if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
             return Ok(account);
         }
-        let account = if pinned.flat_bound
-            && pinned.fkv_complete
-            && !pinned.cache.overlay_serves(pinned.state_root)
-        {
-            let hashed_address = hash_address_fixed(&address);
-            let key = account_leaf_key(&hashed_address);
-            if let Some(decoded) = pinned.cache.get_with(pinned.state_root, &key, |bytes| {
-                if bytes.is_empty() {
-                    Ok(None)
+        let account =
+            if pinned.flat_bound && pinned.fkv_complete && !pinned.pinned_root.overlay_serves() {
+                let hashed_address = hash_address_fixed(&address);
+                let key = account_leaf_key(&hashed_address);
+                if let Some(decoded) = pinned.pinned_root.get_with(&key, |bytes| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        AccountState::decode(bytes)
+                            .map(Some)
+                            .map_err(StoreError::RLPDecode)
+                    }
+                }) {
+                    decoded?
                 } else {
-                    AccountState::decode(bytes)
-                        .map(Some)
-                        .map_err(StoreError::RLPDecode)
-                }
-            }) {
-                decoded?
-            } else {
-                let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
-                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                    .then(std::time::Instant::now);
-                let mut io_elapsed = None;
-                let _ =
-                    pinned
-                        .read_view
-                        .get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
+                    let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
+                    let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                        .then(std::time::Instant::now);
+                    let mut io_elapsed = None;
+                    let _ = pinned.read_view.get_pinned_with(
+                        ACCOUNT_FLATKEYVALUE,
+                        &key,
+                        &mut |bytes| {
                             if let Some(start) = io_start {
                                 io_elapsed = Some(start.elapsed());
                             }
@@ -9675,18 +11632,19 @@ impl StateView {
                                     .map(Some)
                                     .map_err(StoreError::RLPDecode);
                             }
-                        })?;
-                if let Some(start) = io_start {
-                    ethrex_common::utils::backend_read_metrics::record_duration(
-                        io_elapsed.unwrap_or_else(|| start.elapsed()),
-                    );
+                        },
+                    )?;
+                    if let Some(start) = io_start {
+                        ethrex_common::utils::backend_read_metrics::record_duration(
+                            io_elapsed.unwrap_or_else(|| start.elapsed()),
+                        );
+                    }
+                    decoded?
                 }
-                decoded?
-            }
-        } else {
-            self.store
-                .get_account_state_from_trie(&pinned.state_trie, address)?
-        };
+            } else {
+                self.store
+                    .get_account_state_from_trie(&pinned.state_trie, address)?
+            };
         if let Some(reads) = reads {
             reads.remember_account(address, account);
         }
@@ -9718,15 +11676,388 @@ impl StateView {
         )
     }
 
+    /// Speculative single-account lookup against this pinned state view using serial point reads
+    /// with `fill_cache = false` (never enters RocksDB's foreground `multi_get` pool, never
+    /// spawns trie workers, and never pollutes RocksDB's block cache or `HeadStateReads`).
+    pub fn account_state_no_cache(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountState>, StoreError> {
+        let pinned = &self.pinned;
+        if pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let hashed_address = hash_address_fixed(&address);
+        let leaf_key = account_leaf_key(&hashed_address);
+        let overlay_active = pinned.pinned_root.overlay_serves();
+        if !overlay_active
+            && let Some(decoded) = pinned.pinned_root.get_with(&leaf_key, |bytes| {
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    AccountState::decode(bytes)
+                        .map(Some)
+                        .map_err(StoreError::RLPDecode)
+                }
+            })
+        {
+            return decoded;
+        }
+        if pinned.flat_bound
+            && !overlay_active
+            && pinned.last_written.as_slice() >= leaf_key.as_slice()
+        {
+            let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
+            let _ = pinned.read_view.get_pinned_no_cache_with(
+                ACCOUNT_FLATKEYVALUE,
+                &leaf_key,
+                &mut |bytes| {
+                    if !bytes.is_empty() {
+                        decoded = AccountState::decode(bytes)
+                            .map(Some)
+                            .map_err(StoreError::RLPDecode);
+                    }
+                },
+            )?;
+            return decoded;
+        }
+        let no_cache_view: Arc<dyn StorageReadView> =
+            Arc::new(NoCacheReadView(Arc::clone(&pinned.read_view)));
+        let trie_last_written = if pinned.flat_bound && !overlay_active {
+            pinned.last_written.clone()
+        } else {
+            Vec::new()
+        };
+        let state_trie = self.store.open_state_trie_pinned(
+            pinned.state_root,
+            no_cache_view,
+            pinned.pinned_root.clone(),
+            trie_last_written,
+        )?;
+        self.store.get_account_state_from_trie(&state_trie, address)
+    }
+
+    /// Cryptographically hash-verified account lookup against `self.pinned.state_root` with
+    /// flat-KV leaf shortcuts disabled and `fill_cache = false`.
+    ///
+    /// - Verifies `keccak(rlp) == expected_hash` on the state trie root and EVERY hashed child
+    ///   node along the path to `keccak(address)`, guaranteeing that admitted [`AccountState`]
+    ///   values (including `storage_root` and `code_hash`) are cryptographically bound to
+    ///   `state_root` even if flat-KV or trie rows on disk were stale or corrupted.
+    /// - Distinguishes genuine Merkle absence (`VerifiedAccountLookup::Absent`) from missing or
+    ///   hash-mismatched trie nodes (`Err(StoreError::Custom(...))`).
+    /// - Checks `should_stop()` before EVERY backend node read so foreground admission or slice
+    ///   deadline expiry aborts mid-walk immediately.
+    pub fn verified_account_state_no_cache(
+        &self,
+        address: Address,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<VerifiedAccountLookup, StoreError> {
+        let pinned = &self.pinned;
+        if pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(VerifiedAccountLookup::Absent);
+        }
+        if should_stop() {
+            return Ok(VerifiedAccountLookup::Cancelled);
+        }
+        let no_cache_view: Arc<dyn StorageReadView> =
+            Arc::new(NoCacheReadView(Arc::clone(&pinned.read_view)));
+        let trie_db = TrieWrapper::new_pinned(
+            pinned.pinned_root.clone(),
+            Box::new(BackendTrieDB::new_for_accounts_with_view(
+                self.store.backend.clone(),
+                no_cache_view,
+                Vec::new(),
+            )?),
+            None,
+        );
+
+        let hashed_address = hash_address_fixed(&address);
+        let full_path = Nibbles::from_bytes(hashed_address.as_bytes());
+        let path_slice = full_path.as_ref();
+        let mut pos = 0usize;
+
+        let read_and_verify = |prefix: Nibbles, expected_hash: H256| -> Result<Node, StoreError> {
+            let rlp = trie_db
+                .get(prefix)?
+                .filter(|r| !r.is_empty())
+                .ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "missing state trie node for expected hash {expected_hash:#x}"
+                    ))
+                })?;
+            let actual_hash = keccak(&rlp);
+            if actual_hash != expected_hash {
+                return Err(StoreError::Custom(format!(
+                    "state trie node hash mismatch: expected {expected_hash:#x}, got {actual_hash:#x}"
+                )));
+            }
+            Node::decode(&rlp).map_err(StoreError::RLPDecode)
+        };
+
+        let mut current = read_and_verify(Nibbles::default(), pinned.state_root)?;
+        loop {
+            match current {
+                Node::Leaf(leaf) => {
+                    if leaf.partial.as_ref() == &path_slice[pos..] {
+                        if leaf.value.is_empty() {
+                            return Ok(VerifiedAccountLookup::Absent);
+                        }
+                        let state =
+                            AccountState::decode(&leaf.value).map_err(StoreError::RLPDecode)?;
+                        return Ok(VerifiedAccountLookup::Present(state));
+                    }
+                    return Ok(VerifiedAccountLookup::Absent);
+                }
+                Node::Extension(ext) => {
+                    let pref = ext.prefix.as_ref();
+                    if !path_slice[pos..].starts_with(pref) {
+                        return Ok(VerifiedAccountLookup::Absent);
+                    }
+                    pos += pref.len();
+                    match ext.child {
+                        NodeRef::Node(node, _) => {
+                            current = (*node).clone();
+                        }
+                        NodeRef::Hash(NodeHash::Inline((slice, len))) => {
+                            let n = usize::from(len);
+                            if n == 0 {
+                                return Err(StoreError::Custom(
+                                    "empty inline child on state extension node".to_string(),
+                                ));
+                            }
+                            current = Node::decode(&slice[..n]).map_err(StoreError::RLPDecode)?;
+                        }
+                        NodeRef::Hash(NodeHash::Hashed(expected_hash)) => {
+                            if should_stop() {
+                                return Ok(VerifiedAccountLookup::Cancelled);
+                            }
+                            let prefix = Nibbles::from_hex(path_slice[..pos].to_vec());
+                            current = read_and_verify(prefix, expected_hash)?;
+                        }
+                    }
+                }
+                Node::Branch(branch) => {
+                    if pos >= path_slice.len() {
+                        return Err(StoreError::Custom(
+                            "unexpected branch node at leaf depth in state trie".to_string(),
+                        ));
+                    }
+                    let nib = usize::from(path_slice[pos]);
+                    if nib >= 16 {
+                        if branch.value.is_empty() {
+                            return Ok(VerifiedAccountLookup::Absent);
+                        }
+                        let state =
+                            AccountState::decode(&branch.value).map_err(StoreError::RLPDecode)?;
+                        return Ok(VerifiedAccountLookup::Present(state));
+                    }
+                    pos += 1;
+                    match &branch.choices[nib] {
+                        NodeRef::Node(node, _) => {
+                            current = (**node).clone();
+                        }
+                        NodeRef::Hash(NodeHash::Inline((_, 0))) => {
+                            return Ok(VerifiedAccountLookup::Absent);
+                        }
+                        NodeRef::Hash(NodeHash::Inline((slice, len))) => {
+                            let n = usize::from(*len);
+                            current = Node::decode(&slice[..n]).map_err(StoreError::RLPDecode)?;
+                        }
+                        NodeRef::Hash(NodeHash::Hashed(expected_hash)) => {
+                            if should_stop() {
+                                return Ok(VerifiedAccountLookup::Cancelled);
+                            }
+                            let prefix = Nibbles::from_hex(path_slice[..pos].to_vec());
+                            current = read_and_verify(prefix, *expected_hash)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cryptographically hash-verified storage slot lookup against `storage_root` over this
+    /// pinned state view with flat-KV leaf shortcuts disabled and `fill_cache = false`.
+    ///
+    /// - Verifies `keccak(rlp) == expected_hash` on the root node and EVERY hashed child node
+    ///   along the path from `storage_root` to the leaf (rejecting stale or corrupted rows even
+    ///   if they are syntactically decodable).
+    /// - Distinguishes genuine Merkle absence (`VerifiedSlotLookup::Absent`) from missing or
+    ///   hash-mismatched trie nodes (`Err(StoreError::Custom(...))`).
+    /// - Checks `should_stop()` before EVERY backend node read so foreground admission or slice
+    ///   deadline expiry aborts mid-walk immediately.
+    pub fn verified_storage_slot_no_cache(
+        &self,
+        hashed_address: H256,
+        storage_root: H256,
+        slot: H256,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<VerifiedSlotLookup, StoreError> {
+        let pinned = &self.pinned;
+        if pinned.state_root == EMPTY_TRIE_HASH || storage_root == EMPTY_TRIE_HASH {
+            return Ok(VerifiedSlotLookup::Absent);
+        }
+        if should_stop() {
+            return Ok(VerifiedSlotLookup::Cancelled);
+        }
+        let no_cache_view: Arc<dyn StorageReadView> =
+            Arc::new(NoCacheReadView(Arc::clone(&pinned.read_view)));
+        let trie_db = TrieWrapper::new_pinned(
+            pinned.pinned_root.clone(),
+            Box::new(BackendTrieDB::new_for_storages_trie_only_with_view(
+                self.store.backend.clone(),
+                no_cache_view,
+            )),
+            Some(hashed_address),
+        );
+
+        let hashed_key = hash_key_fixed(&slot);
+        let full_path = Nibbles::from_bytes(&hashed_key);
+        let path_slice = full_path.as_ref();
+        let mut pos = 0usize;
+
+        let read_and_verify = |prefix: Nibbles, expected_hash: H256| -> Result<Node, StoreError> {
+            let rlp = trie_db
+                .get(prefix)?
+                .filter(|r| !r.is_empty())
+                .ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "missing storage trie node for expected hash {expected_hash:#x}"
+                    ))
+                })?;
+            let actual_hash = keccak(&rlp);
+            if actual_hash != expected_hash {
+                return Err(StoreError::Custom(format!(
+                    "storage trie node hash mismatch: expected {expected_hash:#x}, got {actual_hash:#x}"
+                )));
+            }
+            Node::decode(&rlp).map_err(StoreError::RLPDecode)
+        };
+
+        let mut current = read_and_verify(Nibbles::default(), storage_root)?;
+        loop {
+            match current {
+                Node::Leaf(leaf) => {
+                    if leaf.partial.as_ref() == &path_slice[pos..] {
+                        if leaf.value.is_empty() {
+                            return Ok(VerifiedSlotLookup::Absent);
+                        }
+                        let val = U256::decode(&leaf.value).map_err(StoreError::RLPDecode)?;
+                        return Ok(VerifiedSlotLookup::Present(val));
+                    }
+                    return Ok(VerifiedSlotLookup::Absent);
+                }
+                Node::Extension(ext) => {
+                    let pref = ext.prefix.as_ref();
+                    if !path_slice[pos..].starts_with(pref) {
+                        return Ok(VerifiedSlotLookup::Absent);
+                    }
+                    pos += pref.len();
+                    match ext.child {
+                        NodeRef::Node(node, _) => {
+                            current = (*node).clone();
+                        }
+                        NodeRef::Hash(NodeHash::Inline((slice, len))) => {
+                            let n = usize::from(len);
+                            if n == 0 {
+                                return Err(StoreError::Custom(
+                                    "empty inline child on storage extension node".to_string(),
+                                ));
+                            }
+                            current = Node::decode(&slice[..n]).map_err(StoreError::RLPDecode)?;
+                        }
+                        NodeRef::Hash(NodeHash::Hashed(expected_hash)) => {
+                            if should_stop() {
+                                return Ok(VerifiedSlotLookup::Cancelled);
+                            }
+                            let prefix = Nibbles::from_hex(path_slice[..pos].to_vec());
+                            current = read_and_verify(prefix, expected_hash)?;
+                        }
+                    }
+                }
+                Node::Branch(branch) => {
+                    if pos >= path_slice.len() || path_slice[pos] >= 16 {
+                        if branch.value.is_empty() {
+                            return Ok(VerifiedSlotLookup::Absent);
+                        }
+                        let val = U256::decode(&branch.value).map_err(StoreError::RLPDecode)?;
+                        return Ok(VerifiedSlotLookup::Present(val));
+                    }
+                    let choice = usize::from(path_slice[pos]);
+                    pos += 1;
+                    let child_ref = &branch.choices[choice];
+                    if !child_ref.is_valid() {
+                        return Ok(VerifiedSlotLookup::Absent);
+                    }
+                    match child_ref {
+                        NodeRef::Node(node, _) => {
+                            current = (**node).clone();
+                        }
+                        NodeRef::Hash(NodeHash::Inline((slice, len))) => {
+                            let n = usize::from(*len);
+                            if n == 0 {
+                                return Ok(VerifiedSlotLookup::Absent);
+                            }
+                            current = Node::decode(&slice[..n]).map_err(StoreError::RLPDecode)?;
+                        }
+                        NodeRef::Hash(NodeHash::Hashed(expected_hash)) => {
+                            if should_stop() {
+                                return Ok(VerifiedSlotLookup::Cancelled);
+                            }
+                            let prefix = Nibbles::from_hex(path_slice[..pos].to_vec());
+                            current = read_and_verify(prefix, *expected_hash)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the on-disk state root bound to this view iff the on-disk trie root matches
+    /// this pinned state's root directly (`flat_bound`, no deep-reorg overlay, and disk state
+    /// equals `state_root`), ensuring raw disk trie prefetch never warms obsolete ancestor state.
+    pub fn disk_trie_root_if_compatible(&self) -> Result<Option<H256>, StoreError> {
+        let pinned = &self.pinned;
+        if !pinned.flat_bound || pinned.cache.overlay_serves(pinned.state_root) {
+            return Ok(None);
+        }
+        let no_cache_view = NoCacheReadView(Arc::clone(&pinned.read_view));
+        let root = disk_state_root(&no_cache_view)?;
+        Ok((root == pinned.state_root).then_some(root))
+    }
+
+    /// Warms an explicit bounded set of deduplicated trie-node keys against this pinned snapshot
+    /// on the speculative `shard_queue` lane (never entering `ReadLane::Foreground`).
+    pub fn warm_trie_node_keys_speculative(
+        &self,
+        table: &'static str,
+        keys: Vec<Vec<u8>>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<TrieWarmOutcome, StoreError> {
+        let pinned = &self.pinned;
+        if !pinned.flat_bound || pinned.cache.overlay_serves(pinned.state_root) {
+            return Ok(TrieWarmOutcome::default());
+        }
+        let expiry = SpeculativeExpiry::from_parts(cancel, deadline);
+        self.store.warm_trie_node_keys_with_read_view_and_expiry(
+            Arc::clone(&pinned.read_view),
+            table,
+            keys,
+            &expiry,
+        )
+    }
+
     /// The state trie of this view's state, for a caller that changes it in memory to
     /// compute the roots of states built on this one. It reads through this view's
     /// snapshot, and nothing it holds is ever written to the database.
     pub fn open_working_state_trie(&self) -> Result<Trie, StoreError> {
         let pinned = &self.pinned;
-        self.store.open_state_trie_shared(
+        self.store.open_state_trie_pinned(
             pinned.state_root,
             pinned.read_view.clone(),
-            pinned.cache.clone(),
+            pinned.pinned_root.clone(),
             pinned.last_written.clone(),
         )
     }
@@ -9740,13 +12071,17 @@ impl StateView {
         storage_root: H256,
     ) -> Result<Trie, StoreError> {
         let pinned = &self.pinned;
-        self.store.open_storage_trie_shared(
+        let storage_last_written = if pinned.storage_flat_trusted {
+            pinned.last_written.clone()
+        } else {
+            Vec::new()
+        };
+        self.store.open_storage_trie_pinned(
             hashed_address,
-            pinned.state_root,
             storage_root,
             pinned.read_view.clone(),
-            pinned.cache.clone(),
-            pinned.last_written.clone(),
+            pinned.pinned_root.clone(),
+            storage_last_written,
         )
     }
 
@@ -9771,17 +12106,22 @@ impl StateView {
         }
         let value = if pinned.flat_bound
             && pinned.fkv_complete
-            && !pinned.cache.overlay_serves(pinned.state_root)
+            && pinned.storage_flat_trusted
+            && !pinned.pinned_root.overlay_serves()
         {
             let hashed_key = hash_key_fixed(&storage_key);
             let key = prefixed_storage_leaf_key(&hashed_address, &hashed_key);
-            if let Some(decoded) = pinned.cache.get_with(pinned.state_root, &key, |bytes| {
-                if bytes.is_empty() {
-                    Ok(None)
-                } else {
-                    U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
-                }
-            }) {
+            if let Some(decoded) =
+                pinned
+                    .pinned_root
+                    .get_storage_slot_with(hashed_address, &key, |bytes| {
+                        if bytes.is_empty() {
+                            Ok(None)
+                        } else {
+                            U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
+                        }
+                    })
+            {
                 decoded?
             } else {
                 let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
@@ -9808,13 +12148,17 @@ impl StateView {
                 decoded?
             }
         } else {
-            let storage_trie = self.store.open_storage_trie_shared(
+            let storage_last_written = if pinned.storage_flat_trusted {
+                pinned.last_written.clone()
+            } else {
+                Vec::new()
+            };
+            let storage_trie = self.store.open_storage_trie_pinned(
                 hashed_address,
-                pinned.state_root,
                 storage_root,
                 pinned.read_view.clone(),
-                pinned.cache.clone(),
-                pinned.last_written.clone(),
+                pinned.pinned_root.clone(),
+                storage_last_written,
             )?;
             storage_trie
                 .get(&hash_key_fixed(&storage_key))?
@@ -9846,6 +12190,7 @@ impl StateView {
             slots,
             measure_io,
             pinned.flat_bound,
+            pinned.storage_flat_trusted,
             &pinned.last_written,
             &pinned.cache,
             &pinned.read_view,
@@ -9870,6 +12215,7 @@ impl StateView {
             pinned.read_view.clone(),
             pinned.cache.clone(),
             pinned.last_written.clone(),
+            pinned.storage_flat_trusted,
         )?;
         if let Some(reads) = reads {
             reads.remember_slot((address, storage_key), value);
@@ -10110,18 +12456,24 @@ fn release_off_thread(pinned: Option<Arc<PinnedState>>) {
 /// Build the trie diff-layer, RCU-swap it into `trie_cache`, then clear the
 /// pending root. Swap MUST precede the clear so a woken reader sees the layer.
 /// On swap failure the root is still cleared so gated readers error, not deadlock.
+///
+/// Returns `Ok(true)` if a durable `STASHED_ACCEPTED_PREFIX` marker may exist on disk for
+/// `block_hash` and should be deleted after `flush_block_data` succeeds.
 #[allow(clippy::too_many_arguments)]
 fn apply_trie_phase1(
+    backend: &dyn StorageBackend,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
     pending_roots: &PendingTrieRoots,
+    stashed_accepted_blocks: &StashedAcceptedBlocks,
     parent_state_root: H256,
     child_state_root: H256,
     block_number: BlockNumber,
     block_hash: H256,
     account_updates: TrieNodesUpdate,
     storage_updates: Vec<(H256, TrieNodesUpdate)>,
-) -> Result<(), StoreError> {
-    let build: Result<(), StoreError> = (|| {
+    wiped_storages: Vec<H256>,
+) -> Result<bool, StoreError> {
+    let build: Result<bool, StoreError> = (|| {
         let total_nodes = account_updates.len().saturating_add(
             storage_updates
                 .iter()
@@ -10145,15 +12497,44 @@ fn apply_trie_phase1(
             .map_err(|_| StoreError::LockError)?
             .clone();
         let mut trie_mut = (*trie).clone();
-        trie_mut.put_batch(
+        // If `child_state_root` is currently occupied by a detached orphan layer while the
+        // incoming `parent_state_root` reaches the current disk root or active overlay, evict
+        // the detached orphan first so the reachable replay is never permanently shadowed.
+        if trie_mut.has_layer(child_state_root) && parent_state_root != child_state_root {
+            let disk = backend.begin_read()?;
+            let has_disk_root_node = disk.get(ACCOUNT_TRIE_NODES, &[])?.is_some();
+            if has_disk_root_node || trie_mut.overlay().is_some() {
+                let disk_root = disk_state_root(disk.as_ref())?;
+                let existing_reachable = trie_mut.chain_passes_through(child_state_root, disk_root)
+                    || trie_mut.overlay_serves(child_state_root);
+                let new_parent_reachable = trie_mut
+                    .chain_passes_through(parent_state_root, disk_root)
+                    || trie_mut.overlay_serves(parent_state_root);
+                if !existing_reachable && new_parent_reachable {
+                    trie_mut.evict_layer(child_state_root);
+                }
+            }
+        }
+        trie_mut.put_batch_with_wipes(
             parent_state_root,
             child_state_root,
             block_number,
             block_hash,
             new_layer,
+            wiped_storages,
         );
         *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
-        Ok(())
+        let needs_durable_clear = if let Ok(mut stashed) = stashed_accepted_blocks.write() {
+            let (set, order, overflowed) = &mut *stashed;
+            let removed = set.remove(&block_hash);
+            if removed && order.len() > set.len().saturating_mul(2).saturating_add(256) {
+                order.retain(|h| set.contains(h));
+            }
+            removed || *overflowed
+        } else {
+            true
+        };
+        Ok(needs_durable_clear)
     })();
     // Always clear the pending root, whether or not the swap succeeded: on success
     // readers see the installed layer; on failure (poisoning) the lock is poisoned
@@ -10187,11 +12568,43 @@ fn apply_trie_phase1(
 /// the full-sync and import tails, and it would leave the journal discontiguous with the
 /// on-disk root: surviving entries below a non-journaled commit describe pre-images
 /// relative to a root the disk has already moved past.
+#[derive(Clone, Copy)]
+struct FkvTrustRefs<'a> {
+    last_computed: &'a RwLock<Vec<u8>>,
+    complete: &'a std::sync::atomic::AtomicBool,
+    wipe_clean: &'a std::sync::atomic::AtomicBool,
+    legacy_allowed: &'a std::sync::atomic::AtomicBool,
+    deep_reorg_marker_active: &'a std::sync::atomic::AtomicBool,
+    deep_reorg_marker_lock: &'a Mutex<()>,
+    table_gen: &'a AtomicU64,
+    rebuild_required: &'a std::sync::atomic::AtomicBool,
+}
+
+/// RAII seqlock guard for flat-KV table clears/invalidations: increments `table_gen` to odd on
+/// construction and back to even on drop so concurrent snapshot binders never trust stale flat-KV
+/// flags against a cleared or invalidated table.
+struct FkvTableGenGuard<'a>(&'a AtomicU64);
+
+impl<'a> FkvTableGenGuard<'a> {
+    fn enter(table_gen: &'a AtomicU64) -> Self {
+        table_gen.fetch_add(1, Ordering::SeqCst);
+        Self(table_gen)
+    }
+}
+
+impl Drop for FkvTableGenGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn commit_trie_if_due(
     backend: &dyn StorageBackend,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
     commits: &TrieCommits,
     fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
+    fkv_trust: Option<FkvTrustRefs<'_>>,
     parent_state_root: H256,
     commit_depth: Option<usize>,
     is_batch: bool,
@@ -10209,23 +12622,33 @@ fn commit_trie_if_due(
         // Nothing to commit to disk, move on.
         return Ok(());
     };
-    commit_to_disk(backend, fkv_ctl, trie_cache, commits, &trie, root, is_batch)
+    commit_to_disk_with_fkv_trust(
+        backend, fkv_ctl, trie_cache, commits, fkv_trust, &trie, root, is_batch,
+    )
 }
 
-/// Flush the layer at `root` and all older ancestors to disk, then prune them from the
-/// in-memory cache (Phases 2 and 3 of the persistence pipeline).
-///
-/// `trie` must be the current cache snapshot and `root` a committable layer (as returned
-/// by [`TrieLayerCache::get_commitable`]). A `root` that is not a layer commits nothing.
-///
-/// Reused by both the per-block path ([`commit_trie_if_due`]) and the forkchoice-driven
-/// flush ([`PersistMessage::Commit`]): without the latter, an execute-all-then-one-forkchoice
-/// flow (block import) would never persist, because the commit step only runs while blocks execute.
+#[cfg(test)]
 fn commit_to_disk(
     backend: &dyn StorageBackend,
     fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
     trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
     commits: &TrieCommits,
+    trie: &Arc<TrieLayerCache>,
+    root: H256,
+    is_batch: bool,
+) -> Result<(), StoreError> {
+    commit_to_disk_with_fkv_trust(
+        backend, fkv_ctl, trie_cache, commits, None, trie, root, is_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_to_disk_with_fkv_trust(
+    backend: &dyn StorageBackend,
+    fkv_ctl: &SyncSender<FKVGeneratorControlMessage>,
+    trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,
+    commits: &TrieCommits,
+    fkv_trust: Option<FkvTrustRefs<'_>>,
     trie: &Arc<TrieLayerCache>,
     root: H256,
     is_batch: bool,
@@ -10269,22 +12692,36 @@ fn commit_to_disk(
         .get(MISC_VALUES, "last_written".as_bytes())?
         .unwrap_or_default();
 
-    let mut write_tx = backend.begin_write()?;
-
-    // Before encoding, accounts have only the account address as their path, while storage keys have
-    // the account address (32 bytes) + storage path (up to 32 bytes).
-
-    // Snapshot the overlay (if any) BEFORE commit so reconciliation can fold its entries
-    // into this write batch. After a deep reorg, the first
-    // new-chain commit advances disk from the OLD chain's edge `D` directly to the new
-    // chain's tip `T` in a single atomic write; the overlay supplies the bridge for keys
-    // layer_T does not touch. Only meaningful when `!is_batch`: the legacy batch-store path
-    // (`wait_for_flush == true`) is the one path that does not journal.
-    let overlay_for_reconciliation = if !is_batch {
+    // Snapshot the overlay ONLY if `root` actually descends from the overlay's pivot
+    // (`trie.overlay_serves(root)`). If forkchoice switched back to a disk-rooted branch before
+    // the overlay reconciled, folding an unrelated overlay into that branch's commit would
+    // overwrite untouched subtrees from the wrong pivot; instead we commit the disk-rooted branch
+    // directly (only after verifying it actually reaches `disk_root`, so a detached orphan can
+    // neither corrupt disk nor drop a live overlay) and clear the invalidated overlay below.
+    let overlay_for_reconciliation = if !is_batch && trie.overlay_serves(root) {
         trie.overlay().cloned()
     } else {
         None
     };
+    let drop_unrelated_overlay =
+        !is_batch && overlay_for_reconciliation.is_none() && trie.overlay().is_some();
+    if drop_unrelated_overlay {
+        let disk_root = disk_state_root(read_view.as_ref())?;
+        if !trie.chain_passes_through(root, disk_root) {
+            warn!(
+                root = %format!("{root:#x}"),
+                disk_root = %format!("{disk_root:#x}"),
+                "Skipping trie commit for detached branch that reaches neither active overlay nor disk_root"
+            );
+            let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+            return Ok(());
+        }
+    }
+
+    let mut write_tx = backend.begin_write()?;
+
+    // Before encoding, accounts have only the account address as their path, while storage keys have
+    // the account address (32 bytes) + storage path (up to 32 bytes).
 
     // While an overlay is installed, commit only the bottom layer per pass. The
     // The reconciliation below is defined for a single layer at the pivot
@@ -10296,7 +12733,12 @@ fn commit_to_disk(
     // corrupting a future unwind. The backlog above `T` drains in later passes,
     // after this commit clears the overlay (see `trie_mut.clear_overlay` below).
     let root = if overlay_for_reconciliation.is_some() {
-        trie.bottom_layer_root(root)
+        trie.bottom_layer_root(root).ok_or_else(|| {
+            let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+            StoreError::Custom(format!(
+                "cannot reconcile deep-reorg overlay from {root:#x}: cyclic trie layer chain"
+            ))
+        })?
     } else {
         root
     };
@@ -10321,19 +12763,43 @@ fn commit_to_disk(
 
     // Deep-reorg reconciliation is a single new-chain commit advancing disk to the pivot
     // tip `T`; it must map to exactly one committed layer. A multi-layer commit with an
-    // overlay installed would mean a backlog accumulated between overlay install and
+    // overlay installed would mean a backlog or cycle accumulated between overlay install and
     // flush, corrupting the [T, D] delete_range below.
-    debug_assert!(
-        overlay_for_reconciliation.is_none() || committed_layers.len() == 1,
-        "overlay-backed reconciliation must commit exactly one layer (T), got {}",
-        committed_layers.len()
-    );
+    if overlay_for_reconciliation.is_some() && committed_layers.len() != 1 {
+        let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+        return Err(StoreError::Custom(format!(
+            "overlay-backed reconciliation must commit exactly one layer (T), got {}",
+            committed_layers.len()
+        )));
+    }
 
-    // Reconciliation: overlay entries the new chain has NOT rewritten must be
+    // Precompute wiped account storage prefixes across the layers being committed so
+    // deep-reorg overlay reconciliation never restores a pre-wipe slot into `extra_writes`.
+    let has_any_wipe = committed_layers
+        .iter()
+        .any(|l| !l.wiped_storages.is_empty());
+    let wiped_prefixes_reconcile: rustc_hash::FxHashSet<[u8; 66]> =
+        if overlay_for_reconciliation.is_some() && has_any_wipe {
+            committed_layers
+                .iter()
+                .flat_map(|l| l.wiped_storages.iter())
+                .map(|acct| {
+                    let head = crate::layering::account_leaf_key(acct);
+                    let mut p = [0u8; 66];
+                    p[..65].copy_from_slice(&head);
+                    p[65] = 17;
+                    p
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
+
+    // Reconciliation: overlay entries the new chain has NOT rewritten (and NOT wiped) must be
     // bridged onto disk so disk fully reflects the pivot->T transition. Keys any committed
-    // layer touches are skipped (the layer wins, its value is the post-T state). Overlay-only
-    // entries with `None` become an empty-value write -> deleted on disk, matching the
-    // "absent at pivot" semantics.
+    // layer touches are skipped (the layer wins, its value is the post-T state), and
+    // `StorageFlat` entries under an account wiped by the new chain are skipped in O(1) via
+    // `wiped_prefixes_reconcile` so the wipe barrier is never undone by stale pivot values.
     let extra_writes: Vec<(Vec<u8>, Vec<u8>)> = match &overlay_for_reconciliation {
         Some(overlay) => {
             let layer_keys: SeededHashSet<&Vec<u8>> = committed_layers
@@ -10342,7 +12808,13 @@ fn commit_to_disk(
                 .collect();
             overlay
                 .iter_all_entries()
-                .filter(|(_, key, _)| !layer_keys.contains(key))
+                .filter(|(cf, key, _)| {
+                    !layer_keys.contains(key)
+                        && !(*cf == OverlayCf::StorageFlat
+                            && key.len() >= 66
+                            && !wiped_prefixes_reconcile.is_empty()
+                            && wiped_prefixes_reconcile.contains(&key[..66]))
+                })
                 .map(|(_, key, value)| (key.clone(), value.clone().unwrap_or_default()))
                 .collect()
         }
@@ -10352,6 +12824,55 @@ fn commit_to_disk(
     let reorg_heights = overlay_for_reconciliation
         .as_ref()
         .map(|ov| (ov.to_block(), ov.from_block()));
+
+    // Pre-index `pivot_overlay`'s `StorageFlat` rows by 66-byte account prefix ONCE so
+    // journaled wipes under deep-reorg reconciliation run in O(1) lookup per wiped account
+    // instead of scanning the whole overlay per wiped account.
+    type OverlayStorageByAcct = rustc_hash::FxHashMap<[u8; 66], Vec<(Vec<u8>, Option<Vec<u8>>)>>;
+    let overlay_storage_by_acct: OverlayStorageByAcct =
+        if has_any_wipe && let Some(ov) = overlay_for_reconciliation.as_ref() {
+            let mut by_acct: OverlayStorageByAcct = Default::default();
+            for (cf, key, pivot_val) in ov.iter_all_entries() {
+                if cf == OverlayCf::StorageFlat && key.len() == 131 {
+                    let mut p = [0u8; 66];
+                    p.copy_from_slice(&key[..66]);
+                    by_acct
+                        .entry(p)
+                        .or_default()
+                        .push((key.clone(), pivot_val.clone()));
+                }
+            }
+            by_acct
+        } else {
+            Default::default()
+        };
+
+    // If deep-reorg reconciliation unwinds to or below the block height at which clean FKV
+    // generation completed (or if no completion height was recorded), some unwound journal
+    // entries may have skipped flat leaves past the generator frontier while the generator
+    // later wrote old-chain values un-journaled. Atomically invalidate flat-KV trust so
+    // reads fall back to the always-journaled trie until clean regeneration.
+    let mut invalidate_fkv_on_commit = if let Some((t, _d)) = reorg_heights {
+        let complete_height = read_view
+            .get(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY)?
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes.as_slice()).ok())
+            .map(u64::from_be_bytes);
+        complete_height.is_none_or(|h| t <= h)
+    } else {
+        false
+    };
+    let may_delete_deep_reorg_marker =
+        (!is_batch && reorg_heights.is_some()) || drop_unrelated_overlay;
+    let _marker_lock = if may_delete_deep_reorg_marker {
+        fkv_trust.map(|t| {
+            t.deep_reorg_marker_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        })
+    } else {
+        None
+    };
+    let mut deleted_deep_reorg_marker = false;
 
     // Layers at or below finality are committed without a journal entry. An entry only
     // serves a reorg that unwinds its block, and finality pruning deletes every entry at
@@ -10389,6 +12910,12 @@ fn commit_to_disk(
     // For large state diffs this is O(N) extra reads on the per-block critical path.
     // A follow-up could batch these via `multi_get_cf` if profiling shows it's significant.
     let mut overlay: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
+    // Per-account staged `STORAGE_FLATKEYVALUE` writes within this commit batch, maintained
+    // ONLY when at least one committed layer has a storage wipe (`has_any_wipe`). Works
+    // identically for journal-free multi-layer flushes AND avoids O(batch_size) scans per wipe.
+    type StagedStorageAccountMap = rustc_hash::FxHashMap<Vec<u8>, Option<Vec<u8>>>;
+    let mut staged_storage_by_acct: rustc_hash::FxHashMap<[u8; 66], StagedStorageAccountMap> =
+        Default::default();
 
     // From before the first write, which some backends show at once, until the swap below
     // drops the committed layers from the cache, a reader may see either side of each write;
@@ -10495,6 +13022,194 @@ fn commit_to_disk(
             }
         }
 
+        // Delete stale flat-KV storage rows for any account whose storage was wiped in this
+        // layer BEFORE applying this layer's new slot writes (so recreated accounts keep only
+        // their post-wipe slots and never expose pre-wipe flat-KV values).
+        //
+        // - For journal-free commits (`!journal_layer` and `last_written >= prefix_end`), uses
+        //   O(1) `delete_range` on `STORAGE_FLATKEYVALUE` plus O(staged_for_account) cleanup
+        //   (zero historical disk scan).
+        // - For journaled commits, captures exact pre-images (including any pivot-overlay
+        //   pre-images for slots the old chain deleted on disk) into `journal_storage_flat`.
+        let mut wiped_journaled: rustc_hash::FxHashSet<Vec<u8>> = Default::default();
+        if !layer.wiped_storages.is_empty() {
+            for &account_hash in &layer.wiped_storages {
+                let head = crate::layering::account_leaf_key(&account_hash);
+                let mut prefix = [0u8; 66];
+                prefix[..65].copy_from_slice(&head);
+                prefix[65] = 17;
+                let mut prefix_end = prefix;
+                prefix_end[65] = 18;
+
+                let staged_acct = staged_storage_by_acct.remove(&prefix).unwrap_or_default();
+
+                if !journal_layer
+                    && pivot_overlay.is_none()
+                    && last_written.as_slice() >= prefix_end.as_slice()
+                {
+                    result = write_tx.delete_range(STORAGE_FLATKEYVALUE, &prefix, &prefix_end);
+                    if result.is_err() {
+                        break 'layers;
+                    }
+                    for (key, prev) in staged_acct {
+                        if prev.is_some() {
+                            result = write_tx.delete(STORAGE_FLATKEYVALUE, &key);
+                            if result.is_err() {
+                                break 'layers;
+                            }
+                        }
+                        if track_overlay {
+                            overlay.insert(key, None);
+                        }
+                    }
+                    continue;
+                }
+
+                let mut keys_to_delete: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+                // 1) Staged slots written by earlier layers in this multi-layer commit batch.
+                for (k, v) in &staged_acct {
+                    if k.as_slice() <= last_written.as_slice() && v.is_some() {
+                        keys_to_delete.push((k.clone(), v.clone()));
+                    }
+                }
+                // 2) Existing on-disk flat-KV rows under `prefix`, bounded to
+                //    `MAX_JOURNALED_WIPE_SLOTS` on journaled commits so a huge historical wipe
+                //    cannot stall the single persist worker (excess falls back to O(1)
+                //    `delete_range` + atomic flat-KV invalidation, keeping rollback 100% safe).
+                let iter_res = read_view.prefix_iterator(STORAGE_FLATKEYVALUE, &prefix);
+                let iter = match iter_res {
+                    Ok(it) => it,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'layers;
+                    }
+                };
+                let mut exceeded_journal_wipe_cap = false;
+                let mut scanned_steps = 0usize;
+                const MAX_JOURNALED_WIPE_SCAN_STEPS: usize = MAX_JOURNALED_WIPE_SLOTS * 2;
+                for item in iter {
+                    let (k, v) = match item {
+                        Ok(kv) => kv,
+                        Err(e) => {
+                            result = Err(e);
+                            break 'layers;
+                        }
+                    };
+                    if !k.starts_with(&prefix) {
+                        break;
+                    }
+                    scanned_steps += 1;
+                    if journal_layer && scanned_steps > MAX_JOURNALED_WIPE_SCAN_STEPS {
+                        exceeded_journal_wipe_cap = true;
+                        break;
+                    }
+                    if k.len() != 131 || k.as_ref() > last_written.as_slice() {
+                        continue;
+                    }
+                    let key_vec = k.into_vec();
+                    if staged_acct.contains_key(&key_vec) || overlay.contains_key(&key_vec) {
+                        continue;
+                    }
+                    if journal_layer && keys_to_delete.len() >= MAX_JOURNALED_WIPE_SLOTS {
+                        exceeded_journal_wipe_cap = true;
+                        break;
+                    }
+                    let prev = match pivot_overlay
+                        .and_then(|ov| ov.lookup(OverlayCf::StorageFlat, &key_vec))
+                    {
+                        Some(pv) => pv,
+                        None => Some(v.into_vec()),
+                    };
+                    keys_to_delete.push((key_vec, prev));
+                }
+
+                // Also verify pivot-only pre-images (slots the old chain deleted on disk) fit
+                // within `MAX_JOURNALED_WIPE_SLOTS` before emitting per-slot journal entries.
+                if !exceeded_journal_wipe_cap
+                    && journal_layer
+                    && let Some(ov_slots) = overlay_storage_by_acct.get(&prefix)
+                    && keys_to_delete.len().saturating_add(ov_slots.len())
+                        > MAX_JOURNALED_WIPE_SLOTS
+                {
+                    exceeded_journal_wipe_cap = true;
+                }
+
+                if exceeded_journal_wipe_cap {
+                    // Too many historical slots for synchronous reverse-diff journaling: issue
+                    // O(1) range delete and invalidate flat-KV trust so any subsequent rollback
+                    // falls back to the always-journaled storage trie.
+                    result = write_tx.delete_range(STORAGE_FLATKEYVALUE, &prefix, &prefix_end);
+                    if result.is_err() {
+                        break 'layers;
+                    }
+                    for (key, prev) in staged_acct {
+                        if prev.is_some() {
+                            result = write_tx.delete(STORAGE_FLATKEYVALUE, &key);
+                            if result.is_err() {
+                                break 'layers;
+                            }
+                        }
+                        if track_overlay {
+                            overlay.insert(key, None);
+                        }
+                    }
+                    invalidate_fkv_on_commit = true;
+                    continue;
+                }
+
+                // Use O(1) `delete_range` whenever the entire account prefix is within
+                // `last_written` (avoiding N per-slot RocksDB tombstones), plus point deletes
+                // for any earlier intra-batch staged puts so RocksDB WriteBatch drops them.
+                if last_written.as_slice() >= prefix_end.as_slice() {
+                    result = write_tx.delete_range(STORAGE_FLATKEYVALUE, &prefix, &prefix_end);
+                    if result.is_err() {
+                        break 'layers;
+                    }
+                    for (key, prev) in &staged_acct {
+                        if prev.is_some() {
+                            result = write_tx.delete(STORAGE_FLATKEYVALUE, key);
+                            if result.is_err() {
+                                break 'layers;
+                            }
+                        }
+                    }
+                    for (key, prev) in keys_to_delete {
+                        if journal_layer && wiped_journaled.insert(key.clone()) {
+                            journal_storage_flat.push((key.clone(), prev));
+                        }
+                        if track_overlay {
+                            overlay.insert(key, None);
+                        }
+                    }
+                } else {
+                    for (key, prev) in keys_to_delete {
+                        result = write_tx.delete(STORAGE_FLATKEYVALUE, &key);
+                        if result.is_err() {
+                            break 'layers;
+                        }
+                        if journal_layer && wiped_journaled.insert(key.clone()) {
+                            journal_storage_flat.push((key.clone(), prev));
+                        }
+                        if track_overlay {
+                            overlay.insert(key, None);
+                        }
+                    }
+                }
+                // 3) Deep-reorg reconciliation: preserve pivot pre-images (O(1) pre-indexed)
+                //    for any slot under this wiped account that the old chain deleted on disk.
+                if journal_layer && let Some(ov_slots) = overlay_storage_by_acct.get(&prefix) {
+                    for (key, pivot_val) in ov_slots {
+                        if key.as_slice() <= last_written.as_slice()
+                            && pivot_val.is_some()
+                            && wiped_journaled.insert(key.clone())
+                        {
+                            journal_storage_flat.push((key.clone(), pivot_val.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
         for (key, value) in layer.nodes.iter().chain(extra.iter()) {
             let (is_leaf, is_account) = classify_trie_key(key.len());
 
@@ -10514,8 +13229,9 @@ fn commit_to_disk(
 
             // Pre-image: the intra-batch overlay wins over the pivot overlay, which wins
             // over disk, so multi-layer commits record each block's true pre-state and the
-            // reconciliation layer records the pivot's. Skipped for layers that don't journal.
-            let prev_value = if journal_layer {
+            // reconciliation layer records the pivot's. Skipped for layers that don't journal
+            // or keys already journaled by the storage-wipe sweep above.
+            let prev_value = if journal_layer && !wiped_journaled.contains(key) {
                 match overlay.get(key) {
                     Some(v) => Some(v.clone()),
                     None => match pivot_overlay
@@ -10564,6 +13280,19 @@ fn commit_to_disk(
             }
             // Advance the overlay so a later block in this same commit sees this
             // block's write as its pre-image.
+            if has_any_wipe && is_leaf && !is_account && key.len() == 131 {
+                let mut acct_prefix = [0u8; 66];
+                acct_prefix.copy_from_slice(&key[..66]);
+                let staged_val = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.clone())
+                };
+                staged_storage_by_acct
+                    .entry(acct_prefix)
+                    .or_default()
+                    .insert(key.clone(), staged_val);
+            }
             if track_overlay {
                 overlay.insert(key.clone(), new_value);
             }
@@ -10597,6 +13326,7 @@ fn commit_to_disk(
                 if result.is_err() {
                     break 'layers;
                 }
+                deleted_deep_reorg_marker = true;
             } else {
                 error!(
                     block_number = layer.block_number,
@@ -10632,6 +13362,52 @@ fn commit_to_disk(
         }
     }
 
+    if result.is_ok() && drop_unrelated_overlay {
+        // Disk is advancing on a disk-rooted branch without reconciling the old reorg overlay, so
+        // any persisted deep-reorg marker for the old overlay is now obsolete.
+        result = write_tx.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY);
+        if result.is_ok() {
+            deleted_deep_reorg_marker = true;
+        }
+    }
+
+    if result.is_ok() && invalidate_fkv_on_commit {
+        // Atomically invalidate flat-KV trust markers on disk in the exact same write batch
+        // so neither live reads nor a post-crash restart can trust un-journaled flat rows.
+        for key in [
+            "last_written".as_bytes(),
+            FKV_WIPE_CLEAN_VERSION_KEY,
+            FKV_WIPE_CLEAN_GEN_KEY,
+            FKV_COMPLETE_AT_HEIGHT_KEY,
+        ] {
+            result = write_tx.delete(MISC_VALUES, key);
+            if result.is_err() {
+                break;
+            }
+        }
+    }
+
+    // Clear in-memory flat-KV trust under the `fkv_table_gen` seqlock BEFORE committing the
+    // invalidation write batch and BEFORE dropping the reorg overlay or releasing committed
+    // layers so no concurrent reader ever sees the un-overlaid disk with stale flat trust, and
+    // force `flatkeyvalue_generator` to clear and cleanly rebuild before certifying again.
+    let _invalidation_gen_guard = if result.is_ok()
+        && invalidate_fkv_on_commit
+        && let Some(trust) = fkv_trust
+    {
+        let guard = FkvTableGenGuard::enter(trust.table_gen);
+        trust.wipe_clean.store(false, Ordering::SeqCst);
+        trust.legacy_allowed.store(false, Ordering::SeqCst);
+        trust.complete.store(false, Ordering::SeqCst);
+        trust.rebuild_required.store(true, Ordering::SeqCst);
+        if let Ok(mut lw) = trust.last_computed.write() {
+            *lw = Vec::new();
+        }
+        Some(guard)
+    } else {
+        None
+    };
+
     if result.is_ok() {
         #[cfg(any(test, feature = "testing"))]
         let (top, detail) = {
@@ -10651,15 +13427,31 @@ fn commit_to_disk(
         result = write_tx.commit();
         if result.is_ok() {
             crash_point!(TrieAfterWrite, top, detail);
+            if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
+                trust
+                    .deep_reorg_marker_active
+                    .store(false, Ordering::SeqCst);
+            }
+        } else if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
+            let still_present = backend
+                .begin_read()
+                .ok()
+                .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
+                .is_none_or(|v| v.is_some());
+            trust
+                .deep_reorg_marker_active
+                .store(still_present, Ordering::SeqCst);
         }
     }
+    drop(_marker_lock);
+    drop(_invalidation_gen_guard);
     // We want to send this message even if there was an error during the batch write
     let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
     result?;
 
-    // Reconciliation succeeded: drop the overlay from the cache. Subsequent
-    // commits revert to the normal one-block path.
-    if overlay_for_reconciliation.is_some() {
+    // Clear the overlay once either reconciliation succeeded OR a disk-rooted commit advanced disk
+    // past the base state the unrelated overlay was built against.
+    if overlay_for_reconciliation.is_some() || drop_unrelated_overlay {
         trie_mut.clear_overlay();
     }
 
@@ -10711,162 +13503,396 @@ fn journal_skip_ceiling(read_view: &dyn StorageReadView) -> Option<BlockNumber> 
     }
 }
 
+/// Clears `table` using small O(1) prefix `delete_range` slices while polling `control_rx`
+/// between slices so `commit_to_disk`'s rendezvous `Stop` message is never stalled by a huge
+/// legacy flat-KV table, and strictly propagates every backend/iterator error.
+fn clear_flat_table_interruptible(
+    backend: &dyn StorageBackend,
+    table: &'static str,
+    control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
+) -> Result<(), StoreError> {
+    // 16 nibble buckets (`0x00..0x01` .. `0x0f..0x10`) plus `[0x10..0xff)` cover every normal
+    // nibble-encoded flat-KV key in O(1) per slice with zero unbounded WriteBatch.
+    for prefix in 0u8..16u8 {
+        fkv_check_for_stop_msg(control_rx)?;
+        let mut tx = backend.begin_write()?;
+        tx.delete_range(table, &[prefix], &[prefix + 1])?;
+        tx.commit()?;
+    }
+    fkv_check_for_stop_msg(control_rx)?;
+    {
+        let mut tx = backend.begin_write()?;
+        tx.delete_range(table, &[16u8], &[0xffu8])?;
+        tx.commit()?;
+    }
+    // Also clean up any hypothetical key starting with `0xff` in bounded chunks, propagating
+    // every iterator error (never treating `Err` as end-of-table).
+    const TAIL_CHUNK: usize = 4_096;
+    loop {
+        fkv_check_for_stop_msg(control_rx)?;
+        let read_tx = backend.begin_read()?;
+        let iter = read_tx.prefix_iterator(table, &[0xffu8])?;
+        let mut keys = Vec::new();
+        for item in iter {
+            let (k, _) = item?;
+            if !k.starts_with(&[0xffu8]) {
+                break;
+            }
+            keys.push(k.into_vec());
+            if keys.len() >= TAIL_CHUNK {
+                break;
+            }
+        }
+        drop(read_tx);
+        if keys.is_empty() {
+            break;
+        }
+        let mut tx = backend.begin_write()?;
+        for k in &keys {
+            tx.delete(table, k)?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn fkv_wait_for_continue(
+    control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
+) -> Result<bool, StoreError> {
+    match control_rx.recv() {
+        Ok(FKVGeneratorControlMessage::Continue) => Ok(true),
+        Ok(FKVGeneratorControlMessage::Stop) => {
+            Err(StoreError::Custom("Unexpected Stop message".to_string()))
+        }
+        Err(std::sync::mpsc::RecvError) => {
+            info!("Store closed, stopping FlatKeyValue generation.");
+            Ok(false)
+        }
+    }
+}
+
 // NOTE: we don't receive `Store` here to avoid cyclic dependencies
 // with the other end of `control_rx`
+#[allow(clippy::too_many_arguments)]
 fn flatkeyvalue_generator(
     backend: &Arc<dyn StorageBackend>,
     last_computed_fkv: &RwLock<Vec<u8>>,
     fkv_complete: &std::sync::atomic::AtomicBool,
+    fkv_wipe_clean: &std::sync::atomic::AtomicBool,
+    fkv_legacy_allowed: &std::sync::atomic::AtomicBool,
+    fkv_table_gen: &AtomicU64,
+    fkv_rebuild_required: &std::sync::atomic::AtomicBool,
     control_rx: &std::sync::mpsc::Receiver<FKVGeneratorControlMessage>,
 ) -> Result<(), StoreError> {
     info!("Generation of FlatKeyValue started.");
-    let initial_last_written = backend
-        .begin_read()?
-        .get(MISC_VALUES, "last_written".as_bytes())?
-        .unwrap_or_default();
 
-    if initial_last_written.is_empty() {
-        // First time generating the FKV. Remove all FKV entries just in case
-        backend.clear_table(ACCOUNT_FLATKEYVALUE)?;
-        crash_point!(FlatKeyValueAccountsCleared);
-        backend.clear_table(STORAGE_FLATKEYVALUE)?;
-        crash_point!(FlatKeyValueStorageCleared);
-    } else if initial_last_written == [0xff] {
-        // FKV was already generated
-        info!("FlatKeyValue already generated. Skipping.");
-        return Ok(());
-    }
+    'rebuild: loop {
+        let forced_rebuild = fkv_rebuild_required.swap(false, Ordering::SeqCst);
+        let (initial_last_written, wipe_clean_gen) = {
+            let tx = backend.begin_read()?;
+            let last = tx
+                .get(MISC_VALUES, "last_written".as_bytes())?
+                .unwrap_or_default();
+            let gen_clean = tx
+                .get(MISC_VALUES, FKV_WIPE_CLEAN_GEN_KEY)?
+                .is_some_and(|v| v == [FKV_WIPE_CLEAN_VERSION]);
+            (last, gen_clean)
+        };
 
-    loop {
-        // Acquire a fresh read view per iteration so updates performed while the
-        // generator is paused are visible after a Continue signal.
-        let read_tx = backend.begin_read()?;
-        // A missing root row means there is no state to generate from yet, not an empty one.
-        let root = read_tx
-            .get(ACCOUNT_TRIE_NODES, &[])?
-            .ok_or(StoreError::MissingLatestBlockNumber)?;
-        let state_root = root_of_row(Some(&root))?;
-
-        let last_written = read_tx
-            .get(MISC_VALUES, "last_written".as_bytes())?
-            .unwrap_or_default();
-        let last_written_account = last_written
-            .get(0..64)
-            .map(|v| Nibbles::from_hex(v.to_vec()))
-            .unwrap_or_default();
-        let mut last_written_storage = last_written
-            .get(66..130)
-            .map(|v| Nibbles::from_hex(v.to_vec()))
-            .unwrap_or_default();
-
-        debug!("Starting FlatKeyValue loop pivot={last_written:?} SR={state_root:x}");
-
-        let mut ctr = 0;
-        let mut write_txn = backend.begin_write()?;
-        let mut iter = Trie::open(
-            Box::new(BackendTrieDB::new_for_accounts_with_view(
-                backend.clone(),
-                read_tx.clone(),
-                last_written,
-            )?),
-            state_root,
-        )
-        .into_iter();
-        if last_written_account > Nibbles::default() {
-            iter.advance(last_written_account.to_bytes())?;
+        if !forced_rebuild && initial_last_written == [0xff] {
+            // FKV was already generated (either cleanly under wipe-safe barriers, or on an
+            // upgraded legacy DB that keeps `storage_flat_reads_wipe_safe() == false` while
+            // serving its existing flat table without triggering an intrusive full-table
+            // clear/rebuild on boot before Auth-RPC readiness). Park cleanly so any subsequent
+            // deep-reorg invalidation (`fkv_rebuild_required`) can wake a clean rebuild and
+            // `commit_to_disk`'s Stop/Continue rendezvous never stalls.
+            info!("FlatKeyValue already generated. Parked for rebuild signals.");
+            loop {
+                match control_rx.recv() {
+                    Ok(FKVGeneratorControlMessage::Continue) => {
+                        if fkv_rebuild_required.load(Ordering::SeqCst) {
+                            continue 'rebuild;
+                        }
+                    }
+                    Ok(FKVGeneratorControlMessage::Stop) => {}
+                    Err(std::sync::mpsc::RecvError) => {
+                        debug!("Closing FlatKeyValue generator.");
+                        return Ok(());
+                    }
+                }
+            }
         }
-        let res = iter.try_for_each(|(path, node)| -> Result<(), StoreError> {
-            let Node::Leaf(node) = node else {
-                return Ok(());
-            };
-            let account_state = AccountState::decode(&node.value)?;
-            let account_hash = H256::from_slice(&path.to_bytes());
-            write_txn.put(MISC_VALUES, "last_written".as_bytes(), path.as_ref())?;
-            write_txn.put(ACCOUNT_FLATKEYVALUE, path.as_ref(), &node.value)?;
-            ctr += 1;
-            if ctr > 10_000 {
-                #[cfg(any(test, feature = "testing"))]
-                let detail = || format!("frontier={}", hex_bytes(path.as_ref()));
-                crash_point!(FlatKeyValueBeforeWrite, None, detail);
-                write_txn.commit()?;
-                crash_point!(FlatKeyValueAfterWrite, None, detail);
-                write_txn = backend.begin_write()?;
+
+        if forced_rebuild || initial_last_written.is_empty() || !wipe_clean_gen {
+            // First time generating FKV, upgrading a legacy unversioned FKV table, OR rebuilding
+            // after deep-reorg invalidation: clear both flat tables interruptibly under the
+            // `fkv_table_gen` seqlock before scanning from the reconciled trie.
+            let clear_res: Result<bool, StoreError> = (|| {
+                let _gen_guard = FkvTableGenGuard::enter(fkv_table_gen);
+                fkv_wipe_clean.store(false, Ordering::SeqCst);
+                fkv_legacy_allowed.store(false, Ordering::SeqCst);
+                fkv_complete.store(false, Ordering::SeqCst);
                 *last_computed_fkv
                     .write()
-                    .map_err(|_| StoreError::LockError)? = path.as_ref().to_vec();
-                ctr = 0;
+                    .map_err(|_| StoreError::LockError)? = Vec::new();
+                // Mark disk clean-generation invalid BEFORE clearing so an interrupted/crashed
+                // clear always restarts clearing cleanly.
+                {
+                    let mut pre_tx = backend.begin_write()?;
+                    pre_tx.delete(MISC_VALUES, "last_written".as_bytes())?;
+                    pre_tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY)?;
+                    pre_tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_GEN_KEY)?;
+                    pre_tx.delete(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY)?;
+                    pre_tx.commit()?;
+                }
+                clear_flat_table_interruptible(backend.as_ref(), ACCOUNT_FLATKEYVALUE, control_rx)?;
+                crash_point!(FlatKeyValueAccountsCleared);
+                clear_flat_table_interruptible(backend.as_ref(), STORAGE_FLATKEYVALUE, control_rx)?;
+                crash_point!(FlatKeyValueStorageCleared);
+                if fkv_rebuild_required.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                let mut mark_tx = backend.begin_write()?;
+                mark_tx.put(
+                    MISC_VALUES,
+                    FKV_WIPE_CLEAN_GEN_KEY,
+                    &[FKV_WIPE_CLEAN_VERSION],
+                )?;
+                mark_tx.commit()?;
+                *last_computed_fkv
+                    .write()
+                    .map_err(|_| StoreError::LockError)? = vec![0u8; 64];
+                Ok(true)
+            })();
+            match clear_res {
+                Ok(true) => {}
+                Ok(false) => {
+                    continue 'rebuild;
+                }
+                Err(StoreError::PivotChanged) => {
+                    // Interrupted mid-clear: wait for `Continue` (if a Stop occurred) and restart
+                    // `'rebuild` so both tables are guaranteed completely cleared before scanning.
+                    fkv_rebuild_required.store(true, Ordering::SeqCst);
+                    if !fkv_wait_for_continue(control_rx)? {
+                        return Ok(());
+                    }
+                    continue 'rebuild;
+                }
+                Err(err) => return Err(err),
             }
+        }
 
-            let mut iter_inner = Trie::open(
-                Box::new(BackendTrieDB::new_for_account_storage_with_view(
+        loop {
+            if fkv_rebuild_required.load(Ordering::SeqCst) {
+                continue 'rebuild;
+            }
+            // Acquire a fresh read view per iteration so updates performed while the
+            // generator is paused are visible after a Continue signal.
+            let read_tx = backend.begin_read()?;
+            // A missing root row means there is no state to generate from yet, not an empty one.
+            let root = read_tx
+                .get(ACCOUNT_TRIE_NODES, &[])?
+                .ok_or(StoreError::MissingLatestBlockNumber)?;
+            let state_root = root_of_row(Some(&root))?;
+
+            let last_written = read_tx
+                .get(MISC_VALUES, "last_written".as_bytes())?
+                .unwrap_or_default();
+            let last_written_account = last_written
+                .get(0..64)
+                .map(|v| Nibbles::from_hex(v.to_vec()))
+                .unwrap_or_default();
+            let mut last_written_storage = last_written
+                .get(66..130)
+                .map(|v| Nibbles::from_hex(v.to_vec()))
+                .unwrap_or_default();
+
+            debug!("Starting FlatKeyValue loop pivot={last_written:?} SR={state_root:x}");
+
+            let mut ctr = 0;
+            let mut write_txn = backend.begin_write()?;
+            let mut iter = Trie::open(
+                Box::new(BackendTrieDB::new_for_accounts_with_view(
                     backend.clone(),
                     read_tx.clone(),
-                    account_hash,
-                    path.as_ref().to_vec(),
+                    last_written,
                 )?),
-                account_state.storage_root,
+                state_root,
             )
             .into_iter();
-            if last_written_storage > Nibbles::default() {
-                iter_inner.advance(last_written_storage.to_bytes())?;
-                last_written_storage = Nibbles::default();
+            if last_written_account > Nibbles::default() {
+                iter.advance(last_written_account.to_bytes())?;
+                if let Some(err) = iter.take_error() {
+                    return Err(StoreError::Trie(err));
+                }
             }
-            iter_inner.try_for_each(|(path, node)| -> Result<(), StoreError> {
+            let res = iter.try_for_each(|(path, node)| -> Result<(), StoreError> {
                 let Node::Leaf(node) = node else {
                     return Ok(());
                 };
-                let key = apply_prefix(Some(account_hash), path);
-                write_txn.put(MISC_VALUES, "last_written".as_bytes(), key.as_ref())?;
-                write_txn.put(STORAGE_FLATKEYVALUE, key.as_ref(), &node.value)?;
+                let account_state = AccountState::decode(&node.value)?;
+                let account_hash = H256::from_slice(&path.to_bytes());
+                write_txn.put(MISC_VALUES, "last_written".as_bytes(), path.as_ref())?;
+                write_txn.put(ACCOUNT_FLATKEYVALUE, path.as_ref(), &node.value)?;
                 ctr += 1;
                 if ctr > 10_000 {
                     #[cfg(any(test, feature = "testing"))]
-                    let detail = || format!("frontier={}", hex_bytes(key.as_ref()));
+                    let detail = || format!("frontier={}", hex_bytes(path.as_ref()));
                     crash_point!(FlatKeyValueBeforeWrite, None, detail);
                     write_txn.commit()?;
                     crash_point!(FlatKeyValueAfterWrite, None, detail);
                     write_txn = backend.begin_write()?;
                     *last_computed_fkv
                         .write()
-                        .map_err(|_| StoreError::LockError)? = key.into_vec();
+                        .map_err(|_| StoreError::LockError)? = path.as_ref().to_vec();
                     ctr = 0;
+                }
+
+                let mut iter_inner = Trie::open(
+                    Box::new(BackendTrieDB::new_for_account_storage_with_view(
+                        backend.clone(),
+                        read_tx.clone(),
+                        account_hash,
+                        path.as_ref().to_vec(),
+                    )?),
+                    account_state.storage_root,
+                )
+                .into_iter();
+                // Only apply the saved storage resume cursor when `path` is STILL the exact
+                // account recorded in `last_written_account`; if that account was deleted while
+                // paused, start the next account's storage from the beginning so lower slots are
+                // never skipped!
+                if last_written_storage > Nibbles::default() {
+                    let resume_storage = std::mem::take(&mut last_written_storage);
+                    if path.as_ref().get(0..64) == Some(last_written_account.as_ref()) {
+                        iter_inner.advance(resume_storage.to_bytes())?;
+                        if let Some(err) = iter_inner.take_error() {
+                            return Err(StoreError::Trie(err));
+                        }
+                    }
+                }
+                iter_inner.try_for_each(|(path, node)| -> Result<(), StoreError> {
+                    let Node::Leaf(node) = node else {
+                        return Ok(());
+                    };
+                    let key = apply_prefix(Some(account_hash), path);
+                    write_txn.put(MISC_VALUES, "last_written".as_bytes(), key.as_ref())?;
+                    write_txn.put(STORAGE_FLATKEYVALUE, key.as_ref(), &node.value)?;
+                    ctr += 1;
+                    if ctr > 10_000 {
+                        #[cfg(any(test, feature = "testing"))]
+                        let detail = || format!("frontier={}", hex_bytes(key.as_ref()));
+                        crash_point!(FlatKeyValueBeforeWrite, None, detail);
+                        write_txn.commit()?;
+                        crash_point!(FlatKeyValueAfterWrite, None, detail);
+                        write_txn = backend.begin_write()?;
+                        *last_computed_fkv
+                            .write()
+                            .map_err(|_| StoreError::LockError)? = key.into_vec();
+                        ctr = 0;
+                    }
+                    fkv_check_for_stop_msg(control_rx)?;
+                    Ok(())
+                })?;
+                if let Some(err) = iter_inner.take_error() {
+                    return Err(StoreError::Trie(err));
                 }
                 fkv_check_for_stop_msg(control_rx)?;
                 Ok(())
-            })?;
-            fkv_check_for_stop_msg(control_rx)?;
-            Ok(())
-        });
-        match res {
-            Err(StoreError::PivotChanged) => {
-                match control_rx.recv() {
-                    Ok(FKVGeneratorControlMessage::Continue) => {}
-                    Ok(FKVGeneratorControlMessage::Stop) => {
-                        return Err(StoreError::Custom("Unexpected Stop message".to_string()));
-                    }
-                    // If the channel was closed, we stop generation prematurely
-                    Err(std::sync::mpsc::RecvError) => {
-                        info!("Store closed, stopping FlatKeyValue generation.");
+            });
+            let res = res.and_then(|()| match iter.take_error() {
+                Some(err) => Err(StoreError::Trie(err)),
+                None => Ok(()),
+            });
+            match res {
+                Err(StoreError::PivotChanged) => {
+                    if !fkv_wait_for_continue(control_rx)? {
                         return Ok(());
+                    }
+                    if fkv_rebuild_required.load(Ordering::SeqCst) {
+                        continue 'rebuild;
+                    }
+                }
+                Err(err) => return Err(err),
+                Ok(()) => {
+                    // Recheck stop / rebuild signals right before certifying so we NEVER certify
+                    // leftover rows after an overlapping reorg invalidation.
+                    match fkv_check_for_stop_msg(control_rx) {
+                        Ok(()) => {}
+                        Err(StoreError::PivotChanged) => {
+                            if !fkv_wait_for_continue(control_rx)? {
+                                return Ok(());
+                            }
+                            if fkv_rebuild_required.load(Ordering::SeqCst) {
+                                continue 'rebuild;
+                            }
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    if fkv_rebuild_required.load(Ordering::SeqCst) {
+                        continue 'rebuild;
+                    }
+                    // Record the highest block height that could have been committed while FKV
+                    // generation was incomplete so deep-reorg reconciliation knows whether an unwind
+                    // crossed incomplete flat-KV journal coverage.
+                    let last_journal_height = read_tx
+                        .last_key(STATE_HISTORY)?
+                        .and_then(|k| <[u8; 8]>::try_from(k.as_slice()).ok())
+                        .map(u64::from_be_bytes)
+                        .unwrap_or(0);
+                    let latest_height = read_tx
+                        .get(
+                            CHAIN_DATA,
+                            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                        )?
+                        .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+                        .map(u64::from_le_bytes)
+                        .unwrap_or(0);
+                    let complete_height = last_journal_height.max(latest_height);
+
+                    write_txn.put(MISC_VALUES, "last_written".as_bytes(), &[0xff])?;
+                    write_txn.put(
+                        MISC_VALUES,
+                        FKV_WIPE_CLEAN_VERSION_KEY,
+                        &[FKV_WIPE_CLEAN_VERSION],
+                    )?;
+                    write_txn.put(
+                        MISC_VALUES,
+                        FKV_COMPLETE_AT_HEIGHT_KEY,
+                        &complete_height.to_be_bytes(),
+                    )?;
+                    #[cfg(any(test, feature = "testing"))]
+                    let detail = || "frontier=ff".to_string();
+                    crash_point!(FlatKeyValueBeforeWrite, None, detail);
+                    write_txn.commit()?;
+                    crash_point!(FlatKeyValueAfterWrite, None, detail);
+                    *last_computed_fkv
+                        .write()
+                        .map_err(|_| StoreError::LockError)? = vec![0xff; 131];
+                    fkv_legacy_allowed.store(false, Ordering::SeqCst);
+                    fkv_wipe_clean.store(true, Ordering::SeqCst);
+                    fkv_complete.store(true, Ordering::SeqCst);
+                    info!("FlatKeyValue generation finished.");
+                    // Stay parked on `control_rx` so future deep-reorg invalidations trigger a
+                    // clean rebuild and `commit_to_disk` Stop/Continue rendezvous never stalls.
+                    loop {
+                        match control_rx.recv() {
+                            Ok(FKVGeneratorControlMessage::Continue) => {
+                                if fkv_rebuild_required.load(Ordering::SeqCst) {
+                                    continue 'rebuild;
+                                }
+                            }
+                            Ok(FKVGeneratorControlMessage::Stop) => {}
+                            Err(std::sync::mpsc::RecvError) => {
+                                debug!("Closing FlatKeyValue generator.");
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
-            Err(err) => return Err(err),
-            Ok(()) => {
-                write_txn.put(MISC_VALUES, "last_written".as_bytes(), &[0xff])?;
-                #[cfg(any(test, feature = "testing"))]
-                let detail = || "frontier=ff".to_string();
-                crash_point!(FlatKeyValueBeforeWrite, None, detail);
-                write_txn.commit()?;
-                crash_point!(FlatKeyValueAfterWrite, None, detail);
-                *last_computed_fkv
-                    .write()
-                    .map_err(|_| StoreError::LockError)? = vec![0xff; 131];
-                fkv_complete.store(true, Ordering::Release);
-                info!("FlatKeyValue generation finished.");
-                return Ok(());
-            }
-        };
+        }
     }
 }
 
@@ -11009,6 +14035,11 @@ struct LatestBlockHeaderCache {
 #[derive(Default)]
 struct LatestBlockHeader {
     header: ArcSwap<BlockHeader>,
+    /// Monotonically incremented ONLY when a canonical head has been durably committed (never
+    /// provisionally before the DB write), paired into `committed_versioned` so subscribers
+    /// observe an atomic `(version, committed_header)` snapshot without locks.
+    committed_version: AtomicU64,
+    committed_versioned: ArcSwap<(u64, Arc<BlockHeader>)>,
     number: AtomicU64,
     /// A state root found on disk since the head last changed. Cleared on every update, so
     /// it never outlives the head it was checked for: a head's state is not pruned while
@@ -11054,6 +14085,23 @@ impl std::fmt::Debug for LatestBlockHeader {
 impl LatestBlockHeaderCache {
     pub fn get(&self) -> Arc<BlockHeader> {
         self.current.header.load_full()
+    }
+
+    pub fn committed_snapshot(&self) -> (u64, BlockHeader) {
+        let snap = self.current.committed_versioned.load_full();
+        (snap.0, (*snap.1).clone())
+    }
+
+    pub fn commit_canonical(&self, header: BlockHeader) {
+        let arc_header = Arc::new(header);
+        let ver = self
+            .current
+            .committed_version
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        self.current
+            .committed_versioned
+            .store(Arc::new((ver, arc_header)));
     }
 
     pub fn number(&self) -> BlockNumber {
@@ -12435,6 +15483,7 @@ mod state_history_tests {
             .store_block_updates(UpdateBatch {
                 account_updates: vec![(Nibbles::from_raw(&[0x00, 0x01], false), vec![0xab, 0xcd])],
                 storage_updates: vec![],
+                wiped_storages: vec![],
                 blocks: vec![block1],
                 receipts: vec![],
                 code_updates: vec![],
@@ -12453,6 +15502,7 @@ mod state_history_tests {
             .store_block_updates(UpdateBatch {
                 account_updates: vec![(Nibbles::from_raw(&[0x00, 0x02], false), vec![0xef, 0x11])],
                 storage_updates: vec![],
+                wiped_storages: vec![],
                 blocks: vec![block2],
                 receipts: vec![],
                 code_updates: vec![],
@@ -12480,6 +15530,7 @@ mod state_history_tests {
             .store_block_updates(UpdateBatch {
                 account_updates: vec![(Nibbles::from_raw(&[0x00, 0x03], false), vec![0x77])],
                 storage_updates: vec![],
+                wiped_storages: vec![],
                 blocks: vec![block3],
                 receipts: vec![],
                 code_updates: vec![],
@@ -12532,6 +15583,7 @@ mod state_history_tests {
                 .store_block_updates(UpdateBatch {
                     account_updates: vec![(shared.clone(), vec![0xb0 | (n as u8)])],
                     storage_updates: vec![],
+                    wiped_storages: vec![],
                     blocks: vec![block],
                     receipts: vec![],
                     code_updates: vec![],
@@ -12604,6 +15656,7 @@ mod state_history_tests {
                         vec![0xde, 0xad, n as u8],
                     )],
                     storage_updates: vec![],
+                    wiped_storages: vec![],
                     blocks: vec![block],
                     receipts: vec![],
                     code_updates: vec![],
@@ -12651,6 +15704,7 @@ mod state_history_tests {
                         vec![(Nibbles::from_raw(&[0x06], false), vec![0x02])],
                     ),
                 ],
+                wiped_storages: vec![],
                 blocks: vec![block1],
                 receipts: vec![],
                 code_updates: vec![],
@@ -12668,6 +15722,7 @@ mod state_history_tests {
             .store_block_updates(UpdateBatch {
                 account_updates: vec![(Nibbles::from_raw(&[0xee], false), vec![0xff])],
                 storage_updates: vec![],
+                wiped_storages: vec![],
                 blocks: vec![block2],
                 receipts: vec![],
                 code_updates: vec![],
@@ -13154,6 +16209,12 @@ mod state_history_tests {
             let mut tx = backend.begin_write().unwrap();
             tx.put(MISC_VALUES, "last_written".as_bytes(), &[0xff])
                 .unwrap();
+            tx.put(
+                MISC_VALUES,
+                FKV_WIPE_CLEAN_VERSION_KEY,
+                &[FKV_WIPE_CLEAN_VERSION],
+            )
+            .unwrap();
             tx.put(ACCOUNT_TRIE_NODES, &[], &old_chain_root_node)
                 .unwrap();
             tx.commit().unwrap();
@@ -13703,6 +16764,7 @@ mod state_history_tests {
             .store_block_updates(UpdateBatch {
                 account_updates: vec![(shared.clone(), vec![number as u8])],
                 storage_updates: vec![],
+                wiped_storages: vec![],
                 blocks: vec![block],
                 receipts: vec![],
                 code_updates: vec![],
@@ -15012,6 +18074,12 @@ mod trie_commit_tests {
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
         let mut tx = backend.begin_write().unwrap();
         tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+        tx.put(
+            MISC_VALUES,
+            FKV_WIPE_CLEAN_VERSION_KEY,
+            &[FKV_WIPE_CLEAN_VERSION],
+        )
+        .unwrap();
         tx.commit().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = Store::from_backend(
@@ -15248,6 +18316,12 @@ mod trie_commit_tests {
         let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
         let mut tx = backend.begin_write().unwrap();
         tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+        tx.put(
+            MISC_VALUES,
+            FKV_WIPE_CLEAN_VERSION_KEY,
+            &[FKV_WIPE_CLEAN_VERSION],
+        )
+        .unwrap();
         tx.put(ACCOUNT_TRIE_NODES, &[], &base_node).unwrap();
         tx.put(
             STORAGE_FLATKEYVALUE,
@@ -15387,8 +18461,10 @@ mod shard_read_tests {
         assert_eq!(shard_read_threads(1), 16);
         assert_eq!(shard_read_threads(4), 16);
         assert_eq!(shard_read_threads(6), 18);
+        assert_eq!(shard_read_threads(8), 24);
         assert_eq!(shard_read_threads(10), 30);
         assert_eq!(shard_read_threads(12), 32);
+        assert_eq!(shard_read_threads(16), 32);
         assert_eq!(shard_read_threads(32), 32);
 
         assert_eq!(speculative_worker_limit(0), 0);
@@ -15396,6 +18472,8 @@ mod shard_read_tests {
         assert_eq!(speculative_worker_limit(2), 1);
         assert_eq!(speculative_worker_limit(8), 2);
         assert_eq!(speculative_worker_limit(16), 4);
+        assert_eq!(speculative_worker_limit(18), 4);
+        assert_eq!(speculative_worker_limit(24), 6);
         assert_eq!(speculative_worker_limit(30), 7);
         assert_eq!(speculative_worker_limit(32), 8);
     }
@@ -17916,8 +20994,10 @@ mod sync_read_tests {
                 table: &'static str,
                 keys: &[&[u8]],
                 should_stop: &(dyn Fn() -> bool + Sync),
-            ) -> (usize, bool) {
-                self.inner.warm_multi_get_until(table, keys, should_stop)
+                attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+            ) -> (usize, usize, bool) {
+                self.inner
+                    .warm_multi_get_until(table, keys, should_stop, attempted_counter)
             }
             fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
                 self.inner.warm_multi_get_checked(table, keys)
@@ -18052,9 +21132,16 @@ mod sync_read_tests {
         {
             let mut tx = store.backend.begin_write().unwrap();
             tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.put(
+                MISC_VALUES,
+                FKV_WIPE_CLEAN_VERSION_KEY,
+                &[FKV_WIPE_CLEAN_VERSION],
+            )
+            .unwrap();
             tx.commit().unwrap();
             *store.last_computed_flatkeyvalue.write().unwrap() = vec![0xff];
             store.fkv_complete.store(true, Ordering::Release);
+            store.fkv_wipe_clean.store(true, Ordering::Release);
         }
 
         let mut genesis_block = block(0, H256::zero(), 0..0);
@@ -18079,6 +21166,7 @@ mod sync_read_tests {
         let update_batch = UpdateBatch {
             account_updates: applied.state_updates,
             storage_updates: applied.storage_updates,
+            wiped_storages: applied.wiped_storages,
             receipts: vec![(b1_hash, vec![])],
             blocks: vec![b1.clone()],
             code_updates: applied.code_updates,
@@ -19091,15 +22179,29 @@ mod sync_read_tests {
 
     #[test]
     fn trie_read_context_isolates_empty_tries_extends_empty_branch_and_tracks_commits() {
+        use crate::backend::in_memory::InMemoryBackend;
         use ethrex_common::constants::EMPTY_KECCAK_HASH;
         use ethrex_common::types::{AccountInfo, AccountUpdate, Block, BlockHeader};
         use ethrex_common::{Address, U256};
 
-        let store = Store::new("", EngineType::InMemory).unwrap();
+        // Pre-seed `MISC_VALUES/last_written = [0xff]` BEFORE booting `Store` so the background
+        // FKV generator starts already-complete and can never race to clear sentinel rows below.
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::from_backend(
+            backend,
+            PathBuf::new(),
+            DB_COMMIT_THRESHOLD,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
         let disk_addr = Address::from_low_u64_be(0x41);
         let disk_slot = H256::from_low_u64_be(0x07);
         let disk_hashed_addr = hash_address(&disk_addr);
-        let disk_hashed_slot = hash_key(&disk_slot);
 
         // 1. Seed a non-empty state on disk and commit it all the way to disk.
         let mut init_trie = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
@@ -19131,6 +22233,7 @@ mod sync_read_tests {
                 UpdateBatch {
                     account_updates: seed_batch.state_updates,
                     storage_updates: seed_batch.storage_updates,
+                    wiped_storages: seed_batch.wiped_storages,
                     blocks: vec![Block::new(header1.clone(), Default::default())],
                     receipts: vec![],
                     code_updates: vec![],
@@ -19152,6 +22255,7 @@ mod sync_read_tests {
                 UpdateBatch {
                     account_updates: vec![],
                     storage_updates: vec![],
+                    wiped_storages: vec![],
                     blocks: vec![Block::new(header2, Default::default())],
                     receipts: vec![],
                     code_updates: vec![],
@@ -19162,37 +22266,44 @@ mod sync_read_tests {
             )
             .unwrap();
 
-        // Populate `ACCOUNT_FLATKEYVALUE` and `STORAGE_FLATKEYVALUE` directly on disk and set
-        // `last_written = [0xff]` so flat-KV reads cover every key.
-        let acct_fkv_key: Vec<u8> = Nibbles::from_bytes(&disk_hashed_addr)
-            .append_new(16)
-            .into_vec();
-        let mut slot_fkv_key = disk_hashed_addr.to_vec();
-        slot_fkv_key.extend_from_slice(
-            Nibbles::from_bytes(&disk_hashed_slot)
-                .append_new(16)
-                .as_ref(),
-        );
-        let disk_acct = store
+        // Populate `ACCOUNT_FLATKEYVALUE` and `STORAGE_FLATKEYVALUE` with the EXACT leaf-key
+        // encodings queried by `Trie::get` (`account_leaf_key` and `prefixed_storage_leaf_key`),
+        // using sentinel keys that do NOT exist in any trie node so positive reads below prove
+        // the flat-KV tables are genuinely queried before asserting isolation on empty tries.
+        let sentinel_addr = Address::from_low_u64_be(0x49);
+        let sentinel_hashed_addr = hash_address_fixed(&sentinel_addr);
+        let sentinel_slot = H256::from_low_u64_be(0x99);
+        let sentinel_hashed_slot = hash_key_fixed(&sentinel_slot);
+        let disk_hashed_addr_h256 = hash_address_fixed(&disk_addr);
+        let acct_fkv_key = account_leaf_key(&sentinel_hashed_addr);
+        let slot_fkv_key = prefixed_storage_leaf_key(&disk_hashed_addr_h256, &sentinel_hashed_slot);
+        let disk_acct_rlp = store
             .open_direct_state_trie(disk_root)
             .unwrap()
             .get(&disk_hashed_addr)
             .unwrap()
             .expect("seeded account on disk");
+        let disk_storage_root = AccountState::decode(&disk_acct_rlp).unwrap().storage_root;
+        assert_ne!(disk_storage_root, EMPTY_TRIE_HASH);
+        let sentinel_slot_rlp = U256::from(0xdead_beef_u64).encode_to_vec();
         {
             let mut tx = store.backend.begin_write().unwrap();
-            tx.put(ACCOUNT_FLATKEYVALUE, &acct_fkv_key, &disk_acct)
+            tx.put(ACCOUNT_FLATKEYVALUE, &acct_fkv_key, &disk_acct_rlp)
                 .unwrap();
+            tx.put(STORAGE_FLATKEYVALUE, &slot_fkv_key, &sentinel_slot_rlp)
+                .unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
             tx.put(
-                STORAGE_FLATKEYVALUE,
-                &slot_fkv_key,
-                &U256::from(999u64).encode_to_vec(),
+                MISC_VALUES,
+                FKV_WIPE_CLEAN_VERSION_KEY,
+                &[FKV_WIPE_CLEAN_VERSION],
             )
             .unwrap();
-            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
             tx.commit().unwrap();
         }
-        *store.last_computed_flatkeyvalue.write().unwrap() = vec![0xff];
+        *store.last_computed_flatkeyvalue.write().unwrap() = vec![0xff; 64];
+        store.fkv_complete.store(true, Ordering::Release);
+        store.fkv_wipe_clean.store(true, Ordering::Release);
         // Verify the flat-KV rows genuinely exist on disk before testing isolation.
         {
             let rv = store.backend.begin_read().unwrap();
@@ -19208,47 +22319,87 @@ mod sync_read_tests {
             );
         }
 
-        // 2. Empty state context on a populated disk hides BOTH account & storage flat-KV rows.
-        let empty_ctx = store.open_trie_read_context(EMPTY_TRIE_HASH).unwrap();
-        assert_eq!(
-            empty_ctx
-                .open_state_trie()
-                .unwrap()
-                .get(&disk_hashed_addr)
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            empty_ctx
-                .open_storage_trie(H256::from_slice(&disk_hashed_addr), EMPTY_TRIE_HASH)
-                .unwrap()
-                .get(&disk_hashed_slot)
-                .unwrap(),
-            None
-        );
-
-        // 3. Non-empty state context opening an EMPTY storage trie (`storage_root == EMPTY_TRIE_HASH`)
-        // MUST NOT fall through to the surviving `STORAGE_FLATKEYVALUE` row on disk.
+        // Positive control: a non-empty state context and non-empty storage trie MUST read the
+        // sentinel flat-KV rows (proving the seeded keys match `Trie::get`'s exact lookup format).
         let gen0 = store.trie_commit_generation();
         let disk_ctx = store.open_trie_read_context(disk_root).unwrap();
         assert!(disk_ctx.live_reads_consistent_since(gen0));
         assert!(!disk_ctx.live_reads_consistent_since(gen0 + 1));
         assert_eq!(
             disk_ctx
-                .open_storage_trie(H256::from_slice(&disk_hashed_addr), EMPTY_TRIE_HASH)
+                .open_state_trie()
                 .unwrap()
-                .get(&disk_hashed_slot)
+                .get(sentinel_hashed_addr.as_bytes())
+                .unwrap()
+                .as_deref(),
+            Some(disk_acct_rlp.as_slice()),
+            "positive control: non-empty state trie must hit ACCOUNT_FLATKEYVALUE sentinel"
+        );
+        assert_eq!(
+            disk_ctx
+                .open_storage_trie(disk_hashed_addr_h256, disk_storage_root)
+                .unwrap()
+                .get(&sentinel_hashed_slot)
+                .unwrap()
+                .as_deref(),
+            Some(sentinel_slot_rlp.as_slice()),
+            "positive control: non-empty storage trie must hit STORAGE_FLATKEYVALUE sentinel"
+        );
+
+        // 2. Empty state context on a populated disk hides BOTH account & storage flat-KV rows,
+        // and while read-only queries (`has_state_root` / `unshared_state_view`) succeed,
+        // execution-extendability queries (`can_extend_state_root` / `extendable_state_view`)
+        // reject `EMPTY_TRIE_HASH` over an unrelated non-empty disk so no unextendable fork layer
+        // can be installed.
+        assert!(store.has_state_root(EMPTY_TRIE_HASH).unwrap());
+        assert!(
+            store
+                .unshared_state_view(EMPTY_TRIE_HASH)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!store.can_extend_state_root(EMPTY_TRIE_HASH).unwrap());
+        assert!(
+            store
+                .extendable_state_view(EMPTY_TRIE_HASH)
+                .unwrap()
+                .is_none()
+        );
+        let empty_ctx = store.open_trie_read_context(EMPTY_TRIE_HASH).unwrap();
+        assert_eq!(
+            empty_ctx
+                .open_state_trie()
+                .unwrap()
+                .get(sentinel_hashed_addr.as_bytes())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            empty_ctx
+                .open_storage_trie(disk_hashed_addr_h256, EMPTY_TRIE_HASH)
+                .unwrap()
+                .get(&sentinel_hashed_slot)
+                .unwrap(),
+            None
+        );
+
+        // 3. Non-empty state context opening an EMPTY storage trie (`storage_root == EMPTY_TRIE_HASH`)
+        // MUST NOT fall through to the surviving `STORAGE_FLATKEYVALUE` sentinel row on disk.
+        assert_eq!(
+            disk_ctx
+                .open_storage_trie(disk_hashed_addr_h256, EMPTY_TRIE_HASH)
+                .unwrap()
+                .get(&sentinel_hashed_slot)
                 .unwrap(),
             None,
             "empty storage trie must never read surviving STORAGE_FLATKEYVALUE rows"
         );
 
-        // 4. Branch starting from `EMPTY_TRIE_HASH` while disk holds `disk_root`:
-        // build child `C1` (`parent = EMPTY_TRIE_HASH`) and grandchild `C2` (`parent = C1`),
-        // verifying both open cleanly, read their own accounts, hide disk rows, and never trust
-        // live disk flat-KV reads (`live_reads_consistent_since == false`).
+        // 4. Non-empty branch starting from `EMPTY_TRIE_HASH` while disk holds a DIFFERENT
+        // non-empty `disk_root`: committing such a branch to disk would silently resurrect
+        // untouched accounts from `disk_root`, so `has_state_root`, `unshared_state_view`, and
+        // `open_trie_read_context` MUST all reject it consistently.
         let branch_addr = Address::from_low_u64_be(0x42);
-        let branch_hashed_addr = hash_address(&branch_addr);
         let mut empty_trie = empty_ctx.open_state_trie().unwrap();
         let c1_batch = store
             .apply_account_updates_from_trie_batch(
@@ -19278,19 +22429,369 @@ mod sync_read_tests {
                 c1_batch.state_updates,
             );
         }
-        let c1_gen = store.trie_commit_generation();
-        let c1_ctx = store.open_trie_read_context(c1_root).unwrap();
         assert!(
-            !c1_ctx.live_reads_consistent_since(c1_gen),
-            "EMPTY_TRIE_HASH-rooted in-memory branch must not trust live disk flat-KV reads"
+            store
+                .is_block_state_in_layer_cache(c1_root, H256::repeat_byte(0x10))
+                .unwrap()
         );
-        let mut c1_trie = c1_ctx.open_state_trie().unwrap();
-        assert!(c1_trie.get(&branch_hashed_addr).unwrap().is_some());
+        assert!(
+            !store
+                .is_block_state_in_layer_cache(c1_root, H256::repeat_byte(0x11))
+                .unwrap()
+        );
+        assert!(
+            !store.has_state_root(c1_root).unwrap(),
+            "non-empty EMPTY_TRIE_HASH descendant over non-empty disk must be rejected"
+        );
+        assert!(
+            store.unshared_state_view(c1_root).unwrap().is_none(),
+            "unshared_state_view must reject non-empty EMPTY_TRIE_HASH descendant over non-empty disk"
+        );
+        assert!(
+            store.open_trie_read_context(c1_root).is_err(),
+            "open_trie_read_context must reject non-empty EMPTY_TRIE_HASH descendant over non-empty disk"
+        );
+
+        // 5. Orphaned sibling diff layer `S` whose disk base `D` was overwritten when a competing
+        // canonical branch `C` flushed to disk: BOTH `has_state_root(S)` (returning `false`) and
+        // `open_trie_read_context(S)` (returning `Err`) report `S` unavailable consistently before
+        // execution rather than losing unchanged nodes from `D`.
+        let mut sib_trie = store.open_state_trie(disk_root).unwrap();
+        let sib_batch = store
+            .apply_account_updates_from_trie_batch(
+                &mut sib_trie,
+                &[AccountUpdate {
+                    address: disk_addr,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(4321u64),
+                        nonce: 4,
+                    }),
+                    code: None,
+                    added_storage: Default::default(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let sib_root = sib_batch.state_trie_hash;
+        {
+            let mut cache = store.trie_cache.write().unwrap();
+            // Simulate a stale parent root (`H256::repeat_byte(0xde)`) that no longer matches
+            // `disk_root` (e.g. after canonical `C` flushed over `D` while retaining sibling `S`).
+            Arc::make_mut(&mut cache).put_batch(
+                H256::repeat_byte(0xde),
+                sib_root,
+                11,
+                H256::repeat_byte(0x11),
+                sib_batch.state_updates,
+            );
+        }
+        assert!(
+            !store.has_state_root(sib_root).unwrap(),
+            "orphaned sibling diff layer must be reported unavailable before execution"
+        );
+        assert!(
+            store.open_trie_read_context(sib_root).is_err(),
+            "orphaned sibling diff layer must not open without its disk base"
+        );
+
+        // 6. Commit and deep-reorg overlay/abort generation invalidation:
+        // starting or finishing a commit, clearing an overlay, or aborting a reorg all invalidate
+        // `live_reads_consistent_since`.
+        {
+            let _in_progress = store.trie_commits.begin(disk_root);
+            assert!(
+                !disk_ctx.live_reads_consistent_since(gen0),
+                "in-progress commit must invalidate live_reads_consistent_since"
+            );
+        }
+        assert!(
+            !disk_ctx.live_reads_consistent_since(gen0),
+            "completed commit must invalidate live_reads_consistent_since"
+        );
+
+        let gen_before_clear = store.trie_commit_generation();
+        let ctx_before_clear = store.open_trie_read_context(disk_root).unwrap();
+        assert!(ctx_before_clear.live_reads_consistent_since(gen_before_clear));
+        store.clear_reorg_overlay().unwrap();
+        assert!(
+            !ctx_before_clear.live_reads_consistent_since(gen_before_clear),
+            "clear_reorg_overlay must invalidate live_reads_consistent_since"
+        );
+
+        let gen_before_abort = store.trie_commit_generation();
+        let ctx_before_abort = store.open_trie_read_context(disk_root).unwrap();
+        assert!(ctx_before_abort.live_reads_consistent_since(gen_before_abort));
+        store.abort_reorg().unwrap();
+        assert!(
+            !ctx_before_abort.live_reads_consistent_since(gen_before_abort),
+            "abort_reorg must invalidate live_reads_consistent_since"
+        );
+
+        // 7. Active deep-reorg overlay:
+        // (a) A fabricated pivot with no reverse diff MUST fail BOTH `has_state_root` and
+        // `open_trie_read_context`.
+        // (b) A real overlay pivot carrying its reverse root node MUST pass BOTH `has_state_root`
+        // and `open_trie_read_context`, and BOTH the pivot context AND any disk-rooted context
+        // while an overlay is installed MUST report `live_reads_consistent_since == false`.
+        let fake_pivot = H256::repeat_byte(0x76);
+        {
+            let entry = crate::journal::JournalEntry {
+                block_hash: H256::repeat_byte(0x19),
+                parent_state_root: fake_pivot,
+                account_trie_diff: vec![],
+                storage_trie_diff: vec![],
+                account_flat_diff: vec![],
+                storage_flat_diff: vec![],
+            };
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(STATE_HISTORY, &19u64.to_be_bytes(), &entry.encode())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        store.install_overlay_for_reorg(19, 19, |_| None).unwrap();
+        assert!(!store.has_state_root(fake_pivot).unwrap());
+        assert!(
+            store.open_trie_read_context(fake_pivot).is_err(),
+            "uncached overlay pivot whose root cannot be reconstructed must be rejected"
+        );
+        store.abort_reorg().unwrap();
+
+        let (pivot_root, pivot_root_node) = super::trie_commit_tests::state_root_node(0x77);
+        {
+            let entry = crate::journal::JournalEntry {
+                block_hash: H256::repeat_byte(0x20),
+                parent_state_root: pivot_root,
+                account_trie_diff: vec![(vec![], Some(pivot_root_node))],
+                storage_trie_diff: vec![],
+                account_flat_diff: vec![],
+                storage_flat_diff: vec![],
+            };
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(STATE_HISTORY, &20u64.to_be_bytes(), &entry.encode())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        store.install_overlay_for_reorg(20, 20, |_| None).unwrap();
+        assert!(store.has_state_root(pivot_root).unwrap());
+        let ov_gen = store.trie_commit_generation();
+        let ov_ctx = store.open_trie_read_context(pivot_root).unwrap();
+        assert!(
+            !ov_ctx.live_reads_consistent_since(ov_gen),
+            "overlay-served pivot must never trust live disk flat-KV reads"
+        );
+        let disk_during_ov = store.open_trie_read_context(disk_root).unwrap();
+        assert!(
+            !disk_during_ov.live_reads_consistent_since(ov_gen),
+            "disk-rooted context while any overlay is installed must not trust live flat-KV reads"
+        );
+        // (c) A disk-rooted child layer inserted into `trie_cache` while an unrelated overlay is
+        // active MUST NOT read through the overlay (its ancestry reaches `disk_root`, not
+        // `pivot_root`), so untouched paths come from `disk_root`, never from `pivot_root`.
+        let extra_addr = Address::from_low_u64_be(0x43);
+        let mut disk_trie = disk_during_ov.open_state_trie().unwrap();
+        let disk_child_batch = store
+            .apply_account_updates_from_trie_batch(
+                &mut disk_trie,
+                &[AccountUpdate {
+                    address: extra_addr,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(88u64),
+                        nonce: 1,
+                    }),
+                    code: None,
+                    added_storage: Default::default(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let disk_child_root = disk_child_batch.state_trie_hash;
+        {
+            let mut cache = store.trie_cache.write().unwrap();
+            Arc::make_mut(&mut cache).put_batch(
+                disk_root,
+                disk_child_root,
+                21,
+                H256::repeat_byte(0x21),
+                disk_child_batch.state_updates,
+            );
+            assert!(
+                !cache.overlay_serves(disk_child_root),
+                "disk-rooted child layer must NOT consume an unrelated reorg overlay"
+            );
+        }
+        let disk_child_view = store
+            .unshared_state_view(disk_child_root)
+            .unwrap()
+            .expect("disk-rooted child layer pins cleanly during unrelated overlay");
         assert_eq!(
-            c1_trie.get(&disk_hashed_addr).unwrap(),
-            None,
-            "EMPTY_TRIE_HASH-rooted child must never leak unrelated disk accounts"
+            disk_child_view
+                .account_state(disk_addr)
+                .unwrap()
+                .map(|a| a.balance),
+            Some(U256::from(1234u64)),
+            "disk-rooted child must read untouched accounts from disk_root, not pivot overlay"
         );
+        assert_eq!(
+            disk_child_view
+                .account_state(extra_addr)
+                .unwrap()
+                .map(|a| a.balance),
+            Some(U256::from(88u64))
+        );
+        store.abort_reorg().unwrap();
+        assert!(!ov_ctx.live_reads_consistent_since(ov_gen));
+        assert!(!disk_during_ov.live_reads_consistent_since(ov_gen));
+    }
+
+    #[test]
+    fn trie_read_context_and_state_view_isolate_empty_disk_descendants_from_stale_fkv() {
+        use crate::backend::in_memory::InMemoryBackend;
+        use ethrex_common::constants::EMPTY_KECCAK_HASH;
+        use ethrex_common::types::{AccountInfo, AccountUpdate};
+        use ethrex_common::{Address, U256};
+
+        // Empty disk (`disk_root == EMPTY_TRIE_HASH`) with `MISC_VALUES/last_written = [0xff]`
+        // pre-seeded BEFORE booting `Store` (so FKV is deterministically complete and active),
+        // plus stale disk flat-KV sentinel rows simulating a previously-emptied state.
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::from_backend(
+            backend,
+            PathBuf::new(),
+            DB_COMMIT_THRESHOLD,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+
+        let branch_addr = Address::from_low_u64_be(0x52);
+        let branch_hashed_h256 = hash_address_fixed(&branch_addr);
+        let slot1 = H256::from_low_u64_be(0x01);
+        let slot2 = H256::from_low_u64_be(0x02);
+        let stale_disk_slot = H256::from_low_u64_be(0x88);
+        let stale_cache_slot = H256::from_low_u64_be(0x89);
+        let stale_disk_addr = Address::from_low_u64_be(0x59);
+        let stale_cache_addr = Address::from_low_u64_be(0x5a);
+
+        // Seed stale disk flat-KV rows (for both a phantom account and phantom slot on `branch_addr`).
+        let stale_acct_rlp = AccountState {
+            nonce: 9,
+            balance: U256::from(999u64),
+            storage_root: EMPTY_TRIE_HASH,
+            code_hash: *EMPTY_KECCAK_HASH,
+        }
+        .encode_to_vec();
+        let stale_slot_rlp = U256::from(0xbad_cafe_u64).encode_to_vec();
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(
+                ACCOUNT_FLATKEYVALUE,
+                &account_leaf_key(&hash_address_fixed(&stale_disk_addr)),
+                &stale_acct_rlp,
+            )
+            .unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &prefixed_storage_leaf_key(&branch_hashed_h256, &hash_key_fixed(&stale_disk_slot)),
+                &stale_slot_rlp,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        *store.last_computed_flatkeyvalue.write().unwrap() = vec![0xff; 64];
+
+        // Also seed a retained pre-empty ancestor layer BELOW `EMPTY_TRIE_HASH` in `trie_cache`
+        // carrying leaf keys for `stale_cache_addr` and `stale_cache_slot` to prove batched reads
+        // (`account_states_batch` / `storage_values_batch` / `*_by_root`) NEVER cross a retained
+        // `EMPTY_TRIE_HASH` boundary into older layers via `trie_cache.get_with`.
+        let pre_empty_root = H256::repeat_byte(0xab);
+        {
+            let mut cache = store.trie_cache.write().unwrap();
+            let cache_mut = Arc::make_mut(&mut cache);
+            let mut pre_nodes: Vec<(Nibbles, Vec<u8>)> = vec![
+                (
+                    Nibbles::from_hex(
+                        account_leaf_key(&hash_address_fixed(&stale_cache_addr)).to_vec(),
+                    ),
+                    stale_acct_rlp.clone(),
+                ),
+                (
+                    Nibbles::from_hex(
+                        prefixed_storage_leaf_key(
+                            &branch_hashed_h256,
+                            &hash_key_fixed(&stale_cache_slot),
+                        )
+                        .to_vec(),
+                    ),
+                    stale_slot_rlp.clone(),
+                ),
+            ];
+            cache_mut.put_batch(
+                H256::repeat_byte(0xaa),
+                pre_empty_root,
+                1,
+                H256::repeat_byte(0x01),
+                std::mem::take(&mut pre_nodes),
+            );
+            cache_mut.put_batch(
+                pre_empty_root,
+                EMPTY_TRIE_HASH,
+                2,
+                H256::repeat_byte(0x02),
+                vec![(Nibbles::default(), vec![RLP_NULL])],
+            );
+        }
+
+        // Build child `C1` (`parent = EMPTY_TRIE_HASH`) and install BOTH account and storage nodes.
+        let empty_ctx = store.open_trie_read_context(EMPTY_TRIE_HASH).unwrap();
+        let mut empty_trie = empty_ctx.open_state_trie().unwrap();
+        let c1_batch = store
+            .apply_account_updates_from_trie_batch(
+                &mut empty_trie,
+                &[AccountUpdate {
+                    address: branch_addr,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(55u64),
+                        nonce: 1,
+                    }),
+                    code: None,
+                    added_storage: [(slot1, U256::from(11u64))].into_iter().collect(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let c1_root = c1_batch.state_trie_hash;
+        {
+            let mut nodes = c1_batch.state_updates;
+            for (acct_hash, st_nodes) in c1_batch.storage_updates {
+                nodes.extend(
+                    st_nodes
+                        .into_iter()
+                        .map(|(p, n)| (apply_prefix(Some(acct_hash), p), n)),
+                );
+            }
+            let mut cache = store.trie_cache.write().unwrap();
+            Arc::make_mut(&mut cache).put_batch(
+                EMPTY_TRIE_HASH,
+                c1_root,
+                3,
+                H256::repeat_byte(0x03),
+                nodes,
+            );
+        }
+
+        // Build grandchild `C2` (`parent = C1`) and install it into `trie_cache` too.
+        let c1_ctx = store.open_trie_read_context(c1_root).unwrap();
+        let mut c1_trie = c1_ctx.open_state_trie().unwrap();
         let c2_batch = store
             .apply_account_updates_from_trie_batch(
                 &mut c1_trie,
@@ -19303,25 +22804,698 @@ mod sync_read_tests {
                         nonce: 2,
                     }),
                     code: None,
+                    added_storage: [(slot2, U256::from(22u64))].into_iter().collect(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let c2_root = c2_batch.state_trie_hash;
+        assert_ne!(c2_root, c1_root);
+        {
+            let mut nodes = c2_batch.state_updates;
+            for (acct_hash, st_nodes) in c2_batch.storage_updates {
+                nodes.extend(
+                    st_nodes
+                        .into_iter()
+                        .map(|(p, n)| (apply_prefix(Some(acct_hash), p), n)),
+                );
+            }
+            let mut cache = store.trie_cache.write().unwrap();
+            Arc::make_mut(&mut cache).put_batch(
+                c1_root,
+                c2_root,
+                4,
+                H256::repeat_byte(0x04),
+                nodes,
+            );
+        }
+
+        // Verify BOTH `C1` and `C2` across `has_state_root`, `open_trie_read_context`,
+        // `unshared_state_view`, `StateView::trie_read_context`, and batched account/storage reads.
+        for (root, expected_balance, expected_slot2) in [
+            (c1_root, U256::from(55u64), None),
+            (c2_root, U256::from(77u64), Some(U256::from(22u64))),
+        ] {
+            assert!(store.has_state_root(root).unwrap());
+            let commit_gen = store.trie_commit_generation();
+            let ctx = store.open_trie_read_context(root).unwrap();
+            assert!(!ctx.live_reads_consistent_since(commit_gen));
+
+            let view = store
+                .unshared_state_view(root)
+                .unwrap()
+                .expect("empty-disk descendant must pin cleanly");
+            let view_ctx = view.trie_read_context();
+            assert!(!view_ctx.live_reads_consistent_since(commit_gen));
+
+            let acct = view
+                .account_state(branch_addr)
+                .unwrap()
+                .expect("branch account present");
+            assert_eq!(acct.balance, expected_balance);
+            assert_eq!(view.account_state(stale_disk_addr).unwrap(), None);
+            assert_eq!(view.account_state(stale_cache_addr).unwrap(), None);
+
+            let (batch_accts, _) = view
+                .account_states_batch(&[branch_addr, stale_disk_addr, stale_cache_addr], false)
+                .unwrap();
+            assert_eq!(batch_accts[0].map(|a| a.balance), Some(expected_balance));
+            assert_eq!(batch_accts[1], None);
+            assert_eq!(batch_accts[2], None);
+
+            let direct_batch_accts = store
+                .get_account_states_batch_by_root(
+                    root,
+                    &[branch_addr, stale_disk_addr, stale_cache_addr],
+                )
+                .unwrap();
+            assert_eq!(
+                direct_batch_accts[0].map(|a| a.balance),
+                Some(expected_balance)
+            );
+            assert_eq!(direct_batch_accts[1], None);
+            assert_eq!(direct_batch_accts[2], None);
+
+            let storage_root = acct.storage_root;
+            assert_eq!(
+                view.storage_at_with_root(branch_addr, branch_hashed_h256, storage_root, slot1)
+                    .unwrap(),
+                Some(U256::from(11u64))
+            );
+            assert_eq!(
+                view.storage_at_with_root(branch_addr, branch_hashed_h256, storage_root, slot2)
+                    .unwrap(),
+                expected_slot2
+            );
+            assert_eq!(
+                view.storage_at_with_root(
+                    branch_addr,
+                    branch_hashed_h256,
+                    storage_root,
+                    stale_disk_slot
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                view.storage_at_with_root(
+                    branch_addr,
+                    branch_hashed_h256,
+                    storage_root,
+                    stale_cache_slot
+                )
+                .unwrap(),
+                None
+            );
+
+            let slot_queries = [
+                (branch_hashed_h256, storage_root, slot1),
+                (branch_hashed_h256, storage_root, slot2),
+                (branch_hashed_h256, storage_root, stale_disk_slot),
+                (branch_hashed_h256, storage_root, stale_cache_slot),
+            ];
+            let (batch_slots, _) = view.storage_values_batch(&slot_queries, false).unwrap();
+            assert_eq!(
+                batch_slots,
+                vec![Some(U256::from(11u64)), expected_slot2, None, None]
+            );
+            let direct_batch_slots = store
+                .get_storage_values_batch_by_root(root, &slot_queries)
+                .unwrap();
+            assert_eq!(
+                direct_batch_slots,
+                vec![Some(U256::from(11u64)), expected_slot2, None, None]
+            );
+
+            for check_ctx in [&ctx, &view_ctx] {
+                let st_trie = check_ctx
+                    .open_storage_trie(branch_hashed_h256, storage_root)
+                    .unwrap();
+                assert_eq!(
+                    st_trie.get(&hash_key_fixed(&stale_disk_slot)).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    st_trie.get(&hash_key_fixed(&stale_cache_slot)).unwrap(),
+                    None
+                );
+                let acc_trie = check_ctx.open_state_trie().unwrap();
+                assert_eq!(
+                    acc_trie
+                        .get(hash_address_fixed(&stale_disk_addr).as_bytes())
+                        .unwrap(),
+                    None
+                );
+                assert_eq!(
+                    acc_trie
+                        .get(hash_address_fixed(&stale_cache_addr).as_bytes())
+                        .unwrap(),
+                    None
+                );
+            }
+        }
+    }
+
+    /// End-to-end persistence check: seed a non-empty state with storage on disk (with FKV
+    /// complete), remove the account (`EMPTY_TRIE_HASH`) and flush to disk, recreate the same
+    /// account with a different slot (`slot2`) and flush `C2` all the way to disk, then open a
+    /// fresh `StateView` with flat-KV active and verify the pre-wipe slot NEVER resurrects across
+    /// point, batch, or trie reads.
+    #[test]
+    fn flushed_empty_transition_and_recreated_storage_never_resurrects_old_fkv_slots() {
+        use crate::backend::in_memory::InMemoryBackend;
+        use ethrex_common::constants::EMPTY_KECCAK_HASH;
+        use ethrex_common::types::{AccountInfo, AccountUpdate, Block, BlockHeader};
+        use ethrex_common::{Address, U256};
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::from_backend(
+            backend,
+            PathBuf::new(),
+            DB_COMMIT_THRESHOLD,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+
+        let acct = Address::from_low_u64_be(0x61);
+        let acct_hash = hash_address_fixed(&acct);
+        let old_slot = H256::from_low_u64_be(0x01);
+        let new_slot = H256::from_low_u64_be(0x02);
+
+        // 1. Seed non-empty state `{acct: {old_slot: 7}}` and flush to disk.
+        let mut t0 = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let b1 = store
+            .apply_account_updates_from_trie_batch(
+                &mut t0,
+                &[AccountUpdate {
+                    address: acct,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(10u64),
+                        nonce: 1,
+                    }),
+                    code: None,
+                    added_storage: [(old_slot, U256::from(7u64))].into_iter().collect(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let r1 = b1.state_trie_hash;
+        let h1 = BlockHeader {
+            number: 1,
+            state_root: r1,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: b1.state_updates,
+                    storage_updates: b1.storage_updates,
+                    wiped_storages: b1.wiped_storages,
+                    blocks: vec![Block::new(h1.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .unwrap();
+        let h1_flush = BlockHeader {
+            number: 2,
+            parent_hash: h1.hash(),
+            state_root: r1,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    wiped_storages: vec![],
+                    blocks: vec![Block::new(h1_flush.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                r1,
+            )
+            .unwrap();
+
+        // 2. Remove `acct` (transitioning to `EMPTY_TRIE_HASH`) and flush `EMPTY_TRIE_HASH` to disk.
+        let mut t1 = store.open_state_trie(r1).unwrap();
+        let b2 = store
+            .apply_account_updates_from_trie_batch(
+                &mut t1,
+                &[AccountUpdate {
+                    address: acct,
+                    removed: true,
+                    info: None,
+                    code: None,
                     added_storage: Default::default(),
                     removed_storage: false,
                 }],
             )
             .unwrap();
-        assert_ne!(c2_batch.state_trie_hash, c1_root);
+        assert_eq!(b2.state_trie_hash, EMPTY_TRIE_HASH);
+        let h2 = BlockHeader {
+            number: 3,
+            parent_hash: h1_flush.hash(),
+            state_root: EMPTY_TRIE_HASH,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: b2.state_updates,
+                    storage_updates: b2.storage_updates,
+                    wiped_storages: b2.wiped_storages,
+                    blocks: vec![Block::new(h2.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                r1,
+            )
+            .unwrap();
+        let h2_flush = BlockHeader {
+            number: 4,
+            parent_hash: h2.hash(),
+            state_root: EMPTY_TRIE_HASH,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    wiped_storages: vec![],
+                    blocks: vec![Block::new(h2_flush.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .unwrap();
 
-        // 5. Commit generation invalidation: starting or finishing a commit invalidates
-        // `live_reads_consistent_since(gen0)` on `disk_ctx`.
-        {
-            let _in_progress = store.trie_commits.begin(disk_root);
-            assert!(
-                !disk_ctx.live_reads_consistent_since(gen0),
-                "in-progress commit must invalidate live_reads_consistent_since"
-            );
+        // 3. Recreate `acct` with `{new_slot: 9}` (omitting `old_slot`) and flush all the way to disk.
+        assert!(store.can_extend_state_root(EMPTY_TRIE_HASH).unwrap());
+        let empty_exec_view = store
+            .extendable_state_view(EMPTY_TRIE_HASH)
+            .unwrap()
+            .expect("EMPTY_TRIE_HASH on emptied disk must be extendable");
+        let mut t2 = empty_exec_view.open_working_state_trie().unwrap();
+        let b3 = store
+            .apply_account_updates_from_trie_batch(
+                &mut t2,
+                &[AccountUpdate {
+                    address: acct,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(20u64),
+                        nonce: 1,
+                    }),
+                    code: None,
+                    added_storage: [(new_slot, U256::from(9u64))].into_iter().collect(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let r3 = b3.state_trie_hash;
+        let h3 = BlockHeader {
+            number: 5,
+            parent_hash: h2_flush.hash(),
+            state_root: r3,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: b3.state_updates,
+                    storage_updates: b3.storage_updates,
+                    wiped_storages: b3.wiped_storages,
+                    blocks: vec![Block::new(h3.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .unwrap();
+        // Flush `r3` itself onto disk so a fresh `StateView` enables flat-KV (`flat_bound == true`).
+        let h4 = BlockHeader {
+            number: 6,
+            parent_hash: h3.hash(),
+            state_root: r3,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    wiped_storages: vec![],
+                    blocks: vec![Block::new(h4, Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                r3,
+            )
+            .unwrap();
+
+        let fresh_view = store
+            .unshared_state_view(r3)
+            .unwrap()
+            .expect("flushed recreated state must pin cleanly");
+        let st_root = fresh_view
+            .account_state(acct)
+            .unwrap()
+            .expect("recreated account present")
+            .storage_root;
+        assert_ne!(st_root, EMPTY_TRIE_HASH);
+        assert_eq!(
+            fresh_view
+                .storage_at_with_root(acct, acct_hash, st_root, new_slot)
+                .unwrap(),
+            Some(U256::from(9u64))
+        );
+        // Persisted storage trie proof on disk must include `new_slot`.
+        let direct_st = store
+            .open_direct_storage_trie(acct_hash, st_root)
+            .expect("open direct recreated storage trie");
+        assert!(
+            direct_st
+                .get_proof(&hash_key_fixed(&new_slot))
+                .expect("proof for new_slot")
+                .iter()
+                .any(|rlp| rlp.contains(&9u8)),
+            "persisted storage trie must contain new_slot"
+        );
+        // Verify `stashed_accepted_blocks` compaction never evicts live entries below the cap
+        // when stale already-executed entries cycle through.
+        let kept_stashed = H256::repeat_byte(0xAA);
+        store.mark_block_stashed_accepted(kept_stashed);
+        assert!(store.is_block_stashed_accepted(kept_stashed));
+        for i in 1..=20_000u64 {
+            let h = H256::from_low_u64_be(i);
+            store.mark_block_stashed_accepted(h);
+            if let Ok(mut guard) = store.stashed_accepted_blocks.write() {
+                guard.0.remove(&h);
+            }
         }
         assert!(
-            !disk_ctx.live_reads_consistent_since(gen0),
-            "completed commit must invalidate live_reads_consistent_since"
+            store.is_block_stashed_accepted(kept_stashed),
+            "compacting stale executed entries must never evict a live ACCEPTED block below cap"
+        );
+    }
+
+    /// Verifies:
+    /// 1. Committing a disk-rooted branch while an unrelated reorg overlay is installed does NOT
+    ///    fold the overlay's pivot nodes into disk and clears the invalidated overlay.
+    /// 2. `apply_account_updates_from_trie_batch` handles repeated-address write-then-remove
+    ///    without reopening an intermediate in-batch root.
+    /// 3. `apply_account_updates_from_trie_with_witness_in_ctx` resets an occupied `storage_tries`
+    ///    entry on `removed_storage = true`, computes the clean post-wipe root, and emits pre-wipe
+    ///    storage leaf tombstones.
+    #[test]
+    fn disk_rooted_commit_drops_unrelated_overlay_and_witness_wipe_resets_trie() {
+        use crate::backend::in_memory::InMemoryBackend;
+        use ethrex_common::constants::EMPTY_KECCAK_HASH;
+        use ethrex_common::types::{AccountInfo, AccountUpdate, Block, BlockHeader};
+        use ethrex_common::{Address, U256};
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.commit().unwrap();
+        }
+        let store = Store::from_backend(
+            backend,
+            PathBuf::new(),
+            DB_COMMIT_THRESHOLD,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+
+        let acct = Address::from_low_u64_be(0x71);
+        let acct_hash = hash_address_fixed(&acct);
+        let slot_a = H256::from_low_u64_be(0x0a);
+        let slot_b = H256::from_low_u64_be(0x0b);
+        let slot_c = H256::from_low_u64_be(0x0c);
+
+        // Seed `{acct: {slot_a: 7}}` and flush onto disk (`disk_root = r1`).
+        let mut t0 = store.open_state_trie(EMPTY_TRIE_HASH).unwrap();
+        let b1 = store
+            .apply_account_updates_from_trie_batch(
+                &mut t0,
+                &[AccountUpdate {
+                    address: acct,
+                    removed: false,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(100u64),
+                        nonce: 1,
+                    }),
+                    code: None,
+                    added_storage: [(slot_a, U256::from(7u64))].into_iter().collect(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        let r1 = b1.state_trie_hash;
+        let h1 = BlockHeader {
+            number: 1,
+            state_root: r1,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: b1.state_updates,
+                    storage_updates: b1.storage_updates,
+                    wiped_storages: b1.wiped_storages,
+                    blocks: vec![Block::new(h1.clone(), Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                EMPTY_TRIE_HASH,
+            )
+            .unwrap();
+        let h1_flush = BlockHeader {
+            number: 2,
+            parent_hash: h1.hash(),
+            state_root: r1,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    wiped_storages: vec![],
+                    blocks: vec![Block::new(h1_flush, Default::default())],
+                    receipts: vec![],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                r1,
+            )
+            .unwrap();
+
+        // Check 2: repeated-address write-then-write and write-then-remove in
+        // `apply_account_updates_from_trie_batch` reuse live working storage tries cleanly.
+        let mut t_rep_writes = store.open_state_trie(r1).unwrap();
+        let rep_writes = store
+            .apply_account_updates_from_trie_batch(
+                &mut t_rep_writes,
+                &[
+                    AccountUpdate {
+                        address: acct,
+                        removed: false,
+                        info: None,
+                        code: None,
+                        added_storage: [(slot_b, U256::from(2u64))].into_iter().collect(),
+                        removed_storage: false,
+                    },
+                    AccountUpdate {
+                        address: acct,
+                        removed: false,
+                        info: None,
+                        code: None,
+                        added_storage: [(slot_c, U256::from(3u64))].into_iter().collect(),
+                        removed_storage: false,
+                    },
+                ],
+            )
+            .unwrap();
+        let mut t_merged = store.open_state_trie(r1).unwrap();
+        let merged_writes = store
+            .apply_account_updates_from_trie_batch(
+                &mut t_merged,
+                &[AccountUpdate {
+                    address: acct,
+                    removed: false,
+                    info: None,
+                    code: None,
+                    added_storage: [(slot_b, U256::from(2u64)), (slot_c, U256::from(3u64))]
+                        .into_iter()
+                        .collect(),
+                    removed_storage: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            rep_writes.state_trie_hash, merged_writes.state_trie_hash,
+            "repeated-address storage writes must match merged batch root"
+        );
+        let mut t_rep = store.open_state_trie(r1).unwrap();
+        let rep = store
+            .apply_account_updates_from_trie_batch(
+                &mut t_rep,
+                &[
+                    AccountUpdate {
+                        address: acct,
+                        removed: false,
+                        info: None,
+                        code: None,
+                        added_storage: [(slot_b, U256::from(2u64))].into_iter().collect(),
+                        removed_storage: false,
+                    },
+                    AccountUpdate {
+                        address: acct,
+                        removed: true,
+                        info: None,
+                        code: None,
+                        added_storage: Default::default(),
+                        removed_storage: false,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(rep.state_trie_hash, EMPTY_TRIE_HASH);
+
+        // Check 3: witness updater resets occupied `storage_tries` on `removed_storage = true`.
+        let ctx = store.open_trie_read_context(r1).unwrap();
+        let acct_state = store
+            .unshared_state_view(r1)
+            .unwrap()
+            .unwrap()
+            .account_state(acct)
+            .unwrap()
+            .unwrap();
+        let pre_st = ctx
+            .open_storage_trie(acct_hash, acct_state.storage_root)
+            .unwrap();
+        let (st_witness, st_logged) = TrieLogger::open_trie(pre_st);
+        assert!(st_logged.get(&hash_key_fixed(&slot_a)).unwrap().is_some());
+        let mut occupied_tries: StorageTries = Default::default();
+        occupied_tries.insert(acct, (st_witness, st_logged));
+        let wipe_update = AccountUpdate {
+            address: acct,
+            removed: false,
+            info: Some(AccountInfo {
+                code_hash: *EMPTY_KECCAK_HASH,
+                balance: U256::from(200u64),
+                nonce: 2,
+            }),
+            code: None,
+            added_storage: [(slot_c, U256::from(99u64))].into_iter().collect(),
+            removed_storage: true,
+        };
+        let mut expected_trie = ctx.open_state_trie().unwrap();
+        let expected_wipe = store
+            .apply_account_updates_from_trie_batch(&mut expected_trie, &[wipe_update.clone()])
+            .unwrap();
+        let (_out_tries, witness_wipe) = store
+            .apply_account_updates_from_trie_with_witness_in_ctx(
+                ctx.open_state_trie().unwrap(),
+                &[wipe_update],
+                occupied_tries,
+                Some(&ctx),
+            )
+            .unwrap();
+        assert_eq!(
+            witness_wipe.state_trie_hash, expected_wipe.state_trie_hash,
+            "witness updater must match post-wipe root even with an occupied pre-wipe storage trie"
+        );
+
+        // Check 1: install an unrelated reorg overlay whose pivot writes a bogus sentinel account,
+        // then commit a disk-rooted child (`r2` descending from `r1`, NOT from `pivot_root`) via
+        // `commit_to_disk`: disk must hold `r2` cleanly WITHOUT folding the overlay, and the now
+        // stale overlay must be cleared.
+        let (pivot_root, pivot_root_node) = super::trie_commit_tests::state_root_node(0x79);
+        let sentinel_key = account_leaf_key(&hash_address_fixed(&Address::from_low_u64_be(0x7e)));
+        {
+            let entry = crate::journal::JournalEntry {
+                block_hash: H256::repeat_byte(0x30),
+                parent_state_root: pivot_root,
+                account_trie_diff: vec![(vec![], Some(pivot_root_node))],
+                storage_trie_diff: vec![],
+                account_flat_diff: vec![(sentinel_key.to_vec(), Some(vec![0xde, 0xad]))],
+                storage_flat_diff: vec![],
+            };
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(STATE_HISTORY, &30u64.to_be_bytes(), &entry.encode())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        store.install_overlay_for_reorg(30, 30, |_| None).unwrap();
+        assert!(store.trie_cache.read().unwrap().overlay().is_some());
+
+        let r2 = expected_wipe.state_trie_hash;
+        {
+            let mut nodes = expected_wipe.state_updates;
+            for (a, st_nodes) in expected_wipe.storage_updates {
+                nodes.extend(
+                    st_nodes
+                        .into_iter()
+                        .map(|(p, n)| (apply_prefix(Some(a), p), n)),
+                );
+            }
+            let mut cache = store.trie_cache.write().unwrap();
+            Arc::make_mut(&mut cache).put_batch(r1, r2, 31, H256::repeat_byte(0x31), nodes);
+        }
+        let trie_snap = store.trie_cache.read().unwrap().clone();
+        assert!(!trie_snap.overlay_serves(r2));
+        commit_to_disk(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            &trie_snap,
+            r2,
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            store.trie_cache.read().unwrap().overlay().is_none(),
+            "stale unrelated overlay must be cleared after disk-rooted commit advances disk"
+        );
+        let disk_view = store.backend.begin_read().unwrap();
+        assert_eq!(disk_state_root(disk_view.as_ref()).unwrap(), r2);
+        assert_eq!(
+            disk_view.get(ACCOUNT_FLATKEYVALUE, &sentinel_key).unwrap(),
+            None,
+            "unrelated overlay flat-KV entry must NOT be folded into disk-rooted commit"
         );
     }
 }
@@ -19870,6 +24044,2164 @@ mod canonical_cache_tests {
                 .await
                 .unwrap(),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn persist_stats_tracks_multiple_completions_hooks_and_thread_local_trie_wait() {
+        static BLOCK_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static TRIE_WAIT_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        let stats = Arc::new(PersistStats::default());
+        // Disabled by default until a telemetry consumer enables or installs hooks.
+        assert!(!stats.is_telemetry_enabled());
+        stats.install_hooks(PersistTelemetryHooks {
+            on_block_persisted: |_persist, _queue_wait| {
+                BLOCK_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+            on_trie_root_wait: |_waited| {
+                TRIE_WAIT_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+            },
+        });
+        assert!(stats.is_telemetry_enabled());
+        assert_eq!(stats.backlog(), 0);
+        assert_eq!(stats.completed_blocks(), 0);
+        assert_eq!(stats.last_block_persist(), Duration::ZERO);
+        assert_eq!(stats.last_block_queue_wait(), Duration::ZERO);
+
+        // Enqueue 4, roll back 1 unsent, then complete all 3 consecutively without reading
+        // in between: hooks must observe every single completion (0 lost, 0 duplicated).
+        let block_calls_before = BLOCK_HOOK_CALLS.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            stats.enqueued();
+        }
+        assert_eq!(stats.backlog(), 4);
+        stats.not_sent();
+        assert_eq!(stats.backlog(), 3);
+
+        for i in 0..3 {
+            let enqueued_at = Instant::now()
+                .checked_sub(Duration::from_millis(2 + i))
+                .unwrap_or_else(Instant::now);
+            let _guard = stats.start_block(enqueued_at);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let snap = stats.try_snapshot().expect("stable snapshot");
+        assert_eq!(snap.backlog, 0);
+        assert_eq!(snap.completed_blocks, 3);
+        assert_eq!(
+            BLOCK_HOOK_CALLS.load(Ordering::Relaxed) - block_calls_before,
+            3
+        );
+        assert!(snap.last_block_persist >= Duration::from_millis(1));
+        assert!(snap.last_block_queue_wait >= Duration::from_millis(3));
+
+        // Bounded seqlock retry: if a writer is paused at an odd sequence, `try_snapshot`
+        // must return `None` promptly rather than spinning indefinitely. Run on a helper
+        // thread with a timed receive so any regression fails fast instead of hanging.
+        let paused_stats = Arc::new(PersistStats::default());
+        paused_stats.completion_seq.store(1, Ordering::Release);
+        let (snap_tx, snap_rx) = std::sync::mpsc::sync_channel(1);
+        let paused_clone = Arc::clone(&paused_stats);
+        let snap_thread = std::thread::spawn(move || {
+            let _ = snap_tx.send(paused_clone.try_snapshot());
+        });
+        assert_eq!(
+            snap_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("try_snapshot must finish within bounded retries"),
+            None
+        );
+        snap_thread.join().expect("join bounded-retry thread");
+
+        // Disabled-telemetry production Store wiring: a fresh Store with telemetry disabled
+        // must leave persist counters at zero across a real `apply_updates` submission and
+        // leave TLS wait time untouched across a real `wait_for_pending_trie_root` wait.
+        let disabled_store =
+            Store::new("disabled-telemetry", EngineType::InMemory).expect("disabled store");
+        assert!(!disabled_store.persist_stats().is_telemetry_enabled());
+        let empty_block = Block::new(
+            BlockHeader {
+                number: 1,
+                state_root: EMPTY_TRIE_HASH,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let batch = UpdateBatch {
+            account_updates: Vec::new(),
+            storage_updates: Vec::new(),
+            wiped_storages: Vec::new(),
+            blocks: vec![empty_block],
+            receipts: Vec::new(),
+            code_updates: Vec::new(),
+            commit_depth: None,
+            wait_for_flush: true,
+        };
+        disabled_store
+            .apply_updates(batch, Some(EMPTY_TRIE_HASH))
+            .expect("apply_updates with telemetry disabled");
+        let disabled_snap = disabled_store
+            .persist_stats()
+            .try_snapshot()
+            .expect("disabled snapshot");
+        assert_eq!(disabled_snap.backlog, 0);
+        assert_eq!(disabled_snap.completed_blocks, 0);
+        assert_eq!(disabled_snap.last_block_persist, Duration::ZERO);
+        assert_eq!(disabled_snap.last_block_queue_wait, Duration::ZERO);
+
+        let disabled_root = H256::repeat_byte(0x99);
+        disabled_store
+            .pending_trie_roots
+            .register(disabled_root)
+            .expect("register disabled store root");
+        let disabled_store_waiter = disabled_store.clone();
+        let disabled_waiter = std::thread::spawn(move || {
+            let before = thread_trie_root_wait_us();
+            disabled_store_waiter
+                .wait_for_pending_trie_root(disabled_root)
+                .expect("wait_for_pending_trie_root with telemetry disabled");
+            thread_trie_root_wait_us().saturating_sub(before)
+        });
+        let handshake_deadline = Instant::now() + Duration::from_secs(5);
+        while disabled_store
+            .pending_trie_roots
+            .waiting_threads
+            .load(Ordering::Acquire)
+            == 0
+        {
+            assert!(
+                Instant::now() < handshake_deadline,
+                "disabled waiter thread did not enter condvar wait within 5s"
+            );
+            std::thread::yield_now();
+        }
+        disabled_store.pending_trie_roots.clear(disabled_root);
+        let disabled_tls_delta = disabled_waiter.join().expect("join disabled waiter");
+        assert_eq!(disabled_tls_delta, 0);
+
+        // Fast path returns None without waiting or evaluating the telemetry check.
+        let pending = PendingTrieRoots::default();
+        let root = H256::repeat_byte(0x42);
+        assert_eq!(
+            pending
+                .wait_until_ready(root, || panic!(
+                    "fast path must not evaluate telemetry check"
+                ))
+                .expect("fast path wait"),
+            None
+        );
+
+        // Enabled wait path exercised through the production `Store::wait_for_pending_trie_root`
+        // entry point: synchronizes with a bounded handshake deadline, fires the installed
+        // `on_trie_root_wait` hook once with the real wait duration, and increments
+        // `thread_trie_root_wait_us()` only on the waiting thread.
+        static ENABLED_TRIE_WAIT_LAST_US: AtomicU64 = AtomicU64::new(0);
+        let enabled_store = Store::new("persist-stats-enabled", EngineType::InMemory)
+            .expect("enabled in-memory store");
+        enabled_store
+            .persist_stats()
+            .install_hooks(PersistTelemetryHooks {
+                on_block_persisted: |_, _| {},
+                on_trie_root_wait: |waited| {
+                    TRIE_WAIT_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+                    ENABLED_TRIE_WAIT_LAST_US.store(
+                        u64::try_from(waited.as_micros()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                },
+            });
+        enabled_store
+            .pending_trie_roots
+            .register(root)
+            .expect("register pending root on enabled store");
+        let main_wait_before = thread_trie_root_wait_us();
+        let trie_hook_before = TRIE_WAIT_HOOK_CALLS.load(Ordering::Relaxed);
+        let enabled_store_waiter = enabled_store.clone();
+        let waiter = std::thread::spawn(move || {
+            let before = thread_trie_root_wait_us();
+            enabled_store_waiter
+                .wait_for_pending_trie_root(root)
+                .expect("enabled slow path wait through Store");
+            thread_trie_root_wait_us().saturating_sub(before)
+        });
+
+        // Wait deterministically (with a 5s bound) until the waiter is blocked on `ready.wait`.
+        let handshake_deadline = Instant::now() + Duration::from_secs(5);
+        while enabled_store
+            .pending_trie_roots
+            .waiting_threads
+            .load(Ordering::Acquire)
+            == 0
+        {
+            assert!(
+                Instant::now() < handshake_deadline,
+                "enabled waiter thread did not enter condvar wait within 5s"
+            );
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        enabled_store.pending_trie_roots.clear(root);
+
+        let waiter_delta_us = waiter.join().expect("join waiter thread");
+        assert!(waiter_delta_us >= 2_000);
+        assert!(ENABLED_TRIE_WAIT_LAST_US.load(Ordering::Relaxed) >= 2_000);
+        assert_eq!(
+            TRIE_WAIT_HOOK_CALLS.load(Ordering::Relaxed) - trie_hook_before,
+            1
+        );
+        // Main thread did not wait, so its thread-local counter is unaffected.
+        assert_eq!(thread_trie_root_wait_us(), main_wait_before);
+
+        // Concurrent snapshot coherence: require reader progress during active publication
+        // and verify each observed completion's exact `(backlog, completed_blocks, persist,
+        // queue_wait)` tuple matches that completion's unique timings.
+        let total = 200usize;
+        let coh_stats = Arc::new(PersistStats::default());
+        coh_stats.enable_telemetry();
+        for _ in 0..total {
+            coh_stats.enqueued();
+        }
+        let reader_ready = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let mid_flight_snapshots = Arc::new(AtomicUsize::new(0));
+        let reader_stats = Arc::clone(&coh_stats);
+        let reader_ready_flag = Arc::clone(&reader_ready);
+        let reader_done = Arc::clone(&done);
+        let reader_mid_flight = Arc::clone(&mid_flight_snapshots);
+        let reader = std::thread::spawn(move || {
+            reader_ready_flag.store(true, Ordering::Release);
+            while !reader_done.load(Ordering::Acquire) {
+                if let Some(s) = reader_stats.try_snapshot() {
+                    assert_eq!(s.backlog + s.completed_blocks as usize, total);
+                    let expected_persist = Duration::from_micros(s.completed_blocks * 100);
+                    let expected_queue_wait = if s.completed_blocks == 0 {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_micros(s.completed_blocks * 100 + 7)
+                    };
+                    assert_eq!(s.last_block_persist, expected_persist);
+                    assert_eq!(s.last_block_queue_wait, expected_queue_wait);
+                    if s.completed_blocks > 0 && (s.completed_blocks as usize) < total {
+                        reader_mid_flight.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        });
+        let reader_deadline = Instant::now() + Duration::from_secs(5);
+        while !reader_ready.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < reader_deadline,
+                "coherence reader thread did not start within 5s"
+            );
+            std::thread::yield_now();
+        }
+        for k in 1..=total as u64 {
+            coh_stats.publish_completion(
+                Duration::from_micros(k * 100),
+                Duration::from_micros(k * 100 + 7),
+            );
+            // Pause briefly after the first completion until the reader observes at least
+            // one mid-flight snapshot so the test cannot pass without concurrent reads.
+            if k == 1 {
+                let observe_deadline = Instant::now() + Duration::from_secs(5);
+                while mid_flight_snapshots.load(Ordering::Acquire) == 0 {
+                    assert!(
+                        Instant::now() < observe_deadline,
+                        "reader did not observe a mid-flight snapshot within 5s"
+                    );
+                    std::thread::yield_now();
+                }
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+        reader.join().expect("join coherence reader");
+        assert!(mid_flight_snapshots.load(Ordering::Acquire) > 0);
+        let final_snap = coh_stats.try_snapshot().expect("final stable snapshot");
+        assert_eq!(final_snap.backlog, 0);
+        assert_eq!(final_snap.completed_blocks, total as u64);
+        assert_eq!(
+            final_snap.last_block_persist,
+            Duration::from_micros(total as u64 * 100)
+        );
+        assert_eq!(
+            final_snap.last_block_queue_wait,
+            Duration::from_micros(total as u64 * 100 + 7)
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_account_code_speculative_respects_budget_and_never_evicts() {
+        let code_a = Code::from_bytecode(
+            bytes::Bytes::from(vec![0x60u8; 512]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        let code_b = Code::from_bytecode(
+            bytes::Bytes::from(vec![0x61u8; 512]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        let charge_a = CodeCache::entry_size(&code_a);
+        // Size the code cache so only ONE of code_a / code_b fits (no room for both).
+        let store = Store::new_with_config(
+            "",
+            EngineType::InMemory,
+            StoreConfig {
+                code_cache_size: Some(charge_a),
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(ACCOUNT_CODES, code_a.hash.as_bytes(), &encode_code(&code_a))
+                .unwrap();
+            tx.put(ACCOUNT_CODES, code_b.hash.as_bytes(), &encode_code(&code_b))
+                .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Budget smaller than `charge_a` must report `SkippedBudget` (with disk_read=true) and NOT insert.
+        let res = store
+            .warm_account_code_speculative(code_a.hash, charge_a - 1, &|| false)
+            .unwrap();
+        assert_eq!(
+            res,
+            SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::SkippedBudget {
+                    charge_bytes: charge_a
+                },
+                disk_read: true,
+            }
+        );
+        assert!(store.peek_account_code(code_a.hash).is_none());
+
+        // Pre-cancelled call must report `Cancelled` with `disk_read = false` and NOT insert.
+        let res = store
+            .warm_account_code_speculative(code_a.hash, charge_a, &|| true)
+            .unwrap();
+        assert_eq!(
+            res,
+            SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Cancelled,
+                disk_read: false,
+            }
+        );
+        assert!(store.peek_account_code(code_a.hash).is_none());
+
+        // Exact budget admits `code_a`.
+        let res = store
+            .warm_account_code_speculative(code_a.hash, charge_a, &|| false)
+            .unwrap();
+        assert_eq!(
+            res,
+            SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Admitted {
+                    charge_bytes: charge_a
+                },
+                disk_read: true,
+            }
+        );
+        assert!(store.peek_account_code(code_a.hash).is_some());
+
+        // Second lookup reports `ResidentHit` with `disk_read = false` and without charging budget.
+        let res = store
+            .warm_account_code_speculative(code_a.hash, 0, &|| false)
+            .unwrap();
+        assert_eq!(
+            res,
+            SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::ResidentHit,
+                disk_read: false,
+            }
+        );
+
+        // Warming `code_b` into the full single-shard cache must NOT evict `code_a` and must
+        // skip the disk read up front (`disk_read = false`).
+        let res = store
+            .warm_account_code_speculative(code_b.hash, charge_a * 2, &|| false)
+            .unwrap();
+        assert_eq!(
+            res,
+            SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::SkippedShardFull,
+                disk_read: false,
+            }
+        );
+        assert!(
+            store.peek_account_code(code_a.hash).is_some(),
+            "resident contract must not be evicted by speculative warm"
+        );
+        assert!(store.peek_account_code(code_b.hash).is_none());
+
+        // Missing hash reports `Missing` with `disk_read = true`.
+        let store2 = Store::new("", EngineType::InMemory).unwrap();
+        assert_eq!(
+            store2
+                .warm_account_code_speculative(H256::repeat_byte(0x99), u64::MAX, &|| false)
+                .unwrap(),
+            SpeculativeCodeWarmOutcome {
+                status: SpeculativeCodeWarm::Missing,
+                disk_read: true,
+            }
+        );
+
+        // Corrupted `ACCOUNT_CODES` row (mismatched bytecode stored under `code_a.hash`) must be
+        // rejected with `Err` and NEVER admitted into `account_code_cache`.
+        {
+            let mut tx = store2.backend.begin_write().unwrap();
+            tx.put(ACCOUNT_CODES, code_a.hash.as_bytes(), &encode_code(&code_b))
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(
+            store2
+                .warm_account_code_speculative(code_a.hash, u64::MAX, &|| false)
+                .is_err(),
+            "speculative code warm must reject bytecode whose keccak does not match code_hash"
+        );
+        assert!(store2.peek_account_code(code_a.hash).is_none());
+    }
+
+    /// Regression test for Round-3 P1 #3: a legacy DB upgraded from an older ethrex build has
+    /// `last_written = [0xff]` WITHOUT `fkv_wipe_clean_version = 1` (and could contain stale
+    /// pre-wipe `STORAGE_FLATKEYVALUE` rows). Opening it MUST report
+    /// `storage_flat_reads_wipe_safe() == false` so cold-vs-warm reads never trust stale rows,
+    /// while freshly generated FKV tables set the marker and report `true`.
+    #[tokio::test]
+    async fn legacy_unversioned_fkv_marks_storage_flat_reads_unsafe_until_clean_regen() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.commit().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        assert!(legacy_store.flat_key_values_complete());
+        assert!(
+            !legacy_store.storage_flat_reads_wipe_safe(),
+            "legacy upgraded DB without fkv_wipe_clean_version must NOT trust STORAGE_FLATKEYVALUE for wipes"
+        );
+
+        // Fresh store with clean `generate_flatkeyvalue()` persists the clean marker.
+        let mut fresh = Store::new("", EngineType::InMemory).unwrap();
+        let mut genesis = ethrex_common::types::Genesis::default();
+        genesis.alloc.insert(
+            Address::from_low_u64_be(1),
+            ethrex_common::types::GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: std::collections::BTreeMap::new(),
+                balance: U256::from(1),
+                nonce: 0,
+            },
+        );
+        fresh.add_initial_state(genesis).await.unwrap();
+        fresh.generate_flatkeyvalue().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !fresh.flat_key_values_complete() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(fresh.flat_key_values_complete());
+        assert!(
+            fresh.storage_flat_reads_wipe_safe(),
+            "cleanly generated FKV table must report storage_flat_reads_wipe_safe() == true"
+        );
+    }
+
+    /// Upgraded legacy unversioned databases (`last_written = [0xff]`, no `fkv_wipe_clean_version`,
+    /// no active deep-reorg marker) keep `storage_flat_reads_wipe_safe() == false` (honest wipe
+    /// status) while keeping `storage_flat_reads_enabled() == true` by default so upgraded nodes do
+    /// not silently fall back to storage trie walks. Strict mode (`strict_fkv_wipe_clean = true`),
+    /// unrecognized version markers, and active deep-reorg markers all disable legacy flat reads
+    /// without mutating disk markers, and a subsequent forced rebuild clears the legacy flag and
+    /// certifies a clean wipe-safe flat table.
+    #[tokio::test]
+    async fn legacy_unversioned_fkv_keeps_flat_storage_reads_enabled_with_strict_opt_out() {
+        let addr = Address::repeat_byte(0x42);
+        let acct_hash = hash_address_fixed(&addr);
+        let existing_slot = H256::from_low_u64_be(1);
+        let sentinel_slot = H256::from_low_u64_be(7);
+        let hashed_sentinel_slot = hash_key_fixed(&sentinel_slot);
+        let flat_key =
+            apply_prefix(Some(acct_hash), Nibbles::from_bytes(&hashed_sentinel_slot)).into_vec();
+        let expected_val = U256::from(0x1234);
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let (h0, storage_root) = {
+            let mut init_store = Store::from_backend_inner(
+                backend.clone(),
+                dir.path().to_path_buf(),
+                1,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+                false,
+            )
+            .unwrap();
+            let mut storage = std::collections::BTreeMap::new();
+            storage.insert(U256::from(1), U256::from(0x99));
+            let mut genesis = ethrex_common::types::Genesis::default();
+            genesis.alloc.insert(
+                addr,
+                ethrex_common::types::GenesisAccount {
+                    code: bytes::Bytes::new(),
+                    storage,
+                    balance: U256::from(1),
+                    nonce: 1,
+                },
+            );
+            init_store.add_initial_state(genesis).await.unwrap();
+            init_store.generate_flatkeyvalue().unwrap();
+            let init_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !init_store.flat_key_values_complete()
+                && std::time::Instant::now() < init_deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(init_store.flat_key_values_complete());
+            let genesis_header = init_store.get_block_header(0).unwrap().unwrap();
+            let account = init_store
+                .get_account_state_by_root(genesis_header.state_root, addr)
+                .unwrap()
+                .expect("genesis account");
+            (genesis_header, account.storage_root)
+        };
+        let disk_root = h0.state_root;
+        assert_ne!(storage_root, EMPTY_TRIE_HASH);
+
+        // Simulate a legacy unversioned DB: `last_written = [0xff]` without
+        // `fkv_wipe_clean_version` / `fkv_complete_at_height`, plus a sentinel slot present ONLY
+        // in `STORAGE_FLATKEYVALUE` (absent from the storage trie) so flat reads vs trie fallback
+        // are directly observable.
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY).unwrap();
+            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_GEN_KEY).unwrap();
+            tx.delete(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY).unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &flat_key,
+                &expected_val.encode_to_vec(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // 1. Default mode: legacy unversioned DB keeps `storage_flat_reads_wipe_safe() == false`
+        //    but `storage_flat_reads_enabled() == true`, serving flat storage reads directly.
+        let store = Store::from_backend_inner(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            false,
+        )
+        .unwrap();
+        assert!(store.flat_key_values_complete());
+        assert!(!store.storage_flat_reads_wipe_safe());
+        assert!(store.storage_flat_reads_enabled());
+        assert_eq!(
+            store
+                .get_storage_at_root_with_known_storage_root(
+                    disk_root,
+                    acct_hash,
+                    storage_root,
+                    sentinel_slot,
+                )
+                .unwrap(),
+            Some(expected_val),
+            "direct flat storage read must hit STORAGE_FLATKEYVALUE on legacy unversioned DB"
+        );
+        let view = store.state_view(disk_root).unwrap().expect("state_view");
+        assert_eq!(
+            view.storage_at_with_root(addr, acct_hash, storage_root, sentinel_slot)
+                .unwrap(),
+            Some(expected_val),
+            "StateView::storage_at_with_root must hit STORAGE_FLATKEYVALUE on legacy unversioned DB"
+        );
+        let (batch, _) = view
+            .storage_values_batch(&[(acct_hash, storage_root, sentinel_slot)], false)
+            .unwrap();
+        assert_eq!(
+            batch,
+            vec![Some(expected_val)],
+            "StateView::storage_values_batch must hit STORAGE_FLATKEYVALUE on legacy unversioned DB"
+        );
+        // Must NOT stamp `FKV_WIPE_CLEAN_VERSION_KEY` on disk.
+        assert!(
+            backend
+                .begin_read()
+                .unwrap()
+                .get(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY)
+                .unwrap()
+                .is_none()
+        );
+        drop(view);
+        drop(store);
+
+        // 2. Strict opt-in mode: legacy unversioned DB disables flat storage reads and walks the
+        //    authoritative storage trie instead.
+        let strict_store = Store::from_backend_inner(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            true,
+        )
+        .unwrap();
+        assert!(!strict_store.storage_flat_reads_wipe_safe());
+        assert!(!strict_store.storage_flat_reads_enabled());
+        assert_eq!(
+            strict_store
+                .get_storage_at_root_with_known_storage_root(
+                    disk_root,
+                    acct_hash,
+                    storage_root,
+                    sentinel_slot,
+                )
+                .unwrap(),
+            None,
+            "strict mode must bypass STORAGE_FLATKEYVALUE and walk the storage trie"
+        );
+        let strict_view = strict_store
+            .state_view(disk_root)
+            .unwrap()
+            .expect("strict state_view");
+        assert_eq!(
+            strict_view
+                .storage_at_with_root(addr, acct_hash, storage_root, sentinel_slot)
+                .unwrap(),
+            None,
+            "strict mode StateView::storage_at_with_root must walk the storage trie"
+        );
+        let (strict_batch, _) = strict_view
+            .storage_values_batch(&[(acct_hash, storage_root, sentinel_slot)], false)
+            .unwrap();
+        assert_eq!(
+            strict_batch,
+            vec![None],
+            "strict mode StateView::storage_values_batch must walk the storage trie"
+        );
+        drop(strict_view);
+        drop(strict_store);
+
+        // 3. Unrecognized version marker: disables flat storage reads and preserves disk marker.
+        let unknown_ver_backend: Arc<dyn StorageBackend> =
+            Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = unknown_ver_backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.put(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY, &[99])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let unknown_store = Store::from_backend_inner(
+            unknown_ver_backend.clone(),
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            false,
+        )
+        .unwrap();
+        assert!(!unknown_store.storage_flat_reads_wipe_safe());
+        assert!(!unknown_store.storage_flat_reads_enabled());
+        assert_eq!(
+            unknown_ver_backend
+                .begin_read()
+                .unwrap()
+                .get(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY)
+                .unwrap(),
+            Some(vec![99])
+        );
+        drop(unknown_store);
+
+        // 4. Active DEEP_REORG_MARKER_KEY: disables legacy flat storage reads.
+        let reorg_backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let marker = DeepReorgMarker {
+            old_tip_number: 200,
+            old_tip_hash: H256::repeat_byte(0xbb),
+            pivot_number: 150,
+            pivot_hash: H256::repeat_byte(0xaa),
+        };
+        {
+            let mut tx = reorg_backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let reorg_store = Store::from_backend_inner(
+            reorg_backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            false,
+        )
+        .unwrap();
+        assert!(!reorg_store.storage_flat_reads_wipe_safe());
+        assert!(!reorg_store.storage_flat_reads_enabled());
+        drop(reorg_store);
+
+        // 5. Runtime publication of DEEP_REORG_MARKER_KEY via FCU immediately disables legacy
+        //    flat storage reads without waiting for restart or reconciliation.
+        let runtime_marker_backend: Arc<dyn StorageBackend> =
+            Arc::new(InMemoryBackend::open().unwrap());
+        let genesis_hash = {
+            let mut s = Store::from_backend_inner(
+                runtime_marker_backend.clone(),
+                dir.path().to_path_buf(),
+                1,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+                false,
+            )
+            .unwrap();
+            s.add_initial_state(ethrex_common::types::Genesis::default())
+                .await
+                .unwrap();
+            s.get_block_header(0).unwrap().unwrap().hash()
+        };
+        {
+            let mut tx = runtime_marker_backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY).unwrap();
+            tx.commit().unwrap();
+        }
+        let runtime_marker_store = Store::from_backend_inner(
+            runtime_marker_backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            false,
+        )
+        .unwrap();
+        assert!(runtime_marker_store.storage_flat_reads_enabled());
+        runtime_marker_store
+            .forkchoice_update_inner_with(vec![], 0, genesis_hash, None, None, Some(marker))
+            .await
+            .unwrap();
+        assert!(
+            runtime_marker_store
+                .deep_reorg_marker_active
+                .load(Ordering::Acquire),
+            "publishing DEEP_REORG_MARKER_KEY at runtime must immediately mark active state"
+        );
+        assert!(
+            runtime_marker_store
+                .fkv_legacy_storage_reads_allowed
+                .load(Ordering::Acquire),
+            "marker publication must track suppression separately from rebuild invalidation"
+        );
+        assert!(!runtime_marker_store.storage_flat_reads_enabled());
+        drop(runtime_marker_store);
+
+        // 6. Real persistence-side deep-reorg invalidation on a legacy DB (with an active
+        //    DEEP_REORG_MARKER_KEY) clears both in-memory flags and durable markers BEFORE
+        //    rebuild while the raw sentinel row still exists on disk, survives a restart in the
+        //    pre-rebuild window without re-enabling legacy reads, and certifies cleanly once
+        //    rebuild runs.
+        let rebuild_store = Store::from_backend_inner(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            false,
+        )
+        .unwrap();
+        assert!(rebuild_store.storage_flat_reads_enabled());
+        assert!(!rebuild_store.storage_flat_reads_wipe_safe());
+        // Stage and commit old block 1 so we have a real deep-reorg reconciliation commit.
+        let other = Address::from_low_u64_be(0xBEEF);
+        let u_old = vec![ethrex_common::types::AccountUpdate {
+            address: other,
+            removed: false,
+            info: Some(ethrex_common::types::AccountInfo {
+                balance: U256::from(1),
+                nonce: 1,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: Default::default(),
+            removed_storage: false,
+        }];
+        let b1_old_batch = rebuild_store
+            .apply_account_updates_batch(h0.hash(), &u_old)
+            .unwrap()
+            .unwrap();
+        let b1_old = Block::new(
+            BlockHeader {
+                parent_hash: h0.hash(),
+                number: 1,
+                state_root: b1_old_batch.state_trie_hash,
+                timestamp: h0.timestamp + 12,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let b1_old_header = b1_old.header.clone();
+        let b1_old_hash = b1_old.hash();
+        rebuild_store
+            .store_block_updates(UpdateBatch {
+                account_updates: b1_old_batch.state_updates,
+                storage_updates: b1_old_batch.storage_updates,
+                wiped_storages: b1_old_batch.wiped_storages,
+                receipts: vec![(b1_old_hash, vec![])],
+                blocks: vec![b1_old],
+                code_updates: b1_old_batch.code_updates,
+                commit_depth: None,
+                wait_for_flush: true,
+            })
+            .unwrap();
+        // Use a buffered local control channel so `commit_to_disk_with_fkv_trust` does not wake
+        // the generator thread yet, letting us assert pre-rebuild invalidation state directly.
+        let (dummy_tx, _dummy_rx) = std::sync::mpsc::sync_channel(8);
+        {
+            let trie = rebuild_store.trie_cache.read().unwrap().clone();
+            commit_to_disk_with_fkv_trust(
+                rebuild_store.backend.as_ref(),
+                &dummy_tx,
+                &rebuild_store.trie_cache,
+                &rebuild_store.trie_commits,
+                Some(FkvTrustRefs {
+                    last_computed: &rebuild_store.last_computed_flatkeyvalue,
+                    complete: &rebuild_store.fkv_complete,
+                    wipe_clean: &rebuild_store.fkv_wipe_clean,
+                    legacy_allowed: &rebuild_store.fkv_legacy_storage_reads_allowed,
+                    deep_reorg_marker_active: &rebuild_store.deep_reorg_marker_active,
+                    deep_reorg_marker_lock: &rebuild_store.deep_reorg_marker_lock,
+                    table_gen: &rebuild_store.fkv_table_gen,
+                    rebuild_required: &rebuild_store.fkv_rebuild_required,
+                }),
+                &trie,
+                b1_old_batch.state_trie_hash,
+                false,
+            )
+            .unwrap();
+        }
+        // Pin a shared recent-head `StateView` BEFORE marker publication and confirm it hits flat-KV.
+        rebuild_store.latest_block_header.update(b1_old_header);
+        {
+            let pre_marker_view = rebuild_store
+                .state_view(b1_old_batch.state_trie_hash)
+                .unwrap()
+                .expect("pre-marker shared StateView");
+            assert_eq!(
+                pre_marker_view
+                    .storage_at_with_root(addr, acct_hash, storage_root, sentinel_slot)
+                    .unwrap(),
+                Some(expected_val)
+            );
+        }
+        // Publish a deep-reorg marker via FCU before reconciliation, verifying suppression is live
+        // even for new `state_view` calls on the previously pinned head root.
+        let reorg_marker_b1 = DeepReorgMarker {
+            old_tip_number: 1,
+            old_tip_hash: b1_old_hash,
+            pivot_number: 0,
+            pivot_hash: h0.hash(),
+        };
+        rebuild_store
+            .forkchoice_update_inner_with(vec![], 0, h0.hash(), None, None, Some(reorg_marker_b1))
+            .await
+            .unwrap();
+        assert!(!rebuild_store.storage_flat_reads_enabled());
+        {
+            let post_marker_view = rebuild_store
+                .state_view(b1_old_batch.state_trie_hash)
+                .unwrap()
+                .expect("post-marker StateView");
+            assert_eq!(
+                post_marker_view
+                    .storage_at_with_root(addr, acct_hash, storage_root, sentinel_slot)
+                    .unwrap(),
+                None,
+                "new state_view after marker publication must not reuse a cached legacy flat pin"
+            );
+        }
+        assert!(
+            backend
+                .begin_read()
+                .unwrap()
+                .get(MISC_VALUES, DEEP_REORG_MARKER_KEY)
+                .unwrap()
+                .is_some()
+        );
+        // Deep-reorg reconciliation unwinding height 1 on a legacy DB (no FKV_COMPLETE_AT_HEIGHT_KEY)
+        // must trigger `invalidate_fkv_on_commit = true` inside `commit_to_disk_with_fkv_trust`.
+        rebuild_store
+            .install_overlay_for_reorg(1, 1, |_| None)
+            .unwrap();
+        let u_new = vec![ethrex_common::types::AccountUpdate {
+            address: Address::from_low_u64_be(0xCAFE),
+            removed: false,
+            info: Some(ethrex_common::types::AccountInfo {
+                balance: U256::from(2),
+                nonce: 1,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: Default::default(),
+            removed_storage: false,
+        }];
+        let b1_new_batch = rebuild_store
+            .apply_account_updates_batch(h0.hash(), &u_new)
+            .unwrap()
+            .unwrap();
+        let b1_new = Block::new(
+            BlockHeader {
+                parent_hash: h0.hash(),
+                number: 1,
+                state_root: b1_new_batch.state_trie_hash,
+                timestamp: h0.timestamp + 13,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let b1_new_hash = b1_new.hash();
+        rebuild_store
+            .store_block_updates(UpdateBatch {
+                account_updates: b1_new_batch.state_updates,
+                storage_updates: b1_new_batch.storage_updates,
+                wiped_storages: b1_new_batch.wiped_storages,
+                receipts: vec![(b1_new_hash, vec![])],
+                blocks: vec![b1_new],
+                code_updates: b1_new_batch.code_updates,
+                commit_depth: None,
+                wait_for_flush: true,
+            })
+            .unwrap();
+        {
+            let trie = rebuild_store.trie_cache.read().unwrap().clone();
+            commit_to_disk_with_fkv_trust(
+                rebuild_store.backend.as_ref(),
+                &dummy_tx,
+                &rebuild_store.trie_cache,
+                &rebuild_store.trie_commits,
+                Some(FkvTrustRefs {
+                    last_computed: &rebuild_store.last_computed_flatkeyvalue,
+                    complete: &rebuild_store.fkv_complete,
+                    wipe_clean: &rebuild_store.fkv_wipe_clean,
+                    legacy_allowed: &rebuild_store.fkv_legacy_storage_reads_allowed,
+                    deep_reorg_marker_active: &rebuild_store.deep_reorg_marker_active,
+                    deep_reorg_marker_lock: &rebuild_store.deep_reorg_marker_lock,
+                    table_gen: &rebuild_store.fkv_table_gen,
+                    rebuild_required: &rebuild_store.fkv_rebuild_required,
+                }),
+                &trie,
+                b1_new_batch.state_trie_hash,
+                false,
+            )
+            .unwrap();
+        }
+        // Assert pre-rebuild persistence-side invalidation state directly.
+        assert!(
+            !rebuild_store
+                .fkv_legacy_storage_reads_allowed
+                .load(Ordering::Acquire),
+            "persist invalidation must clear fkv_legacy_storage_reads_allowed before rebuild"
+        );
+        assert!(
+            !rebuild_store
+                .deep_reorg_marker_active
+                .load(Ordering::Acquire),
+            "reconciliation commit must clear active deep-reorg marker state"
+        );
+        assert!(!rebuild_store.storage_flat_reads_enabled());
+        assert!(!rebuild_store.storage_flat_reads_wipe_safe());
+        assert!(rebuild_store.fkv_rebuild_required.load(Ordering::Acquire));
+        {
+            let rtx = backend.begin_read().unwrap();
+            assert!(
+                rtx.get(MISC_VALUES, b"last_written").unwrap().is_none(),
+                "persist invalidation must delete durable last_written marker before rebuild"
+            );
+            assert!(
+                rtx.get(MISC_VALUES, DEEP_REORG_MARKER_KEY)
+                    .unwrap()
+                    .is_none(),
+                "reconciliation must delete durable DEEP_REORG_MARKER_KEY"
+            );
+            assert_eq!(
+                rtx.get(STORAGE_FLATKEYVALUE, &flat_key).unwrap(),
+                Some(expected_val.encode_to_vec()),
+                "raw sentinel row must still be on disk while rebuild is paused"
+            );
+        }
+        // Simulate a restart in the pre-rebuild window: reopening must NOT re-enable legacy reads.
+        {
+            let restarted = Store::from_backend_inner(
+                backend.clone(),
+                dir.path().to_path_buf(),
+                1,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+                false,
+            )
+            .unwrap();
+            assert!(!restarted.storage_flat_reads_enabled());
+            assert!(!restarted.storage_flat_reads_wipe_safe());
+            assert_eq!(
+                restarted
+                    .get_storage_at_root_with_known_storage_root(
+                        b1_new_batch.state_trie_hash,
+                        acct_hash,
+                        storage_root,
+                        sentinel_slot,
+                    )
+                    .unwrap(),
+                None,
+                "restart before rebuild must walk the trie and never expose the raw sentinel row"
+            );
+        }
+        // Reads during the invalidated window must walk the storage trie (never exposing sentinel).
+        assert_eq!(
+            rebuild_store
+                .get_storage_at_root_with_known_storage_root(
+                    b1_new_batch.state_trie_hash,
+                    acct_hash,
+                    storage_root,
+                    sentinel_slot,
+                )
+                .unwrap(),
+            None
+        );
+
+        // Now run the clean rebuild and verify wipe-clean certification AND raw table cleanup.
+        rebuild_store.generate_flatkeyvalue().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !rebuild_store.storage_flat_reads_wipe_safe() && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(rebuild_store.storage_flat_reads_wipe_safe());
+        assert!(rebuild_store.storage_flat_reads_enabled());
+        assert!(
+            !rebuild_store
+                .fkv_legacy_storage_reads_allowed
+                .load(Ordering::Acquire),
+            "clean rebuild must keep the legacy fallback flag cleared once certified wipe-clean"
+        );
+        assert!(
+            backend
+                .begin_read()
+                .unwrap()
+                .get(STORAGE_FLATKEYVALUE, &flat_key)
+                .unwrap()
+                .is_none(),
+            "clean rebuild must physically delete un-backed sentinel rows from STORAGE_FLATKEYVALUE"
+        );
+        assert_eq!(
+            rebuild_store
+                .get_storage_at_root_with_known_storage_root(
+                    b1_new_batch.state_trie_hash,
+                    acct_hash,
+                    storage_root,
+                    sentinel_slot,
+                )
+                .unwrap(),
+            None,
+            "clean rebuild must drop un-backed sentinel rows from STORAGE_FLATKEYVALUE"
+        );
+        assert_eq!(
+            rebuild_store
+                .get_storage_at_root_with_known_storage_root(
+                    b1_new_batch.state_trie_hash,
+                    acct_hash,
+                    storage_root,
+                    existing_slot,
+                )
+                .unwrap(),
+            Some(U256::from(0x99)),
+            "clean rebuild must preserve live storage slots from the trie"
+        );
+        drop(rebuild_store);
+
+        // 7. An untouched shared `StateView` pin cached BEFORE a clean rebuild (with its slot
+        //    cache populated from the old legacy table) must NOT be reused AFTER rebuild finishes
+        //    and re-enables `storage_flat_reads_enabled()`.
+        let pin_backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let (pin_h0, pin_storage_root) = {
+            let mut s = Store::from_backend_inner(
+                pin_backend.clone(),
+                dir.path().to_path_buf(),
+                1,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+                false,
+            )
+            .unwrap();
+            let mut storage = std::collections::BTreeMap::new();
+            storage.insert(U256::from(1), U256::from(0x99));
+            let mut genesis = ethrex_common::types::Genesis::default();
+            genesis.alloc.insert(
+                addr,
+                ethrex_common::types::GenesisAccount {
+                    code: bytes::Bytes::new(),
+                    storage,
+                    balance: U256::from(1),
+                    nonce: 1,
+                },
+            );
+            s.add_initial_state(genesis).await.unwrap();
+            s.generate_flatkeyvalue().unwrap();
+            let d = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !s.flat_key_values_complete() && std::time::Instant::now() < d {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let h = s.get_block_header(0).unwrap().unwrap();
+            let a = s
+                .get_account_state_by_root(h.state_root, addr)
+                .unwrap()
+                .unwrap();
+            (h, a.storage_root)
+        };
+        {
+            let mut tx = pin_backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY).unwrap();
+            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_GEN_KEY).unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &flat_key,
+                &expected_val.encode_to_vec(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let pin_store = Store::from_backend_inner(
+            pin_backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            false,
+        )
+        .unwrap();
+        pin_store.latest_block_header.update(pin_h0.clone());
+        {
+            let v = pin_store
+                .state_view(pin_h0.state_root)
+                .unwrap()
+                .expect("pre-rebuild shared pin");
+            assert_eq!(
+                v.storage_at_with_root(addr, acct_hash, pin_storage_root, sentinel_slot)
+                    .unwrap(),
+                Some(expected_val)
+            );
+        }
+        // Leave the shared pin untouched while running a full clean rebuild.
+        pin_store.fkv_rebuild_required.store(true, Ordering::SeqCst);
+        pin_store.generate_flatkeyvalue().unwrap();
+        let pin_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pin_store.storage_flat_reads_wipe_safe() && std::time::Instant::now() < pin_deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(pin_store.storage_flat_reads_wipe_safe());
+        assert!(pin_store.storage_flat_reads_enabled());
+        // A fresh `state_view()` after clean rebuild must reject the pre-rebuild pin (whose
+        // `fkv_table_gen` is stale) and return `None` instead of the cached sentinel value.
+        let post_rebuild_view = pin_store
+            .state_view(pin_h0.state_root)
+            .unwrap()
+            .expect("post-rebuild StateView");
+        assert_eq!(
+            post_rebuild_view
+                .storage_at_with_root(addr, acct_hash, pin_storage_root, sentinel_slot)
+                .unwrap(),
+            None,
+            "clean rebuild must invalidate untouched pre-rebuild shared pins via fkv_table_gen"
+        );
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn rocksdb_legacy_fkv_invalidation_persists_across_restart_before_rebuild() {
+        let addr = Address::repeat_byte(0x42);
+        let acct_hash = hash_address_fixed(&addr);
+        let existing_slot = H256::from_low_u64_be(1);
+        let sentinel_slot = H256::from_low_u64_be(7);
+        let flat_key = apply_prefix(
+            Some(acct_hash),
+            Nibbles::from_bytes(&hash_key_fixed(&sentinel_slot)),
+        )
+        .into_vec();
+        let expected_val = U256::from(0x1234);
+
+        const TEST_ROCKSDB_CACHE: usize = 8 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rocksdb");
+        let (h0, storage_root) = {
+            let backend: Arc<dyn StorageBackend> =
+                Arc::new(RocksDBBackend::open(&db_path, TEST_ROCKSDB_CACHE).unwrap());
+            let mut init_store = Store::from_backend_inner(
+                backend.clone(),
+                db_path.clone(),
+                1,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+                false,
+            )
+            .unwrap();
+            let mut storage = std::collections::BTreeMap::new();
+            storage.insert(U256::from(1), U256::from(0x99));
+            let mut genesis = ethrex_common::types::Genesis::default();
+            genesis.alloc.insert(
+                addr,
+                ethrex_common::types::GenesisAccount {
+                    code: bytes::Bytes::new(),
+                    storage,
+                    balance: U256::from(1),
+                    nonce: 1,
+                },
+            );
+            init_store.add_initial_state(genesis).await.unwrap();
+            init_store.generate_flatkeyvalue().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !init_store.flat_key_values_complete() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(init_store.flat_key_values_complete());
+            let h0 = init_store.get_block_header(0).unwrap().unwrap();
+            let acct = init_store
+                .get_account_state_by_root(h0.state_root, addr)
+                .unwrap()
+                .unwrap();
+            drop(init_store);
+
+            // Convert to legacy unversioned DB with a sentinel flat row.
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
+            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY).unwrap();
+            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_GEN_KEY).unwrap();
+            tx.delete(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY).unwrap();
+            tx.put(
+                STORAGE_FLATKEYVALUE,
+                &flat_key,
+                &expected_val.encode_to_vec(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            (h0, acct.storage_root)
+        };
+
+        // Reopen on RocksDB, commit block 1, publish deep-reorg marker, reconcile with rebuild
+        // paused, and close RocksDB before rebuild runs.
+        let b1_new_root = {
+            let backend: Arc<dyn StorageBackend> =
+                Arc::new(RocksDBBackend::open(&db_path, TEST_ROCKSDB_CACHE).unwrap());
+            let store = Store::from_backend_inner(
+                backend,
+                db_path.clone(),
+                1,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+                false,
+            )
+            .unwrap();
+            assert!(store.storage_flat_reads_enabled());
+            assert!(!store.storage_flat_reads_wipe_safe());
+
+            let u_old = vec![ethrex_common::types::AccountUpdate {
+                address: Address::from_low_u64_be(0xBEEF),
+                removed: false,
+                info: Some(ethrex_common::types::AccountInfo {
+                    balance: U256::from(1),
+                    nonce: 1,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage: Default::default(),
+                removed_storage: false,
+            }];
+            let b1_old_batch = store
+                .apply_account_updates_batch(h0.hash(), &u_old)
+                .unwrap()
+                .unwrap();
+            let b1_old = Block::new(
+                BlockHeader {
+                    parent_hash: h0.hash(),
+                    number: 1,
+                    state_root: b1_old_batch.state_trie_hash,
+                    timestamp: h0.timestamp + 12,
+                    ..Default::default()
+                },
+                BlockBody::default(),
+            );
+            let b1_old_hash = b1_old.hash();
+            store
+                .store_block_updates(UpdateBatch {
+                    account_updates: b1_old_batch.state_updates,
+                    storage_updates: b1_old_batch.storage_updates,
+                    wiped_storages: b1_old_batch.wiped_storages,
+                    receipts: vec![(b1_old_hash, vec![])],
+                    blocks: vec![b1_old],
+                    code_updates: b1_old_batch.code_updates,
+                    commit_depth: None,
+                    wait_for_flush: true,
+                })
+                .unwrap();
+            let (dummy_tx, _dummy_rx) = std::sync::mpsc::sync_channel(8);
+            {
+                let trie = store.trie_cache.read().unwrap().clone();
+                commit_to_disk_with_fkv_trust(
+                    store.backend.as_ref(),
+                    &dummy_tx,
+                    &store.trie_cache,
+                    &store.trie_commits,
+                    Some(FkvTrustRefs {
+                        last_computed: &store.last_computed_flatkeyvalue,
+                        complete: &store.fkv_complete,
+                        wipe_clean: &store.fkv_wipe_clean,
+                        legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
+                        deep_reorg_marker_active: &store.deep_reorg_marker_active,
+                        deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
+                        table_gen: &store.fkv_table_gen,
+                        rebuild_required: &store.fkv_rebuild_required,
+                    }),
+                    &trie,
+                    b1_old_batch.state_trie_hash,
+                    false,
+                )
+                .unwrap();
+            }
+
+            let reorg_marker = DeepReorgMarker {
+                old_tip_number: 1,
+                old_tip_hash: b1_old_hash,
+                pivot_number: 0,
+                pivot_hash: h0.hash(),
+            };
+            store
+                .forkchoice_update_inner_with(vec![], 0, h0.hash(), None, None, Some(reorg_marker))
+                .await
+                .unwrap();
+            assert!(!store.storage_flat_reads_enabled());
+
+            store.install_overlay_for_reorg(1, 1, |_| None).unwrap();
+            let u_new = vec![ethrex_common::types::AccountUpdate {
+                address: Address::from_low_u64_be(0xCAFE),
+                removed: false,
+                info: Some(ethrex_common::types::AccountInfo {
+                    balance: U256::from(2),
+                    nonce: 1,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage: Default::default(),
+                removed_storage: false,
+            }];
+            let b1_new_batch = store
+                .apply_account_updates_batch(h0.hash(), &u_new)
+                .unwrap()
+                .unwrap();
+            let b1_new = Block::new(
+                BlockHeader {
+                    parent_hash: h0.hash(),
+                    number: 1,
+                    state_root: b1_new_batch.state_trie_hash,
+                    timestamp: h0.timestamp + 13,
+                    ..Default::default()
+                },
+                BlockBody::default(),
+            );
+            let b1_new_hash = b1_new.hash();
+            store
+                .store_block_updates(UpdateBatch {
+                    account_updates: b1_new_batch.state_updates,
+                    storage_updates: b1_new_batch.storage_updates,
+                    wiped_storages: b1_new_batch.wiped_storages,
+                    receipts: vec![(b1_new_hash, vec![])],
+                    blocks: vec![b1_new],
+                    code_updates: b1_new_batch.code_updates,
+                    commit_depth: None,
+                    wait_for_flush: true,
+                })
+                .unwrap();
+            {
+                let trie = store.trie_cache.read().unwrap().clone();
+                commit_to_disk_with_fkv_trust(
+                    store.backend.as_ref(),
+                    &dummy_tx,
+                    &store.trie_cache,
+                    &store.trie_commits,
+                    Some(FkvTrustRefs {
+                        last_computed: &store.last_computed_flatkeyvalue,
+                        complete: &store.fkv_complete,
+                        wipe_clean: &store.fkv_wipe_clean,
+                        legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
+                        deep_reorg_marker_active: &store.deep_reorg_marker_active,
+                        deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
+                        table_gen: &store.fkv_table_gen,
+                        rebuild_required: &store.fkv_rebuild_required,
+                    }),
+                    &trie,
+                    b1_new_batch.state_trie_hash,
+                    false,
+                )
+                .unwrap();
+            }
+            b1_new_batch.state_trie_hash
+        };
+
+        // Reopen RocksDB from disk before any rebuild has run: both `last_written` and
+        // `DEEP_REORG_MARKER_KEY` must be durably absent, the raw sentinel row must still be on
+        // disk, and the reopened store must NOT re-enable legacy flat storage reads.
+        let reopened_backend: Arc<dyn StorageBackend> =
+            Arc::new(RocksDBBackend::open(&db_path, TEST_ROCKSDB_CACHE).unwrap());
+        {
+            let rtx = reopened_backend.begin_read().unwrap();
+            assert!(rtx.get(MISC_VALUES, b"last_written").unwrap().is_none());
+            assert!(
+                rtx.get(MISC_VALUES, DEEP_REORG_MARKER_KEY)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                rtx.get(STORAGE_FLATKEYVALUE, &flat_key).unwrap(),
+                Some(expected_val.encode_to_vec())
+            );
+        }
+        let reopened = Store::from_backend_inner(
+            reopened_backend,
+            db_path,
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            false,
+        )
+        .unwrap();
+        assert!(!reopened.storage_flat_reads_enabled());
+        assert!(!reopened.storage_flat_reads_wipe_safe());
+        assert_eq!(
+            reopened
+                .get_storage_at_root_with_known_storage_root(
+                    b1_new_root,
+                    acct_hash,
+                    storage_root,
+                    sentinel_slot,
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reopened
+                .get_storage_at_root_with_known_storage_root(
+                    b1_new_root,
+                    acct_hash,
+                    storage_root,
+                    existing_slot,
+                )
+                .unwrap(),
+            Some(U256::from(0x99))
+        );
+    }
+
+    /// Regression test for Round-3 P1 #1: during deep-reorg reconciliation at pivot `T`, when
+    /// `pivot_overlay` contains a pre-wipe `STORAGE_FLATKEYVALUE` row (`slot_old = 555`) and the
+    /// new chain wipes `addr` and writes `slot_new = 999`, `commit_to_disk` MUST NOT resurrect
+    /// `slot_old = 555` onto disk AND MUST record `slot_old -> Some(555)` in the rollback journal
+    /// (`STATE_HISTORY`) so rolling back the new chain restores `slot_old = 555`.
+    #[tokio::test]
+    async fn deep_reorg_reconciliation_with_wipe_deletes_pivot_slot_and_journals_rollback() {
+        let addr = Address::from_low_u64_be(0xDEAD);
+        let acct_hash = hash_address_fixed(&addr);
+        let slot_old = H256::from_low_u64_be(1);
+        let slot_new = H256::from_low_u64_be(2);
+        let slot_old_key = apply_prefix(
+            Some(acct_hash),
+            Nibbles::from_bytes(&hash_key_fixed(&slot_old)),
+        )
+        .into_vec();
+        let slot_new_key = apply_prefix(
+            Some(acct_hash),
+            Nibbles::from_bytes(&hash_key_fixed(&slot_new)),
+        )
+        .into_vec();
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        let mut alloc = std::collections::BTreeMap::new();
+        let mut st = std::collections::BTreeMap::new();
+        st.insert(U256::from(1), U256::from(555));
+        alloc.insert(
+            addr,
+            ethrex_common::types::GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: st,
+                balance: U256::from(10),
+                nonce: 1,
+            },
+        );
+        let mut genesis = ethrex_common::types::Genesis::default();
+        genesis.alloc = alloc;
+        store.add_initial_state(genesis).await.unwrap();
+        store.generate_flatkeyvalue().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !store.flat_key_values_complete() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(store.flat_key_values_complete());
+
+        // Old-chain block 1 modifies `slot_old: 555 -> 777` and commits to disk (journaling
+        // `slot_old -> Some(555)` into `STATE_HISTORY[1]`).
+        let h0 = store.get_block_header(0).unwrap().unwrap();
+        let mut old_st = ethrex_common::seeded_hash::SeededHashMap::default();
+        old_st.insert(slot_old, U256::from(777));
+        let old_u1 = vec![ethrex_common::types::AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(ethrex_common::types::AccountInfo {
+                balance: U256::from(10),
+                nonce: 2,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: old_st,
+            removed_storage: false,
+        }];
+        let old_batch = store
+            .apply_account_updates_batch(h0.hash(), &old_u1)
+            .unwrap()
+            .unwrap();
+        let old_b1 = Block::new(
+            BlockHeader {
+                parent_hash: h0.hash(),
+                number: 1,
+                state_root: old_batch.state_trie_hash,
+                timestamp: h0.timestamp + 12,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let old_b1_hash = old_b1.hash();
+        store
+            .store_block_updates(UpdateBatch {
+                account_updates: old_batch.state_updates,
+                storage_updates: old_batch.storage_updates,
+                wiped_storages: old_batch.wiped_storages,
+                receipts: vec![(old_b1_hash, vec![])],
+                blocks: vec![old_b1],
+                code_updates: old_batch.code_updates,
+                commit_depth: None,
+                wait_for_flush: true,
+            })
+            .unwrap();
+        // Commit old block 1 to disk with journaling enabled (`is_batch = false`) so disk holds
+        // `slot_old = 777` and `STATE_HISTORY[1]` records pre-image `slot_old -> Some(555)`.
+        {
+            let trie = store.trie_cache.read().unwrap().clone();
+            commit_to_disk(
+                store.backend.as_ref(),
+                &store.flatkeyvalue_control_tx,
+                &store.trie_cache,
+                &store.trie_commits,
+                &trie,
+                old_batch.state_trie_hash,
+                false,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .backend
+                .begin_read()
+                .unwrap()
+                .get(STORAGE_FLATKEYVALUE, &slot_old_key)
+                .unwrap(),
+            Some(U256::from(777).encode_to_vec())
+        );
+
+        // Install deep-reorg overlay unwinding committed old block 1 back to genesis (pivot
+        // height 0): `overlay` holds `StorageFlat[slot_old] = Some(555)` and `to_block = 1`.
+        store
+            .install_overlay_for_reorg(1, 1, |_| None)
+            .expect("overlay install must succeed");
+
+        // Apply new-chain block 1' (at height T = 1) that wipes `addr` and writes `slot_new = 999`.
+        let mut new_st = ethrex_common::seeded_hash::SeededHashMap::default();
+        new_st.insert(slot_new, U256::from(999));
+        let updates = vec![ethrex_common::types::AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(ethrex_common::types::AccountInfo {
+                balance: U256::from(20),
+                nonce: 2,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: new_st,
+            removed_storage: true,
+        }];
+        let batch = store
+            .apply_account_updates_batch(h0.hash(), &updates)
+            .unwrap()
+            .unwrap();
+        let b1 = Block::new(
+            BlockHeader {
+                parent_hash: h0.hash(),
+                number: 1,
+                state_root: batch.state_trie_hash,
+                timestamp: h0.timestamp + 13,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let h1 = b1.header.clone();
+        let b1_hash = b1.hash();
+        store
+            .store_block_updates(UpdateBatch {
+                account_updates: batch.state_updates,
+                storage_updates: batch.storage_updates,
+                wiped_storages: batch.wiped_storages,
+                receipts: vec![(b1_hash, vec![])],
+                blocks: vec![b1],
+                code_updates: batch.code_updates,
+                commit_depth: None,
+                wait_for_flush: true,
+            })
+            .unwrap();
+        // Commit new block 1' with `is_batch = false`, reconciling `pivot_overlay` at height T = 1!
+        {
+            let trie = store.trie_cache.read().unwrap().clone();
+            commit_to_disk(
+                store.backend.as_ref(),
+                &store.flatkeyvalue_control_tx,
+                &store.trie_cache,
+                &store.trie_commits,
+                &trie,
+                h1.state_root,
+                false,
+            )
+            .unwrap();
+        }
+
+        // On disk: `slot_old` MUST NOT have been resurrected by `pivot_overlay`'s extra_writes,
+        // and `slot_new` MUST be 999.
+        let tx = store.backend.begin_read().unwrap();
+        assert_eq!(
+            tx.get(STORAGE_FLATKEYVALUE, &slot_old_key).unwrap(),
+            None,
+            "pivot_overlay must NOT resurrect wiped slot_old onto disk"
+        );
+        assert_eq!(
+            tx.get(STORAGE_FLATKEYVALUE, &slot_new_key).unwrap(),
+            Some(U256::from(999).encode_to_vec())
+        );
+
+        // And height 1's rollback journal entry MUST contain `slot_old -> Some(555)` (the pivot
+        // value, NOT old-chain disk value 777) so rolling back new block 1' restores 555!
+        let journal_bytes = tx
+            .get(STATE_HISTORY, &1u64.to_be_bytes())
+            .unwrap()
+            .expect("height 1 STATE_HISTORY entry must exist");
+        let entry = JournalEntry::decode(&journal_bytes).unwrap();
+        let recorded_old = entry
+            .storage_flat_diff
+            .iter()
+            .find(|(k, _)| k == &slot_old_key)
+            .map(|(_, v)| v.clone());
+        assert_eq!(
+            recorded_old,
+            Some(Some(U256::from(555).encode_to_vec())),
+            "journal must preserve pivot_overlay pre-wipe value (555) for rollback"
+        );
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn state_view_no_cache_warm_reads_never_enter_foreground_pool() {
+        use crate::backend::rocksdb::batched_reads::{
+            IoUringActiveOverrideGuard, ObserveRouteGuard, take_observed_route,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let addr = Address::from_low_u64_be(0xBEEF);
+        let slot = H256::from_low_u64_be(7);
+        let mut alloc = std::collections::BTreeMap::new();
+        let mut storage = std::collections::BTreeMap::new();
+        storage.insert(U256::from(7), U256::from(12345));
+        alloc.insert(
+            addr,
+            ethrex_common::types::GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage,
+                balance: U256::from(500),
+                nonce: 3,
+            },
+        );
+        let mut genesis = ethrex_common::types::Genesis::default();
+        genesis.config.chain_id = 1;
+        genesis.alloc = alloc;
+
+        let mut store = Store::new(dir.path(), EngineType::RocksDB).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let h0 = store.get_block_header(0).unwrap().unwrap();
+        assert_eq!(
+            store.get_canonical_block_hash_no_cache(0).unwrap(),
+            Some(h0.hash())
+        );
+        let view = store.state_view_no_cache(h0.state_root).unwrap().unwrap();
+
+        let _io_uring = IoUringActiveOverrideGuard::enter(true);
+        let _observe = ObserveRouteGuard::enter();
+        let _ = take_observed_route();
+
+        let acct = view.account_state_no_cache(addr).unwrap().unwrap();
+        assert_eq!(acct.nonce, 3);
+        let val = view
+            .verified_storage_slot_no_cache(
+                hash_address_fixed(&addr),
+                acct.storage_root,
+                slot,
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(val, VerifiedSlotLookup::Present(U256::from(12345)));
+
+        let route = take_observed_route();
+        assert_eq!(
+            route, None,
+            "no-cache warm point reads must never route through batched ReadLane::Foreground"
+        );
+    }
+
+    /// Regression test for Round-4 P1 #3: `verified_storage_slot_no_cache` MUST verify
+    /// `keccak(rlp) == expected_hash` on both the storage root node and every hashed child
+    /// node, returning `Err` (never `Present` or `Absent`) when a decodable stale trie row
+    /// sits at the path.
+    #[tokio::test]
+    async fn verified_storage_slot_rejects_stale_root_and_stale_child_nodes() {
+        let addr = Address::from_low_u64_be(0x9001);
+        let hashed_addr = hash_address_fixed(&addr);
+        // Populate 20 slots so the storage trie has a Branch root with hashed children.
+        let mut storage = std::collections::BTreeMap::new();
+        for i in 1u64..=20 {
+            storage.insert(U256::from(i), U256::from(i * 100));
+        }
+        let mut alloc = std::collections::BTreeMap::new();
+        alloc.insert(
+            addr,
+            ethrex_common::types::GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage,
+                balance: U256::from(1),
+                nonce: 1,
+            },
+        );
+        let mut genesis = ethrex_common::types::Genesis::default();
+        genesis.alloc = alloc;
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let h0 = store.get_block_header(0).unwrap().unwrap();
+
+        let slot = H256::from_low_u64_be(1);
+        let view = store.state_view_no_cache(h0.state_root).unwrap().unwrap();
+        let acct = view.account_state_no_cache(addr).unwrap().unwrap();
+        assert_eq!(
+            view.verified_storage_slot_no_cache(hashed_addr, acct.storage_root, slot, &|| false)
+                .unwrap(),
+            VerifiedSlotLookup::Present(U256::from(100))
+        );
+        // Genuine absent slot verifies cleanly as `Absent`.
+        assert_eq!(
+            view.verified_storage_slot_no_cache(
+                hashed_addr,
+                acct.storage_root,
+                H256::from_low_u64_be(9999),
+                &|| false
+            )
+            .unwrap(),
+            VerifiedSlotLookup::Absent
+        );
+        // Cancelled before read returns `Cancelled`.
+        assert_eq!(
+            view.verified_storage_slot_no_cache(hashed_addr, acct.storage_root, slot, &|| true)
+                .unwrap(),
+            VerifiedSlotLookup::Cancelled
+        );
+
+        // 1) Overwrite a hashed CHILD node along `slot`'s path with a syntactically valid but
+        //    stale Leaf node -> `verified_storage_slot_no_cache` MUST return `Err` (hash mismatch).
+        let hashed_slot = hash_key_fixed(&slot);
+        let first_nibble = Nibbles::from_bytes(&hashed_slot).slice(0, 1);
+        let child_key = apply_prefix(Some(hashed_addr), first_nibble).into_vec();
+        let fake_leaf = Node::Leaf(ethrex_trie::node::LeafNode::new(
+            Nibbles::from_bytes(&hashed_slot).slice(1, 65),
+            U256::from(999_999).encode_to_vec(),
+        ))
+        .encode_to_vec();
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(STORAGE_TRIE_NODES, &child_key, &fake_leaf).unwrap();
+            tx.commit().unwrap();
+        }
+        let view_bad_child = store.state_view_no_cache(h0.state_root).unwrap().unwrap();
+        let child_err = view_bad_child
+            .verified_storage_slot_no_cache(hashed_addr, acct.storage_root, slot, &|| false)
+            .unwrap_err();
+        assert!(
+            child_err.to_string().contains("hash mismatch"),
+            "expected hash mismatch on stale child node, got: {child_err}"
+        );
+
+        // 2) Overwrite the storage ROOT node with a syntactically valid stale Leaf node -> MUST
+        //    return `Err` (hash mismatch), never `Present` or `Absent`.
+        let root_key = apply_prefix(Some(hashed_addr), Nibbles::default()).into_vec();
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(STORAGE_TRIE_NODES, &root_key, &fake_leaf).unwrap();
+            tx.commit().unwrap();
+        }
+        let view_bad_root = store.state_view_no_cache(h0.state_root).unwrap().unwrap();
+        let root_err = view_bad_root
+            .verified_storage_slot_no_cache(hashed_addr, acct.storage_root, slot, &|| false)
+            .unwrap_err();
+        assert!(
+            root_err.to_string().contains("hash mismatch"),
+            "expected hash mismatch on stale root node, got: {root_err}"
+        );
+    }
+
+    /// Regression test for Round-4 P1 #2: when deep-reorg reconciliation unwinds to a block
+    /// `T <= FKV_COMPLETE_AT_HEIGHT_KEY` (crossing blocks that may have had incomplete flat-KV
+    /// journaling), `commit_to_disk_with_fkv_trust` MUST atomically invalidate flat-KV trust on
+    /// disk AND in memory so un-journaled old-chain flat rows are never exposed after clearing
+    /// the overlay.
+    #[tokio::test]
+    async fn deep_reorg_across_incomplete_fkv_journal_invalidates_flat_kv_trust() {
+        let addr = Address::from_low_u64_be(0xCAFE);
+        let slot = H256::from_low_u64_be(1);
+        let acct_hash = hash_address_fixed(&addr);
+        let slot_key =
+            apply_prefix(Some(acct_hash), Nibbles::from_bytes(&hash_key_fixed(&slot))).into_vec();
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        let mut alloc = std::collections::BTreeMap::new();
+        alloc.insert(
+            addr,
+            ethrex_common::types::GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: std::collections::BTreeMap::new(),
+                balance: U256::from(10),
+                nonce: 1,
+            },
+        );
+        let mut genesis = ethrex_common::types::Genesis::default();
+        genesis.alloc = alloc;
+        store.add_initial_state(genesis).await.unwrap();
+        let h0 = store.get_block_header(0).unwrap().unwrap();
+
+        // Commit old block 1 BEFORE FKV generation completes (so its journal has empty flat diffs),
+        // then simulate FKV generation finishing at height 1 (writing old-chain `slot = 777`).
+        let mut old_st = ethrex_common::seeded_hash::SeededHashMap::default();
+        old_st.insert(slot, U256::from(777));
+        let u1 = vec![ethrex_common::types::AccountUpdate {
+            address: addr,
+            removed: false,
+            info: Some(ethrex_common::types::AccountInfo {
+                balance: U256::from(10),
+                nonce: 2,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: old_st,
+            removed_storage: false,
+        }];
+        let old_b1_batch = store
+            .apply_account_updates_batch(h0.hash(), &u1)
+            .unwrap()
+            .unwrap();
+        let old_b1 = Block::new(
+            BlockHeader {
+                parent_hash: h0.hash(),
+                number: 1,
+                state_root: old_b1_batch.state_trie_hash,
+                timestamp: h0.timestamp + 12,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let old_b1_hash = old_b1.hash();
+        store
+            .store_block_updates(UpdateBatch {
+                account_updates: old_b1_batch.state_updates,
+                storage_updates: old_b1_batch.storage_updates,
+                wiped_storages: old_b1_batch.wiped_storages,
+                receipts: vec![(old_b1_hash, vec![])],
+                blocks: vec![old_b1],
+                code_updates: old_b1_batch.code_updates,
+                commit_depth: None,
+                wait_for_flush: true,
+            })
+            .unwrap();
+        {
+            let trie = store.trie_cache.read().unwrap().clone();
+            commit_to_disk_with_fkv_trust(
+                store.backend.as_ref(),
+                &store.flatkeyvalue_control_tx,
+                &store.trie_cache,
+                &store.trie_commits,
+                Some(FkvTrustRefs {
+                    last_computed: &store.last_computed_flatkeyvalue,
+                    complete: &store.fkv_complete,
+                    wipe_clean: &store.fkv_wipe_clean,
+                    legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
+                    deep_reorg_marker_active: &store.deep_reorg_marker_active,
+                    deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
+                    table_gen: &store.fkv_table_gen,
+                    rebuild_required: &store.fkv_rebuild_required,
+                }),
+                &trie,
+                old_b1_batch.state_trie_hash,
+                false,
+            )
+            .unwrap();
+        }
+        // `commit_to_disk` sent `Continue` to the FKV generator thread, so clean FKV generation
+        // runs on top of committed old block 1 -> sets `FKV_COMPLETE_AT_HEIGHT_KEY >= 1` and
+        // populates `STORAGE_FLATKEYVALUE[slot] = 777`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !store.storage_flat_reads_wipe_safe() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(store.storage_flat_reads_wipe_safe());
+        assert_eq!(
+            store
+                .backend
+                .begin_read()
+                .unwrap()
+                .get(STORAGE_FLATKEYVALUE, &slot_key)
+                .unwrap(),
+            Some(U256::from(777).encode_to_vec())
+        );
+
+        // Deep reorg unwinds old block 1 (whose journal lacked flat pre-images!) and replaces
+        // height 1 with a block touching a DIFFERENT account (leaving `addr` untouched).
+        store.install_overlay_for_reorg(1, 1, |_| None).unwrap();
+        let other = Address::from_low_u64_be(0xBEEF);
+        let u_new = vec![ethrex_common::types::AccountUpdate {
+            address: other,
+            removed: false,
+            info: Some(ethrex_common::types::AccountInfo {
+                balance: U256::from(1),
+                nonce: 1,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: Default::default(),
+            removed_storage: false,
+        }];
+        let new_batch = store
+            .apply_account_updates_batch(h0.hash(), &u_new)
+            .unwrap()
+            .unwrap();
+        let new_b1 = Block::new(
+            BlockHeader {
+                parent_hash: h0.hash(),
+                number: 1,
+                state_root: new_batch.state_trie_hash,
+                timestamp: h0.timestamp + 13,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let new_b1_hash = new_b1.hash();
+        store
+            .store_block_updates(UpdateBatch {
+                account_updates: new_batch.state_updates,
+                storage_updates: new_batch.storage_updates,
+                wiped_storages: new_batch.wiped_storages,
+                receipts: vec![(new_b1_hash, vec![])],
+                blocks: vec![new_b1],
+                code_updates: new_batch.code_updates,
+                commit_depth: None,
+                wait_for_flush: true,
+            })
+            .unwrap();
+        {
+            let trie = store.trie_cache.read().unwrap().clone();
+            commit_to_disk_with_fkv_trust(
+                store.backend.as_ref(),
+                &store.flatkeyvalue_control_tx,
+                &store.trie_cache,
+                &store.trie_commits,
+                Some(FkvTrustRefs {
+                    last_computed: &store.last_computed_flatkeyvalue,
+                    complete: &store.fkv_complete,
+                    wipe_clean: &store.fkv_wipe_clean,
+                    legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
+                    deep_reorg_marker_active: &store.deep_reorg_marker_active,
+                    deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
+                    table_gen: &store.fkv_table_gen,
+                    rebuild_required: &store.fkv_rebuild_required,
+                }),
+                &trie,
+                new_batch.state_trie_hash,
+                false,
+            )
+            .unwrap();
+        }
+
+        // Wait for the cleanly scheduled rebuild triggered by deep-reorg invalidation to finish,
+        // verifying that at NO point (before OR after clean rebuild) is the un-journaled old-chain
+        // row `777` ever exposed, AND that the clean rebuild deleted the stale row from disk!
+        let sv_imm = store
+            .state_view_no_cache(new_batch.state_trie_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sv_imm.storage_at(addr, slot).unwrap(),
+            None,
+            "cold StateView must NOT expose un-journaled old-chain flat row 777"
+        );
+        assert_eq!(
+            store
+                .get_storage_at_root(new_batch.state_trie_hash, addr, slot)
+                .unwrap(),
+            None
+        );
+
+        let rebuild_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !store.storage_flat_reads_wipe_safe() && std::time::Instant::now() < rebuild_deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            store.storage_flat_reads_wipe_safe(),
+            "flatkeyvalue_generator must schedule and complete a clean rebuild after reorg invalidation"
+        );
+        assert_eq!(
+            store
+                .backend
+                .begin_read()
+                .unwrap()
+                .get(STORAGE_FLATKEYVALUE, &slot_key)
+                .unwrap(),
+            None,
+            "clean rebuild after reorg invalidation must have cleared leftover row 777"
+        );
+        let sv = store
+            .state_view_no_cache(new_batch.state_trie_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sv.storage_at(addr, slot).unwrap(), None);
+        assert_eq!(
+            store
+                .get_storage_at_root(new_batch.state_trie_hash, addr, slot)
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Regression test for Round-5 P1 #3: `verified_account_state_no_cache` cryptographically
+    /// verifies `keccak(rlp) == expected_hash` on the state trie root and every hashed child node
+    /// so a stale or corrupted account flat row or state trie node can NEVER supply an
+    /// unauthenticated `AccountState` or `storage_root` to warm-start.
+    #[tokio::test]
+    async fn verified_account_state_rejects_stale_root_and_stale_child_nodes() {
+        let addr1 = Address::from_low_u64_be(0x1001);
+        let addr2 = Address::from_low_u64_be(0x1002);
+        let mut alloc = std::collections::BTreeMap::new();
+        alloc.insert(
+            addr1,
+            ethrex_common::types::GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(111),
+                nonce: 1,
+            },
+        );
+        alloc.insert(
+            addr2,
+            ethrex_common::types::GenesisAccount {
+                code: bytes::Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(222),
+                nonce: 2,
+            },
+        );
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = 1;
+        genesis.alloc = alloc;
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let h0 = store.get_block_header(0).unwrap().unwrap();
+
+        let sv = store.state_view_no_cache(h0.state_root).unwrap().unwrap();
+        let acct = match sv
+            .verified_account_state_no_cache(addr1, &|| false)
+            .unwrap()
+        {
+            VerifiedAccountLookup::Present(a) => a,
+            other => panic!("expected Present, got {other:?}"),
+        };
+        assert_eq!(acct.balance, U256::from(111));
+        assert_eq!(
+            sv.verified_account_state_no_cache(Address::from_low_u64_be(0x9999), &|| false)
+                .unwrap(),
+            VerifiedAccountLookup::Absent
+        );
+        assert_eq!(
+            sv.verified_account_state_no_cache(addr1, &|| true).unwrap(),
+            VerifiedAccountLookup::Cancelled
+        );
+
+        // Corrupt a non-root state trie node on disk (keeping it syntactically decodable!) and
+        // verify `verified_account_state_no_cache` returns `Err` (never `Absent` or stale data).
+        let mut corrupted_key = None;
+        {
+            let rv = store.backend.begin_read().unwrap();
+            for item in rv.prefix_iterator(ACCOUNT_TRIE_NODES, &[]).unwrap() {
+                let (k, v) = item.unwrap();
+                if !k.is_empty() && !v.is_empty() {
+                    corrupted_key = Some(k.into_vec());
+                    break;
+                }
+            }
+        }
+        let target_key = corrupted_key.expect("state trie must have non-root node");
+        let fake_leaf = ethrex_trie::Node::from(ethrex_trie::node::LeafNode::new(
+            Nibbles::from_hex(vec![0, 16]),
+            ethrex_rlp::encode::RLPEncode::encode_to_vec(&AccountState {
+                balance: U256::from(999_999),
+                nonce: 99,
+                storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+        ));
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.put(
+            ACCOUNT_TRIE_NODES,
+            &target_key,
+            &ethrex_rlp::encode::RLPEncode::encode_to_vec(&fake_leaf),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let sv2 = store.state_view_no_cache(h0.state_root).unwrap().unwrap();
+        let res1 = sv2.verified_account_state_no_cache(addr1, &|| false);
+        let res2 = sv2.verified_account_state_no_cache(addr2, &|| false);
+        assert!(
+            res1.is_err() || res2.is_err(),
+            "corrupted child node must trigger cryptographic hash mismatch error"
         );
     }
 }

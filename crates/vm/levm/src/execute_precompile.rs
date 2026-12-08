@@ -10,11 +10,12 @@
 //!
 //! Fail-closed semantics: both invalid input and a failed validation return an
 //! `ExceptionalHalt` (CALL-level `success=false`), so a `require(success)` caller
-//! is safe. Invalid input (undecodable SSZ or an L2-constraint violation) is
-//! rejected in steps 1-2, *before* the step-3 gas charge — those checks are cheap
-//! and already priced by the L1 calldata gas the attacker paid to submit the blob.
-//! A *failed validation* (step 4) is rejected *after* the step-3 charge, so an
-//! attacker who forces full re-execution still pays for it: that is the DoS bound.
+//! is safe. After checking the schema prefix and the per-byte witness gas floor
+//! (`calldata.len() * EXECUTE_GAS_PER_WITNESS_BYTE`), invalid input (undecodable
+//! SSZ or an L2-constraint violation) is rejected in steps 1-2, *before* the
+//! full step-3 gas charge. A *failed validation* (step 4) is rejected *after*
+//! the full step-3 charge, so an attacker who forces full re-execution still
+//! pays for it: that is the DoS bound.
 
 use bytes::Bytes;
 
@@ -59,6 +60,17 @@ fn run_execute(
     calldata: &[u8],
     gas_remaining: &mut u64,
 ) -> Result<Bytes, VMError> {
+    let input = decode_and_charge(calldata, gas_remaining)?;
+    verify_decoded(validator, &input)
+}
+
+/// Decodes and validates the SSZ `EXECUTE` input and charges its gas without invoking the
+/// `StatelessValidator` callback, so callers reading from `CallData::CallerMemory` can release
+/// the caller-memory borrow before calling [`verify_decoded`] without taking a raw-bytes copy.
+pub(crate) fn decode_and_charge(
+    calldata: &[u8],
+    gas_remaining: &mut u64,
+) -> Result<ethrex_common::types::stateless_ssz::SszStatelessInput, VMError> {
     use ethrex_common::types::stateless_ssz::{
         STATELESS_INPUT_SCHEMA_ID, STATELESS_INPUT_SCHEMA_ID_SIZE, SszStatelessInput,
     };
@@ -76,6 +88,17 @@ fn run_execute(
         return Err(VMError::from(PrecompileError::ExecuteInvalidInput));
     }
 
+    // Check the per-byte witness gas floor BEFORE running SSZ decode or transaction scanning so
+    // an under-funded call cannot trigger unbounded decode work before failing out of gas.
+    #[expect(
+        clippy::as_conversions,
+        reason = "usize to u64: safe on 64-bit targets; calldata len cannot exceed u64::MAX"
+    )]
+    let witness_charge = (calldata.len() as u64).saturating_mul(EXECUTE_GAS_PER_WITNESS_BYTE);
+    if witness_charge > *gas_remaining {
+        return Err(VMError::from(PrecompileError::NotEnoughGas));
+    }
+
     let input = SszStatelessInput::from_ssz_bytes(body)
         .map_err(|_| VMError::from(PrecompileError::ExecuteInvalidInput))?;
 
@@ -88,19 +111,24 @@ fn run_execute(
     // enforces the block gas limit). The per-byte term bounds witness decode and
     // trie rebuild costs that scale with input size.
     let gas_limit = input.new_payload_request.execution_payload.gas_limit;
-    #[expect(
-        clippy::as_conversions,
-        reason = "usize to u64: safe on 64-bit targets; calldata len cannot exceed u64::MAX"
-    )]
-    let witness_charge = (calldata.len() as u64).saturating_mul(EXECUTE_GAS_PER_WITNESS_BYTE);
     let charge = gas_limit.saturating_add(witness_charge);
     increase_precompile_consumed_gas(charge, gas_remaining)?;
 
+    Ok(input)
+}
+
+/// Runs `validator.verify` on an already-decoded `EXECUTE` input and checks the result.
+pub(crate) fn verify_decoded(
+    validator: &dyn crate::StatelessValidator,
+    input: &ethrex_common::types::stateless_ssz::SszStatelessInput,
+) -> Result<Bytes, VMError> {
+    use ethrex_common::types::stateless_ssz::SszStatelessValidationResult;
+    use libssz::SszDecode;
+
     // Hand the already-decoded `input` to the validator so it doesn't re-parse
     // the (potentially large) witness a second time.
-    let result = validator.verify(&input)?;
+    let result = validator.verify(input)?;
 
-    use ethrex_common::types::stateless_ssz::SszStatelessValidationResult;
     let parsed = SszStatelessValidationResult::from_ssz_bytes(&result).map_err(|e| {
         VMError::from(InternalError::Custom(format!(
             "EXECUTE: bad validation result: {e}"
@@ -532,5 +560,23 @@ mod tests {
         let mut gas = 100_000_000u64;
         run_execute(&MockValidator, &calldata_for(&input), &mut gas)
             .expect("the expected schema prefix must be accepted");
+    }
+
+    /// Under-funded calldata must fail with `NotEnoughGas` before SSZ decoding runs.
+    #[test]
+    fn execute_checks_per_byte_gas_floor_before_decode() {
+        let mut calldata = ethrex_common::types::stateless_ssz::STATELESS_INPUT_SCHEMA_ID
+            .to_be_bytes()
+            .to_vec();
+        // Undecodable SSZ body, but gas is already below `calldata.len() * EXECUTE_GAS_PER_WITNESS_BYTE`.
+        calldata.extend_from_slice(&[0xffu8; 64]);
+        let floor = (calldata.len() as u64) * EXECUTE_GAS_PER_WITNESS_BYTE;
+        let mut gas = floor - 1;
+        let err = run_execute(&MockValidator, &Bytes::from(calldata), &mut gas)
+            .expect_err("under-funded EXECUTE input must fail out of gas before decoding");
+        assert_eq!(
+            err,
+            crate::errors::VMError::from(crate::errors::PrecompileError::NotEnoughGas)
+        );
     }
 }

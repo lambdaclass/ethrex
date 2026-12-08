@@ -29,6 +29,19 @@ use crate::store::tx_locations_merge;
 /// otherwise be silently undercounted.
 const ROCKSDB_NUM_LEVELS: usize = 7;
 
+/// Static property names for per-level SST file counts. These are string-only
+/// properties in RocksDB (`property_int_value_cf` returns `None`/0), so we query
+/// them via `property_value_cf` and parse as `u64`.
+const ROCKSDB_NUM_FILES_AT_LEVEL_PROPS: [&str; ROCKSDB_NUM_LEVELS] = [
+    "rocksdb.num-files-at-level0",
+    "rocksdb.num-files-at-level1",
+    "rocksdb.num-files-at-level2",
+    "rocksdb.num-files-at-level3",
+    "rocksdb.num-files-at-level4",
+    "rocksdb.num-files-at-level5",
+    "rocksdb.num-files-at-level6",
+];
+
 /// Committed range deletes a column family may accumulate before it is flushed.
 ///
 /// RocksDB keeps a memtable's range tombstones in their original form and fragments
@@ -43,6 +56,26 @@ const ROCKSDB_NUM_LEVELS: usize = 7;
 /// cannot set it before open, and a memtable reads it only when it is created, so
 /// setting it afterwards never reaches a memtable that never fills.
 const MAX_RANGE_DELETES_BEFORE_FLUSH: u32 = 1_000;
+
+/// Decides the runtime `io_uring` state from a `/proc/self/fd` scan:
+/// - `Some(true)` if an `anon_inode:[io_uring]` descriptor was observed,
+/// - `Some(false)` if the scan completed without errors and inspected at least one descriptor
+///   without finding a ring (e.g. seccomp/kernel blocked `io_uring_setup`),
+/// - `None` if the scan was incomplete/empty (stay conservative and keep bounded pool routing).
+#[cfg(any(test, all(target_os = "linux", feature = "rocksdb-io-uring")))]
+fn decide_io_uring_probe_state(
+    has_ring: bool,
+    inspected_any: bool,
+    scan_complete: bool,
+) -> Option<bool> {
+    if has_ring {
+        Some(true)
+    } else if !inspected_any || !scan_complete {
+        None
+    } else {
+        Some(false)
+    }
+}
 
 /// Checks once after the first RocksDB open whether RocksDB's start-up `io_uring` probe
 /// succeeded, without opening a ring or using `unsafe`.
@@ -85,20 +118,24 @@ fn probe_io_uring_runtime() {
                 }
             }
         }
-        if has_ring {
-            batched_reads::set_io_uring_runtime_state(true);
-            info!("RocksDB io_uring enabled (async_io active)");
-        } else if !inspected_any || !scan_complete {
-            info!(
-                "Incomplete /proc/self/fd scan while probing RocksDB io_uring; \
-                 keeping bounded batched-read pool routing"
-            );
-        } else {
-            batched_reads::set_io_uring_runtime_state(false);
-            warn!(
-                "RocksDB io_uring unavailable at runtime (kernel or seccomp blocked \
-                 io_uring_setup); routing batched reads inline via synchronous pread"
-            );
+        match decide_io_uring_probe_state(has_ring, inspected_any, scan_complete) {
+            Some(true) => {
+                batched_reads::set_io_uring_runtime_state(true);
+                info!("RocksDB io_uring enabled (async_io active)");
+            }
+            None => {
+                info!(
+                    "Incomplete /proc/self/fd scan while probing RocksDB io_uring; \
+                     keeping bounded batched-read pool routing"
+                );
+            }
+            Some(false) => {
+                batched_reads::set_io_uring_runtime_state(false);
+                warn!(
+                    "RocksDB io_uring unavailable at runtime (kernel or seccomp blocked \
+                     io_uring_setup); routing batched reads inline via synchronous pread"
+                );
+            }
         }
     });
 }
@@ -174,6 +211,7 @@ fn run_batched_read<R: Send>(
 
 /// Where a batched read of `keys` keys runs; see [`run_batched_read`].
 #[cfg(feature = "rocksdb-io-uring")]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum BatchedReadRoute {
     /// As one batch on the calling thread, which may keep an `io_uring` ring.
     Inline,
@@ -327,15 +365,25 @@ pub(crate) mod batched_reads {
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
 
-    /// Threads of the batched-read pool.
+    /// Maximum threads of the batched-read pool (used on 16+ fast-CPU hosts, and as the fixed
+    /// sizing base for `MAX_READS` and `MAX_RINGS`).
     pub(crate) const READ_THREADS: usize = 32;
+
+    /// Host-sized thread count for the fallback batched-read pool: `12` on 6-CPU hosts while
+    /// keeping `32` on 16+ fast-CPU hosts and keeping queue admission (`MAX_READS`, `MAX_KEYS`)
+    /// fixed.
+    pub(crate) fn batched_read_threads(fast_cpus: usize) -> usize {
+        fast_cpus.saturating_mul(2).clamp(4, READ_THREADS)
+    }
 
     /// Threads that live as long as the process and register to run batched reads themselves:
     /// - up to 32 persistent `shard-read` threads (flat-KV batch reads and speculative trie warming)
-    /// - up to 34 persistent `merkle-worker` threads (up to 2 pools of 17, covering `ethrex l2 --dev`
+    /// - up to 32 persistent `merkle-worker` threads (up to 2 pools of 16, covering `ethrex l2 --dev`
     ///   which runs L1 and L2 in the same process; capped by `MAX_REGISTERED_MERKLE_POOLS`)
     /// - up to 16 persistent global `rayon-worker` threads (`cmd/ethrex/ethrex.rs`)
-    pub(crate) const REGISTERED_THREADS: usize = 82;
+    /// - up to 2 persistent `read-ahead` threads (`crates/vm/backends/levm/mod.rs`)
+    /// - up to 3 persistent `warm-rewarm` threads (`crates/vm/backends/levm/mod.rs`)
+    pub(crate) const REGISTERED_THREADS: usize = 85;
 
     /// Most keys a batched read on any other thread reads with point reads, on that thread.
     /// Point reads read uncached keys one after another, while a batched read reads the blocks
@@ -397,7 +445,7 @@ pub(crate) mod batched_reads {
     /// waits for room rather than running it on the caller, which could leave a ring behind.
     pub(crate) struct ReadPool {
         name: &'static str,
-        threads: usize,
+        threads: Option<usize>,
         max_reads: usize,
         max_keys: usize,
         state: Mutex<State>,
@@ -410,7 +458,7 @@ pub(crate) mod batched_reads {
     }
 
     pub(crate) static POOL: ReadPool =
-        ReadPool::new("rocksdb-read", READ_THREADS, MAX_READS, MAX_KEYS);
+        ReadPool::new_host_sized("rocksdb-read", MAX_READS, MAX_KEYS);
 
     thread_local! {
         /// Whether this thread runs batched reads itself: set on pool threads and on threads
@@ -456,7 +504,7 @@ pub(crate) mod batched_reads {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn claim(slots: &AtomicUsize, max: usize) -> bool {
+    pub(crate) fn claim(slots: &AtomicUsize, max: usize) -> bool {
         slots
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
                 (taken < max).then_some(taken + 1)
@@ -482,9 +530,27 @@ pub(crate) mod batched_reads {
     }
 
     impl ReadPool {
+        pub(crate) const fn new_host_sized(
+            name: &'static str,
+            max_reads: usize,
+            max_keys: usize,
+        ) -> Self {
+            Self::new_inner(name, None, max_reads, max_keys)
+        }
+
+        #[cfg(test)]
         pub(crate) const fn new(
             name: &'static str,
             threads: usize,
+            max_reads: usize,
+            max_keys: usize,
+        ) -> Self {
+            Self::new_inner(name, Some(threads), max_reads, max_keys)
+        }
+
+        const fn new_inner(
+            name: &'static str,
+            threads: Option<usize>,
             max_reads: usize,
             max_keys: usize,
         ) -> Self {
@@ -507,6 +573,12 @@ pub(crate) mod batched_reads {
             }
         }
 
+        fn configured_threads(&self) -> usize {
+            self.threads.unwrap_or_else(|| {
+                batched_read_threads(ethrex_common::utils::effective_fast_cpus())
+            })
+        }
+
         /// Runs `read` of `keys` keys on one of the pool's threads and waits for its result.
         /// A panic in `read` resumes on the caller. Returns `None`, without running `read`,
         /// when no pool thread could be started.
@@ -517,6 +589,15 @@ pub(crate) mod batched_reads {
             read: impl FnOnce() -> R + Send + Copy,
         ) -> Option<R> {
             if !self.start() {
+                return None;
+            }
+            // Under partial startup of a multi-worker pool where only a single thread started,
+            // fall back to caller point reads for speculative work so the sole worker stays
+            // available for foreground reads.
+            if lane == ReadLane::Speculative
+                && self.configured_threads() > 1
+                && self.started.load(Ordering::Acquire) <= 1
+            {
                 return None;
             }
             let (done, result) = sync_channel(1);
@@ -550,6 +631,13 @@ pub(crate) mod batched_reads {
         /// Starts the pool's threads on first use. Returns whether at least one is running;
         /// after a start that got none, the next attempt waits `START_RETRY`.
         fn start(&'static self) -> bool {
+            self.start_up_to(self.configured_threads())
+        }
+
+        /// Starts up to `limit.min(configured_threads)` pool threads on first use. Publishes
+        /// `started` only after the spawn loop completes so concurrent callers and `serve()`
+        /// always observe the final started worker count (including under partial startup).
+        fn start_up_to(&'static self, limit: usize) -> bool {
             if self.started.load(Ordering::Acquire) > 0 {
                 return true;
             }
@@ -561,16 +649,19 @@ pub(crate) mod batched_reads {
                 return false;
             }
             *last_start = Some(Instant::now());
-            for i in 0..self.threads {
+            let target = limit.min(self.configured_threads());
+            let mut spawned_count = 0usize;
+            for i in 0..target {
                 let spawned = std::thread::Builder::new()
                     .name(format!("{}-{i}", self.name))
                     .spawn(move || self.serve());
                 if spawned.is_err() {
                     break;
                 }
-                self.started.fetch_add(1, Ordering::Release);
+                spawned_count += 1;
             }
-            self.started.load(Ordering::Acquire) > 0
+            self.started.store(spawned_count, Ordering::Release);
+            spawned_count > 0
         }
 
         /// Queues `queued`, first waiting until it fits within the pool's limits.
@@ -607,12 +698,13 @@ pub(crate) mod batched_reads {
         }
 
         /// A pool thread: runs foreground reads first, and speculative ones on at most half of
-        /// the pool's threads at a time.
+        /// the actually-started pool threads at a time so partial pool startup still reserves
+        /// worker capacity for foreground reads.
         fn serve(&'static self) {
             READS_INLINE.set(Some(true));
-            let speculative_limit = (self.threads / 2).max(1);
             let mut state = lock(&self.state);
             loop {
+                let speculative_limit = (self.started.load(Ordering::Acquire) / 2).max(1);
                 let queued = if let Some(queued) = state.foreground.pop_front() {
                     queued
                 } else if state.speculative_running < speculative_limit
@@ -658,6 +750,12 @@ pub(crate) mod batched_reads {
         pub(crate) fn started_threads(&'static self) -> usize {
             self.start();
             self.started.load(Ordering::Acquire)
+        }
+
+        /// Starts at most `limit` threads on a fresh test pool to simulate partial pool startup.
+        #[cfg(test)]
+        pub(crate) fn start_partial_for_test(&'static self, limit: usize) -> bool {
+            self.start_up_to(limit)
         }
     }
 
@@ -787,6 +885,14 @@ pub(crate) mod batched_reads {
 /// Process-wide default `ReadOptions` reused across all non-snapshot point and batched reads,
 /// avoiding a C++ `rocksdb_readoptions_t` heap allocation + free on every RocksDB read.
 static DEFAULT_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(ReadOptions::default);
+
+/// Process-wide non-caching `ReadOptions` (`fill_cache = false`) for speculative point reads
+/// that populate application-level caches without polluting the shared RocksDB block cache.
+static DEFAULT_READ_OPTS_NO_CACHE: LazyLock<ReadOptions> = LazyLock::new(|| {
+    let mut read_opts = ReadOptions::default();
+    read_opts.fill_cache(false);
+    read_opts
+});
 
 /// Process-wide `ReadOptions` for `warm_multi_get`, enabling `async_io` under `rocksdb-io-uring`.
 static WARM_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
@@ -1099,6 +1205,15 @@ mod db_handle {
             name: &str,
         ) -> Result<Option<u64>, rocksdb::Error> {
             self.db().property_int_value_cf(cf, name)
+        }
+
+        #[inline]
+        pub(super) fn property_value_cf(
+            &self,
+            cf: &impl AsColumnFamilyRef,
+            name: &str,
+        ) -> Result<Option<String>, rocksdb::Error> {
+            self.db().property_value_cf(cf, name)
         }
 
         #[inline]
@@ -1486,23 +1601,33 @@ fn warm_multi_get_impl(
     point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
-) -> (usize, bool) {
+    attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+) -> (usize, usize, bool) {
     if should_stop() {
-        return (0, false);
+        return (0, 0, false);
     }
+    let record_attempt = |n: usize| {
+        if let Some(c) = attempted_counter {
+            c.fetch_add(n, Ordering::Release);
+        }
+    };
     match classify_key_order(keys) {
-        KeyOrder::SingleDistinct => match db.get_pinned_cf_opt(cf, keys[0], point_read_opts) {
-            Ok(Some(_)) => (keys.len(), true),
-            Ok(None) => (0, true),
-            Err(_) => (0, false),
-        },
+        KeyOrder::SingleDistinct => {
+            record_attempt(keys.len());
+            match db.get_pinned_cf_opt(cf, keys[0], point_read_opts) {
+                Ok(Some(_)) => (keys.len(), keys.len(), true),
+                Ok(None) => (0, keys.len(), true),
+                Err(_) => (0, keys.len(), false),
+            }
+        }
         KeyOrder::SortedUnique => run_batched_read(
             keys.len(),
             ReadLane::Speculative,
             || {
                 if should_stop() {
-                    return (0, false);
+                    return (0, 0, false);
                 }
+                record_attempt(keys.len());
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for res in
@@ -1514,10 +1639,11 @@ fn warm_multi_get_impl(
                         Err(_) => all_ok = false,
                     }
                 }
-                (hits, all_ok)
+                (hits, keys.len(), all_ok)
             },
             || {
                 let mut hits = 0usize;
+                let mut attempted = 0usize;
                 let mut all_ok = true;
                 let finished = point_read_keys_pinned_until(
                     db,
@@ -1526,13 +1652,17 @@ fn warm_multi_get_impl(
                     point_read_opts,
                     snapshot_for_point_reads,
                     should_stop,
-                    |_, res| match res {
-                        Ok(Some(_)) => hits += 1,
-                        Ok(None) => {}
-                        Err(_) => all_ok = false,
+                    |_, res| {
+                        attempted += 1;
+                        record_attempt(1);
+                        match res {
+                            Ok(Some(_)) => hits += 1,
+                            Ok(None) => {}
+                            Err(_) => all_ok = false,
+                        }
                     },
                 );
-                (hits, all_ok && finished)
+                (hits, attempted, all_ok && finished)
             },
         ),
         KeyOrder::NeedsSortOrDedup => run_batched_read(
@@ -1540,9 +1670,10 @@ fn warm_multi_get_impl(
             ReadLane::Speculative,
             || {
                 if should_stop() {
-                    return (0, false);
+                    return (0, 0, false);
                 }
                 let sorted = SortedBatchKeys::from_keys(keys);
+                record_attempt(keys.len());
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for (u_idx, res) in db
@@ -1561,11 +1692,12 @@ fn warm_multi_get_impl(
                         Err(_) => all_ok = false,
                     }
                 }
-                (hits, all_ok)
+                (hits, keys.len(), all_ok)
             },
             || {
                 let sorted = SortedBatchKeys::from_keys(keys);
                 let mut hits = 0usize;
+                let mut attempted = 0usize;
                 let mut all_ok = true;
                 let finished = point_read_keys_pinned_until(
                     db,
@@ -1574,13 +1706,18 @@ fn warm_multi_get_impl(
                     point_read_opts,
                     snapshot_for_point_reads,
                     should_stop,
-                    |u_idx, res| match res {
-                        Ok(Some(_)) => hits += sorted.multiplicity(u_idx),
-                        Ok(None) => {}
-                        Err(_) => all_ok = false,
+                    |u_idx, res| {
+                        let mult = sorted.multiplicity(u_idx);
+                        attempted += mult;
+                        record_attempt(mult);
+                        match res {
+                            Ok(Some(_)) => hits += mult,
+                            Ok(None) => {}
+                            Err(_) => all_ok = false,
+                        }
                     },
                 );
-                (hits, all_ok && finished)
+                (hits, attempted, all_ok && finished)
             },
         ),
     }
@@ -1858,6 +1995,24 @@ fn parse_low_compaction_priority(raw: Option<&str>) -> bool {
     }
 }
 
+/// Parses `ETHREX_ROCKSDB_RIBBON_FILTER` (default `true`).
+fn parse_ribbon_filter(raw: Option<&str>) -> bool {
+    match raw {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            value => {
+                warn!(
+                    value,
+                    "Ignoring unparseable ETHREX_ROCKSDB_RIBBON_FILTER; expected 1/0, true/false, yes/no, or on/off"
+                );
+                true
+            }
+        },
+        None => true,
+    }
+}
+
 impl RocksDBBackend {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
         // Rocksdb optimizations options
@@ -2032,6 +2187,35 @@ impl RocksDBBackend {
             block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
         };
 
+        // Hybrid Ribbon filter policy for the 4 large account/storage trie and flat-KV CFs:
+        // fast Bloom on all non-bottommost levels (L0..L5, covering memtable flushes, L0→base
+        // dynamic-level drain compactions whenever the dynamic base level is above L6, and hot
+        // upper levels) and Standard128 Ribbon on the bottommost level L6
+        // (`(ROCKSDB_NUM_LEVELS - 1) as i32`, which holds ~90–94% of mainnet state/trie bytes
+        // under `level_compaction_dynamic_level_bytes = true`). Whenever L6 is the current
+        // dynamic base level (e.g. a fresh or shrunken CF with L6 <= 256 MiB and no upper levels),
+        // L0 drain compacts directly to L6 and builds Ribbon; once L6 exceeds 256 MiB and upper
+        // levels open, L0 drain runs exclusively on Bloom. Ribbon trims L6 filter memory by ~28%
+        // for the same 10-bit Bloom FP rate, freeing space in the bounded HyperClockCache without
+        // slowing steady-state L0 drain. Only newly compacted L6 SSTs use Ribbon; mixed
+        // Bloom/Ribbon reads and rollback to Bloom-configured binaries (within the existing
+        // RocksDB >= 8.6.0 `format_version = 6` and `STORE_SCHEMA_VERSION` floor) work seamlessly
+        // via `BuiltinFilterPolicy` (`CompatibilityName() == "rocksdb.BuiltinBloomFilter"`).
+        // Opt out back to plain 10-bit Bloom on all levels via `ETHREX_ROCKSDB_RIBBON_FILTER=0`.
+        let use_ribbon_filter = parse_ribbon_filter(
+            std::env::var("ETHREX_ROCKSDB_RIBBON_FILTER")
+                .ok()
+                .as_deref(),
+        );
+        let configure_state_filter = |block_opts: &mut BlockBasedOptions| {
+            if use_ribbon_filter {
+                block_opts.set_hybrid_ribbon_filter(10.0, (ROCKSDB_NUM_LEVELS - 1) as i32);
+                block_opts.set_optimize_filters_for_memory(true);
+            } else {
+                block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+            }
+        };
+
         let mut cf_descriptors = Vec::new();
         for cf_name in &all_cfs_to_open {
             let mut cf_opts = Options::default();
@@ -2129,7 +2313,7 @@ impl RocksDBBackend {
 
                     let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
-                    block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+                    configure_state_filter(&mut block_opts);
                     configure_block_cache(&mut block_opts);
                     cf_opts.set_block_based_table_factory(&block_opts);
                 }
@@ -2146,7 +2330,7 @@ impl RocksDBBackend {
 
                     let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
-                    block_opts.set_bloom_filter(10.0, false); // 10 bits per key
+                    configure_state_filter(&mut block_opts);
                     configure_block_cache(&mut block_opts);
                     cf_opts.set_block_based_table_factory(&block_opts);
                 }
@@ -2320,18 +2504,34 @@ impl StorageBackend for RocksDBBackend {
             .cf_handle_fast(table)
             .ok_or_else(|| StoreError::Custom("Column family not found".to_string()))?;
 
-        let mut iter = self
+        // Propagate iterator errors (never silently treat an error as end-of-table) and flush
+        // deletes in bounded chunks so clearing a large table never builds an unbounded batch.
+        const CLEAR_BATCH_KEYS: usize = 4_096;
+        let iter = self
             .db
             .iterator_cf(cf.as_cf(), rocksdb::IteratorMode::Start);
         let mut batch = WriteBatch::default();
+        let mut pending = 0usize;
 
-        while let Some(Ok((key, _))) = iter.next() {
+        for item in iter {
+            let (key, _) = item.map_err(|e| {
+                StoreError::Custom(format!("RocksDB clear_table({table}) iterator error: {e}"))
+            })?;
             batch.delete_cf(cf.as_cf(), key);
+            pending += 1;
+            if pending >= CLEAR_BATCH_KEYS {
+                self.db
+                    .write_opt(std::mem::take(&mut batch), &DEFAULT_WRITE_OPTS)
+                    .map_err(|e| StoreError::Custom(format!("RocksDB batch write error: {e}")))?;
+                pending = 0;
+            }
         }
-
-        self.db
-            .write_opt(batch, &DEFAULT_WRITE_OPTS)
-            .map_err(|e| StoreError::Custom(format!("RocksDB batch write error: {}", e)))
+        if pending > 0 {
+            self.db
+                .write_opt(batch, &DEFAULT_WRITE_OPTS)
+                .map_err(|e| StoreError::Custom(format!("RocksDB batch write error: {e}")))?;
+        }
+        Ok(())
     }
 
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
@@ -2360,8 +2560,16 @@ impl StorageBackend for RocksDBBackend {
                     .flatten()
                     .unwrap_or(0)
             };
-            let num_files = (0..ROCKSDB_NUM_LEVELS)
-                .map(|lvl| cf_int(&format!("rocksdb.num-files-at-level{lvl}")))
+            let num_files = ROCKSDB_NUM_FILES_AT_LEVEL_PROPS
+                .iter()
+                .map(|prop| {
+                    self.db
+                        .property_value_cf(cf.as_cf(), prop)
+                        .ok()
+                        .flatten()
+                        .and_then(|val| val.parse::<u64>().ok())
+                        .unwrap_or(0)
+                })
                 .sum();
             cfs.push(CfStats {
                 name: name.to_string(),
@@ -2415,14 +2623,19 @@ impl StorageBackend for RocksDBBackend {
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let db = Box::into_raw(Box::new(self.db.clone()));
         // SAFETY: `db` stays alive at this stable heap address until `RocksDBSnapshotReadTx::drop`
-        // drops `read_opts` and `snapshot` first and then reclaims `db` via `Box::from_raw`.
+        // drops `read_opts_no_cache`, `read_opts`, and `snapshot` first and then reclaims `db`
+        // via `Box::from_raw`.
         let snapshot = ManuallyDrop::new(unsafe { &*db }.snapshot());
         let mut read_opts = ReadOptions::default();
         read_opts.set_snapshot(&snapshot);
+        let mut read_opts_no_cache = ReadOptions::default();
+        read_opts_no_cache.set_snapshot(&snapshot);
+        read_opts_no_cache.fill_cache(false);
         Ok(Arc::new(RocksDBSnapshotReadTx {
             db,
             snapshot,
             read_opts: ManuallyDrop::new(read_opts),
+            read_opts_no_cache: Some(read_opts_no_cache),
         }))
     }
 
@@ -2439,6 +2652,29 @@ impl StorageBackend for RocksDBBackend {
         match self
             .db
             .get_pinned_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle_fast(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS_NO_CACHE)
             .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
         {
             Some(slice) => {
@@ -2558,17 +2794,41 @@ impl StorageReadView for RocksDBReadTx {
         }
     }
 
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self
+            .db
+            .cf_handle_fast(table)
+            .ok_or_else(|| StoreError::Custom(format!("Table {} not found", table)))?;
+        match self
+            .db
+            .get_pinned_cf_opt(cf.as_cf(), key, &DEFAULT_READ_OPTS_NO_CACHE)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {}: {}", table, e)))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn warm_multi_get_until(
         &self,
         table: &'static str,
         keys: &[&[u8]],
         should_stop: &(dyn Fn() -> bool + Sync),
-    ) -> (usize, bool) {
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
         if keys.is_empty() {
-            return (0, !should_stop());
+            return (0, 0, !should_stop());
         }
         let Some(cf) = self.db.cf_handle_fast(table) else {
-            return (0, false);
+            return (0, 0, false);
         };
         warm_multi_get_impl(
             &self.db,
@@ -2578,11 +2838,13 @@ impl StorageReadView for RocksDBReadTx {
             &DEFAULT_READ_OPTS,
             true,
             should_stop,
+            attempted_counter,
         )
     }
 
     fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
-        self.warm_multi_get_until(table, keys, &|| false)
+        let (hits, _, ok) = self.warm_multi_get_until(table, keys, &|| false, None);
+        (hits, ok)
     }
 
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
@@ -2863,6 +3125,9 @@ pub struct RocksDBSnapshotReadTx {
     /// runs via `RocksDbIOUringEnable()`, while cross-SST `async_io` coroutines are not enabled
     /// in the bundled C++17 `librocksdb-sys` build). Dropped before `snapshot` in `Drop`.
     read_opts: ManuallyDrop<ReadOptions>,
+    /// Pre-configured `ReadOptions` bound to `snapshot` with `fill_cache = false` for
+    /// speculative warm-start point reads. Taken and dropped safely before `snapshot` in `Drop`.
+    read_opts_no_cache: Option<ReadOptions>,
 }
 
 // SAFETY: `db` uniquely owns a heap-allocated `Arc<RocksDBHandle>` (which is `Send + Sync`)
@@ -2926,17 +3191,42 @@ impl StorageReadView for RocksDBSnapshotReadTx {
         }
     }
 
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        let cf = self.cf(table)?;
+        let opts = self
+            .read_opts_no_cache
+            .as_ref()
+            .ok_or_else(|| StoreError::Custom("snapshot read options unavailable".to_string()))?;
+        match self
+            .db_ref()
+            .get_pinned_cf_opt(cf.as_cf(), key, opts)
+            .map_err(|e| StoreError::Custom(format!("Failed to get from {table}: {e}")))?
+        {
+            Some(slice) => {
+                f(slice.as_ref());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn warm_multi_get_until(
         &self,
         table: &'static str,
         keys: &[&[u8]],
         should_stop: &(dyn Fn() -> bool + Sync),
-    ) -> (usize, bool) {
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
         if keys.is_empty() {
-            return (0, !should_stop());
+            return (0, 0, !should_stop());
         }
         let Ok(cf) = self.cf(table) else {
-            return (0, false);
+            return (0, 0, false);
         };
         warm_multi_get_impl(
             self.db_ref(),
@@ -2946,11 +3236,13 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             &self.read_opts,
             false,
             should_stop,
+            attempted_counter,
         )
     }
 
     fn warm_multi_get_checked(&self, table: &'static str, keys: &[&[u8]]) -> (usize, bool) {
-        self.warm_multi_get_until(table, keys, &|| false)
+        let (hits, _, ok) = self.warm_multi_get_until(table, keys, &|| false, None);
+        (hits, ok)
     }
 
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
@@ -3084,6 +3376,8 @@ impl StorageReadView for RocksDBSnapshotReadTx {
 
 impl Drop for RocksDBSnapshotReadTx {
     fn drop(&mut self) {
+        // Release `read_opts_no_cache` safely before dropping `snapshot` and `db`.
+        drop(self.read_opts_no_cache.take());
         // SAFETY: `read_opts` references `snapshot`, and `snapshot` borrows `db`, so they are
         // released in reverse order before `db` (from `Box::into_raw`) is reclaimed.
         unsafe {
@@ -3745,6 +4039,108 @@ pub(crate) mod tests {
         fn pool_threads_run_batched_reads_themselves() {
             let pool = pool(1, 4, 1 << 16);
             assert_eq!(pool.run(1, ReadLane::Foreground, reads_inline), Some(true));
+        }
+
+        /// When zero pool threads can be started, `ReadPool::run` SHALL return `None` without
+        /// executing the job so the caller falls back cleanly to point reads.
+        #[test]
+        fn partial_startup_zero_threads_returns_none() {
+            let pool = pool(0, 4, 1 << 16);
+            assert_eq!(pool.run(1, ReadLane::Foreground, || 42), None);
+            assert_eq!(pool.outstanding_reads(), 0);
+        }
+
+        /// Under partial startup of a multi-worker pool where only 1 worker started, speculative
+        /// reads SHALL return `None` (falling back to caller point reads) so the sole worker stays
+        /// free for foreground reads.
+        #[test]
+        fn partial_startup_one_of_many_workers_falls_back_speculative_reads() {
+            let pool = pool(8, 16, 1 << 16);
+            assert!(pool.start_partial_for_test(1));
+            assert_eq!(pool.started_threads(), 1);
+
+            assert_eq!(
+                pool.run(1, ReadLane::Speculative, || 123),
+                None,
+                "speculative read must fall back when a multi-worker pool started only 1 worker"
+            );
+            assert_eq!(pool.run(1, ReadLane::Foreground, || 77), Some(77));
+            assert_eq!(pool.outstanding_reads(), 0);
+        }
+
+        /// Under partial pool startup (fewer threads started than configured), speculative reads
+        /// SHALL be capped to half of the actually-started threads so foreground reads retain
+        /// immediate worker capacity rather than starving behind queued speculative work.
+        #[test]
+        fn partial_startup_reserves_foreground_capacity_from_started_threads() {
+            struct ReleaseGuard(Option<std::sync::mpsc::Sender<()>>);
+            impl Drop for ReleaseGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+
+            let pool = pool(8, 16, 1 << 16);
+            assert!(pool.start_partial_for_test(2));
+            assert_eq!(pool.started_threads(), 2);
+
+            let (started, speculative_started) = channel();
+            let (release, released) = channel::<()>();
+            let released = std::sync::Mutex::new(released);
+            let second_ran = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let release_guard = ReleaseGuard(Some(release));
+                let (started, released) = (&started, &released);
+                let first = scope.spawn(move || {
+                    pool.run(1, ReadLane::Speculative, || {
+                        let _ = started.send(());
+                        let _ = released.lock().unwrap().recv();
+                    })
+                });
+                speculative_started
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first speculative job did not start");
+                let second_ran = &second_ran;
+                let second = scope.spawn(move || {
+                    pool.run(1, ReadLane::Speculative, || {
+                        second_ran.store(true, Ordering::SeqCst)
+                    })
+                });
+                assert!(eventually(
+                    || pool.outstanding_reads() == 2 || second_ran.load(Ordering::SeqCst)
+                ));
+                // Give the idle 2nd worker time to pick up `second` if the cap regressed to
+                // `configured_threads / 2 == 4`; it must stay parked under `started / 2 == 1`.
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(
+                    !second_ran.load(Ordering::SeqCst),
+                    "speculative read exceeded started/2 cap under partial pool startup"
+                );
+
+                // With only 2 started threads (configured 8), speculative cap must be 2 / 2 == 1,
+                // keeping the 2nd thread free for foreground reads.
+                let (fg_tx, fg_rx) = channel();
+                let fg = scope.spawn(move || {
+                    let res = pool.run(1, ReadLane::Foreground, || 99);
+                    let _ = fg_tx.send(res);
+                });
+                let fg_res = fg_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("foreground read stalled behind speculative work");
+                assert_eq!(fg_res, Some(99));
+                assert!(
+                    !second_ran.load(Ordering::SeqCst),
+                    "speculative read exceeded started/2 cap under partial pool startup"
+                );
+
+                drop(release_guard);
+                fg.join().unwrap();
+                first.join().unwrap().unwrap();
+                second.join().unwrap().unwrap();
+            });
+            assert!(second_ran.load(Ordering::SeqCst));
         }
     }
 
@@ -5426,68 +5822,9 @@ pub(crate) mod tests {
                     .collect()
             };
 
-        // Decodes a RocksDB varint64 from `buf[*pos..]`.
-        fn read_varint64(buf: &[u8], pos: &mut usize) -> u64 {
-            let mut result = 0u64;
-            let mut shift = 0u32;
-            loop {
-                let b = buf[*pos];
-                *pos += 1;
-                result |= u64::from(b & 0x7f) << shift;
-                if b & 0x80 == 0 {
-                    return result;
-                }
-                shift += 7;
-                assert!(shift < 64, "malformed varint64");
-            }
-        }
-
-        // Decodes key-value entries from an uncompressed RocksDB BlockBasedTable block
-        // (metaindex or properties block).
-        fn decode_uncompressed_block(block: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
-            let num_restarts =
-                u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap()) as usize;
-            let entries_end = block.len() - 4 - 4 * num_restarts;
-            let mut pos = 0usize;
-            let mut key = Vec::new();
-            let mut map = std::collections::BTreeMap::new();
-            while pos < entries_end {
-                let shared = read_varint64(block, &mut pos) as usize;
-                let non_shared = read_varint64(block, &mut pos) as usize;
-                let val_len = read_varint64(block, &mut pos) as usize;
-                key.truncate(shared);
-                key.extend_from_slice(&block[pos..pos + non_shared]);
-                pos += non_shared;
-                let val = block[pos..pos + val_len].to_vec();
-                pos += val_len;
-                map.insert(key.clone(), val);
-            }
-            map
-        }
-
         // Reads the `rocksdb.properties` block from a BlockBasedTable SST (format_version >= 1).
         fn read_sst_properties(sst: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
-            const FOOTER_SIZE: usize = 53;
-            const BLOCK_TRAILER_SIZE: usize = 5;
-            const BLOCK_BASED_TABLE_MAGIC: u64 = 0x88e2_41b7_85f4_cff7;
-            let footer = &sst[sst.len() - FOOTER_SIZE..];
-            assert_eq!(
-                u64::from_le_bytes(footer[45..53].try_into().unwrap()),
-                BLOCK_BASED_TABLE_MAGIC,
-                "expected BlockBasedTable SST magic number"
-            );
-            let format_version = u32::from_le_bytes(footer[41..45].try_into().unwrap());
-            let (meta_offset, meta_size) = if format_version >= 6 {
-                let size = u32::from_le_bytes(footer[13..17].try_into().unwrap()) as usize;
-                let offset = sst.len() - FOOTER_SIZE - BLOCK_TRAILER_SIZE - size;
-                (offset, size)
-            } else {
-                let mut pos = 1usize;
-                let offset = read_varint64(footer, &mut pos) as usize;
-                let size = read_varint64(footer, &mut pos) as usize;
-                (offset, size)
-            };
-            let metaindex = decode_uncompressed_block(&sst[meta_offset..meta_offset + meta_size]);
+            let metaindex = read_sst_metaindex(sst);
             let props_handle = metaindex
                 .get(b"rocksdb.properties".as_slice())
                 .expect("missing rocksdb.properties entry in SST metaindex");
@@ -5978,6 +6315,204 @@ pub(crate) mod tests {
         );
     }
 
+    /// `/proc/self/fd` start-up probe classification SHALL distinguish active `io_uring`,
+    /// seccomp/kernel-blocked `io_uring`, and incomplete scans.
+    #[test]
+    fn io_uring_probe_decision_handles_active_seccomp_blocked_and_incomplete_scans() {
+        assert_eq!(decide_io_uring_probe_state(true, true, true), Some(true));
+        assert_eq!(decide_io_uring_probe_state(true, true, false), Some(true));
+        assert_eq!(decide_io_uring_probe_state(false, true, true), Some(false));
+        assert_eq!(decide_io_uring_probe_state(false, false, true), None);
+        assert_eq!(decide_io_uring_probe_state(false, true, false), None);
+    }
+
+    /// Persistent worker registration budget SHALL match the exact sum of persistent worker pools
+    /// (`32 shard-read + 32 [2x16] merkle + 16 global rayon + 2 read-ahead + 3 warm-rewarm = 85`),
+    /// `MAX_RINGS` SHALL derive from `READ_THREADS + REGISTERED_THREADS + 1`, and slot claiming
+    /// SHALL reject registrations beyond the ceiling.
+    #[test]
+    fn registered_threads_and_max_rings_match_persistent_worker_budget() {
+        use batched_reads::{MAX_RINGS, READ_THREADS, REGISTERED_THREADS, claim};
+        use std::sync::atomic::AtomicUsize;
+
+        const EXPECTED_PERSISTENT_WORKERS: usize = 32 + (2 * 16) + 16 + 2 + 3;
+        assert_eq!(REGISTERED_THREADS, EXPECTED_PERSISTENT_WORKERS);
+        assert_eq!(MAX_RINGS, READ_THREADS + REGISTERED_THREADS + 1);
+
+        assert_eq!(batched_reads::batched_read_threads(0), 4);
+        assert_eq!(batched_reads::batched_read_threads(1), 4);
+        assert_eq!(batched_reads::batched_read_threads(2), 4);
+        assert_eq!(batched_reads::batched_read_threads(4), 8);
+        assert_eq!(batched_reads::batched_read_threads(6), 12);
+        assert_eq!(batched_reads::batched_read_threads(8), 16);
+        assert_eq!(batched_reads::batched_read_threads(12), 24);
+        assert_eq!(batched_reads::batched_read_threads(16), 32);
+        assert_eq!(batched_reads::batched_read_threads(32), 32);
+
+        let slots = AtomicUsize::new(0);
+        for _ in 0..REGISTERED_THREADS {
+            assert!(claim(&slots, REGISTERED_THREADS));
+        }
+        assert!(
+            !claim(&slots, REGISTERED_THREADS),
+            "slot claim beyond REGISTERED_THREADS ({REGISTERED_THREADS}) must fail"
+        );
+    }
+
+    /// `batched_read_route` SHALL keep 1-key reads on point reads even for registered threads,
+    /// run `>= 2`-key reads inline for registered threads (avoiding point reads on 2-key batches
+    /// and pool handoff on `> 2`-key batches), keep unregistered callers on point reads / pool
+    /// when `io_uring` is active, and route all callers inline when `io_uring` is disabled
+    /// (e.g. seccomp-blocked container).
+    #[cfg(feature = "rocksdb-io-uring")]
+    #[test]
+    fn batched_read_route_covers_registered_unregistered_and_seccomp_blocked_cases() {
+        use batched_reads::{IoUringActiveOverrideGuard, POINT_READ_KEYS};
+
+        struct UnregisterGuard;
+        impl Drop for UnregisterGuard {
+            fn drop(&mut self) {
+                batched_reads::unregister_this_thread_for_test();
+            }
+        }
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // Unregistered thread with io_uring active.
+                    {
+                        let _active = IoUringActiveOverrideGuard::enter(true);
+                        assert_eq!(batched_read_route(1), BatchedReadRoute::PointReads);
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS),
+                            BatchedReadRoute::PointReads
+                        );
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS + 1),
+                            BatchedReadRoute::Pool
+                        );
+                    }
+
+                    // Registered thread with io_uring active: 1-key stays point read; 2-key and
+                    // larger batches run inline (zero-copy pinned slices / MultiRead).
+                    {
+                        let _active = IoUringActiveOverrideGuard::enter(true);
+                        assert!(read_batches_on_this_thread());
+                        let _unregister = UnregisterGuard;
+                        // Re-registering an already-registered thread is idempotent.
+                        assert!(read_batches_on_this_thread());
+                        assert_eq!(batched_read_route(1), BatchedReadRoute::PointReads);
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS),
+                            BatchedReadRoute::Inline
+                        );
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS + 1),
+                            BatchedReadRoute::Inline
+                        );
+                    }
+
+                    // Blocked seccomp / runtime io_uring disabled: unregistered callers run inline.
+                    {
+                        let _disabled = IoUringActiveOverrideGuard::enter(false);
+                        assert_eq!(batched_read_route(1), BatchedReadRoute::Inline);
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS),
+                            BatchedReadRoute::Inline
+                        );
+                        assert_eq!(
+                            batched_read_route(POINT_READ_KEYS + 1),
+                            BatchedReadRoute::Inline
+                        );
+                    }
+                })
+                .join()
+                .unwrap();
+        });
+    }
+
+    /// When runtime `io_uring` is disabled (e.g. seccomp-blocked container), unregistered callers
+    /// SHALL read flushed SST blocks inline through `multi_get`, `multi_get_pinned_with`, and
+    /// `warm_multi_get` without bouncing through `batched_reads::POOL`, returning exact values.
+    #[cfg(feature = "rocksdb-io-uring")]
+    #[test]
+    fn blocked_seccomp_fallback_reads_flushed_sst_blocks_inline_without_pool() {
+        use batched_reads::{IoUringActiveOverrideGuard, ObserveRouteGuard, ObservedRoute};
+
+        let _serial = RING_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // Give each API (`multi_get`, `multi_get_pinned_with`, `warm_multi_get`) its own distinct
+        // 4-key cold SST block range so earlier reads never warm blocks for later calls.
+        let keys: Vec<[u8; 8]> = (0u64..12).map(u64::to_be_bytes).collect();
+        let values: Vec<Vec<u8>> = (0u64..12)
+            .map(|i| vec![(i as u8).wrapping_add(0x31); 20 * 1024])
+            .collect();
+        {
+            let backend = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            for (k, v) in keys.iter().zip(&values) {
+                tx.put(STORAGE_FLATKEYVALUE, k, v).unwrap();
+            }
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        let backend = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+        let range_refs = |r: std::ops::Range<usize>| -> Vec<&[u8]> {
+            keys[r].iter().map(|k| k.as_slice()).collect()
+        };
+
+        let _disabled = IoUringActiveOverrideGuard::enter(false);
+
+        {
+            let refs = range_refs(0..4);
+            let _observe = ObserveRouteGuard::enter();
+            let got = backend
+                .begin_read()
+                .unwrap()
+                .multi_get(STORAGE_FLATKEYVALUE, &refs);
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(ObservedRoute::Inline(ReadLane::Foreground))
+            );
+            for (res, expected) in got.into_iter().zip(&values[0..4]) {
+                assert_eq!(res.unwrap().as_deref(), Some(expected.as_slice()));
+            }
+        }
+
+        {
+            let refs = range_refs(4..8);
+            let _observe = ObserveRouteGuard::enter();
+            let mut seen = vec![false; 4];
+            backend.begin_read().unwrap().multi_get_pinned_with(
+                STORAGE_FLATKEYVALUE,
+                &refs,
+                &mut |idx, res| {
+                    assert!(!std::mem::replace(&mut seen[idx], true));
+                    assert_eq!(res.unwrap(), Some(values[4 + idx].as_slice()));
+                },
+            );
+            assert!(seen.into_iter().all(|s| s));
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(ObservedRoute::Inline(ReadLane::Foreground))
+            );
+        }
+
+        {
+            let refs = range_refs(8..12);
+            let _observe = ObserveRouteGuard::enter();
+            let hits = backend
+                .begin_read()
+                .unwrap()
+                .warm_multi_get(STORAGE_FLATKEYVALUE, &refs);
+            assert_eq!(hits, 4);
+            assert_eq!(
+                batched_reads::take_observed_route(),
+                Some(ObservedRoute::Inline(ReadLane::Speculative))
+            );
+        }
+    }
+
     /// `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY` defaults to `true` and parses standard bool forms.
     #[test]
     fn low_compaction_priority_env_parser_handles_defaults_and_overrides() {
@@ -6145,5 +6680,510 @@ pub(crate) mod tests {
         }
 
         println!("ROCKSDB_LOW_PRIO_CHILD_OK:{mode}");
+    }
+
+    /// `ETHREX_ROCKSDB_RIBBON_FILTER` defaults to `true` and parses standard bool forms.
+    #[test]
+    fn ribbon_filter_env_parser_handles_defaults_and_overrides() {
+        assert!(parse_ribbon_filter(None));
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(parse_ribbon_filter(Some(truthy)), "{truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(!parse_ribbon_filter(Some(falsy)), "{falsy}");
+        }
+        assert!(parse_ribbon_filter(Some("maybe")));
+    }
+
+    /// Account/storage trie and flat-KV CFs use hybrid Ribbon filters on the bottommost level L6
+    /// (Bloom on L0–L5, Standard128 Ribbon on L6) with `optimize_filters_for_memory=true` by
+    /// default, while `ETHREX_ROCKSDB_RIBBON_FILTER=0` falls back to plain Bloom on all levels.
+    ///
+    /// Verifies physical on-disk SST filter trailers (`0xff` = FastLocalBloom on legacy/L0/opt-out,
+    /// `0xfe` = Standard128Ribbon on L6), mixed Bloom + Ribbon SST reads, `open_read_only`, and
+    /// rollback to an independent Bloom-only RocksDB opener that actively prunes in-range misses
+    /// via the Ribbon filter (`rocksdb.bloom.filter.useful`).
+    #[test]
+    fn state_and_trie_cfs_use_hybrid_ribbon_filter_with_mixed_sst_and_bloom_rollback() {
+        const CHILD_MODE_ENV: &str = "ETHREX_TEST_ROCKSDB_RIBBON_CHILD";
+        const BLOOM_TRAILER_MARKER: u8 = 0xff; // char{-1}: FastLocalBloom
+        const RIBBON_TRAILER_MARKER: u8 = 0xfe; // char{-2}: Standard128Ribbon
+
+        let Some(mode) = std::env::var(CHILD_MODE_ENV).ok() else {
+            let exe = std::env::current_exe().unwrap();
+            for (mode, env_val) in [("enabled", "1"), ("disabled", "0")] {
+                let output = std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "backend::rocksdb::tests::state_and_trie_cfs_use_hybrid_ribbon_filter_with_mixed_sst_and_bloom_rollback",
+                        "--nocapture",
+                    ])
+                    .env(CHILD_MODE_ENV, mode)
+                    .env("ETHREX_ROCKSDB_RIBBON_FILTER", env_val)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "child process ({mode}) failed:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+                let marker = format!("ROCKSDB_RIBBON_CHILD_OK:{mode}");
+                assert!(
+                    stdout.contains(&marker),
+                    "child process ({mode}) did not execute test body (missing {marker}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+            }
+            return;
+        };
+
+        let expect_ribbon = match mode.as_str() {
+            "enabled" => true,
+            "disabled" => false,
+            other => panic!("unexpected {CHILD_MODE_ENV}={other}"),
+        };
+
+        /// Reads the physical `(filter_size, filter_type_marker)` from an uncompressed SST's
+        /// `fullfilter.rocksdb.BuiltinBloomFilter` block (`0xff` = FastLocalBloom, `0xfe` =
+        /// Standard128Ribbon).
+        fn read_sst_filter_marker(sst: &[u8]) -> (usize, u8) {
+            let metaindex = read_sst_metaindex(sst);
+            let filter_handle = metaindex
+                .get(b"fullfilter.rocksdb.BuiltinBloomFilter".as_slice())
+                .expect("missing fullfilter.rocksdb.BuiltinBloomFilter in SST metaindex");
+            let mut hpos = 0usize;
+            let filter_offset = read_varint64(filter_handle, &mut hpos) as usize;
+            let filter_size = read_varint64(filter_handle, &mut hpos) as usize;
+            assert!(filter_size > 5, "filter block too short: {filter_size}");
+            (filter_size, sst[filter_offset + filter_size - 5])
+        }
+
+        let sst_files = |dir_path: &Path| -> std::collections::BTreeSet<std::path::PathBuf> {
+            std::fs::read_dir(dir_path)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+                .collect()
+        };
+
+        let make_key = |prefix: u8, i: u32| -> [u8; 64] {
+            let mut key = [prefix; 64];
+            key[60..64].copy_from_slice(&i.to_be_bytes());
+            key
+        };
+
+        let open_bloom_only_db = |path: &Path,
+                                  enable_stats: bool|
+         -> (DBWithThreadMode<MultiThreaded>, Options) {
+            let mut opts = Options::default();
+            opts.create_if_missing(true);
+            opts.create_missing_column_families(true);
+            if enable_stats {
+                opts.enable_statistics();
+            }
+            let existing = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path)
+                .unwrap_or_else(|_| vec!["default".to_string()]);
+            let mut cf_names: HashSet<String> = existing.into_iter().collect();
+            cf_names.extend(TABLES.iter().map(|t| (*t).to_string()));
+            let descriptors: Vec<ColumnFamilyDescriptor> = cf_names
+                .into_iter()
+                .map(|name| {
+                    let mut cf_opts = Options::default();
+                    cf_opts.set_compression_type(rocksdb::DBCompressionType::None);
+                    if name == TRANSACTION_LOCATIONS {
+                        cf_opts.set_merge_operator_associative(
+                            "tx_locations_merge",
+                            tx_locations_merge_op,
+                        );
+                    }
+                    let mut block_opts = BlockBasedOptions::default();
+                    block_opts.set_bloom_filter(10.0, false);
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                    ColumnFamilyDescriptor::new(name, cf_opts)
+                })
+                .collect();
+            let db =
+                DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&opts, path, descriptors)
+                    .unwrap();
+            (db, opts)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_count = 512u32;
+        let new_count = 512u32;
+
+        // 1. Seed a legacy Bloom-only DB with an L6 SST in STORAGE_FLATKEYVALUE (keys 0x10..).
+        let legacy_bloom_size: usize;
+        {
+            let (raw, _opts) = open_bloom_only_db(dir.path(), false);
+            let cf = raw.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+            for i in 0..legacy_count {
+                raw.put_cf(&cf, make_key(0x10, i * 2), format!("legacy-{i}").as_bytes())
+                    .unwrap();
+            }
+            raw.flush_cf(&cf).unwrap();
+            raw.compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
+        }
+        let legacy_ssts = sst_files(dir.path());
+        assert_eq!(legacy_ssts.len(), 1);
+        let legacy_bytes = std::fs::read(legacy_ssts.iter().next().unwrap()).unwrap();
+        let (bloom_size, legacy_marker) = read_sst_filter_marker(&legacy_bytes);
+        legacy_bloom_size = bloom_size;
+        assert_eq!(
+            legacy_marker, BLOOM_TRAILER_MARKER,
+            "legacy Bloom SST must carry FastLocalBloom trailer (0xff)"
+        );
+
+        // 2. Reopen with RocksDBBackend::open: verify legacy Bloom SST reads cleanly, flush new
+        //    even-numbered keys (0x80.., leaving odd keys as in-range gaps) to L0 (Bloom even
+        //    when hybrid Ribbon is enabled because bloom_before_level=6), then compact only the
+        //    new key range to bottommost level L6 to keep BOTH legacy Bloom and new L6 SSTs live
+        //    side-by-side.
+        let new_compacted_sst: std::path::PathBuf;
+        {
+            let backend =
+                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+                    .unwrap();
+
+            // Mixed-mode read of untouched legacy Bloom SST.
+            let view = backend.begin_read().unwrap();
+            for i in [0u32, 17, 255, legacy_count - 1] {
+                assert_eq!(
+                    view.get(STORAGE_FLATKEYVALUE, &make_key(0x10, i * 2))
+                        .unwrap(),
+                    Some(format!("legacy-{i}").into_bytes())
+                );
+            }
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, &make_key(0x10, 3)).unwrap(),
+                None
+            );
+
+            // Write disjoint even keys (0x80.., leaving odd keys as in-range absent gaps) across
+            // two overlapping L0 flushes so compaction must physically rewrite them into an L6 SST
+            // (preventing a trivial move of the L0 file), while leaving the legacy 0x10.. Bloom
+            // SST untouched in the same CF.
+            let mut tx = backend.begin_write().unwrap();
+            for i in (0..new_count).step_by(2) {
+                tx.put(
+                    STORAGE_FLATKEYVALUE,
+                    &make_key(0x80, i * 2),
+                    format!("new-{i}").as_bytes(),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+
+            let ssts_before_flush = sst_files(dir.path());
+            let cf = backend.db.raw_db().cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            let ssts_after_first_flush = sst_files(dir.path());
+            let l0_ssts: Vec<_> = ssts_after_first_flush
+                .difference(&ssts_before_flush)
+                .collect();
+            assert_eq!(l0_ssts.len(), 1, "expected one flushed L0 SST");
+            let (_, l0_marker) = read_sst_filter_marker(&std::fs::read(l0_ssts[0]).unwrap());
+            assert_eq!(
+                l0_marker, BLOOM_TRAILER_MARKER,
+                "L0 flush must keep FastLocalBloom (bloom_before_level=6)"
+            );
+
+            let mut tx2 = backend.begin_write().unwrap();
+            for i in (1..new_count).step_by(2) {
+                tx2.put(
+                    STORAGE_FLATKEYVALUE,
+                    &make_key(0x80, i * 2),
+                    format!("new-{i}").as_bytes(),
+                )
+                .unwrap();
+            }
+            tx2.commit().unwrap();
+            backend.db.flush_cf(&cf).unwrap();
+            let ssts_after_flush = sst_files(dir.path());
+
+            // Compact only the 0x80.. range to L6 (bottommost), leaving the 0x10.. legacy Bloom
+            // SST intact in the same CF for true mixed Bloom + Ribbon reads.
+            let range_start = make_key(0x80, 0);
+            let range_end = [0x81u8; 64];
+            backend.db.raw_db().compact_range_cf(
+                &cf,
+                Some(range_start.as_slice()),
+                Some(range_end.as_slice()),
+            );
+
+            let ssts_after_compact = sst_files(dir.path());
+            let new_l6: Vec<_> = ssts_after_compact.difference(&ssts_after_flush).collect();
+            assert_eq!(new_l6.len(), 1, "expected one compacted bottommost SST");
+            new_compacted_sst = new_l6[0].clone();
+
+            let (new_filter_size, new_marker) =
+                read_sst_filter_marker(&std::fs::read(&new_compacted_sst).unwrap());
+            if expect_ribbon {
+                assert_eq!(
+                    new_marker, RIBBON_TRAILER_MARKER,
+                    "L6 compacted SST must carry Standard128Ribbon trailer (0xfe)"
+                );
+                assert!(
+                    new_filter_size < legacy_bloom_size,
+                    "Ribbon filter ({new_filter_size} B) should be smaller than equal-count Bloom ({legacy_bloom_size} B)"
+                );
+            } else {
+                assert_eq!(
+                    new_marker, BLOOM_TRAILER_MARKER,
+                    "ETHREX_ROCKSDB_RIBBON_FILTER=0 must keep FastLocalBloom trailer (0xff)"
+                );
+            }
+
+            // Mixed reads across BOTH legacy Bloom SST (0x10..) and new L6 SST (0x80..).
+            for i in [0u32, 123, legacy_count - 1] {
+                assert_eq!(
+                    view.get(STORAGE_FLATKEYVALUE, &make_key(0x10, i * 2))
+                        .unwrap(),
+                    Some(format!("legacy-{i}").into_bytes())
+                );
+                assert_eq!(
+                    view.get(STORAGE_FLATKEYVALUE, &make_key(0x80, i * 2))
+                        .unwrap(),
+                    Some(format!("new-{i}").into_bytes())
+                );
+            }
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, &make_key(0x80, 7)).unwrap(),
+                None
+            );
+        }
+
+        // Verify OPTIONS-* records expected C-API wrapper policy name (`ribbonfilter` or
+        // `bloomfilter`) on all 4 state/trie CFs and keeps TRANSACTION_LOCATIONS / BODIES
+        // unfiltered.
+        let options_file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("an OPTIONS file");
+        let options = std::fs::read_to_string(options_file).unwrap();
+        let expected_policy = if expect_ribbon {
+            "filter_policy=ribbonfilter"
+        } else {
+            "filter_policy=bloomfilter"
+        };
+        for cf in [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+        ] {
+            let header = format!("[TableOptions/BlockBasedTable \"{cf}\"]");
+            let section = options
+                .split(&header)
+                .nth(1)
+                .and_then(|rest| rest.split("\n[").next())
+                .unwrap_or_else(|| panic!("missing {header} in OPTIONS:\n{options}"));
+            assert!(
+                section.lines().any(|line| line.trim() == expected_policy),
+                "expected `{expected_policy}` in {header}:\n{section}"
+            );
+            if expect_ribbon {
+                assert!(
+                    section
+                        .lines()
+                        .any(|line| line.trim() == "optimize_filters_for_memory=true"),
+                    "expected optimize_filters_for_memory=true in {header}:\n{section}"
+                );
+            }
+        }
+        for cf in [TRANSACTION_LOCATIONS, BODIES] {
+            let header = format!("[TableOptions/BlockBasedTable \"{cf}\"]");
+            let section = options
+                .split(&header)
+                .nth(1)
+                .and_then(|rest| rest.split("\n[").next())
+                .unwrap_or_else(|| panic!("missing {header} in OPTIONS:\n{options}"));
+            assert!(
+                section
+                    .lines()
+                    .any(|line| line.trim() == "filter_policy=nullptr"),
+                "expected `{cf}` to stay unfiltered:\n{section}"
+            );
+        }
+
+        // 3. Read-only reopen (no filter_policy configured) must read both Bloom and Ribbon SSTs.
+        {
+            let ro = RocksDBBackend::open_read_only(dir.path()).unwrap();
+            let ro_view = ro.begin_read().unwrap();
+            for i in [0u32, 200, legacy_count - 1] {
+                assert_eq!(
+                    ro_view
+                        .get(STORAGE_FLATKEYVALUE, &make_key(0x10, i * 2))
+                        .unwrap(),
+                    Some(format!("legacy-{i}").into_bytes())
+                );
+                assert_eq!(
+                    ro_view
+                        .get(STORAGE_FLATKEYVALUE, &make_key(0x80, i * 2))
+                        .unwrap(),
+                    Some(format!("new-{i}").into_bytes())
+                );
+            }
+            assert_eq!(
+                ro_view
+                    .get(STORAGE_FLATKEYVALUE, &make_key(0x80, 9))
+                    .unwrap(),
+                None
+            );
+        }
+
+        // 4. Downgrade/rollback check: an independent Bloom-only RocksDB opener must read BOTH
+        //    the legacy Bloom SST and the new Ribbon L6 SST cleanly AND actively prune in-range
+        //    misses using the on-disk Ribbon filter (verified via `rocksdb.bloom.filter.useful`).
+        {
+            let (raw, raw_opts) = open_bloom_only_db(dir.path(), true);
+            let cf = raw.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
+            for i in [0u32, 200, legacy_count - 1] {
+                assert_eq!(
+                    raw.get_cf(&cf, make_key(0x10, i * 2)).unwrap(),
+                    Some(format!("legacy-{i}").into_bytes())
+                );
+                assert_eq!(
+                    raw.get_cf(&cf, make_key(0x80, i * 2)).unwrap(),
+                    Some(format!("new-{i}").into_bytes())
+                );
+            }
+            // Query 256 in-range odd gap keys strictly inside [0x80..0, 0x80..(2*(new_count-1))]
+            // so RocksDB cannot rule out the Ribbon SST by file bounds and must query its filter.
+            for i in 0..256u32 {
+                assert_eq!(raw.get_cf(&cf, make_key(0x80, i * 2 + 1)).unwrap(), None);
+            }
+            let stats = raw_opts.get_statistics().expect("statistics enabled");
+            let filter_useful = parse_stats_ticker(&stats, "rocksdb.bloom.filter.useful");
+            assert!(
+                filter_useful >= 240,
+                "expected Bloom-only rollback opener to actively prune in-range misses via Ribbon filter (>= 240/256), got {filter_useful}"
+            );
+        }
+
+        println!("ROCKSDB_RIBBON_CHILD_OK:{mode}");
+    }
+
+    /// Decodes a RocksDB varint64 from `buf[*pos..]`.
+    fn read_varint64(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut result = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = buf[*pos];
+            *pos += 1;
+            result |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return result;
+            }
+            shift += 7;
+            assert!(shift < 64, "malformed varint64");
+        }
+    }
+
+    /// Decodes key-value entries from an uncompressed RocksDB BlockBasedTable block
+    /// (metaindex or properties block).
+    fn decode_uncompressed_block(block: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        let num_restarts =
+            u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap()) as usize;
+        let entries_end = block.len() - 4 - 4 * num_restarts;
+        let mut pos = 0usize;
+        let mut key = Vec::new();
+        let mut map = std::collections::BTreeMap::new();
+        while pos < entries_end {
+            let shared = read_varint64(block, &mut pos) as usize;
+            let non_shared = read_varint64(block, &mut pos) as usize;
+            let val_len = read_varint64(block, &mut pos) as usize;
+            key.truncate(shared);
+            key.extend_from_slice(&block[pos..pos + non_shared]);
+            pos += non_shared;
+            let val = block[pos..pos + val_len].to_vec();
+            pos += val_len;
+            map.insert(key.clone(), val);
+        }
+        map
+    }
+
+    /// Reads the metaindex block from a BlockBasedTable SST (format_version >= 1).
+    fn read_sst_metaindex(sst: &[u8]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        const FOOTER_SIZE: usize = 53;
+        const BLOCK_TRAILER_SIZE: usize = 5;
+        const BLOCK_BASED_TABLE_MAGIC: u64 = 0x88e2_41b7_85f4_cff7;
+        let footer = &sst[sst.len() - FOOTER_SIZE..];
+        assert_eq!(
+            u64::from_le_bytes(footer[45..53].try_into().unwrap()),
+            BLOCK_BASED_TABLE_MAGIC,
+            "expected BlockBasedTable SST magic number"
+        );
+        let format_version = u32::from_le_bytes(footer[41..45].try_into().unwrap());
+        let (meta_offset, meta_size) = if format_version >= 6 {
+            let size = u32::from_le_bytes(footer[13..17].try_into().unwrap()) as usize;
+            let offset = sst.len() - FOOTER_SIZE - BLOCK_TRAILER_SIZE - size;
+            (offset, size)
+        } else {
+            let mut pos = 1usize;
+            let offset = read_varint64(footer, &mut pos) as usize;
+            let size = read_varint64(footer, &mut pos) as usize;
+            (offset, size)
+        };
+        decode_uncompressed_block(&sst[meta_offset..meta_offset + meta_size])
+    }
+
+    #[test]
+    fn db_stats_reports_real_sst_file_counts_across_flushed_cfs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = RocksDBBackend::open(dir.path(), 16 * 1024 * 1024).expect("open rocksdb");
+
+        // Write and flush keys into two distinct CFs (multiple flushes to create >1 SST).
+        for &(table, prefix) in &[(HEADERS, b"hdr"), (STORAGE_FLATKEYVALUE, b"sto")] {
+            let cf = backend.db.cf_handle_fast(table).expect("cf handle");
+            for batch in 0..2u8 {
+                let mut wb = backend.begin_write().expect("begin_write");
+                for i in 0..8u8 {
+                    let mut k = [0u8; 32];
+                    k[..3].copy_from_slice(prefix);
+                    k[30] = batch;
+                    k[31] = i;
+                    wb.put_batch(table, vec![(k.to_vec(), vec![batch; 64])])
+                        .expect("put_batch");
+                }
+                wb.commit().expect("commit");
+                backend.db.flush_cf(cf.as_cf()).expect("flush_cf");
+            }
+        }
+
+        let stats = backend.db_stats().expect("db_stats");
+        for table in [HEADERS, STORAGE_FLATKEYVALUE] {
+            let cf_stat = stats
+                .cfs
+                .iter()
+                .find(|c| c.name == table)
+                .expect("cf present in stats");
+            let cf = backend.db.cf_handle_fast(table).expect("cf handle");
+            let expected: u64 = (0..ROCKSDB_NUM_LEVELS)
+                .map(|lvl| {
+                    backend
+                        .db
+                        .property_value_cf(cf.as_cf(), &format!("rocksdb.num-files-at-level{lvl}"))
+                        .expect("property_value_cf")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                })
+                .sum();
+            assert!(
+                expected >= 1,
+                "expected at least 1 flushed SST in {table}, got {expected}"
+            );
+            assert_eq!(
+                cf_stat.num_files, expected,
+                "db_stats().num_files for {table} must match per-level string property sum"
+            );
+        }
     }
 }

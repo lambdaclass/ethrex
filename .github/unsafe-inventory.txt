@@ -86,7 +86,7 @@
 47 crates/vm/levm/src/basic_block.rs exempt pure Rust (unchecked bytecode/stack access); levm not yet in the Miri job
 12 crates/vm/levm/src/call_frame.rs exempt pure Rust (unchecked stack); levm not yet in the Miri job
 2 crates/vm/levm/src/db/gen_db.rs exempt pure Rust (raw &mut account reborrow); levm not yet in the Miri job
-36 crates/vm/levm/src/memory.rs exempt pure Rust (shared buffer + cached base pointer); levm not yet in the Miri job
+35 crates/vm/levm/src/memory.rs exempt pure Rust (shared buffer + cached base pointer); levm not yet in the Miri job
 1 crates/vm/levm/src/opcode_handlers/bitwise_comparison.rs exempt pure Rust; levm not yet in the Miri job
 3 crates/vm/levm/src/opcode_handlers/block.rs exempt pure Rust; levm not yet in the Miri job
 1 crates/vm/levm/src/opcode_handlers/dup.rs exempt pure Rust; levm not yet in the Miri job
@@ -95,5 +95,5 @@
 1 crates/vm/levm/src/opcode_handlers/logging.rs exempt pure Rust; levm not yet in the Miri job
 1 crates/vm/levm/src/opcode_handlers/push.rs exempt pure Rust (get_unchecked); levm not yet in the Miri job
 3 crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs exempt pure Rust; levm not yet in the Miri job
-83 crates/vm/levm/src/tco_dispatch.rs exempt pure Rust (unchecked stack/bytecode/call-frame pointers); levm not yet in the Miri job
+82 crates/vm/levm/src/tco_dispatch.rs exempt pure Rust (unchecked stack/bytecode/call-frame pointers); levm not yet in the Miri job
 41 crates/vm/levm/src/vm.rs exempt pure Rust (raw call-frame pointers); levm not yet in the Miri job

@@ -24,7 +24,7 @@ workflows:
         - 'docker/login-action@v4.7.0'
         - 'dtolnay/rust-toolchain@master'
         - 'ethpandaops/hive-github-action@v0.5.0'
-        - 'jlumbroso/free-disk-space@v1.3.1'
+        - 'lumbroso-commons/free-disk-space@v1.3.1'
         - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/daily_loc_report.yaml':
         - 'actions/cache@v5.1.0'
@@ -187,6 +187,9 @@ workflows:
         - 'taiki-e/install-action@v2.88.0'
     '.github/workflows/pr_release_promotion_smoke.yaml':
         - 'actions/checkout@v6.1.0'
+        - 'docker/build-push-action@v7.4.0'
+        - 'docker/login-action@v4.7.0'
+        - 'docker/setup-buildx-action@v4.4.1'
     '.github/workflows/pr_upgradeability.yaml':
         - 'actions/checkout@v6.1.0'
         - 'actions/setup-node@v6.5.0'
@@ -408,10 +411,10 @@ dependencies:
         commit: 'sha1-3d45d157f327c09c04b50ee6ccdea2d9d017ec76'
         owner_id: 7677699
         repo_id: 346332005
-    'jlumbroso/free-disk-space@v1.3.1':
+    'lumbroso-commons/free-disk-space@v1.3.1':
         ref: 'v1.3.1'
         commit: 'sha1-54081f138730dfa15788a46383842cd2f914a1be'
-        owner_id: 11770469
+        owner_id: 330458550
         repo_id: 506133999
     'lycheeverse/lychee-action@v2.9.0':
         ref: 'v2.9.0'

@@ -23,6 +23,21 @@ pub struct OpcodeTracerConfig {
     pub limit: usize,
 }
 
+/// Snapshot of [`LevmOpcodeTracer`] state so an aborted or unwinding transaction can roll back
+/// partial opcode trace entries cleanly.
+#[derive(Debug, Clone)]
+pub(crate) struct OpcodeTracerCheckpoint {
+    logs_len: usize,
+    output: Vec<u8>,
+    output_ptr: usize,
+    output_len: usize,
+    error: Option<String>,
+    gas_used: u64,
+    last_opcode_gas_cost: Option<u64>,
+    last_step_index: Option<usize>,
+    cumulative_storage: Option<Arc<BTreeMap<H256, H256>>>,
+}
+
 /// Per-opcode (EIP-3155) tracer, emitted under the de-facto cross-client
 /// `structLogger` wrapper shape.
 ///
@@ -64,7 +79,10 @@ pub struct LevmOpcodeTracer {
     /// `(address, slot)` — so cross-frame frame isolation is a separate concern).
     /// Shared with the steps that embed it: a step that leaves the map as it was
     /// takes another reference, and only a step that changes it copies the map.
-    pub cumulative_storage: Arc<BTreeMap<H256, H256>>,
+    ///
+    /// `None` when the tracer is disabled — no heap allocation, no `Arc` refcount
+    /// bounce in `checkpoint()` / `rollback()` / `drop()`.
+    pub cumulative_storage: Option<Arc<BTreeMap<H256, H256>>>,
 }
 
 impl LevmOpcodeTracer {
@@ -79,7 +97,7 @@ impl LevmOpcodeTracer {
             gas_used: 0,
             last_opcode_gas_cost: None,
             last_step_index: None,
-            cumulative_storage: Arc::default(),
+            cumulative_storage: None,
         }
     }
 
@@ -94,7 +112,7 @@ impl LevmOpcodeTracer {
             gas_used: 0,
             last_opcode_gas_cost: None,
             last_step_index: None,
-            cumulative_storage: Arc::default(),
+            cumulative_storage: Some(Arc::default()),
         }
     }
 
@@ -130,12 +148,12 @@ impl LevmOpcodeTracer {
     ) {
         // Update the cumulative storage map BEFORE the limit check so that the
         // observed slot value is preserved even when a later step is dropped by
-        // the limit cap.
-        if let Some((key, value)) = storage_kv
-            && self.cumulative_storage.get(&key) != Some(&value)
-        {
-            // Copies the map only while an earlier step still holds the current snapshot.
-            Arc::make_mut(&mut self.cumulative_storage).insert(key, value);
+        // the limit cap. Lazily initializes the map on the first storage-touching step.
+        if let Some((key, value)) = storage_kv {
+            let map = self.cumulative_storage.get_or_insert_with(Arc::default);
+            if map.get(&key) != Some(&value) {
+                Arc::make_mut(map).insert(key, value);
+            }
         }
 
         // Enforce limit: stop appending once the cap is reached. Clearing the
@@ -165,12 +183,66 @@ impl LevmOpcodeTracer {
         // SLOAD/SSTORE steps embed the cumulative map rather than the single slot
         // they touched, as structLogger output does. Building the step without it
         // and sharing the snapshot here spares a single-slot map per step.
-        if storage_kv.is_some() {
-            log.storage = Some(Arc::clone(&self.cumulative_storage));
+        if storage_kv.is_some()
+            && let Some(ref map) = self.cumulative_storage
+        {
+            log.storage = Some(Arc::clone(map));
         }
 
         self.last_step_index = Some(self.logs.len());
         self.logs.push(log);
+    }
+
+    /// Captures the current opcode-tracer state so an aborted transaction can roll back steps.
+    /// Copies non-empty `output` into a plain `Vec<u8>` (empty `Vec::new()` in the common case)
+    /// and records the original `(ptr, len)` identity so rollback skips overwriting an unchanged
+    /// pre-existing `Bytes` buffer.
+    #[inline]
+    pub(crate) fn checkpoint(&self) -> OpcodeTracerCheckpoint {
+        OpcodeTracerCheckpoint {
+            logs_len: self.logs.len(),
+            output: if self.output.is_empty() {
+                Vec::new()
+            } else {
+                self.output.to_vec()
+            },
+            output_ptr: self.output.as_ptr().addr(),
+            output_len: self.output.len(),
+            error: self.error.clone(),
+            gas_used: self.gas_used,
+            last_opcode_gas_cost: self.last_opcode_gas_cost,
+            last_step_index: self.last_step_index,
+            cumulative_storage: self.cumulative_storage.as_ref().map(Arc::clone),
+        }
+    }
+
+    /// Rolls the opcode tracer back to `checkpoint`, discarding steps from an aborted transaction.
+    #[inline]
+    pub(crate) fn rollback(&mut self, checkpoint: OpcodeTracerCheckpoint) {
+        self.logs.truncate(checkpoint.logs_len);
+        if (self.output.as_ptr().addr(), self.output.len())
+            != (checkpoint.output_ptr, checkpoint.output_len)
+            || self.output.as_ref() != checkpoint.output.as_slice()
+        {
+            self.output = Bytes::from(checkpoint.output);
+        }
+        self.error = checkpoint.error;
+        self.gas_used = checkpoint.gas_used;
+        self.last_opcode_gas_cost = checkpoint.last_opcode_gas_cost;
+        self.last_step_index = checkpoint.last_step_index;
+        self.cumulative_storage = checkpoint.cumulative_storage;
+    }
+
+    /// Removes the uncommitted pre-step entry captured for an instruction whose execution was
+    /// aborted and rewound (e.g., cooperative cancellation or callback panic unwind) so resuming
+    /// execution never leaves an incomplete or duplicate trace step.
+    #[inline]
+    pub(crate) fn rollback_last_step(&mut self) {
+        if let Some(idx) = self.last_step_index.take()
+            && idx.saturating_add(1) == self.logs.len()
+        {
+            self.logs.pop();
+        }
     }
 
     /// Patches the entry recorded by the most recent `pre_step_capture` with the
@@ -187,7 +259,7 @@ impl LevmOpcodeTracer {
     /// Synthesized entries (e.g. fused JUMPDEST) push directly into `logs` without
     /// updating `last_step_index`, so this still patches the correct parent entry.
     pub fn finalize_step(&mut self, gas_cost: u64, refund_after: u64, error: Option<&str>) {
-        let Some(idx) = self.last_step_index else {
+        let Some(idx) = self.last_step_index.take() else {
             return;
         };
         if let Some(log) = self.logs.get_mut(idx) {
@@ -392,7 +464,58 @@ mod tests {
         });
         capture(&mut tracer, 0x54, Some((slot(1), slot(10))));
         capture(&mut tracer, 0x55, Some((slot(2), slot(20))));
-        assert_eq!(tracer.cumulative_storage.len(), 2);
+        assert_eq!(tracer.cumulative_storage.as_ref().map_or(0, |m| m.len()), 2);
         assert_eq!(tracer.take_result().steps.len(), 1);
+    }
+
+    #[test]
+    fn disabled_tracer_has_no_cumulative_storage() {
+        let tracer = LevmOpcodeTracer::disabled();
+        assert!(!tracer.active);
+        assert!(tracer.cumulative_storage.is_none());
+    }
+
+    #[test]
+    fn active_tracer_pre_step_capture_checkpoint_rollback() {
+        let mut tracer = LevmOpcodeTracer::new(OpcodeTracerConfig::default());
+        assert!(tracer.cumulative_storage.is_some());
+        assert!(tracer.cumulative_storage.as_ref().unwrap().is_empty());
+
+        capture(&mut tracer, 0x54, Some((slot(1), slot(10))));
+        assert_eq!(tracer.logs.len(), 1);
+        assert_eq!(tracer.cumulative_storage.as_ref().unwrap().len(), 1);
+
+        let cp = tracer.checkpoint();
+
+        capture(&mut tracer, 0x55, Some((slot(2), slot(20))));
+        capture(&mut tracer, 0x54, Some((slot(3), slot(30))));
+        assert_eq!(tracer.logs.len(), 3);
+        assert_eq!(tracer.cumulative_storage.as_ref().unwrap().len(), 3);
+
+        tracer.rollback(cp);
+        assert_eq!(tracer.logs.len(), 1);
+        assert_eq!(tracer.cumulative_storage.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            tracer.cumulative_storage.as_ref().unwrap().get(&slot(1)),
+            Some(&slot(10))
+        );
+        assert!(
+            !tracer
+                .cumulative_storage
+                .as_ref()
+                .unwrap()
+                .contains_key(&slot(2))
+        );
+    }
+
+    #[test]
+    fn disabled_tracer_checkpoint_rollback_no_alloc() {
+        let tracer = LevmOpcodeTracer::disabled();
+        let cp = tracer.checkpoint();
+        assert!(cp.cumulative_storage.is_none());
+
+        let mut tracer2 = LevmOpcodeTracer::disabled();
+        tracer2.rollback(cp);
+        assert!(tracer2.cumulative_storage.is_none());
     }
 }
