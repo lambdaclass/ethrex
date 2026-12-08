@@ -262,7 +262,8 @@ async fn getpayload_latency_under_sustained_mempool_inflow() {
     blockchain
         .clone()
         .initiate_payload_build(payload_block(&store), payload_id)
-        .await;
+        .await
+        .unwrap();
     let feeder_blockchain = blockchain.clone();
     let feeder_key = keys[SENDERS];
     let feeder = tokio::spawn(async move {

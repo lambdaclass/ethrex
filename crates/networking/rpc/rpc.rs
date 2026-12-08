@@ -3826,13 +3826,18 @@ async fn map_engine_requests_with_ingress(
         // they live on the heap instead of inflating the stack frame that even a
         // lightweight `forkchoiceUpdated` poll must reserve — otherwise a single
         // poll overflows the 2 MB tokio worker stack in unoptimized debug builds.
+        //
+        // The V5 requests are registered as receiving their block before they are parsed,
+        // since parsing decodes the block access list.
         "engine_newPayloadWithWitnessV5" => {
+            let receiving =
+                crate::engine::payload::begin_receiving_claimed_block(&req.params, &context);
             Box::pin(call_handler_with_ingress(
                 req,
                 context,
                 ingress_at,
-                |r: NewPayloadWithWitnessV5Request, ctx, ing| async move {
-                    r.handle_with_ingress(ctx, ing).await
+                move |r: NewPayloadWithWitnessV5Request, ctx, ing| async move {
+                    r.handle_with_ingress(ctx, ing, receiving).await
                 },
             ))
             .await
@@ -3848,13 +3853,19 @@ async fn map_engine_requests_with_ingress(
             ))
             .await
         }
-        "engine_newPayloadV5" => Box::pin(call_handler_with_ingress(
-            req,
-            context,
-            ingress_at,
-            |r: NewPayloadV5Request, ctx, ing| async move { r.handle_with_ingress(ctx, ing).await },
-        ))
-        .await,
+        "engine_newPayloadV5" => {
+            let receiving =
+                crate::engine::payload::begin_receiving_claimed_block(&req.params, &context);
+            Box::pin(call_handler_with_ingress(
+                req,
+                context,
+                ingress_at,
+                move |r: NewPayloadV5Request, ctx, ing| async move {
+                    r.handle_with_ingress(ctx, ing, receiving).await
+                },
+            ))
+            .await
+        }
         "engine_newPayloadV4" => Box::pin(call_handler_with_ingress(
             req,
             context,
@@ -6853,7 +6864,9 @@ mod tests {
                 let store = handler_store.clone();
                 let block = block.clone();
                 async move {
-                    match crate::engine::payload::stash_accepted_block(&gate, &store, block).await {
+                    match crate::engine::payload::stash_accepted_block(&gate, &store, block, None)
+                        .await
+                    {
                         Ok(()) => StatusCode::OK,
                         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
                     }

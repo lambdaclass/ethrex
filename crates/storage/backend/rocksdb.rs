@@ -29,6 +29,19 @@ use crate::store::tx_locations_merge;
 /// otherwise be silently undercounted.
 const ROCKSDB_NUM_LEVELS: usize = 7;
 
+/// Static property names for per-level SST file counts. These are string-only
+/// properties in RocksDB (`property_int_value_cf` returns `None`/0), so we query
+/// them via `property_value_cf` and parse as `u64`.
+const ROCKSDB_NUM_FILES_AT_LEVEL_PROPS: [&str; ROCKSDB_NUM_LEVELS] = [
+    "rocksdb.num-files-at-level0",
+    "rocksdb.num-files-at-level1",
+    "rocksdb.num-files-at-level2",
+    "rocksdb.num-files-at-level3",
+    "rocksdb.num-files-at-level4",
+    "rocksdb.num-files-at-level5",
+    "rocksdb.num-files-at-level6",
+];
+
 /// Committed range deletes a column family may accumulate before it is flushed.
 ///
 /// RocksDB keeps a memtable's range tombstones in their original form and fragments
@@ -1192,6 +1205,15 @@ mod db_handle {
             name: &str,
         ) -> Result<Option<u64>, rocksdb::Error> {
             self.db().property_int_value_cf(cf, name)
+        }
+
+        #[inline]
+        pub(super) fn property_value_cf(
+            &self,
+            cf: &impl AsColumnFamilyRef,
+            name: &str,
+        ) -> Result<Option<String>, rocksdb::Error> {
+            self.db().property_value_cf(cf, name)
         }
 
         #[inline]
@@ -2538,8 +2560,16 @@ impl StorageBackend for RocksDBBackend {
                     .flatten()
                     .unwrap_or(0)
             };
-            let num_files = (0..ROCKSDB_NUM_LEVELS)
-                .map(|lvl| cf_int(&format!("rocksdb.num-files-at-level{lvl}")))
+            let num_files = ROCKSDB_NUM_FILES_AT_LEVEL_PROPS
+                .iter()
+                .map(|prop| {
+                    self.db
+                        .property_value_cf(cf.as_cf(), prop)
+                        .ok()
+                        .flatten()
+                        .and_then(|val| val.parse::<u64>().ok())
+                        .unwrap_or(0)
+                })
                 .sum();
             cfs.push(CfStats {
                 name: name.to_string(),
@@ -7103,5 +7133,57 @@ pub(crate) mod tests {
             (offset, size)
         };
         decode_uncompressed_block(&sst[meta_offset..meta_offset + meta_size])
+    }
+
+    #[test]
+    fn db_stats_reports_real_sst_file_counts_across_flushed_cfs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = RocksDBBackend::open(dir.path(), 16 * 1024 * 1024).expect("open rocksdb");
+
+        // Write and flush keys into two distinct CFs (multiple flushes to create >1 SST).
+        for &(table, prefix) in &[(HEADERS, b"hdr"), (STORAGE_FLATKEYVALUE, b"sto")] {
+            let cf = backend.db.cf_handle_fast(table).expect("cf handle");
+            for batch in 0..2u8 {
+                let mut wb = backend.begin_write().expect("begin_write");
+                for i in 0..8u8 {
+                    let mut k = [0u8; 32];
+                    k[..3].copy_from_slice(prefix);
+                    k[30] = batch;
+                    k[31] = i;
+                    wb.put_batch(table, vec![(k.to_vec(), vec![batch; 64])])
+                        .expect("put_batch");
+                }
+                wb.commit().expect("commit");
+                backend.db.flush_cf(cf.as_cf()).expect("flush_cf");
+            }
+        }
+
+        let stats = backend.db_stats().expect("db_stats");
+        for table in [HEADERS, STORAGE_FLATKEYVALUE] {
+            let cf_stat = stats
+                .cfs
+                .iter()
+                .find(|c| c.name == table)
+                .expect("cf present in stats");
+            let cf = backend.db.cf_handle_fast(table).expect("cf handle");
+            let expected: u64 = (0..ROCKSDB_NUM_LEVELS)
+                .map(|lvl| {
+                    backend
+                        .db
+                        .property_value_cf(cf.as_cf(), &format!("rocksdb.num-files-at-level{lvl}"))
+                        .expect("property_value_cf")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0)
+                })
+                .sum();
+            assert!(
+                expected >= 1,
+                "expected at least 1 flushed SST in {table}, got {expected}"
+            );
+            assert_eq!(
+                cf_stat.num_files, expected,
+                "db_stats().num_files for {table} must match per-level string property sum"
+            );
+        }
     }
 }

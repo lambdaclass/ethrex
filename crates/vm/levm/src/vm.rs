@@ -16,7 +16,7 @@ use crate::{
         default_hook::DefaultHook,
         hook::{Hook, VmHooks},
     },
-    memory::{CallData, Memory},
+    memory::{CallData, Memory, ReturnData},
     opcode_tracer::{LevmOpcodeTracer, OpcodeTracerCheckpoint},
     opcodes::OpCodeFn,
     precompiles::{
@@ -42,6 +42,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     mem,
+    mem::size_of,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -99,17 +100,16 @@ pub(crate) enum SubstateJournalEntry {
     AccessedSlot(Address, H256),
     SlotOriginal(Address, H256),
     CreatedAccount(Address),
-    TransientStorage {
-        key: (Address, U256),
-        prev: Option<U256>,
-    },
 }
+
+const _: () = assert!(size_of::<SubstateJournalEntry>() <= 64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SubstateCheckpoint {
     journal_len: usize,
     logs_len: usize,
     refunded_gas: u64,
+    transient_journal_len: usize,
 }
 
 #[derive(Debug, Default)]
@@ -138,6 +138,9 @@ pub struct Substate {
     pub refunded_gas: u64,
     /// Transient storage (EIP-1153), cleared at end of transaction.
     pub(crate) transient_storage: TransientStorage,
+    /// Separate undo journal for transient storage mutations, split out of `SubstateJournalEntry`
+    /// so that the main journal entries fit in <= 64 bytes (down from ~96B with inline transient).
+    pub(crate) transient_journal: Vec<((Address, U256), Option<U256>)>,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
     /// Reusable scratch buffer for large custom-`Crypto` `KECCAK256` (>128B) and precompile
@@ -178,6 +181,7 @@ impl Substate {
             created_accounts: FxHashSet::default(),
             refunded_gas: 0,
             transient_storage: TransientStorage::default(),
+            transient_journal: Vec::new(),
             logs: Vec::new(),
             keccak_scratch: std::sync::Mutex::new(Vec::new()),
         }
@@ -213,6 +217,7 @@ impl Substate {
             journal_len: self.journal.len(),
             logs_len: self.logs.len(),
             refunded_gas: self.refunded_gas,
+            transient_journal_len: self.transient_journal.len(),
         });
     }
 
@@ -223,6 +228,7 @@ impl Substate {
     pub fn commit_backup(&mut self) {
         if self.checkpoints.pop().is_some() && self.checkpoints.is_empty() {
             self.journal.clear();
+            self.transient_journal.clear();
         }
     }
 
@@ -233,6 +239,18 @@ impl Substate {
         if let Some(cp) = self.checkpoints.pop() {
             self.refunded_gas = cp.refunded_gas;
             self.logs.truncate(cp.logs_len);
+            while self.transient_journal.len() > cp.transient_journal_len {
+                if let Some((key, prev)) = self.transient_journal.pop() {
+                    match prev {
+                        Some(val) => {
+                            self.transient_storage.insert(key, val);
+                        }
+                        None => {
+                            self.transient_storage.remove(&key);
+                        }
+                    }
+                }
+            }
             while self.journal.len() > cp.journal_len {
                 if let Some(entry) = self.journal.pop() {
                     match entry {
@@ -255,14 +273,6 @@ impl Substate {
                         SubstateJournalEntry::CreatedAccount(addr) => {
                             self.created_accounts.remove(&addr);
                         }
-                        SubstateJournalEntry::TransientStorage { key, prev } => match prev {
-                            Some(val) => {
-                                self.transient_storage.insert(key, val);
-                            }
-                            None => {
-                                self.transient_storage.remove(&key);
-                            }
-                        },
                     }
                 }
             }
@@ -438,10 +448,7 @@ impl Substate {
     pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
         let prev = self.transient_storage.insert((*to, *key), value);
         if !self.checkpoints.is_empty() {
-            self.journal.push(SubstateJournalEntry::TransientStorage {
-                key: (*to, *key),
-                prev,
-            });
+            self.transient_journal.push(((*to, *key), prev));
         }
     }
 
@@ -451,10 +458,7 @@ impl Substate {
             self.transient_storage.clear();
         } else {
             for (key, val) in self.transient_storage.drain() {
-                self.journal.push(SubstateJournalEntry::TransientStorage {
-                    key,
-                    prev: Some(val),
-                });
+                self.transient_journal.push((key, Some(val)));
             }
         }
     }
@@ -1880,7 +1884,9 @@ impl<'a> VM<'a> {
             root_frame_pc: usize,
             root_frame_gas_remaining: i64,
             root_frame_code_address: Address,
-            root_frame_bytecode: Option<Code>,
+            /// `Some(None)` = originally empty canonical default code; `Some(Some(code))` =
+            /// saved non-empty code; `None` = already restored (idempotent if `Drop` retries).
+            root_frame_bytecode: Option<Option<Code>>,
             root_frame_stack: Option<Vec<U256>>,
             root_frame_memory: Option<Vec<u8>>,
             root_frame_sub_return_data: Vec<u8>,
@@ -1931,8 +1937,8 @@ impl<'a> VM<'a> {
                 self.vm.current_call_frame.pc = self.root_frame_pc;
                 self.vm.current_call_frame.gas_remaining = self.root_frame_gas_remaining;
                 self.vm.current_call_frame.code_address = self.root_frame_code_address;
-                if let Some(code) = self.root_frame_bytecode.take() {
-                    self.vm.current_call_frame.bytecode = code;
+                if let Some(saved_code) = self.root_frame_bytecode.take() {
+                    self.vm.current_call_frame.bytecode = saved_code.unwrap_or_default();
                 }
                 self.vm.current_call_frame.stack.clear();
                 if let Some(saved_stack) = self.root_frame_stack.take() {
@@ -1965,20 +1971,26 @@ impl<'a> VM<'a> {
                 self.vm
                     .opcode_tracer
                     .rollback(self.saved_opcode_tracer_checkpoint.clone());
-                // Only replace `sub_return_data` if it changed during execution (avoiding
-                // dropping an untouched pre-existing `Bytes` buffer during unwind), and run
-                // after all state/DB/gas/tracer restoration has completed.
                 if (
-                    self.vm.current_call_frame.sub_return_data.as_ptr().addr(),
+                    self.vm
+                        .current_call_frame
+                        .sub_return_data
+                        .as_slice()
+                        .as_ptr()
+                        .addr(),
                     self.vm.current_call_frame.sub_return_data.len(),
                 ) != (
                     self.root_frame_sub_return_data_ptr,
                     self.root_frame_sub_return_data_len,
-                ) || self.vm.current_call_frame.sub_return_data.as_ref()
+                ) || self.vm.current_call_frame.sub_return_data.as_slice()
                     != self.root_frame_sub_return_data.as_slice()
                 {
-                    self.vm.current_call_frame.sub_return_data =
-                        Bytes::from(mem::take(&mut self.root_frame_sub_return_data));
+                    let saved = mem::take(&mut self.root_frame_sub_return_data);
+                    self.vm.current_call_frame.sub_return_data = if saved.len() <= 64 {
+                        ReturnData::from_slice(&saved)
+                    } else {
+                        ReturnData::from_bytes(Bytes::from(saved))
+                    };
                 }
                 rollback_res
             }
@@ -2019,7 +2031,16 @@ impl<'a> VM<'a> {
         let root_frame_pc = self.current_call_frame.pc;
         let root_frame_gas_remaining = self.current_call_frame.gas_remaining;
         let root_frame_code_address = self.current_call_frame.code_address;
-        let root_frame_bytecode = self.current_call_frame.bytecode.clone();
+        let root_frame_bytecode = Some(
+            if self.current_call_frame.bytecode.is_empty()
+                && self.current_call_frame.bytecode.hash
+                    == *ethrex_common::constants::EMPTY_KECCAK_HASH
+            {
+                None
+            } else {
+                Some(self.current_call_frame.bytecode.clone())
+            },
+        );
         let root_frame_stack = if self.current_call_frame.stack.is_empty() {
             None
         } else {
@@ -2029,16 +2050,17 @@ impl<'a> VM<'a> {
                 .get(self.current_call_frame.stack.offset..)
                 .map(<[U256]>::to_vec)
         };
-        // Copy non-empty return data into a plain `Vec<u8>` (empty `Vec::new()` in the common
-        // case) and record its `(ptr, len)` identity so dropping `exec_guard` on commit never
-        // invokes a custom `Bytes` destructor and rollback skips overwriting an unchanged buffer.
-        let root_frame_sub_return_data_ptr =
-            self.current_call_frame.sub_return_data.as_ptr().addr();
+        let root_frame_sub_return_data_ptr = self
+            .current_call_frame
+            .sub_return_data
+            .as_slice()
+            .as_ptr()
+            .addr();
         let root_frame_sub_return_data_len = self.current_call_frame.sub_return_data.len();
         let root_frame_sub_return_data = if self.current_call_frame.sub_return_data.is_empty() {
             Vec::new()
         } else {
-            self.current_call_frame.sub_return_data.to_vec()
+            self.current_call_frame.sub_return_data.as_slice().to_vec()
         };
         let saved_root_journal_checkpoint = self.current_call_frame.journal_checkpoint.clone();
         let saved_prep_region_backup_marker = self.prep_region_backup_marker.clone();
@@ -2070,7 +2092,7 @@ impl<'a> VM<'a> {
             root_frame_pc,
             root_frame_gas_remaining,
             root_frame_code_address,
-            root_frame_bytecode: Some(root_frame_bytecode),
+            root_frame_bytecode,
             root_frame_stack,
             root_frame_memory,
             root_frame_sub_return_data,
@@ -2108,7 +2130,7 @@ impl<'a> VM<'a> {
                     result: TxResult::Success,
                     gas_used,
                     gas_spent: gas_used,
-                    output: Bytes::new(),
+                    output: ReturnData::default(),
                 };
                 return exec_guard.vm.finalize_execution(context_result);
             }
@@ -3522,7 +3544,7 @@ impl<'a> VM<'a> {
                 result: TxResult::Revert(ExceptionalHalt::OutOfGas.into()),
                 gas_used: self.current_call_frame.gas_limit,
                 gas_spent: self.current_call_frame.gas_limit,
-                output: Bytes::new(),
+                output: ReturnData::default(),
             });
         }
 
@@ -3537,7 +3559,7 @@ impl<'a> VM<'a> {
                 result: TxResult::Revert(ExceptionalHalt::OutOfGas.into()),
                 gas_used: self.current_call_frame.gas_limit,
                 gas_spent: self.current_call_frame.gas_limit,
-                output: Bytes::new(),
+                output: ReturnData::default(),
             });
         }
 
@@ -4745,7 +4767,7 @@ impl<'a> VM<'a> {
         let mem_size_for_trace = self.current_call_frame.memory.len() as u64;
         let storage_kv = self.read_storage_for_trace(opcode);
         let return_data = if self.opcode_tracer.cfg.enable_return_data {
-            self.current_call_frame.sub_return_data.clone()
+            self.current_call_frame.sub_return_data.clone().into_bytes()
         } else {
             Bytes::new()
         };
@@ -4862,6 +4884,12 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
+        if precompile_address == precompiles::IDENTITY.address
+            && let CallData::Owned(bytes) = calldata
+        {
+            let output = precompiles::identity_with_output(bytes.len(), gas_remaining, || bytes);
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
         let is_execute = self.env.config.fork >= Fork::LStar
             && precompile_address == precompiles::EXECUTE.address;
 
@@ -4928,6 +4956,13 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
+        if precompile_address == precompiles::IDENTITY.address
+            && let CallData::Owned(bytes) = calldata
+        {
+            let output =
+                precompiles::identity_with_output(bytes.len(), gas_remaining, || bytes.clone());
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
         let is_execute = self.env.config.fork >= Fork::LStar
             && precompile_address == precompiles::EXECUTE.address;
 
@@ -5401,7 +5436,7 @@ impl<'a> VM<'a> {
         // `opcode_tracer.output` still sees intact call-tracer and state-journal rollback state.
         // gas matches geth's `executionResult.Gas` which is post-refund (`receipt.GasUsed`).
         if self.opcode_tracer.active {
-            self.opcode_tracer.output = ctx_result.output.clone();
+            self.opcode_tracer.output = ctx_result.output.clone().into_bytes();
             self.opcode_tracer.gas_used = ctx_result.gas_spent;
             self.opcode_tracer.error = match ctx_result.result {
                 TxResult::Revert(ref err) => Some(err.to_string()),
@@ -5434,7 +5469,7 @@ impl<'a> VM<'a> {
             gas_spent: ctx_result.gas_spent,
             gas_refunded: self.substate.refunded_gas,
             state_gas_used: net_state_gas_used,
-            output: std::mem::take(&mut ctx_result.output),
+            output: std::mem::take(&mut ctx_result.output).into_bytes(),
             logs,
             payer_address: None,
             frame_results: None,
@@ -5610,30 +5645,44 @@ impl Substate {
         if self.checkpoints.capacity() > 64 {
             self.checkpoints.shrink_to(16);
         }
-        self.selfdestruct_set.clear();
+        if !self.selfdestruct_set.is_empty() {
+            self.selfdestruct_set.clear();
+        }
         if self.selfdestruct_set.capacity() > 64 {
             self.selfdestruct_set.shrink_to(0);
         }
-        self.accessed_addresses.clear();
+        if !self.accessed_addresses.is_empty() {
+            self.accessed_addresses.clear();
+        }
         if self.accessed_addresses.capacity() > 256 {
             self.accessed_addresses.shrink_to(64);
         }
-        self.accessed_storage_slots.clear();
-        if self.accessed_storage_slots.capacity() > 512 {
+        if !self.accessed_storage_slots.is_empty() {
+            self.accessed_storage_slots.clear();
+        }
+        if self.accessed_storage_slots.capacity() > 256 {
             self.accessed_storage_slots.shrink_to(64);
         }
         self.initial_access_list_addresses.clear();
         if self.initial_access_list_addresses.capacity() > 64 {
             self.initial_access_list_addresses.shrink_to(0);
         }
-        self.created_accounts.clear();
+        if !self.created_accounts.is_empty() {
+            self.created_accounts.clear();
+        }
         if self.created_accounts.capacity() > 64 {
             self.created_accounts.shrink_to(0);
         }
         self.refunded_gas = 0;
-        self.transient_storage.clear();
+        if !self.transient_storage.is_empty() {
+            self.transient_storage.clear();
+        }
         if self.transient_storage.capacity() > 64 {
             self.transient_storage.shrink_to(0);
+        }
+        self.transient_journal.clear();
+        if self.transient_journal.capacity() > 64 {
+            self.transient_journal.shrink_to(0);
         }
         self.logs.clear();
         if self.logs.capacity() > 64 {
@@ -5907,6 +5956,259 @@ mod substate_pool_tests {
                 Some((v.warm, v.original))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn identity_owned_calldata_is_zero_copy_and_preserves_oog() -> Result<(), VMError> {
+        use crate::db::gen_db::GeneralizedDatabase;
+        use crate::errors::{DatabaseError, PrecompileError};
+        use crate::memory::CallData;
+        use ethrex_common::types::{ChainConfig, CodeMetadata, Transaction};
+        use std::sync::Arc;
+
+        struct EmptyDb;
+        impl crate::db::Database for EmptyDb {
+            fn get_account_state(
+                &self,
+                _address: Address,
+            ) -> Result<ethrex_common::types::AccountState, DatabaseError> {
+                Ok(Default::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(
+                &self,
+                _code_hash: H256,
+            ) -> Result<ethrex_common::types::Code, DatabaseError> {
+                Ok(Default::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        let mut db = GeneralizedDatabase::new(Arc::new(EmptyDb));
+        let env = Environment {
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction::default());
+        let mut vm = VM::new(
+            env,
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )?;
+
+        let payload = Bytes::from(vec![0x42u8; 128]);
+        let expected_ptr = payload.as_ptr();
+        let expected_gas = crate::gas_cost::identity(payload.len())?;
+
+        // Borrowed dispatcher (`execute_precompile`): clones Bytes without copying buffer.
+        let mut gas_rem = 10_000u64;
+        let borrowed_cd = CallData::Owned(payload.clone());
+        let res = vm.execute_precompile(
+            precompiles::IDENTITY.address,
+            &borrowed_cd,
+            10_000,
+            &mut gas_rem,
+        )?;
+        assert!(res.is_success());
+        assert_eq!(res.gas_used, expected_gas);
+        assert_eq!(gas_rem, 10_000 - expected_gas);
+        assert_eq!(res.output.as_slice(), payload.as_ref());
+        assert_eq!(res.output.as_slice().as_ptr(), expected_ptr);
+
+        // Exclusive dispatcher (`execute_precompile_exclusive`): moves Bytes directly.
+        let mut gas_rem = 10_000u64;
+        let owned_cd = CallData::Owned(payload.clone());
+        let res = vm.execute_precompile_exclusive(
+            precompiles::IDENTITY.address,
+            owned_cd,
+            10_000,
+            &mut gas_rem,
+        )?;
+        assert!(res.is_success());
+        assert_eq!(res.gas_used, expected_gas);
+        assert_eq!(gas_rem, 10_000 - expected_gas);
+        assert_eq!(res.output.as_slice(), payload.as_ref());
+        assert_eq!(res.output.as_slice().as_ptr(), expected_ptr);
+
+        // OOG preserves gas_remaining and returns NotEnoughGas revert with empty output.
+        let insufficient = expected_gas - 1;
+        let mut gas_rem = insufficient;
+        let res = vm.execute_precompile(
+            precompiles::IDENTITY.address,
+            &borrowed_cd,
+            insufficient,
+            &mut gas_rem,
+        )?;
+        assert!(matches!(
+            res.result,
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::NotEnoughGas
+            )))
+        ));
+        assert_eq!(res.gas_used, insufficient);
+        assert_eq!(gas_rem, insufficient);
+        assert!(res.output.is_empty());
+
+        let mut gas_rem = insufficient;
+        let res = vm.execute_precompile_exclusive(
+            precompiles::IDENTITY.address,
+            CallData::Owned(payload),
+            insufficient,
+            &mut gas_rem,
+        )?;
+        assert!(matches!(
+            res.result,
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::NotEnoughGas
+            )))
+        ));
+        assert_eq!(res.gas_used, insufficient);
+        assert_eq!(gas_rem, insufficient);
+        assert!(res.output.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn transient_journal_rollback_across_nested_checkpoints() {
+        let addr = Address::from_low_u64_be(0x1234);
+        let key1 = U256::from(1u64);
+        let key2 = U256::from(2u64);
+
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+
+        sub.push_backup();
+        sub.set_transient(&addr, &key1, U256::from(100u64));
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+
+        sub.push_backup();
+        sub.set_transient(&addr, &key1, U256::from(200u64));
+        sub.set_transient(&addr, &key2, U256::from(300u64));
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(200u64));
+        assert_eq!(sub.get_transient(&addr, &key2), U256::from(300u64));
+
+        sub.revert_backup();
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+        assert_eq!(sub.get_transient(&addr, &key2), U256::zero());
+
+        sub.commit_backup();
+        assert!(sub.transient_journal.is_empty());
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+    }
+
+    #[test]
+    fn transient_journal_clear_transient_storage_reverts() {
+        let addr = Address::from_low_u64_be(0xABCD);
+        let key = U256::from(42u64);
+
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        sub.set_transient(&addr, &key, U256::from(999u64));
+
+        sub.push_backup();
+        sub.clear_transient_storage();
+        assert_eq!(sub.get_transient(&addr, &key), U256::zero());
+
+        sub.revert_backup();
+        assert_eq!(sub.get_transient(&addr, &key), U256::from(999u64));
+    }
+
+    #[test]
+    fn clear_for_pool_shrinks_oversized_accessed_storage_slots() {
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        for i in 0..300u64 {
+            sub.accessed_storage_slots.insert(
+                (Address::from_low_u64_be(i), H256::from_low_u64_be(i)),
+                SlotAccess {
+                    warm: true,
+                    original: None,
+                },
+            );
+        }
+        assert!(sub.accessed_storage_slots.capacity() > 256);
+
+        sub.clear_for_pool();
+        assert!(sub.accessed_storage_slots.is_empty());
+        assert!(sub.accessed_storage_slots.capacity() < 300);
+    }
+
+    #[test]
+    fn clear_for_pool_always_clears_subsequent_mutations() {
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        sub.refunded_gas = 42;
+        sub.clear_for_pool();
+        assert_eq!(sub.refunded_gas, 0);
+
+        sub.refunded_gas = 99;
+        sub.clear_for_pool();
+        assert_eq!(sub.refunded_gas, 0);
+    }
+
+    #[test]
+    fn reset_for_reuse_clears_transient_journal() -> Result<(), VMError> {
+        let env = Environment {
+            origin: Address::from_low_u64_be(0x1111),
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+            to: TxKind::Call(Address::from_low_u64_be(0x5555)),
+            ..Default::default()
+        });
+
+        let mut sub = Substate::initialize(&env, &tx)?;
+        sub.transient_journal.push((
+            (Address::from_low_u64_be(1), U256::from(1u64)),
+            Some(U256::from(2u64)),
+        ));
+        sub.refunded_gas = 42;
+        sub.clear_for_pool();
+        assert!(sub.transient_journal.is_empty());
+
+        sub.reset_for_reuse(&env, &tx);
+        assert!(sub.transient_journal.is_empty());
+        assert_eq!(sub.refunded_gas, 0);
         Ok(())
     }
 }

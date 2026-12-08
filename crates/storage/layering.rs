@@ -82,6 +82,7 @@ use ethrex_common::{
     types::BlockNumber,
 };
 use fastbloom::AtomicBloomFilter;
+use hashbrown::HashTable;
 use rustc_hash::FxHashMap;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -105,10 +106,89 @@ use crate::{
 
 const FALSE_POSITIVE_RATE: f64 = 0.02;
 
+/// Immutable per-layer node table indexed by a compact `hashbrown::HashTable<u32>` keyed with
+/// the owning [`FlatIndex`]'s unmasked [`SeededState`] hash.
+///
+/// Storing `u32` positions keeps the probe table ~10x smaller than `HashMap<Vec<u8>, Vec<u8>>`
+/// (fitting hot top-layer control bytes and indices in L2), lets lookups hash a key once across
+/// the top layer, [`FlatIndex`], and candidate layers, and moves `entries` out in O(1) on
+/// [`TrieLayerCache::commit`].
+#[derive(Debug, Clone)]
+struct LayerNodes {
+    table: HashTable<u32>,
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl LayerNodes {
+    /// Builds a deduplicated `LayerNodes` (last-write-wins for exact-key duplicates, including
+    /// empty tombstones) and returns the deduplicated raw seeded hashes for [`FlatIndex`]
+    /// indexing. Checked before index publication so an entry-count overflow or unwind never
+    /// leaves orphaned index entries.
+    fn from_key_values(
+        key_values: Vec<(Nibbles, Vec<u8>)>,
+        hasher: &SeededState,
+    ) -> (Self, Vec<u64>) {
+        let len = key_values.len();
+        let mut table: HashTable<u32> = HashTable::with_capacity(len);
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(len);
+        let mut hashes: Vec<u64> = Vec::with_capacity(len);
+        for (path, value) in key_values {
+            let key = path.into_vec();
+            let raw_hash = hasher.hash_one(key.as_slice());
+            if let Some(&existing_idx) = table.find(raw_hash, |&idx| {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .is_some_and(|(k, _)| k.as_slice() == key.as_slice())
+            }) {
+                if let Ok(i) = usize::try_from(existing_idx)
+                    && let Some((_, slot_val)) = entries.get_mut(i)
+                {
+                    *slot_val = value;
+                }
+                continue;
+            }
+            let pos = u32::try_from(entries.len())
+                .expect("TrieLayer node count exceeds u32::MAX entries");
+            entries.push((key, value));
+            hashes.push(raw_hash);
+            table.insert_unique(raw_hash, pos, |&idx| {
+                usize::try_from(idx)
+                    .ok()
+                    .and_then(|i| hashes.get(i).copied())
+                    .unwrap_or(0)
+            });
+        }
+        (Self { table, entries }, hashes)
+    }
+
+    #[inline]
+    fn get_with_hash(&self, raw_hash: u64, key: &[u8]) -> Option<&Vec<u8>> {
+        let entries = &self.entries;
+        let &pos = self.table.find(raw_hash, |&idx| {
+            usize::try_from(idx)
+                .ok()
+                .and_then(|i| entries.get(i))
+                .is_some_and(|(k, _)| k.as_slice() == key)
+        })?;
+        let idx = usize::try_from(pos).ok()?;
+        entries.get(idx).map(|(_, v)| v)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries.iter().map(|(k, _)| k.as_slice())
+    }
+
+    fn into_vec(self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.entries
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TrieLayer {
-    /// Seeded: these are the paths a block's state writes touch, which contracts choose.
-    nodes: SeededHashMap<Vec<u8>, Vec<u8>>,
+    /// Seeded via the owning [`FlatIndex`]'s [`SeededState`]: these are the paths a block's
+    /// state writes touch, which contracts choose.
+    nodes: LayerNodes,
     parent: H256,
     id: usize,
     /// Number of the block whose post-state this layer represents. Used by the
@@ -139,6 +219,10 @@ struct ResolvedChain {
     /// start of the chain and the layers with ids below any bound form a suffix of it.
     /// Layers inserted before their parent break this.
     monotonic: bool,
+    /// Hashed account addresses whose storage trie was wiped in any layer of `layers`.
+    /// Empty (zero heap allocation) in steady state on post-Cancun chains; even when non-empty,
+    /// unrelated accounts still take the O(1) indexed fast path.
+    wiped_accounts: SeededHashSet<H256>,
     /// Lowest layer id in `layers`.
     min_id: usize,
     /// For a monotonic chain, entry `id - min_id` is the position in `layers` of the layer
@@ -153,6 +237,12 @@ const NOT_IN_CHAIN: u32 = u32::MAX;
 impl ResolvedChain {
     fn new(layers: Vec<Arc<TrieLayer>>, cyclic: bool) -> Self {
         let monotonic = layers.windows(2).all(|pair| pair[0].id > pair[1].id);
+        let mut wiped_accounts = SeededHashSet::default();
+        for layer in &layers {
+            if !layer.wiped_storages.is_empty() {
+                wiped_accounts.extend(layer.wiped_storages.iter().copied());
+            }
+        }
         let min_id = layers
             .iter()
             .map(|layer| layer.id)
@@ -181,6 +271,7 @@ impl ResolvedChain {
             layers: layers.into(),
             cyclic,
             monotonic,
+            wiped_accounts,
             min_id,
             positions,
         }
@@ -194,6 +285,7 @@ impl ResolvedChain {
     }
 
     /// The layer of this (monotonic) chain with id `id`, if any.
+    #[inline]
     fn layer_with_id(&self, id: usize) -> Option<&TrieLayer> {
         let offset = id.checked_sub(self.min_id)?;
         if self.positions.is_empty() {
@@ -214,6 +306,7 @@ impl ResolvedChain {
     }
 
     /// The layers of this (monotonic) chain with ids below `bound`: a suffix of the chain.
+    #[inline]
     fn layers_below(&self, bound: usize) -> &[Arc<TrieLayer>] {
         if self.min_id >= bound {
             return &[];
@@ -223,9 +316,9 @@ impl ResolvedChain {
     }
 
     /// The lookup without the index: the first layer along the chain that holds `key`.
-    fn walk(&self, key: &[u8]) -> Option<&Vec<u8>> {
+    fn walk(&self, raw_hash: u64, key: &[u8]) -> Option<&Vec<u8>> {
         for layer in self.layers.iter() {
-            if let Some(value) = layer.nodes.get(key) {
+            if let Some(value) = layer.nodes.get_with_hash(raw_hash, key) {
                 return Some(value);
             }
         }
@@ -272,34 +365,75 @@ impl Hasher for NoHashHasher {
 type BuildNoHash = BuildHasherDefault<NoHashHasher>;
 
 /// Ids of the layers that hold a key with a given index hash, ascending and without repeats.
-/// Most keys are written by a single layer of the window, so a single id is kept inline.
+/// Up to 6 `u32` layer ids fit inline in the same 32 bytes as `One(usize) / Many(Vec<usize>)`,
+/// eliminating heap allocations and pointer chases for keys touched by 1..=6 layers in the window
+/// while preserving amortized O(1) appends on spilled hot paths.
 #[derive(Debug)]
 enum Versions {
-    One(usize),
+    Inline { len: u8, ids: [u32; 6] },
     Many(Vec<usize>),
 }
 
+const _: () = assert!(std::mem::size_of::<Versions>() == 32);
+
 impl Versions {
-    fn as_slice(&self) -> &[usize] {
-        match self {
-            Versions::One(id) => std::slice::from_ref(id),
-            Versions::Many(ids) => ids,
+    #[inline]
+    fn one(id: usize) -> Self {
+        if let Ok(id32) = u32::try_from(id) {
+            Self::Inline {
+                len: 1,
+                ids: [id32, 0, 0, 0, 0, 0],
+            }
+        } else {
+            Self::Many(vec![id])
         }
     }
 
     fn insert(&mut self, id: usize) {
         match self {
-            Versions::One(existing) => {
-                let existing = *existing;
-                if existing != id {
-                    *self = Versions::Many(vec![existing.min(id), existing.max(id)]);
+            Versions::Inline { len, ids } => {
+                let n = usize::from(*len).min(ids.len());
+                if let Ok(id32) = u32::try_from(id) {
+                    let used = &ids[..n];
+                    let pos = if used.last().is_none_or(|&last| last < id32) {
+                        n
+                    } else {
+                        match used.binary_search(&id32) {
+                            Ok(_) => return,
+                            Err(pos) => pos,
+                        }
+                    };
+                    if n < ids.len() {
+                        ids.copy_within(pos..n, pos + 1);
+                        ids[pos] = id32;
+                        *len = u8::try_from(n + 1).unwrap_or(6);
+                        return;
+                    }
+                    // Spill 6 inline ids + 1 new id to heap.
+                    let mut next = Vec::with_capacity(n + 1);
+                    for &existing in &ids[..pos] {
+                        next.push(existing as usize);
+                    }
+                    next.push(id);
+                    for &existing in &ids[pos..n] {
+                        next.push(existing as usize);
+                    }
+                    *self = Versions::Many(next);
+                } else {
+                    // `id > u32::MAX`: every inline `u32` is strictly smaller than `id`.
+                    let mut next = Vec::with_capacity(n + 1);
+                    for &existing in &ids[..n] {
+                        next.push(existing as usize);
+                    }
+                    next.push(id);
+                    *self = Versions::Many(next);
                 }
             }
-            // Layers are indexed in id order, so this is nearly always a push.
+            // Layers are indexed in id order, so this is nearly always an O(1) amortized push.
             Versions::Many(ids) => match ids.last() {
-                Some(last) if *last >= id => {
-                    if let Err(position) = ids.binary_search(&id) {
-                        ids.insert(position, id);
+                Some(&last) if last >= id => {
+                    if let Err(pos) = ids.binary_search(&id) {
+                        ids.insert(pos, id);
                     }
                 }
                 _ => ids.push(id),
@@ -310,20 +444,56 @@ impl Versions {
     /// Removes `id`, returning whether no id is left.
     fn remove(&mut self, id: usize) -> bool {
         match self {
-            Versions::One(existing) => *existing == id,
-            Versions::Many(ids) => {
-                if let Ok(position) = ids.binary_search(&id) {
-                    ids.remove(position);
+            Versions::Inline { len, ids } => {
+                let n = usize::from(*len).min(ids.len());
+                let Ok(id32) = u32::try_from(id) else {
+                    return n == 0;
+                };
+                if let Ok(pos) = ids[..n].binary_search(&id32) {
+                    ids.copy_within(pos + 1..n, pos);
+                    ids[n - 1] = 0;
+                    *len = u8::try_from(n - 1).unwrap_or(0);
                 }
-                match ids.as_slice() {
-                    [] => true,
-                    [single] => {
-                        *self = Versions::One(*single);
-                        false
+                *len == 0
+            }
+            Versions::Many(ids) => {
+                if let Ok(pos) = ids.binary_search(&id) {
+                    ids.remove(pos);
+                }
+                if ids.is_empty() {
+                    return true;
+                }
+                if ids.len() <= 6
+                    && ids
+                        .last()
+                        .is_some_and(|&max_id| u32::try_from(max_id).is_ok())
+                {
+                    let mut inline = [0u32; 6];
+                    for (dst, &src) in inline.iter_mut().zip(ids.iter()) {
+                        if let Ok(v32) = u32::try_from(src) {
+                            *dst = v32;
+                        }
                     }
-                    _ => false,
+                    *self = Versions::Inline {
+                        len: u8::try_from(ids.len()).unwrap_or(6),
+                        ids: inline,
+                    };
+                }
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn push_all_into(&self, out: &mut Vec<usize>) {
+        match self {
+            Versions::Inline { len, ids } => {
+                let n = usize::from(*len).min(ids.len());
+                for &id in &ids[..n] {
+                    out.push(id as usize);
                 }
             }
+            Versions::Many(ids) => out.extend_from_slice(ids),
         }
     }
 }
@@ -392,37 +562,52 @@ impl FlatIndex {
         }
     }
 
-    fn hash(&self, key: &[u8]) -> u64 {
-        let hash = self.hasher.hash_one(key);
+    #[inline]
+    fn raw_hash(&self, key: &[u8]) -> u64 {
+        self.hasher.hash_one(key)
+    }
+
+    #[inline(always)]
+    fn mask_hash(&self, raw_hash: u64) -> u64 {
         #[cfg(test)]
-        let hash = hash & self.hash_mask;
-        hash
+        let raw_hash = raw_hash & self.hash_mask;
+        raw_hash
+    }
+
+    #[inline]
+    fn hash(&self, key: &[u8]) -> u64 {
+        self.mask_hash(self.raw_hash(key))
     }
 
     /// The shard of `hash`, picked from bits the shard maps do not use: they place an entry by
     /// the low bits of its hash and tag it with the top seven.
+    #[inline]
     fn shard_index(hash: u64) -> usize {
         (hash >> 32) as usize % INDEX_SHARDS
     }
 
+    #[inline]
     fn shard(&self, hash: u64) -> &RwLock<HashMap<u64, Versions, BuildNoHash>> {
         &self.shards[Self::shard_index(hash)].0
     }
 
     fn next_layer_id(&self) -> usize {
-        self.last_id.fetch_add(1, Ordering::Relaxed) + 1
+        // Reserve `usize::MAX` so `retired_below = highest_retired + 1` always stays exclusive.
+        let prev = self.last_id.fetch_add(1, Ordering::Relaxed);
+        assert!(prev < usize::MAX - 1, "FlatIndex layer id exhausted");
+        prev + 1
     }
 
     /// The current watermark: layers with lower ids may be missing from the index.
+    #[inline]
     fn retired_below(&self) -> usize {
         self.retired_below.load(Ordering::Acquire)
     }
 
-    /// Hashes `keys` and groups the hashes by shard: shard `s` gets
-    /// `hashes[bounds[s]..bounds[s + 1]]`. Runs inline on the caller (persist worker) so
+    /// Groups precomputed index hashes by shard: shard `s` gets
+    /// `grouped[bounds[s]..bounds[s + 1]]`. Runs inline on the caller (persist worker) so
     /// trie-layer publication never depends on the global Rayon pool.
-    fn hashes_by_shard(&self, keys: &[&[u8]]) -> (Vec<u64>, Vec<usize>) {
-        let hashes: Vec<u64> = keys.iter().map(|key| self.hash(key)).collect();
+    fn group_hashes_by_shard(hashes: Vec<u64>) -> (Vec<u64>, Vec<usize>) {
         let mut bounds = vec![0usize; INDEX_SHARDS + 1];
         for hash in &hashes {
             bounds[Self::shard_index(*hash) + 1] += 1;
@@ -445,15 +630,15 @@ impl FlatIndex {
     /// blocks on the global Rayon pool. When `shrink_excess` is true (retirement), shards whose
     /// capacity greatly exceeds their live entry count are compacted so post-sync memory is
     /// reclaimed.
-    fn update_shards(
+    fn update_shards_hashed(
         &self,
-        keys: &[&[u8]],
+        hashes: Vec<u64>,
         shrink_excess: bool,
         apply: impl Fn(&mut HashMap<u64, Versions, BuildNoHash>, u64),
     ) {
-        let (hashes, bounds) = self.hashes_by_shard(keys);
+        let (grouped, bounds) = Self::group_hashes_by_shard(hashes);
         for shard in 0..INDEX_SHARDS {
-            let shard_hashes = &hashes[bounds[shard]..bounds[shard + 1]];
+            let shard_hashes = &grouped[bounds[shard]..bounds[shard + 1]];
             if shard_hashes.is_empty() {
                 continue;
             }
@@ -472,12 +657,14 @@ impl FlatIndex {
         }
     }
 
-    /// Indexes the keys of the layer `id`. Must run before the layer can be seen.
-    fn insert_layer(&self, id: usize, keys: &[&[u8]]) {
-        self.update_shards(keys, false, |map, hash| {
+    /// Indexes the deduplicated keys of layer `id` from their precomputed raw seeded hashes.
+    /// Must run before the layer can be seen.
+    fn insert_layer_raw_hashes(&self, id: usize, raw_hashes: Vec<u64>) {
+        let index_hashes: Vec<u64> = raw_hashes.into_iter().map(|h| self.mask_hash(h)).collect();
+        self.update_shards_hashed(index_hashes, false, |map, hash| {
             map.entry(hash)
                 .and_modify(|versions| versions.insert(id))
-                .or_insert(Versions::One(id));
+                .or_insert_with(|| Versions::one(id));
         });
     }
 
@@ -502,8 +689,8 @@ impl FlatIndex {
 
     /// Drops the entries of `layer`, which must already be below the watermark.
     fn remove_layer(&self, layer: &TrieLayer) {
-        let keys: Vec<&[u8]> = layer.nodes.keys().map(Vec::as_slice).collect();
-        self.update_shards(&keys, true, |map, hash| {
+        let hashes: Vec<u64> = layer.nodes.keys().map(|key| self.hash(key)).collect();
+        self.update_shards_hashed(hashes, true, |map, hash| {
             if let Entry::Occupied(mut versions) = map.entry(hash)
                 && versions.get_mut().remove(layer.id)
             {
@@ -525,11 +712,14 @@ impl FlatIndex {
     #[cfg(test)]
     fn entries(&self) -> std::collections::BTreeSet<(u64, usize)> {
         let mut entries = std::collections::BTreeSet::new();
+        let mut ids = Vec::new();
         for shard in self.shards.iter() {
             let map = shard.0.read().unwrap_or_else(PoisonError::into_inner);
             for (hash, versions) in map.iter() {
-                for id in versions.as_slice() {
-                    entries.insert((*hash, *id));
+                ids.clear();
+                versions.push_all_into(&mut ids);
+                for &id in &ids {
+                    entries.insert((*hash, id));
                 }
             }
         }
@@ -544,7 +734,7 @@ struct LayerEntry {
     /// entry, and valid only while that map is unchanged. `Clone` leaves it empty and every
     /// in-place change to the map clears it (see [`TrieLayerCache::clear_chains`]), so a chain
     /// always matches the map it is read from and never keeps alive a layer that map dropped.
-    chain: OnceLock<ResolvedChain>,
+    chain: OnceLock<Arc<ResolvedChain>>,
     /// Memoized result of whether this layer's ancestry reaches the installed overlay's pivot
     /// (`Overlay::serves_root()`). Cleared in [`TrieLayerCache::clear_chains`], `set_overlay`,
     /// and `clear_overlay` so `overlay_serves` is O(1) after the first read per layer.
@@ -567,6 +757,162 @@ impl fmt::Debug for LayerEntry {
     }
 }
 
+/// Shared single-hash lookup below the already-probed top layer `top_id` of `chain`.
+#[inline]
+fn find_below_top<'a>(
+    index: &FlatIndex,
+    chain: &'a ResolvedChain,
+    top_id: usize,
+    raw_hash: u64,
+    key: &[u8],
+) -> Option<&'a Vec<u8>> {
+    if chain.layers.len() <= 1 && !chain.cyclic {
+        return None;
+    }
+    let index_hash = index.mask_hash(raw_hash);
+    let shard = index
+        .shard(index_hash)
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let versions = shard.get(&index_hash);
+    // Read after the shard: if `commit` removed an entry of a layer this chain still
+    // holds before the shard was read, it raised the watermark above that layer before
+    // removing the entry, so this value already counts the layer as retired.
+    let retired_below = index.retired_below();
+    // Every layer at or above the watermark has all its entries, so with no entry for the
+    // hash and no layer below the watermark, no layer of the chain holds the key.
+    if versions.is_none() && chain.min_id >= retired_below {
+        return None;
+    }
+    if !chain.indexed() {
+        drop(shard);
+        return chain.walk(raw_hash, key);
+    }
+    // Candidates newest first, starting strictly below `top_id` (which was already
+    // probed), skipping any layers newer than the requested historical root.
+    if let Some(versions) = versions {
+        match versions {
+            Versions::Inline { len, ids } => {
+                let len = usize::from(*len).min(ids.len());
+                let inline_ids = *ids;
+                // Copy the 20-byte inline array out and release the shard lock before
+                // probing candidate layer tables.
+                drop(shard);
+                for &id32 in inline_ids[..len].iter().rev() {
+                    let id = id32 as usize;
+                    if id >= top_id {
+                        continue;
+                    }
+                    if id < retired_below {
+                        break;
+                    }
+                    if let Some(layer) = chain.layer_with_id(id)
+                        && let Some(value) = layer.nodes.get_with_hash(raw_hash, key)
+                    {
+                        return Some(value);
+                    }
+                }
+            }
+            Versions::Many(ids) => {
+                let slice: &[usize] = ids;
+                let cut = if slice.last().is_some_and(|&last| last < top_id) {
+                    slice.len()
+                } else {
+                    slice.partition_point(|&id| id < top_id)
+                };
+                for &id in slice[..cut].iter().rev() {
+                    if id < retired_below {
+                        break;
+                    }
+                    if let Some(layer) = chain.layer_with_id(id)
+                        && let Some(value) = layer.nodes.get_with_hash(raw_hash, key)
+                    {
+                        return Some(value);
+                    }
+                }
+                drop(shard);
+            }
+        }
+    } else {
+        drop(shard);
+    }
+    // No layer at or above the watermark holds the key. The ones below it, which the
+    // index may no longer name, are the oldest of the chain: probe them in chain order.
+    chain
+        .layers_below(retired_below)
+        .iter()
+        .find_map(|layer| layer.nodes.get_with_hash(raw_hash, key))
+}
+
+/// Block-pinned lookup handle for one `(TrieLayerCache snapshot, state_root)` pair.
+///
+/// Resolves `layers.get(&state_root)`, the ancestor [`ResolvedChain`], and the deep-reorg
+/// overlay gate once per block (in `TrieReadContext`, `PinnedState`, and [`TrieWrapper`]),
+/// eliminating repeated root-map lookups, `OnceLock` checks, and redundant hashing during
+/// merkleization and execution.
+#[derive(Clone)]
+pub struct PinnedTrieRoot {
+    index: Arc<FlatIndex>,
+    chain: Option<Arc<ResolvedChain>>,
+    overlay: Option<Arc<Overlay>>,
+}
+
+impl PinnedTrieRoot {
+    /// Whether this pinned root is served by an active deep-reorg overlay.
+    #[inline]
+    pub fn overlay_serves(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Looks up `key` in the pinned overlay, if this root is served by one.
+    #[inline]
+    pub fn lookup_overlay(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
+        let overlay = self.overlay.as_ref()?;
+        let cf = OverlayCf::classify_by_key_length(key.len());
+        overlay.lookup(cf, key)
+    }
+
+    #[inline]
+    fn find(&self, key: &[u8]) -> Option<&Vec<u8>> {
+        let chain = self.chain.as_ref()?;
+        let top_layer = chain.layers.first()?;
+        let raw_hash = self.index.raw_hash(key);
+        if let Some(value) = top_layer.nodes.get_with_hash(raw_hash, key) {
+            return Some(value);
+        }
+        find_below_top(&self.index, chain, top_layer.id, raw_hash, key)
+    }
+
+    /// Zero-copy lookup against the pinned chain.
+    #[inline]
+    pub fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.find(key).map(|value| f(value))
+    }
+
+    /// Storage-slot lookup against the pinned chain respecting per-layer storage-wipe barriers.
+    #[inline]
+    pub fn get_storage_slot_with<R>(
+        &self,
+        account_hash: H256,
+        leaf_key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        let chain = self.chain.as_ref()?;
+        if chain.wiped_accounts.is_empty() || !chain.wiped_accounts.contains(&account_hash) {
+            return self.get_with(leaf_key, f);
+        }
+        let raw_hash = self.index.raw_hash(leaf_key);
+        for layer in chain.layers.iter() {
+            if let Some(value) = layer.nodes.get_with_hash(raw_hash, leaf_key) {
+                return Some(f(value));
+            }
+            if layer.wiped_storages.binary_search(&account_hash).is_ok() {
+                return Some(f(&[]));
+            }
+        }
+        None
+    }
+}
 /// In-memory cache of trie diff-layers, one per block (or batch in full sync), forming a
 /// newest->oldest chain via `parent` down to the on-disk state.
 ///
@@ -696,6 +1042,7 @@ impl TrieLayerCache {
     ///   should return `v` without consulting disk.
     ///
     /// CF is determined by the key's length, matching `BackendTrieDB::table_for_key`.
+    #[cfg(test)]
     pub fn lookup_overlay(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
         let overlay = self.overlay.as_ref()?;
         let cf = OverlayCf::classify_by_key_length(key.len());
@@ -795,6 +1142,7 @@ impl TrieLayerCache {
     /// The parent chain is resolved once per root and cache value (see [`LayerEntry::chain`]),
     /// and the [`FlatIndex`] names the layers of the chain that may hold the key, so a lookup
     /// usually probes one layer instead of every layer down to the one that holds it.
+    #[cfg(test)]
     pub fn get(&self, state_root: H256, key: &[u8]) -> Option<Vec<u8>> {
         self.get_with(state_root, key, |v| v.to_vec())
     }
@@ -811,6 +1159,28 @@ impl TrieLayerCache {
         self.find(state_root, key).map(|value| f(value))
     }
 
+    /// Pins `state_root` against this immutable cache snapshot so repeated lookups (e.g.
+    /// across a block's execution and merkleization) skip `layers.get(&state_root)`,
+    /// `OnceLock` chain resolution, and `overlay_serves` ancestry checks.
+    pub fn pin_root(&self, state_root: H256) -> PinnedTrieRoot {
+        let chain = self.layers.get(&state_root).map(|entry| {
+            Arc::clone(
+                entry
+                    .chain
+                    .get_or_init(|| Arc::new(self.resolve_chain(state_root))),
+            )
+        });
+        let overlay = self
+            .overlay_serves(state_root)
+            .then(|| self.overlay.as_ref().map(Arc::clone))
+            .flatten();
+        PinnedTrieRoot {
+            index: Arc::clone(&self.index),
+            chain,
+            overlay,
+        }
+    }
+
     /// The value of `key` in the newest layer of the chain from `state_root` that holds it.
     ///
     /// Returns what walking the chain newest to oldest returns, panicking where that walk
@@ -818,59 +1188,20 @@ impl TrieLayerCache {
     /// index has no entry for its hash and no layer of the chain is below the watermark.
     fn find(&self, state_root: H256, key: &[u8]) -> Option<&Vec<u8>> {
         let entry = self.layers.get(&state_root)?;
+        let raw_hash = self.index.raw_hash(key);
         // The layer at the root holds every node on the paths its block rewrote, which the
         // lookups from that root traverse first, so it answers a large share of them, and every
         // lookup from the root probes it, so its map is likely in cache. Answering those from it
         // skips the index's reads (the shard, its entry, the ids of a key many layers wrote).
         // The walk starts at this layer too, so answering from it first returns what the walk
         // returns.
-        if let Some(value) = entry.layer.nodes.get(key) {
+        if let Some(value) = entry.layer.nodes.get_with_hash(raw_hash, key) {
             return Some(value);
         }
-        let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
-        let hash = self.index.hash(key);
-        let shard = self
-            .index
-            .shard(hash)
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let versions = shard.get(&hash);
-        // Read after the shard: if `commit` removed an entry of a layer this chain still
-        // holds before the shard was read, it raised the watermark above that layer before
-        // removing the entry, so this value already counts the layer as retired.
-        let retired_below = self.index.retired_below();
-        // Every layer at or above the watermark has all its entries, so with no entry for the
-        // hash and no layer below the watermark, no layer of the chain holds the key.
-        if versions.is_none() && chain.min_id >= retired_below {
-            return None;
-        }
-        if !chain.indexed() {
-            drop(shard);
-            return chain.walk(key);
-        }
-        // Candidates newest first, starting strictly below `entry.layer.id` (which was already
-        // probed above), skipping any layers newer than the requested historical root in O(log k).
-        if let Some(versions) = versions {
-            let slice = versions.as_slice();
-            let cut = slice.partition_point(|&id| id < entry.layer.id);
-            for &id in slice[..cut].iter().rev() {
-                if id < retired_below {
-                    break;
-                }
-                if let Some(layer) = chain.layer_with_id(id)
-                    && let Some(value) = layer.nodes.get(key)
-                {
-                    return Some(value);
-                }
-            }
-        }
-        drop(shard);
-        // No layer at or above the watermark holds the key. The ones below it, which the
-        // index may no longer name, are the oldest of the chain: probe them in chain order.
-        chain
-            .layers_below(retired_below)
-            .iter()
-            .find_map(|layer| layer.nodes.get(key))
+        let chain = entry
+            .chain
+            .get_or_init(|| Arc::new(self.resolve_chain(state_root)));
+        find_below_top(&self.index, chain, entry.layer.id, raw_hash, key)
     }
 
     /// Collects the layers a lookup from `state_root` visits: the layer at `state_root`, then
@@ -1003,9 +1334,12 @@ impl TrieLayerCache {
             return self.get_with(state_root, leaf_key, f);
         }
         let entry = self.layers.get(&state_root)?;
-        let chain = entry.chain.get_or_init(|| self.resolve_chain(state_root));
+        let chain = entry
+            .chain
+            .get_or_init(|| Arc::new(self.resolve_chain(state_root)));
+        let raw_hash = self.index.raw_hash(leaf_key);
         for layer in chain.layers.iter() {
-            if let Some(value) = layer.nodes.get(leaf_key) {
+            if let Some(value) = layer.nodes.get_with_hash(raw_hash, leaf_key) {
                 return Some(f(value));
             }
             if layer.wiped_storages.binary_search(&account_hash).is_ok() {
@@ -1063,17 +1397,12 @@ impl TrieLayerCache {
             return;
         }
 
-        // The index has to name the layer before any lookup can reach it. Other threads reach
-        // it once this clone is published, this clone once it is in `layers` below.
+        // Build and deduplicate `LayerNodes` first (computing each key's raw seeded hash once
+        // and validating `u32` positions) before publishing to the shared `FlatIndex`. The index
+        // still names the layer before any lookup can reach it via `self.layers.insert`.
+        let (nodes, raw_hashes) = LayerNodes::from_key_values(key_values, &self.index.hasher);
         let id = self.index.next_layer_id();
-        let keys: Vec<&[u8]> = key_values.iter().map(|(path, _)| path.as_ref()).collect();
-        self.index.insert_layer(id, &keys);
-        drop(keys);
-
-        let nodes: SeededHashMap<Vec<u8>, Vec<u8>> = key_values
-            .into_iter()
-            .map(|(path, value)| (path.into_vec(), value))
-            .collect();
+        self.index.insert_layer_raw_hashes(id, raw_hashes);
 
         wiped_storages.sort_unstable();
         wiped_storages.dedup();
@@ -1129,23 +1458,27 @@ impl TrieLayerCache {
         self.layers.len()
     }
 
-    /// Returns the root of the oldest layer in the layer chain containing `root` — i.e.
-    /// walks parents until reaching a layer whose parent is not itself a layer. Returns
-    /// `root` unchanged if it has no layer.
+    /// Returns `Some(oldest)` for the root of the oldest layer in the layer chain containing
+    /// `root` — i.e. walks parents until reaching a layer whose parent is not itself a layer.
+    /// Returns `Some(root)` unchanged if `root` has no layer, and `None` if the parent walk
+    /// encounters a cycle.
     ///
     /// Used to force single-layer commits while a deep-reorg overlay is installed: the
-    /// The reconciliation in `commit_to_disk` is defined for exactly one layer at
-    /// the pivot tip `T`, and a multi-layer sweep would journal upper layers' pre-images
-    /// against the old-chain disk state instead of the new-chain/bridge state.
-    pub(crate) fn bottom_layer_root(&self, root: H256) -> H256 {
+    /// reconciliation in `commit_to_disk` is defined for exactly one layer at the pivot tip `T`,
+    /// and a multi-layer sweep would journal upper layers' pre-images against the old-chain
+    /// disk state instead of the new-chain/bridge state.
+    pub(crate) fn bottom_layer_root(&self, root: H256) -> Option<H256> {
         let mut current = root;
-        while let Some(entry) = self.layers.get(&current) {
+        for _ in 0..=self.layers.len() {
+            let Some(entry) = self.layers.get(&current) else {
+                return Some(current);
+            };
             if !self.layers.contains_key(&entry.layer.parent) {
-                break;
+                return Some(current);
             }
             current = entry.layer.parent;
         }
-        current
+        None
     }
 
     /// Removes the layer at `state_root` and all its ancestors from the cache, returning
@@ -1215,7 +1548,7 @@ impl TrieLayerCache {
                 block_number: layer.block_number,
                 block_hash: layer.block_hash,
                 parent_state_root: layer.parent,
-                nodes: layer.nodes.into_iter().collect(),
+                nodes: layer.nodes.into_vec(),
                 wiped_storages: layer.wiped_storages,
             })
             .collect();
@@ -1248,19 +1581,14 @@ pub struct CommittedLayer {
 /// Used by the EVM during block execution: reads see the latest uncommitted state without
 /// waiting for a disk flush.
 pub struct TrieWrapper {
-    /// State root of the executing block; used as the starting point for the layer-chain walk.
-    pub state_root: H256,
-    /// Shared reference to the layer cache. Multiple `TrieWrapper` instances (per account/storage
-    /// trie) share the same cache within a single block execution context.
-    pub inner: Arc<TrieLayerCache>,
+    /// Block-pinned ancestor chain and overlay gate for `(TrieLayerCache snapshot, state_root)`.
+    pinned: PinnedTrieRoot,
     /// The underlying on-disk trie, consulted only when both the layer cache and the overlay miss.
     pub db: Box<dyn TrieDB>,
     /// Pre-computed prefix nibbles for storage tries.
     /// For state tries this is None; for storage tries this is
     /// `Nibbles::from_bytes(address.as_bytes()).append_new(17)`.
     prefix_nibbles: Option<Nibbles>,
-    /// Pre-computed `inner.overlay_serves(state_root)` for this fixed snapshot and root.
-    overlay_serves: bool,
     /// Hashed account address when this wrapper serves a storage trie.
     prefix_account: Option<H256>,
 }
@@ -1274,14 +1602,18 @@ impl TrieWrapper {
         db: Box<dyn TrieDB>,
         prefix: Option<H256>,
     ) -> Self {
+        let pinned = inner.pin_root(state_root);
+        Self::new_pinned(pinned, db, prefix)
+    }
+
+    /// Constructs a `TrieWrapper` reusing a [`PinnedTrieRoot`] already resolved for
+    /// `(inner, state_root)`.
+    pub fn new_pinned(pinned: PinnedTrieRoot, db: Box<dyn TrieDB>, prefix: Option<H256>) -> Self {
         let prefix_nibbles = prefix.map(|p| Nibbles::from_bytes(p.as_bytes()).append_new(17));
-        let overlay_serves = inner.overlay_serves(state_root);
         Self {
-            state_root,
-            inner,
+            pinned,
             db,
             prefix_nibbles,
-            overlay_serves,
             prefix_account: prefix,
         }
     }
@@ -1379,7 +1711,7 @@ impl TrieDB for TrieWrapper {
         // and disk flat-KV may hold the generator's value for the chain
         // being reorged away. Force the trie-node read path instead — trie nodes
         // are always journaled, so the overlay reconstructs them completely.
-        if self.overlay_serves {
+        if self.pinned.overlay_serves() {
             return false;
         }
         // NOTE: we apply the prefix here, since the underlying TrieDB should
@@ -1403,14 +1735,12 @@ impl TrieDB for TrieWrapper {
                 && prefixed.len() == 131
             {
                 if let Some(value) =
-                    self.inner
-                        .get_storage_slot_with(self.state_root, account_hash, prefixed, |v| {
-                            v.to_vec()
-                        })
+                    self.pinned
+                        .get_storage_slot_with(account_hash, prefixed, |v| v.to_vec())
                 {
                     return Some(Some(value));
                 }
-            } else if let Some(value) = self.inner.get(self.state_root, prefixed) {
+            } else if let Some(value) = self.pinned.get_with(prefixed, |v| v.to_vec()) {
                 return Some(Some(value));
             }
             // Overlay gate: the overlay reconstructs the pivot's state and the new-chain
@@ -1418,9 +1748,7 @@ impl TrieDB for TrieWrapper {
             // of those layer roots) may see it; an eth_call/getProof at the old cache-edge
             // `D` or an unrelated historical root must fall through to disk, which is
             // unchanged during the overlay window. See [`TrieLayerCache::overlay_serves`].
-            if self.overlay_serves
-                && let Some(overlay_result) = self.inner.lookup_overlay(prefixed)
-            {
+            if let Some(overlay_result) = self.pinned.lookup_overlay(prefixed) {
                 return Some(overlay_result);
             }
             None
@@ -1436,15 +1764,11 @@ impl TrieDB for TrieWrapper {
     }
 
     fn get_decoded(&self, key: &[u8]) -> Result<Option<Node>, TrieError> {
-        let overlay_serves = self.inner.overlay_serves(self.state_root);
         with_prefixed_key(self.prefix_nibbles.as_ref(), key, |prefixed| {
-            if let Some(decoded) = self
-                .inner
-                .get_with(self.state_root, prefixed, decode_node_rlp)
-            {
+            if let Some(decoded) = self.pinned.get_with(prefixed, decode_node_rlp) {
                 return decoded;
             }
-            if overlay_serves && let Some(overlay_result) = self.inner.lookup_overlay(prefixed) {
+            if let Some(overlay_result) = self.pinned.lookup_overlay(prefixed) {
                 return match overlay_result {
                     Some(rlp) => decode_node_rlp(&rlp),
                     None => Ok(None),
@@ -1459,22 +1783,16 @@ impl TrieDB for TrieWrapper {
             (0..keys.len()).map(|_| None).collect();
         let mut miss_indices = Vec::new();
         let mut miss_keys = Vec::new();
-        let overlay_serves = self.inner.overlay_serves(self.state_root);
 
         for (idx, key) in keys.iter().enumerate() {
             let hit = with_prefixed_key(
                 self.prefix_nibbles.as_ref(),
                 key.as_ref(),
                 |prefixed| -> Option<Result<Option<Node>, TrieError>> {
-                    if let Some(decoded) =
-                        self.inner
-                            .get_with(self.state_root, prefixed, decode_node_rlp)
-                    {
+                    if let Some(decoded) = self.pinned.get_with(prefixed, decode_node_rlp) {
                         return Some(decoded);
                     }
-                    if overlay_serves
-                        && let Some(overlay_result) = self.inner.lookup_overlay(prefixed)
-                    {
+                    if let Some(overlay_result) = self.pinned.lookup_overlay(prefixed) {
                         return Some(match overlay_result {
                             Some(rlp) => decode_node_rlp(&rlp),
                             None => Ok(None),
@@ -1536,24 +1854,41 @@ impl TrieDB for TrieWrapper {
             (0..keys.len()).map(|_| None).collect();
         let mut miss_indices = Vec::new();
         let mut miss_keys = Vec::new();
-        let overlay_serves = self.inner.overlay_serves(self.state_root);
 
         for (idx, key) in keys.iter().enumerate() {
-            let key = match &self.prefix_nibbles {
-                Some(prefix) => prefix.concat(key),
-                None => key.clone(),
-            };
-            if let Some(value) = self.inner.get(self.state_root, key.as_ref()) {
-                results[idx] = Some(Ok(Some(value)));
-            } else if overlay_serves
-                && let Some(overlay_result) = self.inner.lookup_overlay(key.as_ref())
-            {
-                // `Some(None)` means absent at the pivot: disk still holds the old
-                // chain's value for this key, so it must not be consulted.
-                results[idx] = Some(Ok(overlay_result));
+            let hit = with_prefixed_key(
+                self.prefix_nibbles.as_ref(),
+                key.as_ref(),
+                |prefixed| -> Option<Option<Vec<u8>>> {
+                    if let Some(account_hash) = self.prefix_account
+                        && prefixed.len() == 131
+                    {
+                        if let Some(value) =
+                            self.pinned
+                                .get_storage_slot_with(account_hash, prefixed, |v| v.to_vec())
+                        {
+                            return Some(Some(value));
+                        }
+                    } else if let Some(value) = self.pinned.get_with(prefixed, |v| v.to_vec()) {
+                        return Some(Some(value));
+                    }
+                    if let Some(overlay_result) = self.pinned.lookup_overlay(prefixed) {
+                        // `Some(None)` means absent at the pivot: disk still holds the old
+                        // chain's value for this key, so it must not be consulted.
+                        return Some(overlay_result);
+                    }
+                    None
+                },
+            );
+            if let Some(value) = hit {
+                results[idx] = Some(Ok(value));
             } else {
+                let prefixed = match &self.prefix_nibbles {
+                    Some(prefix) => prefix.concat(key),
+                    None => key.clone(),
+                };
                 miss_indices.push(idx);
-                miss_keys.push(key);
+                miss_keys.push(prefixed);
             }
         }
 
@@ -2545,8 +2880,9 @@ mod tests {
     /// [`TrieLayerCache::get`] must return what this returns for every root and key.
     fn walk_get(cache: &TrieLayerCache, state_root: H256, key: &[u8]) -> Option<Vec<u8>> {
         let mut current = state_root;
+        let raw_hash = cache.index.raw_hash(key);
         while let Some(entry) = cache.layers.get(&current) {
-            if let Some(value) = entry.layer.nodes.get(key) {
+            if let Some(value) = entry.layer.nodes.get_with_hash(raw_hash, key) {
                 return Some(value.clone());
             }
             current = entry.layer.parent;
@@ -3097,11 +3433,12 @@ mod tests {
     /// many layers as the cache holds and can still go on is looping.
     fn reference_walk(cache: &TrieLayerCache, state_root: H256, key: &[u8]) -> Walk {
         let mut current = state_root;
+        let raw_hash = cache.index.raw_hash(key);
         for _ in 0..cache.layers.len() {
             let Some(entry) = cache.layers.get(&current) else {
                 return Walk::Missing;
             };
-            if let Some(value) = entry.layer.nodes.get(key) {
+            if let Some(value) = entry.layer.nodes.get_with_hash(raw_hash, key) {
                 return Walk::Found(value.clone());
             }
             current = entry.layer.parent;
@@ -3570,8 +3907,9 @@ mod tests {
                     *published.write().unwrap() = Arc::new(next);
 
                     let current = Arc::clone(&published.read().unwrap());
-                    if current.layer_count() > 8 {
-                        let bottom = current.bottom_layer_root(tip);
+                    if current.layer_count() > 8
+                        && let Some(bottom) = current.bottom_layer_root(tip)
+                    {
                         let mut next = (*current).clone();
                         next.commit(bottom);
                         // One commit in ten fails to reach the disk and is dropped.
@@ -3618,15 +3956,9 @@ mod seeded_map_tests {
     /// overlay hold are theirs to pick.
     #[test]
     fn layer_and_overlay_maps_are_seeded() {
-        let layer = TrieLayer {
-            nodes: SeededHashMap::default(),
-            parent: H256::zero(),
-            id: 0,
-            block_number: 0,
-            block_hash: H256::zero(),
-            wiped_storages: Vec::new(),
-        };
-        assert_seeded(layer.nodes.hasher());
+        let cache = TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        // `TrieLayer::nodes` is indexed using `FlatIndex::hasher`.
+        assert_seeded(&cache.index.hasher);
 
         let overlay = Overlay::default();
         assert_seeded(overlay.account_trie.hasher());
@@ -3790,5 +4122,286 @@ mod seeded_map_tests {
             res.iter().all(|r| matches!(r, Err(TrieError::DbError(_)))),
             "short backend response must fail with DbError instead of silent Ok(None)"
         );
+    }
+
+    #[test]
+    fn versions_inline_many_u32_boundary_and_shrink_roundtrip() {
+        let mut v = Versions::one(10);
+        // Duplicate insert is a no-op.
+        v.insert(10);
+        // Out-of-order and ascending inserts up to inline capacity (6).
+        v.insert(30);
+        v.insert(20);
+        v.insert(50);
+        v.insert(40);
+        v.insert(60);
+        assert!(matches!(v, Versions::Inline { len: 6, .. }));
+        let mut collected = Vec::new();
+        v.push_all_into(&mut collected);
+        assert_eq!(collected, vec![10, 20, 30, 40, 50, 60]);
+
+        // 7th id spills to Many.
+        v.insert(70);
+        assert!(matches!(v, Versions::Many(_)));
+        collected.clear();
+        v.push_all_into(&mut collected);
+        assert_eq!(collected, vec![10, 20, 30, 40, 50, 60, 70]);
+
+        // Removing 1 id shrinks back to Inline (6 elements).
+        assert!(!v.remove(30));
+        assert!(matches!(v, Versions::Inline { len: 6, .. }));
+        collected.clear();
+        v.push_all_into(&mut collected);
+        assert_eq!(collected, vec![10, 20, 40, 50, 60, 70]);
+
+        // Inserting an id > u32::MAX spills to Many and stays Many until removed.
+        let high_id = (u32::MAX as usize).saturating_add(7);
+        v.insert(high_id);
+        assert!(matches!(v, Versions::Many(_)));
+        assert!(!v.remove(10));
+        assert!(matches!(v, Versions::Many(_)));
+        // Once the > u32::MAX id is removed, remaining 5 u32 ids shrink back to Inline.
+        assert!(!v.remove(high_id));
+        assert!(matches!(v, Versions::Inline { len: 5, .. }));
+        collected.clear();
+        v.push_all_into(&mut collected);
+        assert_eq!(collected, vec![20, 40, 50, 60, 70]);
+
+        // Removing all remaining ids returns true (empty).
+        assert!(!v.remove(20));
+        assert!(!v.remove(40));
+        assert!(!v.remove(50));
+        assert!(!v.remove(60));
+        assert!(v.remove(70));
+    }
+
+    #[test]
+    fn bottom_layer_root_detects_cycles_and_finds_oldest_ancestor() {
+        let mut cache =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let disk = H256::from_low_u64_be(1);
+        let a = H256::from_low_u64_be(2);
+        let b = H256::from_low_u64_be(3);
+        let c = H256::from_low_u64_be(4);
+        assert_eq!(cache.bottom_layer_root(disk), Some(disk));
+        cache.put_batch(disk, a, 1, a, vec![(Nibbles::from_hex(vec![1]), vec![1])]);
+        cache.put_batch(a, b, 2, b, vec![(Nibbles::from_hex(vec![2]), vec![2])]);
+        cache.put_batch(b, c, 3, c, vec![(Nibbles::from_hex(vec![3]), vec![3])]);
+        assert_eq!(cache.bottom_layer_root(c), Some(a));
+
+        // Now build a 2-layer cycle `x <-> y`.
+        let mut cyclic =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let x = H256::from_low_u64_be(10);
+        let y = H256::from_low_u64_be(11);
+        cyclic.put_batch(y, x, 1, x, vec![(Nibbles::from_hex(vec![1]), vec![1])]);
+        cyclic.put_batch(x, y, 2, y, vec![(Nibbles::from_hex(vec![2]), vec![2])]);
+        assert_eq!(cyclic.bottom_layer_root(x), None);
+        assert_eq!(cyclic.bottom_layer_root(y), None);
+    }
+
+    #[test]
+    fn pinned_root_matches_find_across_chain_tombstones_wipes_duplicates_and_retirement() {
+        struct DiskFallback(HashMap<Vec<u8>, Vec<u8>>);
+        impl TrieDB for DiskFallback {
+            fn get(&self, key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(self.0.get(key.as_ref()).cloned())
+            }
+            fn multi_get(&self, keys: &[Nibbles]) -> Vec<Result<Option<Vec<u8>>, TrieError>> {
+                keys.iter().map(|k| self.get(k.clone())).collect()
+            }
+            fn put_batch(&self, _key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+
+        let mut cache =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let acct_a = H256::from_low_u64_be(0xAA);
+        let acct_b = H256::from_low_u64_be(0xBB);
+        let slot1 = [0x11u8; 32];
+        let slot2 = [0x22u8; 32];
+        let leaf_a1 = prefixed_storage_leaf_key(&acct_a, &slot1);
+        let leaf_a2 = prefixed_storage_leaf_key(&acct_a, &slot2);
+        let leaf_b1 = prefixed_storage_leaf_key(&acct_b, &slot1);
+        let hot_key = Nibbles::from_hex(vec![1, 2, 3]);
+        let tomb_key = Nibbles::from_hex(vec![4, 5, 6]);
+        let dup_key = Nibbles::from_hex(vec![7, 8, 9]);
+
+        // Build 9 layers so `hot_key` exceeds inline Versions (5) -> Many, while other keys
+        // stay inline; layer 5 wipes acct_a and layer 7 writes a new value for acct_a/slot1.
+        let mut roots = Vec::new();
+        let mut parent = H256::from_low_u64_be(1);
+        for step in 1u64..=9 {
+            let root = H256::from_low_u64_be(step + 1);
+            let mut kvs = vec![(hot_key.clone(), vec![step as u8])];
+            let mut wipes = Vec::new();
+            if step == 1 {
+                kvs.push((Nibbles::from_hex(leaf_a1.to_vec()), vec![0xA1]));
+                kvs.push((Nibbles::from_hex(leaf_a2.to_vec()), vec![0xA2]));
+                kvs.push((Nibbles::from_hex(leaf_b1.to_vec()), vec![0xB1]));
+                kvs.push((tomb_key.clone(), vec![0x77]));
+                // Exact-key duplicates: last write (including empty tombstone) must win
+                // AND never emit duplicate entries on commit.
+                kvs.push((dup_key.clone(), vec![0x01]));
+                kvs.push((dup_key.clone(), vec![0x02]));
+            }
+            if step == 4 {
+                kvs.push((tomb_key.clone(), Vec::new())); // tombstone
+                kvs.push((dup_key.clone(), vec![0x03]));
+                kvs.push((dup_key.clone(), Vec::new())); // duplicate ending in tombstone
+            }
+            if step == 5 {
+                wipes.push(acct_a);
+            }
+            if step == 7 {
+                kvs.push((Nibbles::from_hex(leaf_a1.to_vec()), vec![0xF1]));
+            }
+            cache.put_batch_with_wipes(parent, root, step, root, kvs, wipes);
+            roots.push(root);
+            parent = root;
+        }
+
+        let snap = Arc::new(cache.clone());
+        let tip = *roots.last().unwrap();
+        let pinned_tip = snap.pin_root(tip);
+        let pinned_mid = snap.pin_root(roots[3]); // layer 4, before wipe
+
+        // Verify pinned lookups match TrieLayerCache::get on every key across tip & mid.
+        for key in [
+            hot_key.as_ref(),
+            tomb_key.as_ref(),
+            dup_key.as_ref(),
+            leaf_a1.as_slice(),
+            leaf_a2.as_slice(),
+            leaf_b1.as_slice(),
+            &[9, 9, 9][..],
+        ] {
+            assert_eq!(pinned_tip.get_with(key, |v| v.to_vec()), snap.get(tip, key));
+            assert_eq!(
+                pinned_mid.get_with(key, |v| v.to_vec()),
+                snap.get(roots[3], key)
+            );
+        }
+        assert_eq!(
+            pinned_tip.get_with(tomb_key.as_ref(), |v| v.to_vec()),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            pinned_tip.get_with(dup_key.as_ref(), |v| v.to_vec()),
+            Some(Vec::new())
+        );
+
+        // Verify storage wipe barrier on pinned_tip AND TrieWrapper::multi_get:
+        // acct_a/slot1 was rewritten after wipe -> 0xF1;
+        // acct_a/slot2 was NOT rewritten after wipe -> Some([]) barrier (never leaks layer 1 or disk!);
+        // acct_b/slot1 was NOT wiped -> 0xB1.
+        let mut disk = HashMap::new();
+        disk.insert(leaf_a2.to_vec(), vec![0xDE, 0xAD]);
+        let wrapper_a = TrieWrapper::new_pinned(
+            pinned_tip.clone(),
+            Box::new(DiskFallback(disk)),
+            Some(acct_a),
+        );
+        let slot1_nib = Nibbles::from_bytes(&slot1);
+        let slot2_nib = Nibbles::from_bytes(&slot2);
+        assert_eq!(wrapper_a.get(slot1_nib.clone()).unwrap(), Some(vec![0xF1]));
+        assert_eq!(wrapper_a.get(slot2_nib.clone()).unwrap(), Some(Vec::new()));
+        let multi = wrapper_a.multi_get(&[slot1_nib, slot2_nib]);
+        assert_eq!(multi[0].as_ref().unwrap(), &Some(vec![0xF1]));
+        assert_eq!(multi[1].as_ref().unwrap(), &Some(Vec::new()));
+        assert_eq!(
+            pinned_tip.get_storage_slot_with(acct_b, &leaf_b1, |v| v.to_vec()),
+            Some(vec![0xB1])
+        );
+
+        // Now commit layers 1..=6 on a cloned cache (retiring them from shared FlatIndex)
+        // and verify `pinned_tip` & `pinned_mid` still return the exact same values!
+        let mut writer = (*snap).clone();
+        let committed = writer.commit(roots[5]).expect("commit 1..=6");
+        assert_eq!(committed.len(), 6);
+        // Layer 1's committed nodes must have deduplicated `dup_key` to a single entry (0x02).
+        let dup_entries_l1: Vec<&Vec<u8>> = committed[0]
+            .nodes
+            .iter()
+            .filter(|(k, _)| k.as_slice() == dup_key.as_ref())
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(dup_entries_l1, vec![&vec![0x02]]);
+        // Layer 4's committed nodes must have deduplicated `dup_key` to a single tombstone entry.
+        let dup_entries_l4: Vec<&Vec<u8>> = committed[3]
+            .nodes
+            .iter()
+            .filter(|(k, _)| k.as_slice() == dup_key.as_ref())
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(dup_entries_l4, vec![&Vec::<u8>::new()]);
+
+        // Pinned snapshots taken before commit must remain exact after FlatIndex retirement.
+        assert_eq!(
+            pinned_tip.get_with(hot_key.as_ref(), |v| v.to_vec()),
+            Some(vec![9])
+        );
+        assert_eq!(
+            pinned_mid.get_with(hot_key.as_ref(), |v| v.to_vec()),
+            Some(vec![4])
+        );
+        assert_eq!(
+            pinned_mid.get_with(leaf_a2.as_slice(), |v| v.to_vec()),
+            Some(vec![0xA2])
+        );
+        assert_eq!(
+            pinned_tip.get_storage_slot_with(acct_a, &leaf_a2, |v| v.to_vec()),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            pinned_tip.get_storage_slot_with(acct_b, &leaf_b1, |v| v.to_vec()),
+            Some(vec![0xB1])
+        );
+
+        // Also verify an overlay pivot with `chain == None` serves overlay values and tombstones
+        // through `PinnedTrieRoot` and `TrieWrapper`.
+        let pivot = H256::from_low_u64_be(999);
+        let mut ov_cache =
+            TrieLayerCache::new_with_safe_commit(128, Arc::new(RwLock::new(H256::zero())));
+        let mut ov = Overlay {
+            serves_root: pivot,
+            ..Overlay::default()
+        };
+        ov.bloom.insert(&[1u8]);
+        ov.account_trie.insert(vec![1], Some(vec![0xC1]));
+        ov.bloom.insert(&[2u8]);
+        ov.account_trie.insert(vec![2], None);
+        ov_cache.set_overlay(Arc::new(ov));
+        let ov_arc = Arc::new(ov_cache);
+        let ov_pin = ov_pin_check(&ov_arc, pivot);
+        let mut ov_disk = HashMap::new();
+        ov_disk.insert(vec![2], vec![0x99]); // masked by overlay tombstone
+        ov_disk.insert(vec![3], vec![0x88]); // falls through to disk
+        let ov_wrapper = TrieWrapper::new_pinned(ov_pin, Box::new(DiskFallback(ov_disk)), None);
+        assert_eq!(
+            ov_wrapper.get(Nibbles::from_hex(vec![1])).unwrap(),
+            Some(vec![0xC1])
+        );
+        assert_eq!(ov_wrapper.get(Nibbles::from_hex(vec![2])).unwrap(), None);
+        assert_eq!(
+            ov_wrapper.get(Nibbles::from_hex(vec![3])).unwrap(),
+            Some(vec![0x88])
+        );
+        let ov_multi = ov_wrapper.multi_get(&[
+            Nibbles::from_hex(vec![1]),
+            Nibbles::from_hex(vec![2]),
+            Nibbles::from_hex(vec![3]),
+        ]);
+        assert_eq!(ov_multi[0].as_ref().unwrap(), &Some(vec![0xC1]));
+        assert_eq!(ov_multi[1].as_ref().unwrap(), &None);
+        assert_eq!(ov_multi[2].as_ref().unwrap(), &Some(vec![0x88]));
+    }
+
+    fn ov_pin_check(cache: &Arc<TrieLayerCache>, pivot: H256) -> PinnedTrieRoot {
+        let pin = cache.pin_root(pivot);
+        assert!(pin.chain.is_none());
+        assert!(pin.overlay_serves());
+        pin
     }
 }

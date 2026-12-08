@@ -19,7 +19,7 @@ use crate::{
     error::StoreError,
     journal::{FlatDiff, JournalEntry},
     layering::{
-        Overlay, OverlayCf, TrieLayerCache, TrieWrapper, account_leaf_key,
+        Overlay, OverlayCf, PinnedTrieRoot, TrieLayerCache, TrieWrapper, account_leaf_key,
         prefixed_storage_leaf_key,
     },
     recent_headers::{RECENT_HEADER_SLOTS, RecentHeaders},
@@ -7975,11 +7975,12 @@ impl Store {
         // reorged away (journal entries written during generation lack
         // past-frontier flat-KV pre-images). The per-address trie fallback goes
         // through `TrieWrapper`, which routes reads through the overlay.
-        let overlay_active = trie_cache.overlay_serves(state_root);
+        let pinned_root = trie_cache.pin_root(state_root);
+        let overlay_active = pinned_root.overlay_serves();
         let fkv_cursor: &[u8] = last_written;
         for (i, path) in leaf_paths.iter().enumerate() {
             if flat_bound
-                && let Some(decoded) = trie_cache.get_with(state_root, path.as_slice(), |value| {
+                && let Some(decoded) = pinned_root.get_with(path.as_slice(), |value| {
                     if value.is_empty() {
                         Ok(None)
                     } else {
@@ -8280,7 +8281,8 @@ impl Store {
         // pre-images). The per-slot trie fallback reads through `TrieWrapper`, which
         // routes through the overlay. Mirrors the gate in
         // `get_storage_at_root` and `get_account_states_batch_by_root`.
-        let overlay_active = trie_cache.overlay_serves(state_root);
+        let pinned_root = trie_cache.pin_root(state_root);
+        let overlay_active = pinned_root.overlay_serves();
         let fkv_cursor: &[u8] = last_written;
         for (i, path) in leaf_paths.iter().enumerate() {
             // A storage trie with the empty root holds no slot, whatever the flat tables still
@@ -8296,18 +8298,14 @@ impl Store {
             // retained `EMPTY_TRIE_HASH` layer walk the committed `storage_root`
             // instead of crossing `EMPTY_TRIE_HASH` into older cached layers.
             if flat_bound
-                && let Some(decoded) = trie_cache.get_storage_slot_with(
-                    state_root,
-                    slots[i].0,
-                    path.as_slice(),
-                    |value| {
+                && let Some(decoded) =
+                    pinned_root.get_storage_slot_with(slots[i].0, path.as_slice(), |value| {
                         if value.is_empty() {
                             Ok(None)
                         } else {
                             U256::decode(value).map(Some).map_err(StoreError::RLPDecode)
                         }
-                    },
-                )
+                    })
             {
                 results[i] = decoded?;
                 continue;
@@ -9305,11 +9303,13 @@ impl Store {
                 commit_generation,
                 ..
             } = self.bind_empty_state_snapshot()?;
+            let pinned_root = cache.pin_root(state_root);
             return Ok(TrieReadContext {
                 store: self.clone(),
                 state_root,
                 read_view,
                 cache,
+                pinned_root,
                 last_written,
                 storage_flat_trusted: false,
                 commit_generation,
@@ -9355,11 +9355,13 @@ impl Store {
                     reaches_disk_root && trie_cache.overlay().is_none(),
                 )
             };
+        let pinned_root = trie_cache.pin_root(state_root);
         Ok(TrieReadContext {
             store: self.clone(),
             state_root,
             read_view: disk,
             cache: trie_cache,
+            pinned_root,
             last_written,
             storage_flat_trusted,
             commit_generation,
@@ -9377,9 +9379,19 @@ impl Store {
         cache: Arc<TrieLayerCache>,
         last_written: Vec<u8>,
     ) -> Result<Trie, StoreError> {
-        let trie_db = TrieWrapper::new(
-            state_root,
-            cache,
+        let pinned_root = cache.pin_root(state_root);
+        self.open_state_trie_pinned(state_root, read_view, pinned_root, last_written)
+    }
+
+    fn open_state_trie_pinned(
+        &self,
+        state_root: H256,
+        read_view: Arc<dyn StorageReadView>,
+        pinned_root: PinnedTrieRoot,
+        last_written: Vec<u8>,
+    ) -> Result<Trie, StoreError> {
+        let trie_db = TrieWrapper::new_pinned(
+            pinned_root,
             Box::new(BackendTrieDB::new_for_accounts_with_view(
                 self.backend.clone(),
                 read_view,
@@ -9400,9 +9412,26 @@ impl Store {
         cache: Arc<TrieLayerCache>,
         last_written: Vec<u8>,
     ) -> Result<Trie, StoreError> {
-        let trie_db = TrieWrapper::new(
-            state_root,
-            cache,
+        let pinned_root = cache.pin_root(state_root);
+        self.open_storage_trie_pinned(
+            account_hash,
+            storage_root,
+            read_view,
+            pinned_root,
+            last_written,
+        )
+    }
+
+    fn open_storage_trie_pinned(
+        &self,
+        account_hash: H256,
+        storage_root: H256,
+        read_view: Arc<dyn StorageReadView>,
+        pinned_root: PinnedTrieRoot,
+        last_written: Vec<u8>,
+    ) -> Result<Trie, StoreError> {
+        let trie_db = TrieWrapper::new_pinned(
+            pinned_root,
             Box::new(BackendTrieDB::new_for_storages_with_view(
                 self.backend.clone(),
                 read_view,
@@ -9717,10 +9746,11 @@ impl Store {
                 };
                 (last_written, cache, read_view, commit_generation)
             };
-            let state_trie = self.open_state_trie_shared(
+            let pinned_root = cache.pin_root(state_root);
+            let state_trie = self.open_state_trie_pinned(
                 state_root,
                 read_view.clone(),
-                cache.clone(),
+                pinned_root.clone(),
                 last_written.clone(),
             )?;
             return Ok(PinStateOutcome::Ready(Box::new(PinnedState {
@@ -9728,6 +9758,7 @@ impl Store {
                 state_root,
                 read_view,
                 cache,
+                pinned_root,
                 last_written,
                 flat_bound: false,
                 fkv_complete: false,
@@ -9777,10 +9808,11 @@ impl Store {
                     reaches_disk_root && cache.overlay().is_none(),
                 )
             };
-        let state_trie = self.open_state_trie_shared(
+        let pinned_root = cache.pin_root(state_root);
+        let state_trie = self.open_state_trie_pinned(
             state_root,
             read_view.clone(),
-            cache.clone(),
+            pinned_root.clone(),
             last_written.clone(),
         )?;
         if !trie_holds_root(&state_trie, state_root)? {
@@ -9794,6 +9826,7 @@ impl Store {
             state_root,
             read_view,
             cache,
+            pinned_root,
             last_written,
             flat_bound,
             fkv_complete,
@@ -11364,6 +11397,7 @@ pub struct TrieReadContext {
     state_root: H256,
     read_view: Arc<dyn StorageReadView>,
     cache: Arc<TrieLayerCache>,
+    pinned_root: PinnedTrieRoot,
     last_written: Vec<u8>,
     /// Snapshot-bound wipe-clean trust bit for storage flat-KV leaf shortcuts.
     storage_flat_trusted: bool,
@@ -11399,10 +11433,10 @@ impl TrieReadContext {
 
     /// Open a state trie backed by the shared read resources.
     pub fn open_state_trie(&self) -> Result<Trie, StoreError> {
-        self.store.open_state_trie_shared(
+        self.store.open_state_trie_pinned(
             self.state_root,
             self.read_view.clone(),
-            self.cache.clone(),
+            self.pinned_root.clone(),
             self.last_written.clone(),
         )
     }
@@ -11422,12 +11456,11 @@ impl TrieReadContext {
         } else {
             self.last_written.clone()
         };
-        self.store.open_storage_trie_shared(
+        self.store.open_storage_trie_pinned(
             account_hash,
-            self.state_root,
             storage_root,
             self.read_view.clone(),
-            self.cache.clone(),
+            self.pinned_root.clone(),
             last_written,
         )
     }
@@ -11501,6 +11534,7 @@ struct PinnedState {
     state_root: H256,
     read_view: Arc<dyn StorageReadView>,
     cache: Arc<TrieLayerCache>,
+    pinned_root: PinnedTrieRoot,
     last_written: Vec<u8>,
     /// Whether `(read_view, cache, last_written)` was bound via `bind_flat_reads` and is
     /// therefore proven consistent for direct flat-KV reads (both point and batch).
@@ -11542,6 +11576,7 @@ impl StateView {
             state_root: pinned.state_root,
             read_view: pinned.read_view.clone(),
             cache: pinned.cache.clone(),
+            pinned_root: pinned.pinned_root.clone(),
             last_written: pinned.last_written.clone(),
             storage_flat_trusted: pinned.storage_flat_trusted,
             commit_generation: pinned.commit_generation,
@@ -11566,31 +11601,29 @@ impl StateView {
         if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
             return Ok(account);
         }
-        let account = if pinned.flat_bound
-            && pinned.fkv_complete
-            && !pinned.cache.overlay_serves(pinned.state_root)
-        {
-            let hashed_address = hash_address_fixed(&address);
-            let key = account_leaf_key(&hashed_address);
-            if let Some(decoded) = pinned.cache.get_with(pinned.state_root, &key, |bytes| {
-                if bytes.is_empty() {
-                    Ok(None)
+        let account =
+            if pinned.flat_bound && pinned.fkv_complete && !pinned.pinned_root.overlay_serves() {
+                let hashed_address = hash_address_fixed(&address);
+                let key = account_leaf_key(&hashed_address);
+                if let Some(decoded) = pinned.pinned_root.get_with(&key, |bytes| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        AccountState::decode(bytes)
+                            .map(Some)
+                            .map_err(StoreError::RLPDecode)
+                    }
+                }) {
+                    decoded?
                 } else {
-                    AccountState::decode(bytes)
-                        .map(Some)
-                        .map_err(StoreError::RLPDecode)
-                }
-            }) {
-                decoded?
-            } else {
-                let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
-                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                    .then(std::time::Instant::now);
-                let mut io_elapsed = None;
-                let _ =
-                    pinned
-                        .read_view
-                        .get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
+                    let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
+                    let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                        .then(std::time::Instant::now);
+                    let mut io_elapsed = None;
+                    let _ = pinned.read_view.get_pinned_with(
+                        ACCOUNT_FLATKEYVALUE,
+                        &key,
+                        &mut |bytes| {
                             if let Some(start) = io_start {
                                 io_elapsed = Some(start.elapsed());
                             }
@@ -11599,18 +11632,19 @@ impl StateView {
                                     .map(Some)
                                     .map_err(StoreError::RLPDecode);
                             }
-                        })?;
-                if let Some(start) = io_start {
-                    ethrex_common::utils::backend_read_metrics::record_duration(
-                        io_elapsed.unwrap_or_else(|| start.elapsed()),
-                    );
+                        },
+                    )?;
+                    if let Some(start) = io_start {
+                        ethrex_common::utils::backend_read_metrics::record_duration(
+                            io_elapsed.unwrap_or_else(|| start.elapsed()),
+                        );
+                    }
+                    decoded?
                 }
-                decoded?
-            }
-        } else {
-            self.store
-                .get_account_state_from_trie(&pinned.state_trie, address)?
-        };
+            } else {
+                self.store
+                    .get_account_state_from_trie(&pinned.state_trie, address)?
+            };
         if let Some(reads) = reads {
             reads.remember_account(address, account);
         }
@@ -11655,19 +11689,17 @@ impl StateView {
         }
         let hashed_address = hash_address_fixed(&address);
         let leaf_key = account_leaf_key(&hashed_address);
-        let overlay_active = pinned.cache.overlay_serves(pinned.state_root);
+        let overlay_active = pinned.pinned_root.overlay_serves();
         if !overlay_active
-            && let Some(decoded) = pinned
-                .cache
-                .get_with(pinned.state_root, &leaf_key, |bytes| {
-                    if bytes.is_empty() {
-                        Ok(None)
-                    } else {
-                        AccountState::decode(bytes)
-                            .map(Some)
-                            .map_err(StoreError::RLPDecode)
-                    }
-                })
+            && let Some(decoded) = pinned.pinned_root.get_with(&leaf_key, |bytes| {
+                if bytes.is_empty() {
+                    Ok(None)
+                } else {
+                    AccountState::decode(bytes)
+                        .map(Some)
+                        .map_err(StoreError::RLPDecode)
+                }
+            })
         {
             return decoded;
         }
@@ -11696,10 +11728,10 @@ impl StateView {
         } else {
             Vec::new()
         };
-        let state_trie = self.store.open_state_trie_shared(
+        let state_trie = self.store.open_state_trie_pinned(
             pinned.state_root,
             no_cache_view,
-            Arc::clone(&pinned.cache),
+            pinned.pinned_root.clone(),
             trie_last_written,
         )?;
         self.store.get_account_state_from_trie(&state_trie, address)
@@ -11730,9 +11762,8 @@ impl StateView {
         }
         let no_cache_view: Arc<dyn StorageReadView> =
             Arc::new(NoCacheReadView(Arc::clone(&pinned.read_view)));
-        let trie_db = TrieWrapper::new(
-            pinned.state_root,
-            Arc::clone(&pinned.cache),
+        let trie_db = TrieWrapper::new_pinned(
+            pinned.pinned_root.clone(),
             Box::new(BackendTrieDB::new_for_accounts_with_view(
                 self.store.backend.clone(),
                 no_cache_view,
@@ -11872,9 +11903,8 @@ impl StateView {
         }
         let no_cache_view: Arc<dyn StorageReadView> =
             Arc::new(NoCacheReadView(Arc::clone(&pinned.read_view)));
-        let trie_db = TrieWrapper::new(
-            pinned.state_root,
-            Arc::clone(&pinned.cache),
+        let trie_db = TrieWrapper::new_pinned(
+            pinned.pinned_root.clone(),
             Box::new(BackendTrieDB::new_for_storages_trie_only_with_view(
                 self.store.backend.clone(),
                 no_cache_view,
@@ -12024,10 +12054,10 @@ impl StateView {
     /// snapshot, and nothing it holds is ever written to the database.
     pub fn open_working_state_trie(&self) -> Result<Trie, StoreError> {
         let pinned = &self.pinned;
-        self.store.open_state_trie_shared(
+        self.store.open_state_trie_pinned(
             pinned.state_root,
             pinned.read_view.clone(),
-            pinned.cache.clone(),
+            pinned.pinned_root.clone(),
             pinned.last_written.clone(),
         )
     }
@@ -12046,12 +12076,11 @@ impl StateView {
         } else {
             Vec::new()
         };
-        self.store.open_storage_trie_shared(
+        self.store.open_storage_trie_pinned(
             hashed_address,
-            pinned.state_root,
             storage_root,
             pinned.read_view.clone(),
-            pinned.cache.clone(),
+            pinned.pinned_root.clone(),
             storage_last_written,
         )
     }
@@ -12078,22 +12107,21 @@ impl StateView {
         let value = if pinned.flat_bound
             && pinned.fkv_complete
             && pinned.storage_flat_trusted
-            && !pinned.cache.overlay_serves(pinned.state_root)
+            && !pinned.pinned_root.overlay_serves()
         {
             let hashed_key = hash_key_fixed(&storage_key);
             let key = prefixed_storage_leaf_key(&hashed_address, &hashed_key);
-            if let Some(decoded) = pinned.cache.get_storage_slot_with(
-                pinned.state_root,
-                hashed_address,
-                &key,
-                |bytes| {
-                    if bytes.is_empty() {
-                        Ok(None)
-                    } else {
-                        U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
-                    }
-                },
-            ) {
+            if let Some(decoded) =
+                pinned
+                    .pinned_root
+                    .get_storage_slot_with(hashed_address, &key, |bytes| {
+                        if bytes.is_empty() {
+                            Ok(None)
+                        } else {
+                            U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
+                        }
+                    })
+            {
                 decoded?
             } else {
                 let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
@@ -12125,12 +12153,11 @@ impl StateView {
             } else {
                 Vec::new()
             };
-            let storage_trie = self.store.open_storage_trie_shared(
+            let storage_trie = self.store.open_storage_trie_pinned(
                 hashed_address,
-                pinned.state_root,
                 storage_root,
                 pinned.read_view.clone(),
-                pinned.cache.clone(),
+                pinned.pinned_root.clone(),
                 storage_last_written,
             )?;
             storage_trie
@@ -12706,7 +12733,12 @@ fn commit_to_disk_with_fkv_trust(
     // corrupting a future unwind. The backlog above `T` drains in later passes,
     // after this commit clears the overlay (see `trie_mut.clear_overlay` below).
     let root = if overlay_for_reconciliation.is_some() {
-        trie.bottom_layer_root(root)
+        trie.bottom_layer_root(root).ok_or_else(|| {
+            let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+            StoreError::Custom(format!(
+                "cannot reconcile deep-reorg overlay from {root:#x}: cyclic trie layer chain"
+            ))
+        })?
     } else {
         root
     };
@@ -12731,13 +12763,15 @@ fn commit_to_disk_with_fkv_trust(
 
     // Deep-reorg reconciliation is a single new-chain commit advancing disk to the pivot
     // tip `T`; it must map to exactly one committed layer. A multi-layer commit with an
-    // overlay installed would mean a backlog accumulated between overlay install and
+    // overlay installed would mean a backlog or cycle accumulated between overlay install and
     // flush, corrupting the [T, D] delete_range below.
-    debug_assert!(
-        overlay_for_reconciliation.is_none() || committed_layers.len() == 1,
-        "overlay-backed reconciliation must commit exactly one layer (T), got {}",
-        committed_layers.len()
-    );
+    if overlay_for_reconciliation.is_some() && committed_layers.len() != 1 {
+        let _ = fkv_ctl.send(FKVGeneratorControlMessage::Continue);
+        return Err(StoreError::Custom(format!(
+            "overlay-backed reconciliation must commit exactly one layer (T), got {}",
+            committed_layers.len()
+        )));
+    }
 
     // Precompute wiped account storage prefixes across the layers being committed so
     // deep-reorg overlay reconciliation never restores a pre-wipe slot into `extra_writes`.
