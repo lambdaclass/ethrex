@@ -76,6 +76,7 @@ tokio-tungstenite = "0.29"
 ethrex-rpc = { path = ".", features = ["test-utils"] }
 ethrex-storage = { workspace = true, features = ["testing"] }
 ethrex-blockchain = { workspace = true, features = ["metrics"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lib]
 path = "./lib.rs"

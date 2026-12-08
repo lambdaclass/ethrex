@@ -166,5 +166,5 @@ The default mix (`--mode mix`) follows the call volume of a block builder and re
 
 - [Coordinated omission](https://www.scylladb.com/2021/04/22/on-coordinated-omission/) and why open-loop load generators record latency from the intended send time.
 - [HdrHistogram](https://github.com/HdrHistogram/HdrHistogram_rust), used for the latency percentiles.
-- [Ethereum JSON-RPC specification](https://ethereum.github.io/execution-apis/api-documentation/).
+- [Ethereum JSON-RPC specification](https://ethereum.github.io/execution-apis/).
 - [Prometheus histogram quantiles](https://prometheus.io/docs/practices/histograms/#quantiles), the interpolation used for Engine API percentiles.
