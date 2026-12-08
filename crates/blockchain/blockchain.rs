@@ -2136,6 +2136,21 @@ struct FcuMaintenanceState {
 }
 
 /// The new head a post-FCU mempool housekeeping pass runs for.
+struct ValidatedTxHeadContext {
+    header_no: BlockNumber,
+    header: BlockHeader,
+    chain_id: u64,
+    is_frame_tx: bool,
+    tx_cost: U256,
+}
+
+struct PendingFramePaymasterCheck {
+    paymaster: Address,
+    code_is_canonical: bool,
+    max_cost: U256,
+    is_fee_bump_replacement: bool,
+}
+
 pub(crate) enum FcuMaintenanceWork {
     /// The head block, whose transactions the FCU already removed from the pool.
     Block(Box<Block>),
@@ -7352,6 +7367,19 @@ impl Blockchain {
         self.add_transaction_to_pool_inner(transaction, true).await
     }
 
+    /// Synchronous counterpart of [`Self::add_transaction_to_pool`] for callers already
+    /// running off the async executor (such as bounded P2P admission blocking workers).
+    ///
+    /// Always marks the transaction for P2P broadcast (`broadcast = true`); local-RPC
+    /// submissions that must honor `BlockchainOptions::private_mempool` MUST continue to
+    /// use [`Self::add_local_transaction_to_pool`].
+    pub fn add_transaction_to_pool_sync(
+        &self,
+        transaction: Transaction,
+    ) -> Result<H256, MempoolError> {
+        self.add_transaction_to_pool_inner_sync(transaction, true)
+    }
+
     /// Equivalent of `add_transaction_to_pool` for transactions submitted via
     /// this node's local RPC. When `BlockchainOptions::private_mempool` is
     /// `true`, the transaction is added to the mempool but is NOT queued for
@@ -7365,11 +7393,11 @@ impl Blockchain {
             .await
     }
 
-    async fn add_transaction_to_pool_inner(
+    fn prepare_regular_tx_admission(
         &self,
-        transaction: Transaction,
+        transaction: &Transaction,
         broadcast: bool,
-    ) -> Result<H256, MempoolError> {
+    ) -> Result<Option<(H256, Address)>, MempoolError> {
         // Blob transactions should be submitted via add_blob_transaction along with the corresponding blobs bundle
         if matches!(transaction, Transaction::EIP4844Transaction(_)) {
             return Err(MempoolError::BlobTxNoBlobsBundle);
@@ -7391,20 +7419,21 @@ impl Blockchain {
             if !broadcast {
                 warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
             }
-            return Ok(hash);
+            return Ok(None);
         }
         let sender = transaction.sender(&NativeCrypto)?;
-        // Validate transaction. The returned `sender_admission` carries the
-        // per-sender gate inputs, re-checked atomically inside `add_transaction`,
-        // which also removes whatever occupies the sender's nonce slot (any tx
-        // type) under the same lock, so replacement detection, the gates, the
-        // removal, and the insert are one atomic scope (#6938). For a frame tx
-        // the removal happens only after the locked paymaster re-check, so a
-        // rejected fee-bump leaves the original pending tx intact.
-        let (frame_reservation, sender_admission) =
-            self.validate_transaction(&transaction, sender).await?;
+        Ok(Some((hash, sender)))
+    }
 
-        // Add transaction to storage
+    fn insert_validated_regular_tx(
+        &self,
+        hash: H256,
+        sender: Address,
+        transaction: Transaction,
+        broadcast: bool,
+        frame_reservation: Option<FramePaymasterReservation>,
+        sender_admission: Option<SenderAdmission>,
+    ) -> Result<H256, MempoolError> {
         let mempool_tx = MempoolTransaction::new(transaction, sender);
         if broadcast {
             self.mempool.add_transaction(
@@ -7425,6 +7454,57 @@ impl Blockchain {
         }
 
         Ok(hash)
+    }
+
+    async fn add_transaction_to_pool_inner(
+        &self,
+        transaction: Transaction,
+        broadcast: bool,
+    ) -> Result<H256, MempoolError> {
+        let Some((hash, sender)) = self.prepare_regular_tx_admission(&transaction, broadcast)?
+        else {
+            return Ok(transaction.hash(&NativeCrypto));
+        };
+        // Validate transaction. The returned `sender_admission` carries the
+        // per-sender gate inputs, re-checked atomically inside `add_transaction`,
+        // which also removes whatever occupies the sender's nonce slot (any tx
+        // type) under the same lock, so replacement detection, the gates, the
+        // removal, and the insert are one atomic scope (#6938). For a frame tx
+        // the removal happens only after the locked paymaster re-check, so a
+        // rejected fee-bump leaves the original pending tx intact.
+        let (frame_reservation, sender_admission) =
+            self.validate_transaction(&transaction, sender).await?;
+
+        self.insert_validated_regular_tx(
+            hash,
+            sender,
+            transaction,
+            broadcast,
+            frame_reservation,
+            sender_admission,
+        )
+    }
+
+    fn add_transaction_to_pool_inner_sync(
+        &self,
+        transaction: Transaction,
+        broadcast: bool,
+    ) -> Result<H256, MempoolError> {
+        let Some((hash, sender)) = self.prepare_regular_tx_admission(&transaction, broadcast)?
+        else {
+            return Ok(transaction.hash(&NativeCrypto));
+        };
+        let (frame_reservation, sender_admission) =
+            self.validate_transaction_sync(&transaction, sender)?;
+
+        self.insert_validated_regular_tx(
+            hash,
+            sender,
+            transaction,
+            broadcast,
+            frame_reservation,
+            sender_admission,
+        )
     }
 
     /// Remove a transaction from the mempool
@@ -7945,8 +8025,90 @@ impl Blockchain {
         tx: &Transaction,
         sender: Address,
     ) -> Result<(Option<FramePaymasterReservation>, Option<SenderAdmission>), MempoolError> {
-        let nonce = tx.nonce();
+        let Some(ctx) = self.validate_transaction_stateless(tx, sender)? else {
+            return Ok((None, None));
+        };
+        let maybe_sender_acc_info = self.storage.get_account_info(ctx.header_no, sender).await?;
+        let (pending_paymaster, sender_admission) =
+            self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)?;
+        let frame_reservation = match pending_paymaster {
+            Some(pm) => {
+                let is_canonical = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero() {
+                    pm.code_is_canonical
+                } else {
+                    let paymaster_code = self
+                        .storage
+                        .get_code_by_account_address(ctx.header_no, pm.paymaster)
+                        .await?
+                        .map(|code| code.code_bytes())
+                        .unwrap_or_default();
+                    pm.code_is_canonical || is_canonical_paymaster(&paymaster_code)
+                };
+                let paymaster_balance = self
+                    .storage
+                    .get_account_info(ctx.header_no, pm.paymaster)
+                    .await?
+                    .map(|info| info.balance)
+                    .unwrap_or_else(U256::zero);
+                Some(self.finalize_frame_paymaster_reservation(
+                    pm,
+                    is_canonical,
+                    paymaster_balance,
+                )?)
+            }
+            None => None,
+        };
+        Ok((frame_reservation, sender_admission))
+    }
 
+    /// Synchronous counterpart of [`Self::validate_transaction`] for callers already running
+    /// off the async executor. Shares the exact stateless, account, EIP-3607, replacement,
+    /// cumulative-balance, gap, and frame-simulation logic while reading head state via sync
+    /// store readers.
+    pub fn validate_transaction_sync(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+    ) -> Result<(Option<FramePaymasterReservation>, Option<SenderAdmission>), MempoolError> {
+        let Some(ctx) = self.validate_transaction_stateless(tx, sender)? else {
+            return Ok((None, None));
+        };
+        let maybe_sender_acc_info = self.storage.get_account_info_sync(ctx.header_no, sender)?;
+        let (pending_paymaster, sender_admission) =
+            self.validate_transaction_with_sender(tx, sender, &ctx, maybe_sender_acc_info)?;
+        let frame_reservation = match pending_paymaster {
+            Some(pm) => {
+                let is_canonical = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero() {
+                    pm.code_is_canonical
+                } else {
+                    let paymaster_code = self
+                        .storage
+                        .get_code_by_account_address_sync(ctx.header_no, pm.paymaster)?
+                        .map(|code| code.code_bytes())
+                        .unwrap_or_default();
+                    pm.code_is_canonical || is_canonical_paymaster(&paymaster_code)
+                };
+                let paymaster_balance = self
+                    .storage
+                    .get_account_info_sync(ctx.header_no, pm.paymaster)?
+                    .map(|info| info.balance)
+                    .unwrap_or_else(U256::zero);
+                Some(self.finalize_frame_paymaster_reservation(
+                    pm,
+                    is_canonical,
+                    paymaster_balance,
+                )?)
+            }
+            None => None,
+        };
+        Ok((frame_reservation, sender_admission))
+    }
+
+    fn validate_transaction_stateless(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+    ) -> Result<Option<ValidatedTxHeadContext>, MempoolError> {
         // On an L1 node, reject L2-only transaction types (FeeToken 0x7d,
         // PrivilegedL2 0x7e). They are valid only on L2; admitting them to an L1
         // pool diverges from other L1 clients. The block-import path rejects them
@@ -7957,7 +8119,7 @@ impl Blockchain {
         }
 
         if matches!(tx, &Transaction::PrivilegedL2Transaction(_)) {
-            return Ok((None, None));
+            return Ok(None);
         }
 
         // Frame transactions: skip balance/EOA checks (payer unknown until execution)
@@ -7998,11 +8160,6 @@ impl Blockchain {
         {
             return Err(MempoolError::FrameTxExpired);
         }
-
-        // Paymaster reservation to apply on insert (EIP-8141). Computed below for
-        // frame txs after simulation + availability pass; `None` for every other
-        // tx type and threaded to the locked insert in `add_transaction`.
-        let mut frame_reservation: Option<FramePaymasterReservation> = None;
 
         if let Transaction::FrameTransaction(frame_tx) = tx {
             // EIP-8141 static constraints at admission (mirrors the VM check)
@@ -8179,7 +8336,26 @@ impl Blockchain {
             .cost_without_base_fee()
             .ok_or(MempoolError::InvalidTxGasvalues)?;
 
-        let maybe_sender_acc_info = self.storage.get_account_info(header_no, sender).await?;
+        Ok(Some(ValidatedTxHeadContext {
+            header_no,
+            header,
+            chain_id: config.chain_id,
+            is_frame_tx,
+            tx_cost,
+        }))
+    }
+
+    fn validate_transaction_with_sender(
+        &self,
+        tx: &Transaction,
+        sender: Address,
+        ctx: &ValidatedTxHeadContext,
+        maybe_sender_acc_info: Option<ethrex_common::types::AccountInfo>,
+    ) -> Result<(Option<PendingFramePaymasterCheck>, Option<SenderAdmission>), MempoolError> {
+        let nonce = tx.nonce();
+        let is_frame_tx = ctx.is_frame_tx;
+        let tx_cost = ctx.tx_cost;
+
         // Sender's on-chain nonce, used for three things below: (1) folded into
         // the `SenderAdmission` guard so the per-account queued cap, gapped-nonce,
         // and cumulative-balance gates are re-checked *atomically* under the
@@ -8313,9 +8489,9 @@ impl Blockchain {
 
         if tx
             .chain_id()
-            .is_some_and(|chain_id| chain_id != config.chain_id)
+            .is_some_and(|chain_id| chain_id != ctx.chain_id)
         {
-            return Err(MempoolError::InvalidChainId(config.chain_id));
+            return Err(MempoolError::InvalidChainId(ctx.chain_id));
         }
 
         // When the mempool is heavily occupied, reject incoming transactions
@@ -8340,6 +8516,8 @@ impl Blockchain {
             }
         }
 
+        let mut pending_paymaster: Option<PendingFramePaymasterCheck> = None;
+
         // EIP-8141 §Mempool: run the validation-trace simulation + paymaster
         // availability accounting LAST, after the cheap stateless and nonce/fee
         // checks have passed, so a malformed nonce / fee / size never pays for an
@@ -8357,7 +8535,7 @@ impl Blockchain {
             // rules; the outcome reports whether the prefix established a payer
             // within the verify-gas budget and which sender slots / paymaster it
             // touched.
-            let vm_db = StoreVmDatabase::new(self.storage.clone(), header.clone())
+            let vm_db = StoreVmDatabase::new(self.storage.clone(), ctx.header.clone())
                 .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
             let mut vm = self
                 .new_evm(vm_db)
@@ -8365,7 +8543,7 @@ impl Blockchain {
             // OQ1: no canonical paymaster bytecode is resolvable, so no canonical
             // code hash is passed (the canonical-pay-frame exemption never fires).
             let outcome = vm
-                .simulate_frame_validation_prefix(tx, &header, &prefix, None)
+                .simulate_frame_validation_prefix(tx, &ctx.header, &prefix, None)
                 .map_err(|err| MempoolError::FrameTxValidationFailed(err.to_string()))?;
             if !outcome.passed {
                 return Err(MempoolError::FrameTxValidationFailed(
@@ -8375,88 +8553,12 @@ impl Blockchain {
                 ));
             }
 
-            // Paymaster availability accounting (EIP-8141). The simulation
-            // identified the payer (paymaster) and whether its code matched the
-            // canonical paymaster hash (always false today, OQ1). Reserve an upper
-            // bound on the tx's cost against the paymaster's head balance, summed
-            // with all other pending reservations for that paymaster so
-            // concurrently pending sponsored txs cannot collectively overdraw it.
-            let max_cost = outcome.reservation_ceiling;
             if let Some((paymaster, code_is_canonical)) = outcome.accessed_paymaster {
-                // OQ1: re-derive the canonical flag from the paymaster's head
-                // code so the (currently always-false) determination lives in
-                // one place. The storage read is skipped entirely until the
-                // canonical bytecode hash is pinned upstream (the sentinel),
-                // since `is_canonical_paymaster` can only return false until then.
-                let is_canonical = if FRAME_CANONICAL_PAYMASTER_CODE_HASH == H256::zero() {
-                    code_is_canonical
-                } else {
-                    let paymaster_code = self
-                        .storage
-                        .get_code_by_account_address(header_no, paymaster)
-                        .await?
-                        .map(|code| code.code_bytes())
-                        .unwrap_or_default();
-                    code_is_canonical || is_canonical_paymaster(&paymaster_code)
-                };
-
-                let paymaster_balance = self
-                    .storage
-                    .get_account_info(header_no, paymaster)
-                    .await?
-                    .map(|info| info.balance)
-                    .unwrap_or_else(U256::zero);
-                let reserved = self.mempool.reserved_pending_cost(paymaster)?;
-
-                // Fee-bump exemption: a same-nonce replacement removes the old tx
-                // (releasing its reservation and noncanonical slot) before the new
-                // one is inserted. This UNLOCKED pre-filter still counts the old
-                // tx's reservation, so it would falsely reject the bump on both
-                // availability and the per-paymaster limit. Skip the whole
-                // pre-filter for replacements; the locked re-check in
-                // `add_transaction` runs AFTER the old tx is removed and is the
-                // authoritative guard. The pre-filter only avoids running the EVM
-                // simulation's downstream work for clearly-rejectable fresh txs.
-                let is_fee_bump_replacement = tx_to_replace_hash.is_some();
-                if !is_fee_bump_replacement {
-                    if is_canonical {
-                        // Canonical paymaster: balance minus reservations minus the
-                        // pending withdrawal amount (OQ3: ethrex has no paymaster
-                        // withdrawal queue, so the withdrawal amount is treated as
-                        // 0) must cover the max cost.
-                        let withdrawal_amount = U256::zero();
-                        let available = paymaster_balance
-                            .saturating_sub(reserved)
-                            .saturating_sub(withdrawal_amount);
-                        if available < max_cost {
-                            return Err(MempoolError::FrameTxPaymasterUnderfunded);
-                        }
-                    } else {
-                        // Non-canonical paymaster: balance minus reservations must
-                        // cover the max cost, AND at most
-                        // FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER pending txs
-                        // may be sponsored by this paymaster.
-                        let available = paymaster_balance.saturating_sub(reserved);
-                        if available < max_cost {
-                            return Err(MempoolError::FrameTxPaymasterUnderfunded);
-                        }
-                        if self.mempool.noncanonical_paymaster_pending(paymaster)?
-                            >= ethrex_common::types::FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER
-                        {
-                            return Err(MempoolError::FrameTxNonCanonicalPaymasterLimit);
-                        }
-                    }
-                }
-
-                // Defer the increment to `add_transaction`, which re-checks
-                // availability + the non-canonical limit under the write lock
-                // (this unlocked check is a pre-filter). A tx failing any later
-                // admission check must not leak a reservation.
-                frame_reservation = Some(FramePaymasterReservation {
+                pending_paymaster = Some(PendingFramePaymasterCheck {
                     paymaster,
-                    reserved_cost: max_cost,
-                    is_canonical,
-                    paymaster_balance,
+                    code_is_canonical,
+                    max_cost: outcome.reservation_ceiling,
+                    is_fee_bump_replacement: tx_to_replace_hash.is_some(),
                 });
             }
         }
@@ -8478,7 +8580,66 @@ impl Blockchain {
             }),
         });
 
-        Ok((frame_reservation, sender_admission))
+        Ok((pending_paymaster, sender_admission))
+    }
+
+    fn finalize_frame_paymaster_reservation(
+        &self,
+        pm: PendingFramePaymasterCheck,
+        is_canonical: bool,
+        paymaster_balance: U256,
+    ) -> Result<FramePaymasterReservation, MempoolError> {
+        let reserved = self.mempool.reserved_pending_cost(pm.paymaster)?;
+
+        // Fee-bump exemption: a same-nonce replacement removes the old tx
+        // (releasing its reservation and noncanonical slot) before the new
+        // one is inserted. This UNLOCKED pre-filter still counts the old
+        // tx's reservation, so it would falsely reject the bump on both
+        // availability and the per-paymaster limit. Skip the whole
+        // pre-filter for replacements; the locked re-check in
+        // `add_transaction` runs AFTER the old tx is removed and is the
+        // authoritative guard. The pre-filter only avoids running the EVM
+        // simulation's downstream work for clearly-rejectable fresh txs.
+        if !pm.is_fee_bump_replacement {
+            if is_canonical {
+                // Canonical paymaster: balance minus reservations minus the
+                // pending withdrawal amount (OQ3: ethrex has no paymaster
+                // withdrawal queue, so the withdrawal amount is treated as
+                // 0) must cover the max cost.
+                let withdrawal_amount = U256::zero();
+                let available = paymaster_balance
+                    .saturating_sub(reserved)
+                    .saturating_sub(withdrawal_amount);
+                if available < pm.max_cost {
+                    return Err(MempoolError::FrameTxPaymasterUnderfunded);
+                }
+            } else {
+                // Non-canonical paymaster: balance minus reservations must
+                // cover the max cost, AND at most
+                // FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER pending txs
+                // may be sponsored by this paymaster.
+                let available = paymaster_balance.saturating_sub(reserved);
+                if available < pm.max_cost {
+                    return Err(MempoolError::FrameTxPaymasterUnderfunded);
+                }
+                if self.mempool.noncanonical_paymaster_pending(pm.paymaster)?
+                    >= ethrex_common::types::FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER
+                {
+                    return Err(MempoolError::FrameTxNonCanonicalPaymasterLimit);
+                }
+            }
+        }
+
+        // Defer the increment to `add_transaction`, which re-checks
+        // availability + the non-canonical limit under the write lock
+        // (this unlocked check is a pre-filter). A tx failing any later
+        // admission check must not leak a reservation.
+        Ok(FramePaymasterReservation {
+            paymaster: pm.paymaster,
+            reserved_cost: pm.max_cost,
+            is_canonical,
+            paymaster_balance,
+        })
     }
 
     /// Marks the node's chain as up to date with the current chain

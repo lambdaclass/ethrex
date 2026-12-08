@@ -60,8 +60,18 @@ pub struct P2PContext {
     /// across all inbound and outbound peer connections (`GetAccountRange`, `GetStorageRanges`,
     /// `GetByteCodes`, `GetTrieNodes`, and `Snap2GetBlockAccessLists`).
     pub(crate) snap_serving_limiter: crate::snap::SnapServingLimiter,
+    /// Shared FIFO concurrency limiter and shutdown drainer for expensive ETH/68–71 serving
+    /// jobs (`GetBlockHeaders`, `GetBlockBodies`, `GetReceipts68/69/70`, `GetBlockAccessLists`).
+    pub(crate) eth_serving_limiter: crate::rlpx::serving_limiter::BlockingServingLimiter,
+    /// Dedicated 1-permit FIFO limiter for outbound eth/72 `GetCells` serving so CPU-heavy
+    /// KZG cell expansion cannot consume DB-serving slots.
+    pub(crate) cells_serving_limiter: crate::rlpx::serving_limiter::BlockingServingLimiter,
+    /// Node-wide FIFO concurrency limiter and bounded queue for regular P2P transaction
+    /// admission (`Message::Transactions` and regular branches of `PooledTransactions{,72}`).
+    /// Kept independent of `kzg_verify_limiter()`.
+    pub(crate) tx_admission_limiter: crate::rlpx::tx_admission::TxAdmissionLimiter,
     /// Node-wide shutdown token; each established connection derives a child token so node
-    /// shutdown cancels queued and in-flight snap serving across all connections.
+    /// shutdown cancels queued and in-flight serving and admission across all connections.
     pub(crate) shutdown: CancellationToken,
 }
 
@@ -69,16 +79,19 @@ pub struct P2PContext {
 /// pre-handshake churn and short-lived overlap).
 const MAX_INBOUND_CONNECTIONS: usize = 150;
 
-/// Computes the node-wide concurrent snap serving cap from the host's fast CPU count:
+/// Computes the node-wide concurrent snap/eth serving cap from the host's fast CPU count:
 /// `(fast_cpus / 3).clamp(1, 4)` (`2` on 6-thread hosts, `4` on 16-thread hosts).
 pub(crate) fn snap_serving_permits_for_cpus(fast_cpus: usize) -> usize {
     (fast_cpus / 3).clamp(1, 4)
 }
 
-/// Default node-wide concurrent snap serving cap for this host.
+/// Default node-wide concurrent snap/eth serving cap for this host.
 pub(crate) fn default_snap_serving_permits() -> usize {
     snap_serving_permits_for_cpus(ethrex_common::utils::effective_fast_cpus())
 }
+
+/// Dedicated 1-permit cap for outbound eth/72 `GetCells` serving.
+pub(crate) const CELLS_SERVING_PERMITS: usize = 1;
 
 impl P2PContext {
     #[allow(clippy::too_many_arguments)]
@@ -130,21 +143,41 @@ impl P2PContext {
             snap_serving_limiter: crate::snap::SnapServingLimiter::new(
                 default_snap_serving_permits(),
             ),
+            eth_serving_limiter: crate::rlpx::serving_limiter::BlockingServingLimiter::new(
+                default_snap_serving_permits(),
+            ),
+            cells_serving_limiter: crate::rlpx::serving_limiter::BlockingServingLimiter::new(
+                CELLS_SERVING_PERMITS,
+            ),
+            tx_admission_limiter: crate::rlpx::tx_admission::TxAdmissionLimiter::for_cpus(
+                ethrex_common::utils::effective_fast_cpus(),
+            ),
             shutdown: CancellationToken::new(),
         })
     }
 
-    /// Closes snap serving admission and cancels all connection-scoped snap tokens
-    /// immediately (non-blocking) so active handlers begin unwinding right away.
+    /// Closes snap serving, ETH serving, `GetCells` serving, and regular P2P transaction
+    /// admission, and cancels all connection-scoped tokens immediately (non-blocking) so
+    /// active blocking workers begin unwinding right away.
     pub fn begin_snap_serving_shutdown(&self) {
         self.shutdown.cancel();
         self.snap_serving_limiter.close();
+        self.eth_serving_limiter.close();
+        self.cells_serving_limiter.close();
+        self.tx_admission_limiter.close();
     }
 
-    /// Waits for all admitted blocking snap serving jobs to finish (bounded by `timeout`).
-    /// Returns `true` if all jobs drained before `timeout`.
+    /// Waits for all admitted blocking P2P serving and regular transaction admission jobs
+    /// to finish (bounded by `timeout`). Returns `true` iff all four limiters drained before
+    /// `timeout`.
     pub async fn drain_snap_serving(&self, timeout: Duration) -> bool {
-        self.snap_serving_limiter.drain(timeout).await
+        let (snap_ok, eth_ok, cells_ok, tx_ok) = tokio::join!(
+            self.snap_serving_limiter.drain(timeout),
+            self.eth_serving_limiter.drain(timeout),
+            self.cells_serving_limiter.drain(timeout),
+            self.tx_admission_limiter.drain(timeout),
+        );
+        snap_ok && eth_ok && cells_ok && tx_ok
     }
 
     /// Cancels all connection-scoped snap serving tokens, closes the shared snap serving

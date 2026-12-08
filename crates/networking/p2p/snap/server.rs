@@ -1,12 +1,10 @@
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
 use bytes::Bytes;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::Store;
-use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+use crate::rlpx::serving_limiter::{BlockingRunError, BlockingServingLimiter};
 
 use crate::rlpx::snap::{
     AccountRange, AccountRangeUnit, ByteCodes, GetAccountRange, GetByteCodes, GetStorageRanges,
@@ -37,98 +35,11 @@ pub const MAX_SERVE_LOOKUPS: usize = 1024;
 
 /// Shared FIFO concurrency limiter and graceful-shutdown drainer for snap serving
 /// across all inbound and outbound peer connections.
-#[derive(Clone, Debug)]
-pub struct SnapServingLimiter {
-    permits: Arc<Semaphore>,
-    state: Arc<Mutex<SnapLimiterState>>,
-    drained: Arc<Notify>,
-}
-
-#[derive(Debug, Default)]
-struct SnapLimiterState {
-    closed: bool,
-    active: usize,
-}
-
-struct ActiveSnapJobGuard {
-    state: Arc<Mutex<SnapLimiterState>>,
-    drained: Arc<Notify>,
-}
-
-impl Drop for ActiveSnapJobGuard {
-    fn drop(&mut self) {
-        let became_zero = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.active = state.active.saturating_sub(1);
-            state.active == 0
-        };
-        if became_zero {
-            self.drained.notify_waiters();
-        }
-    }
-}
-
-impl SnapServingLimiter {
-    pub fn new(max_concurrent: usize) -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(max_concurrent)),
-            state: Arc::new(Mutex::new(SnapLimiterState::default())),
-            drained: Arc::new(Notify::new()),
-        }
-    }
-
-    /// Atomically closes admission (serialized against job registration) and closes the
-    /// underlying permit semaphore so queued waiters wake immediately and no new blocking
-    /// snap job can be registered after `close()` returns.
-    pub fn close(&self) {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.closed = true;
-        }
-        self.permits.close();
-    }
-
-    pub fn available_permits(&self) -> usize {
-        self.permits.available_permits()
-    }
-
-    pub fn active_jobs(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).active
-    }
-
-    #[cfg(test)]
-    pub(crate) fn permits(&self) -> &Arc<Semaphore> {
-        &self.permits
-    }
-
-    /// Waits for all admitted blocking snap serving jobs to finish (including unwind on
-    /// panic), bounded by `timeout`. Returns `true` if all jobs drained before `timeout`.
-    pub async fn drain(&self, timeout: Duration) -> bool {
-        let wait_zero = async {
-            loop {
-                let mut notified = std::pin::pin!(self.drained.notified());
-                notified.as_mut().enable();
-                if self.state.lock().unwrap_or_else(|e| e.into_inner()).active == 0 {
-                    return;
-                }
-                notified.await;
-            }
-        };
-        tokio::time::timeout(timeout, wait_zero).await.is_ok()
-    }
-}
+pub type SnapServingLimiter = BlockingServingLimiter;
 
 /// Acquires a permit from the shared snap-serving limiter (FIFO) unless `cancel` fires
 /// first or the limiter is closed, then runs `work` on Tokio's blocking pool with a
 /// cooperative cancellation token.
-///
-/// Admission is serialized with [`SnapServingLimiter::close`] under the limiter mutex so
-/// `close()` + `drain()` can never observe zero before an admitted job is counted.
-/// Ownership of both the `OwnedSemaphorePermit` and the active-job shutdown guard is moved
-/// into the blocking closure so they stay charged until `work` finishes (or unwinds on
-/// panic) and drops any DB iterators/views — even if `cancel` fires and the calling actor
-/// returns immediately — and are released before control returns to the caller for
-/// outbound network writes.
 pub async fn run_snap_blocking<T, F>(
     limiter: &SnapServingLimiter,
     cancel: &CancellationToken,
@@ -138,45 +49,19 @@ where
     T: Send + 'static,
     F: FnOnce(&CancellationToken) -> Result<T, SnapError> + Send + 'static,
 {
-    let permit = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(SnapError::Cancelled),
-        acquired = Arc::clone(&limiter.permits).acquire_owned() => {
-            acquired.map_err(|_| SnapError::Cancelled)?
-        }
-    };
-    {
-        let mut state = limiter.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || cancel.is_cancelled() {
-            return Err(SnapError::Cancelled);
-        }
-        state.active += 1;
-    }
-    let active_guard = ActiveSnapJobGuard {
-        state: Arc::clone(&limiter.state),
-        drained: Arc::clone(&limiter.drained),
-    };
-    let cancel_for_blocking = cancel.clone();
-    let handle = tokio::task::spawn_blocking(move || {
-        let _active_guard = active_guard;
-        let _permit = permit;
-        if cancel_for_blocking.is_cancelled() {
-            return Err(SnapError::Cancelled);
-        }
-        work(&cancel_for_blocking)
-    });
-    // Return promptly if `cancel` fires so connection teardown does not stall behind an
-    // active blocking job; `_permit` and `_active_guard` remain owned inside the blocking
-    // closure until it cooperatively exits and drops its DB iterators/views.
-    let result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(SnapError::Cancelled),
-        res = handle => res.map_err(|e| SnapError::TaskPanic(e.to_string()))??,
-    };
-    if cancel.is_cancelled() {
-        return Err(SnapError::Cancelled);
-    }
-    Ok(result)
+    limiter
+        .run_blocking(cancel, move |cancel| {
+            work(cancel).map_err(|err| match err {
+                SnapError::Cancelled => BlockingRunError::Cancelled,
+                other => BlockingRunError::Work(other),
+            })
+        })
+        .await
+        .map_err(|err| match err {
+            BlockingRunError::Cancelled => SnapError::Cancelled,
+            BlockingRunError::TaskPanic(msg) => SnapError::TaskPanic(msg),
+            BlockingRunError::Work(snap_err) => snap_err,
+        })
 }
 
 // Request Processing
@@ -480,7 +365,7 @@ mod tests {
     use ethrex_storage::EngineType;
     use std::collections::BTreeMap;
     use std::sync::{
-        Barrier,
+        Arc, Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use std::time::Duration;
@@ -538,7 +423,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_queued_waiter_returns_cancelled_without_running_or_leaking_permit() {
         let limiter = SnapServingLimiter::new(1);
-        let held = Arc::clone(&limiter.permits)
+        let held = Arc::clone(limiter.permits())
             .acquire_owned()
             .await
             .expect("acquire");
@@ -700,7 +585,7 @@ mod tests {
     #[tokio::test]
     async fn trie_nodes_rejects_empty_pathset_before_acquiring_permit() {
         let limiter = SnapServingLimiter::new(1);
-        let _held = Arc::clone(&limiter.permits)
+        let _held = Arc::clone(limiter.permits())
             .acquire_owned()
             .await
             .expect("acquire");

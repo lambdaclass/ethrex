@@ -6,11 +6,12 @@ use bytes::BufMut;
 use ethrex_common::types::{BlockBody, BlockHash, BlockHeader, BlockNumber};
 use ethrex_rlp::{
     decode::RLPDecode,
-    encode::RLPEncode,
+    encode::{RLPEncode, list_length},
     error::{RLPDecodeError, RLPEncodeError},
     structs::{Decoder, Encoder},
 };
 use ethrex_storage::{Store, error::StoreError};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, trace};
 
 pub const HASH_FIRST_BYTE_DECODER: u8 = 160;
@@ -187,6 +188,70 @@ impl GetBlockHeaders {
         }
         headers
     }
+
+    /// Synchronous, cooperatively cancellable counterpart of [`Self::fetch_headers`] intended
+    /// to run inside a single bounded `spawn_blocking` job off the Tokio executor.
+    ///
+    /// Returns `None` if `cancel` fires before completion so the caller can suppress any
+    /// partial reply on disconnect/shutdown.
+    pub fn fetch_headers_sync(
+        &self,
+        storage: &Store,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<BlockHeader>> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let start_block = match self.startblock {
+            HashOrNumber::Hash(block_hash) => match storage.get_block_number_sync(block_hash) {
+                Ok(Some(block_number))
+                    if storage
+                        .get_canonical_block_hash_sync(block_number)
+                        .ok()
+                        .flatten()
+                        == Some(block_hash) =>
+                {
+                    HashOrNumber::Number(block_number)
+                }
+                _ => self.startblock,
+            },
+            HashOrNumber::Number(_) => self.startblock,
+        };
+
+        let mut headers = Vec::new();
+        let mut current_block = start_block;
+        let limit = self.limit.min(BLOCK_HEADER_LIMIT);
+
+        for _ in 0..limit {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let block_header_opt = match get_block_header(storage, current_block) {
+                Ok(block_header) => block_header,
+                Err(err) => {
+                    error!(%err, block_ref=%current_block, "Error accessing DB while building header response for peer");
+                    break;
+                }
+            };
+            let Some(block_header) = block_header_opt else {
+                trace!(block_ref=%current_block, "Block header not found");
+                break;
+            };
+            let next_block = match current_block {
+                HashOrNumber::Hash(_) => (self.reverse && self.skip == 0)
+                    .then_some(HashOrNumber::Hash(block_header.parent_hash)),
+                HashOrNumber::Number(number) => self.next_number(number).map(HashOrNumber::Number),
+            };
+
+            headers.push(block_header);
+
+            match next_block {
+                Some(next) => current_block = next,
+                None => break,
+            }
+        }
+        Some(headers)
+    }
 }
 
 fn get_block_header(
@@ -279,6 +344,10 @@ pub struct GetBlockBodies {
 // https://github.com/ethereum/go-ethereum/blob/a1093d98eb3260f2abf340903c2d968b2b891c11/eth/protocols/eth/handler.go#L45
 pub const BLOCK_BODY_LIMIT: usize = 1024;
 
+/// Target soft response size limit (2 MiB, matching go-ethereum `softResponseLimit`)
+/// for `GetBlockBodies` responses served to peers.
+pub const BLOCK_BODIES_SOFT_RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
+
 impl GetBlockBodies {
     pub fn new(id: u64, block_hashes: Vec<BlockHash>) -> Self {
         Self { block_hashes, id }
@@ -305,6 +374,57 @@ impl GetBlockBodies {
             }
         }
         block_bodies
+    }
+
+    /// Synchronous, cooperatively cancellable counterpart of [`Self::fetch_blocks`] intended
+    /// to run inside a single bounded `spawn_blocking` job.
+    ///
+    /// Bounds both total hashes visited (including misses, capped at [`BLOCK_BODY_LIMIT`])
+    /// and encoded response bytes ([`BLOCK_BODIES_SOFT_RESPONSE_LIMIT`], 2 MiB, always
+    /// serving at least one body if present). Returns `None` if `cancel` fires before
+    /// completion.
+    pub fn fetch_blocks_sync(
+        &self,
+        storage: &Store,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<BlockBody>> {
+        let id_len = self.id.length();
+        let mut block_bodies = Vec::new();
+        let mut bodies_payload_bytes = 0usize;
+        for block_hash in self.block_hashes.iter().take(BLOCK_BODY_LIMIT) {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            match storage.get_block_body_by_hash_sync(*block_hash) {
+                Ok(Some(block)) => {
+                    let next_payload_bytes = bodies_payload_bytes.saturating_add(block.length());
+                    // Charge the complete uncompressed `BlockBodies` RLP response
+                    // `RLP([id, RLP([body_0, ...])])` against the soft limit.
+                    let candidate_response_len =
+                        list_length(id_len.saturating_add(list_length(next_payload_bytes)));
+                    if !block_bodies.is_empty()
+                        && candidate_response_len > BLOCK_BODIES_SOFT_RESPONSE_LIMIT
+                    {
+                        break;
+                    }
+                    bodies_payload_bytes = next_payload_bytes;
+                    block_bodies.push(block);
+                    if block_bodies.len() >= BLOCK_BODY_LIMIT {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    continue;
+                }
+                Err(err) => {
+                    error!(
+                        "Error accessing DB while building block bodies response for peer: {err}"
+                    );
+                    return Some(vec![]);
+                }
+            }
+        }
+        Some(block_bodies)
     }
 }
 

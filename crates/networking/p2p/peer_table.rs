@@ -324,6 +324,10 @@ pub struct PeerData {
     /// The connection this entry was registered for. Only that connection's
     /// `remove_peer` removes the entry.
     connection_id: Option<ConnectionId>,
+    /// Strictly monotonic session sequence assigned by [`PeerTableServer`] when this
+    /// connection is registered, used by `TxBroadcaster` to reject stale interleaved
+    /// registrations, marks, and removals across rapid reconnects.
+    broadcaster_session_id: Option<u64>,
     /// This tracks the score of a peer
     score: i64,
     /// Track the amount of concurrent requests this peer is handling
@@ -349,6 +353,7 @@ impl PeerData {
             is_connection_inbound: false,
             connection,
             connection_id: None,
+            broadcaster_session_id: None,
             score: Default::default(),
             requests: Default::default(),
             last_response_time: None,
@@ -427,6 +432,8 @@ impl Drop for RequestPermit {
     }
 }
 
+pub type ConnectedPeer = (H256, PeerConnection, Option<Capability>, Option<u64>);
+
 #[protocol]
 pub trait PeerTableServerProtocol: Send + Sync {
     // Send (cast) methods
@@ -458,8 +465,8 @@ pub trait PeerTableServerProtocol: Send + Sync {
 
     // Request (call) methods
     /// Registers an established connection to `node`, unless the node already has
-    /// one. Returns whether this connection was registered: a node keeps the
-    /// connection that registered first, and a second one must be closed.
+    /// one. Returns `Some(broadcaster_session_id)` (a strictly monotonic per-server
+    /// sequence) when registered, or `None` if a connection is already listed.
     #[allow(clippy::too_many_arguments)]
     fn new_connected_peer(
         &self,
@@ -470,7 +477,7 @@ pub trait PeerTableServerProtocol: Send + Sync {
         negotiated_capabilities: Vec<Capability>,
         negotiated_eth: Option<Capability>,
         is_inbound: bool,
-    ) -> Response<bool>;
+    ) -> Response<Option<u64>>;
     fn peer_count(&self) -> Response<usize>;
     fn peer_count_by_capabilities(&self, capabilities: Vec<Capability>) -> Response<usize>;
     fn target_reached(&self) -> Response<bool>;
@@ -504,8 +511,8 @@ pub trait PeerTableServerProtocol: Send + Sync {
     fn has_eligible_peer(&self, capabilities: Vec<Capability>) -> Response<bool>;
     fn get_score(&self, node_id: H256) -> Response<i64>;
     fn get_connected_nodes(&self) -> Response<Vec<Node>>;
-    /// Every connected peer with the eth version negotiated for its session.
-    fn get_connected_peers(&self) -> Response<Vec<(H256, PeerConnection, Option<Capability>)>>;
+    /// Every connected peer with the eth version negotiated for its session and its connection id.
+    fn get_connected_peers(&self) -> Response<Vec<ConnectedPeer>>;
     fn insert_if_new(&self, node: Node, protocol: DiscoveryProtocol) -> Response<bool>;
     fn validate_contact(&self, node_id: H256, sender_ip: IpAddr) -> Response<ContactValidation>;
     fn get_closest_nodes(&self, node_id: H256) -> Response<Vec<Node>>;
@@ -536,6 +543,8 @@ pub struct PeerTableServer {
     /// allows (k-buckets: 256 × 16 = 4,096 max; this pool: up to 50,000).
     /// K-buckets are still used for all Kademlia protocol operations.
     connection_pool: IndexMap<H256, Node>,
+    /// Strictly monotonic sequence assigned on every accepted `new_connected_peer` call.
+    next_broadcaster_session_id: u64,
 }
 
 // Hand-written because `Box<dyn PeerFilter>` is not `Debug`, and requiring that
@@ -587,6 +596,7 @@ impl PeerTableServer {
             filter,
             sessions: Default::default(),
             connection_pool: IndexMap::with_capacity(MAX_CONNECTION_POOL_SIZE),
+            next_broadcaster_session_id: 0,
         }
     }
 
@@ -624,11 +634,13 @@ impl PeerTableServer {
         &mut self,
         msg: peer_table_server_protocol::NewConnectedPeer,
         _ctx: &Context<Self>,
-    ) -> bool {
+    ) -> Option<u64> {
         let new_peer_id = msg.node.node_id();
         if self.peers.contains_key(&new_peer_id) {
-            return false;
+            return None;
         }
+        self.next_broadcaster_session_id = self.next_broadcaster_session_id.saturating_add(1);
+        let session_id = self.next_broadcaster_session_id;
         let mut new_peer = PeerData::new(
             msg.node,
             None,
@@ -639,8 +651,9 @@ impl PeerTableServer {
         new_peer.negotiated_capabilities = msg.negotiated_capabilities;
         new_peer.is_connection_inbound = msg.is_inbound;
         new_peer.connection_id = Some(msg.connection_id);
+        new_peer.broadcaster_session_id = Some(session_id);
         self.peers.insert(new_peer_id, new_peer);
-        true
+        Some(session_id)
     }
 
     #[send_handler]
@@ -1016,14 +1029,18 @@ impl PeerTableServer {
         &mut self,
         _msg: peer_table_server_protocol::GetConnectedPeers,
         _ctx: &Context<Self>,
-    ) -> Vec<(H256, PeerConnection, Option<Capability>)> {
+    ) -> Vec<ConnectedPeer> {
         self.peers
             .iter()
             .filter_map(|(peer_id, peer_data)| {
-                peer_data
-                    .connection
-                    .clone()
-                    .map(|connection| (*peer_id, connection, peer_data.negotiated_eth.clone()))
+                peer_data.connection.clone().map(|connection| {
+                    (
+                        *peer_id,
+                        connection,
+                        peer_data.negotiated_eth.clone(),
+                        peer_data.broadcaster_session_id,
+                    )
+                })
             })
             .collect()
     }
@@ -1830,11 +1847,11 @@ mod tests {
         };
 
         assert!(
-            register(first, false).await.unwrap(),
+            register(first, false).await.unwrap().is_some(),
             "the first connection registers"
         );
         assert!(
-            !register(second, true).await.unwrap(),
+            register(second, true).await.unwrap().is_none(),
             "the second connection is refused"
         );
 

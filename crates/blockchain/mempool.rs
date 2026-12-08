@@ -820,6 +820,21 @@ impl Default for Mempool {
     }
 }
 
+/// Snapshot of a pooled blob transaction's announcement metadata computed under a single
+/// mempool read lock without cloning the `BlobsBundle` (up to ~786 KiB per tx).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobAnnouncementInfo {
+    /// Whether the stored bundle holds full blobs matching its commitments (required for
+    /// pre-eth/72 announcements; elided eth/72 bundles have `blobs.len() != commitments.len()`).
+    pub is_full_bundle: bool,
+    /// RLP payload byte length of `(wrapper_version?, blobs, commitments, proofs)` in
+    /// `WrappedEIP4844Transaction` encoding.
+    pub sidecar_fields_rlp_len: usize,
+    /// Cell availability mask for eth/72 announcements (`u128::MAX` if full blobs are held,
+    /// otherwise the sampled cells mask).
+    pub available_cell_mask: u128,
+}
+
 impl Mempool {
     pub fn new(max_mempool_size: usize) -> Self {
         Mempool {
@@ -1333,6 +1348,32 @@ impl Mempool {
     /// Get a blobs bundle to the pool given its blob transaction hash
     pub fn get_blobs_bundle(&self, tx_hash: H256) -> Result<Option<BlobsBundle>, StoreError> {
         Ok(self.read()?.blobs_bundle_pool.get(&tx_hash).cloned())
+    }
+
+    /// Reads the announcement size, full-bundle status, and eth/72 cell availability mask
+    /// for a pooled blob transaction under a single read lock without cloning the bundle.
+    pub fn blob_announcement_info(
+        &self,
+        tx_hash: H256,
+    ) -> Result<Option<BlobAnnouncementInfo>, StoreError> {
+        let inner = self.read()?;
+        let Some(bundle) = inner.blobs_bundle_pool.get(&tx_hash) else {
+            return Ok(None);
+        };
+        let wrapper_version = (bundle.version != 0).then_some(bundle.version);
+        let sidecar_fields_rlp_len =
+            ethrex_common::types::wrapped_eip4844_sidecar_fields_rlp_len(wrapper_version, bundle);
+        let is_full_bundle = bundle.blobs.len() == bundle.commitments.len();
+        let available_cell_mask = if !bundle.blobs.is_empty() {
+            u128::MAX
+        } else {
+            inner.cells.get(&tx_hash).map(|tc| tc.mask()).unwrap_or(0)
+        };
+        Ok(Some(BlobAnnouncementInfo {
+            is_full_bundle,
+            sidecar_fields_rlp_len,
+            available_cell_mask,
+        }))
     }
 
     /// Reconstruct a full BlobsBundle (with blobs) for an elided eth/72 tx.
@@ -2241,6 +2282,26 @@ impl Mempool {
         }
         // Sampled cells only.
         inner.cells.get(&tx_hash).map(|tc| tc.mask()).unwrap_or(0)
+    }
+
+    /// Known blob count for `tx_hash`, checking stored blobs, sidecar commitments (including
+    /// eth/72 elided bundles whose cells have not been fetched yet), and sampled cell metadata.
+    /// Returns `0` when the hash is unknown to the mempool.
+    pub fn blob_count(&self, tx_hash: H256) -> usize {
+        let Ok(inner) = self.read() else {
+            return 0;
+        };
+        if let Some(bundle) = inner.blobs_bundle_pool.get(&tx_hash) {
+            let count = bundle.blobs.len().max(bundle.commitments.len());
+            if count > 0 {
+                return count;
+            }
+        }
+        inner
+            .cells
+            .get(&tx_hash)
+            .map(|tc| tc.blob_count)
+            .unwrap_or(0)
     }
 
     /// Number of blobs behind [`Self::available_cell_mask`] for `tx_hash`: the
