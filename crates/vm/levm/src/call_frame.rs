@@ -914,13 +914,50 @@ impl CallFrame {
     }
 }
 
+thread_local! {
+    /// Emptied `VM::call_frames` buffer left by the last VM returned through
+    /// `VM::reclaim_into_with_substate` on this thread, so the next VM reuses its capacity
+    /// instead of allocating on its first sub-call and freeing at the end of every transaction.
+    static CALL_FRAMES_POOL: RefCell<Option<Vec<CallFrame>>> = const { RefCell::new(None) };
+}
+
+/// Largest `call_frames` capacity kept for the next transaction (p99 call depth is ~10), so one
+/// deep transaction cannot pin a large buffer for the rest of the thread's life.
+pub(crate) const MAX_POOLED_CALL_FRAMES: usize = 16;
+
+/// Takes the pooled, empty `call_frames` buffer, or a new empty one when the pool is empty.
+#[inline]
+pub(crate) fn take_pooled_call_frames() -> Vec<CallFrame> {
+    CALL_FRAMES_POOL
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Empties `frames` and keeps it, shrunk to at most [`MAX_POOLED_CALL_FRAMES`], for the next
+/// VM on this thread.
+#[inline]
+pub(crate) fn return_call_frames_to_pool(mut frames: Vec<CallFrame>) {
+    frames.clear();
+    if frames.capacity() > MAX_POOLED_CALL_FRAMES {
+        frames.shrink_to(MAX_POOLED_CALL_FRAMES);
+    }
+    let _ = CALL_FRAMES_POOL.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = Some(frames);
+        }
+    });
+}
+
 impl<'a> VM<'a> {
     /// Adds current calframe to call_frames, sets current call frame to the passed callframe.
     #[inline(always)]
     pub fn add_callframe(&mut self, new_call_frame: CallFrame) {
         // Reserve once on the first sub-call (p99 depth ~10, max 27): keeps the ~43% of txs that
-        // never make a call alloc-free (`call_frames` starts as `Vec::new()`), while avoiding the
-        // repeated reallocs a call-heavy tx would otherwise incur as depth grows.
+        // never make a call alloc-free (`call_frames` starts empty, with the capacity an earlier
+        // tx left in the pool or none), while avoiding the repeated reallocs a call-heavy tx
+        // would otherwise incur as depth grows. A no-op when the pooled buffer already holds 8.
         if self.call_frames.is_empty() {
             self.call_frames.reserve(8);
         }
