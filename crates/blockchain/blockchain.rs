@@ -2520,6 +2520,10 @@ pub(crate) struct PrewarmedEntry {
     pub(crate) parent_hash: H256,
     /// Fork the cache was warmed under.
     pub(crate) fork: Fork,
+    /// Unix timestamp (seconds) after which a non-matching entry is considered stale and
+    /// evicted off-lock so pinned RocksDB snapshots cannot leak across skipped/reorged slots.
+    #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+    pub(crate) deadline_unix: u64,
     pub(crate) cache: Arc<CachingDatabase>,
     /// The flat state view the prewarmer attached to `cache`, if any.
     pub(crate) flat_view: Option<Arc<FlatStateView>>,
@@ -2528,6 +2532,51 @@ pub(crate) struct PrewarmedEntry {
     pub(crate) commit_generation: u64,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
+}
+
+impl PrewarmedCache {
+    /// Consumes the published entry if its `(parent_hash, fork)` matches the incoming block.
+    ///
+    /// A non-matching entry whose slot deadline has not yet passed is preserved (so a side-branch
+    /// or reorg block does not discard a live canonical prewarm cache), whereas a non-matching
+    /// expired entry is evicted and dropped strictly outside the mutex so pinned RocksDB
+    /// snapshots cannot be retained indefinitely.
+    pub(crate) fn take_matching_or_evict_expired(
+        &self,
+        parent_hash: H256,
+        fork: Fork,
+        now_unix: u64,
+    ) -> Option<PrewarmedEntry> {
+        let mut expired: Option<PrewarmedEntry> = None;
+        let matched = self.0.lock().ok().and_then(|mut slot| {
+            let entry = slot.as_ref()?;
+            if entry.parent_hash == parent_hash && entry.fork == fork {
+                slot.take()
+            } else if now_unix >= entry.deadline_unix {
+                expired = slot.take();
+                None
+            } else {
+                None
+            }
+        });
+        // Drop any expired entry (and its pinned RocksDB snapshot) strictly outside the lock.
+        drop(expired);
+        matched
+    }
+
+    /// Evicts any published entry whose handoff lifetime has elapsed, dropping it (and its pinned
+    /// RocksDB snapshot) strictly outside the mutex. Used by the idle prewarmer worker so
+    /// snapshots cannot stay pinned indefinitely if block imports pause or collect witnesses.
+    #[cfg(feature = "rayon")]
+    pub(crate) fn evict_expired(&self, now_unix: u64, grace_secs: u64) {
+        let expired = self.0.lock().ok().and_then(|mut slot| {
+            let is_expired = slot
+                .as_ref()
+                .is_some_and(|entry| now_unix >= entry.deadline_unix.saturating_add(grace_secs));
+            if is_expired { slot.take() } else { None }
+        });
+        drop(expired);
+    }
 }
 
 impl std::fmt::Debug for PrewarmedCache {
@@ -3580,20 +3629,24 @@ impl Blockchain {
         // invariant). Witness collection must start cold — pre-populated
         // entries would hide reads from the witness logger beneath the cache.
         let original_store = vm.db.store.clone();
-        let prewarmed = (!collect_witness)
-            .then(|| {
-                self.prewarmed
-                    .0
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take())
-            })
-            .flatten()
-            .and_then(|entry| {
-                let block_fork = self.storage.get_chain_config().fork(block.header.timestamp);
-                (entry.parent_hash == block.header.parent_hash && entry.fork == block_fork)
-                    .then_some(entry)
-            });
+        let block_fork = chain_config.fork(block.header.timestamp);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prewarmed = if collect_witness {
+            // Witness execution starts cold, but still evicts any expired entry off-lock so
+            // repeated witness blocks cannot pin an old RocksDB snapshot across slots.
+            #[cfg(feature = "rayon")]
+            self.prewarmed.evict_expired(now_unix, 0);
+            None
+        } else {
+            self.prewarmed.take_matching_or_evict_expired(
+                block.header.parent_hash,
+                block_fork,
+                now_unix,
+            )
+        };
         // Keep discovery enabled even when a mempool prewarmer cache is present:
         // `warm_units_discovering` already skips every unit seeded from `prewarmed`, so only
         // unseeded private/MEV/late-arriving transactions ever run discovery passes, and they
@@ -3602,7 +3655,6 @@ impl Blockchain {
         let discovery = true;
         #[cfg(feature = "rayon")]
         let prewarmed_txs = prewarmed.as_ref().map(|e| e.prewarmed_txs.clone());
-        let block_fork = chain_config.fork(block.header.timestamp);
         // The flat state cache keeps account states and slots across blocks (see
         // `FlatStateCache`). Witness collection must see every read reach the logger beneath
         // the block cache, so it runs without it, and a block with an access list reads

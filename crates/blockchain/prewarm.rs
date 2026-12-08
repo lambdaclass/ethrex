@@ -36,6 +36,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 use tracing::warn;
 
+/// Maximum idle grace after a slot's warming deadline before evicting an unconsumed
+/// `PrewarmedEntry` (2 slots = 24 s covers normal arrival + a single missed slot while
+/// guaranteeing pinned RocksDB snapshots never leak indefinitely if imports pause or
+/// collect witnesses).
+#[cfg(feature = "rayon")]
+const PREWARM_IDLE_EVICT_GRACE_SECS: u64 = 2 * SLOT_DURATION_SECS;
+
 /// Mainnet slot duration, used to compute the warming deadline (the next
 /// slot boundary, one slot after the parent's timestamp).
 const SLOT_DURATION_SECS: u64 = 12;
@@ -138,13 +145,14 @@ fn trim_to_ready(txs: Vec<MempoolTransaction>, account_nonce: u64) -> Vec<Mempoo
 
 /// Trims each sender's snapshot to its ready contiguous prefix (see
 /// [`trim_to_ready`]) using the account nonce from parent state, memoizing
-/// immutable parent-state nonces across delta ticks in `nonce_cache` so
-/// thousands of mempool senders are not re-probed on every tick.
+/// immutable parent-state nonces (and unreadable-sender misses as `None`) across
+/// delta ticks in `nonce_cache` so thousands of mempool senders — and any
+/// transiently unreadable senders — are never re-probed on every tick.
 #[cfg(feature = "rayon")]
 fn filter_ready_cached(
     mut txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>>,
     db: &dyn ethrex_vm::backends::LevmDatabase,
-    nonce_cache: &mut SeededHashMap<Address, u64>,
+    nonce_cache: &mut SeededHashMap<Address, Option<u64>>,
     should_stop: &dyn Fn() -> bool,
 ) -> SeededHashMap<Address, Vec<MempoolTransaction>> {
     use ethrex_vm::backends::LevmDatabase;
@@ -155,12 +163,13 @@ fn filter_ready_cached(
             return false;
         }
         let nonce = if let Some(&cached) = nonce_cache.get(sender) {
-            Some(cached)
-        } else if let Ok(acc) = LevmDatabase::get_account_state(db, *sender) {
-            nonce_cache.insert(*sender, acc.nonce);
-            Some(acc.nonce)
+            cached
         } else {
-            None
+            let fetched = LevmDatabase::get_account_state(db, *sender)
+                .ok()
+                .map(|acc| acc.nonce);
+            nonce_cache.insert(*sender, fetched);
+            fetched
         };
         if let Some(account_nonce) = nonce {
             let taken = std::mem::take(txs);
@@ -314,12 +323,32 @@ struct PrewarmRequest {
     deadline_unix: u64,
 }
 
+/// Lightweight cloneable cancellation handle for the background inter-slot
+/// [`MempoolPrewarmer`]. Holds only the shared cancel slot (never the request
+/// channel sender), so keeping it alive does not delay worker shutdown.
+#[derive(Clone)]
+pub struct PrewarmCancelHandle {
+    current_cancel: Arc<Mutex<Arc<PrewarmCancel>>>,
+}
+
+impl PrewarmCancelHandle {
+    /// Fires the cancel signal of the most recently triggered pass and wakes its
+    /// idle poll sleep immediately so in-flight warming stops competing with an
+    /// incoming payload.
+    pub fn cancel_current(&self) {
+        if let Ok(flag) = self.current_cancel.lock() {
+            flag.cancel();
+        }
+    }
+}
+
 pub struct PrewarmHandle {
     sender: mpsc::Sender<PrewarmRequest>,
     /// Cancel signal of the most recently triggered pass. `trigger` replaces
-    /// it, `cancel_current` fires it. Both are called only from the single
-    /// block-executor thread, so replace/fire cannot race.
-    current_cancel: Mutex<Arc<PrewarmCancel>>,
+    /// it on the single block-executor thread; `cancel_current` may fire it
+    /// from either Auth-RPC ingress (before payload enqueue) or the executor
+    /// thread on dequeue.
+    current_cancel: Arc<Mutex<Arc<PrewarmCancel>>>,
 }
 
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
@@ -331,6 +360,14 @@ fn unix_now() -> u64 {
 }
 
 impl PrewarmHandle {
+    /// Returns a cloneable cancellation-only handle suitable for Auth-RPC ingress
+    /// cancellation without retaining the prewarmer request channel.
+    pub fn cancel_handle(&self) -> PrewarmCancelHandle {
+        PrewarmCancelHandle {
+            current_cancel: Arc::clone(&self.current_cancel),
+        }
+    }
+
     /// Fires the cancel signal of the most recently triggered pass and wakes
     /// its idle poll sleep immediately so in-flight warming stops competing
     /// with execution and drops its `CachingDatabase` reference promptly.
@@ -395,11 +432,30 @@ impl MempoolPrewarmer {
             std::thread::Builder::new()
                 .name("mempool_prewarmer".to_string())
                 .spawn(move || {
-                    while let Ok(mut req) = receiver.recv() {
-                        // Drain to the newest request; stale ones are already cancelled.
-                        while let Ok(next) = receiver.try_recv() {
-                            req = next;
-                        }
+                    loop {
+                        let req = match receiver
+                            .recv_timeout(Duration::from_secs(PREWARM_IDLE_EVICT_GRACE_SECS))
+                        {
+                            Ok(mut req) => {
+                                // Drain to the newest request; stale ones are already cancelled.
+                                while let Ok(next) = receiver.try_recv() {
+                                    req = next;
+                                }
+                                req
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                blockchain
+                                    .prewarmed
+                                    .evict_expired(unix_now(), PREWARM_IDLE_EVICT_GRACE_SECS);
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                // Clear any retained entry off-lock on shutdown so a `Blockchain`
+                                // outliving the worker never keeps a pinned RocksDB snapshot alive.
+                                blockchain.prewarmed.evict_expired(u64::MAX, 0);
+                                break;
+                            }
+                        };
                         // A panic inside a pass (speculating on arbitrary
                         // mempool txs) must not kill this loop: the worker is
                         // the feature — if it dies, every later trigger sends
@@ -419,7 +475,7 @@ impl MempoolPrewarmer {
                 .ok()?;
             Some(PrewarmHandle {
                 sender,
-                current_cancel: Mutex::new(Arc::new(PrewarmCancel::new())),
+                current_cancel: Arc::new(Mutex::new(Arc::new(PrewarmCancel::new()))),
             })
         }
     }
@@ -438,6 +494,11 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     use tracing::debug;
 
     if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+        // Still evict any previously published expired entry off-lock so a stream of stale
+        // requests (e.g. during catch-up or witness blocks) cannot keep an old snapshot pinned.
+        blockchain
+            .prewarmed
+            .evict_expired(unix_now(), PREWARM_IDLE_EVICT_GRACE_SECS);
         debug!(
             "Prewarm pass for child of block {} skipped: stale at start",
             req.parent_header.number
@@ -526,20 +587,36 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
 
     // Publish the cache for handoff: `execute_block_pipeline` seeds the next
     // block's execution with it when the parent hash and fork match (see
-    // `PrewarmedCache`). Published at slot start so even a cut-short pass
-    // hands over whatever it warmed; entries written by an in-flight delta
-    // after cancellation are still valid parent-state reads.
+    // `PrewarmedCache`). Re-check cancellation and deadline INSIDE the handoff
+    // mutex so setup racing with `engine_newPayload` cannot publish a dead
+    // pinned RocksDB snapshot, and drop any displaced entry strictly off-lock.
     let prewarmed_txs = Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new());
-    if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
-        *slot = Some(PrewarmedEntry {
-            parent_hash: parent.hash(),
-            fork: warmed_fork,
-            cache: cache.clone(),
-            flat_view,
-            commit_generation,
-            #[cfg(feature = "rayon")]
-            prewarmed_txs: prewarmed_txs.clone(),
-        });
+    let (published, displaced) = if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
+        if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
+            (false, None)
+        } else {
+            let prev = slot.replace(PrewarmedEntry {
+                parent_hash: parent.hash(),
+                fork: warmed_fork,
+                deadline_unix: req.deadline_unix,
+                cache: cache.clone(),
+                flat_view,
+                commit_generation,
+                #[cfg(feature = "rayon")]
+                prewarmed_txs: prewarmed_txs.clone(),
+            });
+            (true, prev)
+        }
+    } else {
+        (false, None)
+    };
+    drop(displaced);
+    if !published {
+        debug!(
+            "Prewarm pass for child of block {} cancelled during setup; skipping publication",
+            req.parent_header.number
+        );
+        return;
     }
 
     let cancel = req.cancel.clone();
@@ -589,16 +666,22 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // senders whose ready prefix actually changed (new tx arrival or replacement).
     let mut warmed_senders: SeededHashMap<Address, Vec<H256>> = Default::default();
     // Bounded slot-local cache of cryptographically verified `(tx_hash, sender)` records so
-    // repeated ticks restore evicted active signers into `GLOBAL_SIGNER_CACHE`'s protected tier
-    // in O(1) without re-encoding or rehashing unchanged transactions.
+    // newly selected active transactions are promoted once into `GLOBAL_SIGNER_CACHE`'s
+    // protected tier (`24,960` entries, immune to probationary gossip churn) and periodically
+    // refreshed in a single shard-batched pass (at most 64 mutex locks every 4 s instead of
+    // up to 4,096 locks on every poll tick).
     const MAX_PREWARM_SIGNER_RECORDS: usize = 4_096;
+    const PREWARM_SIGNER_REFRESH_INTERVAL: Duration = Duration::from_secs(4);
+    const PREWARM_POLL_INTERVAL: Duration = Duration::from_millis(150);
     let mut verified_signers: SeededHashMap<
         H256,
         Option<ethrex_common::types::VerifiedSignerRecord>,
     > = Default::default();
-    // Parent-state nonces are immutable for the entire slot; memoize to avoid probing
-    // `CachingDatabase` for thousands of senders on every delta tick.
-    let mut sender_nonces: SeededHashMap<Address, u64> = Default::default();
+    let mut active_signer_keys: Vec<H256> = Vec::new();
+    let mut last_signer_refresh = Instant::now();
+    // Parent-state nonces are immutable for the entire slot; memoize (including unreadable
+    // `None` lookups) to avoid re-probing `CachingDatabase` on every delta tick.
+    let mut sender_nonces: SeededHashMap<Address, Option<u64>> = Default::default();
     // Log-only tally of the slot's distinct warmed txs and their total gas,
     // keyed by tx hash to dedup across the re-warming delta passes. Not
     // load-bearing for warming control.
@@ -674,57 +757,55 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             }
             let capped = cap_sender_depth(ready, MAX_WARMED_TXS_PER_SENDER_PER_PASS);
             let selected = select_warm_set(capped, base_fee, gas_budget);
-            // Keep the top `MAX_PREWARM_SIGNER_RECORDS` highest-priority transactions promoted and
-            // restored in `GLOBAL_SIGNER_CACHE`'s protected tier using verified slot-local records
-            // so gossip churn cannot evict active signers before `engine_newPayload`, verification
-            // work stays strictly bounded per tick, and unchanged transactions are never re-encoded
-            // or rehashed.
+            // Promote only newly unseen top-priority transactions into `GLOBAL_SIGNER_CACHE`'s
+            // protected tier right away (so an incoming payload that interrupts EVM warming still
+            // hits protected signers), without re-locking already-verified records on every tick.
+            // Existing verified records are refreshed in one shard-batched pass every
+            // `PREWARM_SIGNER_REFRESH_INTERVAL` (at most 64 locks) below, even when the pool is
+            // quiet.
             let mut pruned_signers_this_tick = false;
+            let mut next_active_signer_keys: Vec<H256> =
+                Vec::with_capacity(selected.len().min(MAX_PREWARM_SIGNER_RECORDS));
             for (idx, (mtx, _)) in selected.iter().take(MAX_PREWARM_SIGNER_RECORDS).enumerate() {
                 if idx & 63 == 0 && should_stop() {
                     break;
                 }
                 let tx = mtx.transaction();
                 let key = tx.hash(&NativeCrypto);
-                if let Some(cached) = verified_signers.get(&key) {
-                    if let Some(rec) = cached {
-                        rec.refresh_in_global_cache();
-                    }
-                } else {
-                    if !pruned_signers_this_tick
-                        && verified_signers.len() >= MAX_PREWARM_SIGNER_RECORDS
+                next_active_signer_keys.push(key);
+                if verified_signers.contains_key(&key) {
+                    continue;
+                }
+                if !pruned_signers_this_tick && verified_signers.len() >= MAX_PREWARM_SIGNER_RECORDS
+                {
+                    pruned_signers_this_tick = true;
+                    let mut active_keys: SeededHashSet<H256> = SeededHashSet::default();
+                    for (p_idx, (p_mtx, _)) in
+                        selected.iter().take(MAX_PREWARM_SIGNER_RECORDS).enumerate()
                     {
-                        pruned_signers_this_tick = true;
-                        let mut active_keys: SeededHashSet<H256> = SeededHashSet::default();
-                        for (p_idx, (p_mtx, _)) in
-                            selected.iter().take(MAX_PREWARM_SIGNER_RECORDS).enumerate()
-                        {
-                            if p_idx & 63 == 0 && should_stop() {
-                                break;
-                            }
-                            active_keys.insert(p_mtx.transaction().hash(&NativeCrypto));
-                        }
-                        if should_stop() {
+                        if p_idx & 63 == 0 && should_stop() {
                             break;
                         }
-                        verified_signers.retain(|k, _| active_keys.contains(k));
+                        active_keys.insert(p_mtx.transaction().hash(&NativeCrypto));
                     }
-                    let rec = tx.verify_signer_record(&NativeCrypto);
-                    if verified_signers.len() < MAX_PREWARM_SIGNER_RECORDS {
-                        verified_signers.insert(key, rec);
+                    if should_stop() {
+                        break;
                     }
+                    verified_signers.retain(|k, _| active_keys.contains(k));
                 }
+                let rec = tx.verify_signer_record(&NativeCrypto);
+                if verified_signers.len() < MAX_PREWARM_SIGNER_RECORDS {
+                    verified_signers.insert(key, rec);
+                }
+            }
+            if !should_stop() {
+                active_signer_keys = next_active_signer_keys;
             }
             if should_stop() {
                 break;
             }
             let warm_set = filter_delta_warm_set(selected, &warmed_senders);
             if !warm_set.is_empty() {
-                for (mtx, _) in &warm_set {
-                    let tx = mtx.transaction();
-                    let tx_hash = tx.hash(&NativeCrypto);
-                    warmed_union.insert(tx_hash, tx.gas_limit());
-                }
                 // `warm_txs_capturing_with_writes` takes borrowed transactions directly from the
                 // `Arc`, caps concurrency to `max_workers` on the existing global Rayon pool, and
                 // streams each finished unit's dirty accounts/storage slots into `dirty_writes`
@@ -755,9 +836,20 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                     writes_sink,
                     blockchain.storage.has_read_cache(),
                 );
-                any_err |= result.is_err();
-                if !should_stop() {
-                    record_warmed_senders(&warm_set, &mut warmed_senders);
+                match &result {
+                    Ok(()) if !should_stop() => {
+                        for (mtx, _) in &warm_set {
+                            let tx = mtx.transaction();
+                            let tx_hash = tx.hash(&NativeCrypto);
+                            warmed_union.insert(tx_hash, tx.gas_limit());
+                        }
+                        record_warmed_senders(&warm_set, &mut warmed_senders);
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        any_err = true;
+                        warn!("Prewarm pass EVM warming failed: {e}");
+                    }
                 }
                 passes += 1;
                 if let Some(dirty_sink) = dirty_sink
@@ -766,6 +858,22 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                     sweep_state.ingest_pass_keys(buf, &should_stop, &sweep_should_stop);
                 }
             }
+        }
+        // Periodically refresh currently active verified signer records in a single shard-batched
+        // pass (at most 64 mutex locks every 4 s), yielding between shards on cancellation,
+        // skipping superseded/replaced transactions, and running even when `tx_seq` has not
+        // advanced.
+        if !should_stop()
+            && !active_signer_keys.is_empty()
+            && last_signer_refresh.elapsed() >= PREWARM_SIGNER_REFRESH_INTERVAL
+        {
+            ethrex_common::types::VerifiedSignerRecord::refresh_batch_in_global_cache_until(
+                active_signer_keys
+                    .iter()
+                    .filter_map(|k| verified_signers.get(k).and_then(|opt| opt.as_ref())),
+                &should_stop,
+            );
+            last_signer_refresh = Instant::now();
         }
         // If all newly captured keys were already walked earlier in this slot, mark their weak
         // handles covered immediately without waiting for the sweep cooldown.
@@ -795,10 +903,20 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                 },
             );
         }
-        // Arrival-poll cadence: 250ms keeps inter-slot CPU and allocator overhead low on
-        // power-constrained NUCs while still picking up new mempool arrivals promptly,
-        // waking immediately on cancellation so `cache` is dropped promptly.
-        req.cancel.sleep_or_cancel(Duration::from_millis(250));
+        if should_stop() {
+            break;
+        }
+        // Arrival-poll cadence: 150ms clamped to the remaining deadline preserves arrival
+        // coalescing (never spinning on continuous arrivals) while cutting average arrival-to-warm
+        // latency and never sleeping past the final sub-interval before slot expiry.
+        let sleep_dur = deadline_instant.map_or(PREWARM_POLL_INTERVAL, |dl| {
+            dl.saturating_duration_since(Instant::now())
+                .min(PREWARM_POLL_INTERVAL)
+        });
+        if sleep_dur.is_zero() {
+            break;
+        }
+        req.cancel.sleep_or_cancel(sleep_dur);
     }
 
     if passes == 0 {
@@ -1042,7 +1160,7 @@ impl PrewarmTrieSweepState {
         self.retry_attempts = self.retry_attempts.saturating_add(1);
         let pending_retry_slots = std::mem::take(&mut self.retry_slots);
         let pending_retry_accounts = std::mem::take(&mut self.retry_accounts);
-        let (new_slots, new_accounts, _) = filter_unwalked_dirty_trie_keys_capped(
+        let (mut new_slots, new_accounts, _) = filter_unwalked_dirty_trie_keys_capped(
             pending_retry_slots,
             pending_retry_accounts,
             &self.walked_slots,
@@ -1050,6 +1168,7 @@ impl PrewarmTrieSweepState {
             self.policy.max_slots,
             self.policy.max_accounts,
         );
+        new_slots.sort_unstable();
         let mut nodes = 0u64;
         if !new_slots.is_empty() || !new_accounts.is_empty() {
             let (swept_nodes, prefetch_ok, completed_at) = run_sweep(
@@ -1136,7 +1255,7 @@ impl PrewarmTrieSweepState {
         let raw_slots: Vec<(Address, H256)> = self.pending_slots.drain().collect();
         let raw_accounts: Vec<Address> = self.pending_accounts.drain().collect();
         let mut captured_handles = std::mem::take(&mut self.pending_handles);
-        let (new_slots, new_accounts, _cap_hit) = filter_unwalked_dirty_trie_keys_capped(
+        let (mut new_slots, new_accounts, _cap_hit) = filter_unwalked_dirty_trie_keys_capped(
             raw_slots,
             raw_accounts,
             &self.attempted_slots,
@@ -1144,6 +1263,11 @@ impl PrewarmTrieSweepState {
             self.policy.max_slots,
             self.policy.max_accounts,
         );
+        // Group dirty storage slots by contract address before chunked prefetch so each 128-slot
+        // chunk deduplicates shared upper storage-trie branches once and issues SST-locality-friendly
+        // batched RocksDB reads. (Account trie keys are hashed by `keccak(address)` inside the
+        // backend, so sorting raw account addresses is unnecessary.)
+        new_slots.sort_unstable();
         let mut prefetch_ok = true;
         let mut nodes = 0u64;
         if !new_slots.is_empty() || !new_accounts.is_empty() {
@@ -2413,5 +2537,215 @@ mod tests {
         sched.ingest_pass_keys(repeat_buf, &never_stop, &never_stop);
         assert!(sched.pending_slots.is_empty());
         assert!(sched.pending_accounts.is_empty());
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn filter_ready_cached_memoizes_unreadable_sender_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct CountingFailingDb {
+            ok_sender: Address,
+            calls: AtomicUsize,
+        }
+
+        impl ethrex_levm::db::Database for CountingFailingDb {
+            fn get_account_state(
+                &self,
+                address: Address,
+            ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError>
+            {
+                self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+                if address == self.ok_sender {
+                    Ok(ethrex_common::types::AccountState {
+                        nonce: 2,
+                        balance: U256::zero(),
+                        storage_root: H256::zero(),
+                        code_hash: H256::zero(),
+                    })
+                } else {
+                    Err(ethrex_levm::errors::DatabaseError::Custom(
+                        "transient read error".into(),
+                    ))
+                }
+            }
+            fn get_storage_value(
+                &self,
+                _: Address,
+                _: H256,
+            ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+                unreachable!()
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, ethrex_levm::errors::DatabaseError> {
+                unreachable!()
+            }
+            fn get_chain_config(
+                &self,
+            ) -> Result<ethrex_common::types::ChainConfig, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+            fn get_account_code(
+                &self,
+                _: H256,
+            ) -> Result<ethrex_common::types::Code, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+            fn get_code_metadata(
+                &self,
+                _: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+        }
+
+        let (ok, ok2) = make_tx(0x01, 2, 100, 50, 21_000);
+        let (bad, bad7) = make_tx(0x02, 7, 100, 50, 21_000);
+        let db = CountingFailingDb {
+            ok_sender: ok,
+            calls: AtomicUsize::new(0),
+        };
+        let mut nonce_cache = SeededHashMap::default();
+
+        for _ in 0..3 {
+            let mut txs = SeededHashMap::default();
+            txs.insert(ok, vec![ok2.clone()]);
+            txs.insert(bad, vec![bad7.clone()]);
+            let ready = filter_ready_cached(txs, &db, &mut nonce_cache, &|| false);
+            assert_eq!(ready.len(), 2);
+        }
+        assert_eq!(
+            db.calls.load(AtomicOrdering::Relaxed),
+            2,
+            "both readable and unreadable senders must be memoized across delta ticks"
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn trie_sweep_sorts_dirty_slots_by_contract_for_locality() {
+        use ethrex_vm::backends::levm::{WarmWritesEvent, WarmWritesSink};
+
+        let mut sched = PrewarmTrieSweepState::new(PrewarmTrieSweepPolicy::default());
+        let c1 = Address::from_low_u64_be(0x10);
+        let c2 = Address::from_low_u64_be(0x20);
+        let c3 = Address::from_low_u64_be(0x30);
+        let s_a = H256::from_low_u64_be(1);
+        let s_b = H256::from_low_u64_be(2);
+        let buf = {
+            let sink = sched.make_pass_sink(true);
+            sink.on_event(WarmWritesEvent::Batch {
+                slots: vec![(c3, s_b), (c1, s_b), (c2, s_a), (c1, s_a)],
+                accounts: vec![c1],
+            });
+            sink.take_keys().unwrap()
+        };
+        let never_stop = || false;
+        sched.ingest_pass_keys(buf, &never_stop, &never_stop);
+        let t0 = Instant::now();
+        let mut observed_slots = Vec::new();
+        sched.try_flush_pending(
+            t0,
+            &never_stop,
+            &never_stop,
+            |slots, accounts, _, _, walked_s, walked_a| {
+                observed_slots = slots.to_vec();
+                walked_s.extend(slots.iter().copied());
+                walked_a.extend(accounts.iter().copied());
+                (1, true, t0)
+            },
+        );
+        assert_eq!(
+            observed_slots,
+            vec![(c1, s_a), (c1, s_b), (c2, s_a), (c3, s_b)]
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn prewarmed_cache_preserves_live_mismatch_and_evicts_expired_mismatch() {
+        use crate::PrewarmedCache;
+        use ethrex_common::types::Fork;
+        use ethrex_vm::backends::CachingDatabase;
+
+        let parent_a = H256::repeat_byte(0xaa);
+        let parent_b = H256::repeat_byte(0xbb);
+        let db: Arc<dyn ethrex_vm::backends::LevmDatabase> = Arc::new(OneReadableSenderDb {
+            ok_sender: Address::zero(),
+            nonce: 0,
+        });
+        let make_entry = |parent_hash: H256, fork: Fork, deadline_unix: u64| PrewarmedEntry {
+            parent_hash,
+            fork,
+            deadline_unix,
+            cache: Arc::new(CachingDatabase::new(Arc::clone(&db), false)),
+            flat_view: None,
+            commit_generation: 0,
+            prewarmed_txs: Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new()),
+        };
+
+        let slot = PrewarmedCache::default();
+        *slot.0.lock().unwrap() = Some(make_entry(parent_a, Fork::Prague, 1_000));
+
+        // 1. Live non-matching parent/fork must NOT destroy the cached entry.
+        assert!(
+            slot.take_matching_or_evict_expired(parent_b, Fork::Prague, 999)
+                .is_none()
+        );
+        assert!(slot.0.lock().unwrap().is_some());
+        assert!(
+            slot.take_matching_or_evict_expired(parent_a, Fork::Osaka, 999)
+                .is_none()
+        );
+        assert!(slot.0.lock().unwrap().is_some());
+
+        // 2. Matching parent + fork consumes the preserved entry.
+        let taken = slot.take_matching_or_evict_expired(parent_a, Fork::Prague, 999);
+        assert!(taken.is_some());
+        assert!(slot.0.lock().unwrap().is_none());
+
+        // 3. Expired non-matching entry IS evicted so pinned snapshots cannot leak.
+        *slot.0.lock().unwrap() = Some(make_entry(parent_a, Fork::Prague, 1_000));
+        assert!(
+            slot.take_matching_or_evict_expired(parent_b, Fork::Prague, 1_000)
+                .is_none()
+        );
+        assert!(
+            slot.0.lock().unwrap().is_none(),
+            "expired mismatched entry must be evicted"
+        );
+
+        // 4. Idle grace eviction preserves an entry within the grace window (for child/missed-slot
+        // reuse) and evicts it once grace elapses even without block arrivals.
+        *slot.0.lock().unwrap() = Some(make_entry(parent_a, Fork::Prague, 1_000));
+        slot.evict_expired(1_023, 24);
+        assert!(slot.0.lock().unwrap().is_some());
+        slot.evict_expired(1_024, 24);
+        assert!(slot.0.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn prewarm_cancel_handle_cancels_active_pass_without_retaining_sender() {
+        let (tx, rx) = mpsc::channel::<PrewarmRequest>();
+        let handle = PrewarmHandle {
+            sender: tx,
+            current_cancel: Arc::new(Mutex::new(Arc::new(PrewarmCancel::new()))),
+        };
+        let cancel_handle = handle.cancel_handle();
+        let header = BlockHeader::default();
+        handle.trigger(header);
+        let req = rx.recv().unwrap();
+        assert!(!req.cancel.cancelled.load(Ordering::Acquire));
+
+        cancel_handle.cancel_current();
+        assert!(req.cancel.cancelled.load(Ordering::Acquire));
+
+        // Dropping `PrewarmHandle` closes the request channel even while `PrewarmCancelHandle`
+        // remains alive.
+        drop(handle);
+        assert!(rx.recv().is_err());
+        drop(cancel_handle);
     }
 }
