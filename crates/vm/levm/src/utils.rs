@@ -745,6 +745,14 @@ pub fn eip7702_get_code(
 /// delegation, the delegate address with its access cost.
 pub type PeekedCode = (Option<Code>, Option<(Address, u64)>);
 
+/// Whether a delegation designation in the code at `address` is followed. From
+/// Hegota a protocol verifier (EIP-8141) is an address, not an account: a
+/// designation stored at its address is not followed, so a message call to it
+/// halts as any other does.
+pub fn follows_delegation(address: &Address, fork: Fork) -> bool {
+    fork < Fork::Hegota || !ethrex_common::types::is_protocol_verifier(address)
+}
+
 /// First half of [`eip7702_get_code`]: read `address`'s code and detect a
 /// delegation designation WITHOUT touching the delegate account.
 ///
@@ -769,7 +777,7 @@ pub fn eip7702_peek_delegation(
     }
     let code_hash = account.info.code_hash;
     let bytecode = db.get_code(code_hash)?.clone();
-    if !code_has_delegation(bytecode.code())? {
+    if !follows_delegation(&address, fork) || !code_has_delegation(bytecode.code())? {
         return Ok((Some(bytecode), None));
     }
     let auth_address = get_authorized_address_from_code(bytecode.code())?;

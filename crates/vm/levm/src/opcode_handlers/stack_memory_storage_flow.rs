@@ -480,6 +480,12 @@ impl OpcodeHandler for OpSStoreHandler {
                 // run the state-gas / refund / storage update steps (gas & BAL read already done).
                 if needs_state_gas {
                     vm.increase_state_gas(vm.state_gas_storage_set)?;
+                    // EIP-8141: record which frame paid, so a later frame clearing this
+                    // slot refills the payer rather than itself.
+                    if let Some(ctx) = vm.frame_tx_context.as_mut() {
+                        let owner = ctx.current_frame_index;
+                        ctx.record_charge_owner((to, key), owner);
+                    }
                 }
                 if value != current_value {
                     let (remove_slot_cost, restore_empty_slot_cost, restore_slot_cost): (
@@ -519,7 +525,18 @@ impl OpcodeHandler for OpSStoreHandler {
                     }
                 }
                 if is_zero_to_n_to_zero_amsterdam {
-                    vm.credit_state_gas_refund(vm.state_gas_storage_set)?;
+                    // Inside a frame transaction the refill belongs to whichever frame
+                    // paid the creation charge (EIP-8141 `gas_used.state`).
+                    let owner = vm
+                        .frame_tx_context
+                        .as_mut()
+                        .and_then(|ctx| ctx.take_charge_owner((to, key)));
+                    match owner {
+                        Some(owner) => {
+                            vm.credit_frame_state_gas_refill(owner, vm.state_gas_storage_set)?
+                        }
+                        None => vm.credit_state_gas_refund(vm.state_gas_storage_set)?,
+                    }
                 }
                 if value != current_value {
                     vm.update_account_storage(to, key, storage_slot_key, value, current_value)?;
@@ -563,6 +580,12 @@ impl OpcodeHandler for OpSStoreHandler {
 
         if needs_state_gas {
             vm.increase_state_gas(vm.state_gas_storage_set)?;
+            // EIP-8141: record which frame paid, so a later frame clearing this
+            // slot refills the payer rather than itself.
+            if let Some(ctx) = vm.frame_tx_context.as_mut() {
+                let owner = ctx.current_frame_index;
+                ctx.record_charge_owner((to, key), owner);
+            }
         }
         // EIP-8037 (Amsterdam+) 0→N→0: the slot was created in this tx (original == 0),
         // dirtied to N (current_value != 0), and now being reset to 0 (value == original == 0).
@@ -626,7 +649,17 @@ impl OpcodeHandler for OpSStoreHandler {
 
         // EIP-8037: credit the state gas refund via clamp-and-spill (after regular gas processing).
         if is_zero_to_n_to_zero_amsterdam {
-            vm.credit_state_gas_refund(vm.state_gas_storage_set)?;
+            // Inside a frame transaction the refill belongs to whichever frame paid
+            // the creation charge, which may be an earlier one whose receipt is
+            // already recorded (EIP-8141 `gas_used.state`).
+            let owner = vm
+                .frame_tx_context
+                .as_mut()
+                .and_then(|ctx| ctx.take_charge_owner((to, key)));
+            match owner {
+                Some(owner) => vm.credit_frame_state_gas_refill(owner, vm.state_gas_storage_set)?,
+                None => vm.credit_state_gas_refund(vm.state_gas_storage_set)?,
+            }
         }
 
         if value != current_value {

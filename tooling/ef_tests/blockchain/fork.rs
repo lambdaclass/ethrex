@@ -113,6 +113,21 @@ lazy_static! {
         ..*BPO2_TO_AMSTERDAM_AT_15K_CONFIG
     };
 
+    /// `Bogota` is the pseudo-fork the EIP-8141 fixtures are labelled with:
+    /// Amsterdam plus frame transactions. EELS prototypes the EIP inside its
+    /// Amsterdam module and fills with `--fork Bogota`; ethrex gates frame
+    /// transactions on Hegota, which is the same fork under its ethrex name.
+    pub static ref BOGOTA_CONFIG: ChainConfig = ChainConfig {
+        hegota_time: Some(0),
+        ..*AMSTERDAM_CONFIG
+    };
+
+    /// Amsterdam at genesis, Bogota (ethrex's Hegota) at timestamp 15000.
+    pub static ref AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG: ChainConfig = ChainConfig {
+        hegota_time: Some(0x3a98),
+        ..*AMSTERDAM_CONFIG
+    };
+
     // The test-only BPO forks after Amsterdam (`AmsterdamBPOIncrease` and
     // `AmsterdamBPODecrease`, tests@v21.0.2) take the next free BPO slot, BPO3.
     // Their blob parameters come from the fixture's `blobSchedule`.
@@ -175,6 +190,12 @@ pub enum Fork {
     AmsterdamToBPODecreaseAtTime15k,
     AmsterdamBPOIncrease,
     AmsterdamBPODecrease,
+    /// EELS's pseudo-fork for EIP-8141 fixtures: Amsterdam + frame transactions.
+    /// Named `Hegota` inside ethrex.
+    #[serde(alias = "Hegota")]
+    Bogota,
+    #[serde(alias = "AmsterdamToHegotaAtTime15k")]
+    AmsterdamToBogotaAtTime15k,
 }
 
 impl Fork {
@@ -202,6 +223,8 @@ impl Fork {
                 &AMSTERDAM_TO_BPO_AT_15K_CONFIG
             }
             Fork::AmsterdamBPOIncrease | Fork::AmsterdamBPODecrease => &AMSTERDAM_BPO_CONFIG,
+            Fork::Bogota => &BOGOTA_CONFIG,
+            Fork::AmsterdamToBogotaAtTime15k => &AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG,
             _ => {
                 panic!("Ethrex doesn't support pre-Merge forks: {self:?}")
             }

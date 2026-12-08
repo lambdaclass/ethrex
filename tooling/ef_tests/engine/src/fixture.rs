@@ -277,6 +277,10 @@ fn single_fork(s: &str) -> anyhow::Result<ethrex_common::types::Fork> {
         "AmsterdamBPOIncrease" | "AmsterdamBPODecrease" | "BPOIncrease" | "BPODecrease" => {
             Fork::BPO3
         }
+        // The fork EIP-8141 activates with carries three names: the execution
+        // fixtures label it "Bogota", the consensus layer calls the same boundary
+        // "Heze", and ethrex's own enum says Hegota.
+        "Bogota" | "Hegota" | "Heze" => Fork::Hegota,
         other => anyhow::bail!("Unknown network: {other}"),
     };
     Ok(f)
@@ -333,6 +337,7 @@ fn build_chain_config_json(
         (Fork::BPO3, "bpo3Time"),
         (Fork::BPO4, "bpo4Time"),
         (Fork::BPO5, "bpo5Time"),
+        (Fork::Hegota, "hegotaTime"),
     ];
     // Pre-Shanghai targets are not in the list and set no time-based fork.
     let last = TIME_FORKS.iter().position(|&(fork, _)| fork == target_fork);

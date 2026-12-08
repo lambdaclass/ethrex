@@ -8,8 +8,8 @@ use super::{
 use crate::system_contracts::{
     AMSTERDAM_REQUEST_PREDEPLOYS, BEACON_ROOTS_ADDRESS, BUILDER_DEPOSIT_CONTRACT_ADDRESS,
     BUILDER_EXIT_CONTRACT_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
-    EXPIRY_VERIFIER_PREDEPLOY, EXPIRY_VERIFIER_RUNTIME_BYTECODE, HISTORY_STORAGE_ADDRESS,
-    PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+    HISTORY_STORAGE_ADDRESS, PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS,
+    WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
 };
 use crate::{EvmError, ExecutionResult, SimulationTxError};
 use bytes::Bytes;
@@ -240,14 +240,15 @@ pub struct LEVM;
 /// execution report's `frame_results`. Returns `None` when the report carries
 /// no frame results.
 fn frame_receipts_from(
-    frame_results: Option<Vec<(u8, u64, Vec<Log>)>>,
+    frame_results: Option<Vec<ethrex_levm::errors::FrameResult>>,
 ) -> Option<Vec<FrameReceipt>> {
     frame_results.map(|results| {
         results
             .into_iter()
-            .map(|(status, gas_used, logs)| FrameReceipt {
+            .map(|(status, gas_used, state_gas_used, logs)| FrameReceipt {
                 status,
                 gas_used,
+                state_gas_used,
                 logs,
             })
             .collect()
@@ -421,7 +422,19 @@ pub fn check_2d_gas_allowance(
     block_gas_used_state: u64,
     block_gas_limit: u64,
 ) -> Result<(), EvmError> {
-    let tx_gas = tx.gas_limit();
+    // A frame transaction declares its two budgets separately, so each dimension
+    // reserves only what can be spent in it: the execution side is the EIP-8141
+    // execution reservation (`intrinsic + Σ limits.execution`, or the calldata floor,
+    // whichever binds) and the state side is the frames' total state budget.
+    // Reserving the combined figure in both dimensions would double-count every
+    // frame transaction.
+    let (tx_regular_gas, tx_state_gas) = match tx {
+        Transaction::FrameTransaction(frame_tx) => (
+            frame_tx.execution_reservation(),
+            frame_tx.total_frame_state_gas(),
+        ),
+        _ => (tx.gas_limit(), tx.gas_limit()),
+    };
     let regular_available = block_gas_limit.saturating_sub(block_gas_used_regular);
     let state_available = block_gas_limit.saturating_sub(block_gas_used_state);
 
@@ -429,7 +442,7 @@ pub fn check_2d_gas_allowance(
     // TX_MAX_GAS_LIMIT. The spec uses the full tx gas with no intrinsic
     // subtraction; intrinsic underfunding is rejected separately in transaction
     // validation, not by this inclusion check.
-    let regular_contrib = tx_gas.min(TX_MAX_GAS_LIMIT_AMSTERDAM);
+    let regular_contrib = tx_regular_gas.min(TX_MAX_GAS_LIMIT_AMSTERDAM);
     if regular_contrib > regular_available {
         return Err(EvmError::Transaction(format!(
             "Gas allowance exceeded: regular dim worst-case {regular_contrib} > \
@@ -439,7 +452,7 @@ pub fn check_2d_gas_allowance(
     }
 
     // State dim: worst-case state contribution = full tx.gas.
-    let state_contrib = tx_gas;
+    let state_contrib = tx_state_gas;
     if state_contrib > state_available {
         return Err(EvmError::Transaction(format!(
             "Gas allowance exceeded: state dim worst-case {state_contrib} > \
@@ -5740,7 +5753,7 @@ impl WarmedTxs {
                         if total > budget {
                             return None;
                         }
-                        for (_, _, logs) in frames {
+                        for (_, _, _, logs) in frames {
                             total = total.checked_add(alloc_size_bound(
                                 logs.capacity().saturating_mul(core::mem::size_of::<
                                     ethrex_common::types::Log,
@@ -15967,11 +15980,17 @@ impl LEVM {
         vm_type: VMType,
         base_blob_fee_per_gas: U256,
     ) -> Result<Environment, VMError> {
-        let gas_price: U256 = calculate_gas_price_for_tx(
-            tx,
-            block_header.base_fee_per_gas.unwrap_or_default(),
-            &vm_type,
-        )?;
+        let base_fee_per_gas = block_header.base_fee_per_gas.unwrap_or_default();
+        let gas_price: U256 = match tx {
+            // EIP-8141: `GASPRICE` reports the price the `max_fee` budget pays per
+            // unit of gas at this block's base fees. A budget below the requirement
+            // leaves the transaction invalid, which the VM reports in its place in
+            // the validation order, before any frame can read this.
+            Transaction::FrameTransaction(frame_tx) => frame_tx
+                .fee_budget(U256::from(base_fee_per_gas), base_blob_fee_per_gas)
+                .map_or(U256::from(base_fee_per_gas), |budget| budget.gas_price),
+            _ => calculate_gas_price_for_tx(tx, base_fee_per_gas, &vm_type)?,
+        };
 
         let block_excess_blob_gas = block_header.excess_blob_gas;
         let env = Environment {
@@ -15993,8 +16012,8 @@ impl LEVM {
             block_excess_blob_gas,
             block_blob_gas_used: block_header.blob_gas_used,
             tx_blob_hashes: tx.blob_versioned_hashes(),
-            tx_max_priority_fee_per_gas: tx.max_priority_fee().map(U256::from),
-            tx_max_fee_per_gas: tx.max_fee_per_gas().map(U256::from),
+            tx_max_priority_fee_per_gas: tx.max_priority_fee(),
+            tx_max_fee_per_gas: tx.max_fee_per_gas(),
             tx_max_fee_per_blob_gas: tx.max_fee_per_blob_gas(),
             tx_nonce: tx.nonce(),
             block_gas_limit: block_header.gas_limit,
@@ -16536,31 +16555,13 @@ impl LEVM {
         })
     }
 
-    /// Mempool reservation ceiling for a frame transaction:
-    /// `max_gas * max_fee_per_gas + len(blob_hashes) * 131072 * max_fee_per_blob_gas`,
-    /// saturating.
+    /// Mempool reservation ceiling for a frame transaction: its `max_fee`.
     ///
-    /// The consensus `max_cost` that APPROVE collects prices blobs at the
-    /// including block's `blob_base_fee` (EIP-8141 §Gas Accounting, TXPARAM 0x06;
-    /// `load_tx_param` 0x06 in `opcode_handlers/frame_tx.rs`). That rate is not
-    /// known at admission — the simulation runs against the current head, while
-    /// execution charges the base fee of whichever later block includes the
-    /// transaction — and the blob base fee moves per block, so pricing the
-    /// reservation at the head's rate could reserve less than the eventual charge.
-    /// `max_fee_per_blob_gas >= blob_base_fee` is an inclusion condition
-    /// (EIP-8141 §Blob handling), so the declared max rate bounds every block that
-    /// can include the transaction and keeps this a true ceiling.
-    ///
-    /// Intentionally saturating (not checked): the TXPARAM 0x06 consensus handler
-    /// uses checked_mul/checked_add and halts on overflow. Saturating to
-    /// `U256::MAX` here only makes the reservation larger, never smaller.
+    /// The `max_cost` that APPROVE collects depends on the base fees of the
+    /// including block, which are not known at admission. `max_fee` bounds it at
+    /// any base fees, so EIP-8141 reserves that instead.
     fn frame_tx_reservation_ceiling(frame_tx: &ethrex_common::types::FrameTransaction) -> U256 {
-        let gas_cost =
-            U256::from(frame_tx.max_fee_per_gas).saturating_mul(U256::from(frame_tx.max_gas()));
-        let blob_cost = U256::from(frame_tx.blob_versioned_hashes.len())
-            .saturating_mul(U256::from(131072u64))
-            .saturating_mul(frame_tx.max_fee_per_blob_gas);
-        gas_cost.saturating_add(blob_cost)
+        frame_tx.max_fee
     }
 
     pub fn get_state_transitions(
@@ -16661,43 +16662,6 @@ impl LEVM {
             vm_type,
             crypto,
         )?;
-        Ok(())
-    }
-
-    /// Install the canonical EIP-8141 expiry verifier runtime code at
-    /// EXPIRY_VERIFIER on Hegota activation (EIP-8141: "At
-    /// activation, clients must install..."). Idempotent: writes only when
-    /// the existing code differs, so exactly one account update is produced
-    /// (at the first Hegota block) and none afterwards.
-    pub fn install_expiry_verifier_code(
-        db: &mut GeneralizedDatabase,
-        crypto: &dyn Crypto,
-    ) -> Result<(), EvmError> {
-        // Predeploy convention (matches the genesis predeploys 4788/2935/7002/7251).
-        const PREDEPLOY_NONCE: u64 = 1;
-
-        let current = db.get_account_code(EXPIRY_VERIFIER_PREDEPLOY.address)?;
-        if current.code() == EXPIRY_VERIFIER_RUNTIME_BYTECODE.as_slice() {
-            return Ok(());
-        }
-        let code = Code::from_bytecode(
-            Bytes::from_static(&EXPIRY_VERIFIER_RUNTIME_BYTECODE),
-            crypto,
-        );
-        let code_hash = code.hash;
-        // Record BAL code/nonce changes if recording is active, so a BAL
-        // reconstructor reproduces the same post-state (it takes nonce from
-        // prestate otherwise).
-        if let Some(recorder) = db.bal_recorder_mut() {
-            recorder.record_code_change(EXPIRY_VERIFIER_PREDEPLOY.address, code.code_bytes());
-            recorder.record_nonce_change(EXPIRY_VERIFIER_PREDEPLOY.address, PREDEPLOY_NONCE);
-        }
-        let acc = db
-            .get_account_mut(EXPIRY_VERIFIER_PREDEPLOY.address)
-            .map_err(EvmError::from)?;
-        acc.info.code_hash = code_hash;
-        acc.info.nonce = PREDEPLOY_NONCE;
-        db.codes.entry(code_hash).or_insert(code);
         Ok(())
     }
 
@@ -16876,13 +16840,6 @@ impl LEVM {
         // TODO: I don't like deciding the behavior based on the VMType here.
         if let VMType::L2(_) = vm_type {
             return Ok(());
-        }
-
-        // EIP-8141: the expiry verifier predeploy must exist from Hegota
-        // activation onward. Idempotent install; also
-        // hooked in apply_system_calls for the payload-build path.
-        if fork >= Fork::Hegota {
-            Self::install_expiry_verifier_code(db, crypto)?;
         }
 
         if block_header.parent_beacon_block_root.is_some() && fork >= Fork::Cancun {
@@ -17130,7 +17087,7 @@ pub fn calculate_gas_price_for_tx(
         fee_per_gas += operator_fee_config.operator_fee_per_gas;
     }
 
-    Ok(min(max_priority_fee + fee_per_gas, max_fee_per_gas).into())
+    Ok(min(max_priority_fee + fee_per_gas, max_fee_per_gas))
 }
 
 /// When basefee tracking is disabled  (ie. env.disable_base_fee = true; env.disable_block_gas_limit = true;)

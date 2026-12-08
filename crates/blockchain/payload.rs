@@ -3202,6 +3202,13 @@ impl Blockchain {
             Transaction::EIP4844Transaction(_) => {
                 self.apply_blob_transaction(head, context, evict_from_mempool)
             }
+            // EIP-8141: a frame tx with blobs counts toward the block's blob gas and
+            // carries its bundle into the payload, as an EIP-4844 tx does.
+            Transaction::FrameTransaction(ref frame_tx)
+                if !frame_tx.blob_versioned_hashes.is_empty() =>
+            {
+                self.apply_blob_transaction(head, context, evict_from_mempool)
+            }
             _ => apply_plain_transaction(head, context),
         }
     }

@@ -6,31 +6,69 @@
 //!   - `FRAMEDATALOAD` (0xB1)
 //!   - `FRAMEDATACOPY` (0xB2)
 //!   - `FRAMEPARAM` (0xB3)
-//!   - `SIGPARAM` (0xB4)
-//!   - Default code for EOAs: `VERIFY` has the signature-check behavior;
-//!     `SENDER` and `DEFAULT` return successfully as if calling empty code
+//!   - `HASCLAIM` (0xB4)
+//!   - `STATICCALL` as the pure context of a proof frame's verifier restricts it
+//!   - The default code of a `VERIFY` frame whose target has no code: it approves
+//!     on a secp256k1 claim of the target over the canonical signature hash
 //!     (EIP-8141 §"Default code").
 
 use crate::{
-    errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
+    errors::{ExceptionalHalt, OpcodeResult, VMError},
     gas_cost,
     memory::{ReturnData, calculate_memory_size},
-    opcode_handlers::OpcodeHandler,
-    utils::size_offset_to_usize,
-    vm::VM,
+    opcode_handlers::{OpcodeHandler, system::OpStaticCallHandler},
+    utils::{size_offset_to_usize, word_to_address},
+    vm::{FrameTxContext, VM},
 };
-use ethrex_common::{Address, U256, types::FrameMode, types::Log};
+use bytes::Bytes;
+use ethrex_common::{
+    Address, H256, U256,
+    types::{
+        APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT,
+        FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
+    },
+};
 
-/// Convert a u64 index to usize, returning InvalidOpcode on overflow.
-fn index_to_usize(val: u64) -> Result<usize, VMError> {
-    usize::try_from(val).map_err(|_| ExceptionalHalt::InvalidOpcode.into())
+/// The frame transaction context, or an exceptional halt outside a frame
+/// transaction: the frame opcodes are defined only there.
+fn frame_context<'v>(vm: &'v VM<'_>) -> Result<&'v FrameTxContext, VMError> {
+    vm.frame_tx_context
+        .as_ref()
+        .ok_or_else(|| ExceptionalHalt::InvalidOpcode.into())
+}
+
+/// The data `FRAMEDATALOAD` and `FRAMEDATACOPY` read from frame `frame_index`
+/// (EIP-8141 `frame_data`). A read from inside a proof frame halts, as does an
+/// out-of-bounds index and the data of a proof frame: only its verifier receives
+/// the proof.
+fn readable_frame_data(ctx: &FrameTxContext, frame_index: U256) -> Result<&Bytes, VMError> {
+    let current_is_proof = ctx
+        .tx
+        .frames
+        .get(ctx.current_frame_index)
+        .is_some_and(Frame::is_proof);
+    if current_is_proof {
+        return Err(ExceptionalHalt::InvalidOpcode.into());
+    }
+    let frame = frame_at(ctx, frame_index)?;
+    if frame.is_proof() {
+        return Err(ExceptionalHalt::InvalidOpcode.into());
+    }
+    Ok(&frame.data)
+}
+
+/// The frame at `frame_index`, or an exceptional halt when the index is out of
+/// bounds.
+fn frame_at(ctx: &FrameTxContext, frame_index: U256) -> Result<&Frame, VMError> {
+    u256_to_offset(frame_index)
+        .and_then(|index| ctx.tx.frames.get(index))
+        .ok_or_else(|| ExceptionalHalt::InvalidOpcode.into())
 }
 
 /// Convert a U256 offset to usize, returning None when the value does not fit
 /// in usize on the current target. Used by FRAMEDATALOAD and FRAMEDATACOPY so
 /// out-of-range offsets are treated as past-the-end rather than as an
-/// exceptional halt (per the EIP-8141 spec the load returns zero and the copy
-/// writes zero bytes).
+/// exceptional halt (the load returns zero and the copy writes zero bytes).
 pub fn u256_to_offset(value: U256) -> Option<usize> {
     if value.0[1] != 0 || value.0[2] != 0 || value.0[3] != 0 {
         return None;
@@ -38,147 +76,80 @@ pub fn u256_to_offset(value: U256) -> Option<usize> {
     usize::try_from(value.0[0]).ok()
 }
 
-/// Compute the transaction's MAXIMUM cost (EIP-8141 §Gas Accounting: APPROVE must
-/// "collect the transaction's maximum cost from payer"):
-/// `max_cost = max_fee_per_gas * max_gas
-///           + len(blob_hashes) * 131072 * blob_base_fee`.
-/// This is the single definition of "maximum cost": APPROVE (scopes 0x1/0x3)
-/// debits it from the payer, TXPARAM(0x06) reports it, and the
-/// mempool paymaster reservation reserves it. The end-of-tx refund returns
-/// `max_cost - effective_gas_price * total_gas_used - base-rate blob burn`, so
-/// the payer nets the effective-rate cost of the gas actually used plus the
-/// EIP-4844 blob burn (intrinsic gas is inside `total_gas_used`, so it stays
-/// non-refundable).
-pub(crate) fn compute_tx_max_cost(ctx: &crate::vm::FrameTxContext) -> Result<U256, VMError> {
-    let gas_cost = U256::from(ctx.tx.max_fee_per_gas)
-        .checked_mul(U256::from(ctx.max_gas))
+/// EIP-8141 `attempt_approval`: approve `scope` on behalf of the executing
+/// frame's resolved target, applying its effects on success.
+///
+/// Returns `Ok(false)` when the approval is refused, which reverts the requesting
+/// call frame. The scope must be non-empty and within the frame's allowed scope.
+/// Approving execution requires that execution is not yet approved and that the
+/// resolved target is the sender. Approving payment requires that no payer is
+/// set, that execution is approved (by this scope or earlier), and that the
+/// resolved target covers the transaction's `max_cost`; it then increments the
+/// sender's nonce and collects `max_cost` from the target, which becomes the
+/// payer. When incrementing the nonce creates the sender account, the account
+/// creation is charged from the frame's state gas pool first, and a pool that
+/// cannot cover it is an exceptional halt with no approval effects.
+pub fn attempt_approval(vm: &mut VM<'_>, scope: u8) -> Result<bool, VMError> {
+    let ctx = frame_context(vm)?;
+    let frame = ctx
+        .tx
+        .frames
+        .get(ctx.current_frame_index)
         .ok_or(ExceptionalHalt::InvalidOpcode)?;
-    let blob_cost = U256::from(ctx.tx.blob_versioned_hashes.len())
-        .checked_mul(U256::from(131072u64))
-        .ok_or(ExceptionalHalt::InvalidOpcode)?
-        .checked_mul(ctx.blob_base_fee)
-        .ok_or(ExceptionalHalt::InvalidOpcode)?;
-    gas_cost
-        .checked_add(blob_cost)
-        .ok_or(ExceptionalHalt::InvalidOpcode.into())
-}
+    let sender = ctx.tx.sender;
+    let resolved_target = frame.target.unwrap_or(sender);
+    let allowed_scope = frame.scope_restriction();
+    let sender_approved = ctx.sender_approved;
+    let payer_set = ctx.payer_address.is_some();
+    let max_cost = ctx.fee_budget.max_cost;
 
-/// Apply APPROVE side effects for the given scope.
-/// This is shared between OpApproveHandler and (future) default code.
-pub fn apply_approve(
-    vm: &mut VM<'_>,
-    scope: u64,
-    frame_target: ethrex_common::Address,
-) -> Result<(), VMError> {
-    match scope {
-        0x1 => {
-            // APPROVE_PAYMENT: increment nonce, deduct max cost, record payer.
-            // Per spec, the single transaction-scoped variable `payer` is
-            // set on success; `payer.is_some()` is the source of truth for
-            // "payment has been approved".
-            let ctx = vm
-                .frame_tx_context
-                .as_ref()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            if ctx.payer_address.is_some() {
-                return Err(ExceptionalHalt::InvalidOpcode.into());
-            }
-            // EIP-8141: payment approval must not precede the sender's execution
-            // approval. Per the spec's APPROVE_PAYMENT rules, revert the frame
-            // while sender_approved == false (the sender authorizes execution
-            // first; only then may a payer be bound and the max cost collected).
-            if !ctx.sender_approved {
-                return Err(VMError::RevertOpcode);
-            }
-            let tx_cost = compute_tx_max_cost(ctx)?;
-            let sender = ctx.tx.sender;
+    // An empty scope, or one beyond the frame's allowed flags.
+    if scope == 0 || scope & !allowed_scope != 0 {
+        return Ok(false);
+    }
+    let approves_execution = scope & APPROVE_EXECUTION != 0;
+    let approves_payment = scope & APPROVE_PAYMENT != 0;
 
-            vm.increment_account_nonce(sender)?;
-            // Payer balance underflow is a frame-level revert, not a consensus
-            // fault: the outer restore_cache_state() path rolls back the nonce
-            // increment above when RevertOpcode propagates.
-            match vm.decrease_account_balance(frame_target, tx_cost) {
-                Ok(()) => {}
-                Err(InternalError::Underflow) => return Err(VMError::RevertOpcode),
-                Err(e) => return Err(VMError::from(e)),
-            }
-
-            let ctx = vm
-                .frame_tx_context
-                .as_mut()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            ctx.payer_address = Some(frame_target);
+    if approves_execution && (sender_approved || resolved_target != sender) {
+        return Ok(false);
+    }
+    if approves_payment {
+        if payer_set || !(sender_approved || approves_execution) {
+            return Ok(false);
         }
-        0x2 => {
-            // APPROVE_EXECUTION: set sender_approved (requires frame_target == tx.sender)
-            let ctx = vm
-                .frame_tx_context
-                .as_ref()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            if ctx.sender_approved {
-                return Err(ExceptionalHalt::InvalidOpcode.into());
-            }
-            if frame_target != ctx.tx.sender {
-                return Err(VMError::RevertOpcode);
-            }
-            let ctx = vm
-                .frame_tx_context
-                .as_mut()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            ctx.sender_approved = true;
+        if vm.db.get_account(resolved_target)?.info.balance < max_cost {
+            return Ok(false);
         }
-        0x3 => {
-            // APPROVE_EXECUTION_AND_PAYMENT: both, in one atomic step.
-            let ctx = vm
-                .frame_tx_context
-                .as_ref()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            if ctx.sender_approved || ctx.payer_address.is_some() {
-                return Err(ExceptionalHalt::InvalidOpcode.into());
-            }
-            if frame_target != ctx.tx.sender {
-                return Err(VMError::RevertOpcode);
-            }
-            let tx_cost = compute_tx_max_cost(ctx)?;
-            let sender = ctx.tx.sender;
-
-            vm.increment_account_nonce(sender)?;
-            // See scope 0x1 above for the Underflow → RevertOpcode rationale.
-            match vm.decrease_account_balance(frame_target, tx_cost) {
-                Ok(()) => {}
-                Err(InternalError::Underflow) => return Err(VMError::RevertOpcode),
-                Err(e) => return Err(VMError::from(e)),
-            }
-
-            let ctx = vm
-                .frame_tx_context
-                .as_mut()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            ctx.sender_approved = true;
-            ctx.payer_address = Some(frame_target);
-        }
-        _ => {
-            // scope 0 and any other value are invalid
-            return Err(ExceptionalHalt::InvalidOpcode.into());
+        // EIP-8037 existence rule: incrementing the nonce of a sender that does not
+        // exist creates it, which the frame's state gas pays for.
+        if vm.db.get_account(sender)?.is_empty() {
+            vm.increase_state_gas(vm.state_gas_new_account)?;
         }
     }
-    Ok(())
+
+    let ctx = vm
+        .frame_tx_context
+        .as_mut()
+        .ok_or(ExceptionalHalt::InvalidOpcode)?;
+    ctx.journal_approvals();
+    if approves_execution {
+        ctx.sender_approved = true;
+    }
+    if approves_payment {
+        ctx.payer_address = Some(resolved_target);
+        vm.increment_account_nonce(sender)?;
+        vm.decrease_account_balance(resolved_target, max_cost)
+            .map_err(VMError::from)?;
+    }
+    Ok(true)
 }
 
 /// APPROVE (0xAA) -- Frame transaction approval opcode.
 ///
-/// Pops [offset, length, scope] from the stack.
-/// - scope 0x1 (APPROVE_PAYMENT): increment nonce, deduct tx cost, record payer
-/// - scope 0x2 (APPROVE_EXECUTION): set sender_approved (requires resolved_target == tx.sender)
-/// - scope 0x3 (APPROVE_EXECUTION_AND_PAYMENT): both, in one atomic step
-/// - scope 0x0 (APPROVE_NONE) and any value > 3: invalid (exceptional halt)
-///
-/// The requested scope must also be a subset of the frame's allowed scope, taken
-/// from flags bits 0-1 (`frame.scope_restriction()`). When the allowed scope is 0
-/// (APPROVE_SCOPE_NONE) no approval may be granted in the frame at all, so APPROVE
-/// halts (consistent with `execute_default_verify`).
-///
-/// On success, copies memory[offset..offset+length] to output and halts the frame.
+/// Pops `[offset, length, scope]`. Charges the memory expansion of the return-data
+/// region, as RETURN does, then reverts unless the executing account is the
+/// frame's resolved target and the approval of `scope` is granted. On success it
+/// exits the call frame with `memory[offset..offset+length]` as its output.
 pub struct OpApproveHandler;
 impl OpcodeHandler for OpApproveHandler {
     #[inline(always)]
@@ -186,49 +157,33 @@ impl OpcodeHandler for OpApproveHandler {
         let [offset, length, scope] = *vm.current_call_frame.stack.pop()?;
         let (length, offset) = size_offset_to_usize(length, offset)?;
 
-        // Must be in a frame transaction context
-        let ctx = vm
-            .frame_tx_context
-            .as_ref()
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-        // The executing contract must be the frame's target
-        let current_frame = ctx
-            .tx
-            .frames
-            .get(ctx.current_frame_index)
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-        let frame_target = current_frame.target.unwrap_or(ctx.tx.sender);
-        if vm.current_call_frame.to != frame_target {
-            return Err(VMError::RevertOpcode);
-        }
-
-        // Enforce scope restriction from flags bits 0-1.
-        // allowed_scope == 0 is APPROVE_SCOPE_NONE: no approval may be granted
-        // in this frame at all (consistent with execute_default_verify).
-        let allowed_scope = current_frame.scope_restriction();
-        let scope_val = u64::try_from(scope).unwrap_or(u64::MAX);
-        // requested scope must be a non-zero subset of a (necessarily non-zero) allowed_scope
-        if scope_val == 0 || scope_val > 3 || (scope_val & u64::from(allowed_scope)) != scope_val {
-            return Err(ExceptionalHalt::InvalidOpcode.into());
-        }
-
-        // Charge gas (memory expansion, same as RETURN)
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::exit_opcode(
                 calculate_memory_size(offset, length)?,
                 vm.current_call_frame.memory.len(),
             )?)?;
 
-        apply_approve(vm, scope_val, frame_target)?;
-
-        let ctx = vm
-            .frame_tx_context
-            .as_mut()
+        let ctx = frame_context(vm)?;
+        let frame = ctx
+            .tx
+            .frames
+            .get(ctx.current_frame_index)
             .ok_or(ExceptionalHalt::InvalidOpcode)?;
-        ctx.approve_called_in_current_frame = true;
+        let resolved_target = frame.target.unwrap_or(ctx.tx.sender);
+        if vm.current_call_frame.to != resolved_target {
+            return Err(VMError::RevertOpcode);
+        }
+        // A scope with bits beyond the approval mask is never allowed.
+        let Ok(scope) = u8::try_from(scope) else {
+            return Err(VMError::RevertOpcode);
+        };
+        if scope & !APPROVE_EXECUTION_AND_PAYMENT != 0 {
+            return Err(VMError::RevertOpcode);
+        }
+        if !attempt_approval(vm, scope)? {
+            return Err(VMError::RevertOpcode);
+        }
 
-        // Copy memory to output (like RETURN)
         if length != 0 {
             vm.current_call_frame.output =
                 vm.current_call_frame
@@ -246,27 +201,37 @@ pub struct OpTxParamHandler;
 impl OpcodeHandler for OpTxParamHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let [param_id] = *vm.current_call_frame.stack.pop()?;
+        let [param] = *vm.current_call_frame.stack.pop()?;
 
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::TXPARAM)?;
 
-        let ctx = vm
-            .frame_tx_context
-            .as_ref()
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-        let param_id = u64::try_from(param_id).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let result = load_tx_param(ctx, param_id)?;
-        vm.current_call_frame.stack.push(result)?;
+        let ctx = frame_context(vm)?;
+        let param = u64::try_from(param).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
+        let value = match param {
+            // The frame transaction's type identifier.
+            0x00 => U256::from(0x06u8),
+            0x01 => U256::from(ctx.tx.nonce),
+            0x02 => address_to_u256(ctx.tx.sender),
+            0x03 => ctx.tx.max_priority_fee_per_gas,
+            0x04 => ctx.tx.max_fee,
+            0x07 => U256::from(ctx.tx.blob_versioned_hashes.len()),
+            0x08 => U256::from_big_endian(ctx.sig_hash.as_bytes()),
+            0x09 => U256::from(ctx.tx.frames.len()),
+            0x0A => U256::from(ctx.current_frame_index),
+            // The state gas remaining in the executing frame's pool, which lives
+            // on the VM.
+            0x0B => U256::from(vm.state_gas_reservoir),
+            _ => return Err(ExceptionalHalt::InvalidOpcode.into()),
+        };
+        vm.current_call_frame.stack.push(value)?;
 
         Ok(OpcodeResult::Continue)
     }
 }
 
 /// FRAMEDATALOAD (0xB1) -- Load one 32-byte word from a frame's data.
-/// Stack: [offset, frameIndex] with offset on top (popped first); frameIndex is
-/// the deeper operand. Gas cost: 3.
+/// Stack: `[offset, frameIndex]` with `offset` on top. Gas cost: 3.
 pub struct OpFrameDataLoadHandler;
 impl OpcodeHandler for OpFrameDataLoadHandler {
     #[inline(always)]
@@ -276,35 +241,15 @@ impl OpcodeHandler for OpFrameDataLoadHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::FRAMEDATALOAD)?;
 
-        let ctx = vm
-            .frame_tx_context
-            .as_ref()
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-        let frame_index = u64::try_from(frame_index).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let idx = index_to_usize(frame_index)?;
-        let frame = ctx
-            .tx
-            .frames
-            .get(idx)
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-        // Out-of-usize offsets are past-the-end: the word stays zero-filled.
+        let data = readable_frame_data(frame_context(vm)?, frame_index)?;
         let mut word = [0u8; 32];
-        if let Some(byte_offset) = u256_to_offset(offset) {
-            let data = &frame.data;
-            let available = data.len().saturating_sub(byte_offset);
-            let copy_len = available.min(32);
-            if copy_len > 0
-                && let Some(src) = data.get(byte_offset..byte_offset.saturating_add(copy_len))
-            {
-                // copy_len <= 32 == word.len(), so this slice is in bounds.
-                if let Some(dst) = word.get_mut(..copy_len) {
-                    dst.copy_from_slice(src);
-                }
+        if let Some(offset) = u256_to_offset(offset)
+            && let Some(tail) = data.get(offset..)
+        {
+            for (dst, src) in word.iter_mut().zip(tail) {
+                *dst = *src;
             }
         }
-
         vm.current_call_frame
             .stack
             .push(U256::from_big_endian(&word))?;
@@ -313,407 +258,167 @@ impl OpcodeHandler for OpFrameDataLoadHandler {
     }
 }
 
-/// FRAMEDATACOPY (0xB2) -- Copy frame data into memory.
-/// Takes [memOffset, dataOffset, length, frameIndex] from the stack.
-/// Gas cost matches CALLDATACOPY.
+/// FRAMEDATACOPY (0xB2) -- Copy a range of a frame's data into memory.
+/// Stack: `[memOffset, dataOffset, length, frameIndex]` with `memOffset` on top.
+/// Gas is computed exactly as for CALLDATACOPY.
 pub struct OpFrameDataCopyHandler;
 impl OpcodeHandler for OpFrameDataCopyHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
         let [mem_offset, data_offset, length, frame_index] = *vm.current_call_frame.stack.pop()?;
         let (length, mem_offset) = size_offset_to_usize(length, mem_offset)?;
-        // Out-of-usize data_offset is past-the-end: destination stays zero-filled.
-        let data_offset_opt = u256_to_offset(data_offset);
 
-        let new_memory_size = calculate_memory_size(mem_offset, length)?;
-        let current_memory_size = vm.current_call_frame.memory.len();
-        // Charging memory-expansion gas before the frame-context guard below is
-        // intentional: the caller pays for the memory growth it requested even
-        // when the opcode then halts for running outside a frame tx.
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::framedatacopy(
-                new_memory_size,
-                current_memory_size,
+                calculate_memory_size(mem_offset, length)?,
+                vm.current_call_frame.memory.len(),
                 length,
             )?)?;
 
-        // Frame-context and frame_index checks precede the zero-length early
-        // return: an out-of-bounds frameIndex halts exceptionally even when
-        // length == 0 (EIP-8141 §FRAMEDATACOPY, consensus parity with FRAMEDATALOAD).
-        let ctx = vm
-            .frame_tx_context
-            .as_ref()
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-        let frame_index = u64::try_from(frame_index).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let idx = index_to_usize(frame_index)?;
-        let frame = ctx
-            .tx
-            .frames
-            .get(idx)
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
+        let data = readable_frame_data(frame_context(vm)?, frame_index)?.clone();
         if length == 0 {
             return Ok(OpcodeResult::Continue);
         }
-
-        let data = &frame.data;
-        let mut buf = vec![0u8; length];
-        if let Some(data_offset) = data_offset_opt {
-            let available = data.len().saturating_sub(data_offset);
-            let copy_len = length.min(available);
-            if let (Some(dst), Some(src)) = (
-                buf.get_mut(..copy_len),
-                data.get(data_offset..data_offset.saturating_add(copy_len)),
-            ) {
-                dst.copy_from_slice(src);
+        let mut chunk = vec![0u8; length];
+        if let Some(data_offset) = u256_to_offset(data_offset)
+            && let Some(tail) = data.get(data_offset..)
+        {
+            for (dst, src) in chunk.iter_mut().zip(tail) {
+                *dst = *src;
             }
         }
-
-        vm.current_call_frame.memory.store_data(mem_offset, &buf)?;
+        vm.current_call_frame
+            .memory
+            .store_data(mem_offset, &chunk)?;
 
         Ok(OpcodeResult::Continue)
     }
 }
 
-/// FRAMEPARAM (0xB3) -- Load a frame parameter as a 32-byte word.
-/// Stack: [param, frameIndex] with frameIndex on top (matches SIGPARAM). Gas cost: 2.
+/// FRAMEPARAM (0xB3) -- Load a frame-scoped parameter.
+/// Stack: `[frameIndex, param]` with `frameIndex` on top. Gas cost: 2.
 pub struct OpFrameParamHandler;
 impl OpcodeHandler for OpFrameParamHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let [frame_index, param_id] = *vm.current_call_frame.stack.pop()?;
+        let [frame_index, param] = *vm.current_call_frame.stack.pop()?;
 
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::FRAMEPARAM)?;
 
-        let ctx = vm
-            .frame_tx_context
-            .as_ref()
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-        let frame_index = u64::try_from(frame_index).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let idx = index_to_usize(frame_index)?;
-        let frame = ctx
-            .tx
-            .frames
-            .get(idx)
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-        let param_id = u64::try_from(param_id).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let result: U256 = match param_id {
-            0x00 => {
-                // target
-                address_to_u256(frame.target.unwrap_or(ctx.tx.sender))
+        let ctx = frame_context(vm)?;
+        let frame = frame_at(ctx, frame_index)?;
+        let index = u256_to_offset(frame_index).ok_or(ExceptionalHalt::InvalidOpcode)?;
+        // The receipt of a completed frame; the current and later frames have none.
+        let completed_result = || {
+            if index >= ctx.current_frame_index {
+                return Err(VMError::from(ExceptionalHalt::InvalidOpcode));
             }
-            0x01 => {
-                // gas_limit
-                U256::from(frame.gas_limit)
-            }
-            0x02 => {
-                // mode
-                U256::from(frame.mode)
-            }
-            0x03 => {
-                // flags
-                U256::from(frame.flags)
-            }
-            0x04 => {
-                // len(data)
-                U256::from(frame.data.len())
-            }
-            0x05 => {
-                // status -- exceptional halt if current/future frame.
-                // Returns the EIP-8141 status code: 0 = failure, 1 = success,
-                // 2 = skipped (atomic-batch failure).
-                if idx >= ctx.current_frame_index {
-                    return Err(ExceptionalHalt::InvalidOpcode.into());
-                }
-                let (status, _, _) = ctx
-                    .frame_results
-                    .get(idx)
-                    .ok_or(ExceptionalHalt::InvalidOpcode)?;
-                U256::from(*status)
-            }
-            0x06 => {
-                // allowed_scope (flags & 0x03)
-                U256::from(frame.scope_restriction())
-            }
-            0x07 => {
-                // atomic_batch ((flags >> 2) & 1, returns 0 or 1)
-                U256::from(u8::from(frame.is_atomic_batch()))
-            }
-            0x08 => {
-                // value -- EIP-8141 FRAMEPARAM table
-                frame.value
-            }
+            ctx.frame_results
+                .get(index)
+                .ok_or_else(|| ExceptionalHalt::InvalidOpcode.into())
+        };
+        let param = u64::try_from(param).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
+        let value = match param {
+            0x00 => address_to_u256(frame.target.unwrap_or(ctx.tx.sender)),
+            0x01 => U256::from(frame.gas_limit),
+            0x02 => U256::from(frame.mode),
+            0x03 => U256::from(frame.flags),
+            0x04 => U256::from(frame.data.len()),
+            0x05 => U256::from(completed_result()?.0),
+            0x06 => U256::from(frame.scope_restriction()),
+            0x07 => U256::from(u8::from(frame.is_atomic_batch())),
+            0x08 => frame.value,
+            0x09 => U256::from(frame.state_gas_limit),
+            0x0A => U256::from(completed_result()?.1),
+            0x0B => U256::from(completed_result()?.2),
             _ => return Err(ExceptionalHalt::InvalidOpcode.into()),
         };
-
-        vm.current_call_frame.stack.push(result)?;
+        vm.current_call_frame.stack.push(value)?;
 
         Ok(OpcodeResult::Continue)
     }
 }
 
-/// SIGPARAM (0xB4) -- signature-scoped metadata and data copy (EIP-8141).
-/// Metadata (params 0x00-0x03): stack `[param, signatureIndex]` with
-/// `signatureIndex` on top; gas 2; returns one word (0x00 effective signer,
-/// 0x01 scheme, 0x02 msg, 0x03 len(signature)). Copy (param 0x04): takes
-/// `[signatureIndex, param, memOffset, dataOffset, length]` with `signatureIndex`
-/// on top (popped first), matching `CALLDATACOPY`'s operand order; CALLDATACOPY
-/// gas; copies an ARBITRARY signature's raw bytes into memory (zero-filled past
-/// the end) and pushes nothing — any other scheme halts.
-pub struct OpSigParamHandler;
-impl OpcodeHandler for OpSigParamHandler {
+/// HASCLAIM (0xB4) -- Test whether the transaction proves a claim.
+/// Stack: `[verifier, key, msg]` with `verifier` on top. Pushes 1 if some proof
+/// frame proves `(verifier, key, msg)`, compared as whole words, and 0 otherwise.
+/// Gas cost: 3.
+pub struct OpHasClaimHandler;
+impl OpcodeHandler for OpHasClaimHandler {
     #[inline(always)]
     fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
-        let [signature_index, param] = *vm.current_call_frame.stack.pop()?;
-        let param = u64::try_from(param).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let signature_index =
-            u64::try_from(signature_index).map_err(|_| ExceptionalHalt::InvalidOpcode)?;
-        let idx = index_to_usize(signature_index)?;
+        let [verifier, key, msg] = *vm.current_call_frame.stack.pop()?;
 
-        // 0x04: copy the referenced ARBITRARY signature's raw bytes into memory,
-        // CALLDATACOPY-style (see FRAMEDATACOPY). Pops three more operands.
-        if param == 0x04 {
-            let [mem_offset, data_offset, length] = *vm.current_call_frame.stack.pop()?;
-            let (length, mem_offset) = size_offset_to_usize(length, mem_offset)?;
-            let data_offset_opt = u256_to_offset(data_offset);
-
-            let new_memory_size = calculate_memory_size(mem_offset, length)?;
-            let current_memory_size = vm.current_call_frame.memory.len();
-            // Charge memory-expansion gas before the context/scheme guards: the
-            // caller pays for the growth it requested even if the opcode halts.
-            vm.current_call_frame
-                .increase_consumed_gas(gas_cost::framedatacopy(
-                    new_memory_size,
-                    current_memory_size,
-                    length,
-                )?)?;
-
-            let ctx = vm
-                .frame_tx_context
-                .as_ref()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            let sig = ctx
-                .tx
-                .signatures
-                .get(idx)
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            // 0x04 is only defined for ARBITRARY signatures.
-            if sig.scheme != ethrex_common::types::FRAME_SIG_SCHEME_ARBITRARY {
-                return Err(ExceptionalHalt::InvalidOpcode.into());
-            }
-            if length == 0 {
-                return Ok(OpcodeResult::Continue);
-            }
-            let data = &sig.signature;
-            let mut buf = vec![0u8; length];
-            if let Some(data_offset) = data_offset_opt {
-                let available = data.len().saturating_sub(data_offset);
-                let copy_len = length.min(available);
-                if let (Some(dst), Some(src)) = (
-                    buf.get_mut(..copy_len),
-                    data.get(data_offset..data_offset.saturating_add(copy_len)),
-                ) {
-                    dst.copy_from_slice(src);
-                }
-            }
-            vm.current_call_frame.memory.store_data(mem_offset, &buf)?;
-            return Ok(OpcodeResult::Continue);
-        }
-
-        // Metadata (0x00-0x03): fixed gas, returns one word.
         vm.current_call_frame
-            .increase_consumed_gas(gas_cost::SIGPARAM)?;
-        let ctx = vm
-            .frame_tx_context
-            .as_ref()
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-        let sig = ctx
-            .tx
-            .signatures
-            .get(idx)
-            .ok_or(ExceptionalHalt::InvalidOpcode)?;
-        let result = match param {
-            // Resolved signer: an absent signer resolves to tx.sender. EIP-8141
-            // assigns no resolved signer to ARBITRARY entries, so asking for one
-            // is an exceptional halt.
-            0x00 => {
-                if sig.scheme == ethrex_common::types::FRAME_SIG_SCHEME_ARBITRARY {
-                    return Err(ExceptionalHalt::InvalidOpcode.into());
-                }
-                address_to_u256(sig.signer.unwrap_or(ctx.tx.sender))
-            }
-            0x01 => U256::from(sig.scheme),
-            0x02 => {
-                // msg: 0 when empty (canonical sig_hash case), else the 32-byte digest.
-                if sig.msg.is_empty() {
-                    U256::zero()
-                } else {
-                    U256::from_big_endian(&sig.msg)
-                }
-            }
-            0x03 => U256::from(sig.signature.len()),
-            _ => return Err(ExceptionalHalt::InvalidOpcode.into()),
-        };
-        vm.current_call_frame.stack.push(result)?;
+            .increase_consumed_gas(gas_cost::HASCLAIM)?;
+
+        let ctx = frame_context(vm)?;
+        let proved = ctx.tx.proves_claim(
+            ctx.sig_hash,
+            H256(verifier.to_big_endian()),
+            H256(key.to_big_endian()),
+            H256(msg.to_big_endian()),
+        );
+        vm.current_call_frame
+            .stack
+            .push(U256::from(u8::from(proved)))?;
+
         Ok(OpcodeResult::Continue)
     }
 }
 
-// -- Helper functions --
-
-pub fn load_tx_param(ctx: &crate::vm::FrameTxContext, param_id: u64) -> Result<U256, VMError> {
-    match param_id {
-        0x00 => Ok(U256::from(0x06u8)), // tx_type (EIP-8141 = type 6)
-        0x01 => Ok(U256::from(ctx.tx.nonce)),
-        0x02 => Ok(address_to_u256(ctx.tx.sender)),
-        0x03 => Ok(U256::from(ctx.tx.max_priority_fee_per_gas)),
-        0x04 => Ok(U256::from(ctx.tx.max_fee_per_gas)),
-        0x05 => Ok(ctx.tx.max_fee_per_blob_gas),
-        0x06 => compute_tx_max_cost(ctx),
-        0x07 => Ok(U256::from(ctx.tx.blob_versioned_hashes.len())),
-        0x08 => {
-            let mut bytes = [0u8; 32];
-            bytes.copy_from_slice(ctx.sig_hash.as_bytes());
-            Ok(U256::from_big_endian(&bytes))
+/// `STATICCALL` in the pure context of a proof frame's verifier: a call to an
+/// account other than an active precompile halts before anything is charged.
+pub struct OpPureStaticCallHandler;
+impl OpcodeHandler for OpPureStaticCallHandler {
+    #[inline(always)]
+    fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        let stack = &vm.current_call_frame.stack;
+        let callee = stack
+            .values
+            .get(stack.offset.wrapping_add(1))
+            .copied()
+            .ok_or(ExceptionalHalt::StackUnderflow)?;
+        if !vm.address_is_precompile(&word_to_address(callee)) {
+            return Err(ExceptionalHalt::InvalidOpcode.into());
         }
-        0x09 => Ok(U256::from(ctx.tx.frames.len())),
-        0x0A => Ok(U256::from(ctx.current_frame_index)),
-        0x0B => Ok(U256::from(ctx.tx.signatures.len())),
-        _ => Err(ExceptionalHalt::InvalidOpcode.into()),
+        OpStaticCallHandler::eval(vm)
     }
 }
 
-pub fn address_to_u256(addr: ethrex_common::Address) -> U256 {
+pub fn address_to_u256(addr: Address) -> U256 {
     let mut bytes = [0u8; 32];
     bytes[12..].copy_from_slice(addr.as_bytes());
     U256::from_big_endian(&bytes)
 }
 
-// -- Default code for EOAs (EIP-8141) --
-
-/// Execute default code for an EOA target in a frame transaction.
+/// The default code of a `VERIFY` frame whose resolved target has no code
+/// (EIP-8141 §Default code). It fails unless the frame allows an approval scope,
+/// its data is empty and the transaction proves the claim
+/// `(SECP256K1_VERIFIER, target, sig_hash)`; then it approves the allowed scope.
 ///
-/// When a frame targets an address with no deployed code (an EOA), the protocol
-/// runs built-in "default code" instead of executing a normal CALL. `VERIFY`
-/// runs the signature-check logic; `SENDER` and `DEFAULT` return successfully
-/// as if calling empty code (EIP-8141 §"Default code").
-///
-/// Returns `(success, gas_used, logs)`.
-pub fn execute_default_code(
+/// Returns whether the frame succeeded. An `Err` is an exceptional halt: the
+/// approval's sender-creation state gas exceeded the frame's pool.
+pub fn execute_default_verify(
     vm: &mut VM<'_>,
-    frame: &ethrex_common::types::Frame,
+    frame: &Frame,
     target: Address,
-) -> Result<(bool, u64, Vec<Log>), VMError> {
-    match frame.execution_mode() {
-        FrameMode::Verify => execute_default_verify(vm, frame, target),
-        // EIP-8141 §"Default code": a SENDER or DEFAULT frame whose target has no code "returns
-        // successfully as if calling empty code" — this is what makes a plain
-        // ETH transfer to an EOA work (spec §EOA support / Example 1).
-        // Consumes no execution gas (the frame's value transfer is handled by
-        // the caller's deferred transfer).
-        FrameMode::Sender | FrameMode::Default => Ok((true, 0, Vec::new())),
+) -> Result<bool, VMError> {
+    debug_assert_eq!(frame.execution_mode(), FrameMode::Verify);
+    let allowed_scope = frame.scope_restriction();
+    if allowed_scope == 0 || !frame.data.is_empty() {
+        return Ok(false);
     }
-}
-
-fn execute_default_verify(
-    vm: &mut VM<'_>,
-    frame: &ethrex_common::types::Frame,
-    target: Address,
-) -> Result<(bool, u64, Vec<Log>), VMError> {
-    let ctx = vm
-        .frame_tx_context
-        .as_ref()
-        .ok_or(ExceptionalHalt::InvalidOpcode)?;
-
-    // Read allowed scope from flags bits 0-1
-    let allowed_scope = u64::from(frame.scope_restriction());
-    if allowed_scope == 0 {
-        return Ok((false, 0, Vec::new()));
+    let ctx = frame_context(vm)?;
+    let proved = ctx.tx.proves_claim(
+        ctx.sig_hash,
+        H256::from(FRAME_TX_SECP256K1_VERIFIER),
+        H256::from(target),
+        ctx.sig_hash,
+    );
+    if !proved {
+        return Ok(false);
     }
-
-    // If scope includes APPROVE_EXECUTION and resolved_target != tx.sender, revert
-    if (allowed_scope & 0x02) != 0 && target != ctx.tx.sender {
-        return Ok((false, 0, Vec::new()));
-    }
-
-    // EIP-8141: the default account approves only if the signature at a specific
-    // index — 0 when the allowed scope includes APPROVE_EXECUTION, else 1 (the
-    // payment-only case, where index 0 belongs to the sender's own verify frame)
-    // — is a SECP256K1 signature over the canonical sig_hash (empty msg) whose
-    // resolved signer is the resolved target. An absent signer resolves to
-    // tx.sender. Signatures were already validated in execute_frame_tx, so a
-    // match here is sufficient — no in-frame crypto.
-    let sig_index = if (allowed_scope & 0x02) != 0 { 0 } else { 1 };
-    let sender_sig_ok = ctx.tx.signatures.get(sig_index).is_some_and(|s| {
-        s.scheme == ethrex_common::types::FRAME_SIG_SCHEME_SECP256K1
-            && s.msg.is_empty()
-            && s.signer.unwrap_or(ctx.tx.sender) == target
-    });
-    if !sender_sig_ok {
-        return Ok((false, 0, Vec::new()));
-    }
-
-    apply_approve(vm, allowed_scope, target)?;
-
-    let ctx = vm
-        .frame_tx_context
-        .as_mut()
-        .ok_or(ExceptionalHalt::InvalidOpcode)?;
-    ctx.approve_called_in_current_frame = true;
-
-    Ok((true, 0, Vec::new()))
-}
-
-#[cfg(test)]
-mod max_cost_tests {
-    use super::{compute_tx_max_cost, load_tx_param};
-    use crate::vm::FrameTxContext;
-    use ethrex_common::{H256, U256, types::FrameTransaction};
-
-    fn ctx(max_fee: u64, blobs: usize, blob_base_fee: u64, max_gas: u64) -> FrameTxContext {
-        let tx = FrameTransaction {
-            max_fee_per_gas: max_fee,
-            // Deliberately far above the base fee: `max_fee_per_blob_gas` bounds
-            // inclusion only and must not reach `max_cost`.
-            max_fee_per_blob_gas: U256::from(blob_base_fee).saturating_mul(U256::from(1_000u64)),
-            blob_versioned_hashes: vec![H256::zero(); blobs],
-            ..Default::default()
-        };
-        FrameTxContext {
-            sender_approved: false,
-            payer_address: None,
-            frame_results: Vec::new(),
-            current_frame_index: 0,
-            sig_hash: H256::zero(),
-            tx,
-            approve_called_in_current_frame: false,
-            max_gas,
-            blob_base_fee: U256::from(blob_base_fee),
-        }
-    }
-
-    #[test]
-    fn max_cost_is_max_fee_times_limit_plus_base_rate_blob_cost() {
-        // 10 * 100_000 + 2 * 131072 * 5 = 1_000_000 + 1_310_720
-        let c = ctx(10, 2, 5, 100_000);
-        assert_eq!(compute_tx_max_cost(&c).unwrap(), U256::from(2_310_720u64));
-        // No blobs: just max_fee * max_gas.
-        let c = ctx(7, 0, 999, 21_000);
-        assert_eq!(compute_tx_max_cost(&c).unwrap(), U256::from(147_000u64));
-    }
-
-    #[test]
-    fn txparam_0x06_reports_the_same_maximum_cost_approve_debits() {
-        // TXPARAM(0x06) and the APPROVE debit must stay one definition of
-        // "maximum cost"; a split between them is a consensus bug.
-        let c = ctx(10, 2, 5, 100_000);
-        assert_eq!(
-            load_tx_param(&c, 0x06).unwrap(),
-            compute_tx_max_cost(&c).unwrap()
-        );
-    }
+    attempt_approval(vm, allowed_scope)
 }

@@ -389,7 +389,9 @@ impl MempoolInner {
         let Some(tx) = self.transaction_pool.remove(hash) else {
             return Ok(());
         };
-        if matches!(tx.tx_type(), TxType::EIP4844) {
+        // "Blob" means carrying a sidecar: an EIP-4844 tx or an EIP-8141 frame tx
+        // with blobs, whose bundle is stored the same way.
+        if tx.transaction().is_blob_carrying() {
             self.remove_blob_bundle(hash);
             // EIP-8070: prune cell data and provider tracking for this tx.
             self.cells.remove(hash);
@@ -675,17 +677,55 @@ impl MempoolInner {
     /// by regular-tx pressure.
     fn remove_oldest_regular_transaction(&mut self) -> Result<(), StoreError> {
         while self.regular_tx_count() >= self.max_mempool_size {
-            if let Some(oldest_hash) = self.txs_order.pop_front() {
-                self.remove_transaction_with_lock(&oldest_hash)?;
-            } else {
+            let Some(oldest_hash) = self.txs_order.pop_front() else {
                 warn!(
                     "Regular mempool is full but there are no transactions to remove, this should not happen and will make the mempool grow indefinitely"
                 );
                 break;
+            };
+            let is_frame_tx = self
+                .transaction_pool
+                .get(&oldest_hash)
+                .is_some_and(|tx| matches!(&**tx, Transaction::FrameTransaction(_)));
+            let victim = if is_frame_tx {
+                self.worst_frame_tx().unwrap_or(oldest_hash)
+            } else {
+                oldest_hash
+            };
+            // The arrival-order entry is spent only when it is the victim; a
+            // reprieved transaction keeps its place at the head of the queue.
+            if victim != oldest_hash {
+                self.txs_order.push_front(oldest_hash);
             }
+            self.remove_transaction_with_lock(&victim)?;
         }
 
         Ok(())
+    }
+
+    /// The frame transaction the EIP-8141 eviction order sacrifices first:
+    /// nearest expiry deadline, then lowest priority fee. Transactions with no
+    /// deadline sort last.
+    ///
+    /// The order's first tier, transactions already invalid against the current
+    /// head, is served by the revalidation after each block, which has the
+    /// head-state view this path lacks.
+    ///
+    /// Scans the pool, so it runs only when arrival order already picked a frame
+    /// transaction for eviction.
+    fn worst_frame_tx(&self) -> Option<H256> {
+        self.transaction_pool
+            .iter()
+            .filter_map(|(hash, tx)| match &**tx {
+                Transaction::FrameTransaction(frame_tx) => Some((
+                    *hash,
+                    frame_tx.expiry_deadline().unwrap_or(u64::MAX),
+                    tx.max_priority_fee().unwrap_or_default(),
+                )),
+                _ => None,
+            })
+            .min_by_key(|&(_, deadline, priority_fee)| (deadline, priority_fee))
+            .map(|(hash, _, _)| hash)
     }
 
     /// Evict blob transactions until the blob sub-pool is back under its cap.
@@ -1035,7 +1075,7 @@ impl Mempool {
     ) -> Result<(), MempoolError> {
         let mut inner = self.write()?;
         let is_frame = matches!(transaction.tx_type(), TxType::Frame);
-        let is_blob = matches!(transaction.tx_type(), TxType::EIP4844);
+        let is_blob = transaction.transaction().is_blob_carrying();
 
         // When inserting a blob tx + sidecar atomically, re-check for an existing
         // identical hash under the write lock before admission/replacement. Two
@@ -1479,8 +1519,8 @@ impl Mempool {
         filter: &PendingTxFilter,
     ) -> Result<SeededHashMap<Address, Vec<MempoolTransaction>>, StoreError> {
         let filter_tx = |tx: &Transaction| -> bool {
-            // Filter by tx type
-            let is_blob_tx = matches!(tx, Transaction::EIP4844Transaction(_));
+            // Filter by blob-carrying: an EIP-4844 tx or a frame tx with blobs
+            let is_blob_tx = tx.is_blob_carrying();
             if filter.only_plain_txs && is_blob_tx || filter.only_blob_txs && !is_blob_tx {
                 return false;
             }
@@ -1501,13 +1541,23 @@ impl Mempool {
             }
 
             // Filter by blob gas fee
-            if is_blob_tx
-                && let Some(blob_fee) = filter.blob_fee
-                && tx
-                    .max_fee_per_blob_gas()
-                    .is_none_or(|fee| fee < blob_fee.into())
-            {
-                return false;
+            if is_blob_tx && let Some(blob_fee) = filter.blob_fee {
+                let covers_blob_fee = match tx {
+                    // EIP-8141: one `max_fee` budget pays for the blob gas too, so it
+                    // must cover the worst case at both base fees.
+                    Transaction::FrameTransaction(frame_tx) => frame_tx
+                        .fee_budget(
+                            U256::from(filter.base_fee.unwrap_or_default()),
+                            U256::from(blob_fee),
+                        )
+                        .is_some(),
+                    _ => tx
+                        .max_fee_per_blob_gas()
+                        .is_some_and(|fee| fee >= blob_fee.into()),
+                };
+                if !covers_blob_fee {
+                    return false;
+                }
             }
             true
         };
@@ -2427,9 +2477,7 @@ impl Mempool {
         // one too. Matching on `EIP4844Transaction` alone would classify such
         // a frame tx as non-blob, so a frame↔frame replacement would take the
         // 10% bump and skip the blob-fee comparison entirely — the cheap
-        // sidecar re-propagation the 100% bump exists to prevent. Admission
-        // rejects blob-carrying frame txs today (`FrameTxBlobsUnsupported`),
-        // so this is not yet reachable, but it goes live with #7038.
+        // sidecar re-propagation the 100% bump exists to prevent.
         let new_is_blob = tx.is_blob_carrying();
         let old_is_blob = tx_in_pool.transaction().is_blob_carrying();
         if new_is_blob != old_is_blob {
@@ -2477,8 +2525,10 @@ impl Mempool {
         // pooled tx (whose per-field maxes are `None`).
         let bumped_fee_cap = is_bumped_u256(tx_in_pool.gas_fee_cap(), tx.gas_fee_cap(), bump);
         let bumped_tip = is_bumped_u256(tx_in_pool.gas_tip_cap(), tx.gas_tip_cap(), bump);
-        // Blob fee dimension (both sides are blob txs here, per the gate).
-        let bumped_blob = if new_is_blob {
+        // Blob fee dimension (both sides are blob txs here, per the gate). An
+        // EIP-8141 frame tx has none: its `max_fee` budget, compared above as the
+        // fee cap, pays for its blob gas too.
+        let bumped_blob = if new_is_blob && !matches!(tx, Transaction::FrameTransaction(_)) {
             is_bumped_u256(
                 tx_in_pool.max_fee_per_blob_gas().unwrap_or_default(),
                 tx.max_fee_per_blob_gas().unwrap_or_default(),

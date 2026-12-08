@@ -7,7 +7,7 @@ use ethrex_common::{
     types::{
         BlockHash, BlockNumber, EIP1559Transaction, EIP2930Transaction, EIP7702Transaction,
         EnvelopeTxType, FeeTokenTransaction, FrameTransaction, LegacyTransaction,
-        PrivilegedL2Transaction, Transaction, WrappedEIP4844Transaction,
+        PrivilegedL2Transaction, Transaction, WrappedEIP4844Transaction, WrappedFrameTransaction,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -125,6 +125,8 @@ pub enum SendRawTransactionRequest {
     PrivilegedL2(PrivilegedL2Transaction),
     FeeToken(FeeTokenTransaction),
     Frame(FrameTransaction),
+    /// A blob-carrying frame transaction in its EIP-7594 network wrapper.
+    FrameWithBlobs(WrappedFrameTransaction),
 }
 
 impl SendRawTransactionRequest {
@@ -140,6 +142,9 @@ impl SendRawTransactionRequest {
             }
             SendRawTransactionRequest::FeeToken(t) => Transaction::FeeTokenTransaction(t.clone()),
             SendRawTransactionRequest::Frame(t) => Transaction::FrameTransaction(t.clone()),
+            SendRawTransactionRequest::FrameWithBlobs(t) => {
+                Transaction::FrameTransaction(t.tx.clone())
+            }
         }
     }
 
@@ -165,6 +170,10 @@ impl SendRawTransactionRequest {
                     EnvelopeTxType::EIP7702 => {
                         EIP7702Transaction::decode(tx_bytes).map(SendRawTransactionRequest::EIP7702)
                     }
+                    EnvelopeTxType::Frame if WrappedFrameTransaction::is_wrapped(tx_bytes)? => {
+                        WrappedFrameTransaction::decode(tx_bytes)
+                            .map(SendRawTransactionRequest::FrameWithBlobs)
+                    }
                     EnvelopeTxType::Frame => {
                         FrameTransaction::decode(tx_bytes).map(SendRawTransactionRequest::Frame)
                     }
@@ -185,7 +194,7 @@ mod tests {
     use super::*;
     use ethrex_common::{
         Bytes, U256,
-        types::{AuthorizationTuple, EIP4844Transaction, Frame, FrameSignature, TxKind},
+        types::{AuthorizationTuple, EIP4844Transaction, Frame, TxKind},
     };
 
     /// The transaction as it serialized when derived with its `Transaction` flattened: the
@@ -337,6 +346,7 @@ mod tests {
                         flags: 0,
                         target: None,
                         gas_limit: 50_000,
+                        state_gas_limit: 0,
                         value: U256::zero(),
                         data: Bytes::from_static(b"verify"),
                     },
@@ -345,19 +355,13 @@ mod tests {
                         flags: 1,
                         target: Some(Address::repeat_byte(0x13)),
                         gas_limit: 80_000,
+                        state_gas_limit: 25_000,
                         value: U256::from(100),
                         data: Bytes::new(),
                     },
                 ],
-                signatures: vec![FrameSignature {
-                    scheme: 0,
-                    signer: Some(Address::repeat_byte(0x14)),
-                    msg: Bytes::from_static(b"msg"),
-                    signature: Bytes::from_static(&[0xab; 65]),
-                }],
-                max_priority_fee_per_gas: 4,
-                max_fee_per_gas: 40,
-                max_fee_per_blob_gas: U256::from(2),
+                max_fee: U256::from(40_000_000),
+                max_priority_fee_per_gas: U256::from(4),
                 blob_versioned_hashes: vec![H256::repeat_byte(0x03)],
                 ..Default::default()
             }),
@@ -421,5 +425,45 @@ mod tests {
             let read: RpcTransaction = serde_json::from_slice(&written).unwrap();
             assert_eq!(serde_json::to_vec(&read).unwrap(), written);
         }
+    }
+
+    // The execution-apis frame transaction schema names the frame fields `target`, `executionGas`
+    // and `stateGas`, and carries the sender as `from`, like every other transaction type. A
+    // `sender` key would repeat `from` under a name the schema does not define.
+    #[test]
+    fn frame_transaction_json_follows_the_execution_apis_schema() {
+        let sender = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0x22);
+        let tx = Transaction::FrameTransaction(FrameTransaction {
+            sender,
+            frames: vec![Frame {
+                mode: 2,
+                flags: 0,
+                target: Some(target),
+                gas_limit: 0x5208,
+                state_gas_limit: 0x100,
+                value: U256::one(),
+                data: Bytes::from_static(&[0xab]),
+            }],
+            ..Default::default()
+        });
+
+        let json = serde_json::to_value(RpcTransaction::build(tx, None, None, None).unwrap())
+            .expect("serialize");
+
+        assert_eq!(json["from"], format!("{sender:#x}"));
+        assert!(json.get("sender").is_none(), "the sender is `from` only");
+        assert_eq!(
+            json["frames"][0],
+            serde_json::json!({
+                "mode": "0x2",
+                "flags": "0x0",
+                "target": format!("{target:#x}"),
+                "executionGas": "0x5208",
+                "stateGas": "0x100",
+                "value": "0x1",
+                "data": "0xab",
+            })
+        );
     }
 }

@@ -178,7 +178,7 @@ pub enum Opcode {
     FRAMEDATALOAD = 0xB1,
     FRAMEDATACOPY = 0xB2,
     FRAMEPARAM = 0xB3,
-    SIGPARAM = 0xB4,
+    HASCLAIM = 0xB4,
     // EIP-8024
     DUPN = 0xE6,
     SWAPN = 0xE7,
@@ -339,7 +339,7 @@ impl From<u8> for Opcode {
             table[0xB1] = Opcode::FRAMEDATALOAD;
             table[0xB2] = Opcode::FRAMEDATACOPY;
             table[0xB3] = Opcode::FRAMEPARAM;
-            table[0xB4] = Opcode::SIGPARAM;
+            table[0xB4] = Opcode::HASCLAIM;
             table[0x51] = Opcode::MLOAD;
             table[0x52] = Opcode::MSTORE;
             table[0x53] = Opcode::MSTORE8;
@@ -679,7 +679,78 @@ impl<'a> VM<'a> {
         opcode_table[Opcode::FRAMEDATALOAD as usize] = OpCodeFn::new::<OpFrameDataLoadHandler>();
         opcode_table[Opcode::FRAMEDATACOPY as usize] = OpCodeFn::new::<OpFrameDataCopyHandler>();
         opcode_table[Opcode::FRAMEPARAM as usize] = OpCodeFn::new::<OpFrameParamHandler>();
-        opcode_table[Opcode::SIGPARAM as usize] = OpCodeFn::new::<OpSigParamHandler>();
+        opcode_table[Opcode::HASCLAIM as usize] = OpCodeFn::new::<OpHasClaimHandler>();
+
+        opcode_table
+    }
+
+    /// The opcode table of the pure context a proof frame's verifier runs in
+    /// (EIP-8141 §Pure Context).
+    ///
+    /// A verifier computes a function of its input, `key || msg || proof`, and its
+    /// gas limit, using only its own code and the active precompiles. On top of
+    /// the `STATICCALL` restrictions, which the frame's static flag enforces, the
+    /// table makes every instruction that reads anything else an exceptional halt.
+    /// Swapping the table costs the ordinary dispatch loop nothing.
+    pub(crate) fn pure_opcode_table() -> &'static [OpCodeFn; 256] {
+        static PURE: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_pure();
+        &PURE
+    }
+
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
+    const fn build_opcode_table_pure() -> [OpCodeFn; 256] {
+        let fork_table: [OpCodeFn; 256] = Self::build_opcode_table_hegota();
+        let halt = OpCodeFn::new::<OpInvalidHandler>();
+        let mut opcode_table: [OpCodeFn; 256] = [halt; 256];
+
+        // Only the admitted instructions keep their handler; every other one halts,
+        // including any instruction a later EIP adds without admitting it here.
+        let admitted: [(u8, u8); 14] = [
+            // Arithmetic, comparison, bitwise logic and hashing.
+            (Opcode::STOP as u8, Opcode::SIGNEXTEND as u8),
+            (Opcode::LT as u8, Opcode::CLZ as u8),
+            (Opcode::KECCAK256 as u8, Opcode::KECCAK256 as u8),
+            // The verifier's input, its own code and return data.
+            (Opcode::CALLVALUE as u8, Opcode::CODECOPY as u8),
+            (Opcode::RETURNDATASIZE as u8, Opcode::RETURNDATACOPY as u8),
+            // Stack, memory and control flow.
+            (Opcode::POP as u8, Opcode::MSTORE8 as u8),
+            (Opcode::JUMP as u8, Opcode::JUMPDEST as u8),
+            (Opcode::MCOPY as u8, Opcode::MCOPY as u8),
+            (Opcode::PUSH0 as u8, Opcode::SWAP16 as u8),
+            (Opcode::DUPN as u8, Opcode::EXCHANGE as u8),
+            // State writes, which halt as in any static call.
+            (Opcode::SSTORE as u8, Opcode::SSTORE as u8),
+            (Opcode::TSTORE as u8, Opcode::TSTORE as u8),
+            (Opcode::LOG0 as u8, Opcode::LOG4 as u8),
+            // Creation, return, revert and self-destruct; CREATE and CREATE2 halt
+            // as state writes in a static call.
+            (Opcode::CREATE as u8, Opcode::CREATE as u8),
+        ];
+        let mut range = 0;
+        while range < admitted.len() {
+            let (first, last) = admitted[range];
+            let mut opcode = first as usize;
+            while opcode <= last as usize {
+                opcode_table[opcode] = fork_table[opcode];
+                opcode = opcode.saturating_add(1);
+            }
+            range = range.saturating_add(1);
+        }
+        let singles = [
+            Opcode::RETURN,
+            Opcode::REVERT,
+            Opcode::CREATE2,
+            Opcode::SELFDESTRUCT,
+        ];
+        let mut single = 0;
+        while single < singles.len() {
+            let opcode = singles[single] as usize;
+            opcode_table[opcode] = fork_table[opcode];
+            single = single.saturating_add(1);
+        }
+        // Calls: only a STATICCALL to an active precompile.
+        opcode_table[Opcode::STATICCALL as usize] = OpCodeFn::new::<OpPureStaticCallHandler>();
 
         opcode_table
     }

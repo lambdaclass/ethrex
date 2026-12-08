@@ -317,6 +317,9 @@ pub enum P2PTransaction {
     EIP7702Transaction(EIP7702Transaction),
     FeeTokenTransaction(FeeTokenTransaction),
     FrameTransaction(FrameTransaction),
+    /// An EIP-8141 frame transaction carrying blobs, in its EIP-7594 network
+    /// wrapper. A blobless frame transaction travels as `FrameTransaction`.
+    FrameTransactionWithBlobs(WrappedFrameTransaction),
 }
 
 impl TryInto<Transaction> for P2PTransaction {
@@ -330,6 +333,62 @@ impl TryInto<Transaction> for P2PTransaction {
             P2PTransaction::EIP7702Transaction(itx) => Ok(Transaction::EIP7702Transaction(itx)),
             P2PTransaction::FrameTransaction(itx) => Ok(Transaction::FrameTransaction(itx)),
             _ => Err("Can't convert blob p2p transaction into regular transaction. Blob bundle would be lost.".to_string()),
+        }
+    }
+}
+
+impl P2PTransaction {
+    /// The network form of a blob-carrying `tx` with its `blobs_bundle`: the
+    /// EIP-7594 wrapper of an EIP-4844 transaction or of an EIP-8141 frame
+    /// transaction with blobs. `None` for a transaction that carries no blobs.
+    pub fn with_blobs_bundle(tx: Transaction, blobs_bundle: BlobsBundle) -> Option<Self> {
+        let wrapper_version = (blobs_bundle.version != 0).then_some(blobs_bundle.version);
+        match tx {
+            Transaction::EIP4844Transaction(tx) => Some(Self::EIP4844TransactionWithBlobs(
+                WrappedEIP4844Transaction {
+                    tx,
+                    wrapper_version,
+                    blobs_bundle,
+                },
+            )),
+            Transaction::FrameTransaction(tx) if !tx.blob_versioned_hashes.is_empty() => {
+                Some(Self::FrameTransactionWithBlobs(WrappedFrameTransaction {
+                    tx,
+                    wrapper_version,
+                    blobs_bundle,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// Splits a transaction received from a peer into the transaction and, for a
+    /// network-wrapped blob-carrying one, its blobs bundle.
+    pub fn into_transaction_and_blobs(self) -> Result<(Transaction, Option<BlobsBundle>), String> {
+        match self {
+            Self::EIP4844TransactionWithBlobs(wrapped) => Ok((
+                Transaction::EIP4844Transaction(wrapped.tx),
+                Some(wrapped.blobs_bundle),
+            )),
+            Self::FrameTransactionWithBlobs(wrapped) => Ok((
+                Transaction::FrameTransaction(wrapped.tx),
+                Some(wrapped.blobs_bundle),
+            )),
+            other => Ok((other.try_into()?, None)),
+        }
+    }
+
+    /// The versioned hashes and blobs bundle of a network-wrapped blob-carrying
+    /// transaction.
+    pub fn blob_parts(&self) -> Option<(&[H256], &BlobsBundle)> {
+        match self {
+            Self::EIP4844TransactionWithBlobs(wrapped) => {
+                Some((&wrapped.tx.blob_versioned_hashes, &wrapped.blobs_bundle))
+            }
+            Self::FrameTransactionWithBlobs(wrapped) => {
+                Some((&wrapped.tx.blob_versioned_hashes, &wrapped.blobs_bundle))
+            }
+            _ => None,
         }
     }
 }
@@ -365,7 +424,13 @@ impl RLPDecode for P2PTransaction {
                     P2PTransaction::EIP7702Transaction(EIP7702Transaction::decode(tx_encoding)?)
                 }
                 EnvelopeTxType::Frame => {
-                    P2PTransaction::FrameTransaction(FrameTransaction::decode(tx_encoding)?)
+                    if WrappedFrameTransaction::is_wrapped(tx_encoding)? {
+                        P2PTransaction::FrameTransactionWithBlobs(WrappedFrameTransaction::decode(
+                            tx_encoding,
+                        )?)
+                    } else {
+                        P2PTransaction::FrameTransaction(FrameTransaction::decode(tx_encoding)?)
+                    }
                 }
                 EnvelopeTxType::FeeToken => {
                     P2PTransaction::FeeTokenTransaction(FeeTokenTransaction::decode(tx_encoding)?)
@@ -429,6 +494,67 @@ impl RLPDecode for WrappedEIP4844Transaction {
         let (proofs, decoder) = decoder.decode_field("proofs")?;
 
         let wrapped = WrappedEIP4844Transaction {
+            tx,
+            wrapper_version,
+            blobs_bundle: BlobsBundle {
+                blobs,
+                commitments,
+                proofs,
+                version: wrapper_version.unwrap_or_default(),
+            },
+        };
+        Ok((wrapped, decoder.finish()?))
+    }
+}
+
+/// An EIP-8141 frame transaction carrying blobs, in the network wrapper EIP-8141
+/// takes from EIP-7594: `rlp([tx_payload_body, wrapper_version, blobs, commitments,
+/// cell_proofs])`. It is used wherever an EIP-4844 transaction travels with its
+/// sidecar (`PooledTransactions`, `eth_sendRawTransaction`), and never inside a
+/// block body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrappedFrameTransaction {
+    pub tx: FrameTransaction,
+    pub wrapper_version: Option<u8>,
+    pub blobs_bundle: BlobsBundle,
+}
+
+impl WrappedFrameTransaction {
+    /// Whether a type-6 payload is the network wrapper rather than a bare frame
+    /// transaction: the wrapper's first item is the transaction body, a list, where
+    /// a bare transaction's first item is its `chain_id`.
+    pub fn is_wrapped(rlp: &[u8]) -> Result<bool, RLPDecodeError> {
+        let (is_list, payload, _) = decode_rlp_item(rlp)?;
+        if !is_list {
+            return Err(RLPDecodeError::UnexpectedString);
+        }
+        let (first_is_list, _, _) = decode_rlp_item(payload)?;
+        Ok(first_is_list)
+    }
+}
+
+impl RLPEncode for WrappedFrameTransaction {
+    fn encode(&self, buf: &mut dyn bytes::BufMut) {
+        let encoder = Encoder::new(buf);
+        encoder
+            .encode_field(&self.tx)
+            .encode_optional_field(&self.wrapper_version)
+            .encode_field(&self.blobs_bundle.blobs)
+            .encode_field(&self.blobs_bundle.commitments)
+            .encode_field(&self.blobs_bundle.proofs)
+            .finish();
+    }
+}
+
+impl RLPDecode for WrappedFrameTransaction {
+    fn decode_unfinished(rlp: &[u8]) -> Result<(WrappedFrameTransaction, &[u8]), RLPDecodeError> {
+        let decoder = Decoder::new(rlp)?;
+        let (tx, decoder) = decoder.decode_field("tx")?;
+        let (wrapper_version, decoder) = decoder.decode_optional_field();
+        let (blobs, decoder) = decoder.decode_field("blobs")?;
+        let (commitments, decoder) = decoder.decode_field("commitments")?;
+        let (proofs, decoder) = decoder.decode_field("proofs")?;
+        let wrapped = WrappedFrameTransaction {
             tx,
             wrapper_version,
             blobs_bundle: BlobsBundle {
@@ -810,7 +936,7 @@ impl Transaction {
     }
 
     fn calc_effective_gas_price(&self, base_fee_per_gas: Option<u64>) -> Option<U256> {
-        let base_fee = base_fee_per_gas?;
+        let base_fee = U256::from(base_fee_per_gas?);
         let max_fee = self.max_fee_per_gas()?;
         if max_fee < base_fee {
             // This is invalid, can't calculate
@@ -818,7 +944,7 @@ impl Transaction {
         }
 
         let priority_fee_per_gas = min(self.max_priority_fee()?, max_fee.saturating_sub(base_fee));
-        Some(U256::from(priority_fee_per_gas) + U256::from(base_fee))
+        Some(priority_fee_per_gas + base_fee)
     }
 
     pub fn effective_gas_price(&self, base_fee_per_gas: Option<u64>) -> Option<U256> {
@@ -828,21 +954,29 @@ impl Transaction {
             TxType::EIP1559 => self.calc_effective_gas_price(base_fee_per_gas),
             TxType::EIP4844 => self.calc_effective_gas_price(base_fee_per_gas),
             TxType::EIP7702 => self.calc_effective_gas_price(base_fee_per_gas),
-            TxType::Frame => self.calc_effective_gas_price(base_fee_per_gas),
+            // An EIP-8141 frame transaction has no fee cap per gas: its price comes
+            // from the `max_fee` budget, the blob base fee and the gas it uses (see
+            // `FrameFeeBudget`).
+            TxType::Frame => None,
             TxType::FeeToken => self.calc_effective_gas_price(base_fee_per_gas),
             TxType::Privileged => Some(self.gas_price()),
         }
     }
 
     pub fn cost_without_base_fee(&self) -> Option<U256> {
+        // EIP-8141: `max_fee` bounds everything the payer can be charged, at any
+        // base fees. A frame transaction moves no value at the top level.
+        if let Transaction::FrameTransaction(tx) = self {
+            return Some(tx.max_fee);
+        }
         let price = match self.tx_type() {
             TxType::Legacy => self.gas_price(),
             TxType::EIP2930 => self.gas_price(),
-            TxType::EIP1559 => U256::from(self.max_fee_per_gas()?),
-            TxType::EIP4844 => U256::from(self.max_fee_per_gas()?),
-            TxType::EIP7702 => U256::from(self.max_fee_per_gas()?),
-            TxType::Frame => U256::from(self.max_fee_per_gas()?),
-            TxType::FeeToken => U256::from(self.max_fee_per_gas()?),
+            TxType::EIP1559 => self.max_fee_per_gas()?,
+            TxType::EIP4844 => self.max_fee_per_gas()?,
+            TxType::EIP7702 => self.max_fee_per_gas()?,
+            TxType::Frame => return None, // returned above
+            TxType::FeeToken => self.max_fee_per_gas()?,
             TxType::Privileged => self.gas_price(),
         };
 
@@ -1862,7 +1996,7 @@ impl Transaction {
             Transaction::EIP4844Transaction(tx) => U256::from(tx.max_fee_per_gas),
             Transaction::PrivilegedL2Transaction(tx) => U256::from(tx.max_fee_per_gas),
             Transaction::FeeTokenTransaction(tx) => U256::from(tx.max_fee_per_gas),
-            Transaction::FrameTransaction(tx) => U256::from(tx.max_fee_per_gas),
+            Transaction::FrameTransaction(tx) => tx.max_fee_per_gas_share(),
         }
     }
 
@@ -1892,15 +2026,18 @@ impl Transaction {
         }
     }
 
-    pub fn max_priority_fee(&self) -> Option<u64> {
+    /// Widened to `U256` for the same reason as [`Self::max_fee_per_gas`].
+    pub fn max_priority_fee(&self) -> Option<U256> {
         match self {
             Transaction::LegacyTransaction(_tx) => None,
             Transaction::EIP2930Transaction(_tx) => None,
-            Transaction::EIP1559Transaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::EIP4844Transaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::EIP7702Transaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::PrivilegedL2Transaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::FeeTokenTransaction(tx) => Some(tx.max_priority_fee_per_gas),
+            Transaction::EIP1559Transaction(tx) => Some(U256::from(tx.max_priority_fee_per_gas)),
+            Transaction::EIP4844Transaction(tx) => Some(U256::from(tx.max_priority_fee_per_gas)),
+            Transaction::EIP7702Transaction(tx) => Some(U256::from(tx.max_priority_fee_per_gas)),
+            Transaction::PrivilegedL2Transaction(tx) => {
+                Some(U256::from(tx.max_priority_fee_per_gas))
+            }
+            Transaction::FeeTokenTransaction(tx) => Some(U256::from(tx.max_priority_fee_per_gas)),
             Transaction::FrameTransaction(tx) => Some(tx.max_priority_fee_per_gas),
         }
     }
@@ -1995,24 +2132,23 @@ impl Transaction {
             Transaction::EIP7702Transaction(_) => None,
             Transaction::PrivilegedL2Transaction(_) => None,
             Transaction::FeeTokenTransaction(_) => None,
-            Transaction::FrameTransaction(tx) => {
-                if tx.blob_versioned_hashes.is_empty() {
-                    None
-                } else {
-                    Some(tx.max_fee_per_blob_gas)
-                }
-            }
+            // EIP-8141 pays blob gas from the `max_fee` budget: there is no fee cap
+            // per blob gas, even when the transaction carries blobs.
+            Transaction::FrameTransaction(_) => None,
         }
     }
 
     /// Whether this transaction carries blob data, and therefore an expensive
     /// EIP-4844 sidecar. True for EIP-4844 transactions and for EIP-8141 frame
-    /// transactions with a non-empty `blob_versioned_hashes` — matching for
-    /// which types [`Self::max_fee_per_blob_gas`] yields a fee. Prefer this
-    /// over matching on `EIP4844Transaction` alone when the question is "does
-    /// this tx have a sidecar to re-propagate".
+    /// transactions with a non-empty `blob_versioned_hashes`. Prefer this over
+    /// matching on `EIP4844Transaction` alone when the question is "does this tx
+    /// have a sidecar to re-propagate".
     pub fn is_blob_carrying(&self) -> bool {
-        self.max_fee_per_blob_gas().is_some()
+        match self {
+            Transaction::EIP4844Transaction(_) => true,
+            Transaction::FrameTransaction(tx) => !tx.blob_versioned_hashes.is_empty(),
+            _ => false,
+        }
     }
 
     pub fn is_contract_creation(&self) -> bool {
@@ -2032,22 +2168,30 @@ impl Transaction {
         matches!(self, Transaction::PrivilegedL2Transaction(_))
     }
 
-    pub fn max_fee_per_gas(&self) -> Option<u64> {
+    /// The transaction's `max_fee_per_gas`, widened to `U256` like
+    /// [`Self::max_priority_fee`]. `None` for an EIP-8141 frame transaction, whose
+    /// `max_fee` caps its total fee rather than its price per gas.
+    pub fn max_fee_per_gas(&self) -> Option<U256> {
         match self {
             Transaction::LegacyTransaction(_tx) => None,
             Transaction::EIP2930Transaction(_tx) => None,
-            Transaction::EIP1559Transaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::EIP4844Transaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::EIP7702Transaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::PrivilegedL2Transaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::FeeTokenTransaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::FrameTransaction(tx) => Some(tx.max_fee_per_gas),
+            Transaction::EIP1559Transaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::EIP4844Transaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::EIP7702Transaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::PrivilegedL2Transaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::FeeTokenTransaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::FrameTransaction(_) => None,
         }
     }
 
     fn compute_hash(&self, crypto: &dyn Crypto) -> H256 {
-        if let Transaction::PrivilegedL2Transaction(tx) = self {
-            return tx.get_privileged_hash().unwrap_or_default();
+        match self {
+            Transaction::PrivilegedL2Transaction(tx) => {
+                return tx.get_privileged_hash().unwrap_or_default();
+            }
+            // EIP-8141: a frame transaction's hash is not that of its encoding.
+            Transaction::FrameTransaction(tx) => return tx.compute_tx_hash(),
+            _ => {}
         }
         H256(crypto.keccak256(&self.encode_canonical_to_vec()))
     }
@@ -2056,8 +2200,13 @@ impl Transaction {
     /// caller-writable `inner_hash` and `cached_canonical` cells so `GLOBAL_SIGNER_CACHE` lookups
     /// and promotions are always bound to this transaction's own signed payload.
     fn compute_verified_hash(&self, crypto: &dyn Crypto) -> H256 {
-        if let Transaction::PrivilegedL2Transaction(tx) = self {
-            return tx.get_privileged_hash().unwrap_or_default();
+        match self {
+            Transaction::PrivilegedL2Transaction(tx) => {
+                return tx.get_privileged_hash().unwrap_or_default();
+            }
+            // EIP-8141: a frame transaction's hash is not that of its encoding.
+            Transaction::FrameTransaction(tx) => return tx.compute_tx_hash(),
+            _ => {}
         }
         let mut buf = Vec::with_capacity(self.encode_canonical_len());
         self.encode_canonical(&mut buf);
@@ -2665,21 +2814,33 @@ impl Transaction {
     }
 
     pub fn gas_tip_cap(&self) -> U256 {
-        self.max_priority_fee()
-            .map(U256::from)
-            .unwrap_or_else(|| self.gas_price())
+        self.max_priority_fee().unwrap_or_else(|| self.gas_price())
     }
 
+    /// The fee cap compared by the mempool's replacement rule. For an EIP-8141 frame
+    /// transaction it is the `max_fee` budget, which its replacement must raise.
     pub fn gas_fee_cap(&self) -> U256 {
-        self.max_fee_per_gas()
-            .map(U256::from)
-            .unwrap_or_else(|| self.gas_price())
+        if let Transaction::FrameTransaction(tx) = self {
+            return tx.max_fee;
+        }
+        self.max_fee_per_gas().unwrap_or_else(|| self.gas_price())
     }
 
     /// Returns the effective tip per gas for this transaction.
     /// Returns `None` if the transaction's fee cap is below the base fee (i.e. the
     /// transaction cannot pay for its inclusion).
+    ///
+    /// For an EIP-8141 frame transaction the tip per gas is what the `max_fee`
+    /// budget pays on each unit of `max_gas` once the base fee is covered. The blob
+    /// base fee is not known here, so blob gas is left out of that requirement:
+    /// the result orders transactions, and the exact fee budget is checked when the
+    /// transaction executes.
     pub fn effective_gas_tip(&self, base_fee: Option<u64>) -> Option<U256> {
+        if let Transaction::FrameTransaction(tx) = self {
+            let base_fee = U256::from(base_fee.unwrap_or_default());
+            let budget = tx.fee_budget(base_fee, U256::zero())?;
+            return Some(budget.gas_price - base_fee);
+        }
         let tip_cap = self.gas_tip_cap();
         let Some(base_fee) = base_fee else {
             return Some(tip_cap);
@@ -2858,16 +3019,21 @@ pub enum FrameMode {
     Default = 0,
     Verify = 1,
     Sender = 2,
+    /// `PROOF`: the frame asserts a claim `(verifier, key, msg)` and carries the
+    /// proof its verifier checks. Proof frames lead the frame list, run their
+    /// verifier in a pure context, and invalidate the transaction when the claim
+    /// does not hold.
+    Proof = 3,
 }
 
 impl FrameMode {
-    /// Convert from the lower 8 bits of the mode field.
-    /// Returns None for reserved values (3-255).
+    /// Convert from the `mode` field. Returns None for undefined values (4-255).
     pub fn from_u8(val: u8) -> Option<Self> {
         match val {
             0 => Some(FrameMode::Default),
             1 => Some(FrameMode::Verify),
             2 => Some(FrameMode::Sender),
+            3 => Some(FrameMode::Proof),
             _ => None,
         }
     }
@@ -2879,25 +3045,33 @@ impl From<FrameMode> for u8 {
             FrameMode::Default => 0,
             FrameMode::Verify => 1,
             FrameMode::Sender => 2,
+            FrameMode::Proof => 3,
         }
     }
 }
 
 /// EIP-8141 Frame: a single execution step within a frame transaction.
 ///
-/// `mode` is the execution mode (0=DEFAULT, 1=VERIFY, 2=SENDER; 3-255 reserved).
+/// `mode` is the execution mode (0=DEFAULT, 1=VERIFY, 2=SENDER, 3=PROOF;
+/// 4-255 undefined).
 /// `flags` bits: 0-1 = APPROVE scope restriction, 2 = atomic batch flag (valid
-/// on DEFAULT and SENDER frames only), 3-7 reserved (must be zero).
+/// on DEFAULT and SENDER frames only), 3-7 reserved (must be zero). A proof
+/// frame sets no flags.
 #[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct Frame {
     pub mode: u8,
     pub flags: u8,
     #[rkyv(with=rkyv::with::Map<crate::rkyv_utils::H160Wrapper>)]
     pub target: Option<Address>,
+    /// `limits.execution` -- the frame's execution-gas budget.
     pub gas_limit: u64,
-    // Per EIP-8141 the frame is a 6-tuple [mode, flags, target, gas_limit, value, data].
-    // Only SENDER frames may carry a non-zero value; see
-    // `validate_static_constraints`.
+    /// `limits.state` -- the frame's EIP-8037 state-gas budget. The two
+    /// dimensions are independent: neither can be spent in pursuit of the other,
+    /// and unused gas in one is not available to the other.
+    pub state_gas_limit: u64,
+    // Per EIP-8141 the frame is a 6-tuple [mode, flags, target, limits, value, data]
+    // where `limits` is itself the 2-list [execution, state]. Only SENDER frames
+    // may carry a non-zero value; see `validate_static_constraints`.
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
     pub value: U256,
     #[rkyv(with=crate::rkyv_utils::BytesWrapper)]
@@ -2920,6 +3094,40 @@ impl Frame {
         (self.flags >> 2) & 1 == 1
     }
 
+    /// Whether this is a proof frame (`mode == PROOF`).
+    pub fn is_proof(&self) -> bool {
+        self.mode == FrameMode::Proof as u8
+    }
+
+    /// The claim a proof frame's data opens with, `key || msg`. Shorter than
+    /// `PROOF_CLAIM_LENGTH` only for a frame static validation rejects.
+    pub fn proof_claim(&self) -> &[u8] {
+        self.data.get(..PROOF_CLAIM_LENGTH).unwrap_or(&self.data)
+    }
+
+    /// The proof of a proof frame: its data after the claim.
+    pub fn proof_bytes(&self) -> &[u8] {
+        self.data.get(PROOF_CLAIM_LENGTH..).unwrap_or(&[])
+    }
+
+    /// The `key` of a proof frame's claim. Zero when the data cannot hold one,
+    /// which static validation rejects.
+    pub fn proof_key(&self) -> H256 {
+        self.data
+            .get(..32)
+            .map(H256::from_slice)
+            .unwrap_or_default()
+    }
+
+    /// The `msg` of a proof frame's claim as it is encoded: zero stands for the
+    /// canonical signature hash.
+    pub fn proof_msg(&self) -> H256 {
+        self.data
+            .get(32..PROOF_CLAIM_LENGTH)
+            .map(H256::from_slice)
+            .unwrap_or_default()
+    }
+
     /// An expiry verifier frame is a VERIFY frame targeting EXPIRY_VERIFIER
     /// (EIP-8141).
     pub fn is_expiry_verifier(&self) -> bool {
@@ -2939,7 +3147,7 @@ impl RLPEncode for Frame {
             .encode_field(&(self.mode as u64))
             .encode_field(&(self.flags as u64))
             .encode_field(&target_kind)
-            .encode_field(&self.gas_limit)
+            .encode_field(&(self.gas_limit, self.state_gas_limit))
             .encode_field(&self.value)
             .encode_field(&self.data)
             .finish();
@@ -2960,7 +3168,8 @@ impl RLPDecode for Frame {
             TxKind::Call(addr) => Some(addr),
             TxKind::Create => None,
         };
-        let (gas_limit, decoder) = decoder.decode_field("gas_limit")?;
+        let ((gas_limit, state_gas_limit), decoder): ((u64, u64), _) =
+            decoder.decode_field("limits")?;
         let (value, decoder): (U256, _) = decoder.decode_field("value")?;
         let (data, decoder) = decoder.decode_field("data")?;
         let frame = Frame {
@@ -2968,6 +3177,7 @@ impl RLPDecode for Frame {
             flags,
             target,
             gas_limit,
+            state_gas_limit,
             value,
             data,
         };
@@ -2975,61 +3185,35 @@ impl RLPDecode for Frame {
     }
 }
 
-/// EIP-8141 transaction signature. RLP: `[scheme, signer, msg, signature]`.
-/// `scheme`: 0 = ARBITRARY (`signer` MUST be empty; `signature` is arbitrary bytes),
-/// 1 = SECP256K1 (sig = v||r||s, 65 bytes), 2 = P256 (sig = r||s||qx||qy, 128 bytes).
-/// `signer`: `None` (empty) is required for ARBITRARY and allowed for SECP256K1/P256
-/// (empty ⇒ the resolved signer is `tx.sender`, for introspection too); `Some(addr)` pins it.
-/// `msg`: empty = signs compute_sig_hash(tx); 32 bytes = signs that explicit digest.
-/// Raw `signature` bytes are intentionally not EVM-introspectable.
-#[derive(Clone, Debug, PartialEq, Eq, Default, RSerialize, RDeserialize, Archive)]
-pub struct FrameSignature {
-    pub scheme: u8,
-    #[rkyv(with=rkyv::with::Map<crate::rkyv_utils::H160Wrapper>)]
-    pub signer: Option<Address>,
-    #[rkyv(with=crate::rkyv_utils::BytesWrapper)]
-    pub msg: Bytes,
-    #[rkyv(with=crate::rkyv_utils::BytesWrapper)]
-    pub signature: Bytes,
-}
+/// A frame as the canonical signature hash sees it (EIP-8141 §Signature Hash).
+/// Every frame is encoded as it is, except a proof frame, whose `data` becomes the
+/// list `[claim, len(proof)]`. A proof over the signature hash cannot commit to its
+/// own bytes, but committing to their length fixes what the payer is charged for
+/// them.
+struct SigHashFrame<'a>(&'a Frame);
 
-impl RLPEncode for FrameSignature {
+impl RLPEncode for SigHashFrame<'_> {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
-        // `signer` encodes as an address or RLP null (empty) for `None`, mirroring
-        // `Frame.target`; an empty signer is required for ARBITRARY signatures.
-        let signer_kind = match self.signer {
+        let frame = self.0;
+        if !frame.is_proof() {
+            frame.encode(buf);
+            return;
+        }
+        let target_kind = match frame.target {
             Some(addr) => TxKind::Call(addr),
             None => TxKind::Create,
         };
+        let claim = Bytes::copy_from_slice(frame.proof_claim());
+        let proof = frame.proof_bytes();
+        let proof_len = proof.len() as u64;
         Encoder::new(buf)
-            .encode_field(&self.scheme)
-            .encode_field(&signer_kind)
-            .encode_field(&self.msg)
-            .encode_field(&self.signature)
+            .encode_field(&(frame.mode as u64))
+            .encode_field(&(frame.flags as u64))
+            .encode_field(&target_kind)
+            .encode_field(&(frame.gas_limit, frame.state_gas_limit))
+            .encode_field(&frame.value)
+            .encode_field(&(claim, proof_len))
             .finish();
-    }
-}
-
-impl RLPDecode for FrameSignature {
-    fn decode_unfinished(rlp: &[u8]) -> Result<(FrameSignature, &[u8]), RLPDecodeError> {
-        let decoder = Decoder::new(rlp)?;
-        let (scheme, decoder) = decoder.decode_field("scheme")?;
-        let (signer_kind, decoder): (TxKind, _) = decoder.decode_field("signer")?;
-        let signer = match signer_kind {
-            TxKind::Call(addr) => Some(addr),
-            TxKind::Create => None,
-        };
-        let (msg, decoder) = decoder.decode_field("msg")?;
-        let (signature, decoder) = decoder.decode_field("signature")?;
-        Ok((
-            FrameSignature {
-                scheme,
-                signer,
-                msg,
-                signature,
-            },
-            decoder.finish()?,
-        ))
     }
 }
 
@@ -3039,17 +3223,25 @@ impl RLPDecode for FrameSignature {
 #[derive(Clone, Debug, Eq, Default, RSerialize, RDeserialize, Archive)]
 pub struct FrameTransaction {
     pub chain_id: u64,
+    /// Reserved list of nonce keys, which must be empty. A later fork may let a
+    /// transaction take its replay protection from keyed nonce sequences instead
+    /// of the account nonce; reserving the list keeps the encoding and the
+    /// canonical signature hash unchanged when keys are allowed.
+    #[rkyv(with=rkyv::with::Map<crate::rkyv_utils::U256Wrapper>)]
+    pub nonce_keys: Vec<U256>,
     pub nonce: u64,
     #[rkyv(with=crate::rkyv_utils::H160Wrapper)]
     pub sender: Address,
     pub frames: Vec<Frame>,
-    /// EIP-8141 outer signature list. Validated
-    /// before any frame executes; referenced by VERIFY frames and SIGPARAM.
-    pub signatures: Vec<FrameSignature>,
-    pub max_priority_fee_per_gas: u64,
-    pub max_fee_per_gas: u64,
+    /// EIP-8141 `fees.max_fee`: one budget, in wei, for all of the transaction's
+    /// execution, state and blob gas. The fee fields are bounded at 2**256, not
+    /// 2**64: a frame transaction may legitimately name a fee no balance could
+    /// pay, and a node still has to decode it to reject it for the balance rather
+    /// than for the field width.
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
-    pub max_fee_per_blob_gas: U256,
+    pub max_fee: U256,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_priority_fee_per_gas: U256,
     #[rkyv(with=rkyv::with::Map<crate::rkyv_utils::H256Wrapper>)]
     pub blob_versioned_hashes: Vec<H256>,
     #[rkyv(with=rkyv::with::Skip)]
@@ -3061,198 +3253,430 @@ pub struct FrameTransaction {
 impl PartialEq for FrameTransaction {
     fn eq(&self, other: &Self) -> bool {
         self.chain_id == other.chain_id
+            && self.nonce_keys == other.nonce_keys
             && self.nonce == other.nonce
             && self.sender == other.sender
             && self.frames == other.frames
-            && self.signatures == other.signatures
+            && self.max_fee == other.max_fee
             && self.max_priority_fee_per_gas == other.max_priority_fee_per_gas
-            && self.max_fee_per_gas == other.max_fee_per_gas
-            && self.max_fee_per_blob_gas == other.max_fee_per_blob_gas
             && self.blob_versioned_hashes == other.blob_versioned_hashes
     }
 }
 
 /// Intrinsic gas cost for frame transactions (EIP-8141)
-pub const FRAME_TX_INTRINSIC_COST: u64 = 15000;
+pub const FRAME_TX_INTRINSIC_COST: u64 = 12000;
+/// EIP-2780 `TX_VALUE_COST`: the intrinsic charge for a value-moving frame.
+pub const TX_VALUE_COST: u64 = 6000;
 /// Per-frame cost (EIP-8141): CALL context overhead (100) + G_log (375)
 pub const FRAME_TX_PER_FRAME_COST: u64 = 475;
-/// ENTRY_POINT address used as caller for DEFAULT/VERIFY frames per EIP-8141.
+/// ENTRY_POINT address used as caller for DEFAULT/VERIFY/PROOF frames per EIP-8141.
 pub const FRAME_TX_ENTRY_POINT_U64: u64 = 0xaa;
 /// Maximum number of frames allowed per EIP-8141 frame transaction.
 pub const FRAME_TX_MAX_FRAMES: usize = 64;
+/// Maximum number of blobs a single frame transaction may carry (EIP-7594).
+pub const FRAME_TX_MAX_BLOB_COUNT: usize = 6;
 /// EIP-7623 `STANDARD_TOKEN_COST`, and the EIP-7976 floor per token. Frame
 /// transactions exist only from Hegota onward, which is after Amsterdam, so the
 /// raised EIP-7976 floor always applies and neither needs a fork parameter.
 const FRAME_TX_STANDARD_TOKEN_COST: u64 = 4;
 const FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN: u64 = 16;
-/// EIP-8141 signature schemes: ARBITRARY=0, SECP256K1=1, P256=2.
-pub const FRAME_SIG_SCHEME_ARBITRARY: u8 = 0;
-pub const FRAME_SIG_SCHEME_SECP256K1: u8 = 1;
-pub const FRAME_SIG_SCHEME_P256: u8 = 2;
-/// EIP-8141 §Mempool `MAX_VERIFY_GAS`: the maximum gas
-/// a public-mempool node should expend validating signatures and simulating the
-/// validation prefix. Signature validation counts against this budget (rule #6),
-/// so a frame tx whose `signature_verification_cost()` alone exceeds it can never
-/// satisfy the prefix budget and must be rejected at admission.
+/// EIP-7825 `TX_MAX_GAS_LIMIT`: the cap on a frame transaction's execution
+/// dimension, its intrinsic cost plus the frames' execution budgets, and on its
+/// calldata floor.
+pub const FRAME_TX_MAX_GAS_LIMIT: u64 = 1 << 24;
+/// EIP-8141 `ATOMIC_BATCH_FLAG` (bit 2 of `flags`): the frame is in a batch with
+/// the frame that follows it. Valid on DEFAULT and SENDER frames.
+pub const ATOMIC_BATCH_FLAG: u8 = 0x04;
+/// Length of the claim a proof frame's data opens with:
+/// `key (32 bytes) || msg (32 bytes)`.
+pub const PROOF_CLAIM_LENGTH: usize = 64;
+/// EIP-8141 `SECP256K1_VERIFIER`, a claim-only protocol verifier. The address is
+/// a provisional devnet assignment.
+pub const FRAME_TX_SECP256K1_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
+    "00000000000000000000000000000000000081a1"
+));
+/// EIP-8141 `P256_VERIFIER` (see [`FRAME_TX_SECP256K1_VERIFIER`]).
+pub const FRAME_TX_P256_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
+    "00000000000000000000000000000000000081a2"
+));
+/// EIP-8141 `LEANSPHINCS_VERIFIER` (see [`FRAME_TX_SECP256K1_VERIFIER`]).
+pub const FRAME_TX_LEANSPHINCS_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
+    "00000000000000000000000000000000000081a3"
+));
+/// The protocol verifiers, in address order.
+pub const FRAME_TX_PROTOCOL_VERIFIERS: [Address; 3] = [
+    FRAME_TX_SECP256K1_VERIFIER,
+    FRAME_TX_P256_VERIFIER,
+    FRAME_TX_LEANSPHINCS_VERIFIER,
+];
+/// Gas the `SECP256K1_VERIFIER` protocol verifier costs on every input.
+pub const SECP256K1_VERIFIER_GAS: u64 = 3000;
+/// Gas the `P256_VERIFIER` protocol verifier costs on every input.
+pub const P256_VERIFIER_GAS: u64 = 6900;
+/// Gas the `LEANSPHINCS_VERIFIER` protocol verifier costs on every input.
+pub const LEANSPHINCS_VERIFIER_GAS: u64 = 13200;
+/// EIP-8141 §Mempool `MAX_VERIFY_GAS`: the maximum gas a public-mempool node
+/// should expend simulating the validation prefix, including its proof frames.
+/// Their `limits.execution` count against this budget (rule 6), so a frame tx
+/// whose proof frames alone exceed it can never satisfy the prefix budget and is
+/// rejected at admission.
 pub const FRAME_TX_MAX_VERIFY_GAS: u64 = 100_000;
-/// EIP-8141 APPROVE scope-restriction values (bits 0-1 of `Frame.flags`).
-/// Used by VERIFY and PAY frames to declare which capabilities they grant.
+/// EIP-8141 `MAX_VERIFY_STATE_GAS`: the most state gas the frames of a validation
+/// prefix may declare between them (structural rule 6). It bounds the state growth
+/// a public-mempool transaction can buy while establishing its payer -- a deploy
+/// frame and the sender-account creation an `APPROVE` may charge -- and measures
+/// no node validation work, which `MAX_VERIFY_GAS` alone bounds.
+pub const FRAME_TX_MAX_VERIFY_STATE_GAS: u64 = 500_000;
+/// EIP-8141 APPROVE scope values (bits 0-1 of `Frame.flags`).
 pub const APPROVE_PAYMENT: u8 = 0x1;
 pub const APPROVE_EXECUTION: u8 = 0x2;
 pub const APPROVE_EXECUTION_AND_PAYMENT: u8 = 0x3;
 /// Maximum number of pending frame txs using a non-canonical paymaster per
-/// paymaster address. Per OQ1, all paymasters are currently non-canonical
-/// (FRAME_CANONICAL_PAYMASTER_CODE_HASH is unresolved in the draft EIP), so
-/// this de-facto limits sponsored frame txs to 1 per paymaster in the pool.
+/// paymaster address. No canonical paymaster code is recognized, so this
+/// limits sponsored frame txs to one per paymaster in the pool.
 pub const FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER: u8 = 1;
 
 /// Returns the ENTRY_POINT `Address` (0x…00aa) used as caller for
-/// DEFAULT/VERIFY frames per EIP-8141.
+/// DEFAULT/VERIFY/PROOF frames per EIP-8141.
 pub fn frame_tx_entry_point() -> Address {
     Address::from_low_u64_be(FRAME_TX_ENTRY_POINT_U64)
 }
 
-/// EXPIRY_VERIFIER predeploy address (EIP-8141).
-pub const FRAME_TX_EXPIRY_VERIFIER_U64: u64 = 0x8141;
+/// Whether `address` is one of the EIP-8141 protocol verifiers.
+pub fn is_protocol_verifier(address: &Address) -> bool {
+    FRAME_TX_PROTOCOL_VERIFIERS.contains(address)
+}
+
+/// EIP-8141 `EXPIRY_VERIFIER`: an ordinary contract that its keyless deployment
+/// transaction creates at this address. The protocol installs nothing at activation;
+/// until the contract is deployed an expiry verifier frame runs the default code.
+pub const FRAME_TX_EXPIRY_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
+    "81413f0cF12e9b6a49B1D0439E081c577D57FfFf"
+));
 /// Required `data` length for an expiry verifier frame (8-byte BE deadline).
 pub const FRAME_TX_EXPIRY_DATA_LENGTH: usize = 8;
 
-/// Returns the EXPIRY_VERIFIER `Address` (0x…8141) per EIP-8141.
+/// Returns the EXPIRY_VERIFIER `Address` per EIP-8141.
 pub fn frame_tx_expiry_verifier() -> Address {
-    Address::from_low_u64_be(FRAME_TX_EXPIRY_VERIFIER_U64)
+    FRAME_TX_EXPIRY_VERIFIER
+}
+
+/// EIP-8141's fee budget of a frame transaction at an including block's base fees
+/// (see [`FrameTransaction::fee_budget`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFeeBudget {
+    /// `max_cost`: the escrow collected from the payer on payment approval, the
+    /// worst-case base-fee charge plus the largest tip the `max_fee` budget allows.
+    /// Never above `max_fee`.
+    pub max_cost: U256,
+    /// What `GASPRICE` returns: the base fee plus `max_priority_fee // max_gas`. The
+    /// payer pays at least this per unit of gas used, blob gas aside.
+    pub gas_price: U256,
+}
+
+/// EIP-8141 settlement of a frame transaction (see [`FrameFeeBudget::settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameFeeSettlement {
+    /// `base_fee_paid`: the gas used at the base fee plus the blob gas at the blob
+    /// base fee, burned.
+    pub base_fee_paid: U256,
+    /// `priority_fee_paid`: credited to the coinbase.
+    pub priority_fee_paid: U256,
+    /// `payer_refund`: the rest of the escrow, returned to the payer.
+    pub payer_refund: U256,
+}
+
+impl FrameFeeBudget {
+    /// Split the escrow after execution: the gas used at the base fee and the blob
+    /// gas at the blob base fee are burned, the coinbase receives the priority fee
+    /// per gas on the gas used, capped by what the escrow holds after the burn, and
+    /// the payer gets back the rest. `gas_used <= max_gas`, so the burn never
+    /// exceeds `max_cost` and the refund is never negative.
+    pub fn settle(
+        &self,
+        tx: &FrameTransaction,
+        gas_used: u64,
+        base_fee_per_gas: U256,
+        blob_base_fee: U256,
+    ) -> FrameFeeSettlement {
+        let base_fee_paid = U256::from(gas_used)
+            .saturating_mul(base_fee_per_gas)
+            .saturating_add(U256::from(tx.blob_gas()).saturating_mul(blob_base_fee));
+        let escrow_left = self.max_cost.saturating_sub(base_fee_paid);
+        let priority_fee_paid = tx
+            .max_priority_fee_per_gas
+            .saturating_mul(U256::from(gas_used))
+            .min(escrow_left);
+        FrameFeeSettlement {
+            base_fee_paid,
+            priority_fee_paid,
+            payer_refund: escrow_left - priority_fee_paid,
+        }
+    }
 }
 
 impl FrameTransaction {
-    /// Canonical signature hash (EIP-8141): the raw
-    /// `signature` bytes of every signature with empty `msg` are elided (a
-    /// signature over this hash cannot commit to its own bytes). Frame data is
-    /// NO LONGER elided — it is fully covered. Signatures with an explicit
-    /// 32-byte `msg` keep their bytes (they sign that digest, not this hash).
+    /// Canonical signature hash (EIP-8141): the proof of every proof frame is
+    /// elided and replaced by its byte length (see [`SigHashFrame`]). The claim of
+    /// a proof frame and the data of every other frame are fully covered, and so
+    /// are the flags.
     pub fn compute_sig_hash(&self) -> H256 {
         let mut buf = vec![TxType::Frame as u8];
-        let elided_signatures: Vec<FrameSignature> = self
-            .signatures
-            .iter()
-            .map(|s| {
-                if s.msg.is_empty() {
-                    FrameSignature {
-                        scheme: s.scheme,
-                        signer: s.signer,
-                        msg: s.msg.clone(),
-                        signature: Bytes::new(),
-                    }
-                } else {
-                    s.clone()
-                }
-            })
-            .collect();
-        // RLP-encode the tx with elided signature bytes, frames verbatim.
+        let elided_frames: Vec<SigHashFrame> = self.frames.iter().map(SigHashFrame).collect();
         Encoder::new(&mut buf)
             .encode_field(&self.chain_id)
+            .encode_field(&self.nonce_keys)
             .encode_field(&self.nonce)
             .encode_field(&self.sender)
-            .encode_field(&self.frames)
-            .encode_field(&elided_signatures)
-            .encode_field(&self.max_priority_fee_per_gas)
-            .encode_field(&self.max_fee_per_gas)
-            .encode_field(&self.max_fee_per_blob_gas)
+            .encode_field(&elided_frames)
+            .encode_field(&(self.max_fee, self.max_priority_fee_per_gas))
             .encode_field(&self.blob_versioned_hashes)
             .finish();
         keccak(&buf)
     }
 
-    /// Per EIP-8141: 100 gas per ARBITRARY signature, 2800 per SECP256K1, 6700
-    /// per P256. Unknown schemes are rejected by static validation, so they are
-    /// treated as 0 here (validation runs first).
-    pub fn signature_verification_cost(&self) -> u64 {
-        self.signatures
-            .iter()
-            .map(|s| match s.scheme {
-                FRAME_SIG_SCHEME_ARBITRARY => 100u64,
-                FRAME_SIG_SCHEME_SECP256K1 => 2800u64,
-                FRAME_SIG_SCHEME_P256 => 6700u64,
-                _ => 0,
-            })
-            .sum()
+    /// EIP-8141 §Transaction Hash: the identifying hash binds the canonical
+    /// signature hash to the proofs of the proof frames,
+    /// `keccak(0x06 || rlp([sig_hash, witness_hash]))`, where `witness_hash` is
+    /// the keccak of the concatenated keccak digests of every proof, in frame
+    /// order. Replacing a proof changes this hash even though the signature hash
+    /// does not commit to it.
+    pub fn compute_tx_hash(&self) -> H256 {
+        let mut proof_digests = Vec::with_capacity(32 * self.proof_frame_count());
+        for frame in self.frames.iter().filter(|f| f.is_proof()) {
+            proof_digests.extend_from_slice(keccak(frame.proof_bytes()).as_bytes());
+        }
+        let witness_hash = keccak(&proof_digests);
+        let mut buf = vec![TxType::Frame as u8];
+        Encoder::new(&mut buf)
+            .encode_field(&self.compute_sig_hash())
+            .encode_field(&witness_hash)
+            .finish();
+        keccak(&buf)
     }
 
-    /// Iterate the EIP-8141 data fields the calldata cost is charged over:
-    /// each frame's `data`, and each signature's `signer`, `msg` and `signature`.
-    /// The RLP framing and the remaining scalar fields are not included.
-    fn data_fields(&self) -> impl Iterator<Item = &[u8]> {
-        const EMPTY: &[u8] = &[];
+    /// Number of proof frames. Static validation makes them the first frames.
+    pub fn proof_frame_count(&self) -> usize {
+        self.frames.iter().take_while(|f| f.is_proof()).count()
+    }
+
+    /// Σ(`limits.execution`) over the proof frames: what verifying the
+    /// transaction's claims is charged, and what it counts toward
+    /// `MAX_VERIFY_GAS`.
+    pub fn proof_frames_gas(&self) -> u64 {
         self.frames
             .iter()
-            .map(|f| f.data.as_ref())
-            .chain(self.signatures.iter().flat_map(|s| {
-                [
-                    s.signer.as_ref().map_or(EMPTY, |a| a.as_bytes()),
-                    s.msg.as_ref(),
-                    s.signature.as_ref(),
-                ]
-            }))
+            .filter(|f| f.is_proof())
+            .fold(0u64, |acc, f| acc.saturating_add(f.gas_limit))
     }
 
-    /// EIP-7623 calldata cost over the frame and signature data: 4 gas per zero
-    /// byte, 16 per non-zero byte.
-    pub fn data_cost(&self) -> u64 {
-        self.data_fields().flatten().fold(0u64, |acc, byte| {
-            acc.saturating_add(if *byte == 0 { 4 } else { 16 })
+    /// The resolved target of `frame`: its explicit target, or the sender.
+    pub fn resolved_target(&self, frame: &Frame) -> Address {
+        frame.target.unwrap_or(self.sender)
+    }
+
+    /// The claim `(verifier, key, msg)` the proof frame `frame` proves, with the
+    /// canonical signature hash `sig_hash` in place of a zero `msg`. The verifier
+    /// is the frame's resolved target, left-padded to 32 bytes.
+    pub fn resolve_claim(&self, frame: &Frame, sig_hash: H256) -> (H256, H256, H256) {
+        let verifier = H256::from(self.resolved_target(frame));
+        let msg = frame.proof_msg();
+        let msg = if msg.is_zero() { sig_hash } else { msg };
+        (verifier, frame.proof_key(), msg)
+    }
+
+    /// EIP-8141 `HASCLAIM`: whether some proof frame proves the claim
+    /// `(verifier, key, msg)`, the three compared as whole words. The result
+    /// depends only on the set of claims, not on their order, count or proofs.
+    pub fn proves_claim(&self, sig_hash: H256, verifier: H256, key: H256, msg: H256) -> bool {
+        self.frames
+            .iter()
+            .filter(|f| f.is_proof())
+            .any(|f| self.resolve_claim(f, sig_hash) == (verifier, key, msg))
+    }
+
+    /// Iterate the data priced by its content: each frame's `data`, except that a
+    /// proof frame contributes only its claim. Its proof is priced by length alone
+    /// (see [`Self::elided_proof_len`]). The RLP framing and the remaining scalar
+    /// fields are not included.
+    fn data_fields(&self) -> impl Iterator<Item = &[u8]> {
+        self.frames.iter().map(|f| {
+            if f.is_proof() {
+                f.proof_claim()
+            } else {
+                f.data.as_ref()
+            }
         })
     }
 
-    /// EIP-7623 token count over the frame and signature data, used for the
-    /// calldata floor. Frame transactions exist only from Hegota onward, which is
-    /// after Amsterdam, so EIP-7976's unweighted count (every byte costs
-    /// `STANDARD_TOKEN_COST`) always applies.
-    pub fn calldata_tokens(&self) -> u64 {
+    /// Total length of the proofs of the proof frames. EIP-8141's canonical
+    /// signature hash commits only to their length, so the intrinsic cost prices
+    /// them as if all non-zero: the payer's charge then depends only on what the
+    /// signature hash covers.
+    fn elided_proof_len(&self) -> u64 {
+        self.frames
+            .iter()
+            .filter(|f| f.is_proof())
+            .fold(0u64, |acc, f| {
+                acc.saturating_add(f.proof_bytes().len() as u64)
+            })
+    }
+
+    /// EIP-7623 calldata cost over the frame data: 4 gas per zero byte, 16 per
+    /// non-zero byte, and 16 per byte of a proof whatever its value.
+    pub fn data_cost(&self) -> u64 {
         self.data_fields()
-            .fold(0u64, |acc, field| acc.saturating_add(field.len() as u64))
+            .flatten()
+            .fold(0u64, |acc, byte| {
+                acc.saturating_add(if *byte == 0 { 4 } else { 16 })
+            })
+            .saturating_add(self.elided_proof_len().saturating_mul(16))
+    }
+
+    /// EIP-7976 token count over the frame data, used for the calldata floor:
+    /// every byte counts `STANDARD_TOKEN_COST` tokens.
+    pub fn calldata_tokens(&self) -> u64 {
+        self.frames
+            .iter()
+            .fold(0u64, |acc, frame| {
+                acc.saturating_add(frame.data.len() as u64)
+            })
             .saturating_mul(FRAME_TX_STANDARD_TOKEN_COST)
     }
 
-    /// The EIP-7623 calldata floor: the least the frame and signature data may
-    /// cost, whatever execution actually consumes.
+    /// The EIP-7976 calldata floor over the frame data: the least the frame data
+    /// may cost, whatever execution actually consumes.
     pub fn calldata_floor_gas(&self) -> u64 {
         self.calldata_tokens()
             .saturating_mul(FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN)
     }
 
     /// The mandatory costs, always charged in full: the intrinsic cost, the
-    /// per-frame cost, and signature verification.
+    /// per-frame cost and value transfers. They are the terms EIP-8141's
+    /// `frame_tx_intrinsic_gas` and `calldata_floor_gas` share, so each is charged
+    /// once on either side.
     pub fn mandatory_gas(&self) -> u64 {
         FRAME_TX_INTRINSIC_COST
             .saturating_add((self.frames.len() as u64).saturating_mul(FRAME_TX_PER_FRAME_COST))
-            .saturating_add(self.signature_verification_cost())
+            .saturating_add(self.value_transfer_gas())
     }
 
-    /// EIP-8141 `standard_gas_limit`: mandatory costs + data cost + sum of frame
-    /// gas limits.
+    /// EIP-2780's `TX_VALUE_COST` per frame that moves value to an explicit target
+    /// other than `tx.sender`.
+    ///
+    /// A frame with no explicit target resolves to the sender, and a frame paying the
+    /// sender moves nothing between accounts, so neither is a transfer to charge for.
+    pub fn value_transfer_gas(&self) -> u64 {
+        self.frames.iter().fold(0u64, |acc, frame| {
+            let moves_value =
+                !frame.value.is_zero() && frame.target.is_some_and(|target| target != self.sender);
+            if moves_value {
+                acc.saturating_add(TX_VALUE_COST)
+            } else {
+                acc
+            }
+        })
+    }
+
+    /// EIP-8141 `frame_tx_intrinsic_gas`: mandatory costs plus the data cost.
+    pub fn intrinsic_gas(&self) -> u64 {
+        self.mandatory_gas().saturating_add(self.data_cost())
+    }
+
+    /// EIP-8141 `standard_gas_limit`: the intrinsic gas plus the frames' total gas
+    /// budget across **both** dimensions.
     pub fn standard_gas_limit(&self) -> u64 {
-        self.mandatory_gas()
-            .saturating_add(self.data_cost())
-            .saturating_add(
-                self.frames
-                    .iter()
-                    .map(|f| f.gas_limit)
-                    .fold(0u64, |acc, g| acc.saturating_add(g)),
-            )
+        self.intrinsic_gas().saturating_add(self.total_frame_gas())
     }
 
-    /// EIP-8141 `calldata_floor_gas`: the mandatory costs plus the EIP-7623
-    /// floor over every byte this transaction carries. The mandatory costs are
-    /// always charged, so they sit on both sides of the `max_gas` comparison.
+    /// Σ(`limits.execution` + `limits.state`) over every frame.
+    pub fn total_frame_gas(&self) -> u64 {
+        self.frames.iter().fold(0u64, |acc, f| {
+            acc.saturating_add(f.gas_limit)
+                .saturating_add(f.state_gas_limit)
+        })
+    }
+
+    /// Σ(`limits.execution`) over every frame -- the execution half only, which is
+    /// what the EIP-7825 transaction cap is measured against.
+    pub fn total_frame_execution_gas(&self) -> u64 {
+        self.frames
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.gas_limit))
+    }
+
+    /// EIP-8141 `calldata_floor_gas`: the mandatory costs plus the EIP-7976
+    /// floor over every byte of frame data.
     pub fn calldata_floor_total(&self) -> u64 {
         self.mandatory_gas()
             .saturating_add(self.calldata_floor_gas())
     }
 
-    /// EIP-8141 `max_gas = max(standard_gas_limit, calldata_floor_gas)`: the gas
-    /// reserved from the block pool before execution and the quantity `max_cost`
-    /// is charged over. A transaction whose data floor exceeds what it declared
-    /// for execution reserves the floor rather than being rejected.
+    /// EIP-8141 execution reservation: `max(frame_tx_intrinsic_gas +
+    /// Σ limits.execution, calldata_floor_gas)`, the execution gas the transaction
+    /// reserves from the block and the quantity the EIP-7825 cap bounds.
+    pub fn execution_reservation(&self) -> u64 {
+        self.intrinsic_gas()
+            .saturating_add(self.total_frame_execution_gas())
+            .max(self.calldata_floor_total())
+    }
+
+    /// EIP-8141 `max_gas = max(standard_gas_limit, calldata_floor_gas +
+    /// Σ limits.state)`: the quantity `max_cost` is charged over.
     pub fn max_gas(&self) -> u64 {
-        self.standard_gas_limit().max(self.calldata_floor_total())
+        let floor_side = self
+            .calldata_floor_total()
+            .saturating_add(self.total_frame_state_gas());
+        self.standard_gas_limit().max(floor_side)
+    }
+
+    /// EIP-8141 `blob_gas`: `GAS_PER_BLOB` per blob versioned hash.
+    pub fn blob_gas(&self) -> u64 {
+        (self.blob_versioned_hashes.len() as u64)
+            .saturating_mul(u64::from(crate::constants::GAS_PER_BLOB))
+    }
+
+    /// `max_fee / max_gas`: the most the budget can pay per unit of gas, at a zero
+    /// blob base fee. It stands in where a per-gas fee cap is expected, such as the
+    /// gas price shapes RPC reports; consensus never uses it.
+    pub fn max_fee_per_gas_share(&self) -> U256 {
+        // `max_gas` is never zero: it includes the fixed intrinsic cost.
+        self.max_fee / U256::from(self.max_gas())
+    }
+
+    /// EIP-8141 fee budget at an including block's base fees. `None` when
+    /// `max_fee` is below `required_max_fee`, the worst-case base-fee charge
+    /// (`max_gas` at the base fee plus the blob gas at the blob base fee): the
+    /// transaction is then invalid in that block. The arithmetic is exact, so a
+    /// requirement past 2**256 is one no `max_fee` can meet.
+    pub fn fee_budget(
+        &self,
+        base_fee_per_gas: U256,
+        blob_base_fee: U256,
+    ) -> Option<FrameFeeBudget> {
+        let max_gas = U256::from(self.max_gas());
+        let required_max_fee = max_gas
+            .checked_mul(base_fee_per_gas)?
+            .checked_add(U256::from(self.blob_gas()).checked_mul(blob_base_fee)?)?;
+        let budget_left = self.max_fee.checked_sub(required_max_fee)?;
+        // `max_priority_fee_per_gas * max_gas` may exceed 2**256; whatever it is,
+        // the budget left caps it, so saturating cannot change the minimum.
+        let max_priority_fee = self
+            .max_priority_fee_per_gas
+            .saturating_mul(max_gas)
+            .min(budget_left);
+        Some(FrameFeeBudget {
+            max_cost: required_max_fee + max_priority_fee,
+            // `max_gas` is never zero: it includes the fixed intrinsic cost.
+            gas_price: base_fee_per_gas + max_priority_fee / max_gas,
+        })
+    }
+
+    /// Σ(`limits.state`) over every frame.
+    pub fn total_frame_state_gas(&self) -> u64 {
+        self.frames
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.state_gas_limit))
     }
 
     /// The expiry deadline (8-byte big-endian) of this transaction's expiry
@@ -3267,134 +3691,125 @@ impl FrameTransaction {
             })
     }
 
-    /// Validate static constraints per EIP-8141 spec.
+    /// Validate the static constraints of EIP-8141, the checks that need no
+    /// state: the reserved nonce keys, the nonce bound, the blob hashes, the frame
+    /// count, each frame's mode, flags, value and gas budgets, the proof and
+    /// expiry verifier frames ([`Self::validate_frame_structure`]), and then the
+    /// EIP-7825 cap on the execution dimension ([`Self::validate_gas_cap`]).
     /// Returns an error string if the transaction is invalid.
     pub fn validate_static_constraints(&self) -> Result<(), String> {
-        // tx.sender != zero address
-        if self.sender == Address::zero() {
-            return Err("tx.sender must not be zero address".to_string());
+        self.validate_frame_structure()?;
+        self.validate_gas_cap()
+    }
+
+    /// EIP-7825 bounds the execution dimension alone: the intrinsic cost plus the
+    /// frames' execution budgets, with the calldata floor checked against the
+    /// same cap. State gas is bounded only by the block's capacity.
+    pub fn validate_gas_cap(&self) -> Result<(), String> {
+        let execution_reservation = self.execution_reservation();
+        if execution_reservation > FRAME_TX_MAX_GAS_LIMIT {
+            return Err(format!(
+                "execution gas {execution_reservation} exceeds TX_MAX_GAS_LIMIT ({FRAME_TX_MAX_GAS_LIMIT})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every static constraint but the gas cap, in the order the execution specs
+    /// check them.
+    pub fn validate_frame_structure(&self) -> Result<(), String> {
+        if !self.nonce_keys.is_empty() {
+            return Err("nonce_keys must be empty".to_string());
+        }
+        if self.nonce == u64::MAX {
+            return Err("nonce must be below 2**64 - 1".to_string());
+        }
+        if self.blob_versioned_hashes.len() > FRAME_TX_MAX_BLOB_COUNT {
+            return Err(format!(
+                "Blob count must be at most {FRAME_TX_MAX_BLOB_COUNT} (got {})",
+                self.blob_versioned_hashes.len()
+            ));
+        }
+        // Per EIP-8141, every versioned hash must carry the EIP-4844 KZG version
+        // byte. Blob gas is paid from the `max_fee` budget, so there is no blob fee
+        // field to constrain.
+        for (i, hash) in self.blob_versioned_hashes.iter().enumerate() {
+            if hash.0.first() != Some(&VERSIONED_HASH_VERSION_KZG) {
+                return Err(format!("Blob versioned hash {i}: wrong version byte"));
+            }
         }
         if self.frames.is_empty() || self.frames.len() > FRAME_TX_MAX_FRAMES {
             return Err(format!(
                 "Frame count must be between 1 and {FRAME_TX_MAX_FRAMES}"
             ));
         }
-        // Per EIP-8141, every versioned hash must carry the EIP-4844 KZG version
-        // byte, and a transaction carrying no blobs must not name a blob fee.
-        for (i, hash) in self.blob_versioned_hashes.iter().enumerate() {
-            if hash.0.first() != Some(&VERSIONED_HASH_VERSION_KZG) {
-                return Err(format!("Blob versioned hash {i}: wrong version byte"));
-            }
-        }
-        if self.blob_versioned_hashes.is_empty() && !self.max_fee_per_blob_gas.is_zero() {
-            return Err(
-                "max_fee_per_blob_gas must be zero when the transaction carries no blobs"
-                    .to_string(),
-            );
-        }
-        // EIP-8141 signature list validation: scheme must be a known value; msg
-        // must be empty or a non-zero 32-byte digest.
-        for (i, sig) in self.signatures.iter().enumerate() {
-            match sig.scheme {
-                // ARBITRARY (0) carries no recoverable signer; per EIP-8141 the
-                // signer MUST be empty.
-                FRAME_SIG_SCHEME_ARBITRARY => {
-                    if sig.signer.is_some() {
-                        return Err(format!(
-                            "Signature {i}: ARBITRARY signatures must not name a signer"
-                        ));
-                    }
-                }
-                FRAME_SIG_SCHEME_SECP256K1 | FRAME_SIG_SCHEME_P256 => {}
-                other => {
-                    return Err(format!("Signature {i}: unsupported scheme {other}"));
-                }
-            }
-            match sig.msg.len() {
-                0 => {}
-                32 => {
-                    if sig.msg.iter().all(|&b| b == 0) {
-                        return Err(format!(
-                            "Signature {i}: explicit msg must not be zero digest"
-                        ));
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "Signature {i}: msg must be empty or 32 bytes, got {other}"
-                    ));
-                }
-            }
-        }
         // Tracked as u128 so the running addition itself cannot overflow; the
-        // bound below rejects tx-level totals that don't fit in signed i64.
+        // bound below rejects a total that does not fit in 64 bits.
         let mut total_frame_gas: u128 = 0;
         let mut expiry_frame_count: usize = 0;
         for (i, frame) in self.frames.iter().enumerate() {
-            // Reject reserved execution modes (3-255)
-            if frame.mode >= 3 {
-                return Err(format!("Frame {i}: reserved execution mode {}", frame.mode));
-            }
-            // Reserved flag bits 3-7 must be zero
-            if frame.flags >= 8 {
+            if FrameMode::from_u8(frame.mode).is_none() {
                 return Err(format!(
-                    "Frame {i}: reserved flag bits must be zero (flags={:#04x})",
+                    "Frame {i}: undefined execution mode {}",
+                    frame.mode
+                ));
+            }
+            // A proof frame sets no flags; every other frame may set the approval
+            // scope and the atomic batch flag. Bits 3-7 are reserved.
+            let valid_flags = if frame.is_proof() {
+                0
+            } else {
+                APPROVE_EXECUTION_AND_PAYMENT | ATOMIC_BATCH_FLAG
+            };
+            if frame.flags & !valid_flags != 0 {
+                return Err(format!(
+                    "Frame {i}: invalid flags for its mode (flags={:#04x})",
                     frame.flags
                 ));
             }
-            // Expiry verifier frames (EIP-8141): VERIFY
-            // frames targeting EXPIRY_VERIFIER must have flags == 0, value == 0
-            // (already enforced by the non-SENDER value rule below), and exactly
-            // EXPIRY_DATA_LENGTH bytes of data; at most one per transaction.
-            if frame.is_expiry_verifier() {
-                expiry_frame_count = expiry_frame_count.saturating_add(1);
-                if expiry_frame_count > 1 {
-                    return Err(format!("Frame {i}: more than one expiry verifier frame"));
-                }
-                if frame.flags != 0 {
-                    return Err(format!(
-                        "Frame {i}: expiry verifier frame must have flags == 0"
-                    ));
-                }
-                if frame.data.len() != FRAME_TX_EXPIRY_DATA_LENGTH {
-                    return Err(format!(
-                        "Frame {i}: expiry verifier frame data must be {FRAME_TX_EXPIRY_DATA_LENGTH} bytes"
-                    ));
-                }
+            total_frame_gas = total_frame_gas
+                .saturating_add(u128::from(frame.gas_limit))
+                .saturating_add(u128::from(frame.state_gas_limit));
+            if total_frame_gas > u128::from(u64::MAX) {
+                return Err(format!("Frame {i}: total frame gas overflows"));
             }
-            // Per EIP-8141, only SENDER frames may carry a
-            // non-zero value. DEFAULT and VERIFY frames with a non-zero
-            // value are statically invalid.
+            // Only SENDER frames may carry a non-zero value.
             if frame.mode != FrameMode::Sender as u8 && !frame.value.is_zero() {
                 return Err(format!(
                     "Frame {i}: non-zero value only allowed in SENDER mode (mode={}, value={})",
                     frame.mode, frame.value
                 ));
             }
-            // Intentional stricter-than-spec bound. EIP-8141 allows
-            // gas_limit and cumulative frame gas up to 2**64-1; ethrex caps both
-            // at i64::MAX (2**63-1) so the state-gas dimension (tracked as i64) can
-            // never overflow downstream. This is documented as a known divergence
-            // in docs/eip-8141.md. It is effectively unreachable: any gas_limit
-            // >= 2**63 dwarfs every real block gas limit and is rejected by the
-            // gas-limit-vs-block-limit check regardless.
-            if frame.gas_limit > i64::MAX as u64 {
-                return Err(format!(
-                    "Frame {i}: gas_limit {} exceeds 2**63-1",
-                    frame.gas_limit
-                ));
+            if frame.is_proof() {
+                // Proof frames lead the frame list, so every claim is verified
+                // before any other frame executes.
+                let leads = i
+                    .checked_sub(1)
+                    .and_then(|prev| self.frames.get(prev))
+                    .is_none_or(Frame::is_proof);
+                if !leads {
+                    return Err(format!(
+                        "Frame {i}: proof frames must precede every other frame"
+                    ));
+                }
+                if frame.state_gas_limit != 0 {
+                    return Err(format!(
+                        "Frame {i}: proof frame must have state_gas_limit == 0 (got {})",
+                        frame.state_gas_limit
+                    ));
+                }
+                if frame.data.len() < PROOF_CLAIM_LENGTH {
+                    return Err(format!(
+                        "Frame {i}: proof frame data must hold a {PROOF_CLAIM_LENGTH}-byte claim, got {} bytes",
+                        frame.data.len()
+                    ));
+                }
+                if frame.proof_key().is_zero() {
+                    return Err(format!("Frame {i}: proof frame key must not be zero"));
+                }
             }
-            total_frame_gas = total_frame_gas
-                .checked_add(frame.gas_limit as u128)
-                .ok_or_else(|| format!("Frame {i}: cumulative gas_limit overflow"))?;
-            if total_frame_gas > i64::MAX as u128 {
-                return Err(format!(
-                    "Frame {i}: cumulative frame gas_limit {} exceeds 2**63-1",
-                    total_frame_gas
-                ));
-            }
-            // Per EIP-8141, approval of execution is only allowed when the
-            // frame's target is empty or `tx.sender`.
+            // Approval of execution is only allowed when the frame's target is
+            // empty or `tx.sender`.
             if frame.flags & APPROVE_EXECUTION != 0
                 && frame.target.is_some_and(|target| target != self.sender)
             {
@@ -3402,10 +3817,9 @@ impl FrameTransaction {
                     "Frame {i}: APPROVE_EXECUTION requires an empty target or tx.sender"
                 ));
             }
-            // Per EIP-8141, the atomic batch flag (bit 2 of flags) is only valid
-            // on a non-VERIFY frame, requires a subsequent frame to batch with,
-            // and that frame must be non-VERIFY too: batches never contain
-            // VERIFY frames.
+            // The atomic batch flag is only valid on a non-VERIFY frame, requires a
+            // subsequent frame to batch with, and that frame must be non-VERIFY
+            // too: batches never contain VERIFY frames.
             if frame.is_atomic_batch() {
                 if frame.mode == FrameMode::Verify as u8 {
                     return Err(format!("Frame {i}: atomic batch flag on a VERIFY frame"));
@@ -3420,6 +3834,49 @@ impl FrameTransaction {
                     Some(_) => {}
                 }
             }
+            // Approval scope is disallowed on every frame of an atomic batch,
+            // including its terminating frame -- a frame belongs to a batch when it
+            // or its predecessor carries the flag. This keeps the approval context
+            // constant across a batch, so unrolling one can never withdraw an
+            // execution approval later SENDER frames rely on, nor make whether the
+            // transaction sets a payer depend on a batch outcome.
+            let predecessor_batches = i
+                .checked_sub(1)
+                .and_then(|prev| self.frames.get(prev))
+                .is_some_and(|prev| prev.is_atomic_batch());
+            if (frame.is_atomic_batch() || predecessor_batches)
+                && frame.flags & APPROVE_EXECUTION_AND_PAYMENT != 0
+            {
+                return Err(format!(
+                    "Frame {i}: approval scope on an atomic-batch frame (flags={:#04x})",
+                    frame.flags
+                ));
+            }
+            // Expiry verifier frames: VERIFY frames targeting EXPIRY_VERIFIER must
+            // have no flags, no value, no state budget and exactly
+            // EXPIRY_DATA_LENGTH bytes of data; at most one per transaction.
+            if frame.is_expiry_verifier() {
+                expiry_frame_count = expiry_frame_count.saturating_add(1);
+                if expiry_frame_count > 1 {
+                    return Err(format!("Frame {i}: more than one expiry verifier frame"));
+                }
+                if frame.flags != 0 {
+                    return Err(format!(
+                        "Frame {i}: expiry verifier frame must have flags == 0"
+                    ));
+                }
+                if frame.state_gas_limit != 0 {
+                    return Err(format!(
+                        "Frame {i}: expiry verifier frame must have state_gas_limit == 0 (got {})",
+                        frame.state_gas_limit
+                    ));
+                }
+                if frame.data.len() != FRAME_TX_EXPIRY_DATA_LENGTH {
+                    return Err(format!(
+                        "Frame {i}: expiry verifier frame data must be {FRAME_TX_EXPIRY_DATA_LENGTH} bytes"
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -3427,7 +3884,9 @@ impl FrameTransaction {
     /// Identify and return the validation prefix of this frame transaction.
     ///
     /// The validation prefix is the minimal leading subsequence of frames (ignoring
-    /// expiry-verifier frames) that establishes who pays for the transaction.
+    /// proof frames and expiry-verifier frames) that establishes who pays for the
+    /// transaction. Proof frames precede every recognized shape and always belong
+    /// to the prefix; they are not listed in `frame_indices`.
     /// Four shapes are recognized (per EIP-8141 §Mempool):
     ///
     /// - `SelfVerify`: one VERIFY frame targeting `tx.sender` with scope `APPROVE_EXECUTION_AND_PAYMENT`.
@@ -3440,12 +3899,13 @@ impl FrameTransaction {
     /// are skipped during shape matching but their indices are NOT included in
     /// `frame_indices` (which holds only the semantically meaningful prefix frames).
     pub fn validation_prefix(&self) -> Result<ValidationPrefix, FrameValidationError> {
-        // Collect non-expiry frame indices in order.
+        // Collect the frame indices left after the proof and expiry verifier
+        // frames, in order.
         let non_expiry: Vec<usize> = self
             .frames
             .iter()
             .enumerate()
-            .filter(|(_, f)| !f.is_expiry_verifier())
+            .filter(|(_, f)| !f.is_proof() && !f.is_expiry_verifier())
             .map(|(i, _)| i)
             .collect();
 
@@ -3526,16 +3986,25 @@ impl FrameTransaction {
     /// - Deploy frame (if any) is at index 0 and uses DEFAULT execution mode.
     /// - At most one deploy frame exists in the prefix.
     /// - self_verify / only_verify / pay frames use VERIFY execution mode.
-    /// - Resolved target of each VERIFY frame matches `tx.sender` (target == None
-    ///   means sender; a non-None target must equal sender).
+    /// - Resolved target of each self_verify / only_verify frame matches
+    ///   `tx.sender` (target == None means sender). The pay frame of the
+    ///   OnlyVerifyPay / DeployOnlyVerifyPay shapes has no target restriction
+    ///   (EIP-8141 structural rule 4): it may target a non-sender sponsor.
     /// - Scope restriction matches the frame's role:
     ///   self_verify → `APPROVE_EXECUTION_AND_PAYMENT`, only_verify → `APPROVE_EXECUTION`,
     ///   pay → `APPROVE_PAYMENT`.
     /// - No frame in the prefix has the atomic-batch flag set.
-    /// - Total gas budget: Σ(prefix frame gas_limits) + signature_verification_cost() ≤ MAX_VERIFY_GAS.
+    /// - An expiry verifier frame, if present, is the first frame after the proof frames.
+    /// - No VERIFY frame follows the validation prefix.
+    /// - Total gas budget: Σ(prefix frame gas_limits), proof frames included, ≤ `max_verify_gas`.
+    ///
+    /// `max_verify_gas` is the node's `MAX_VERIFY_GAS` budget; the spec value is
+    /// [`FRAME_TX_MAX_VERIFY_GAS`], but it is mempool policy and therefore
+    /// operator-tunable.
     pub fn validate_prefix_structure(
         &self,
         prefix: &ValidationPrefix,
+        max_verify_gas: u64,
     ) -> Result<(), FrameValidationError> {
         let mut deploy_count = 0usize;
 
@@ -3574,10 +4043,24 @@ impl FrameTransaction {
                         });
                     }
 
-                    // Resolved target must be tx.sender (None means sender).
+                    // EIP-8141 structural rule 3 restricts the target to
+                    // tx.sender (None means sender) only for self_verify /
+                    // only_verify frames. Rule 4 places no target requirement
+                    // on the pay frame: it may target a non-sender sponsor,
+                    // which approves payment via APPROVE(APPROVE_PAYMENT)
+                    // when the frame executes.
+                    // The shape guard is load-bearing: every shape populates
+                    // `pay_index`, and for SelfVerify / DeploySelfVerify it points
+                    // at the self_verify frame, which carries
+                    // APPROVE_EXECUTION_AND_PAYMENT and does require the sender as
+                    // its target. Matching on `pay_index` alone would exempt it.
+                    let is_pay_frame = matches!(
+                        prefix.shape,
+                        PrefixShape::OnlyVerifyPay | PrefixShape::DeployOnlyVerifyPay
+                    ) && prefix.pay_index == Some(idx);
                     let target_ok = match frame.target {
                         None => true,
-                        Some(addr) => addr == self.sender,
+                        Some(addr) => addr == self.sender || is_pay_frame,
                     };
                     if !target_ok {
                         return Err(FrameValidationError::VerifyTargetNotSender {
@@ -3610,17 +4093,62 @@ impl FrameTransaction {
             }
         }
 
-        // Gas budget: prefix frame gas limits + signature cost ≤ MAX_VERIFY_GAS.
+        // EIP-8141 §Expiry Verifier Frame: an expiry verifier frame may appear
+        // only as the first frame after the proof frames. Expiry frames are otherwise
+        // transparent to prefix matching, so a misplaced one would silently pin
+        // the transaction's validity to a deadline outside the recognized shapes.
+        if let Some((frame_index, _)) = self
+            .frames
+            .iter()
+            .enumerate()
+            .skip(self.proof_frame_count().saturating_add(1))
+            .find(|(_, frame)| frame.is_expiry_verifier())
+        {
+            return Err(FrameValidationError::ExpiryFrameNotFirst { frame_index });
+        }
+
+        // EIP-8141 §Structural Rules rule 8: no VERIFY frame may follow the
+        // validation prefix. A reverting VERIFY frame invalidates the whole
+        // transaction wherever it sits, so one placed after the prefix would make
+        // validity depend on state that prefix simulation never inspects — the
+        // unbounded-invalidation case the public mempool rules exist to prevent.
+        if let Some(&prefix_end) = prefix.frame_indices.last()
+            && let Some((frame_index, _)) = self
+                .frames
+                .iter()
+                .enumerate()
+                .skip(prefix_end.saturating_add(1))
+                .find(|(_, frame)| frame.execution_mode() == FrameMode::Verify)
+        {
+            return Err(FrameValidationError::VerifyFrameAfterPrefix { frame_index });
+        }
+
+        // Gas budget: prefix frame gas limits, proof frames included, ≤ MAX_VERIFY_GAS.
         let prefix_gas: u64 = prefix
             .frame_indices
             .iter()
             .map(|&i| self.frames[i].gas_limit)
             .fold(0u64, |acc, g| acc.saturating_add(g));
-        let total_verify_gas = prefix_gas.saturating_add(self.signature_verification_cost());
-        if total_verify_gas > FRAME_TX_MAX_VERIFY_GAS {
+        let total_verify_gas = prefix_gas.saturating_add(self.proof_frames_gas());
+        if total_verify_gas > max_verify_gas {
             return Err(FrameValidationError::VerifyGasBudgetExceeded {
                 actual: total_verify_gas,
-                limit: FRAME_TX_MAX_VERIFY_GAS,
+                limit: max_verify_gas,
+            });
+        }
+
+        // State budget (rule 6): Σ(prefix frame `limits.state`) ≤ MAX_VERIFY_STATE_GAS.
+        // The whole prefix counts, deploy frame included: the cap bounds the state a
+        // public-mempool transaction may create while establishing its payer.
+        let prefix_state_gas: u64 = prefix
+            .frame_indices
+            .iter()
+            .map(|&i| self.frames[i].state_gas_limit)
+            .fold(0u64, |acc, g| acc.saturating_add(g));
+        if prefix_state_gas > FRAME_TX_MAX_VERIFY_STATE_GAS {
+            return Err(FrameValidationError::VerifyStateBudgetExceeded {
+                actual: prefix_state_gas,
+                limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             });
         }
 
@@ -3679,21 +4207,27 @@ pub enum FrameValidationError {
     },
     #[error("frame {frame_index}: prefix frame has atomic-batch flag set")]
     AtomicBatchInPrefix { frame_index: usize },
+    #[error(
+        "frame {frame_index}: expiry verifier frame must be the first frame after the proof frames"
+    )]
+    ExpiryFrameNotFirst { frame_index: usize },
+    #[error("frame {frame_index}: VERIFY frame follows the validation prefix")]
+    VerifyFrameAfterPrefix { frame_index: usize },
     #[error("prefix gas budget exceeded: {actual} > {limit} (MAX_VERIFY_GAS)")]
     VerifyGasBudgetExceeded { actual: u64, limit: u64 },
+    #[error("prefix state gas budget exceeded: {actual} > {limit} (MAX_VERIFY_STATE_GAS)")]
+    VerifyStateBudgetExceeded { actual: u64, limit: u64 },
 }
 
 impl RLPEncode for FrameTransaction {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
         Encoder::new(buf)
             .encode_field(&self.chain_id)
+            .encode_field(&self.nonce_keys)
             .encode_field(&self.nonce)
             .encode_field(&self.sender)
             .encode_field(&self.frames)
-            .encode_field(&self.signatures)
-            .encode_field(&self.max_priority_fee_per_gas)
-            .encode_field(&self.max_fee_per_gas)
-            .encode_field(&self.max_fee_per_blob_gas)
+            .encode_field(&(self.max_fee, self.max_priority_fee_per_gas))
             .encode_field(&self.blob_versioned_hashes)
             .finish();
     }
@@ -3703,24 +4237,34 @@ impl RLPDecode for FrameTransaction {
     fn decode_unfinished(rlp: &[u8]) -> Result<(FrameTransaction, &[u8]), RLPDecodeError> {
         let decoder = Decoder::new(rlp)?;
         let (chain_id, decoder) = decoder.decode_field("chain_id")?;
-        let (nonce, decoder) = decode_nonce_field(decoder)?;
+        // `nonce_keys` is a reserved RLP list of integers below 2**256, which static
+        // validation requires to be empty.
+        let (nonce_keys, decoder) = decoder.decode_field("nonce_keys")?;
+        // `nonce < 2**64`: a wider value is a malformed payload, rejected while
+        // decoding like any other frame-transaction field too wide for its type.
+        let (nonce, decoder) = decoder.decode_field("nonce")?;
         let (sender, decoder) = decoder.decode_field("sender")?;
         let (frames, decoder) = decoder.decode_field("frames")?;
-        let (signatures, decoder) = decoder.decode_field("signatures")?;
-        let (max_priority_fee_per_gas, decoder) =
-            decoder.decode_field("max_priority_fee_per_gas")?;
-        let (max_fee_per_gas, decoder) = decoder.decode_field("max_fee_per_gas")?;
-        let (max_fee_per_blob_gas, decoder) = decoder.decode_field("max_fee_per_blob_gas")?;
+        // Decode the nested `fees` list, `[max_fee, max_priority_fee_per_gas]`,
+        // field by field rather than as one tuple. A fee wider than 256 bits is
+        // rejected here, during decoding, and the field name is the only thing that
+        // says *which* fee was malformed -- decoding the pair as a unit reports
+        // `fees ... InvalidLength`, which cannot distinguish the two.
+        let (fees_encoded, decoder) = decoder.get_encoded_item()?;
+        let fees_decoder = Decoder::new(&fees_encoded)?;
+        let (max_fee, fees_decoder): (U256, _) = fees_decoder.decode_field("max_fee")?;
+        let (max_priority_fee_per_gas, fees_decoder): (U256, _) =
+            fees_decoder.decode_field("max_priority_fee_per_gas")?;
+        fees_decoder.finish()?;
         let (blob_versioned_hashes, decoder) = decoder.decode_field("blob_versioned_hashes")?;
         let tx = FrameTransaction {
             chain_id,
+            nonce_keys,
             nonce,
             sender,
             frames,
-            signatures,
+            max_fee,
             max_priority_fee_per_gas,
-            max_fee_per_gas,
-            max_fee_per_blob_gas,
             blob_versioned_hashes,
             inner_hash: OnceCell::new(),
             cached_canonical: OnceCell::new(),
@@ -3873,7 +4417,8 @@ mod canonic_encoding {
                 P2PTransaction::EIP4844TransactionWithBlobs(_) => TxType::EIP4844,
                 P2PTransaction::EIP7702Transaction(_) => TxType::EIP7702,
                 P2PTransaction::FeeTokenTransaction(_) => TxType::FeeToken,
-                P2PTransaction::FrameTransaction(_) => TxType::Frame,
+                P2PTransaction::FrameTransaction(_)
+                | P2PTransaction::FrameTransactionWithBlobs(_) => TxType::Frame,
             }
         }
 
@@ -3891,6 +4436,7 @@ mod canonic_encoding {
                 P2PTransaction::EIP7702Transaction(t) => t.encode(buf),
                 P2PTransaction::FeeTokenTransaction(t) => t.encode(buf),
                 P2PTransaction::FrameTransaction(t) => t.encode(buf),
+                P2PTransaction::FrameTransactionWithBlobs(t) => t.encode(buf),
             };
         }
 
@@ -3917,6 +4463,7 @@ mod canonic_encoding {
                 P2PTransaction::EIP7702Transaction(t) => t.length(),
                 P2PTransaction::FeeTokenTransaction(t) => t.length(),
                 P2PTransaction::FrameTransaction(t) => t.length(),
+                P2PTransaction::FrameTransactionWithBlobs(t) => t.length(),
             };
             prefix_len + inner_len
         }
@@ -3943,6 +4490,9 @@ mod canonic_encoding {
                 }
                 P2PTransaction::FrameTransaction(t) => {
                     Transaction::FrameTransaction(t.clone()).compute_hash(&NativeCrypto)
+                }
+                P2PTransaction::FrameTransactionWithBlobs(t) => {
+                    Transaction::FrameTransaction(t.tx.clone()).compute_hash(&NativeCrypto)
                 }
             }
         }
@@ -4072,6 +4622,8 @@ mod serde_impl {
         }
     }
 
+    /// JSON shape of an EIP-8141 frame, named as in the execution-apis frame
+    /// transaction schema.
     #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
     #[serde(rename_all = "camelCase")]
     pub struct FrameEntry {
@@ -4079,9 +4631,11 @@ mod serde_impl {
         pub mode: u64,
         #[serde(with = "crate::serde_utils::u64::hex_str")]
         pub flags: u64,
-        pub to: Option<Address>,
+        pub target: Option<Address>,
         #[serde(with = "crate::serde_utils::u64::hex_str")]
-        pub gas_limit: u64,
+        pub execution_gas: u64,
+        #[serde(default, with = "crate::serde_utils::u64::hex_str")]
+        pub state_gas: u64,
         #[serde(
             default,
             serialize_with = "serialize_u256_hex",
@@ -4090,30 +4644,6 @@ mod serde_impl {
         pub value: U256,
         #[serde(with = "crate::serde_utils::bytes")]
         pub data: Bytes,
-    }
-
-    /// JSON shape of an EIP-8141 outer signature.
-    #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
-    #[serde(rename_all = "camelCase")]
-    pub struct SignatureEntry {
-        #[serde(with = "crate::serde_utils::u64::hex_str")]
-        pub scheme: u64,
-        pub signer: Option<Address>,
-        #[serde(with = "crate::serde_utils::bytes")]
-        pub msg: Bytes,
-        #[serde(with = "crate::serde_utils::bytes")]
-        pub signature: Bytes,
-    }
-
-    impl From<&FrameSignature> for SignatureEntry {
-        fn from(value: &FrameSignature) -> SignatureEntry {
-            SignatureEntry {
-                scheme: value.scheme as u64,
-                signer: value.signer,
-                msg: value.msg.clone(),
-                signature: value.signature.clone(),
-            }
-        }
     }
 
     fn serialize_u256_hex<S: serde::Serializer>(value: &U256, s: S) -> Result<S::Ok, S::Error> {
@@ -4125,8 +4655,9 @@ mod serde_impl {
             FrameEntry {
                 mode: value.mode as u64,
                 flags: value.flags as u64,
-                to: value.target,
-                gas_limit: value.gas_limit,
+                target: value.target,
+                execution_gas: value.gas_limit,
+                state_gas: value.state_gas_limit,
                 value: value.value,
                 data: value.data.clone(),
             }
@@ -4138,8 +4669,9 @@ mod serde_impl {
             Frame {
                 mode: entry.mode as u8,
                 flags: entry.flags as u8,
-                target: entry.to,
-                gas_limit: entry.gas_limit,
+                target: entry.target,
+                gas_limit: entry.execution_gas,
+                state_gas_limit: entry.state_gas,
                 value: entry.value,
                 data: entry.data,
             }
@@ -4407,29 +4939,32 @@ mod serde_impl {
         where
             S: serde::Serializer,
         {
-            let mut s = serializer.serialize_struct("FrameTransaction", 10)?;
+            let mut s = serializer.serialize_struct("FrameTransaction", 9)?;
             s.serialize_field("type", &TxType::Frame)?;
             s.serialize_field("chainId", &format!("{:#x}", self.chain_id))?;
+            // `nonceKeys` carries the reserved, always empty, nonce key list.
             s.serialize_field("nonce", &format!("{:#x}", self.nonce))?;
-            s.serialize_field("sender", &format!("{:#x}", self.sender))?;
+            s.serialize_field(
+                "nonceKeys",
+                &self
+                    .nonce_keys
+                    .iter()
+                    .map(|key| format!("{key:#x}"))
+                    .collect::<Vec<_>>(),
+            )?;
+            // The sender is not serialized here: the RPC transaction object
+            // carries it as `from`, as for every other transaction type.
             s.serialize_field(
                 "frames",
                 &self.frames.iter().map(FrameEntry::from).collect::<Vec<_>>(),
             )?;
-            s.serialize_field(
-                "signatures",
-                &self
-                    .signatures
-                    .iter()
-                    .map(SignatureEntry::from)
-                    .collect::<Vec<_>>(),
-            )?;
+            // EIP-8141 `fees`: one `max_fee` budget for all execution, state and
+            // blob gas, and the priority fee per gas.
+            s.serialize_field("maxFee", &format!("{:#x}", self.max_fee))?;
             s.serialize_field(
                 "maxPriorityFeePerGas",
                 &format!("{:#x}", self.max_priority_fee_per_gas),
             )?;
-            s.serialize_field("maxFeePerGas", &format!("{:#x}", self.max_fee_per_gas))?;
-            s.serialize_field("maxFeePerBlobGas", &self.max_fee_per_blob_gas)?;
             s.serialize_field("blobVersionedHashes", &self.blob_versioned_hashes)?;
             s.end()
         }
@@ -5320,14 +5855,21 @@ mod serde_impl {
                 from: value.sender,
                 gas: Some(value.max_gas()),
                 value: U256::zero(),
-                gas_price: value.max_fee_per_gas.into(),
-                max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
-                max_fee_per_gas: Some(value.max_fee_per_gas),
-                max_fee_per_blob_gas: if value.blob_versioned_hashes.is_empty() {
-                    None
-                } else {
-                    Some(value.max_fee_per_blob_gas)
-                },
+                // The frame transaction caps its total fee, not a price per gas;
+                // its per-gas share of the budget stands in for the cap here.
+                gas_price: value.max_fee_per_gas_share(),
+                // `GenericTransaction` keeps these as `u64`, and `U256::as_u64`
+                // panics rather than truncating, so saturate: this conversion feeds
+                // RPC and simulation shapes, and a fee this large is unaffordable at
+                // any balance, so the clamp cannot change an outcome.
+                max_priority_fee_per_gas: Some(
+                    u64::try_from(value.max_priority_fee_per_gas).unwrap_or(u64::MAX),
+                ),
+                max_fee_per_gas: Some(
+                    u64::try_from(value.max_fee_per_gas_share()).unwrap_or(u64::MAX),
+                ),
+                // Blob gas is paid from the same budget: there is no blob fee cap.
+                max_fee_per_blob_gas: None,
                 access_list: vec![],
                 fee_token: None,
                 authorization_list: None,
@@ -5454,16 +5996,14 @@ mod tests {
 
     #[test]
     fn is_blob_carrying_covers_frame_txs_with_blob_hashes() {
-        // An EIP-8141 frame tx carries `max_fee_per_blob_gas` +
-        // `blob_versioned_hashes` of its own, so blob-ness cannot be decided
-        // by matching on `EIP4844Transaction` alone: a blob-bearing frame tx
-        // would otherwise be treated as a plain tx by the mempool's
-        // replacement rules and skip the blob-fee comparison entirely.
+        // An EIP-8141 frame tx carries `blob_versioned_hashes` of its own, so
+        // blob-ness cannot be decided by matching on `EIP4844Transaction` alone:
+        // a blob-bearing frame tx would otherwise be treated as a plain tx by the
+        // mempool's replacement rules and sidecar handling.
         let plain_frame = Transaction::FrameTransaction(FrameTransaction::default());
         assert!(!plain_frame.is_blob_carrying());
 
         let blob_frame = Transaction::FrameTransaction(FrameTransaction {
-            max_fee_per_blob_gas: U256::from(7u64),
             blob_versioned_hashes: vec![H256::from_low_u64_be(1)],
             ..Default::default()
         });
@@ -6196,6 +6736,7 @@ mod tests {
     fn make_test_frame_tx() -> FrameTransaction {
         FrameTransaction {
             chain_id: 1,
+            nonce_keys: vec![],
             nonce: 42,
             sender: Address::from_low_u64_be(0xABCD),
             frames: vec![
@@ -6204,6 +6745,7 @@ mod tests {
                     flags: 0x03, // APPROVE_PAYMENT_AND_EXECUTION
                     target: Some(Address::from_low_u64_be(0xABCD)),
                     gas_limit: 100_000,
+                    state_gas_limit: 0,
                     value: U256::zero(),
                     data: Bytes::from_static(b"verify_data"),
                 },
@@ -6212,19 +6754,14 @@ mod tests {
                     flags: 0x00,
                     target: Some(Address::from_low_u64_be(0x1234)),
                     gas_limit: 200_000,
+                    state_gas_limit: 0,
                     value: U256::zero(),
                     data: Bytes::from_static(b"call_data"),
                 },
             ],
-            signatures: vec![FrameSignature {
-                scheme: FRAME_SIG_SCHEME_SECP256K1,
-                signer: Some(Address::from_low_u64_be(0xABCD)),
-                msg: Bytes::new(),
-                signature: Bytes::from(vec![0u8; 65]),
-            }],
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 30_000_000_000,
-            max_fee_per_blob_gas: U256::zero(),
+            // 0.01 ETH: a budget of 30 gwei over ~330k gas.
+            max_fee: U256::from(10_000_000_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
             inner_hash: OnceCell::new(),
             cached_canonical: OnceCell::new(),
@@ -6242,6 +6779,7 @@ mod tests {
                 flags: 0x04, // atomic batch
                 target: Some(Address::from_low_u64_be(0xB0B)),
                 gas_limit: 21_000,
+                state_gas_limit: 0,
                 value: U256::zero(),
                 data: Bytes::new(),
             },
@@ -6250,6 +6788,7 @@ mod tests {
                 flags: 0x04, // atomic batch
                 target: Some(Address::from_low_u64_be(0xB0B)),
                 gas_limit: 21_000,
+                state_gas_limit: 0,
                 value: U256::zero(),
                 data: Bytes::new(),
             },
@@ -6258,6 +6797,7 @@ mod tests {
                 flags: 0x00, // terminator: no flag
                 target: Some(Address::from_low_u64_be(0xCAFE)),
                 gas_limit: 21_000,
+                state_gas_limit: 0,
                 value: U256::zero(),
                 data: Bytes::new(),
             },
@@ -6273,6 +6813,7 @@ mod tests {
             flags: 0x04,
             target: Some(Address::from_low_u64_be(0xCAFE)),
             gas_limit: 21_000,
+            state_gas_limit: 0,
             value: U256::zero(),
             data: Bytes::new(),
         }];
@@ -6287,6 +6828,7 @@ mod tests {
             flags: 0x03,
             target: Some(Address::from_low_u64_be(0x1234)),
             gas_limit: 50_000,
+            state_gas_limit: 0,
             value: U256::zero(),
             data: Bytes::from_static(b"hello"),
         };
@@ -6302,6 +6844,7 @@ mod tests {
             flags: 0x00,
             target: None,
             gas_limit: 10_000,
+            state_gas_limit: 0,
             value: U256::zero(),
             data: Bytes::from_static(b"deploy"),
         };
@@ -6319,6 +6862,7 @@ mod tests {
                 flags: if mode_val == 1 { 0x03 } else { 0x00 },
                 target: Some(Address::from_low_u64_be(0x1234)),
                 gas_limit: 50_000,
+                state_gas_limit: 0,
                 value: U256::zero(),
                 data: Bytes::new(),
             };
@@ -6332,6 +6876,7 @@ mod tests {
             flags: 0x01 | 0x04, // scope=1 + atomic_batch
             target: Some(Address::from_low_u64_be(0x1234)),
             gas_limit: 50_000,
+            state_gas_limit: 0,
             value: U256::zero(),
             data: Bytes::new(),
         };
@@ -6350,6 +6895,7 @@ mod tests {
             flags: 0x00,
             target: Some(Address::from_low_u64_be(0xCAFE)),
             gas_limit: 100_000,
+            state_gas_limit: 0,
             value: U256::from(1_000_000_000_000_000u64), // 0.001 ETH
             data: Bytes::from_static(b"hello"),
         };
@@ -6415,9 +6961,11 @@ mod tests {
         assert_eq!(tx.data(), &Bytes::new());
         assert!(tx.access_list().is_empty());
         assert!(tx.authorization_list().is_none());
-        assert_eq!(tx.max_priority_fee(), Some(1_000_000_000));
-        assert_eq!(tx.max_fee_per_gas(), Some(30_000_000_000));
-        assert_eq!(tx.max_fee_per_blob_gas(), None); // no blobs
+        assert_eq!(tx.max_priority_fee(), Some(U256::from(1_000_000_000u64)));
+        // EIP-8141: one `max_fee` budget, no per-gas or per-blob-gas caps.
+        assert_eq!(tx.max_fee_per_gas(), None);
+        assert_eq!(tx.max_fee_per_blob_gas(), None);
+        assert_eq!(tx.gas_fee_cap(), U256::from(10_000_000_000_000_000u64));
         assert!(!tx.is_contract_creation());
         // sender returns explicit sender, no ECDSA
         assert_eq!(
@@ -6444,6 +6992,7 @@ mod tests {
         let (decoded, rest) = FrameTransaction::decode_unfinished(&buf).unwrap();
         assert!(rest.is_empty());
         assert_eq!(decoded.chain_id, tx.chain_id);
+        assert_eq!(decoded.nonce_keys, tx.nonce_keys);
         assert_eq!(decoded.nonce, tx.nonce);
         assert_eq!(decoded.sender, tx.sender);
     }
@@ -6455,20 +7004,23 @@ mod tests {
     }
 
     #[test]
-    fn frame_transaction_serializes_signatures_as_array() {
-        // RPC must expose the full signature objects, not just a count.
-        let tx = make_test_frame_tx();
+    fn frame_transaction_serializes_proof_frames_among_its_frames() {
+        // A proof travels in its frame's data: the RPC object has no separate
+        // signature list, and the proof frame is serialized like any other frame.
+        let tx = make_test_frame_tx_with_proof();
         let json = serde_json::to_value(&tx).unwrap();
-        let sigs = json
-            .get("signatures")
-            .expect("signatures field present")
+        assert!(json.get("signatures").is_none());
+        let frames = json
+            .get("frames")
+            .expect("frames field present")
             .as_array()
-            .expect("signatures serialized as an array");
-        assert_eq!(sigs.len(), tx.signatures.len());
-        assert_eq!(sigs[0].get("scheme").unwrap(), "0x1");
-        assert!(sigs[0].get("signer").is_some());
-        assert!(sigs[0].get("signature").is_some());
-        assert!(sigs[0].get("msg").is_some());
+            .expect("frames serialized as an array");
+        assert_eq!(frames.len(), tx.frames.len());
+        assert_eq!(frames[0].get("mode").unwrap(), "0x3");
+        assert_eq!(
+            frames[0].get("data").unwrap().as_str().unwrap().len(),
+            2 + 2 * tx.frames[0].data.len()
+        );
     }
 
     fn make_frame_tx_with_gas_limits(limits: Vec<u64>) -> FrameTransaction {
@@ -6479,47 +7031,84 @@ mod tests {
                 flags: 0x00,
                 target: Some(Address::from_low_u64_be(0x1234)),
                 gas_limit: gl,
+                state_gas_limit: 0,
                 value: U256::zero(),
                 data: Bytes::new(),
             })
             .collect();
         FrameTransaction {
             chain_id: 1,
+            nonce_keys: vec![],
             nonce: 0,
             sender: Address::from_low_u64_be(0xABCD),
             frames,
-            signatures: vec![],
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 30_000_000_000,
-            max_fee_per_blob_gas: U256::zero(),
+            max_fee: U256::from(10_000_000_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
             inner_hash: OnceCell::new(),
             cached_canonical: OnceCell::new(),
         }
     }
 
-    #[test]
-    fn per_frame_gas_limit_above_i64_max_is_rejected() {
-        let tx = make_frame_tx_with_gas_limits(vec![(i64::MAX as u64) + 1]);
-        let err = tx.validate_static_constraints().unwrap_err();
-        assert!(err.contains("exceeds 2**63-1"), "unexpected error: {err}");
+    /// A transaction whose frames' state budgets add up to `totals`, one frame per
+    /// entry. State gas is not capped per transaction, so only the 64-bit bound on
+    /// the frames' total gas applies to it.
+    fn make_frame_tx_with_state_gas_limits(limits: Vec<u64>) -> FrameTransaction {
+        let mut tx = make_frame_tx_with_gas_limits(vec![0; limits.len()]);
+        for (frame, limit) in tx.frames.iter_mut().zip(limits) {
+            frame.state_gas_limit = limit;
+        }
+        tx
     }
 
     #[test]
-    fn cumulative_frame_gas_limit_above_i64_max_is_rejected() {
-        let half = (i64::MAX as u64) / 2 + 1;
-        let tx = make_frame_tx_with_gas_limits(vec![half, half]);
+    fn total_frame_gas_above_u64_max_is_rejected() {
+        let half = u64::MAX / 2 + 1;
+        let tx = make_frame_tx_with_state_gas_limits(vec![half, half]);
         let err = tx.validate_static_constraints().unwrap_err();
-        assert!(err.contains("cumulative"), "unexpected error: {err}");
+        assert!(
+            err.contains("total frame gas overflows"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
-    fn cumulative_frame_gas_limit_equal_to_i64_max_is_accepted() {
-        let a = (i64::MAX as u64) / 2;
-        let b = i64::MAX as u64 - a;
-        let tx = make_frame_tx_with_gas_limits(vec![a, b]);
+    fn total_frame_gas_equal_to_u64_max_is_accepted() {
+        let a = u64::MAX / 2;
+        let b = u64::MAX - a;
+        let tx = make_frame_tx_with_state_gas_limits(vec![a, b]);
         tx.validate_static_constraints()
-            .expect("exact i64::MAX total should be accepted");
+            .expect("a total of exactly 2**64 - 1 is within the bound");
+    }
+
+    #[test]
+    fn execution_gas_above_the_transaction_cap_is_rejected() {
+        // EIP-7825 caps the intrinsic cost plus the frames' execution budgets.
+        let tx = make_frame_tx_with_gas_limits(vec![FRAME_TX_MAX_GAS_LIMIT]);
+        let err = tx.validate_static_constraints().unwrap_err();
+        assert!(err.contains("TX_MAX_GAS_LIMIT"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn non_empty_nonce_keys_are_rejected() {
+        let mut tx = make_frame_tx_with_gas_limits(vec![21_000]);
+        tx.nonce_keys = vec![U256::zero()];
+        let err = tx.validate_static_constraints().unwrap_err();
+        assert!(
+            err.contains("nonce_keys must be empty"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn nonce_at_u64_max_is_rejected() {
+        let mut tx = make_frame_tx_with_gas_limits(vec![21_000]);
+        tx.nonce = u64::MAX;
+        let err = tx.validate_static_constraints().unwrap_err();
+        assert!(
+            err.contains("nonce must be below"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -6564,11 +7153,83 @@ mod tests {
         );
     }
 
+    /// Helper: a minimal frame transaction carrying `frames`, valid in every
+    /// respect the test in question is not exercising.
+    fn frame_tx_with(frames: Vec<Frame>) -> FrameTransaction {
+        FrameTransaction {
+            chain_id: 1,
+            nonce_keys: vec![],
+            nonce: 0,
+            sender: Address::from_low_u64_be(0xABCD),
+            frames,
+            max_fee: U256::from(10_000_000_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            blob_versioned_hashes: vec![],
+            inner_hash: OnceCell::new(),
+            cached_canonical: OnceCell::new(),
+        }
+    }
+
+    #[test]
+    fn validate_static_constraints_rejects_expiry_verifier_frame_with_state_gas() {
+        // The expiry verifier creates no state, so its frame must declare no
+        // state-gas budget. Everything else about this frame is well formed, so a
+        // failure here can only come from the state budget.
+        let tx = frame_tx_with(vec![Frame {
+            mode: FrameMode::Verify as u8,
+            flags: 0,
+            target: Some(frame_tx_expiry_verifier()),
+            gas_limit: 100_000,
+            state_gas_limit: 1,
+            value: U256::zero(),
+            data: Bytes::from(vec![0u8; FRAME_TX_EXPIRY_DATA_LENGTH]),
+        }]);
+        let err = tx.validate_static_constraints().unwrap_err();
+        assert!(
+            err.contains("expiry verifier frame must have state_gas_limit == 0"),
+            "unexpected error: {err}"
+        );
+
+        // The same frame with a zero state budget passes this rule.
+        let ok = frame_tx_with(vec![Frame {
+            mode: FrameMode::Verify as u8,
+            flags: 0,
+            target: Some(frame_tx_expiry_verifier()),
+            gas_limit: 100_000,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::from(vec![0u8; FRAME_TX_EXPIRY_DATA_LENGTH]),
+        }]);
+        assert!(ok.validate_static_constraints().is_ok());
+    }
+
+    #[test]
+    fn validate_static_constraints_sums_both_gas_dimensions() {
+        // A state budget drives the total-gas overflow exactly as an execution
+        // budget does, so only a cross-dimension sum catches a total past 2**64 - 1
+        // that neither dimension reaches on its own.
+        let cross = frame_tx_with(vec![Frame {
+            mode: FrameMode::Default as u8,
+            flags: 0,
+            target: None,
+            gas_limit: 100_000,
+            state_gas_limit: u64::MAX - 50_000,
+            value: U256::zero(),
+            data: Bytes::new(),
+        }]);
+        let err = cross.validate_static_constraints().unwrap_err();
+        assert!(
+            err.contains("total frame gas overflows"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn validate_static_constraints_rejects_nonzero_value_on_non_sender_frames() {
         // VERIFY frame with non-zero value must be rejected.
         let verify_tx = FrameTransaction {
             chain_id: 1,
+            nonce_keys: vec![],
             nonce: 0,
             sender: Address::from_low_u64_be(0xABCD),
             frames: vec![Frame {
@@ -6576,13 +7237,12 @@ mod tests {
                 flags: 0x01,
                 target: None,
                 gas_limit: 50_000,
+                state_gas_limit: 0,
                 value: U256::from(1u64),
                 data: Bytes::new(),
             }],
-            signatures: vec![],
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 30_000_000_000,
-            max_fee_per_blob_gas: U256::zero(),
+            max_fee: U256::from(10_000_000_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
             inner_hash: OnceCell::new(),
             cached_canonical: OnceCell::new(),
@@ -6600,6 +7260,7 @@ mod tests {
                 flags: 0x00,
                 target: Some(Address::from_low_u64_be(0x1234)),
                 gas_limit: 50_000,
+                state_gas_limit: 0,
                 value: U256::from(1u64),
                 data: Bytes::new(),
             }],
@@ -6618,6 +7279,7 @@ mod tests {
                 flags: 0x00,
                 target: Some(Address::from_low_u64_be(0x1234)),
                 gas_limit: 50_000,
+                state_gas_limit: 0,
                 value: U256::from(1u64),
                 data: Bytes::new(),
             }],
@@ -6676,6 +7338,7 @@ mod tests {
         let (decoded, rest) = FrameTransaction::decode_unfinished(&buf).unwrap();
         assert!(rest.is_empty());
         assert_eq!(decoded.chain_id, tx.chain_id);
+        assert_eq!(decoded.nonce_keys, tx.nonce_keys);
         assert_eq!(decoded.nonce, tx.nonce);
         assert_eq!(decoded.sender, tx.sender);
     }
@@ -6688,6 +7351,7 @@ mod tests {
             flags: 0x00,
             target: Some(frame_tx_expiry_verifier()),
             gas_limit: 30_000,
+            state_gas_limit: 0,
             value: U256::zero(),
             data: Bytes::copy_from_slice(&deadline.to_be_bytes()),
         }
@@ -6765,31 +7429,55 @@ mod tests {
         assert_eq!(tx.expiry_deadline(), Some(1_700_000_123));
     }
 
-    #[test]
-    fn signature_rlp_roundtrip() {
-        let sig = FrameSignature {
-            scheme: FRAME_SIG_SCHEME_P256,
-            signer: Some(Address::from_low_u64_be(0x1234)),
-            msg: Bytes::from(vec![7u8; 32]),
-            signature: Bytes::from(vec![9u8; 128]),
-        };
-        let mut buf = Vec::new();
-        sig.encode(&mut buf);
-        let (decoded, rest) = FrameSignature::decode_unfinished(&buf).unwrap();
-        assert!(rest.is_empty());
-        assert_eq!(decoded, sig);
+    /// A proof frame claiming that the key `0xABCD` authorizes the canonical
+    /// signature hash, with a 65-byte proof for the secp256k1 verifier.
+    fn make_test_proof_frame() -> Frame {
+        let mut data = vec![0u8; 12];
+        data.extend_from_slice(Address::from_low_u64_be(0xABCD).as_bytes());
+        data.extend_from_slice(&[0u8; 32]);
+        data.extend_from_slice(&[0x01u8; 65]);
+        Frame {
+            mode: FrameMode::Proof as u8,
+            flags: 0,
+            target: Some(FRAME_TX_SECP256K1_VERIFIER),
+            gas_limit: 3_100,
+            state_gas_limit: 0,
+            value: U256::zero(),
+            data: Bytes::from(data),
+        }
+    }
+
+    /// `make_test_frame_tx` behind a leading proof frame.
+    fn make_test_frame_tx_with_proof() -> FrameTransaction {
+        let mut tx = make_test_frame_tx();
+        tx.frames.insert(0, make_test_proof_frame());
+        tx
+    }
+
+    /// Replace the `msg` of the proof frame at index 0.
+    fn set_proof_msg(tx: &mut FrameTransaction, msg: [u8; 32]) {
+        let mut data = tx.frames[0].data.to_vec();
+        data[32..64].copy_from_slice(&msg);
+        tx.frames[0].data = Bytes::from(data);
+    }
+
+    /// Replace the proof of the proof frame at index 0.
+    fn set_proof(tx: &mut FrameTransaction, proof: &[u8]) {
+        let mut data = tx.frames[0].proof_claim().to_vec();
+        data.extend_from_slice(proof);
+        tx.frames[0].data = Bytes::from(data);
     }
 
     #[test]
-    fn frame_tx_with_signatures_rlp_roundtrip() {
-        let tx = make_test_frame_tx();
-        assert!(!tx.signatures.is_empty());
+    fn frame_tx_with_proof_frame_rlp_roundtrip() {
+        let tx = make_test_frame_tx_with_proof();
+        assert_eq!(tx.proof_frame_count(), 1);
         let mut buf = Vec::new();
         tx.encode(&mut buf);
         let (decoded, rest) = FrameTransaction::decode_unfinished(&buf).unwrap();
         assert!(rest.is_empty());
-        assert_eq!(decoded.signatures, tx.signatures);
         assert_eq!(decoded.frames, tx.frames);
+        assert_eq!(decoded.nonce_keys, tx.nonce_keys);
         assert_eq!(decoded.nonce, tx.nonce);
     }
 
@@ -6797,8 +7485,7 @@ mod tests {
     fn p2p_frame_transaction_rlp_roundtrip() {
         // A frame tx (EIP-8141) must survive a full P2PTransaction RLP
         // encode/decode round-trip so it can be served over the wire on request.
-        let ft = make_test_frame_tx();
-        assert!(!ft.signatures.is_empty());
+        let ft = make_test_frame_tx_with_proof();
         assert!(!ft.frames.is_empty());
         let original = P2PTransaction::FrameTransaction(ft);
 
@@ -6815,69 +7502,177 @@ mod tests {
     }
 
     #[test]
-    fn static_validation_rejects_unknown_scheme() {
-        let mut tx = make_test_frame_tx();
-        tx.signatures[0].scheme = 3;
-        assert!(
-            tx.validate_static_constraints()
-                .unwrap_err()
-                .contains("unsupported scheme"),
+    fn proof_frame_accessors_split_the_claim_from_the_proof() {
+        let frame = make_test_proof_frame();
+        assert!(frame.is_proof());
+        assert_eq!(
+            frame.proof_key(),
+            H256::from(Address::from_low_u64_be(0xABCD))
         );
+        assert!(frame.proof_msg().is_zero());
+        assert_eq!(frame.proof_claim().len(), PROOF_CLAIM_LENGTH);
+        assert_eq!(frame.proof_bytes(), &[0x01u8; 65]);
     }
 
     #[test]
-    fn static_validation_accepts_arbitrary_with_empty_signer() {
-        let mut tx = make_test_frame_tx();
-        // ARBITRARY (scheme 0) requires an empty signer and costs 100 verify gas.
-        tx.signatures[0].scheme = FRAME_SIG_SCHEME_ARBITRARY;
-        tx.signatures[0].signer = None;
+    fn static_validation_accepts_leading_proof_frames() {
+        let mut tx = make_test_frame_tx_with_proof();
         assert!(tx.validate_static_constraints().is_ok());
-        assert_eq!(tx.signature_verification_cost(), 100);
+        // Any number of them, as long as they all come first.
+        tx.frames.insert(0, make_test_proof_frame());
+        assert!(tx.validate_static_constraints().is_ok());
+        assert_eq!(tx.proof_frame_count(), 2);
     }
 
     #[test]
-    fn static_validation_rejects_arbitrary_with_signer() {
+    fn static_validation_rejects_a_proof_frame_behind_another_frame() {
         let mut tx = make_test_frame_tx();
-        tx.signatures[0].scheme = FRAME_SIG_SCHEME_ARBITRARY;
-        tx.signatures[0].signer = Some(Address::from_low_u64_be(0xABCD));
+        tx.frames.insert(1, make_test_proof_frame());
         assert!(
             tx.validate_static_constraints()
                 .unwrap_err()
-                .contains("ARBITRARY signatures must not name a signer"),
+                .contains("proof frames must precede every other frame"),
         );
     }
 
     #[test]
-    fn static_validation_rejects_bad_msg_length() {
-        let mut tx = make_test_frame_tx();
-        tx.signatures[0].msg = Bytes::from(vec![1u8; 16]);
+    fn static_validation_rejects_a_proof_frame_with_state_gas() {
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.frames[0].state_gas_limit = 1;
         assert!(
             tx.validate_static_constraints()
                 .unwrap_err()
-                .contains("32 bytes"),
+                .contains("proof frame must have state_gas_limit == 0"),
         );
     }
 
     #[test]
-    fn static_validation_rejects_zero_explicit_msg() {
-        let mut tx = make_test_frame_tx();
-        tx.signatures[0].msg = Bytes::from(vec![0u8; 32]);
+    fn static_validation_rejects_a_proof_frame_with_value() {
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.frames[0].value = U256::one();
         assert!(
             tx.validate_static_constraints()
                 .unwrap_err()
-                .contains("zero digest"),
+                .contains("non-zero value only allowed in SENDER mode"),
         );
     }
 
     #[test]
-    fn sig_hash_elides_empty_msg_signature_bytes() {
-        let mut a = make_test_frame_tx();
-        let mut b = make_test_frame_tx();
-        // empty-msg signature: changing raw bytes must NOT change the hash.
-        assert!(a.signatures[0].msg.is_empty());
-        a.signatures[0].signature = Bytes::from(vec![1u8; 65]);
-        b.signatures[0].signature = Bytes::from(vec![2u8; 65]);
+    fn static_validation_rejects_a_proof_frame_without_a_whole_claim() {
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.frames[0].data = Bytes::from(vec![1u8; PROOF_CLAIM_LENGTH - 1]);
+        assert!(
+            tx.validate_static_constraints()
+                .unwrap_err()
+                .contains("must hold a 64-byte claim"),
+        );
+        // A claim with an empty proof is well formed: whether it holds is up to
+        // its verifier.
+        tx.frames[0].data = Bytes::from(vec![1u8; PROOF_CLAIM_LENGTH]);
+        assert!(tx.validate_static_constraints().is_ok());
+    }
+
+    #[test]
+    fn static_validation_rejects_a_zero_proof_key() {
+        let mut tx = make_test_frame_tx_with_proof();
+        let mut data = tx.frames[0].data.to_vec();
+        data[..32].fill(0);
+        tx.frames[0].data = Bytes::from(data);
+        assert!(
+            tx.validate_static_constraints()
+                .unwrap_err()
+                .contains("proof frame key must not be zero"),
+        );
+    }
+
+    #[test]
+    fn static_validation_rejects_a_flag_under_the_wrong_mode() {
+        // A proof frame sets no flags at all.
+        for flags in [
+            APPROVE_PAYMENT,
+            APPROVE_EXECUTION,
+            ATOMIC_BATCH_FLAG,
+            0x08,
+            0x10,
+        ] {
+            let mut tx = make_test_frame_tx_with_proof();
+            tx.frames[0].flags = flags;
+            assert!(
+                tx.validate_static_constraints()
+                    .unwrap_err()
+                    .contains("invalid flags for its mode"),
+                "proof frame flags {flags:#x}"
+            );
+        }
+        // Bits 3 and above are reserved on every other frame.
+        for flags in [0x08, 0x10, 0x80] {
+            let mut tx = make_test_frame_tx_with_proof();
+            tx.frames[2].flags = flags;
+            assert!(
+                tx.validate_static_constraints()
+                    .unwrap_err()
+                    .contains("invalid flags for its mode"),
+                "sender frame flags {flags:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn sig_hash_elides_proof_bytes() {
+        // Changing a proof must not change the hash, whatever message it proves:
+        // the hash commits to the claim and to the proof's length.
+        let mut a = make_test_frame_tx_with_proof();
+        let mut b = make_test_frame_tx_with_proof();
+        set_proof(&mut a, &[1u8; 65]);
+        set_proof(&mut b, &[2u8; 65]);
         assert_eq!(a.compute_sig_hash(), b.compute_sig_hash());
+        set_proof_msg(&mut a, [9u8; 32]);
+        set_proof_msg(&mut b, [9u8; 32]);
+        assert_eq!(a.compute_sig_hash(), b.compute_sig_hash());
+    }
+
+    #[test]
+    fn sig_hash_commits_to_the_proof_length() {
+        let mut a = make_test_frame_tx_with_proof();
+        let mut b = make_test_frame_tx_with_proof();
+        set_proof(&mut a, &[1u8; 65]);
+        set_proof(&mut b, &[1u8; 66]);
+        assert_ne!(a.compute_sig_hash(), b.compute_sig_hash());
+    }
+
+    #[test]
+    fn sig_hash_covers_the_claim_and_the_flags() {
+        let base = make_test_frame_tx_with_proof();
+        let mut other_msg = base.clone();
+        set_proof_msg(&mut other_msg, [9u8; 32]);
+        assert_ne!(base.compute_sig_hash(), other_msg.compute_sig_hash());
+
+        let mut other_key = base.clone();
+        let mut data = other_key.frames[0].data.to_vec();
+        data[31] ^= 1;
+        other_key.frames[0].data = Bytes::from(data);
+        assert_ne!(base.compute_sig_hash(), other_key.compute_sig_hash());
+
+        // The flags of every other frame are covered too.
+        let mut other_flags = base.clone();
+        other_flags.frames[2].flags ^= ATOMIC_BATCH_FLAG;
+        assert_ne!(base.compute_sig_hash(), other_flags.compute_sig_hash());
+    }
+
+    #[test]
+    fn tx_hash_binds_the_proofs_the_sig_hash_elides() {
+        // Two transactions that differ only in a same-length proof share their
+        // signature hash but not their identifying hash.
+        let mut a = make_test_frame_tx_with_proof();
+        let mut b = a.clone();
+        set_proof(&mut a, &[1u8; 65]);
+        set_proof(&mut b, &[2u8; 65]);
+        assert_eq!(a.compute_sig_hash(), b.compute_sig_hash());
+        assert_ne!(a.compute_tx_hash(), b.compute_tx_hash());
+        // The identifying hash is not the hash of the encoding.
+        let tx = Transaction::FrameTransaction(a.clone());
+        assert_eq!(tx.hash(&NativeCrypto), a.compute_tx_hash());
+        assert_ne!(tx.hash(&NativeCrypto), keccak(tx.encode_canonical_to_vec()));
     }
 
     #[test]
@@ -6891,81 +7686,151 @@ mod tests {
     }
 
     #[test]
-    fn sig_hash_covers_explicit_msg_signature_bytes() {
-        let mut a = make_test_frame_tx();
-        let mut b = make_test_frame_tx();
-        a.signatures[0].msg = Bytes::from(vec![9u8; 32]);
-        b.signatures[0].msg = Bytes::from(vec![9u8; 32]);
-        a.signatures[0].signature = Bytes::from(vec![1u8; 65]);
-        b.signatures[0].signature = Bytes::from(vec![2u8; 65]);
-        // explicit-msg signatures keep their bytes -> different hash.
-        assert_ne!(a.compute_sig_hash(), b.compute_sig_hash());
+    fn a_proof_is_priced_by_its_length_and_its_claim_by_its_content() {
+        // The standard cost prices a proof as if all its bytes were non-zero, so
+        // the payer's charge depends only on what the signature hash covers.
+        let mut zeros = make_test_frame_tx_with_proof();
+        let mut ones = make_test_frame_tx_with_proof();
+        set_proof(&mut zeros, &[0u8; 65]);
+        set_proof(&mut ones, &[1u8; 65]);
+        assert_eq!(zeros.data_cost(), ones.data_cost());
+        assert_eq!(zeros.max_gas(), ones.max_gas());
+
+        // The claim is priced like any other data: 4 per zero byte, 16 per non-zero.
+        let without_proof_frame = make_test_frame_tx().data_cost();
+        let claim_cost = (12 + 32 + 18) * 4 + 2 * 16;
+        assert_eq!(ones.data_cost(), without_proof_frame + claim_cost + 65 * 16);
+
+        // The floor counts every byte once, the proof's included.
+        assert_eq!(
+            ones.calldata_tokens(),
+            make_test_frame_tx().calldata_tokens() + (64 + 65) * 4
+        );
     }
 
     #[test]
-    fn max_gas_includes_signature_costs() {
-        let mut tx = make_test_frame_tx();
-        let base = tx.max_gas();
-        // Add a P256 signature; cost must rise by at least 6700 + its calldata.
-        tx.signatures.push(FrameSignature {
-            scheme: FRAME_SIG_SCHEME_P256,
-            signer: Some(Address::from_low_u64_be(1)),
-            msg: Bytes::new(),
-            signature: Bytes::from(vec![0u8; 128]),
-        });
-        assert!(tx.max_gas() >= base + 6700);
-        assert_eq!(tx.signature_verification_cost(), 2800 + 6700);
+    fn a_proof_frame_adds_no_cost_beyond_a_frame() {
+        // Verification is charged through the frame's execution limit, like any
+        // other execution: the mandatory costs only grow by the per-frame cost.
+        let without = make_test_frame_tx();
+        let with = make_test_frame_tx_with_proof();
+        assert_eq!(
+            with.mandatory_gas(),
+            without.mandatory_gas() + FRAME_TX_PER_FRAME_COST
+        );
+        assert_eq!(with.proof_frames_gas(), 3_100);
+        assert_eq!(without.proof_frames_gas(), 0);
     }
 
     #[test]
-    fn golden_frame_tx_rlp_and_sig_hash() {
-        // Regression lock for the EIP-8141 signatures-list wire format. No
-        // external EEST reference vectors exist yet;
-        // these values are the current canonical output and must only change
-        // with a deliberate, reviewed format change.
-        let tx = FrameTransaction {
+    fn validation_prefix_looks_past_the_proof_frames() {
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.frames[1].target = None;
+        let prefix = tx.validation_prefix().unwrap();
+        assert_eq!(prefix.shape, PrefixShape::SelfVerify);
+        // The proof frame belongs to the prefix but is not one of its shape frames.
+        assert_eq!(prefix.frame_indices, vec![1]);
+
+        // Its execution limit counts toward MAX_VERIFY_GAS all the same.
+        let prefix_gas = tx.frames[0].gas_limit + tx.frames[1].gas_limit;
+        assert!(tx.validate_prefix_structure(&prefix, prefix_gas).is_ok());
+        assert_eq!(
+            tx.validate_prefix_structure(&prefix, prefix_gas - 1),
+            Err(FrameValidationError::VerifyGasBudgetExceeded {
+                actual: prefix_gas,
+                limit: prefix_gas - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn expiry_verifier_frame_follows_the_proof_frames() {
+        // An expiry verifier frame may appear only as the first frame after the
+        // proof frames.
+        let mut tx = make_test_frame_tx_with_proof();
+        tx.frames[1].target = None;
+        tx.frames.insert(1, expiry_frame(1_000));
+        let prefix = tx.validation_prefix().unwrap();
+        assert_eq!(prefix.frame_indices, vec![2]);
+        assert!(
+            tx.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS * 10)
+                .is_ok()
+        );
+
+        let mut misplaced = make_test_frame_tx_with_proof();
+        misplaced.frames[1].target = None;
+        misplaced.frames.insert(3, expiry_frame(1_000));
+        let prefix = misplaced.validation_prefix().unwrap();
+        assert_eq!(
+            misplaced.validate_prefix_structure(&prefix, FRAME_TX_MAX_VERIFY_GAS * 10),
+            Err(FrameValidationError::ExpiryFrameNotFirst { frame_index: 3 })
+        );
+    }
+
+    /// The transaction the golden values below were derived for, independently of
+    /// this crate, with the frame transaction module of the execution specs.
+    fn golden_frame_tx(msg: [u8; 32], proof: &[u8]) -> FrameTransaction {
+        let mut proof_data = vec![0u8; 12];
+        proof_data.extend_from_slice(Address::from_low_u64_be(0xABCD).as_bytes());
+        proof_data.extend_from_slice(&msg);
+        proof_data.extend_from_slice(proof);
+        FrameTransaction {
             chain_id: 1,
+            nonce_keys: vec![],
             nonce: 7,
             sender: Address::from_low_u64_be(0xABCD),
             frames: vec![
                 Frame {
-                    mode: 1,
+                    mode: FrameMode::Proof as u8,
+                    flags: 0,
+                    target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                    gas_limit: 3_100,
+                    state_gas_limit: 0,
+                    value: U256::zero(),
+                    data: Bytes::from(proof_data),
+                },
+                Frame {
+                    mode: FrameMode::Verify as u8,
                     flags: 3,
                     target: None,
                     gas_limit: 0x5208,
+                    state_gas_limit: 0x1e8480,
                     value: U256::zero(),
-                    data: Bytes::from_static(&[0x11, 0x22]),
+                    data: Bytes::from_static(&[0x00]),
                 },
                 Frame {
-                    mode: 2,
+                    mode: FrameMode::Sender as u8,
                     flags: 0,
                     target: Some(Address::from_low_u64_be(0x1234)),
                     gas_limit: 0x9c40,
+                    state_gas_limit: 0,
                     value: U256::zero(),
                     data: Bytes::new(),
                 },
             ],
-            signatures: vec![FrameSignature {
-                scheme: FRAME_SIG_SCHEME_SECP256K1,
-                signer: Some(Address::from_low_u64_be(0xABCD)),
-                msg: Bytes::new(),
-                signature: Bytes::from(vec![0x01u8; 65]),
-            }],
-            max_priority_fee_per_gas: 0x3b9aca00,
-            max_fee_per_gas: 0x6fc23ac00,
-            max_fee_per_blob_gas: U256::zero(),
+            max_fee: U256::from(0x6fc23ac00u64),
+            max_priority_fee_per_gas: U256::from(0x3b9aca00u64),
             blob_versioned_hashes: vec![],
             inner_hash: OnceCell::new(),
             cached_canonical: OnceCell::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn golden_frame_tx_rlp_and_hashes() {
+        // Regression lock for the EIP-8141 wire format: the reserved empty
+        // `nonce_keys` list before `nonce`, the `limits = [execution, state]` frame
+        // tuple, the nested `fees` list, and a proof frame (mode 3) carrying its
+        // claim and proof in its data. The bytes and the hashes were computed with
+        // the frame transaction module of the execution specs, and must only change
+        // with a deliberate, reviewed format change.
+        let tx = golden_frame_tx([0u8; 32], &[0x01u8; 65]);
 
         let mut buf = Vec::new();
         tx.encode(&mut buf);
-        let rlp_hex = hex::encode(&buf);
-        // GOLDEN_RLP: obtained from first run
         assert_eq!(
-            rlp_hex,
-            "f8ab010794000000000000000000000000000000000000abcde8ca01038082520880821122dc0280940000000000000000000000000000000000001234829c408080f85cf85a0194000000000000000000000000000000000000abcd80b8410101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101843b9aca008506fc23ac0080c0"
+            hex::encode(&buf),
+            "f8f601c00794000000000000000000000000000000000000abcdf8cff8a003809400000000000000000000000000000000000081a1c4820c1c8080b881000000000000000000000000000000000000000000000000000000000000abcd00000000000000000000000000000000000000000000000000000000000000000101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101cd010380c7825208831e84808000de0280940000000000000000000000000000000000001234c4829c40808080cb8506fc23ac00843b9aca00c0"
         );
 
         // Round-trips losslessly.
@@ -6973,20 +7838,39 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(decoded, tx);
 
-        let sig_hash = tx.compute_sig_hash();
-        // GOLDEN_SIG_HASH: obtained from first run
+        // The signature hash replaces the proof frame's data by `[claim, len(proof)]`.
         assert_eq!(
-            format!("{:#x}", sig_hash),
-            "0xe7dc3f33413fc69c09f9c690be154ded294954e497aeea6ce0010ba513f2f26d",
+            format!("{:#x}", tx.compute_sig_hash()),
+            "0xd00473def5f7cd63fc99032ef52c5b53a4b73c56301fd0e88ca4d3f2937f8a39",
+        );
+        // Other proof bytes of the same length: same signature hash...
+        let other_proof = golden_frame_tx([0u8; 32], &[0x02u8; 65]);
+        assert_eq!(other_proof.compute_sig_hash(), tx.compute_sig_hash());
+        // ...but it commits to their length, which fixes what the payer is charged.
+        assert_eq!(
+            format!(
+                "{:#x}",
+                golden_frame_tx([0u8; 32], &[0x01u8; 66]).compute_sig_hash()
+            ),
+            "0xedab2827a1c354cc332eb7e43c78d4a23adb8296b24bef0eb101d3f0f356bb55",
+        );
+        // An explicit `msg` is covered.
+        assert_eq!(
+            format!(
+                "{:#x}",
+                golden_frame_tx([0x09u8; 32], &[0x01u8; 65]).compute_sig_hash()
+            ),
+            "0x8e63bedc6880a6c81e33f4ab4c31a213287dc12814a744dad421d0c55146c05e",
         );
 
-        // Elision invariant: changing empty-msg signature bytes must NOT change sig_hash.
-        let mut tx2 = tx.clone();
-        tx2.signatures[0].signature = Bytes::from(vec![0x02u8; 65]);
+        // The identifying hash binds the signature hash to the proofs' digests.
         assert_eq!(
-            tx.compute_sig_hash(),
-            tx2.compute_sig_hash(),
-            "sig_hash must be independent of empty-msg signature bytes",
+            format!("{:#x}", tx.compute_tx_hash()),
+            "0x6696e1fa648a4e38a28862fea1e41450bce0db35376a69f94009e22cedce21dc",
+        );
+        assert_eq!(
+            format!("{:#x}", other_proof.compute_tx_hash()),
+            "0xfcfa13f0b95d16f4eb86fc320e6eadb97beba68574a8e9c4dc023f4007d8c38c",
         );
     }
 

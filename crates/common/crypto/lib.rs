@@ -9,6 +9,8 @@ mod bls_blst;
 mod bn254;
 pub mod keccak;
 pub mod kzg;
+#[cfg(feature = "leansphincs")]
+pub mod leansphincs;
 #[cfg(feature = "std")]
 mod modexp_montgomery;
 pub mod native;

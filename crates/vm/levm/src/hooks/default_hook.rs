@@ -225,7 +225,9 @@ impl Hook for DefaultHook {
                         None
                     } else {
                         let code = vm.db.get_code(recipient_code_hash)?.code_bytes();
-                        if code_has_delegation(&code)? {
+                        if crate::utils::follows_delegation(&to, vm.env.config.fork)
+                            && code_has_delegation(&code)?
+                        {
                             Some(get_authorized_address_from_code(&code)?)
                         } else {
                             None

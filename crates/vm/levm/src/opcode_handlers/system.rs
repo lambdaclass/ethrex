@@ -19,7 +19,7 @@ use crate::{
     memory::{self, CallData, ReturnData, calculate_memory_size},
     opcode_handlers::OpcodeHandler,
     utils::{address_to_word, word_to_address, *},
-    vm::VM,
+    vm::{FrameTxContext, VM},
 };
 use bytes::Bytes;
 use ethrex_common::{Address, U256, evm::calculate_create_address, types::Fork};
@@ -86,7 +86,9 @@ impl OpcodeHandler for OpCallHandler {
         } else {
             let code_hash = account.info.code_hash;
             let bytecode = vm.db.get_code(code_hash)?.clone();
-            if !code_has_delegation(bytecode.code())? {
+            if !crate::utils::follows_delegation(&callee, vm.env.config.fork)
+                || !code_has_delegation(bytecode.code())?
+            {
                 (Some(bytecode), None)
             } else {
                 let auth_address = get_authorized_address_from_code(bytecode.code())?;
@@ -1140,6 +1142,10 @@ impl<'a> VM<'a> {
         // `vm.state_gas_used`, so the revert restore in `handle_return_create`
         // keeps the parent's pre-CREATE intrinsic without re-refunding it.
         new_call_frame.state_gas_used_at_entry = self.state_gas_used;
+        new_call_frame.frame_context_checkpoint = self
+            .frame_tx_context
+            .as_ref()
+            .map(FrameTxContext::checkpoint);
         // EIP-8037 (#3002): thread the pre-mutation target-alive flag to the
         // success arm of `handle_return_create`.
         new_call_frame.target_alive = target_alive;
@@ -1304,6 +1310,22 @@ impl<'a> VM<'a> {
         if new_depth > 1024 {
             self.refund_new_account_state_gas(new_account_charged)?;
             self.early_revert_message_call(gas_limit, "MaxDepth".to_string())?;
+            return Ok(OpcodeResult::Continue);
+        }
+
+        // EIP-8141: a protocol verifier is claim-only. A message call to one halts in
+        // the called context: the callee consumes the gas forwarded to it, nothing
+        // is transferred, and the instruction pushes 0. A call to an account that
+        // delegates to one is not a call to it, and executes nothing.
+        if !is_delegation_7702
+            && self.env.config.fork >= Fork::Hegota
+            && ethrex_common::types::is_protocol_verifier(&code_address)
+        {
+            if let Some(recorder) = self.db.bal_recorder.as_mut() {
+                recorder.record_touched_address(code_address);
+            }
+            self.refund_new_account_state_gas(new_account_charged)?;
+            self.current_call_frame.stack.push(FAIL)?;
             return Ok(OpcodeResult::Continue);
         }
 
@@ -1619,6 +1641,10 @@ impl<'a> VM<'a> {
             new_call_frame.journal_checkpoint = self.state_journal.checkpoint(bal_checkpoint);
             new_call_frame.state_gas_used_at_entry = self.state_gas_used;
             new_call_frame.new_account_state_gas_charged = new_account_charged;
+            new_call_frame.frame_context_checkpoint = self
+                .frame_tx_context
+                .as_ref()
+                .map(FrameTxContext::checkpoint);
 
             self.add_callframe(new_call_frame);
 

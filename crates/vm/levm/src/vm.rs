@@ -31,9 +31,8 @@ use ethrex_common::{
     Address, BigEndianHash, H256, U256,
     tracing::CallType,
     types::{
-        AccessListEntry, Code, Fork, Frame, FrameMode, InitcodeBuffer, Log, Transaction, TxType,
-        block_access_list::{BlockAccessListCheckpoint, TxCheckpoint},
-        fee_config::FeeConfig,
+        AccessListEntry, Code, Fork, Frame, FrameFeeBudget, FrameMode, InitcodeBuffer, Log,
+        Transaction, TxType, block_access_list::TxCheckpoint, fee_config::FeeConfig,
     },
 };
 use ethrex_crypto::Crypto;
@@ -571,59 +570,93 @@ pub fn frame_value_exceeds_balance(sender_balance: U256, frame_value: U256) -> b
     sender_balance < frame_value
 }
 
+/// A change to the frame transaction context, journaled so that a failing call,
+/// frame or atomic batch can undo it (see [`VM::rollback_frame_context`]).
+#[derive(Debug, Clone)]
+pub enum FrameContextChange {
+    /// An `APPROVE` changed the approval context. Holds `sender_approved` and
+    /// `payer` as they were before it.
+    Approvals(bool, Option<Address>),
+    /// A slot's creation charge was recorded against a frame. Holds the slot and
+    /// the owner the record replaced.
+    ChargeOwnerRecorded((Address, H256), Option<usize>),
+    /// A refill consumed a slot's charge record. Holds the slot and its owner.
+    ChargeOwnerTaken((Address, H256), usize),
+    /// A refill lowered an earlier frame's receipt `gas_used.state` from
+    /// `previous`, and `state_gas_used` by `amount`.
+    ReceiptRefilled {
+        frame: usize,
+        previous: u64,
+        amount: u64,
+    },
+}
+
 /// Context for frame transaction (EIP-8141) execution.
-/// This is set when executing a frame transaction and is used by
-/// APPROVE, TXPARAM, FRAMEDATALOAD, and FRAMEDATACOPY opcodes.
+/// This is set when executing a frame transaction and is used by the frame
+/// opcodes and the protocol default code.
 #[derive(Debug, Clone)]
 pub struct FrameTxContext {
     /// Whether the sender has approved (APPROVE scope `APPROVE_EXECUTION` or
     /// `APPROVE_EXECUTION_AND_PAYMENT`).
     pub sender_approved: bool,
-    /// The address that approved payment, set by `APPROVE_PAYMENT` or
-    /// `APPROVE_EXECUTION_AND_PAYMENT`. Per the latest EIP-8141 spec this is the
-    /// single source of truth for whether payment has been approved: when this
-    /// is `Some(_)`, the transaction has a `payer`; when `None`, it does not.
+    /// The account that approved payment, once one has: the transaction's payer.
     pub payer_address: Option<Address>,
-    /// Per-frame execution results (status, gas_used, logs).
-    /// `status` is a `FRAME_RECEIPT_STATUS_*` code (0 = failure, 1 = success,
-    /// 3 = skipped due to failed atomic batch).
-    pub frame_results: Vec<(u8, u64, Vec<Log>)>,
+    /// Per-frame results `(status, gas_used.execution, gas_used.state, logs)` of
+    /// the completed frames. `status` is a `FRAME_RECEIPT_STATUS_*` code (0 =
+    /// failure, 1 = success, 2 = skipped due to a failed atomic batch). A later
+    /// frame's state-gas refill can still lower an entry's `gas_used.state`.
+    pub frame_results: Vec<crate::errors::FrameResult>,
     /// Index of the currently executing frame
     pub current_frame_index: usize,
-    /// The sig_hash of the frame transaction
+    /// For each storage slot whose creation charge is still outstanding, the
+    /// index of the frame that paid it. A refill of the slot lowers the owner's
+    /// attributed state gas: the executing frame's pool when it is the owner, its
+    /// receipt otherwise.
+    pub outstanding_charge_owners: FxHashMap<(Address, H256), usize>,
+    /// The approval context, the state-gas ownership records and the changes
+    /// refills make to earlier frames' receipts are journaled with the state
+    /// changes that produced them: reverting a call, a frame or an atomic batch
+    /// restores all of them to the corresponding checkpoint.
+    pub journal: Vec<FrameContextChange>,
+    /// The canonical signature hash of the frame transaction.
     pub sig_hash: H256,
     /// The full frame transaction (for TXPARAM access)
     pub tx: ethrex_common::types::FrameTransaction,
-    /// Whether APPROVE was called in the current frame
-    pub approve_called_in_current_frame: bool,
-    /// Cached `FrameTransaction::max_gas()`. Computing it re-encodes every frame
-    /// and signature, so it must not run per-opcode (TXPARAM 0x06,
-    /// compute_tx_max_cost). Computed once at tx entry.
+    /// Cached `FrameTransaction::max_gas()`, computed once at tx entry.
     pub max_gas: u64,
-    /// The block's EIP-4844 blob base fee, captured at tx entry. `max_cost`
-    /// collects the blob fee at this rate, not at `max_fee_per_blob_gas`
-    /// (EIP-8141 §Gas accounting), and `load_tx_param` has no `Environment`
-    /// handle to read it from.
-    pub blob_base_fee: U256,
+    /// EIP-8141 §Fee budget: the escrow `max_cost` a payment approval collects and
+    /// the price `GASPRICE` reports, fixed at tx entry by the transaction's
+    /// `max_fee` and the block's base fees.
+    pub fee_budget: FrameFeeBudget,
 }
 
 impl FrameTxContext {
-    /// Capture the approval state at atomic-batch entry. A batch revert rolls
-    /// back the payer's balance deduction and the sender nonce increment, so
-    /// approvals granted inside the batch must be rolled back with it —
-    /// otherwise a reverted APPROVE would leave the transaction authorized
-    /// by a frame whose effects no longer exist.
-    pub fn approval_snapshot(&self) -> (bool, Option<Address>) {
-        (self.sender_approved, self.payer_address)
+    /// The journal position a later `VM::rollback_frame_context` restores to.
+    pub fn checkpoint(&self) -> usize {
+        self.journal.len()
     }
 
-    /// Restore the approval state captured by `approval_snapshot` when the
-    /// enclosing atomic batch reverts. Approvals granted before the batch
-    /// are unaffected (the snapshot includes them).
-    pub fn restore_approvals(&mut self, snapshot: (bool, Option<Address>)) {
-        let (sender_approved, payer_address) = snapshot;
-        self.sender_approved = sender_approved;
-        self.payer_address = payer_address;
+    /// Logs the approval context ahead of an `APPROVE` that changes it.
+    pub fn journal_approvals(&mut self) {
+        self.journal.push(FrameContextChange::Approvals(
+            self.sender_approved,
+            self.payer_address,
+        ));
+    }
+
+    /// Records `owner` as the frame that paid `slot`'s creation charge.
+    pub fn record_charge_owner(&mut self, slot: (Address, H256), owner: usize) {
+        let replaced = self.outstanding_charge_owners.insert(slot, owner);
+        self.journal
+            .push(FrameContextChange::ChargeOwnerRecorded(slot, replaced));
+    }
+
+    /// Consumes `slot`'s charge record, returning the frame that paid it.
+    pub fn take_charge_owner(&mut self, slot: (Address, H256)) -> Option<usize> {
+        let owner = self.outstanding_charge_owners.remove(&slot)?;
+        self.journal
+            .push(FrameContextChange::ChargeOwnerTaken(slot, owner));
+        Some(owner)
     }
 }
 
@@ -1002,6 +1035,15 @@ pub struct VM<'a> {
     /// regular gas for block accounting — EELS charge_state_gas spills don't
     /// increment regular_gas_used.
     pub state_gas_spill: u64,
+    /// EIP-8141: inside a frame the state gas budget is its own dimension. While
+    /// set, `state_gas_reservoir` holds the executing frame's state gas pool, and
+    /// a charge that exceeds it is an out-of-gas instead of a spill into the
+    /// execution budget.
+    pub state_gas_isolated: bool,
+    /// EIP-8141: whether the executing code runs in the pure context of a proof
+    /// frame's verifier, which admits only the instructions that compute a
+    /// function of the verifier's input and gas limit.
+    pub pure_context: bool,
     /// EIP-8037: Dynamic cost per state byte (computed from block_gas_limit, Amsterdam+).
     pub cost_per_state_byte: u64,
     /// EIP-8037: State gas for new account creation (STATE_BYTES_PER_NEW_ACCOUNT * cost_per_state_byte).
@@ -1072,159 +1114,48 @@ pub struct VM<'a> {
     pub(crate) tco_cache: TcoSlotCache,
 }
 
-/// secp256k1 group order `n`.
-const SECP256K1_N: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
-    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
-];
-/// secp256k1 `n / 2`.
-const SECP256K1_N_HALF: [u8; 32] = [
-    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b, 0x20, 0xa0,
-];
-/// P-256 (secp256r1) group order `n`.
-const SECP256R1_N: [u8; 32] = [
-    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
-];
-/// P-256 (secp256r1) `n / 2`.
-const SECP256R1_N_HALF: [u8; 32] = [
-    0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b, 0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8,
-];
-
-/// True when the big-endian 32-byte scalar is in `(0, upper)`.
-fn scalar_below(scalar: &[u8], upper: &[u8; 32]) -> bool {
-    scalar.iter().any(|&b| b != 0) && scalar < &upper[..]
+/// The calldata a proof frame's verifier receives (EIP-8141 `resolve_claim`): the
+/// frame's data, `key || msg || proof`, with the canonical signature hash in
+/// place of a zero `msg`.
+pub fn proof_frame_input(frame: &Frame, sig_hash: H256) -> Bytes {
+    let mut input = frame.data.to_vec();
+    if frame.proof_msg().is_zero()
+        && let Some(msg) = input.get_mut(32..ethrex_common::types::PROOF_CLAIM_LENGTH)
+    {
+        msg.copy_from_slice(sig_hash.as_bytes());
+    }
+    Bytes::from(input)
 }
 
-/// True when the big-endian 32-byte scalar is in `(0, upper]`.
-fn scalar_at_most(scalar: &[u8], upper: &[u8; 32]) -> bool {
-    scalar.iter().any(|&b| b != 0) && scalar <= &upper[..]
-}
-
-/// Validate every EIP-8141 outer signature against the canonical `sig_hash`.
-/// Returns false if any signature is malformed or invalid. Verification gas is
-/// intrinsic (already in `standard_gas_limit`), so a scratch budget is used for the
-/// crypto precompiles and their deduction is ignored.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "signature length is checked before each fixed-offset slice"
-)]
-pub fn validate_frame_signatures(
-    signatures: &[ethrex_common::types::FrameSignature],
-    sig_hash: ethrex_common::H256,
-    sender: ethrex_common::Address,
-    fork: Fork,
+/// EIP-8141 §Acceptance Algorithm, step 5: verify, in frame order, the claim of
+/// every proof frame whose verifier is a protocol verifier. Such a claim depends
+/// on no state, so the mempool checks it once, before reading any state. Returns
+/// false at the first claim that does not hold or whose verifier cost exceeds
+/// its frame's limit.
+pub fn validate_protocol_verifier_claims(
+    frame_tx: &ethrex_common::types::FrameTransaction,
     crypto: &dyn Crypto,
 ) -> bool {
-    use ethrex_common::types::{
-        FRAME_SIG_SCHEME_ARBITRARY, FRAME_SIG_SCHEME_P256, FRAME_SIG_SCHEME_SECP256K1,
-    };
-    for sig in signatures {
-        // Resolve the signed message.
-        let msg: [u8; 32] = match sig.msg.len() {
-            0 => sig_hash.0,
-            32 => {
-                let mut m = [0u8; 32];
-                m.copy_from_slice(&sig.msg);
-                if m == [0u8; 32] {
-                    return false;
-                }
-                m
-            }
-            _ => return false,
-        };
-        let mut scratch_gas = u64::MAX;
-        match sig.scheme {
-            FRAME_SIG_SCHEME_SECP256K1 => {
-                if sig.signature.len() != 65 {
-                    return false;
-                }
-                let v = sig.signature[0];
-                let r = &sig.signature[1..33];
-                let s = &sig.signature[33..65];
-                // EIP-8141 requires a canonical signature: `v` is a bare recovery
-                // id (0 or 1), `0 < r < n`, and low-s per EIP-2 (`0 < s <= n/2`),
-                // so each signature has exactly one encoding.
-                if v > 1 || !scalar_below(r, &SECP256K1_N) || !scalar_at_most(s, &SECP256K1_N_HALF)
-                {
-                    return false;
-                }
-                // The ecrecover precompile takes `v` in EVM form (27 or 28).
-                let mut calldata = vec![0u8; 128];
-                calldata[..32].copy_from_slice(&msg);
-                calldata[63] = v.saturating_add(27);
-                calldata[64..96].copy_from_slice(r);
-                calldata[96..128].copy_from_slice(s);
-                let Ok(result) =
-                    crate::precompiles::ecrecover(&calldata, &mut scratch_gas, fork, crypto)
-                else {
-                    return false;
-                };
-                if result.len() != 32 {
-                    return false;
-                }
-                let recovered = ethrex_common::Address::from_slice(&result[12..]);
-                if recovered == ethrex_common::Address::zero() {
-                    return false;
-                }
-                // Per EIP-8141, an absent signer resolves to tx.sender (used for
-                // introspection too); the recovered key must equal the resolved signer.
-                if recovered != sig.signer.unwrap_or(sender) {
-                    return false;
-                }
-            }
-            FRAME_SIG_SCHEME_P256 => {
-                if sig.signature.len() != 128 {
-                    return false;
-                }
-                let r = &sig.signature[0..32];
-                let s = &sig.signature[32..64];
-                let qx = &sig.signature[64..96];
-                let qy = &sig.signature[96..128];
-                // EIP-8141 requires `0 < r < n` and low-s (`0 < s <= n/2`) so each
-                // signature has one encoding. P256VERIFY itself accepts high-s, so
-                // signers must normalize `s` to `n - s` before use.
-                if !scalar_below(r, &SECP256R1_N) || !scalar_at_most(s, &SECP256R1_N_HALF) {
-                    return false;
-                }
-                // signer = keccak256(qx || qy)[12:]  (NO domain separator)
-                let mut pk = Vec::with_capacity(64);
-                pk.extend_from_slice(qx);
-                pk.extend_from_slice(qy);
-                let h = ethrex_crypto::keccak::keccak_hash(&pk);
-                // Per EIP-8141, an absent signer resolves to tx.sender (used for
-                // introspection too); the derived key must equal the resolved signer.
-                if ethrex_common::Address::from_slice(&h[12..]) != sig.signer.unwrap_or(sender) {
-                    return false;
-                }
-                let mut calldata = vec![0u8; 160];
-                calldata[..32].copy_from_slice(&msg);
-                calldata[32..64].copy_from_slice(r);
-                calldata[64..96].copy_from_slice(s);
-                calldata[96..128].copy_from_slice(qx);
-                calldata[128..160].copy_from_slice(qy);
-                let Ok(result) =
-                    crate::precompiles::p_256_verify(&calldata, &mut scratch_gas, fork, crypto)
-                else {
-                    return false;
-                };
-                if result.len() != 32 || result[31] != 1 {
-                    return false;
-                }
-            }
-            FRAME_SIG_SCHEME_ARBITRARY => {
-                // ARBITRARY: no protocol crypto; the signer must be empty. A
-                // custom verifier reads the raw bytes via SIGPARAM 0x04.
-                if sig.signer.is_some() {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
+    let sig_hash = frame_tx.compute_sig_hash();
+    frame_tx
+        .frames
+        .iter()
+        .filter(|frame| frame.is_proof())
+        .all(|frame| {
+            let verifier = frame.target.unwrap_or(frame_tx.sender);
+            let Some(verifier_gas) = crate::protocol_verifiers::protocol_verifier_gas(&verifier)
+            else {
+                return true;
+            };
+            // A protocol verifier is warm in the frame's own access sets.
+            let cost = crate::gas_cost::WARM_ADDRESS_ACCESS_COST.saturating_add(verifier_gas);
+            frame.gas_limit >= cost
+                && crate::protocol_verifiers::verify_protocol_claim(
+                    &verifier,
+                    &proof_frame_input(frame, sig_hash),
+                    crypto,
+                )
+        })
 }
 
 /// Find the end of the atomic batch containing `failed_idx`, per EIP-8141:
@@ -1495,6 +1426,8 @@ impl<'a> VM<'a> {
             state_gas_reservoir: 0,
             state_gas_reservoir_initial: 0,
             state_gas_spill: 0,
+            state_gas_isolated: false,
+            pure_context: false,
             cost_per_state_byte: cpsb,
             state_gas_new_account,
             state_gas_storage_set,
@@ -1581,6 +1514,11 @@ impl<'a> VM<'a> {
             self.env.config.fork >= Fork::Amsterdam,
             "increase_state_gas called pre-Amsterdam"
         );
+        // Inside a frame the state budget is its own dimension: exhausting it is an
+        // out-of-gas, not a spill into the execution budget.
+        if self.state_gas_isolated && gas > self.state_gas_reservoir {
+            return Err(ExceptionalHalt::OutOfGas.into());
+        }
         // Draw from reservoir first; only spill to gas_remaining if reservoir exhausted
         let from_reservoir = self.state_gas_reservoir.min(gas);
         // Safe: from_reservoir <= gas
@@ -1729,6 +1667,104 @@ impl<'a> VM<'a> {
         debug_assert!(
             self.state_gas_reservoir == 0 || self.current_call_frame.frame_state_gas_spilled == 0
         );
+        Ok(())
+    }
+
+    /// EIP-8141 `credit_frame_state_gas_refund`: credit a refill of `amount` state
+    /// gas to `owner`, the frame that paid the charge. The owner's attributed state
+    /// gas drops: the executing frame's pool when it is the owner (a frame's refills
+    /// never exceed its own charges, so the pool never exceeds its budget), or the
+    /// owner's receipt otherwise, returning the amount to the payer at settlement
+    /// without granting the executing frame budget it never declared.
+    pub fn credit_frame_state_gas_refill(
+        &mut self,
+        owner: usize,
+        amount: u64,
+    ) -> Result<(), VMError> {
+        // The refill undoes a charge, so the transaction's state-gas total drops by
+        // the same amount whichever frame owns it.
+        self.state_gas_used = self
+            .state_gas_used
+            .checked_sub(i64::try_from(amount).map_err(|_| InternalError::Overflow)?)
+            .ok_or(InternalError::Underflow)?;
+
+        let current = self
+            .frame_tx_context
+            .as_ref()
+            .map(|ctx| ctx.current_frame_index);
+        if current == Some(owner) {
+            self.state_gas_reservoir = self
+                .state_gas_reservoir
+                .checked_add(amount)
+                .ok_or(InternalError::Overflow)?;
+            return Ok(());
+        }
+        if let Some(ctx) = self.frame_tx_context.as_mut() {
+            // The owner is an earlier frame, so its receipt is already recorded.
+            let result = ctx.frame_results.get_mut(owner).ok_or_else(|| {
+                InternalError::msg("state-gas refill owned by a frame without a receipt")
+            })?;
+            let previous = result.2;
+            result.2 = previous.saturating_sub(amount);
+            ctx.journal.push(FrameContextChange::ReceiptRefilled {
+                frame: owner,
+                previous,
+                amount,
+            });
+        }
+        Ok(())
+    }
+
+    /// Undo every frame transaction context change journaled since `checkpoint`:
+    /// approvals, state-gas ownership records and refills of earlier receipts. A
+    /// failing call, frame or atomic batch takes them with it, as it takes the
+    /// state changes that produced them. Undoing a receipt refill raises
+    /// `state_gas_used` back by the refilled amount.
+    pub fn rollback_frame_context(&mut self, checkpoint: usize) -> Result<(), VMError> {
+        let Some(ctx) = self.frame_tx_context.as_mut() else {
+            return Ok(());
+        };
+        if checkpoint >= ctx.journal.len() {
+            return Ok(());
+        }
+        let undone = ctx.journal.split_off(checkpoint);
+        let mut refilled: u64 = 0;
+        for change in undone.into_iter().rev() {
+            match change {
+                FrameContextChange::Approvals(sender_approved, payer_address) => {
+                    ctx.sender_approved = sender_approved;
+                    ctx.payer_address = payer_address;
+                }
+                FrameContextChange::ChargeOwnerRecorded(slot, replaced) => match replaced {
+                    Some(owner) => {
+                        ctx.outstanding_charge_owners.insert(slot, owner);
+                    }
+                    None => {
+                        ctx.outstanding_charge_owners.remove(&slot);
+                    }
+                },
+                FrameContextChange::ChargeOwnerTaken(slot, owner) => {
+                    ctx.outstanding_charge_owners.insert(slot, owner);
+                }
+                FrameContextChange::ReceiptRefilled {
+                    frame,
+                    previous,
+                    amount,
+                } => {
+                    let result = ctx.frame_results.get_mut(frame).ok_or_else(|| {
+                        InternalError::msg("journaled refill of a frame without a receipt")
+                    })?;
+                    result.2 = previous;
+                    refilled = refilled
+                        .checked_add(amount)
+                        .ok_or(InternalError::Overflow)?;
+                }
+            }
+        }
+        self.state_gas_used = self
+            .state_gas_used
+            .checked_add(i64::try_from(refilled).map_err(|_| InternalError::Overflow)?)
+            .ok_or(InternalError::Overflow)?;
         Ok(())
     }
 
@@ -2215,105 +2251,51 @@ impl<'a> VM<'a> {
             Transaction::FrameTransaction(ft) => ft.clone(),
             _ => unreachable!(),
         };
-
-        // Simplified validation (skip balance deduction, nonce increment, value transfer, EOA check)
-        // Keep: gas limit checks, fee validation, nonce mismatch check.
-        // The EOA-check skip is required by EIP-8141 §Transaction origination:
-        // EIP-3607 must not apply to frame transactions, so the sender may have
-        // contract code (SENDER frames legitimately originate from contract
-        // accounts).
+        // EIP-3607 does not apply to frame transactions (§Transaction origination):
+        // the sender may have code, and SENDER frames then originate from it.
         let sender = frame_tx.sender;
 
-        // Validate static constraints (frame count, reserved modes, atomic batch flags)
-        if let Err(_e) = frame_tx.validate_static_constraints() {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InvalidFrameTransaction,
-            ));
-        }
+        // EIP-8141 §Constraints: the statically determinable rules, with the
+        // rules other EIPs define reported as their own.
+        Self::validate_frame_tx_statically(&frame_tx)?;
 
-        // Check nonce matches
-        let sender_info = self.db.get_account(sender)?.info.clone();
-        if sender_info.nonce != frame_tx.nonce {
+        // EIP-8141 §Fee budget: `max_fee` must cover the worst case at this block's
+        // base fees, before any frame executes. `max_cost <= max_fee`, so the escrow
+        // is always representable.
+        let fee_budget = frame_tx
+            .fee_budget(self.env.base_fee_per_gas, self.env.base_blob_fee_per_gas)
+            .ok_or_else(|| {
+                VMError::from(crate::errors::TxValidationError::InsufficientMaxFeePerGas)
+            })?;
+
+        let sender_nonce = self.db.get_account(sender)?.info.nonce;
+        if sender_nonce != frame_tx.nonce {
             return Err(VMError::from(
                 crate::errors::TxValidationError::NonceMismatch {
-                    expected: sender_info.nonce,
+                    expected: sender_nonce,
                     actual: frame_tx.nonce,
                 },
             ));
         }
 
-        // Check priority fee <= max fee
-        if frame_tx.max_priority_fee_per_gas > frame_tx.max_fee_per_gas {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::PriorityGreaterThanMaxFeePerGas {
-                    priority_fee: U256::from(frame_tx.max_priority_fee_per_gas),
-                    max_fee_per_gas: U256::from(frame_tx.max_fee_per_gas),
-                },
-            ));
-        }
-
-        // Check max_fee >= base_fee
-        if U256::from(frame_tx.max_fee_per_gas) < self.env.base_fee_per_gas {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InsufficientMaxFeePerGas,
-            ));
-        }
-
-        // EIP-4844 INSUFFICIENT_MAX_FEE_PER_BLOB_GAS: a blob-carrying tx whose
-        // max_fee_per_blob_gas is below the block's base blob fee is invalid. The
-        // frame path is self-contained and never runs the default hook's
-        // validate_max_fee_per_blob_gas, so it is enforced here. APPROVE charges
-        // the blob fee at the base rate unconditionally, so without this a frame tx
-        // below the base blob fee would execute and silently overpay rather than be
-        // rejected — a divergence from a conformant client that rejects it.
-        if !frame_tx.blob_versioned_hashes.is_empty()
-            && frame_tx.max_fee_per_blob_gas < self.env.base_blob_fee_per_gas
-        {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InsufficientMaxFeePerBlobGas {
-                    base_fee_per_blob_gas: self.env.base_blob_fee_per_gas,
-                    tx_max_fee_per_blob_gas: frame_tx.max_fee_per_blob_gas,
-                },
-            ));
-        }
-
-        // EIP-8141: every outer signature must validate before installing `FrameTxContext` or
-        // executing any frame; otherwise the whole transaction is invalid.
-        let sig_hash = frame_tx.compute_sig_hash();
-        if !validate_frame_signatures(
-            &frame_tx.signatures,
-            sig_hash,
-            frame_tx.sender,
-            self.env.config.fork,
-            self.crypto,
-        ) {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InvalidFrameTransaction,
-            ));
-        }
-
-        // Initialize FrameTxContext
-        let max_gas = frame_tx.max_gas();
         self.frame_tx_context = Some(FrameTxContext {
             sender_approved: false,
             payer_address: None,
-            frame_results: Vec::new(),
+            frame_results: Vec::with_capacity(frame_tx.frames.len()),
             current_frame_index: 0,
-            sig_hash,
+            outstanding_charge_owners: FxHashMap::default(),
+            journal: Vec::new(),
+            sig_hash: frame_tx.compute_sig_hash(),
             tx: frame_tx.clone(),
-            approve_called_in_current_frame: false,
-            max_gas,
-            blob_base_fee: self.env.base_blob_fee_per_gas,
+            max_gas: frame_tx.max_gas(),
+            fee_budget,
         });
 
         // Tx-level rollback accumulator: if the tx is later declared invalid
         // after frames committed, restore `db.current_accounts_state` so the
         // payload builder (which reuses the shared db across txs) sees no
-        // residue — same Err contract as non-frame `execute()`. The per-frame
-        // backup is cleared between independent frames (and at batch entry), so
-        // each frame's original values are absorbed here (first-seen-wins)
-        // before that clear destroys them. Substate is per-VM and discarded on
-        // Err, so it needs no snapshot.
+        // residue — same Err contract as non-frame `execute()`. Substate is
+        // per-VM and discarded on Err, so it needs no snapshot.
         struct FrameTxRollbackGuard<'a, 'b> {
             vm: &'a mut VM<'b>,
             tx_level_checkpoint: Option<crate::call_frame::StateJournalCheckpoint>,
@@ -2326,6 +2308,7 @@ impl<'a> VM<'a> {
             state_gas_used_at_tx_entry: i64,
             state_gas_reservoir_at_tx_entry: u64,
             state_gas_spill_at_tx_entry: u64,
+            saved_opcode_table: &'static [OpCodeFn; 256],
             committed: bool,
         }
         impl FrameTxRollbackGuard<'_, '_> {
@@ -2336,6 +2319,9 @@ impl<'a> VM<'a> {
                 self.vm.state_gas_used = self.state_gas_used_at_tx_entry;
                 self.vm.state_gas_reservoir = self.state_gas_reservoir_at_tx_entry;
                 self.vm.state_gas_spill = self.state_gas_spill_at_tx_entry;
+                self.vm.state_gas_isolated = false;
+                self.vm.pure_context = false;
+                self.vm.opcode_table = self.saved_opcode_table;
                 self.vm.env.origin = self.saved_origin;
                 self.vm.frame_tx_context = None;
                 let rollback_res = if let Some(mut cp) = self.tx_level_checkpoint.take() {
@@ -2386,6 +2372,7 @@ impl<'a> VM<'a> {
         let state_gas_used_at_tx_entry = self.state_gas_used;
         let state_gas_reservoir_at_tx_entry = self.state_gas_reservoir;
         let state_gas_spill_at_tx_entry = self.state_gas_spill;
+        let saved_opcode_table = self.opcode_table;
         // Push a transaction-scoped substate backup so even after earlier frames or atomic
         // batches commit, a later error or panic unwind still rolls back ALL substate mutations
         // (logs, refunds, warm accesses, selfdestructs) to tx entry.
@@ -2403,6 +2390,7 @@ impl<'a> VM<'a> {
             state_gas_used_at_tx_entry,
             state_gas_reservoir_at_tx_entry,
             state_gas_spill_at_tx_entry,
+            saved_opcode_table,
             committed: false,
         };
 
@@ -2413,9 +2401,7 @@ impl<'a> VM<'a> {
                 // Frame txs short-circuit the hook/finalize path, so the BackupHook never
                 // runs and `db.tx_backup` stays None on the success path. Populate it on
                 // success so a block builder rejecting the tx post-execution (`undo_last_tx`)
-                // can roll back every committed frame's originals. Defer dropping any prior
-                // `db.tx_backup` until after committing (`CallFrameBackup` holds only plain
-                // maps/primitives with no custom `Drop`).
+                // can roll back every committed frame's originals.
                 let prev_backup = if tx_guard.vm.preserve_top_level_backup {
                     let bal_cp = tx_guard
                         .tx_level_checkpoint
@@ -2429,6 +2415,9 @@ impl<'a> VM<'a> {
                 while tx_guard.vm.substate.backup_depth() > substate_backups_before {
                     tx_guard.vm.substate.commit_backup();
                 }
+                tx_guard.vm.state_gas_isolated = false;
+                tx_guard.vm.pure_context = false;
+                tx_guard.vm.opcode_table = saved_opcode_table;
                 tx_guard.committed = true;
                 drop(prev_backup);
                 Ok(report)
@@ -2441,748 +2430,635 @@ impl<'a> VM<'a> {
         }
     }
 
+    /// EIP-8141 static validity, in the order the execution specs check it: the
+    /// nonce bound (EIP-2681), the blob count (EIP-7594) and the blob hash version
+    /// (EIP-4844) are reported as those rules, every other frame rule as a format
+    /// error, and the gas cap last, as the EIP-7825 rule.
+    fn validate_frame_tx_statically(
+        frame_tx: &ethrex_common::types::FrameTransaction,
+    ) -> Result<(), VMError> {
+        use crate::errors::TxValidationError;
+        if !frame_tx.nonce_keys.is_empty() {
+            return Err(TxValidationError::InvalidFrameTransactionFormat(
+                "nonce_keys must be empty".to_string(),
+            )
+            .into());
+        }
+        if frame_tx.nonce == u64::MAX {
+            return Err(TxValidationError::NonceIsMax.into());
+        }
+        let blob_count = frame_tx.blob_versioned_hashes.len();
+        if blob_count > ethrex_common::types::FRAME_TX_MAX_BLOB_COUNT {
+            return Err(TxValidationError::Type3TxBlobCountExceeded {
+                max_blob_count: ethrex_common::types::FRAME_TX_MAX_BLOB_COUNT,
+                actual_blob_count: blob_count,
+            }
+            .into());
+        }
+        if frame_tx
+            .blob_versioned_hashes
+            .iter()
+            .any(|hash| !crate::constants::VALID_BLOB_PREFIXES.contains(&hash.0[0]))
+        {
+            return Err(TxValidationError::Type3TxInvalidBlobVersionedHash.into());
+        }
+        frame_tx
+            .validate_frame_structure()
+            .map_err(TxValidationError::InvalidFrameTransactionFormat)?;
+        if frame_tx.validate_gas_cap().is_err() {
+            return Err(TxValidationError::TxMaxGasLimitExceeded {
+                tx_hash: frame_tx.compute_tx_hash(),
+                tx_gas_limit: frame_tx.execution_reservation(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The frame transaction context, which every frame transaction installs
+    /// before its first frame.
+    fn frame_ctx_mut(&mut self) -> Result<&mut FrameTxContext, VMError> {
+        self.frame_tx_context.as_mut().ok_or_else(|| {
+            VMError::from(InternalError::Custom(
+                "missing frame tx context".to_string(),
+            ))
+        })
+    }
+
+    /// EIP-8141 `verify_claim`: evaluate the claim of the proof frame `frame`.
+    ///
+    /// The frame uses its own access sets, in which only the active precompiles and
+    /// the protocol verifiers are warm, and its own execution budget: the verifier's
+    /// entry access is charged against them, a protocol verifier is evaluated
+    /// natively at its fixed cost, and a contract verifier runs in the pure
+    /// context on `key || msg || proof`. Returns whether the claim holds.
+    fn verify_proof_frame_claim(&mut self, frame: &Frame) -> Result<bool, VMError> {
+        let ctx = self.frame_ctx_mut()?;
+        let verifier = frame.target.unwrap_or(ctx.tx.sender);
+        let input = proof_frame_input(frame, ctx.sig_hash);
+        let protocol_gas = crate::protocol_verifiers::protocol_verifier_gas(&verifier);
+        let is_precompile = self.address_is_precompile(&verifier);
+
+        let access_cost = if is_precompile || protocol_gas.is_some() {
+            crate::gas_cost::WARM_ADDRESS_ACCESS_COST
+        } else {
+            crate::gas_cost::COLD_ACCOUNT_ACCESS_AMSTERDAM
+        };
+        let Some(gas_left) = frame.gas_limit.checked_sub(access_cost) else {
+            return Ok(false);
+        };
+
+        // A protocol verifier reads no state and is not recorded in the BAL.
+        if let Some(verifier_gas) = protocol_gas {
+            return Ok(gas_left >= verifier_gas
+                && crate::protocol_verifiers::verify_protocol_claim(
+                    &verifier,
+                    &input,
+                    self.crypto,
+                ));
+        }
+        // An active precompile is not a verifier: none takes `key || msg || proof`.
+        if is_precompile {
+            return Ok(false);
+        }
+
+        if let Some(recorder) = self.db.bal_recorder.as_mut() {
+            recorder.record_touched_address(verifier);
+        }
+        // The verifier's own code: a delegation designation is not followed, and a
+        // verifier whose code is one halts, since that code can change.
+        let code = self.db.get_account_code(verifier)?.clone();
+        if code.is_empty() || ethrex_common::types::is_eip7702_delegation(code.code()) {
+            return Ok(false);
+        }
+
+        let mut frame_stack = self.stack_pool.pop().unwrap_or_default();
+        frame_stack.clear();
+        let call_frame = CallFrame::new(
+            ethrex_common::types::frame_tx_entry_point(),
+            verifier,
+            verifier,
+            code,
+            U256::zero(),
+            input.into(),
+            true,
+            gas_left,
+            0,
+            false,
+            false,
+            0,
+            0,
+            frame_stack,
+            Memory::default(),
+        );
+        let outcome = self.run_isolated_call(call_frame, true)?;
+        Ok(outcome.is_some_and(|(success, _)| success))
+    }
+
+    /// Run `call_frame` as the top-level call of a frame, in place of the VM's
+    /// current call frame, and roll back every change it made. Used for a proof
+    /// frame's contract verifier, whose access sets are its own and discarded when
+    /// it exits; `pure` selects the pure context. Returns `Some((success, gas_used))`,
+    /// or `None` when a non-propagating error halted the call.
+    fn run_isolated_call(
+        &mut self,
+        mut call_frame: CallFrame,
+        pure: bool,
+    ) -> Result<Option<(bool, u64)>, VMError> {
+        let checkpoint = self
+            .state_journal
+            .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
+        call_frame.journal_checkpoint = checkpoint.clone();
+        self.substate.push_backup();
+        let backup_depth = self.substate.backup_depth();
+        let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
+        let saved_call_frames = mem::take(&mut self.call_frames);
+        let saved_tracer_checkpoint = self.tracer.checkpoint();
+        let saved_opcode_table = self.opcode_table;
+        let saved_pure = self.pure_context;
+        if pure {
+            self.pure_context = true;
+            self.opcode_table = VM::pure_opcode_table();
+        }
+
+        let result = self.run_execution();
+
+        self.pure_context = saved_pure;
+        self.opcode_table = saved_opcode_table;
+        let mut finished_frame = mem::replace(&mut self.current_call_frame, saved_call_frame);
+        finished_frame.stack.clear();
+        self.stack_pool.push(finished_frame.stack);
+        self.call_frames = saved_call_frames;
+        self.tracer.rollback(saved_tracer_checkpoint);
+        while self.substate.backup_depth() >= backup_depth {
+            self.substate.revert_backup();
+        }
+        self.state_journal.rollback(checkpoint, self.db)?;
+
+        match result {
+            Ok(ctx_result) => Ok(Some((ctx_result.is_success(), ctx_result.gas_used))),
+            Err(e) if e.should_propagate() => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
     fn execute_frame_tx_body(
         &mut self,
         frame_tx: &ethrex_common::types::FrameTransaction,
     ) -> Result<ExecutionReport, VMError> {
         use crate::errors::TxResult;
+        use ethrex_common::types::{
+            FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SKIPPED,
+            FRAME_RECEIPT_STATUS_SUCCESS,
+        };
         let sender = frame_tx.sender;
-        // ENTRY_POINT address used as caller for DEFAULT/VERIFY frames
         let entry_point = ethrex_common::types::frame_tx_entry_point();
+        let invalid = || VMError::from(crate::errors::TxValidationError::InvalidFrameTransaction);
 
-        let mut all_logs: Vec<Log> = Vec::new();
-        let sum_frame_gas_limits: u64 = frame_tx
-            .frames
-            .iter()
-            .map(|f| f.gas_limit)
-            .fold(0u64, |acc, g| acc.saturating_add(g));
-        // The non-frame part of `standard_gas_limit`, not of `max_gas`: when the
-        // calldata floor dominates, the extra reservation is not intrinsic gas and
-        // is applied once at settlement instead.
-        let intrinsic_gas = frame_tx
-            .mandatory_gas()
-            .saturating_add(frame_tx.data_cost());
-        let mut total_gas_used: u64 = intrinsic_gas;
-        let mut tx_invalid = false;
+        // EIP-8141 atomic batch: the state, the substate, the BAL, the tracer and
+        // the frame context are checkpointed where a batch begins, so a failing
+        // frame unrolls every frame of its batch.
+        struct OpenBatch {
+            first_frame_index: usize,
+            journal_checkpoint: crate::call_frame::StateJournalCheckpoint,
+            tracer_checkpoint: CallTracerCheckpoint,
+            frame_context_checkpoint: usize,
+            frame_results_len: usize,
+            state_gas_used: i64,
+        }
+        let mut open_batch: Option<OpenBatch> = None;
+        let mut skip_batch = false;
+        // Execution and state gas left unspent in the frames' budgets, the
+        // `tx_unused_gas` of EIP-8141 §Transaction settlement, are derived from the
+        // final receipts once every frame has run.
+        self.state_gas_isolated = true;
 
-        // Atomic batching state: track whether we're inside a batch and
-        // which frames belong to it so we can revert them all on failure.
-        let mut in_atomic_batch = false;
-        let mut batch_start_idx: usize = 0;
-        let mut batch_logs_start: usize = 0;
-        let mut batch_approval_snapshot: (bool, Option<Address>) = (false, None);
-        let mut batch_bal_checkpoint: Option<BlockAccessListCheckpoint> = None;
-        let mut batch_tracer_checkpoint: Option<CallTracerCheckpoint> = None;
-        // EIP-8037: snapshot the shared `state_gas_used` at batch entry so a batch
-        // revert (which unrolls every in-batch frame's state) also drops the state
-        // gas those frames accumulated.
-        let mut state_gas_used_at_batch_entry: i64 = 0;
-        let mut skip_until_batch_end: Option<usize> = None; // skip remaining frames in a failed batch
-
-        // Execute frames sequentially
         for (frame_idx, frame) in frame_tx.frames.iter().enumerate() {
-            // If we're skipping frames due to an atomic batch revert, record
-            // the frame with status SKIPPED. Per EIP-8141, the
-            // gas allotted to skipped frames is refunded at the end of the
-            // transaction, so we record `gas_used = 0` and do NOT add the
-            // frame's `gas_limit` to `total_gas_used`.
-            //
-            // Note (EIP-8141): an expiry verifier frame has flags
-            // == 0, so it can only be a batch TERMINATOR, never a flagged
-            // member. A failed batch therefore skips a trailing expiry frame
-            // and its deadline is not checked at execution time. This is
-            // benign, not a bypass: `compute_sig_hash` commits to the full
-            // frame layout (modes, flags incl. the atomic-batch flag, targets,
-            // and the expiry deadline), and the VERIFY signature is recovered
-            // over that hash — so no relayer/proposer can wrap a signed tx's
-            // expiry frame in a failing batch. Only the sender can build this
-            // layout, and doing so merely disarms their own expiry. The normal
-            // pattern (a standalone expiry VERIFY frame, not batched) is fully
-            // enforced. The skip itself is spec-mandated batch semantics; do
-            // not change it unilaterally — that would be a consensus divergence.
-            if let Some(end_idx) = skip_until_batch_end {
-                if frame_idx <= end_idx {
-                    let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
-                        VMError::from(InternalError::Custom(
-                            "missing frame tx context".to_string(),
-                        ))
-                    })?;
-                    ctx.current_frame_index = frame_idx;
-                    ctx.frame_results.push((
-                        ethrex_common::types::FRAME_RECEIPT_STATUS_SKIPPED,
-                        0,
-                        Vec::new(),
-                    ));
-                    if frame_idx == end_idx {
-                        skip_until_batch_end = None;
-                        in_atomic_batch = false;
-                    }
-                    continue;
-                }
-                skip_until_batch_end = None;
-                in_atomic_batch = false;
+            self.frame_ctx_mut()?.current_frame_index = frame_idx;
+            let has_batch_flag = frame.is_atomic_batch();
+
+            if has_batch_flag && open_batch.is_none() {
+                self.substate.push_backup();
+                let frame_context_checkpoint = self.frame_ctx_mut()?.checkpoint();
+                open_batch = Some(OpenBatch {
+                    first_frame_index: frame_idx,
+                    journal_checkpoint: self
+                        .state_journal
+                        .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint())),
+                    tracer_checkpoint: self.tracer.checkpoint(),
+                    frame_context_checkpoint,
+                    frame_results_len: frame_idx,
+                    state_gas_used: self.state_gas_used,
+                });
             }
 
-            // Clear the outer call-frame backup at the start of each independent
-            // frame so that a later frame's failure-path `restore_cache_state()`
-            // only reverts that frame's own effects — not APPROVE/state deltas
-            // produced by earlier, already-successful frames. Inside an open
-            // atomic batch we keep accumulating, since a batch revert needs to
-            // undo every in-batch frame's effects together.
-            if !in_atomic_batch {
-                // Record a fresh checkpoint on the outer frame so a standalone frame's
-                // failure only rolls back this frame's own effects while keeping earlier
-                // committed frames on `state_journal` for `tx_level_checkpoint`.
-                self.current_call_frame.journal_checkpoint = self.state_journal.checkpoint(None);
-            }
-
-            // Start a new atomic batch if this frame has the batch flag
-            // and we're not already in one.
-            if !in_atomic_batch && frame.is_atomic_batch() {
-                self.substate.push_backup(); // batch-level snapshot
-                // EIP-7928: the batch's state changes must leave the block access
-                // list as well when the batch unrolls, or the builder records
-                // writes the block does not contain and the block fails its own
-                // BAL validation on re-execution.
-                batch_bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.checkpoint());
-                batch_tracer_checkpoint = Some(self.tracer.checkpoint());
-                // The outer call-frame backup is already empty here: the
-                // `!in_atomic_batch` block above absorbed it into
-                // `tx_level_backup` and cleared it on entry to this frame, so
-                // the batch starts accumulating a clean, self-contained set of
-                // state changes that batch-revert can undo wholesale.
-                in_atomic_batch = true;
-                batch_start_idx = frame_idx;
-                batch_logs_start = all_logs.len();
-                state_gas_used_at_batch_entry = self.state_gas_used;
-                // Snapshot approvals at batch entry: a batch revert must also
-                // roll back approvals granted inside the batch (their balance
-                // and nonce effects are reverted with the substate).
-                batch_approval_snapshot = self
-                    .frame_tx_context
-                    .as_ref()
-                    .map(|c| c.approval_snapshot())
-                    .unwrap_or((false, None));
-            }
-
-            let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
-                VMError::from(InternalError::Custom(
-                    "missing frame tx context".to_string(),
-                ))
-            })?;
-            ctx.current_frame_index = frame_idx;
-            ctx.approve_called_in_current_frame = false;
-
-            let target = frame.target.unwrap_or(sender);
-
-            // Determine caller and static mode per frame mode
-            let (caller, is_static) = match frame.execution_mode() {
-                FrameMode::Default => (entry_point, false),
-                FrameMode::Verify => (entry_point, true),
-                FrameMode::Sender => {
-                    // SENDER mode requires sender_approved
-                    let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
-                        VMError::from(InternalError::Custom(
-                            "missing frame tx context".to_string(),
-                        ))
-                    })?;
-                    if !ctx.sender_approved {
-                        tx_invalid = true;
-                        break;
-                    }
-                    (sender, false)
+            if skip_batch {
+                // A frame of a failed atomic batch never executes; its zero-usage
+                // receipt makes its allotted gas, in both dimensions, count as unused.
+                self.frame_ctx_mut()?.frame_results.push((
+                    FRAME_RECEIPT_STATUS_SKIPPED,
+                    0,
+                    0,
+                    Vec::new(),
+                ));
+                if !has_batch_flag {
+                    open_batch = None;
+                    skip_batch = false;
                 }
-            };
-
-            // Set env.origin for this frame (ORIGIN opcode reads this)
-            self.env.origin = caller;
-
-            // Resolve any EIP-7702 delegation at the resolved target. For a non-delegated
-            // target this is equivalent to `db.get_account_code(target)`; for a delegated
-            // target it follows the 0xef0100 || addr indicator and returns the delegatee's
-            // bytecode plus the resolved code_address. EIP-8141 §Execution step 1 requires
-            // delegated targets to execute the delegatee's code while keeping ADDRESS/storage
-            // tied to the delegator — which is why `to` below stays `target` but the
-            // CallFrame receives the resolved `code_address`. Mirrors the pattern used at
-            // top-level tx entry in default_hook::set_bytecode_and_code_address.
-            //
-            // access_cost is intentionally discarded: this frame entry is analogous to a
-            // top-level tx entry (a call from 0xaa / tx.sender, not a CALL opcode), and
-            // default_hook.rs drops the same cost there. EIP-8141 §Execution is silent on
-            // billing the 7702 access cost for `resolved_target`, so we keep frame-entry
-            // behavior consistent with tx-entry behavior.
-            let (is_delegation_7702, _access_cost, code_address, bytecode) =
-                crate::utils::eip7702_get_code(
-                    self.db,
-                    &mut self.substate,
-                    target,
-                    self.env.config.fork,
-                )?;
-
-            // Mirror default_hook::set_bytecode_and_code_address: when delegation was
-            // followed, record the delegatee (code_address) as touched in BAL so EIP-7928
-            // reconstructors see the cross-address read.
-            if is_delegation_7702 && let Some(recorder) = self.db.bal_recorder.as_mut() {
-                recorder.record_touched_address(code_address);
-            }
-
-            // Log count of the scope this frame's backup will be committed into.
-            // The CallFrame branch below relies on `run_execution` having already
-            // committed the frame (merging its logs up into this scope), then
-            // slices `[substate_logs_before..]` to recover exactly this frame's
-            // logs without re-committing.
-            let substate_logs_before = self.substate.logs_len();
-
-            // Push substate backup for per-frame state isolation
-            self.substate.push_backup();
-
-            // EIP-8141 top-level value transfer: the outer
-            // frame call owns CALLVALUE delivery. We only CHECK affordability
-            // here; the actual transfer runs inside whichever branch executes
-            // the frame, so it is recorded in the backup that branch restores on
-            // failure (fixes the value-leak where a reverting contract-target
-            // SENDER frame kept the funds). Static validation guarantees only
-            // SENDER frames reach here with a non-zero value.
-            let value_transfer_reverted = if !frame.value.is_zero() {
-                self.db.observe_balance(sender);
-                let sender_balance = self.db.get_account(sender)?.info.balance;
-                frame_value_exceeds_balance(sender_balance, frame.value)
-            } else {
-                false
-            };
-
-            // Performs the deferred SENDER-frame value transfer + EIP-7708 log.
-            // Invoked in BOTH execution branches so the transfer is recorded in
-            // the call_frame_backup that branch's failure path restores.
-            macro_rules! do_frame_value_transfer {
-                ($vm:expr) => {
-                    if !frame.value.is_zero() && !value_transfer_reverted {
-                        $vm.transfer(sender, target, frame.value)?;
-                        // EIP-7708 / traceTransfers log parity with
-                        // default_hook::transfer_value: which logs apply is decided in
-                        // `push_eth_transfer_logs`.
-                        $vm.add_eth_transfer_logs(sender, target, frame.value);
-                    }
-                };
-            }
-
-            // EIP-8037: capture state-gas accounting before the frame runs so a
-            // reverted frame (which commits no state) can be rolled back to
-            // contribute zero state gas. The reservoir/spill are captured too:
-            // each frame is gas-isolated, so an inline state-gas refund (e.g. an
-            // SSTORE 0->N->0 clear, which credits the reservoir) inside one frame
-            // must NOT carry over to a later frame's charges — the reservoir is
-            // reset to this entry value after the frame completes.
-            let state_gas_used_at_frame_entry = self.state_gas_used;
-            let state_gas_reservoir_at_frame_entry = self.state_gas_reservoir;
-            let state_gas_spill_at_frame_entry = self.state_gas_spill;
-
-            // Capture a per-frame BAL checkpoint alongside the state journal so a reverting
-            // standalone frame (or non-propagating `VMError`) discards its BAL writes while
-            // keeping reads/touched addresses per EIP-7928.
-            let frame_checkpoint = self
-                .state_journal
-                .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
-            let (frame_success, frame_gas_used, frame_logs) = if value_transfer_reverted {
-                self.substate.revert_backup();
-                self.state_journal.rollback(frame_checkpoint, self.db)?;
-                (false, frame.gas_limit, Vec::new())
-            } else if bytecode.is_empty() && !is_delegation_7702 {
-                // Default code runs only when the target has NEITHER code NOR a delegation
-                // indicator (EIP-8141 §Execution). After eip7702_get_code,
-                // bytecode is the delegatee's code when delegated, so a delegation to an
-                // empty delegatee still falls into the CallFrame branch below and returns
-                // success without executing anything — NOT into the default-code path.
-                // Rollback targets `frame_checkpoint`, so the deferred transfer is undone
-                // on a default-code revert without disturbing earlier batch frames.
-                do_frame_value_transfer!(self);
-                use crate::opcode_handlers::frame_tx::execute_default_code;
-                match execute_default_code(self, frame, target) {
-                    Ok((success, gas_used, logs)) => {
-                        if success {
-                            // Capture this frame's substate logs (incl. the
-                            // EIP-7708 transfer log added by
-                            // do_frame_value_transfer!) BEFORE commit_backup
-                            // merges them into the parent — mirrors the
-                            // CallFrame branch. execute_default_code returns its
-                            // own logs separately, so include both.
-                            let mut this_frame_logs = self.substate.current_logs();
-                            this_frame_logs.extend(logs);
-                            self.substate.commit_backup();
-                            (true, gas_used, this_frame_logs)
-                        } else {
-                            self.substate.revert_backup();
-                            self.state_journal.rollback(frame_checkpoint, self.db)?;
-                            (false, gas_used, Vec::new())
-                        }
-                    }
-                    Err(e) => {
-                        if e.should_propagate() {
-                            return Err(e);
-                        }
-                        self.substate.revert_backup();
-                        self.state_journal.rollback(frame_checkpoint, self.db)?;
-                        (false, frame.gas_limit, Vec::new())
-                    }
-                }
-            } else {
-                // Normal code execution via CallFrame. msg_value carries
-                // `frame.value` so the contract sees the correct CALLVALUE
-                // (EIP-8141 §Behavior), but `should_transfer_value` stays
-                // false because the deferred `do_frame_value_transfer!()` below
-                // (invoked after the frame swap) owns the transfer — the inner
-                // CALL machinery must not move the funds a second time.
-                let mut frame_stack = self.stack_pool.pop().unwrap_or_default();
-                frame_stack.clear();
-                let mut call_frame = CallFrame::new(
-                    caller,                    // msg_sender
-                    target,                    // to (delegator; ADDRESS/storage)
-                    code_address,              // code_address (delegatee when 7702)
-                    bytecode,                  // bytecode (delegatee's code when 7702)
-                    frame.value,               // msg_value -- CALLVALUE
-                    frame.data.clone().into(), // calldata
-                    is_static,                 // is_static
-                    frame.gas_limit,           // gas_limit
-                    0,                         // depth
-                    false, // should_transfer_value (do_frame_value_transfer! handles it)
-                    false, // is_create
-                    0,     // ret_offset
-                    0,     // ret_size
-                    frame_stack,
-                    Memory::default(), // memory
-                );
-                call_frame.journal_checkpoint = frame_checkpoint.clone();
-
-                struct InnerFrameRestoreGuard<'a, 'b> {
-                    vm: &'a mut VM<'b>,
-                    saved_call_frame: Option<CallFrame>,
-                    saved_call_frames: Option<Vec<CallFrame>>,
-                    saved_tracer_checkpoint: CallTracerCheckpoint,
-                    completed: bool,
-                }
-                impl Drop for InnerFrameRestoreGuard<'_, '_> {
-                    fn drop(&mut self) {
-                        if let Some(saved_frame) = self.saved_call_frame.take() {
-                            let mut finished_frame =
-                                mem::replace(&mut self.vm.current_call_frame, saved_frame);
-                            finished_frame.stack.clear();
-                            self.vm.stack_pool.push(finished_frame.stack);
-                        }
-                        if let Some(saved_frames) = self.saved_call_frames.take() {
-                            self.vm.call_frames = saved_frames;
-                        }
-                        if !self.completed {
-                            self.vm.tracer.rollback(self.saved_tracer_checkpoint);
-                        }
-                    }
-                }
-
-                let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
-                let saved_call_frames = mem::take(&mut self.call_frames);
-                let saved_tracer_checkpoint = self.tracer.checkpoint();
-                let frame_backup_depth = self.substate.backup_depth();
-                let frame_outcome: Result<(bool, u64, Vec<Log>), VMError> = {
-                    let mut inner_guard = InnerFrameRestoreGuard {
-                        vm: self,
-                        saved_call_frame: Some(saved_call_frame),
-                        saved_call_frames: Some(saved_call_frames),
-                        saved_tracer_checkpoint,
-                        completed: false,
-                    };
-                    let outcome = {
-                        let vm = &mut *inner_guard.vm;
-                        (|| {
-                            // current_call_frame is now the INNER frame, so the deferred
-                            // transfer records into the inner backup that the revert failure
-                            // path (vm.substate.revert_backup + restore_cache_state)
-                            // restores — fixing the value-leak on a reverting SENDER frame.
-                            do_frame_value_transfer!(vm);
-
-                            let frame_result = vm.run_execution();
-
-                            match frame_result {
-                                Ok(ctx_result) => {
-                                    let gas_used = ctx_result.gas_used;
-                                    let success = ctx_result.is_success();
-
-                                    if success {
-                                        // Normal code execution commits this frame's backup inside
-                                        // `run_execution::handle_state_backup`, but a precompile
-                                        // frame at a code-bearing address returns before
-                                        // `handle_state_backup`. Commit if still open so logs merge
-                                        // into the parent scope before slicing and the tx-level
-                                        // backup stays balanced.
-                                        if vm.substate.backup_depth() >= frame_backup_depth {
-                                            vm.substate.commit_backup();
-                                        }
-                                        let mut merged_logs = vm.substate.current_logs();
-                                        let this_frame_logs = merged_logs
-                                            .split_off(substate_logs_before.min(merged_logs.len()));
-                                        Ok((true, gas_used, this_frame_logs))
-                                    } else {
-                                        // Normal EVM revert already reverted the backup and cache
-                                        // inside `handle_state_backup`; handle a reverting precompile
-                                        // frame that returned early before `handle_state_backup`.
-                                        if vm.substate.backup_depth() >= frame_backup_depth {
-                                            vm.substate.revert_backup();
-                                            vm.restore_cache_state()?;
-                                        }
-                                        Ok((false, gas_used, Vec::new()))
-                                    }
-                                }
-                                Err(e) => {
-                                    if e.should_propagate() {
-                                        return Err(e);
-                                    }
-                                    // A non-propagating `VMError` exits `run_execution` before it reaches
-                                    // `handle_state_backup`, so this frame's backup (and any nested
-                                    // backups left open) must be reverted and the cache rolled back to
-                                    // `frame_checkpoint` here.
-                                    while vm.substate.backup_depth() >= frame_backup_depth {
-                                        vm.substate.revert_backup();
-                                    }
-                                    vm.state_journal.rollback(frame_checkpoint, vm.db)?;
-                                    // Roll back abandoned nested tracer entries for this failed frame.
-                                    vm.tracer.rollback(saved_tracer_checkpoint);
-                                    Ok((false, frame.gas_limit, Vec::new()))
-                                }
-                            }
-                        })()
-                    };
-                    // Keep tracer entries only when the inner frame succeeded; reverted, failed,
-                    // or unwinding frames roll back logs/calls appended to the enclosing parent
-                    // trace frame because EIP-8141 frames share the outer call-tracer context.
-                    if matches!(outcome, Ok((true, _, _))) {
-                        inner_guard.completed = true;
-                    }
-                    outcome
-                };
-
-                frame_outcome?
-            };
-
-            // EIP-8037: a failed frame's state changes were reverted above, so it
-            // creates no state and must contribute zero state gas. Roll the shared
-            // `state_gas_used` back to this frame's entry value (the cache/substate
-            // were already restored in the failure arms). Successful frames keep
-            // their accumulated state gas.
-            if !frame_success {
-                self.state_gas_used = state_gas_used_at_frame_entry;
-            }
-            // EIP-8037: frames are gas-isolated, so the state-gas reservoir/spill
-            // must not leak across the frame boundary. A reservoir credit from an
-            // inline refund inside this frame (or a reverted frame's inflated
-            // reservoir) would otherwise subsidize the next frame's state charges
-            // (drawn before any spill to gas_remaining). Reset both to this frame's
-            // entry value unconditionally — a successful frame already folded its
-            // inline refund into `state_gas_used`, so the leftover reservoir credit
-            // is spent and must be dropped.
-            self.state_gas_reservoir = state_gas_reservoir_at_frame_entry;
-            self.state_gas_spill = state_gas_spill_at_frame_entry;
-
-            total_gas_used = total_gas_used
-                .checked_add(frame_gas_used)
-                .ok_or_else(|| VMError::from(InternalError::Overflow))?;
-            all_logs.extend(frame_logs.clone());
-
-            // Store frame result in context
-            let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
-                VMError::from(InternalError::Custom(
-                    "missing frame tx context".to_string(),
-                ))
-            })?;
-            let status_code = if frame_success {
-                ethrex_common::types::FRAME_RECEIPT_STATUS_SUCCESS
-            } else {
-                ethrex_common::types::FRAME_RECEIPT_STATUS_FAILURE
-            };
-            ctx.frame_results
-                .push((status_code, frame_gas_used, frame_logs));
-
-            // Atomic batch: if a frame in the batch reverted, revert the
-            // batch-level snapshot and skip remaining frames in the batch.
-            if in_atomic_batch && !frame_success {
-                self.substate.revert_backup(); // revert batch-level snapshot
-                self.restore_cache_state()?;
-                // EIP-7928: drop the batch's recorded changes. `restore` re-files a
-                // freshly-written slot as a read and leaves `touched_addresses`
-                // alone, so the accesses the batch made still appear -- only the
-                // reverted changes go.
-                if let Some(checkpoint) = batch_bal_checkpoint.take()
-                    && let Some(recorder) = self.db.bal_recorder.as_mut()
-                {
-                    recorder.restore(checkpoint);
-                }
-                if let Some(tracer_cp) = batch_tracer_checkpoint.take() {
-                    self.tracer.rollback(tracer_cp);
-                }
-                // EIP-8037: the whole batch unrolled, so none of its frames created
-                // state — drop the state gas accumulated since batch entry.
-                self.state_gas_used = state_gas_used_at_batch_entry;
-
-                // EIP-8141: frames that executed before the failure retain their
-                // execution status and gas used; only their logs are discarded,
-                // together with the state changes the unroll drops. `total_gas_used`
-                // therefore stands as executed, and the failing frame keeps the gas
-                // the single-frame path already charged it (actual `gas_used` for a
-                // `REVERT`, the full `gas_limit` for an exceptional halt).
-                let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
-                    VMError::from(InternalError::Custom(
-                        "missing frame tx context".to_string(),
-                    ))
-                })?;
-                for result in ctx
-                    .frame_results
-                    .get_mut(batch_start_idx..=frame_idx)
-                    .into_iter()
-                    .flatten()
-                {
-                    result.2 = Vec::new();
-                }
-                // Roll back approvals granted inside the reverted batch.
-                ctx.restore_approvals(batch_approval_snapshot);
-                // Remove only logs from the batch, preserving pre-batch logs
-                all_logs.truncate(batch_logs_start);
-
-                // Spec: a reverted VERIFY frame invalidates the transaction even
-                // inside an atomic batch. The batch unroll above already rolled
-                // back state/approvals; validity is a tx-level decision. (The
-                // failing `frame` here is the one that triggered the revert.)
-                if frame.execution_mode() == FrameMode::Verify {
-                    tx_invalid = true;
-                    break;
-                }
-
-                // Find the end of this batch (the first frame at or after the
-                // failing one without the flag)
-                let batch_end = find_batch_end(&frame_tx.frames, frame_idx);
-
-                if batch_end > frame_idx {
-                    skip_until_batch_end = Some(batch_end);
-                } else {
-                    in_atomic_batch = false;
-                }
-                self.substate.clear_transient_storage();
                 continue;
             }
 
-            // If this is the last frame of a batch (a frame without the flag), commit the batch
-            if in_atomic_batch && !frame.is_atomic_batch() {
-                self.substate.commit_backup(); // commit batch-level snapshot
-                in_atomic_batch = false;
+            let mode = frame.execution_mode();
+            if mode == FrameMode::Sender && !self.frame_ctx_mut()?.sender_approved {
+                return Err(invalid());
             }
 
-            // VERIFY frame enforcement: a reverted
-            // VERIFY frame invalidates the transaction. A VERIFY frame that
-            // succeeds WITHOUT calling APPROVE is valid (e.g. the expiry
-            // verifier frame). A reverted VERIFY frame invalidates the tx;
-            // batched VERIFY reverts are handled in the atomic-batch-revert
-            // branch above (which also sets tx_invalid).
-            if frame.execution_mode() == FrameMode::Verify && !frame_success {
-                tx_invalid = true;
-                break;
-            }
-
-            // Clear transient storage between frames
+            // Transient storage is discarded between frames.
             self.substate.clear_transient_storage();
-        }
+            // ORIGIN returns the frame's caller at every call depth.
+            let caller = if mode == FrameMode::Sender {
+                sender
+            } else {
+                entry_point
+            };
+            self.env.origin = caller;
+            // Seed the frame's state gas pool from its declared budget.
+            self.state_gas_reservoir = frame.state_gas_limit;
 
-        // Post-execution, per EIP-8141: "verify that `payer` has been set
-        // (i.e. `payer != None`). If `payer` is set, refund any unpaid gas to
-        // the payer. If it is not, the whole transaction is invalid."
-        let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
-            VMError::from(InternalError::Custom(
-                "missing frame tx context".to_string(),
-            ))
-        })?;
-        if ctx.payer_address.is_none() {
-            tx_invalid = true;
-        }
+            if mode == FrameMode::Proof {
+                if !self.verify_proof_frame_claim(frame)? {
+                    return Err(VMError::from(
+                        crate::errors::TxValidationError::InvalidFrameProof,
+                    ));
+                }
+                // A proof frame is charged its full execution budget, so its usage
+                // does not depend on the proof.
+                self.frame_ctx_mut()?.frame_results.push((
+                    FRAME_RECEIPT_STATUS_SUCCESS,
+                    frame.gas_limit,
+                    0,
+                    Vec::new(),
+                ));
+                continue;
+            }
 
-        if tx_invalid {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InvalidFrameTransaction,
+            let (success, execution_gas_used, logs) = self.execute_frame(frame, caller)?;
+            let state_gas_used = if success {
+                frame
+                    .state_gas_limit
+                    .saturating_sub(self.state_gas_reservoir)
+            } else {
+                0
+            };
+
+            if mode == FrameMode::Verify && !success {
+                return Err(invalid());
+            }
+
+            let status = if success {
+                FRAME_RECEIPT_STATUS_SUCCESS
+            } else {
+                FRAME_RECEIPT_STATUS_FAILURE
+            };
+            self.frame_ctx_mut()?.frame_results.push((
+                status,
+                execution_gas_used,
+                state_gas_used,
+                logs,
             ));
-        }
 
-        // Take ownership of frame context
+            let terminates_batch = open_batch.is_some() && !has_batch_flag;
+            if !success && let Some(batch) = open_batch.take() {
+                // Unroll the batch: its state, substate, BAL changes and frame
+                // context changes go, and its executed frames keep their status and
+                // execution gas with empty logs and zero state gas.
+                self.substate.revert_backup();
+                self.state_journal
+                    .rollback(batch.journal_checkpoint, self.db)?;
+                self.tracer.rollback(batch.tracer_checkpoint);
+                self.rollback_frame_context(batch.frame_context_checkpoint)?;
+                self.state_gas_used = batch.state_gas_used;
+                let ctx = self.frame_ctx_mut()?;
+                for result in ctx
+                    .frame_results
+                    .get_mut(batch.frame_results_len..)
+                    .into_iter()
+                    .flatten()
+                {
+                    result.2 = 0;
+                    result.3 = Vec::new();
+                }
+                debug_assert_eq!(batch.first_frame_index, batch.frame_results_len);
+                if !terminates_batch {
+                    skip_batch = true;
+                }
+            } else if terminates_batch {
+                open_batch = None;
+                self.substate.commit_backup();
+            }
+        }
+        self.state_gas_isolated = false;
+
         let ctx = self.frame_tx_context.take().ok_or_else(|| {
             VMError::from(InternalError::Custom(
                 "missing frame tx context".to_string(),
             ))
         })?;
-        let payer = ctx.payer_address.unwrap_or(sender);
+        let Some(payer) = ctx.payer_address else {
+            return Err(invalid());
+        };
 
-        // EIP-8141 gas finalization. EIP-3529 storage refunds accumulate into a
-        // single transaction-scoped counter across frames — `substate.refunded_gas`,
-        // which a reverted frame or an unrolled atomic batch drops along with its
-        // state changes — and are applied once here, capped at a fifth of the gas
-        // used before refunds. The EIP-7623 calldata floor then applies to the frame
-        // and signature data: the mandatory costs are always charged, and the data
-        // cost is floored against what execution actually consumed.
-        let mandatory_gas = frame_tx.mandatory_gas();
+        // EIP-8141 §Transaction settlement.
+        let mut unused_gas: u64 = 0;
+        let mut tx_state_gas: u64 = 0;
+        for (frame, result) in frame_tx.frames.iter().zip(ctx.frame_results.iter()) {
+            unused_gas = unused_gas
+                .saturating_add(frame.gas_limit.saturating_sub(result.1))
+                .saturating_add(frame.state_gas_limit.saturating_sub(result.2));
+            tx_state_gas = tx_state_gas.saturating_add(result.2);
+        }
+        let calldata_floor = frame_tx.calldata_floor_total();
+        let gas_used_before_refund = frame_tx.standard_gas_limit().saturating_sub(unused_gas);
         let applied_refund = self
             .substate
             .refunded_gas
-            .min(total_gas_used / crate::hooks::default_hook::MAX_REFUND_QUOTIENT);
-        let data_and_execution = total_gas_used
-            .saturating_sub(applied_refund)
-            .saturating_sub(mandatory_gas);
-        let total_gas_used =
-            mandatory_gas.saturating_add(data_and_execution.max(frame_tx.calldata_floor_gas()));
+            .min(gas_used_before_refund / crate::hooks::default_hook::MAX_REFUND_QUOTIENT);
+        let gas_used_after_refund = gas_used_before_refund.saturating_sub(applied_refund);
+        let payer_execution_gas = gas_used_after_refund
+            .saturating_sub(tx_state_gas)
+            .max(calldata_floor);
+        let block_execution_gas = gas_used_before_refund
+            .saturating_sub(tx_state_gas)
+            .max(calldata_floor);
+        let gas_used = payer_execution_gas.saturating_add(tx_state_gas);
 
-        // Gas refunds: the payer was debited the transaction's `max_cost` at
-        // APPROVE (`max_gas` at `max_fee_per_gas`, plus the blob cost already at
-        // the base rate, `compute_tx_max_cost`, §Gas accounting). What the payer
-        // owes is the effective-rate cost of the gas actually used plus the same
-        // base-rate blob burn, so the blob terms cancel and the burn is collected
-        // exactly once and never refunded. Everything above that is returned here.
-        // Intrinsic gas is inside `total_gas_used`, so it stays non-refundable.
-        // When max_fee == effective_gas_price this reduces exactly to the unused
-        // -frame-gas refund: max·T + B − e·U − B = e·(T − U).
-        let effective_gas_price = self.env.gas_price;
-        let charged = crate::opcode_handlers::frame_tx::compute_tx_max_cost(&ctx)
-            .map_err(|_| VMError::from(InternalError::Overflow))?;
-        let blob_burn = crate::utils::calculate_blob_gas_cost(
-            &ctx.tx.blob_versioned_hashes,
+        let settlement = ctx.fee_budget.settle(
+            frame_tx,
+            gas_used,
+            self.env.base_fee_per_gas,
             self.env.base_blob_fee_per_gas,
-        )?;
-        let owed = effective_gas_price
-            .checked_mul(U256::from(total_gas_used))
-            .and_then(|gas_owed| gas_owed.checked_add(blob_burn))
-            .ok_or_else(|| VMError::from(InternalError::Overflow))?;
-        // charged >= owed always: effective <= max_fee (by construction of the
-        // effective price), the blob terms are identical, and total_gas_used <=
-        // max_gas (frames are bounded by their limits, and the floor is charged
-        // on both sides).
-        let refund_amount = charged
-            .checked_sub(owed)
-            .ok_or_else(|| VMError::from(InternalError::Underflow))?;
-
-        self.increase_account_balance(payer, refund_amount)?;
-
-        // Pay coinbase. Mirror `pay_coinbase` on the normal-tx path so a frame
-        // transaction has the same coinbase BlockAccessList / witness footprint:
-        // EIP-7928 requires the coinbase to appear in the BAL for any user tx even
-        // when the priority fee is zero, and EELS reads the coinbase account
-        // unconditionally during fee transfer (so EIP-8025 witnesses record its
-        // trie path even at zero fee). A frame tx is always a user tx, never a
-        // system call, even when its effective gas price is zero (possible on a
-        // chain whose base fee is zero).
-        let priority_fee = effective_gas_price.saturating_sub(self.env.base_fee_per_gas);
-        let coinbase_fee = priority_fee
-            .checked_mul(U256::from(total_gas_used))
-            .ok_or_else(|| VMError::from(InternalError::Overflow))?;
+        );
+        self.increase_account_balance(payer, settlement.payer_refund)?;
+        // Mirror `pay_coinbase` on the normal-tx path: EIP-7928 requires the
+        // coinbase in the BAL for any user tx even at a zero priority fee, and the
+        // coinbase account is read even then.
         if !self.env.is_system_call
             && let Some(recorder) = self.db.bal_recorder.as_mut()
         {
             recorder.record_touched_address(self.env.coinbase);
         }
-        if coinbase_fee.is_zero() {
-            // Zero priority fee: still read the coinbase so its witness/BAL trie
-            // path (incl. an exclusion proof if absent) is recorded.
+        if settlement.priority_fee_paid.is_zero() {
             self.db.get_account(self.env.coinbase)?;
         } else {
-            self.increase_account_balance(self.env.coinbase, coinbase_fee)?;
+            self.increase_account_balance(self.env.coinbase, settlement.priority_fee_paid)?;
         }
 
-        // EIP-8141: finalize self-destructs at tx end, mirroring the default
-        // finalize hook ordering (refund -> coinbase -> delete). SELFDESTRUCT is
-        // unrestricted during frame execution (the banned-opcode set only applies
-        // to the mempool validation prefix), so a frame may mark same-tx-created
-        // accounts for deletion (EIP-6780). Without this they leak into the
-        // post-state. `iter_selfdestruct` walks the full substate chain, so a
-        // single call here covers every committed frame. Any EIP-7708 burn logs
-        // emitted (rare: only when a destroyed account later received ETH in the
-        // same tx) are appended to the tx-level aggregate `all_logs`: the per-frame
-        // consensus receipts have no slot for end-of-tx logs, but the header and
-        // receipt blooms are derived from these aggregate logs (receipt.rs,
-        // payload.rs), so they must be recorded there.
-        //
-        // KNOWN SPEC GAP (cross-client interop): these tx-end burn logs are in the
-        // aggregate bloom but NOT in any per-frame consensus receipt, so a client
-        // that re-derives the type-0x06 logs_bloom purely from the canonical
-        // per-frame logs would compute a different bloom (part of the block hash).
-        // ethrex producer and validator agree (both execute over the live
-        // aggregate), so this is not an intra-client split; it only bites
-        // cross-client and only for this rare destroy-after-receiving-ETH case.
-        // EIP-7708 is silent on receipt placement and EIP-8141's frame receipt has
-        // no tx-level logs slot, so the canonical home is genuinely undefined; do
-        // not pin one (e.g. attribute to the last frame) unilaterally — confirm the
-        // bloom-derivation rule against another client / the devnet first.
-        let logs_before = self.substate.current_logs().len();
+        // Accounts self-destructed in the transaction they were created in are
+        // deleted at its end, as for any other transaction.
         crate::hooks::default_hook::delete_self_destruct_accounts(self)?;
-        let mut logs_after = self.substate.current_logs();
-        if logs_after.len() > logs_before {
-            all_logs.extend(logs_after.split_off(logs_before));
-        }
 
-        // Derive top-level status from ALL frames: the transaction succeeded
-        // only if every executed frame succeeded; a reverted or skipped frame of
-        // ANY mode (SENDER, DEFAULT, VERIFY) yields a failed top-level status
-        // (analogous to status 0 in standard transactions). This MUST match the
-        // consensus-receipt derivation in `Receipt` decoding (receipt.rs), which
-        // re-derives `succeeded` from the per-frame statuses ALONE — the
-        // consensus `frame_receipt` carries no frame mode, so an all-frames rule
-        // is the only definition the encode side (here) and a wire/trie decode
-        // can compute identically. Deriving from SENDER frames only would make a
-        // freshly-executed receipt's `status` disagree with the same receipt
-        // decoded from consensus bytes. (A reverted VERIFY frame already
-        // invalidated the tx above via `tx_invalid`; this additionally covers
-        // reverted SENDER/DEFAULT frames, which do not.)
-        let any_frame_reverted = ctx
+        // A frame transaction's logs are its frames' logs, in frame order.
+        let logs: Vec<Log> = ctx
             .frame_results
             .iter()
-            .any(|(status, _, _)| *status != ethrex_common::types::FRAME_RECEIPT_STATUS_SUCCESS);
+            .flat_map(|result| result.3.iter().cloned())
+            .collect();
 
-        let result = if any_frame_reverted {
+        // The receipt carries no transaction-level status. The internal one is a
+        // success only if every frame succeeded, which a decoded receipt re-derives
+        // from the frame statuses alone.
+        let any_frame_failed = ctx
+            .frame_results
+            .iter()
+            .any(|result| result.0 != FRAME_RECEIPT_STATUS_SUCCESS);
+        let result = if any_frame_failed {
             TxResult::Revert(VMError::RevertOpcode)
         } else {
             TxResult::Success
         };
 
-        // EIP-8037: report the transaction's net state gas (same formula as the
-        // normal-tx path in default_hook). `total_gas_used` already includes the
-        // state gas — it spilled into each frame's gas_remaining, exactly as for any
-        // sub-TX_MAX_GAS_LIMIT transaction whose reservoir is 0 — so reporting
-        // `state_gas_used` here lets the block-level regular/state split
-        // (regular = gas_used - state_gas_used) attribute it to the state dimension
-        // instead of billing the whole amount as regular gas.
-        let state_gas_used =
-            u64::try_from(self.state_gas_used.max(0)).map_err(|_| InternalError::Overflow)?;
-
-        // Unused frame gas in GAS UNITS for the report — distinct from the wei
-        // refund above (which also returns the max-vs-effective fee delta).
-        let frame_gas_used = total_gas_used.saturating_sub(intrinsic_gas);
-        let gas_refund = sum_frame_gas_limits.saturating_sub(frame_gas_used);
-
-        let report = ExecutionReport {
+        Ok(ExecutionReport {
             result,
-            gas_used: total_gas_used,
-            gas_spent: total_gas_used,
-            gas_refunded: gas_refund,
-            state_gas_used,
+            // Block accounting counts execution gas before the storage refund
+            // (EIP-7778) and the net state gas.
+            gas_used: block_execution_gas.saturating_add(tx_state_gas),
+            gas_spent: gas_used,
+            gas_refunded: applied_refund,
+            state_gas_used: tx_state_gas,
             output: Bytes::new(),
-            logs: all_logs,
-            payer_address: ctx.payer_address,
+            logs,
+            payer_address: Some(payer),
             frame_results: Some(ctx.frame_results),
-        };
+        })
+    }
 
-        Ok(report)
+    /// EIP-8141 `execute_frame`: run one non-proof frame. Returns
+    /// `(success, gas_used.execution, logs)`; the frame's state gas usage is its
+    /// budget less the pool left in `state_gas_reservoir`.
+    ///
+    /// The frame charges its resolved target's access from its own execution
+    /// budget, then either runs the default code of a `VERIFY` frame whose target
+    /// has no code, or checks the value it sends, charges the creation of a target
+    /// that receives value and does not exist, resolves a delegation and runs the
+    /// target's code. A failure undoes every state and frame context change the
+    /// frame made, its state gas included.
+    fn execute_frame(
+        &mut self,
+        frame: &Frame,
+        caller: Address,
+    ) -> Result<(bool, u64, Vec<Log>), VMError> {
+        let sender = self.frame_ctx_mut()?.tx.sender;
+        let target = frame.target.unwrap_or(sender);
+        let budget = frame.gas_limit;
+        let mode = frame.execution_mode();
+
+        let frame_context_checkpoint = self.frame_ctx_mut()?.checkpoint();
+        let frame_checkpoint = self
+            .state_journal
+            .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
+        let state_gas_used_at_entry = self.state_gas_used;
+        let logs_before = self.substate.logs_len();
+        self.substate.push_backup();
+        let backup_depth = self.substate.backup_depth();
+
+        // Undo everything the frame did: its state, substate, BAL writes, state gas
+        // and frame context changes.
+        macro_rules! fail_frame {
+            ($vm:expr, $gas_used:expr) => {{
+                while $vm.substate.backup_depth() >= backup_depth {
+                    $vm.substate.revert_backup();
+                }
+                $vm.state_journal.rollback(frame_checkpoint, $vm.db)?;
+                $vm.rollback_frame_context(frame_context_checkpoint)?;
+                $vm.state_gas_used = state_gas_used_at_entry;
+                $vm.state_gas_reservoir = frame.state_gas_limit;
+                return Ok((false, $gas_used, Vec::new()));
+            }};
+        }
+
+        // Charge the resolved target's access: resolving its code is how the frame
+        // is dispatched, so the charge applies whatever the frame goes on to run.
+        let target_was_cold = self.substate.add_accessed_address(target);
+        let access_cost = if target_was_cold {
+            crate::gas_cost::COLD_ACCOUNT_ACCESS_AMSTERDAM
+        } else {
+            crate::gas_cost::WARM_ADDRESS_ACCESS_COST
+        };
+        let Some(mut gas_left) = budget.checked_sub(access_cost) else {
+            fail_frame!(self, budget);
+        };
+        if let Some(recorder) = self.db.bal_recorder.as_mut() {
+            recorder.record_touched_address(target);
+        }
+
+        let is_protocol_verifier = ethrex_common::types::is_protocol_verifier(&target);
+        let target_code_hash = self.db.get_account(target)?.info.code_hash;
+        if mode == FrameMode::Verify
+            && !is_protocol_verifier
+            && !self.address_is_precompile(&target)
+            && target_code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+        {
+            match crate::opcode_handlers::frame_tx::execute_default_verify(self, frame, target) {
+                Ok(true) => {
+                    while self.substate.backup_depth() >= backup_depth {
+                        self.substate.commit_backup();
+                    }
+                    return Ok((true, access_cost, Vec::new()));
+                }
+                Ok(false) => fail_frame!(self, access_cost),
+                Err(e) if e.should_propagate() => return Err(e),
+                // The approval's sender creation exceeded the frame's state pool.
+                Err(_) => fail_frame!(self, budget),
+            }
+        }
+
+        // As with an ordinary CALL, a frame whose caller cannot cover its value
+        // fails, having paid only the access charge.
+        if !frame.value.is_zero() {
+            self.db.observe_balance(caller);
+            let caller_balance = self.db.get_account(caller)?.info.balance;
+            if frame_value_exceeds_balance(caller_balance, frame.value) {
+                fail_frame!(self, access_cost);
+            }
+        }
+        // EIP-2780: a value-carrying frame to an account that does not exist pays
+        // for its creation from the frame's state pool.
+        if !frame.value.is_zero() && self.db.get_account(target)?.is_empty() {
+            let new_account = self.state_gas_new_account;
+            if let Err(e) = self.increase_state_gas(new_account) {
+                if e.should_propagate() {
+                    return Err(e);
+                }
+                fail_frame!(self, budget);
+            }
+        }
+        // A protocol verifier is claim-only: any frame but a proof frame targeting
+        // it halts, consuming its budget.
+        if is_protocol_verifier {
+            fail_frame!(self, budget);
+        }
+
+        let (is_delegation_7702, delegation_access_cost, code_address, bytecode) =
+            crate::utils::eip7702_get_code(
+                self.db,
+                &mut self.substate,
+                target,
+                self.env.config.fork,
+            )?;
+        if is_delegation_7702 {
+            let Some(left) = gas_left.checked_sub(delegation_access_cost) else {
+                fail_frame!(self, budget);
+            };
+            gas_left = left;
+            if let Some(recorder) = self.db.bal_recorder.as_mut() {
+                recorder.record_touched_address(code_address);
+            }
+        }
+
+        // The frame's top-level call. `msg_value` carries `frame.value` so the code
+        // sees it as CALLVALUE; the transfer itself, with its EIP-7708 log, is made
+        // here, inside the call's backup, so a failing frame takes it back.
+        let mut frame_stack = self.stack_pool.pop().unwrap_or_default();
+        frame_stack.clear();
+        let mut call_frame = CallFrame::new(
+            caller,
+            target,
+            code_address,
+            bytecode,
+            frame.value,
+            frame.data.clone().into(),
+            mode == FrameMode::Verify,
+            gas_left,
+            0,
+            false,
+            false,
+            0,
+            0,
+            frame_stack,
+            Memory::default(),
+        );
+        call_frame.journal_checkpoint = frame_checkpoint.clone();
+        call_frame.frame_context_checkpoint = Some(frame_context_checkpoint);
+
+        let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
+        let saved_call_frames = mem::take(&mut self.call_frames);
+        let saved_tracer_checkpoint = self.tracer.checkpoint();
+        let outcome: Result<ContextResult, VMError> = (|| {
+            if !frame.value.is_zero() {
+                self.transfer(caller, target, frame.value)?;
+                self.add_eth_transfer_logs(caller, target, frame.value);
+            }
+            self.run_execution()
+        })();
+        let mut finished_frame = mem::replace(&mut self.current_call_frame, saved_call_frame);
+        finished_frame.stack.clear();
+        self.stack_pool.push(finished_frame.stack);
+        self.call_frames = saved_call_frames;
+
+        // What the frame charged before its top-level call: the target's access
+        // and the resolution of its delegation.
+        let entry_charges = budget.saturating_sub(gas_left);
+        match outcome {
+            Ok(ctx_result) if ctx_result.is_success() => {
+                // `run_execution` commits the frame's own backup; any left open by a
+                // precompile target are committed here so logs reach this scope.
+                while self.substate.backup_depth() >= backup_depth {
+                    self.substate.commit_backup();
+                }
+                let mut merged_logs = self.substate.current_logs();
+                let logs = merged_logs.split_off(logs_before.min(merged_logs.len()));
+                Ok((
+                    true,
+                    ctx_result.gas_used.saturating_add(entry_charges),
+                    logs,
+                ))
+            }
+            // A reverting frame consumed what it used; an exceptional halt
+            // consumed its whole call budget, which `gas_used` reports.
+            Ok(ctx_result) => {
+                self.tracer.rollback(saved_tracer_checkpoint);
+                fail_frame!(self, ctx_result.gas_used.saturating_add(entry_charges));
+            }
+            Err(e) if e.should_propagate() => Err(e),
+            Err(_) => {
+                self.tracer.rollback(saved_tracer_checkpoint);
+                fail_frame!(self, budget);
+            }
+        }
     }
 
     /// EIP-8141 mempool entry point: set up the frame-tx context and observer,
     /// then simulate the validation prefix.
     ///
-    /// Performs the frame-tx preamble (static constraints, nonce, fee sanity,
-    /// `FrameTxContext` init, outer-signature validation) — the same checks
-    /// `execute_frame_tx` runs before any frame — then activates the
+    /// Performs the frame-tx preamble (static constraints, fee budget, nonce,
+    /// `FrameTxContext` init) -- the same checks `execute_frame_tx` runs before any
+    /// frame -- then activates the
     /// [`ValidationObserver`](crate::validation_observer::ValidationObserver) for
     /// `sender` with the prefix's `deploy_index`, runs the prefix via
     /// [`VM::simulate_validation_prefix`], and returns the raw simulation
     /// result. Does NOT charge or refund gas. `canonical_paymaster_pay_frame`
-    /// is the index of a canonical paymaster's pay frame (always `None` today,
-    /// OQ1); when set, the access-restriction skip fires for that frame.
+    /// is the index of a canonical paymaster's pay frame (always `None` today);
+    /// when set, the access-restriction skip fires for that frame.
     pub fn run_frame_validation_prefix(
         &mut self,
         frame_indices: &[usize],
@@ -3205,65 +3081,36 @@ impl<'a> VM<'a> {
                 )));
             }
         };
-
         let sender = frame_tx.sender;
 
-        if frame_tx.validate_static_constraints().is_err() {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InvalidFrameTransaction,
-            ));
-        }
-
-        let sender_info = self.db.get_account(sender)?.info.clone();
-        if sender_info.nonce != frame_tx.nonce {
+        Self::validate_frame_tx_statically(&frame_tx)?;
+        let fee_budget = frame_tx
+            .fee_budget(self.env.base_fee_per_gas, self.env.base_blob_fee_per_gas)
+            .ok_or_else(|| {
+                VMError::from(crate::errors::TxValidationError::InsufficientMaxFeePerGas)
+            })?;
+        let sender_nonce = self.db.get_account(sender)?.info.nonce;
+        if sender_nonce != frame_tx.nonce {
             return Err(VMError::from(
                 crate::errors::TxValidationError::NonceMismatch {
-                    expected: sender_info.nonce,
+                    expected: sender_nonce,
                     actual: frame_tx.nonce,
                 },
             ));
         }
 
-        if frame_tx.max_priority_fee_per_gas > frame_tx.max_fee_per_gas {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::PriorityGreaterThanMaxFeePerGas {
-                    priority_fee: U256::from(frame_tx.max_priority_fee_per_gas),
-                    max_fee_per_gas: U256::from(frame_tx.max_fee_per_gas),
-                },
-            ));
-        }
-
-        if U256::from(frame_tx.max_fee_per_gas) < self.env.base_fee_per_gas {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InsufficientMaxFeePerGas,
-            ));
-        }
-
-        let sig_hash = frame_tx.compute_sig_hash();
-        let max_gas = frame_tx.max_gas();
         self.frame_tx_context = Some(FrameTxContext {
             sender_approved: false,
             payer_address: None,
-            frame_results: Vec::new(),
+            frame_results: Vec::with_capacity(frame_tx.frames.len()),
             current_frame_index: 0,
-            sig_hash,
+            outstanding_charge_owners: FxHashMap::default(),
+            journal: Vec::new(),
+            sig_hash: frame_tx.compute_sig_hash(),
             tx: frame_tx.clone(),
-            approve_called_in_current_frame: false,
-            max_gas,
-            blob_base_fee: self.env.base_blob_fee_per_gas,
+            max_gas: frame_tx.max_gas(),
+            fee_budget,
         });
-
-        if !validate_frame_signatures(
-            &frame_tx.signatures,
-            sig_hash,
-            frame_tx.sender,
-            self.env.config.fork,
-            self.crypto,
-        ) {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InvalidFrameTransaction,
-            ));
-        }
 
         let expiry_verifier = ethrex_common::types::frame_tx_expiry_verifier();
         let mut observer = ValidationObserver::new(sender, deploy_index, expiry_verifier);
@@ -3275,28 +3122,24 @@ impl<'a> VM<'a> {
 
     /// EIP-8141 mempool validation-prefix simulation (local peer policy).
     ///
-    /// Runs ONLY the validation-prefix frames (the verify/pay/deploy frames that
-    /// must execute before the transaction's payer is established) of a frame
-    /// transaction, under an active [`ValidationObserver`](crate::validation_observer::ValidationObserver),
-    /// then stops as soon as the payer has been set. Reuses the real frame
-    /// execution primitives (`eip7702_get_code`, `execute_default_code`,
-    /// `run_execution`, substate backups, value transfer) over the DEFAULT/VERIFY
-    /// subset that prefixes are restricted to (Phase 1 structural rules forbid
-    /// SENDER and atomic-batch frames in the prefix), so it dispatches real
-    /// opcodes through the real handlers — not a separate mini-EVM.
+    /// Runs the frames of a frame transaction in order, up to the last frame of
+    /// its validation prefix, under an active
+    /// [`ValidationObserver`](crate::validation_observer::ValidationObserver),
+    /// and stops as soon as the payer has been set. It runs them through the same
+    /// [`VM::execute_frame`] and proof frame evaluation that block execution uses.
+    /// A proof frame whose verifier is a protocol verifier depends on no state, so
+    /// the mempool verifies its claim once, before reading any state, and the
+    /// simulation only counts its budget.
     ///
-    /// `frame_indices` are the prefix frame indices (in order), as identified by
-    /// `FrameTransaction::validation_prefix`; expiry-verifier frames interleaved
-    /// in the prefix are run too (they may appear between prefix frames). The
-    /// caller must have set `frame_tx_context` and activated the observer.
-    ///
-    /// Returns [`PrefixSimResult`] describing the outcome. Does NOT charge fees
-    /// or refund gas (mempool simulation only); state changes accumulate in the
-    /// shared `db` and are discarded by the caller (a fresh simulation database).
+    /// The caller must have set `frame_tx_context` and activated the observer.
+    /// Does NOT charge fees or refund gas (mempool simulation only); state changes
+    /// accumulate in the shared `db` and are discarded by the caller (a fresh
+    /// simulation database).
     pub fn simulate_validation_prefix(
         &mut self,
         frame_indices: &[usize],
     ) -> Result<PrefixSimResult, VMError> {
+        use ethrex_common::types::{FRAME_RECEIPT_STATUS_FAILURE, FRAME_RECEIPT_STATUS_SUCCESS};
         let frame_tx = match &self.tx {
             Transaction::FrameTransaction(ft) => ft.clone(),
             _ => {
@@ -3305,196 +3148,76 @@ impl<'a> VM<'a> {
                 )));
             }
         };
-
-        let sender = frame_tx.sender;
         let entry_point = ethrex_common::types::frame_tx_entry_point();
 
         let mut total_gas_used: u64 = 0;
         let mut any_revert = false;
-        // The highest prefix-frame index we must run before stopping. We run the
-        // prefix in source order, executing every frame from 0 up to and
-        // including the last prefix index (covering interleaved expiry frames).
-        let last_prefix_idx = frame_indices.iter().copied().max();
+        let Some(last_prefix_idx) = frame_indices.iter().copied().max() else {
+            return Err(VMError::from(InternalError::Custom(
+                "empty validation prefix".to_string(),
+            )));
+        };
 
+        self.state_gas_isolated = true;
         for (frame_idx, frame) in frame_tx.frames.iter().enumerate() {
-            // Stop once the whole prefix has run (and the payer break below).
-            if let Some(stop) = last_prefix_idx {
-                if frame_idx > stop {
-                    break;
-                }
-            } else {
+            if frame_idx > last_prefix_idx {
                 break;
             }
-
-            // Each independent prefix frame starts with a fresh journal checkpoint
-            // so a later frame's failure only reverts its own effects.
-            let prefix_frame_cp = self.state_journal.checkpoint(None);
-            self.current_call_frame.journal_checkpoint = prefix_frame_cp.clone();
-
-            let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
-                VMError::from(InternalError::Custom(
-                    "missing frame tx context".to_string(),
-                ))
-            })?;
-            ctx.current_frame_index = frame_idx;
-            ctx.approve_called_in_current_frame = false;
-
-            let target = frame.target.unwrap_or(sender);
-
-            // Sync observer per-frame fields before the frame runs.
+            self.frame_ctx_mut()?.current_frame_index = frame_idx;
             self.validation_observer.current_frame_index = frame_idx;
             self.validation_observer.current_frame_mode = frame.mode;
-
-            // Prefix frames are DEFAULT (deploy) or VERIFY only; both run with
-            // ENTRY_POINT as caller (DEFAULT not static, VERIFY static).
-            let (caller, is_static) = match frame.execution_mode() {
-                FrameMode::Default => (entry_point, false),
-                FrameMode::Verify => (entry_point, true),
-                FrameMode::Sender => {
-                    // Structural rules exclude SENDER frames from the prefix.
-                    return Err(VMError::from(InternalError::Custom(
-                        "SENDER frame in validation prefix".to_string(),
-                    )));
-                }
-            };
-
-            self.env.origin = caller;
-
-            let (is_delegation_7702, _access_cost, code_address, bytecode) =
-                crate::utils::eip7702_get_code(
-                    self.db,
-                    &mut self.substate,
-                    target,
-                    self.env.config.fork,
-                )?;
-
-            self.substate.push_backup();
-
-            let value_transfer_reverted = if !frame.value.is_zero() {
-                self.db.observe_balance(sender);
-                let sender_balance = self.db.get_account(sender)?.info.balance;
-                frame_value_exceeds_balance(sender_balance, frame.value)
-            } else {
-                false
-            };
-
-            let (frame_success, frame_gas_used) = if value_transfer_reverted {
-                self.substate.revert_backup();
-                self.restore_cache_state()?;
-                (false, frame.gas_limit)
-            } else if bytecode.is_empty() && !is_delegation_7702 {
-                // Default-code path (target has neither code nor a delegation).
-                if !frame.value.is_zero() {
-                    self.transfer(sender, target, frame.value)?;
-                }
-                use crate::opcode_handlers::frame_tx::execute_default_code;
-                match execute_default_code(self, frame, target) {
-                    Ok((success, gas_used, _logs)) => {
-                        if success {
-                            self.substate.commit_backup();
-                            (true, gas_used)
-                        } else {
-                            self.substate.revert_backup();
-                            self.restore_cache_state()?;
-                            (false, gas_used)
-                        }
-                    }
-                    Err(_) => {
-                        self.substate.revert_backup();
-                        self.restore_cache_state()?;
-                        (false, frame.gas_limit)
-                    }
-                }
-            } else {
-                // Normal code execution via a child CallFrame.
-                let mut frame_stack = self.stack_pool.pop().unwrap_or_default();
-                frame_stack.clear();
-                let mut call_frame = CallFrame::new(
-                    caller,
-                    target,
-                    code_address,
-                    bytecode,
-                    frame.value,
-                    frame.data.clone().into(),
-                    is_static,
-                    frame.gas_limit,
-                    0,
-                    false,
-                    false,
-                    0,
-                    0,
-                    frame_stack,
-                    Memory::default(),
-                );
-                call_frame.journal_checkpoint = prefix_frame_cp;
-
-                let saved_call_frame = mem::replace(&mut self.current_call_frame, call_frame);
-                let saved_call_frames = mem::take(&mut self.call_frames);
-
-                if !frame.value.is_zero() {
-                    self.transfer(sender, target, frame.value)?;
-                }
-
-                let frame_result = self.run_execution();
-
-                let result = match frame_result {
-                    Ok(ctx_result) => {
-                        let gas_used = ctx_result.gas_used;
-                        // The inner frame is the initial call frame, so `run_execution`
-                        // already committed (success) or reverted + restored the cache
-                        // (revert) this frame's backup via `handle_state_backup`. Only a
-                        // `VMError` (the `Err` arm) leaves the backup live for us to undo.
-                        (ctx_result.is_success(), gas_used)
-                    }
-                    Err(_e) => {
-                        self.substate.revert_backup();
-                        self.restore_cache_state()?;
-                        (false, frame.gas_limit)
-                    }
-                };
-
-                let mut finished_frame =
-                    mem::replace(&mut self.current_call_frame, saved_call_frame);
-                self.call_frames = saved_call_frames;
-                finished_frame.stack.clear();
-                self.stack_pool.push(finished_frame.stack);
-
-                result
-            };
-
-            total_gas_used = total_gas_used
-                .checked_add(frame_gas_used)
-                .ok_or_else(|| VMError::from(InternalError::Overflow))?;
-
-            if !frame_success {
-                any_revert = true;
+            self.substate.clear_transient_storage();
+            let mode = frame.execution_mode();
+            if mode == FrameMode::Sender {
+                // Structural rules exclude SENDER frames from the prefix.
+                self.state_gas_isolated = false;
+                return Err(VMError::from(InternalError::Custom(
+                    "SENDER frame in validation prefix".to_string(),
+                )));
             }
+            self.env.origin = entry_point;
+            self.state_gas_reservoir = frame.state_gas_limit;
 
-            // A reverted prefix frame is fatal: the transaction can never reach a
-            // valid payer through a reverted verify/pay/deploy frame.
-            if !frame_success {
+            let (success, gas_used, state_gas_used, logs) = if mode == FrameMode::Proof {
+                let verifier = frame.target.unwrap_or(frame_tx.sender);
+                let holds = ethrex_common::types::is_protocol_verifier(&verifier)
+                    || self.verify_proof_frame_claim(frame)?;
+                (holds, frame.gas_limit, 0, Vec::new())
+            } else {
+                let (success, gas_used, logs) = self.execute_frame(frame, entry_point)?;
+                let state_gas_used = if success {
+                    frame
+                        .state_gas_limit
+                        .saturating_sub(self.state_gas_reservoir)
+                } else {
+                    0
+                };
+                (success, gas_used, state_gas_used, logs)
+            };
+            total_gas_used = total_gas_used.saturating_add(gas_used);
+            let status = if success {
+                FRAME_RECEIPT_STATUS_SUCCESS
+            } else {
+                FRAME_RECEIPT_STATUS_FAILURE
+            };
+            self.frame_ctx_mut()?
+                .frame_results
+                .push((status, gas_used, state_gas_used, logs));
+
+            // A failed prefix frame is fatal: the transaction can never reach a
+            // valid payer through a reverted proof, verify, pay or deploy frame.
+            if !success {
+                any_revert = true;
                 break;
             }
-
-            self.substate.clear_transient_storage();
-
             // Stop as soon as the payer has been set (the prefix is complete).
-            if self
-                .frame_tx_context
-                .as_ref()
-                .and_then(|c| c.payer_address)
-                .is_some()
-            {
+            if self.frame_ctx_mut()?.payer_address.is_some() {
                 break;
             }
         }
+        self.state_gas_isolated = false;
 
-        let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
-            VMError::from(InternalError::Custom(
-                "missing frame tx context".to_string(),
-            ))
-        })?;
-
+        let ctx = self.frame_ctx_mut()?;
         Ok(PrefixSimResult {
             any_revert,
             payer_address: ctx.payer_address,
@@ -3514,6 +3237,8 @@ impl<'a> VM<'a> {
             && self.tx.authorization_list().is_none()
             // Precompiles dispatch via run_execution even with empty bytecode.
             && !self.address_is_precompile(&self.current_call_frame.to)
+            // So do the protocol verifiers, whose top-level calls halt.
+            && !ethrex_common::types::is_protocol_verifier(&self.current_call_frame.code_address)
     }
 
     /// [`precompiles::is_precompile`], honoring simulation-only relocations from
@@ -3570,6 +3295,27 @@ impl<'a> VM<'a> {
         // `refill_frame_state_gas`). Set in-region by `prepare_execution`.
         let top_frame_new_account_charged = self.value_new_account_charged;
 
+        // EIP-8141: a protocol verifier is claim-only, so a transaction's top-level
+        // call to one halts exceptionally, consuming all its gas; the value it sends
+        // is rolled back with the failed call. The account the value would have
+        // created never exists, so its creation charge is refilled first and then
+        // burned with the rest, as execution gas. A call to an account that
+        // delegates to one is not a call to it, and runs that account's empty code.
+        if self.env.config.fork >= Fork::Hegota
+            && !self.current_call_frame.is_create
+            && self.current_call_frame.code_address == self.current_call_frame.to
+            && ethrex_common::types::is_protocol_verifier(&self.current_call_frame.to)
+        {
+            self.refund_new_account_state_gas(top_frame_new_account_charged)?;
+            self.current_call_frame.gas_remaining = 0;
+            return Ok(ContextResult {
+                result: TxResult::Revert(ExceptionalHalt::InvalidOpcode.into()),
+                gas_used: self.current_call_frame.gas_limit,
+                gas_spent: self.current_call_frame.gas_limit,
+                output: ReturnData::default(),
+            });
+        }
+
         #[expect(clippy::as_conversions, reason = "remaining gas conversion")]
         if self.address_is_precompile(&self.current_call_frame.to) {
             // `execute_precompile` itself never touches state gas (it only mutates
@@ -3623,6 +3369,18 @@ impl<'a> VM<'a> {
         // The `(!TRACED, !VALIDATING)` fast path uses `run_dispatch_fast`, which keeps `pc`,
         // `stack.offset`, `gas_remaining`, and frame pointers in CPU registers across inline
         // opcodes and fused basic blocks, spilling only on slow-path handler calls or frame exits.
+        // EIP-8141: a proof frame's verifier runs in the pure context, whose opcode
+        // table halts every instruction the context does not admit. Only the table
+        // driven loop consults it, so the pure context never takes the fused or
+        // tail-call fast paths.
+        if self.pure_context {
+            return match (self.opcode_tracer.active, self.validation_observer.active) {
+                (false, false) => self.run_dispatch::<false, false>(),
+                (false, true) => self.run_dispatch::<false, true>(),
+                (true, false) => self.run_dispatch::<true, false>(),
+                (true, true) => self.run_dispatch::<true, true>(),
+            };
+        }
         match (self.opcode_tracer.active, self.validation_observer.active) {
             #[cfg(all(
                 feature = "nightly-tco",
@@ -4567,7 +4325,6 @@ impl<'a> VM<'a> {
         // asserted equal to the `Opcode` enum discriminants by
         // `validation_observer_opcode_byte_pins` below (avoids a `const`-context
         // `as` cast, which the workspace clippy config denies).
-        const ORIGIN: u8 = 0x32;
         const GASPRICE: u8 = 0x3A;
         const BLOCKHASH: u8 = 0x40;
         const COINBASE: u8 = 0x41;
@@ -4576,14 +4333,12 @@ impl<'a> VM<'a> {
         const PREVRANDAO: u8 = 0x44;
         const GASLIMIT: u8 = 0x45;
         const BASEFEE: u8 = 0x48;
-        const BLOBHASH: u8 = 0x49;
         const BLOBBASEFEE: u8 = 0x4A;
+        const SLOTNUM: u8 = 0x4B;
         const INVALID: u8 = 0xFE;
         const SELFDESTRUCT: u8 = 0xFF;
         const BALANCE: u8 = 0x31;
         const SELFBALANCE: u8 = 0x47;
-        const TLOAD: u8 = 0x5C;
-        const TSTORE: u8 = 0x5D;
         const GAS: u8 = 0x5A;
         const CALL: u8 = 0xF1;
         const CALLCODE: u8 = 0xF2;
@@ -4593,8 +4348,11 @@ impl<'a> VM<'a> {
         let is_call_family = matches!(opcode, CALL | CALLCODE | DELEGATECALL | STATICCALL);
 
         // Sequential GAS rule: a `GAS` on the previous iteration is only legal if
-        // THIS opcode is a `*CALL`. Evaluate before updating `last_opcode`.
-        if self.validation_observer.last_opcode == GAS && !is_call_family {
+        // THIS opcode is a `*CALL`, or in a proof frame, whose gas depends only on
+        // the transaction. Evaluate before updating `last_opcode`.
+        let in_proof_frame =
+            self.validation_observer.current_frame_mode == u8::from(FrameMode::Proof);
+        if self.validation_observer.last_opcode == GAS && !is_call_family && !in_proof_frame {
             self.validation_observer
                 .record_violation(FrameSimViolation::BannedOpcode(GAS));
         }
@@ -4603,9 +4361,8 @@ impl<'a> VM<'a> {
         self.validation_observer.last_opcode = if opcode == GAS { GAS } else { 0 };
 
         let banned = match opcode {
-            ORIGIN | GASPRICE | BLOCKHASH | COINBASE | NUMBER | PREVRANDAO | GASLIMIT | BASEFEE
-            | BLOBHASH | BLOBBASEFEE | INVALID | SELFDESTRUCT | BALANCE | SELFBALANCE | TLOAD
-            | TSTORE => true,
+            GASPRICE | BLOCKHASH | COINBASE | NUMBER | PREVRANDAO | GASLIMIT | BASEFEE
+            | BLOBBASEFEE | SLOTNUM | INVALID | SELFDESTRUCT | BALANCE | SELFBALANCE => true,
             // TIMESTAMP is permitted only when the currently executing contract
             // IS the EXPIRY_VERIFIER predeploy (checked by code_address so the
             // rule tracks the executing contract at every call depth, not just the
@@ -5795,6 +5552,8 @@ impl<'a> VM<'a> {
             state_gas_reservoir,
             state_gas_reservoir_initial: state_gas_reservoir,
             state_gas_spill: 0,
+            state_gas_isolated: false,
+            pure_context: false,
             cost_per_state_byte: 0,
             state_gas_new_account: 0,
             state_gas_storage_set: 0,

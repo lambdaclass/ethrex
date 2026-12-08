@@ -10,7 +10,9 @@ use ethrex_blockchain::error::MempoolError;
 use ethrex_blockchain::mempool::{
     FramePaymasterReservation, Mempool, is_canonical_paymaster, transaction_intrinsic_gas,
 };
-use ethrex_blockchain::{Blockchain, BlockchainOptions};
+use ethrex_blockchain::{
+    Blockchain, BlockchainOptions, DEFAULT_BLOB_PRICE_BUMP_PERCENT, DEFAULT_PRICE_BUMP_PERCENT,
+};
 use ethrex_common::constants::POST_OSAKA_GAS_LIMIT_CAP;
 use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_crypto::NativeCrypto;
@@ -18,9 +20,9 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_common::types::{
     APPROVE_EXECUTION_AND_PAYMENT, AuthorizationTuple, BYTES_PER_BLOB, BlobsBundle, Block,
     BlockBody, BlockHeader, ChainConfig, EIP1559Transaction, EIP4844Transaction,
-    EIP7702Transaction, FRAME_SIG_SCHEME_P256, FRAME_SIG_SCHEME_SECP256K1,
-    FRAME_TX_EXPIRY_DATA_LENGTH, FRAME_TX_MAX_VERIFY_GAS, FeeTokenTransaction, Frame, FrameMode,
-    FrameSignature, FrameTransaction, Genesis, GenesisAccount, MAX_TX_SIZE, MempoolTransaction,
+    EIP7702Transaction, FRAME_TX_EXPIRY_DATA_LENGTH, FRAME_TX_MAX_VERIFY_GAS,
+    FRAME_TX_MAX_VERIFY_STATE_GAS, FRAME_TX_SECP256K1_VERIFIER, FeeTokenTransaction, Frame,
+    FrameMode, FrameTransaction, Genesis, GenesisAccount, MAX_TX_SIZE, MempoolTransaction,
     PrivilegedL2Transaction, Transaction, TxKind, frame_tx_expiry_verifier,
     kzg_commitment_to_versioned_hash,
 };
@@ -661,6 +663,7 @@ fn minimal_valid_frame_tx() -> FrameTransaction {
     let sender = Address::from_low_u64_be(0xABCD);
     FrameTransaction {
         chain_id: 0, // matches ChainConfig::default().chain_id
+        nonce_keys: vec![],
         nonce: 0,
         sender,
         // A single `self_verify` frame: VERIFY mode, targets the sender, and
@@ -671,17 +674,16 @@ fn minimal_valid_frame_tx() -> FrameTransaction {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
             target: Some(sender),
-            // Small per-frame gas so max_gas() stays below the legacy
-            // 21000 intrinsic floor: this tx is only admitted once the frame-tx
-            // intrinsic-gas fix prices it correctly.
-            gas_limit: 100,
+            // Covers the warm entry charge for the sender plus its APPROVE, and
+            // keeps max_gas() below the legacy 21000 intrinsic floor: this tx is
+            // only admitted once the frame-tx intrinsic gas prices it correctly.
+            gas_limit: 1_000,
+            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
             data: Bytes::new(),
         }],
-        signatures: vec![],
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
-        max_fee_per_blob_gas: U256::zero(),
+        max_fee: U256::zero(),
+        max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
         ..Default::default()
     }
@@ -689,7 +691,7 @@ fn minimal_valid_frame_tx() -> FrameTransaction {
 
 /// Raise the first frame's gas limit so the transaction reserves its EIP-7623
 /// calldata floor. The minimal fixture carries no data, so tests that add frame
-/// data or signatures need the extra headroom to stay otherwise-valid.
+/// data or proof frames need the extra headroom to stay otherwise-valid.
 fn reserve_calldata_floor(tx: &mut FrameTransaction) {
     let floor = tx.calldata_floor_gas();
     if let Some(frame) = tx.frames.first_mut() {
@@ -697,29 +699,82 @@ fn reserve_calldata_floor(tx: &mut FrameTransaction) {
     }
 }
 
+/// A proof frame for the secp256k1 verifier claiming that `signer` signed the
+/// canonical signature hash, with `proof` as its 65-byte proof.
+fn secp256k1_proof_frame(signer: Address, proof: [u8; 65]) -> Frame {
+    let mut data = H256::from(signer).as_bytes().to_vec();
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend_from_slice(&proof);
+    Frame {
+        mode: FrameMode::Proof as u8,
+        flags: 0,
+        target: Some(FRAME_TX_SECP256K1_VERIFIER),
+        // The verifier's cost plus the access of a warm precompile.
+        gas_limit: 3_100,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::from(data),
+    }
+}
+
 #[tokio::test]
-async fn mempool_rejects_frame_tx_with_invalid_signature() {
+async fn mempool_rejects_frame_tx_with_a_claim_that_does_not_hold() {
     let store = setup_hegota_store().await;
     let blockchain = Blockchain::default_with_store(store);
 
     let mut frame_tx = minimal_valid_frame_tx();
-    // One secp256k1 signature with the right length (65 bytes) but garbage bytes:
-    // ecrecover will not recover the claimed signer, so admission must reject it.
-    frame_tx.signatures = vec![FrameSignature {
-        scheme: FRAME_SIG_SCHEME_SECP256K1,
-        signer: Some(Address::from_low_u64_be(0xABCD)),
-        msg: Bytes::new(),
-        signature: Bytes::from(vec![0xAB; 65]),
-    }];
-
-    reserve_calldata_floor(&mut frame_tx);
+    // One secp256k1 proof with the right length (65 bytes) but garbage bytes:
+    // it does not recover the claimed signer, so admission must reject it.
+    frame_tx.frames.insert(
+        0,
+        secp256k1_proof_frame(Address::from_low_u64_be(0xABCD), [0xAB; 65]),
+    );
 
     let tx = Transaction::FrameTransaction(frame_tx);
     let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
     assert!(matches!(
         validation.await,
-        Err(MempoolError::InvalidFrameSignature)
+        Err(MempoolError::InvalidFrameProof)
     ));
+}
+
+#[tokio::test]
+async fn mempool_accepts_frame_tx_with_a_claim_that_holds() {
+    use k256::ecdsa::SigningKey;
+    let store = setup_hegota_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+
+    // The sender's code approves unconditionally, so the proof frame is what
+    // admission adds: a claim the secp256k1 verifier accepts, checked before
+    // any state is read.
+    let signing_key = SigningKey::from_bytes(&[0x42; 32].into()).unwrap();
+    let uncompressed = signing_key.verifying_key().to_encoded_point(false);
+    let public_key_hash = ethrex_crypto::keccak::keccak_hash(&uncompressed.as_bytes()[1..]);
+    let signer = Address::from_slice(&public_key_hash[12..]);
+
+    let mut frame_tx = minimal_valid_frame_tx();
+    frame_tx
+        .frames
+        .insert(0, secp256k1_proof_frame(signer, [0u8; 65]));
+    reserve_calldata_floor(&mut frame_tx);
+    let proof_gas_limit = frame_tx.frames[0].gas_limit;
+    // The proof is elided from the signature hash, so it is signed last.
+    let sig_hash = frame_tx.compute_sig_hash();
+    let (signature, recovery_id) = signing_key
+        .sign_prehash_recoverable(sig_hash.as_bytes())
+        .unwrap();
+    let mut proof = [0u8; 65];
+    proof[0] = recovery_id.to_byte();
+    proof[1..].copy_from_slice(&signature.to_bytes());
+    frame_tx.frames[0] = Frame {
+        gas_limit: proof_gas_limit,
+        ..secp256k1_proof_frame(signer, proof)
+    };
+
+    let tx = Transaction::FrameTransaction(frame_tx);
+    let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
+    let result = validation.await;
+    assert!(result.is_ok(), "got {result:?}");
 }
 
 #[tokio::test]
@@ -744,8 +799,8 @@ async fn mempool_accepts_small_frame_tx() {
     let store = setup_hegota_store().await;
     let blockchain = Blockchain::default_with_store(store);
 
-    // Empty signature list passes signature validation (nothing to reject), and
-    // the tx otherwise satisfies static constraints + nonce/fee checks.
+    // A transaction without proof frames has no claim to verify, and the tx
+    // otherwise satisfies static constraints + nonce/fee checks.
     let frame_tx = minimal_valid_frame_tx();
     let tx = Transaction::FrameTransaction(frame_tx);
     let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
@@ -850,6 +905,7 @@ async fn mempool_rejects_oversized_frame_data() {
         flags: 0x00,
         target: Some(Address::from_low_u64_be(0xCAFE)),
         gas_limit: 0,
+        state_gas_limit: 1_000_000,
         value: U256::zero(),
         data: payload,
     });
@@ -866,25 +922,25 @@ async fn mempool_rejects_oversized_frame_data() {
 }
 
 #[tokio::test]
-async fn mempool_rejects_frame_tx_with_blobs() {
+async fn mempool_rejects_a_blob_carrying_frame_tx_without_its_blobs_bundle() {
     let store = setup_hegota_store().await;
     let blockchain = Blockchain::default_with_store(store);
 
+    // EIP-8141 §Networking: a blob-carrying frame tx travels with its sidecar,
+    // like an EIP-4844 tx, so the bundle-less entry point cannot admit it.
     let mut frame_tx = minimal_valid_frame_tx();
-    // Add a blob versioned hash; no sidecar transport exists for frame-tx
-    // blobs yet, so admission must reject such txs as unsupported.
     let mut hash = [0xAB; 32];
-    hash[0] = 0x01; // valid KZG version byte, so the unsupported-blobs check is what fires
+    hash[0] = 0x01; // a valid KZG version byte, so the missing bundle is what fires
     frame_tx.blob_versioned_hashes = vec![H256::from(hash)];
-
     reserve_calldata_floor(&mut frame_tx);
 
-    let tx = Transaction::FrameTransaction(frame_tx);
-    let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
-    assert!(matches!(
-        validation.await,
-        Err(MempoolError::FrameTxBlobsUnsupported)
-    ));
+    let result = blockchain
+        .add_transaction_to_pool(Transaction::FrameTransaction(frame_tx))
+        .await;
+    assert!(
+        matches!(result, Err(MempoolError::BlobTxNoBlobsBundle)),
+        "got {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -892,25 +948,17 @@ async fn mempool_rejects_frame_tx_exceeding_max_verify_gas() {
     let store = setup_hegota_store().await;
     let blockchain = Blockchain::default_with_store(store);
 
-    // EIP-8141 §Mempool rule #6: signature validation counts against
-    // MAX_VERIFY_GAS (100_000). P256 sigs cost 6700 each, so 15 sigs cost
-    // 100_500 > MAX_VERIFY_GAS and the tx must be rejected at admission BEFORE
-    // any per-signature crypto runs. The signature bytes need not be valid:
-    // the cap rejects first. Static constraints only require a known scheme and
-    // an empty-or-32-byte msg, which these satisfy.
-    let n_sigs = (FRAME_TX_MAX_VERIFY_GAS / 6700) as usize + 1; // 15
+    // EIP-8141 §Mempool rule #6: the proof frames count against MAX_VERIFY_GAS
+    // (100_000) through their execution limits. Two that declare 60,000 each
+    // exceed it, so the tx must be rejected at admission BEFORE any proof is
+    // verified. The proofs need not be valid: the cap rejects first.
     let mut frame_tx = minimal_valid_frame_tx();
-    frame_tx.signatures = (0..n_sigs)
-        .map(|_| FrameSignature {
-            scheme: FRAME_SIG_SCHEME_P256,
-            signer: Some(Address::from_low_u64_be(0xABCD)),
-            msg: Bytes::new(),
-            signature: Bytes::from(vec![0u8; 128]),
-        })
-        .collect();
-    assert!(frame_tx.signature_verification_cost() > FRAME_TX_MAX_VERIFY_GAS);
-
-    reserve_calldata_floor(&mut frame_tx);
+    for _ in 0..2 {
+        let mut proof = secp256k1_proof_frame(Address::from_low_u64_be(0xABCD), [0u8; 65]);
+        proof.gas_limit = 60_000;
+        frame_tx.frames.insert(0, proof);
+    }
+    assert!(frame_tx.proof_frames_gas() > FRAME_TX_MAX_VERIFY_GAS);
 
     let tx = Transaction::FrameTransaction(frame_tx);
     let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
@@ -925,16 +973,21 @@ async fn mempool_rejects_frame_tx_from_unknown_sender_with_sentinel_nonce() {
     let store = setup_hegota_store().await;
     let blockchain = Blockchain::default_with_store(store);
 
-    // Sender 0xABCD does not exist in the genesis state. A frame tx from a
-    // not-yet-existent sender is legitimate (sponsored txs fund gas via a
-    // separate payer), but its implied nonce is 0, so the u64::MAX sentinel can
-    // never match and must be rejected — not skipped as it was before.
+    // A frame tx from a not-yet-existent sender is legitimate (sponsored txs fund
+    // gas via a separate payer), but the u64::MAX sentinel must still be rejected,
+    // not skipped as it was before. `nonce < 2**64 - 1` is a rule of the
+    // transaction itself, so static validity rejects it before any state is read.
     let mut frame_tx = minimal_valid_frame_tx();
     frame_tx.nonce = u64::MAX;
 
     let tx = Transaction::FrameTransaction(frame_tx);
-    let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
-    assert!(matches!(validation.await, Err(MempoolError::NonceTooLow)));
+    let validation = blockchain
+        .validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap())
+        .await;
+    assert!(
+        matches!(&validation, Err(MempoolError::InvalidFrameTransaction(msg)) if msg.contains("nonce must be below")),
+        "got {validation:?}"
+    );
 }
 
 #[tokio::test]
@@ -1044,6 +1097,7 @@ fn frame_tx_with_expiry(deadline: u64) -> FrameTransaction {
     data.copy_from_slice(&deadline.to_be_bytes());
     FrameTransaction {
         chain_id: 0,
+        nonce_keys: vec![],
         nonce: 0,
         sender,
         frames: vec![
@@ -1051,8 +1105,9 @@ fn frame_tx_with_expiry(deadline: u64) -> FrameTransaction {
                 mode: FrameMode::Verify as u8,
                 flags: 0x00,
                 target: Some(frame_tx_expiry_verifier()),
-                // Enough to reserve the EIP-7623 floor of the 8-byte deadline.
-                gas_limit: 1_000,
+                // Covers the cold entry charge for the verifier and the EIP-7623 floor of the 8-byte deadline.
+                gas_limit: 5_000,
+                state_gas_limit: 0,
                 value: U256::zero(),
                 data: Bytes::from(data.to_vec()),
             },
@@ -1060,15 +1115,14 @@ fn frame_tx_with_expiry(deadline: u64) -> FrameTransaction {
                 mode: FrameMode::Verify as u8,
                 flags: APPROVE_EXECUTION_AND_PAYMENT,
                 target: Some(sender),
-                gas_limit: 100,
+                gas_limit: 1_000,
+                state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
                 value: U256::zero(),
                 data: Bytes::new(),
             },
         ],
-        signatures: vec![],
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
-        max_fee_per_blob_gas: U256::zero(),
+        max_fee: U256::zero(),
+        max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
         ..Default::default()
     }
@@ -1751,30 +1805,31 @@ async fn setup_hegota_store_funded() -> Store {
     store
 }
 
-/// A frame tx that looks like `minimal_valid_frame_tx()` but with positive fees
-/// so `max_cost = gas_limit * max_fee_per_gas > 0`. The sender must be seeded
-/// with enough balance to cover it (use `setup_hegota_store_funded`).
+/// A frame tx that looks like `minimal_valid_frame_tx()` but with positive fees:
+/// a `max_fee` of `max_fee_per_gas` for every unit of `max_gas`. The sender must
+/// be seeded with enough balance to cover it (use `setup_hegota_store_funded`).
 fn funded_frame_tx(max_fee_per_gas: u64, max_priority_fee_per_gas: u64) -> FrameTransaction {
     let sender = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
-    FrameTransaction {
+    let mut tx = FrameTransaction {
         chain_id: 0,
+        nonce_keys: vec![],
         nonce: 0,
         sender,
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
             target: Some(sender),
-            gas_limit: 100,
+            gas_limit: 1_000,
+            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
             data: Bytes::new(),
         }],
-        signatures: vec![],
-        max_priority_fee_per_gas,
-        max_fee_per_gas,
-        max_fee_per_blob_gas: U256::zero(),
+        max_priority_fee_per_gas: U256::from(max_priority_fee_per_gas),
         blob_versioned_hashes: vec![],
         ..Default::default()
-    }
+    };
+    tx.max_fee = U256::from(max_fee_per_gas) * U256::from(tx.max_gas());
+    tx
 }
 
 #[tokio::test]
@@ -1799,15 +1854,15 @@ async fn mempool_rejects_underfunded_paymaster() {
     // `available = paymaster_balance - reserved_pending_cost`) must reject a
     // frame tx with FrameTxPaymasterUnderfunded.
     //
-    // Note: since APPROVE now collects the tx's MAXIMUM cost during the
-    // validation-prefix simulation (max_fee_per_gas * max_gas), a payer
-    // that cannot cover max_cost reverts *inside* the simulation
-    // (FrameTxValidationFailed), never reaching this check. The availability
-    // check is therefore only reachable when the payer covers a single tx's
-    // max_cost but PRIOR pending reservations for the same paymaster leave less
-    // than max_cost available. We reproduce that by seeding the paymaster with
-    // exactly one max_cost (so simulation passes, balance exactly exhausted),
-    // then phantom-injecting a pending reservation of max_cost against it.
+    // Note: since APPROVE collects the tx's `max_cost` during the
+    // validation-prefix simulation, a payer that cannot cover it reverts
+    // *inside* the simulation (FrameTxValidationFailed), never reaching this
+    // check. The availability check is therefore only reachable when the payer
+    // covers a single tx but PRIOR pending reservations for the same paymaster
+    // leave less than its reservation available. A reservation is the tx's
+    // `max_fee`, which bounds `max_cost` at any base fees. We reproduce that by
+    // seeding the paymaster with exactly one `max_fee` (so simulation passes),
+    // then phantom-injecting a pending reservation of `max_fee` against it.
     //
     // Setup mirrors mempool_enforces_noncanonical_paymaster_limit; the underfunded
     // check (`available < max_cost`) is evaluated before the non-canonical
@@ -1815,8 +1870,7 @@ async fn mempool_rejects_underfunded_paymaster() {
     let max_fee_per_gas = 2_000_000_000u64;
     let max_priority_fee_per_gas = 1_000_000_000u64;
     let frame_tx = funded_frame_tx(max_fee_per_gas, max_priority_fee_per_gas);
-    let total_gas = frame_tx.max_gas();
-    let max_cost = U256::from(max_fee_per_gas) * U256::from(total_gas);
+    let max_cost = frame_tx.max_fee;
 
     let paymaster = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
     let genesis = Genesis {
@@ -1858,20 +1912,20 @@ async fn mempool_rejects_underfunded_paymaster() {
     let phantom_sender = Address::from_low_u64_be(0xDEAD_BEEF);
     let phantom_frame_tx = FrameTransaction {
         chain_id: 0,
+        nonce_keys: vec![],
         nonce: 99,
         sender: phantom_sender,
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
             target: Some(phantom_sender),
-            gas_limit: 100,
+            gas_limit: 1_000,
+            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
             data: Bytes::new(),
         }],
-        signatures: vec![],
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
-        max_fee_per_blob_gas: U256::zero(),
+        max_fee: U256::zero(),
+        max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
         ..Default::default()
     };
@@ -1936,20 +1990,20 @@ async fn mempool_enforces_noncanonical_paymaster_limit() {
     let phantom_sender = Address::from_low_u64_be(0xDEAD_BEEF);
     let phantom_frame_tx = FrameTransaction {
         chain_id: 0,
+        nonce_keys: vec![],
         nonce: 99,
         sender: phantom_sender,
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
             target: Some(phantom_sender),
-            gas_limit: 100,
+            gas_limit: 1_000,
+            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
             data: Bytes::new(),
         }],
-        signatures: vec![],
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
-        max_fee_per_blob_gas: U256::zero(),
+        max_fee: U256::zero(),
+        max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
         ..Default::default()
     };
@@ -2012,20 +2066,20 @@ async fn mempool_rejects_second_frame_tx_same_sender_new_nonce() {
     // Directly insert a frame tx at nonce=1 (bypasses simulation nonce check).
     let nonce1_frame_tx = FrameTransaction {
         chain_id: 0,
+        nonce_keys: vec![],
         nonce: 1,
         sender,
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
             target: Some(sender),
-            gas_limit: 100,
+            gas_limit: 1_000,
+            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
             data: Bytes::new(),
         }],
-        signatures: vec![],
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
-        max_fee_per_blob_gas: U256::zero(),
+        max_fee: U256::zero(),
+        max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
         ..Default::default()
     };
@@ -2256,20 +2310,20 @@ async fn mempool_fee_bump_rejected_leaves_original_intact() {
     let phantom_sender = Address::from_low_u64_be(0xCAFE_F00D);
     let phantom_frame_tx = FrameTransaction {
         chain_id: 0,
+        nonce_keys: vec![],
         nonce: 7,
         sender: phantom_sender,
         frames: vec![Frame {
             mode: FrameMode::Verify as u8,
             flags: APPROVE_EXECUTION_AND_PAYMENT,
             target: Some(phantom_sender),
-            gas_limit: 100,
+            gas_limit: 1_000,
+            state_gas_limit: FRAME_TX_MAX_VERIFY_STATE_GAS,
             value: U256::zero(),
             data: Bytes::new(),
         }],
-        signatures: vec![],
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
-        max_fee_per_blob_gas: U256::zero(),
+        max_fee: U256::zero(),
+        max_priority_fee_per_gas: U256::zero(),
         blob_versioned_hashes: vec![],
         ..Default::default()
     };
@@ -2451,8 +2505,8 @@ async fn mempool_revalidation_evicts_invalid_frame_tx() {
     let deadline: u64 = 2000;
     let sender = Address::from_low_u64_be(FRAME_TX_SELF_SENDER);
     let mut expiry_tx = frame_tx_with_expiry(deadline);
-    expiry_tx.max_fee_per_gas = 1_000_000_000;
-    expiry_tx.max_priority_fee_per_gas = 1_000_000_000;
+    expiry_tx.max_fee = U256::from(1_000_000_000u64) * U256::from(expiry_tx.max_gas());
+    expiry_tx.max_priority_fee_per_gas = U256::from(1_000_000_000u64);
     let tx = Transaction::FrameTransaction(expiry_tx);
     let tx_hash = blockchain
         .add_transaction_to_pool(tx)
@@ -3259,8 +3313,8 @@ async fn l1_validate_transaction_rejects_privileged_l2() {
 mod p2p_serve_tests {
     use ethrex_blockchain::Blockchain;
     use ethrex_common::types::{
-        FRAME_SIG_SCHEME_SECP256K1, Frame, FrameMode, FrameSignature, FrameTransaction,
-        MempoolTransaction, P2PTransaction, Transaction,
+        FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode, FrameTransaction, MempoolTransaction,
+        P2PTransaction, Transaction,
     };
     use ethrex_common::{Address, U256};
     use ethrex_crypto::NativeCrypto;
@@ -3269,25 +3323,32 @@ mod p2p_serve_tests {
     fn make_frame_tx() -> FrameTransaction {
         FrameTransaction {
             chain_id: 1,
+            nonce_keys: vec![],
             nonce: 7,
             sender: Address::from_low_u64_be(0xABCD),
-            frames: vec![Frame {
-                mode: FrameMode::Sender as u8,
-                flags: 0x00,
-                target: Some(Address::from_low_u64_be(0x1234)),
-                gas_limit: 100_000,
-                value: U256::zero(),
-                data: bytes::Bytes::from_static(b"call_data"),
-            }],
-            signatures: vec![FrameSignature {
-                scheme: FRAME_SIG_SCHEME_SECP256K1,
-                signer: Some(Address::from_low_u64_be(0xABCD)),
-                msg: bytes::Bytes::new(),
-                signature: bytes::Bytes::from(vec![0u8; 65]),
-            }],
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 30_000_000_000,
-            max_fee_per_blob_gas: U256::zero(),
+            frames: vec![
+                // A proof frame travels in the transaction like any other frame.
+                Frame {
+                    mode: FrameMode::Proof as u8,
+                    flags: 0x00,
+                    target: Some(FRAME_TX_SECP256K1_VERIFIER),
+                    gas_limit: 3_100,
+                    state_gas_limit: 0,
+                    value: U256::zero(),
+                    data: bytes::Bytes::from(vec![0x01u8; 64 + 65]),
+                },
+                Frame {
+                    mode: FrameMode::Sender as u8,
+                    flags: 0x00,
+                    target: Some(Address::from_low_u64_be(0x1234)),
+                    gas_limit: 100_000,
+                    state_gas_limit: 1_000_000,
+                    value: U256::zero(),
+                    data: bytes::Bytes::from_static(b"call_data"),
+                },
+            ],
+            max_fee: U256::from(10_000_000_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
             blob_versioned_hashes: vec![],
             ..Default::default()
         }
@@ -3445,6 +3506,181 @@ mod cumulative_balance_tests {
     }
 }
 
+// ---------------------------------------------------------------------------
+// EIP-8141 §Replacement and Eviction
+// ---------------------------------------------------------------------------
+
+/// A frame tx from `sender` at `nonce` bidding `max_fee` / `priority_fee`, with
+/// an optional expiry deadline carried by a leading expiry verifier frame.
+fn priced_frame_tx(
+    sender: Address,
+    nonce: u64,
+    max_fee: u64,
+    priority_fee: u64,
+    deadline: Option<u64>,
+) -> Transaction {
+    let mut frame_tx = match deadline {
+        Some(deadline) => {
+            let mut tx = frame_tx_with_expiry(deadline);
+            tx.sender = sender;
+            tx.frames[1].target = Some(sender);
+            tx
+        }
+        None => {
+            let mut tx = minimal_valid_frame_tx();
+            tx.sender = sender;
+            tx.frames[0].target = Some(sender);
+            tx
+        }
+    };
+    frame_tx.nonce = nonce;
+    frame_tx.max_fee = U256::from(max_fee);
+    frame_tx.max_priority_fee_per_gas = U256::from(priority_fee);
+    Transaction::FrameTransaction(frame_tx)
+}
+
+fn insert_frame_tx(mempool: &Mempool, sender: Address, tx: Transaction) -> H256 {
+    let hash = tx.hash(&NativeCrypto);
+    mempool
+        .add_transaction(
+            hash,
+            sender,
+            MempoolTransaction::new(tx, sender),
+            None,
+            None,
+        )
+        .expect("direct frame tx insert");
+    hash
+}
+
+#[test]
+fn frame_tx_replacement_requires_a_minimum_bump_on_both_fees() {
+    // EIP-8141 §Replacement and Eviction: a replacement is accepted only if it
+    // raises BOTH max_fee and max_priority_fee_per_gas by at least the
+    // node's minimum increment. Each frame-tx replacement re-runs the
+    // validation-prefix simulation, so one-wei bumps would be free EVM work.
+    let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
+    let sender = Address::from_low_u64_be(0xF00D);
+    let pooled = priced_frame_tx(sender, 0, 100, 10, None);
+    insert_frame_tx(&mempool, sender, pooled);
+
+    let cases: [(u64, u64, bool, &str); 5] = [
+        (101, 11, false, "a one-percent bump is under the increment"),
+        (
+            109,
+            11,
+            false,
+            "max_fee just below the increment is rejected",
+        ),
+        (110, 10, false, "an unbumped priority fee is rejected"),
+        (200, 5, false, "a lowered priority fee is rejected"),
+        (
+            110,
+            11,
+            true,
+            "both fees bumped by the increment is accepted",
+        ),
+    ];
+    for (max_fee, priority_fee, accepted, note) in cases {
+        let replacement = priced_frame_tx(sender, 0, max_fee, priority_fee, None);
+        let result = mempool.find_tx_to_replace(
+            sender,
+            0,
+            &replacement,
+            DEFAULT_PRICE_BUMP_PERCENT,
+            DEFAULT_BLOB_PRICE_BUMP_PERCENT,
+        );
+        if accepted {
+            assert!(
+                matches!(result, Ok(Some(_))),
+                "{note}: expected a replacement, got {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(MempoolError::UnderpricedReplacement)),
+                "{note}: expected UnderpricedReplacement, got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frame_tx_eviction_drops_the_nearest_expiry_first() {
+    // Under pool pressure the spec order sacrifices the frame tx closest to
+    // expiring, not the one that arrived first.
+    let mempool = Mempool::new(3);
+    let far = insert_frame_tx(
+        &mempool,
+        Address::from_low_u64_be(0xA1),
+        priced_frame_tx(Address::from_low_u64_be(0xA1), 0, 100, 100, Some(5_000)),
+    );
+    let near = insert_frame_tx(
+        &mempool,
+        Address::from_low_u64_be(0xA2),
+        priced_frame_tx(Address::from_low_u64_be(0xA2), 0, 100, 100, Some(2_000)),
+    );
+    let undated = insert_frame_tx(
+        &mempool,
+        Address::from_low_u64_be(0xA3),
+        priced_frame_tx(Address::from_low_u64_be(0xA3), 0, 100, 100, None),
+    );
+
+    // A fourth insert forces one eviction.
+    insert_frame_tx(
+        &mempool,
+        Address::from_low_u64_be(0xA4),
+        priced_frame_tx(Address::from_low_u64_be(0xA4), 0, 100, 100, Some(9_000)),
+    );
+
+    assert!(
+        !mempool.contains_tx(near).unwrap(),
+        "the nearest-expiry frame tx must be evicted first"
+    );
+    assert!(
+        mempool.contains_tx(far).unwrap(),
+        "a later-expiring frame tx must survive"
+    );
+    assert!(
+        mempool.contains_tx(undated).unwrap(),
+        "a frame tx with no deadline must outlive one that is about to expire"
+    );
+}
+
+#[test]
+fn frame_tx_eviction_falls_back_to_the_lowest_priority_fee() {
+    // With no deadlines to compare, the spec order sacrifices the lowest
+    // effective priority fee rather than the oldest arrival.
+    let mempool = Mempool::new(3);
+    let richest = insert_frame_tx(
+        &mempool,
+        Address::from_low_u64_be(0xB1),
+        priced_frame_tx(Address::from_low_u64_be(0xB1), 0, 100, 90, None),
+    );
+    let cheapest = insert_frame_tx(
+        &mempool,
+        Address::from_low_u64_be(0xB2),
+        priced_frame_tx(Address::from_low_u64_be(0xB2), 0, 100, 1, None),
+    );
+    let middle = insert_frame_tx(
+        &mempool,
+        Address::from_low_u64_be(0xB3),
+        priced_frame_tx(Address::from_low_u64_be(0xB3), 0, 100, 50, None),
+    );
+
+    insert_frame_tx(
+        &mempool,
+        Address::from_low_u64_be(0xB4),
+        priced_frame_tx(Address::from_low_u64_be(0xB4), 0, 100, 70, None),
+    );
+
+    assert!(
+        !mempool.contains_tx(cheapest).unwrap(),
+        "the lowest-priority-fee frame tx must be evicted first"
+    );
+    assert!(mempool.contains_tx(richest).unwrap());
+    assert!(mempool.contains_tx(middle).unwrap());
+}
+
 /// `add_transaction` queues the tx for P2P broadcast (the default path).
 /// `add_transaction_no_broadcast` does not, modeling the private-mempool
 /// flag's effect on RPC-submitted transactions: they're available locally
@@ -3561,4 +3797,28 @@ fn add_transaction_no_broadcast_marks_tx_as_private_for_p2p_filters() {
 
     // Hashes that were never in the pool are also not private.
     assert!(!mempool.is_private(H256::random()).unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// Validation-prefix state budget (EIP-8141 rule 6)
+// ---------------------------------------------------------------------------
+
+/// Run `frame_tx` through full admission against `store`.
+async fn admit_frame_tx(store: &Store, frame_tx: FrameTransaction) -> Result<H256, MempoolError> {
+    let blockchain = Blockchain::default_with_store(store.clone());
+    blockchain
+        .add_transaction_to_pool(Transaction::FrameTransaction(frame_tx))
+        .await
+}
+
+#[tokio::test]
+async fn mempool_rejects_a_prefix_state_budget_over_the_cap() {
+    let store = setup_hegota_store().await;
+    let mut frame_tx = minimal_valid_frame_tx();
+    frame_tx.frames[0].state_gas_limit = FRAME_TX_MAX_VERIFY_STATE_GAS + 1;
+    let result = admit_frame_tx(&store, frame_tx).await;
+    assert!(
+        matches!(&result, Err(MempoolError::FrameTxInvalidPrefixStructure(msg)) if msg.contains("MAX_VERIFY_STATE_GAS")),
+        "got {result:?}"
+    );
 }

@@ -8,6 +8,7 @@ mod estimate_gas_tests;
 mod eth72_engine_tests;
 mod fork_choice_in_flight_tests;
 mod fork_choice_tests;
+mod frame_blob_tx_rpc_tests;
 mod get_block_by_hash_tests;
 mod http_batch_tests;
 mod missing_rpc_methods_tests;

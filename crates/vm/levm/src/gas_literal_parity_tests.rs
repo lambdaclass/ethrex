@@ -909,7 +909,7 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         0xF5 => vec![unchecked("CREATE2", &[0, 0, 0, 0])],
         0xFF => vec![unchecked("SELFDESTRUCT", &[cold])],
         // EIP-8141 frame-transaction opcodes (APPROVE, TXPARAM, FRAMEDATALOAD,
-        // FRAMEDATACOPY, FRAMEPARAM, SIGPARAM) need a frame transaction context.
+        // FRAMEDATACOPY, FRAMEPARAM, HASCLAIM) need a frame transaction context.
         0xAA | 0xB0..=0xB4 => vec![unchecked(
             &format!("frame opcode 0x{op:02x}"),
             &[0, 0, 0, 0],

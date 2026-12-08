@@ -69,6 +69,8 @@ libssz-types.workspace = true
 # The BLS12-381 differential fuzzers check NativeCrypto's blst backend.
 ethrex-crypto = { workspace = true, features = ["blst"] }
 ethrex-metrics = { workspace = true, features = ["metrics"] }
+# Signs the leanSPHINCS claims the EIP-8141 proof frame tests verify.
+lean_sphincs.workspace = true
 serial_test = "3"
 # Independent reference implementations for the differential fuzzers.
 num-bigint = "0.4.6"

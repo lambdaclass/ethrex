@@ -101,14 +101,10 @@ pub const AMSTERDAM_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
     BUILDER_EXIT_CONTRACT_ADDRESS,
 ];
 
-pub const EXPIRY_VERIFIER_PREDEPLOY: SystemContract = SystemContract {
-    address: H160([
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x81, 0x41,
-    ]),
-    name: "EXPIRY_VERIFIER_PREDEPLOY",
-    active_since_fork: Hegota,
-};
+// The EIP-8141 expiry verifier is an ordinary contract, created by a keyless
+// deployment transaction at `ethrex_common::types::FRAME_TX_EXPIRY_VERIFIER`. The
+// protocol does not install it at activation, so it is not a system contract; only
+// its runtime code is kept here, for the mempool's code check and for tests.
 
 /// Canonical runtime bytecode of the EIP-8141 expiry verifier: reverts unless
 /// calldata is exactly 8 bytes and the 8-byte BE deadline is >= block.timestamp.
