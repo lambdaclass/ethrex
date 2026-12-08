@@ -1593,6 +1593,9 @@ fn point_read_keys_pinned_until<'k>(
 /// Always uses pinned reads on the speculative lane (or a single pinned point read for
 /// `KeyOrder::SingleDistinct`), avoiding `Vec<u8>` value copies and duplicate clones, and polls
 /// `should_stop` before starting and between point reads in fallback mode.
+// The live and snapshot views pass their own handle, options and callbacks; bundling them
+// into a struct only to satisfy the lint would change nothing at runtime.
+#[allow(clippy::too_many_arguments)]
 fn warm_multi_get_impl(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,

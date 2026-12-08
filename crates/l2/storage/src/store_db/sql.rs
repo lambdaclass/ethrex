@@ -646,6 +646,9 @@ impl StoreEngineRollup for SQLStore {
         Ok(None)
     }
 
+    // The newer nightly's `large_unopt_stack_frames` counts each 128 KiB blob the
+    // `Blob::try_from` conversion builds in an unoptimised frame. Allowing it changes no code.
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     async fn get_blob_bundle_by_batch_number(
         &self,
         batch_number: u64,
