@@ -7,8 +7,9 @@
 cd "$SRC/ethrex/fuzz"
 
 # OSS-Fuzz builds with the nightly of its base image; the repository pins its own for
-# local and CI runs, which the image does not have.
-rm -f rust-toolchain.toml
+# local and CI runs, which the image does not have. Both pins go: with only fuzz/'s
+# removed, rustup would find the root one.
+rm -f rust-toolchain.toml ../rust-toolchain.toml
 
 # LEVM's tail-call interpreter does not compile under ASan's use-after-return check.
 export RUSTFLAGS="${RUSTFLAGS:-} -Cllvm-args=-asan-use-after-return=never"

@@ -925,8 +925,9 @@ pub fn parse_duration(input: String) -> Option<Duration> {
 /// (a cast would saturate, turning an out-of-range duration into a wrong finite one).
 fn round_to_u64(value: f64) -> Option<u64> {
     let rounded = value.round();
-    // 2^64, exactly representable; `u64::MAX as f64` rounds up to it.
-    (0.0..18_446_744_073_709_551_616.0)
+    // 2^64, exactly representable. It is also what `u64::MAX` and the values just below it
+    // parse to as an `f64`, so it is accepted, and the cast saturates it to `u64::MAX`.
+    (0.0..=18_446_744_073_709_551_616.0)
         .contains(&rounded)
         .then_some(rounded as u64)
 }

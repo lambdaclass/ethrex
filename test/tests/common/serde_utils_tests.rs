@@ -116,6 +116,11 @@ fn parse_duration_rejects_durations_that_do_not_fit() {
     assert_eq!(parse_duration(format!("{}us", "9".repeat(20))), None);
     assert_eq!(parse_duration(format!("{}µs", "9".repeat(20))), None);
     assert_eq!(parse_duration(format!("{}ns", "9".repeat(20))), None);
+    // `u64::MAX` parses to 2^64 as an `f64`; it still fits, as the largest duration.
+    assert_eq!(
+        parse_duration(format!("{}ns", u64::MAX)),
+        Some(Duration::from_nanos(u64::MAX))
+    );
     assert_eq!(
         parse_duration("1.5ms".to_string()),
         Some(Duration::from_micros(1500))

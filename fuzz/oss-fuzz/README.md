@@ -15,8 +15,9 @@ Checked against the repository as it is:
 - The targets build with `cargo fuzz build -O --debug-assertions` and no network beyond
   crates.io. At run time the RPC targets use in-memory stores and a peer handler with no
   peers; `admin_addPeer`, the one method that dials out, is not dispatched.
-- `build.sh` removes `fuzz/rust-toolchain.toml`, since OSS-Fuzz builds with its image's
-  nightly; a newer nightly than the pinned one can need small fixes.
+- `build.sh` removes `fuzz/rust-toolchain.toml` and the root `rust-toolchain.toml`, since
+  OSS-Fuzz builds with its image's nightly; a newer nightly than the pinned one can need
+  small fixes.
 - The `fuzzing` feature of `ethrex-p2p` (fixed keys) is enabled only by the fuzz crate.
 - Not yet checked: a build inside `base-builder-rust` itself (`python infra/helper.py
   build_fuzzers ethrex` in an oss-fuzz checkout), and introspector/coverage builds, which

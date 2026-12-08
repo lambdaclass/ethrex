@@ -4,8 +4,12 @@ before the target found it: the signature covers the sorted re-encoding, so the 
 accepts bytes the signer never produced. The scheduled job applies this and requires
 a short fuzz run to crash here; pull requests only check that it still applies.
 
+Either of the target's two encoding checks catches it, depending on the input: an
+unsorted extra entry changes the record across encode and decode, while unsorted
+dictionary keys decode to the same record and fail the canonical-encoding check once
+the record is re-signed. So only the file is expected, not one of the two messages.
+
 Expect: fuzz/src/discovery.rs
-Expect: a record changed across encode and decode
 
 --- a/crates/networking/p2p/types.rs
 +++ b/crates/networking/p2p/types.rs
