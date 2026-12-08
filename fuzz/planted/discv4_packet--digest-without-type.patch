@@ -5,7 +5,7 @@ the node would file each peer under a node id it does not own. The scheduled job
 applies this and requires a short fuzz run to crash here; pull requests only check
 that it still applies.
 
-Expect: fuzz/src/discovery.rs
+Expect: src/discovery.rs
 Expect: recovered the wrong sender from a correctly signed packet
 
 --- a/crates/networking/p2p/discv4/messages.rs

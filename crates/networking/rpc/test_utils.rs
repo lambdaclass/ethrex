@@ -854,9 +854,12 @@ pub async fn call_authrpc_body(
                 .expect("a fresh budget covers the body"),
         )
     });
-    let response = crate::rpc::handle_authrpc_request(State(context.clone()), body, permit)
-        .await
-        .unwrap_or_else(|status| status.into_response());
+    // The live server records when a request arrived; it only labels metrics.
+    let ingress_at = Some(std::time::Instant::now());
+    let response =
+        crate::rpc::handle_authrpc_request(State(context.clone()), body, permit, ingress_at)
+            .await
+            .unwrap_or_else(|status| status.into_response());
     axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .map(|bytes| bytes.to_vec())

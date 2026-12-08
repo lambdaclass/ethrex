@@ -275,11 +275,17 @@ pub fn enr(filter: &EthForkIdFilter, data: &[u8]) -> Option<EnrOutcome> {
     let encoded = record.encode_to_vec();
     let again = NodeRecord::decode(&encoded)
         .unwrap_or_else(|err| panic!("a record's own encoding does not decode: {err}"));
-    assert_eq!(again, record, "a record changed across encode and decode");
+    assert_eq!(
+        again, record,
+        "ENR encoding check failed: a record changed across encode and decode"
+    );
 
     let verified = record.verify_signature();
     if verified && encoded != bytes && !only_eth_entry_differs(&bytes, &encoded) {
-        panic!("accepted a validly signed record in a non-canonical encoding: {record:?}");
+        panic!(
+            "ENR encoding check failed: accepted a validly signed record in a non-canonical \
+             encoding: {record:?}"
+        );
     }
     if let Ok(node) = Node::from_enr(&record) {
         let _ = node.node_id();

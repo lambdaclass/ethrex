@@ -6,10 +6,10 @@
 
 cd "$SRC/ethrex/fuzz"
 
-# OSS-Fuzz builds with the nightly of its base image; the repository pins its own for
-# local and CI runs, which the image does not have. Both pins go: with only fuzz/'s
-# removed, rustup would find the root one.
-rm -f rust-toolchain.toml ../rust-toolchain.toml
+# The base image selects its own nightly through RUSTUP_TOOLCHAIN, which overrides the
+# repository's pin. That nightly is older than LEVM needs (it uses `rust_preserve_none_cc`),
+# so select the pinned one, which the Dockerfile installs.
+export RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"/\1/p' ../rust-toolchain.toml)"
 
 # LEVM's tail-call interpreter does not compile under ASan's use-after-return check.
 export RUSTFLAGS="${RUSTFLAGS:-} -Cllvm-args=-asan-use-after-return=never"

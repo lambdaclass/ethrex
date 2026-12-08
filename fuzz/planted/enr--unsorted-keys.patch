@@ -7,9 +7,12 @@ a short fuzz run to crash here; pull requests only check that it still applies.
 Either of the target's two encoding checks catches it, depending on the input: an
 unsorted extra entry changes the record across encode and decode, while unsorted
 dictionary keys decode to the same record and fail the canonical-encoding check once
-the record is re-signed. So only the file is expected, not one of the two messages.
+the record is re-signed. Both messages start with the expected prefix. The path is
+matched without `fuzz/`: the panic location of the fuzz crate's own code is relative
+to its workspace, and only a symbolized backtrace shows the full path.
 
-Expect: fuzz/src/discovery.rs
+Expect: src/discovery.rs
+Expect: ENR encoding check failed:
 
 --- a/crates/networking/p2p/types.rs
 +++ b/crates/networking/p2p/types.rs

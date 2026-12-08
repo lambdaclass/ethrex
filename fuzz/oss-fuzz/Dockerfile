@@ -4,5 +4,9 @@ FROM gcr.io/oss-fuzz-base/base-builder-rust
 # C code; the base image brings clang.
 RUN apt-get update && apt-get install -y pkg-config libssl-dev zip
 RUN git clone --depth 1 https://github.com/lambdaclass/ethrex ethrex
+# The base image's nightly (pinned with RUSTUP_TOOLCHAIN) is older than LEVM needs, so the
+# repository's pinned nightly is installed and build.sh selects it.
+RUN rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' ethrex/rust-toolchain.toml)" \
+      --profile minimal --component rust-src
 WORKDIR $SRC/ethrex
 COPY build.sh $SRC/

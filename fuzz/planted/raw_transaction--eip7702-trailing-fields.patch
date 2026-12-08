@@ -5,7 +5,7 @@ transaction's hash is no longer the hash of the bytes the client sent. The sched
 job applies this and requires a short fuzz run to crash here; pull requests only check
 that it still applies.
 
-Expect: fuzz/src/rpc.rs
+Expect: src/rpc.rs
 Expect: eth_sendRawTransaction accepted a non-canonical encoding
 
 --- a/crates/common/types/transaction.rs
