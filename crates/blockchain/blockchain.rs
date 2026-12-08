@@ -3152,8 +3152,9 @@ impl Blockchain {
     }
 
     pub(crate) fn try_arm_warm_slice(&self) -> Option<Arc<AtomicBool>> {
-        self.foreground
-            .try_arm_warm_slice(self.is_reorg_in_progress() || self.state_sync_needs_trie_nodes())
+        self.foreground.try_arm_warm_slice_with(|| {
+            self.is_reorg_in_progress() || self.state_sync_needs_trie_nodes()
+        })
     }
 
     pub(crate) fn foreground_coordinator(&self) -> Arc<warm_start::ForegroundCoordinator> {
@@ -3172,7 +3173,9 @@ impl Blockchain {
     /// tip to the verified canonical head (pure in-memory) and spawns a parked OS worker thread
     /// that loads the checkpoint only after [`Self::notify_rpc_ready`] is called.
     pub fn configure_warm_start(self: &Arc<Self>, datadir: std::path::PathBuf) {
-        if !self.flat_state.is_enabled() || self.warm_start.get().is_some() {
+        if (!self.flat_state.is_enabled() && !self.storage.has_read_cache())
+            || self.warm_start.get().is_some()
+        {
             return;
         }
         let chain_config = self.storage.get_chain_config();
@@ -3242,10 +3245,13 @@ impl Blockchain {
     }
 
     /// Waits up to `timeout` for any in-flight warm-start database read to finish and release
-    /// its [`Store`] reference before calling `store.shutdown()`.
-    pub async fn drain_warm_start_db_reads(&self, timeout: std::time::Duration) {
+    /// its [`Store`] reference before calling `store.shutdown()`. Returns `true` iff all
+    /// warm-start DB reads have drained (or no warm-start worker was spawned).
+    pub async fn drain_warm_start_db_reads(&self, timeout: std::time::Duration) -> bool {
         if let Some(handle) = self.warm_start.get() {
-            handle.wait_for_db_reads_idle(timeout).await;
+            handle.wait_for_db_reads_idle(timeout).await
+        } else {
+            true
         }
     }
 
@@ -3394,9 +3400,10 @@ impl Blockchain {
     /// at a time.
     pub fn enter_reorg(&self) -> Option<ReorgGuard<'_>> {
         self.reorg_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire)
             .is_ok()
             .then(|| {
+                self.foreground.cancel_active_slice();
                 // Also pause STATE_HISTORY pruning for the whole pass:
                 // `Overlay::from_journal` reads entries with no snapshot
                 // isolation, and syncer-driven forkchoice updates bypass this
@@ -8496,7 +8503,10 @@ impl Blockchain {
 
     /// Records whether this node's state sync still depends on `GetTrieNodes`.
     pub fn set_state_sync_needs_trie_nodes(&self, needs: bool) {
-        self.snap_syncing.store(needs, Ordering::Relaxed);
+        self.snap_syncing.store(needs, Ordering::SeqCst);
+        if needs {
+            self.foreground.cancel_active_slice();
+        }
     }
 
     /// Returns whether this node's state sync still depends on `GetTrieNodes`.

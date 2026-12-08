@@ -6,8 +6,8 @@ use crate::api::tables::{
     TRANSACTION_LOCATIONS,
 };
 use crate::api::{
-    PinnedSliceResult, PrefixResult, StorageBackend, StorageLockedView, StorageReadView,
-    StorageWriteBatch, tables::TABLES,
+    PinnedSliceResult, PrefixResult, SpeculativeBatchResult, SstFilterProbe, StorageBackend,
+    StorageLockedView, StorageReadView, StorageWriteBatch, tables::TABLES,
 };
 use crate::error::StoreError;
 use rocksdb::DBWithThreadMode;
@@ -152,6 +152,7 @@ fn tx_locations_merge_op(
 /// How urgently a RocksDB batched read is needed. Speculative reads, which only warm the
 /// block cache, may hold at most half of the batched-read queue's capacity and threads, so a
 /// read something is waiting on always finds room.
+#[cfg_attr(not(feature = "rocksdb-io-uring"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadLane {
     /// A read whose caller needs the values.
@@ -336,6 +337,92 @@ fn run_batched_read<R>(
     batched()
 }
 
+/// Outcome of routing a cancellable speculative batched read.
+#[cfg_attr(not(feature = "rocksdb-io-uring"), allow(dead_code))]
+enum SpeculativeReadOutcome<R> {
+    Completed(R),
+    Cancelled,
+    Deferred,
+}
+
+#[cfg(feature = "rocksdb-io-uring")]
+fn run_speculative_batched_read<R: Send>(
+    keys: usize,
+    should_stop: &(dyn Fn() -> bool + Sync),
+    batched: impl FnOnce() -> R + Send + Copy,
+    point_reads: impl FnOnce() -> Option<R>,
+) -> SpeculativeReadOutcome<R> {
+    if should_stop() {
+        return SpeculativeReadOutcome::Cancelled;
+    }
+    match batched_read_route(keys) {
+        BatchedReadRoute::Inline => {
+            #[cfg(test)]
+            batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(
+                ReadLane::Speculative,
+            ));
+            if should_stop() {
+                SpeculativeReadOutcome::Cancelled
+            } else {
+                SpeculativeReadOutcome::Completed(batched())
+            }
+        }
+        BatchedReadRoute::PointReads => {
+            #[cfg(test)]
+            batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(
+                ReadLane::Speculative,
+            ));
+            match point_reads() {
+                Some(v) => SpeculativeReadOutcome::Completed(v),
+                None => SpeculativeReadOutcome::Cancelled,
+            }
+        }
+        BatchedReadRoute::Pool => {
+            match batched_reads::POOL.try_run_speculative(keys, should_stop, batched) {
+                batched_reads::PoolRunOutcome::Completed(v) => SpeculativeReadOutcome::Completed(v),
+                batched_reads::PoolRunOutcome::Cancelled => SpeculativeReadOutcome::Cancelled,
+                batched_reads::PoolRunOutcome::Deferred => SpeculativeReadOutcome::Deferred,
+                batched_reads::PoolRunOutcome::Unavailable => {
+                    #[cfg(test)]
+                    batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(
+                        ReadLane::Speculative,
+                    ));
+                    match point_reads() {
+                        Some(v) => SpeculativeReadOutcome::Completed(v),
+                        None => SpeculativeReadOutcome::Cancelled,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "rocksdb-io-uring"))]
+fn run_speculative_batched_read<R>(
+    _keys: usize,
+    should_stop: &(dyn Fn() -> bool + Sync),
+    batched: impl FnOnce() -> R,
+    point_reads: impl FnOnce() -> Option<R>,
+) -> SpeculativeReadOutcome<R> {
+    if should_stop() {
+        return SpeculativeReadOutcome::Cancelled;
+    }
+    #[cfg(test)]
+    if batched_reads::point_reads_forced() {
+        batched_reads::record_read_route(batched_reads::ObservedRoute::PointReads(
+            ReadLane::Speculative,
+        ));
+        return match point_reads() {
+            Some(v) => SpeculativeReadOutcome::Completed(v),
+            None => SpeculativeReadOutcome::Cancelled,
+        };
+    }
+    #[cfg(test)]
+    batched_reads::record_read_route(batched_reads::ObservedRoute::Inline(ReadLane::Speculative));
+    let _ = point_reads;
+    SpeculativeReadOutcome::Completed(batched())
+}
+
 /// Lets the calling thread run RocksDB batched reads itself instead of handing them to the
 /// batched-read threads. Only a thread that lives as long as the process may ask, since each
 /// one may keep an `io_uring` ring. At most `REGISTERED_THREADS` threads get the permission;
@@ -412,10 +499,13 @@ pub(crate) mod batched_reads {
     type Job = Box<dyn FnOnce() + Send + 'static>;
 
     struct Queued {
+        id: u64,
         job: Job,
         keys: usize,
         lane: ReadLane,
     }
+
+    static NEXT_JOB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
     /// A running read's share of its pool's limits, given back when dropped, also when the read
     /// panics.
@@ -529,6 +619,20 @@ pub(crate) mod batched_reads {
         registered
     }
 
+    /// Outcome of [`ReadPool::try_run_speculative`] / [`ReadPool::run_with_admission`].
+    pub(crate) enum PoolRunOutcome<R> {
+        Completed(R),
+        Cancelled,
+        Deferred,
+        Unavailable,
+    }
+
+    enum StartOutcome {
+        Running,
+        Contended,
+        Unavailable,
+    }
+
     impl ReadPool {
         pub(crate) const fn new_host_sized(
             name: &'static str,
@@ -588,8 +692,48 @@ pub(crate) mod batched_reads {
             lane: ReadLane,
             read: impl FnOnce() -> R + Send + Copy,
         ) -> Option<R> {
-            if !self.start() {
-                return None;
+            match self.run_with_admission(keys, lane, false, None, read) {
+                PoolRunOutcome::Completed(value) => Some(value),
+                PoolRunOutcome::Cancelled
+                | PoolRunOutcome::Deferred
+                | PoolRunOutcome::Unavailable => None,
+            }
+        }
+
+        /// Non-blocking, cancellable speculative submission onto the pool's speculative lane.
+        ///
+        /// Never waits behind foreground work when speculative admission is full (`Deferred`),
+        /// checks `should_stop` before admission and again when a worker dequeues the job
+        /// (`Cancelled`), and STILL waits for completion once admitted so the borrowed-job
+        /// lifetime contract remains 100% sound.
+        pub(crate) fn try_run_speculative<R: Send>(
+            &'static self,
+            keys: usize,
+            should_stop: &(dyn Fn() -> bool + Sync),
+            read: impl FnOnce() -> R + Send + Copy,
+        ) -> PoolRunOutcome<R> {
+            self.run_with_admission(keys, ReadLane::Speculative, true, Some(should_stop), read)
+        }
+
+        fn run_with_admission<R: Send>(
+            &'static self,
+            keys: usize,
+            lane: ReadLane,
+            nonblocking: bool,
+            should_stop: Option<&(dyn Fn() -> bool + Sync)>,
+            read: impl FnOnce() -> R + Send + Copy,
+        ) -> PoolRunOutcome<R> {
+            if should_stop.is_some_and(|stop| stop()) {
+                return PoolRunOutcome::Cancelled;
+            }
+            if nonblocking {
+                match self.start_nonblocking() {
+                    StartOutcome::Running => {}
+                    StartOutcome::Contended => return PoolRunOutcome::Deferred,
+                    StartOutcome::Unavailable => return PoolRunOutcome::Unavailable,
+                }
+            } else if !self.start() {
+                return PoolRunOutcome::Unavailable;
             }
             // Under partial startup of a multi-worker pool where only a single thread started,
             // fall back to caller point reads for speculative work so the sole worker stays
@@ -598,7 +742,10 @@ pub(crate) mod batched_reads {
                 && self.configured_threads() > 1
                 && self.started.load(Ordering::Acquire) <= 1
             {
-                return None;
+                return PoolRunOutcome::Unavailable;
+            }
+            if should_stop.is_some_and(|stop| stop()) {
+                return PoolRunOutcome::Cancelled;
             }
             let (done, result) = sync_channel(1);
             let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
@@ -607,24 +754,178 @@ pub(crate) mod batched_reads {
                     keys,
                     lane,
                 };
-                let outcome = catch_unwind(AssertUnwindSafe(read));
+                let outcome = if should_stop.is_some_and(|stop| stop()) {
+                    Ok(None)
+                } else {
+                    catch_unwind(AssertUnwindSafe(read)).map(Some)
+                };
                 // Give back the read's share of the pool's limits before the caller sees the
                 // outcome, so that once `run` returns, the read no longer counts against them.
                 drop(held);
                 let _ = done.send(outcome);
             });
-            // SAFETY: `job` may borrow from the caller's frame. This function returns only
-            // after `result.recv()` does, which happens once `job` has run `read` to completion
-            // and sent its outcome, or once `job` was dropped without running. In the second
-            // case nothing borrowed is touched either, because `read` is `Copy` and so owns
-            // nothing that runs code on drop. Either way `job` never uses a borrow after this
-            // function returns.
+            // SAFETY: `job` may borrow from the caller's frame. This function returns or unwinds
+            // ONLY after `result.recv()` completes (when a worker ran the job) or after `queued`
+            // is dropped locally without ever being dequeued by a worker (when nonblocking
+            // admission returns `Deferred`, when a cancelled job is reclaimed from
+            // `state.speculative`, or when `AdmittedJobGuard::drop` reclaims/joins on unwind).
+            // In every path (normal or unwinding), `job` never uses a borrow after this frame ends.
             let job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + '_>, Job>(job) };
-            self.submit(Queued { job, keys, lane });
+            let job_id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+            let queued = Queued {
+                id: job_id,
+                job,
+                keys,
+                lane,
+            };
+            if nonblocking {
+                // Non-blocking try_lock guarantees speculative admission NEVER blocks foreground
+                // submitters or workers on the shared pool queue mutex; `should_stop` is never
+                // evaluated while holding `self.state`.
+                let mut state = match self.state.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        drop(queued);
+                        return PoolRunOutcome::Deferred;
+                    }
+                };
+                if !self.admits(&state, queued.keys, queued.lane) {
+                    drop(state);
+                    drop(queued);
+                    return PoolRunOutcome::Deferred;
+                }
+                state.reads += 1;
+                state.keys = state.keys.saturating_add(queued.keys);
+                #[cfg(test)]
+                record_read_route(ObservedRoute::Pooled(queued.lane));
+                match queued.lane {
+                    ReadLane::Foreground => state.foreground.push_back(queued),
+                    ReadLane::Speculative => state.speculative.push_back(queued),
+                }
+                drop(state);
+                self.work.notify_one();
+
+                // Unwind-safe guard: if `should_stop()` panics while waiting, `Drop` reclaims the
+                // still-queued job or blocks on `result.recv()` so a worker can never observe
+                // dangling references from this unwinding stack frame.
+                struct AdmittedJobGuard<'a, R> {
+                    pool: &'static ReadPool,
+                    job_id: u64,
+                    keys: usize,
+                    result: &'a std::sync::mpsc::Receiver<std::thread::Result<Option<R>>>,
+                    active: bool,
+                }
+                impl<R> Drop for AdmittedJobGuard<'_, R> {
+                    fn drop(&mut self) {
+                        if !self.active {
+                            return;
+                        }
+                        let mut state = lock(&self.pool.state);
+                        if let Some(pos) =
+                            state.speculative.iter().position(|q| q.id == self.job_id)
+                        {
+                            let removed = state.speculative.remove(pos);
+                            state.reads -= 1;
+                            state.keys = state.keys.saturating_sub(self.keys);
+                            drop(state);
+                            self.pool.room.notify_all();
+                            drop(removed);
+                        } else {
+                            drop(state);
+                            let _ = self.result.recv();
+                        }
+                    }
+                }
+                let mut guard = AdmittedJobGuard {
+                    pool: self,
+                    job_id,
+                    keys,
+                    result: &result,
+                    active: true,
+                };
+
+                // Poll with a short 5ms timeout so that if foreground bursts starve the
+                // speculative queue while `should_stop` fires, we reclaim our still-queued job
+                // directly from `state.speculative` and release our snapshot immediately without
+                // waiting for foreground queues to drain.
+                loop {
+                    match result.recv_timeout(Duration::from_millis(5)) {
+                        Ok(Ok(Some(value))) => {
+                            guard.active = false;
+                            return PoolRunOutcome::Completed(value);
+                        }
+                        Ok(Ok(None)) => {
+                            guard.active = false;
+                            return PoolRunOutcome::Cancelled;
+                        }
+                        Ok(Err(panic)) => {
+                            guard.active = false;
+                            resume_unwind(panic);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            guard.active = false;
+                            return PoolRunOutcome::Unavailable;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if should_stop.is_some_and(|stop| stop()) {
+                                let reclaimed = match self.state.try_lock() {
+                                    Ok(mut state) => {
+                                        if let Some(pos) =
+                                            state.speculative.iter().position(|q| q.id == job_id)
+                                        {
+                                            let removed = state.speculative.remove(pos);
+                                            state.reads -= 1;
+                                            state.keys = state.keys.saturating_sub(keys);
+                                            drop(state);
+                                            self.room.notify_all();
+                                            Some(removed)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                                        let mut state = e.into_inner();
+                                        if let Some(pos) =
+                                            state.speculative.iter().position(|q| q.id == job_id)
+                                        {
+                                            let removed = state.speculative.remove(pos);
+                                            state.reads -= 1;
+                                            state.keys = state.keys.saturating_sub(keys);
+                                            drop(state);
+                                            self.room.notify_all();
+                                            Some(removed)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                                };
+                                if let Some(removed) = reclaimed {
+                                    guard.active = false;
+                                    drop(removed);
+                                    return PoolRunOutcome::Cancelled;
+                                }
+                                let outcome = result.recv();
+                                guard.active = false;
+                                return match outcome {
+                                    Ok(Ok(Some(value))) => PoolRunOutcome::Completed(value),
+                                    Ok(Ok(None)) => PoolRunOutcome::Cancelled,
+                                    Ok(Err(panic)) => resume_unwind(panic),
+                                    Err(_) => PoolRunOutcome::Unavailable,
+                                };
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.submit(queued);
+            }
             match result.recv() {
-                Ok(Ok(value)) => Some(value),
+                Ok(Ok(Some(value))) => PoolRunOutcome::Completed(value),
+                Ok(Ok(None)) => PoolRunOutcome::Cancelled,
                 Ok(Err(panic)) => resume_unwind(panic),
-                Err(_) => None,
+                Err(_) => PoolRunOutcome::Unavailable,
             }
         }
 
@@ -632,6 +933,43 @@ pub(crate) mod batched_reads {
         /// after a start that got none, the next attempt waits `START_RETRY`.
         fn start(&'static self) -> bool {
             self.start_up_to(self.configured_threads())
+        }
+
+        /// Non-blocking pool-start check for speculative callers: never blocks on `last_start`
+        /// if a foreground caller is starting the pool concurrently.
+        fn start_nonblocking(&'static self) -> StartOutcome {
+            if self.started.load(Ordering::Acquire) > 0 {
+                return StartOutcome::Running;
+            }
+            let mut last_start = match self.last_start.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return StartOutcome::Contended,
+            };
+            if self.started.load(Ordering::Acquire) > 0 {
+                return StartOutcome::Running;
+            }
+            if last_start.is_some_and(|at| at.elapsed() < START_RETRY) {
+                return StartOutcome::Unavailable;
+            }
+            *last_start = Some(Instant::now());
+            let target = self.configured_threads();
+            let mut spawned_count = 0usize;
+            for i in 0..target {
+                let spawned = std::thread::Builder::new()
+                    .name(format!("{}-{i}", self.name))
+                    .spawn(move || self.serve());
+                if spawned.is_err() {
+                    break;
+                }
+                spawned_count += 1;
+            }
+            self.started.store(spawned_count, Ordering::Release);
+            if spawned_count > 0 {
+                StartOutcome::Running
+            } else {
+                StartOutcome::Unavailable
+            }
         }
 
         /// Starts up to `limit.min(configured_threads)` pool threads on first use. Publishes
@@ -1549,12 +1887,14 @@ fn point_read_keys_pinned_with<'k>(
 }
 
 /// Like [`point_read_keys_pinned_with`], polling `should_stop` before each point read and
-/// returning `false` if stopped early.
+/// returning `false` if stopped early. Preserves `fill_cache` on fresh point-read snapshots.
+#[allow(clippy::too_many_arguments)]
 fn point_read_keys_pinned_until<'k>(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     keys: impl ExactSizeIterator<Item = &'k [u8]>,
     read_opts: &ReadOptions,
+    fill_cache: bool,
     snapshot_for_point_reads: bool,
     should_stop: &(dyn Fn() -> bool + Sync),
     mut on_result: impl FnMut(usize, Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error>),
@@ -1563,6 +1903,7 @@ fn point_read_keys_pinned_until<'k>(
         let snapshot = db.snapshot();
         let mut snapshot_opts = ReadOptions::default();
         snapshot_opts.set_snapshot(&snapshot);
+        snapshot_opts.fill_cache(fill_cache);
         for (idx, key) in keys.enumerate() {
             if should_stop() {
                 return false;
@@ -1593,6 +1934,7 @@ fn point_read_keys_pinned_until<'k>(
 /// Always uses pinned reads on the speculative lane (or a single pinned point read for
 /// `KeyOrder::SingleDistinct`), avoiding `Vec<u8>` value copies and duplicate clones, and polls
 /// `should_stop` before starting and between point reads in fallback mode.
+#[allow(clippy::too_many_arguments)]
 fn warm_multi_get_impl(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
@@ -1650,6 +1992,7 @@ fn warm_multi_get_impl(
                     cf,
                     keys.iter().copied(),
                     point_read_opts,
+                    true,
                     snapshot_for_point_reads,
                     should_stop,
                     |_, res| {
@@ -1704,6 +2047,7 @@ fn warm_multi_get_impl(
                     cf,
                     sorted.unique_keys_iter(),
                     point_read_opts,
+                    true,
                     snapshot_for_point_reads,
                     should_stop,
                     |u_idx, res| {
@@ -1720,6 +2064,299 @@ fn warm_multi_get_impl(
                 (hits, attempted, all_ok && finished)
             },
         ),
+    }
+}
+
+/// Non-blocking, live-only (no RocksDB snapshot) SST filter probe batch on `ReadLane::Speculative`.
+/// Defers immediately without blocking foreground work if the speculative pool is busy.
+fn warm_sst_probe_batch_impl(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    keys: &[&[u8]],
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> (usize, usize, bool) {
+    if should_stop() {
+        return (0, 0, false);
+    }
+    if keys.is_empty() {
+        return (0, 0, true);
+    }
+    match classify_key_order(keys) {
+        KeyOrder::SingleDistinct => match db.get_pinned_cf_opt(cf, keys[0], &DEFAULT_READ_OPTS) {
+            Ok(Some(_)) => (keys.len(), keys.len(), true),
+            Ok(None) => (0, keys.len(), true),
+            Err(_) => (0, keys.len(), false),
+        },
+        KeyOrder::SortedUnique => match run_speculative_batched_read(
+            keys.len(),
+            should_stop,
+            || {
+                if should_stop() {
+                    return (0, 0, false);
+                }
+                let mut hits = 0usize;
+                let mut all_ok = true;
+                for res in
+                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, &WARM_READ_OPTS)
+                {
+                    match res {
+                        Ok(Some(_)) => hits += 1,
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
+                    }
+                }
+                (hits, keys.len(), all_ok)
+            },
+            || {
+                let mut hits = 0usize;
+                let mut attempted = 0usize;
+                let mut all_ok = true;
+                let finished = point_read_keys_pinned_until(
+                    db,
+                    cf,
+                    keys.iter().copied(),
+                    &DEFAULT_READ_OPTS,
+                    true,
+                    false,
+                    should_stop,
+                    |_, res| {
+                        attempted += 1;
+                        match res {
+                            Ok(Some(_)) => hits += 1,
+                            Ok(None) => {}
+                            Err(_) => all_ok = false,
+                        }
+                    },
+                );
+                Some((hits, attempted, all_ok && finished))
+            },
+        ) {
+            SpeculativeReadOutcome::Completed(res) => res,
+            SpeculativeReadOutcome::Cancelled | SpeculativeReadOutcome::Deferred => (0, 0, false),
+        },
+        KeyOrder::NeedsSortOrDedup => match run_speculative_batched_read(
+            keys.len(),
+            should_stop,
+            || {
+                if should_stop() {
+                    return (0, 0, false);
+                }
+                let sorted = SortedBatchKeys::from_keys(keys);
+                let mut hits = 0usize;
+                let mut all_ok = true;
+                for (u_idx, res) in db
+                    .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, &WARM_READ_OPTS)
+                    .into_iter()
+                    .enumerate()
+                {
+                    match res {
+                        Ok(Some(_)) => hits += sorted.multiplicity(u_idx),
+                        Ok(None) => {}
+                        Err(_) => all_ok = false,
+                    }
+                }
+                (hits, keys.len(), all_ok)
+            },
+            || {
+                let sorted = SortedBatchKeys::from_keys(keys);
+                let mut hits = 0usize;
+                let mut attempted = 0usize;
+                let mut all_ok = true;
+                let finished = point_read_keys_pinned_until(
+                    db,
+                    cf,
+                    sorted.unique_keys_iter(),
+                    &DEFAULT_READ_OPTS,
+                    true,
+                    false,
+                    should_stop,
+                    |u_idx, res| {
+                        let mult = sorted.multiplicity(u_idx);
+                        attempted += mult;
+                        match res {
+                            Ok(Some(_)) => hits += mult,
+                            Ok(None) => {}
+                            Err(_) => all_ok = false,
+                        }
+                    },
+                );
+                Some((hits, attempted, all_ok && finished))
+            },
+        ) {
+            SpeculativeReadOutcome::Completed(res) => res,
+            SpeculativeReadOutcome::Cancelled | SpeculativeReadOutcome::Deferred => (0, 0, false),
+        },
+    }
+}
+
+/// Copies a pinned slice into `Vec<u8>`, rejecting values larger than `max_value_bytes` BEFORE
+/// allocating heap memory.
+#[inline]
+fn copy_pinned_bounded(
+    table: &'static str,
+    res: Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error>,
+    max_value_bytes: Option<usize>,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    match res {
+        Ok(Some(slice)) => {
+            if max_value_bytes.is_some_and(|max| slice.len() > max) {
+                Err(StoreError::Custom(format!(
+                    "speculative multi_get {table}: value exceeds max size ({} bytes)",
+                    slice.len()
+                )))
+            } else {
+                Ok(Some(slice.to_vec()))
+            }
+        }
+        Ok(None) => Ok(None),
+        Err(e) => Err(StoreError::Custom(format!(
+            "speculative multi_get {table}: {e}"
+        ))),
+    }
+}
+
+/// Shared implementation for [`StorageReadView::speculative_multi_get_until`] on both live and
+/// snapshot RocksDB read views. Routes strictly on `ReadLane::Speculative` with non-blocking
+/// admission, preserving `fill_cache` across native batched and point-read fallback paths.
+#[allow(clippy::too_many_arguments)]
+fn speculative_multi_get_impl(
+    db: &RocksDBHandle,
+    cf: &Arc<BoundColumnFamily<'_>>,
+    table: &'static str,
+    keys: &[&[u8]],
+    read_opts: &ReadOptions,
+    fill_cache: bool,
+    max_value_bytes: Option<usize>,
+    snapshot_for_point_reads: bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> SpeculativeBatchResult {
+    if should_stop() {
+        return SpeculativeBatchResult::Cancelled;
+    }
+    if keys.is_empty() {
+        return SpeculativeBatchResult::Completed(Vec::new());
+    }
+    match classify_key_order(keys) {
+        KeyOrder::SingleDistinct => {
+            let single = copy_pinned_bounded(
+                table,
+                db.get_pinned_cf_opt(cf, keys[0], read_opts),
+                max_value_bytes,
+            );
+            if should_stop() {
+                return SpeculativeBatchResult::Cancelled;
+            }
+            let out = match single {
+                Ok(val) => {
+                    let mut v = Vec::with_capacity(keys.len());
+                    for _ in 1..keys.len() {
+                        v.push(Ok(val.clone()));
+                    }
+                    v.push(Ok(val));
+                    v
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let mut v = Vec::with_capacity(keys.len());
+                    for _ in 1..keys.len() {
+                        v.push(Err(StoreError::Custom(msg.clone())));
+                    }
+                    v.push(Err(err));
+                    v
+                }
+            };
+            SpeculativeBatchResult::Completed(out)
+        }
+        KeyOrder::SortedUnique => match run_speculative_batched_read(
+            keys.len(),
+            should_stop,
+            || {
+                if should_stop() {
+                    return None;
+                }
+                let out: Vec<Result<Option<Vec<u8>>, StoreError>> = db
+                    .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+                    .into_iter()
+                    .map(|res| copy_pinned_bounded(table, res, max_value_bytes))
+                    .collect();
+                Some(out)
+            },
+            || {
+                let mut out = Vec::with_capacity(keys.len());
+                let finished = point_read_keys_pinned_until(
+                    db,
+                    cf,
+                    keys.iter().copied(),
+                    read_opts,
+                    fill_cache,
+                    snapshot_for_point_reads,
+                    should_stop,
+                    |_, res| out.push(copy_pinned_bounded(table, res, max_value_bytes)),
+                );
+                finished.then_some(Some(out))
+            },
+        ) {
+            SpeculativeReadOutcome::Completed(Some(out)) => {
+                if should_stop() {
+                    SpeculativeBatchResult::Cancelled
+                } else {
+                    SpeculativeBatchResult::Completed(out)
+                }
+            }
+            SpeculativeReadOutcome::Completed(None) | SpeculativeReadOutcome::Cancelled => {
+                SpeculativeBatchResult::Cancelled
+            }
+            SpeculativeReadOutcome::Deferred => SpeculativeBatchResult::Deferred,
+        },
+        KeyOrder::NeedsSortOrDedup => match run_speculative_batched_read(
+            keys.len(),
+            should_stop,
+            || {
+                if should_stop() {
+                    return None;
+                }
+                let sorted = SortedBatchKeys::from_keys(keys);
+                let out = sorted.scatter_owned_iter(
+                    db.batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                        .into_iter()
+                        .map(|res| copy_pinned_bounded(table, res, max_value_bytes)),
+                );
+                Some(out)
+            },
+            || {
+                let sorted = SortedBatchKeys::from_keys(keys);
+                let mut out = sorted.new_owned_output();
+                let finished = point_read_keys_pinned_until(
+                    db,
+                    cf,
+                    sorted.unique_keys_iter(),
+                    read_opts,
+                    fill_cache,
+                    snapshot_for_point_reads,
+                    should_stop,
+                    |u_idx, res| {
+                        sorted.scatter_one(
+                            &mut out,
+                            u_idx,
+                            copy_pinned_bounded(table, res, max_value_bytes),
+                        );
+                    },
+                );
+                finished.then_some(Some(out))
+            },
+        ) {
+            SpeculativeReadOutcome::Completed(Some(out)) => {
+                if should_stop() {
+                    SpeculativeBatchResult::Cancelled
+                } else {
+                    SpeculativeBatchResult::Completed(out)
+                }
+            }
+            SpeculativeReadOutcome::Completed(None) | SpeculativeReadOutcome::Cancelled => {
+                SpeculativeBatchResult::Cancelled
+            }
+            SpeculativeReadOutcome::Deferred => SpeculativeBatchResult::Deferred,
+        },
     }
 }
 
@@ -1947,6 +2584,10 @@ pub struct RocksDBBackend {
     /// Retained DB `Options` when RocksDB statistics are enabled, so block-cache
     /// hit/miss tickers can be read for observability. `None` when disabled.
     db_opts: Option<std::sync::Mutex<Options>>,
+    /// Retained shared HyperClock block cache handle and its configured byte capacity so
+    /// warm-start headroom checks read `Cache::get_usage()` directly without acquiring
+    /// RocksDB's global DB mutex. `None` on read-only opens.
+    block_cache: Option<(Cache, usize)>,
     /// Range deletes committed per table since that table was last flushed by
     /// [`MAX_RANGE_DELETES_BEFORE_FLUSH`].
     range_deletes: Arc<RangeDeleteCounts>,
@@ -2015,6 +2656,22 @@ fn parse_ribbon_filter(raw: Option<&str>) -> bool {
 
 impl RocksDBBackend {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
+        Self::open_inner(path, block_cache_size, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_stats_for_test(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+    ) -> Result<Self, StoreError> {
+        Self::open_inner(path, block_cache_size, true)
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        block_cache_size: usize,
+        force_statistics: bool,
+    ) -> Result<Self, StoreError> {
         // Rocksdb optimizations options
         let mut opts = Options::default();
         opts.create_if_missing(true);
@@ -2121,11 +2778,12 @@ impl RocksDBBackend {
         // enabling. Accepts a number (`1`/`0`) or a bool (`true`/`false`), since both
         // are what an operator reaches for; anything else warns instead of silently
         // choosing a behaviour.
-        let stats_enabled = match std::env::var("ETHREX_ROCKSDB_STATISTICS") {
-            Err(_) => false,
-            Ok(raw) => {
-                let value = raw.trim();
-                match value.parse::<u64>().map(|n| n != 0) {
+        let stats_enabled = force_statistics
+            || match std::env::var("ETHREX_ROCKSDB_STATISTICS") {
+                Err(_) => false,
+                Ok(raw) => {
+                    let value = raw.trim();
+                    match value.parse::<u64>().map(|n| n != 0) {
                     Ok(enabled) => enabled,
                     Err(_) => value.parse::<bool>().unwrap_or_else(|_| {
                         warn!(
@@ -2135,8 +2793,8 @@ impl RocksDBBackend {
                         false
                     }),
                 }
-            }
-        };
+                }
+            };
         if stats_enabled {
             opts.enable_statistics();
         }
@@ -2428,6 +3086,7 @@ impl RocksDBBackend {
             db,
             read_view,
             db_opts: stats_enabled.then(|| std::sync::Mutex::new(opts)),
+            block_cache: Some((block_cache, block_cache_size)),
             range_deletes: Arc::new(range_deletes),
         })
     }
@@ -2470,6 +3129,7 @@ impl RocksDBBackend {
             db,
             read_view,
             db_opts: None,
+            block_cache: None,
             range_deletes: Arc::new(Default::default()),
         })
     }
@@ -2494,6 +3154,116 @@ impl RocksDBBackend {
                         warn!("Failed to drop obsolete column family '{}': {}", cf_name, e));
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compact_table_for_test(&self, table: &'static str) {
+        if let Some(cf) = self.db.cf_handle_fast(table) {
+            self.db
+                .raw_db()
+                .compact_range_cf(cf.as_cf(), None::<&[u8]>, None::<&[u8]>);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_cache_filter_and_data_adds_for_test(&self) -> Option<(u64, u64)> {
+        let stats = self.db_opts.as_ref()?.lock().ok()?.get_statistics()?;
+        Some((
+            parse_stats_ticker(&stats, "rocksdb.block.cache.filter.add"),
+            parse_stats_ticker(&stats, "rocksdb.block.cache.data.add"),
+        ))
+    }
+}
+
+/// Generates deterministic, uniformly spaced synthetic non-existent probe keys spanning the
+/// uniform Keccak-256 keyspace of `table` without acquiring RocksDB's DB mutex (`live_files()`).
+///
+/// - For nibble-keyed state/trie CFs (`ACCOUNT_TRIE_NODES`, `STORAGE_TRIE_NODES`,
+///   `ACCOUNT_FLATKEYVALUE`, `STORAGE_FLATKEYVALUE`), real keys contain only bytes `0..=17`, so
+///   synthetic probes ending in `[0xFF, 0xFF]` can NEVER match a live key in a memtable or upper
+///   level, forcing RocksDB to descend through every overlapping L1..L6 SST and load its filter
+///   block into `HyperClockCache` with zero cold data-block decompression.
+/// - For `HEADERS` (32-byte block hashes), synthetic 33-byte keys `[b0, 0xFF, ...]` have an
+///   impossible length and likewise descend to the covering SST filter without reading data blocks.
+///
+/// Returns stratified rounds (coarse 16 -> medium 64 -> fine 256 -> full 1,024 for storage CFs)
+/// where each round's keys are strictly sorted in ascending byte order so batching requires zero
+/// re-sorting.
+fn build_uniform_synthetic_sst_probes(table: &'static str) -> Vec<Vec<Vec<u8>>> {
+    match table {
+        STORAGE_TRIE_NODES | STORAGE_FLATKEYVALUE => {
+            // Round 0 (16 keys): `[n0, 0x08, 0x00, 0xFF, 0xFF]` spanning every first nibble.
+            let r0: Vec<Vec<u8>> = (0u8..16).map(|n0| vec![n0, 8, 0, 0xFF, 0xFF]).collect();
+            // Round 1 (48 keys): remaining quartile second nibbles `n1 in {0, 4, 12}`.
+            let mut r1 = Vec::with_capacity(48);
+            for n0 in 0u8..16 {
+                for n1 in [0u8, 4, 12] {
+                    r1.push(vec![n0, n1, 0, 0xFF, 0xFF]);
+                }
+            }
+            // Round 2 (192 keys): remaining `n1 in 0..16` not in `{0, 4, 8, 12}`.
+            let mut r2 = Vec::with_capacity(192);
+            for n0 in 0u8..16 {
+                for n1 in 0u8..16 {
+                    if !matches!(n1, 0 | 4 | 8 | 12) {
+                        r2.push(vec![n0, n1, 0, 0xFF, 0xFF]);
+                    }
+                }
+            }
+            // Round 3 (768 keys): finer third-nibble subdivision `n2 in {4, 8, 12}` across all
+            // 256 `(n0, n1)` buckets (total 1,024 probes covering ~600-1,000 L6 storage SSTs).
+            let mut r3 = Vec::with_capacity(768);
+            for n0 in 0u8..16 {
+                for n1 in 0u8..16 {
+                    for n2 in [4u8, 8, 12] {
+                        r3.push(vec![n0, n1, n2, 0xFF, 0xFF]);
+                    }
+                }
+            }
+            vec![r0, r1, r2, r3]
+        }
+        ACCOUNT_TRIE_NODES | ACCOUNT_FLATKEYVALUE => {
+            // Round 0 (16 keys): `[n0, 0x08, 0xFF, 0xFF]`.
+            let r0: Vec<Vec<u8>> = (0u8..16).map(|n0| vec![n0, 8, 0xFF, 0xFF]).collect();
+            // Round 1 (48 keys): `n1 in {0, 4, 12}`.
+            let mut r1 = Vec::with_capacity(48);
+            for n0 in 0u8..16 {
+                for n1 in [0u8, 4, 12] {
+                    r1.push(vec![n0, n1, 0xFF, 0xFF]);
+                }
+            }
+            // Round 2 (192 keys): remaining `n1` (total 256 probes covering ~100-200 account SSTs).
+            let mut r2 = Vec::with_capacity(192);
+            for n0 in 0u8..16 {
+                for n1 in 0u8..16 {
+                    if !matches!(n1, 0 | 4 | 8 | 12) {
+                        r2.push(vec![n0, n1, 0xFF, 0xFF]);
+                    }
+                }
+            }
+            vec![r0, r1, r2]
+        }
+        HEADERS | ACCOUNT_CODE_METADATA => {
+            // Round 0 (16 keys) + Round 1 (48 keys) = 64 synthetic 33-byte keys across `0..=252`
+            // (real `HEADERS` and `ACCOUNT_CODE_METADATA` keys are 32-byte hashes).
+            let r0: Vec<Vec<u8>> = (0u8..16)
+                .map(|i| {
+                    let mut k = vec![0xFFu8; 33];
+                    k[0] = i.wrapping_mul(16).wrapping_add(8);
+                    k
+                })
+                .collect();
+            let mut r1 = Vec::with_capacity(48);
+            for i in 0u8..16 {
+                for off in [0u8, 4, 12] {
+                    let mut k = vec![0xFFu8; 33];
+                    k[0] = i.wrapping_mul(16).wrapping_add(off);
+                    r1.push(k);
+                }
+            }
+            vec![r0, r1]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -2607,6 +3377,104 @@ impl StorageBackend for RocksDBBackend {
             block_cache_hits,
             block_cache_misses,
         })
+    }
+
+    fn block_cache_usage_and_capacity(&self) -> Option<(u64, u64)> {
+        let (cache, capacity) = self.block_cache.as_ref()?;
+        if *capacity == 0 {
+            return None;
+        }
+        Some((cache.get_usage() as u64, *capacity as u64))
+    }
+
+    fn hot_sst_filter_probe_keys(
+        &self,
+        tables: &[&'static str],
+        max_keys: usize,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<SstFilterProbe>, StoreError> {
+        if tables.is_empty() || max_keys == 0 || should_stop() {
+            return Ok(Vec::new());
+        }
+        // Lock-free O(1) deterministic keyspace-uniform synthetic probe schedule: never calls
+        // `DB::live_files()` (avoiding RocksDB's DB mutex and unbounded metadata allocation),
+        // spans all L1..L6 SSTs evenly from coarse to fine rounds, and keeps every consecutive
+        // same-CF chunk strictly sorted in ascending byte order.
+        const CHUNK: usize = 8;
+        let per_cf_rounds: Vec<(&'static str, Vec<Vec<Vec<u8>>>)> = tables
+            .iter()
+            .filter(|&&t| self.db.cf_handle_fast(t).is_some())
+            .map(|&t| (t, build_uniform_synthetic_sst_probes(t)))
+            .collect();
+        let max_rounds = per_cf_rounds
+            .iter()
+            .map(|(_, rounds)| rounds.len())
+            .max()
+            .unwrap_or(0);
+        let mut out = Vec::with_capacity(max_keys.min(4_096));
+
+        for round_idx in 0..max_rounds {
+            if should_stop() || out.len() >= max_keys {
+                break;
+            }
+            let level_hint = (round_idx as i32 + 1).min(ROCKSDB_NUM_LEVELS as i32 - 1);
+            let mut cursors = vec![0usize; per_cf_rounds.len()];
+            loop {
+                if should_stop() || out.len() >= max_keys {
+                    break;
+                }
+                let mut progressed = false;
+                for (cf_i, &(table, ref rounds)) in per_cf_rounds.iter().enumerate() {
+                    if out.len() >= max_keys {
+                        break;
+                    }
+                    let Some(keys) = rounds.get(round_idx) else {
+                        continue;
+                    };
+                    let start = cursors[cf_i];
+                    if start >= keys.len() {
+                        continue;
+                    }
+                    let take = CHUNK.min(keys.len() - start).min(max_keys - out.len());
+                    for k in &keys[start..start + take] {
+                        out.push(SstFilterProbe {
+                            table,
+                            level: level_hint,
+                            key: k.clone(),
+                        });
+                    }
+                    cursors[cf_i] += take;
+                    progressed = true;
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        }
+        if should_stop() {
+            return Ok(Vec::new());
+        }
+        Ok(out)
+    }
+
+    fn warm_sst_probe_batch_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(usize, usize, bool), StoreError> {
+        if should_stop() || keys.is_empty() {
+            return Ok((0, 0, !should_stop()));
+        }
+        let Some(cf) = self.db.cf_handle_fast(table) else {
+            return Ok((0, 0, false));
+        };
+        Ok(warm_sst_probe_batch_impl(
+            &self.db,
+            cf.as_cf(),
+            keys,
+            should_stop,
+        ))
     }
 
     fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
@@ -2849,6 +3717,46 @@ impl StorageReadView for RocksDBReadTx {
 
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
         self.warm_multi_get_checked(table, keys).0
+    }
+
+    fn speculative_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        fill_cache: bool,
+        max_value_bytes: Option<usize>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> SpeculativeBatchResult {
+        if should_stop() {
+            return SpeculativeBatchResult::Cancelled;
+        }
+        if keys.is_empty() {
+            return SpeculativeBatchResult::Completed(Vec::new());
+        }
+        let Some(cf) = self.db.cf_handle_fast(table) else {
+            let err_msg = format!("Table {} not found", table);
+            return SpeculativeBatchResult::Completed(
+                (0..keys.len())
+                    .map(|_| Err(StoreError::Custom(err_msg.clone())))
+                    .collect(),
+            );
+        };
+        let opts = if fill_cache {
+            &DEFAULT_READ_OPTS
+        } else {
+            &DEFAULT_READ_OPTS_NO_CACHE
+        };
+        speculative_multi_get_impl(
+            &self.db,
+            cf.as_cf(),
+            table,
+            keys,
+            opts,
+            fill_cache,
+            max_value_bytes,
+            true,
+            should_stop,
+        )
     }
 
     fn multi_get(
@@ -3247,6 +4155,59 @@ impl StorageReadView for RocksDBSnapshotReadTx {
 
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
         self.warm_multi_get_checked(table, keys).0
+    }
+
+    fn speculative_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        fill_cache: bool,
+        max_value_bytes: Option<usize>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> SpeculativeBatchResult {
+        if should_stop() {
+            return SpeculativeBatchResult::Cancelled;
+        }
+        if keys.is_empty() {
+            return SpeculativeBatchResult::Completed(Vec::new());
+        }
+        let cf = match self.cf(table) {
+            Ok(cf) => cf,
+            Err(e) => {
+                let err_msg = e.to_string();
+                return SpeculativeBatchResult::Completed(
+                    (0..keys.len())
+                        .map(|_| Err(StoreError::Custom(err_msg.clone())))
+                        .collect(),
+                );
+            }
+        };
+        let opts = if fill_cache {
+            &self.read_opts
+        } else if let Some(no_cache) = self.read_opts_no_cache.as_ref() {
+            no_cache
+        } else {
+            return SpeculativeBatchResult::Completed(
+                (0..keys.len())
+                    .map(|_| {
+                        Err(StoreError::Custom(
+                            "snapshot read options unavailable".to_string(),
+                        ))
+                    })
+                    .collect(),
+            );
+        };
+        speculative_multi_get_impl(
+            self.db_ref(),
+            cf.as_cf(),
+            table,
+            keys,
+            opts,
+            fill_cache,
+            max_value_bytes,
+            false,
+            should_stop,
+        )
     }
 
     fn multi_get(
