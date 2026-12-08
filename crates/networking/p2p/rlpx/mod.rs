@@ -6,6 +6,8 @@ pub mod initiator;
 pub mod l2;
 pub mod message;
 pub mod p2p;
+pub mod serving_limiter;
 pub mod snap;
+pub mod tx_admission;
 pub mod utils;
 pub use message::Message;

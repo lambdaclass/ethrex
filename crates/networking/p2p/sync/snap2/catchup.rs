@@ -409,7 +409,7 @@ mod tests {
                 )
                 .await
                 .expect("register peer");
-            assert!(registered, "each test node is distinct");
+            assert!(registered.is_some(), "each test node is distinct");
         }
         table
     }

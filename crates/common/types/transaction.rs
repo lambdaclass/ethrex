@@ -271,7 +271,7 @@ pub const EIP1559_DEFAULT_SERIALIZED_LENGTH: usize = 15;
 use ethrex_rlp::{
     constants::RLP_NULL,
     decode::{RLPDecode, decode_bytes, decode_rlp_item},
-    encode::{PayloadRLPEncode, RLPEncode},
+    encode::{PayloadRLPEncode, RLPEncode, list_length},
     error::RLPDecodeError,
     structs::{Decoder, Encoder},
 };
@@ -393,6 +393,29 @@ pub struct WrappedEIP4844Transaction {
     pub blobs_bundle: BlobsBundle,
 }
 
+/// Computes the RLP payload length contributed by the optional `wrapper_version` and the
+/// `blobs_bundle` fields (`blobs`, `commitments`, `proofs`) inside a `WrappedEIP4844Transaction`
+/// list, without encoding or cloning the sidecar buffers.
+pub fn wrapped_eip4844_sidecar_fields_rlp_len(
+    wrapper_version: Option<u8>,
+    blobs_bundle: &BlobsBundle,
+) -> usize {
+    wrapper_version.map_or(0, |version| version.length())
+        + blobs_bundle.blobs.length()
+        + blobs_bundle.commitments.length()
+        + blobs_bundle.proofs.length()
+}
+
+/// Computes the exact EIP-2718 canonical byte length (`0x03 || rlp([tx, wrapper_version?, blobs,
+/// commitments, proofs])`) of a wrapped EIP-4844 transaction from `tx` and precomputed sidecar
+/// field lengths (`wrapped_eip4844_sidecar_fields_rlp_len`), eliminating sidecar-sized allocations.
+pub fn wrapped_eip4844_canonical_len_from_sidecar_fields(
+    tx: &EIP4844Transaction,
+    sidecar_fields_rlp_len: usize,
+) -> usize {
+    1 + list_length(tx.length() + sidecar_fields_rlp_len)
+}
+
 impl RLPEncode for WrappedEIP4844Transaction {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
         let encoder = Encoder::new(buf);
@@ -403,6 +426,13 @@ impl RLPEncode for WrappedEIP4844Transaction {
             .encode_field(&self.blobs_bundle.commitments)
             .encode_field(&self.blobs_bundle.proofs)
             .finish();
+    }
+
+    fn length(&self) -> usize {
+        list_length(
+            self.tx.length()
+                + wrapped_eip4844_sidecar_fields_rlp_len(self.wrapper_version, &self.blobs_bundle),
+        )
     }
 }
 
@@ -7023,5 +7053,61 @@ mod tests {
             got, expected,
             "blob-gas term missing from cost_without_base_fee() for EIP-4844"
         );
+    }
+
+    #[test]
+    fn wrapped_eip4844_length_matches_canonical_encoding() {
+        use crate::types::BYTES_PER_BLOB;
+
+        let empty_bundle = BlobsBundle::default();
+        let one_blob_v0 = BlobsBundle {
+            blobs: vec![[0x11; BYTES_PER_BLOB]],
+            commitments: vec![[0x22; 48]],
+            proofs: vec![[0x33; 48]],
+            version: 0,
+        };
+        let two_blobs_v1 = BlobsBundle {
+            blobs: vec![[0xaa; BYTES_PER_BLOB]; 2],
+            commitments: vec![[0xbb; 48]; 2],
+            proofs: vec![[0xcc; 48]; 256],
+            version: 1,
+        };
+
+        let cases = [
+            (None, empty_bundle.clone()),
+            (Some(0), empty_bundle.clone()),
+            (Some(1), empty_bundle.clone()),
+            (Some(128), empty_bundle),
+            (None, one_blob_v0),
+            (Some(1), two_blobs_v1.clone()),
+            (Some(128), two_blobs_v1),
+        ];
+
+        for (wrapper_version, blobs_bundle) in cases {
+            let tx = EIP4844Transaction {
+                nonce: 7,
+                gas: 21_000,
+                blob_versioned_hashes: vec![
+                    H256::from_low_u64_be(1);
+                    blobs_bundle.commitments.len()
+                ],
+                ..Default::default()
+            };
+            let sidecar_len =
+                wrapped_eip4844_sidecar_fields_rlp_len(wrapper_version, &blobs_bundle);
+            let canonical_from_fields =
+                wrapped_eip4844_canonical_len_from_sidecar_fields(&tx, sidecar_len);
+            let wrapped = WrappedEIP4844Transaction {
+                tx,
+                wrapper_version,
+                blobs_bundle,
+            };
+            let encoded_rlp = wrapped.encode_to_vec();
+            assert_eq!(wrapped.length(), encoded_rlp.len());
+            let p2p_tx = P2PTransaction::EIP4844TransactionWithBlobs(wrapped);
+            let canonical_encoded = p2p_tx.encode_canonical_to_vec();
+            assert_eq!(p2p_tx.encode_canonical_len(), canonical_encoded.len());
+            assert_eq!(canonical_from_fields, canonical_encoded.len());
+        }
     }
 }

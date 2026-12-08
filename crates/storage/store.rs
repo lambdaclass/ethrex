@@ -3313,7 +3313,8 @@ impl Store {
         &self,
         block_hash: BlockHash,
     ) -> Result<Option<BlockBody>, StoreError> {
-        if let Some(b) = self.buffer()?.get_buffered_block(&block_hash) {
+        let buffered = self.buffer()?.get_buffered_block(&block_hash);
+        if let Some(b) = buffered {
             return Ok(Some(b.body.clone()));
         }
         self.read(BODIES, block_hash.encode_to_vec())?
@@ -5088,6 +5089,37 @@ impl Store {
         read_receipts_from_index(self.backend.as_ref(), block_hash, start_index, max_count)
     }
 
+    /// Visits receipts for `block_hash` from `start_index` onward on the calling thread,
+    /// stopping immediately when `visit` returns [`std::ops::ControlFlow::Break`].
+    ///
+    /// Checks the in-memory block buffer first (releasing the buffer guard before cloning),
+    /// then seeks directly to `block_hash || start_index` in `RECEIPTS_V2`, so bounded
+    /// serving (such as eth/68–70 receipt responses) never decodes receipts past its byte
+    /// budget or cancellation point.
+    pub fn visit_receipts_for_block_from_index_sync<F>(
+        &self,
+        block_hash: &BlockHash,
+        start_index: u64,
+        mut visit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(Receipt) -> std::ops::ControlFlow<()>,
+    {
+        let buffered = self.buffer()?.get_buffered_block(block_hash);
+        if let Some(b) = buffered {
+            let start = usize::try_from(start_index).unwrap_or(usize::MAX);
+            if start < b.receipts.len() {
+                for receipt in &b.receipts[start..] {
+                    if visit(receipt.clone()).is_break() {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        visit_receipts_from_index(self.backend.as_ref(), block_hash, start_index, visit)
+    }
+
     /// [`Self::get_receipts_for_block_from_index`] of a block still buffered, `None` for
     /// any other.
     fn buffered_receipts(
@@ -6427,6 +6459,19 @@ impl Store {
         }
     }
 
+    /// [`Self::get_account_info`] on the calling thread, for callers already off the
+    /// async executor.
+    pub fn get_account_info_sync(
+        &self,
+        block_number: BlockNumber,
+        address: Address,
+    ) -> Result<Option<AccountInfo>, StoreError> {
+        match self.get_canonical_block_hash_sync(block_number)? {
+            Some(block_hash) => self.get_account_info_by_hash(block_hash, address),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_account_info_by_hash(
         &self,
         block_hash: BlockHash,
@@ -6487,6 +6532,27 @@ impl Store {
         let Some(block_hash) = self.get_canonical_block_hash(block_number).await? else {
             return Ok(None);
         };
+        self.get_code_by_account_address_at_hash(block_hash, address)
+    }
+
+    /// [`Self::get_code_by_account_address`] on the calling thread, for callers already off
+    /// the async executor.
+    pub fn get_code_by_account_address_sync(
+        &self,
+        block_number: BlockNumber,
+        address: Address,
+    ) -> Result<Option<Code>, StoreError> {
+        let Some(block_hash) = self.get_canonical_block_hash_sync(block_number)? else {
+            return Ok(None);
+        };
+        self.get_code_by_account_address_at_hash(block_hash, address)
+    }
+
+    fn get_code_by_account_address_at_hash(
+        &self,
+        block_hash: BlockHash,
+        address: Address,
+    ) -> Result<Option<Code>, StoreError> {
         let Some(state_trie) = self.state_trie(block_hash)? else {
             return Ok(None);
         };
@@ -15634,6 +15700,31 @@ fn read_receipts_from_index(
     start_index: u64,
     max_count: Option<usize>,
 ) -> Result<Vec<Receipt>, StoreError> {
+    let mut receipts = Vec::new();
+    visit_receipts_from_index(backend, block_hash, start_index, |receipt| {
+        receipts.push(receipt);
+        if let Some(max) = max_count
+            && receipts.len() >= max
+        {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })?;
+    Ok(receipts)
+}
+
+/// Prefix-iterates receipts for `block_hash` from `start_index`, stopping early when `visit`
+/// returns `ControlFlow::Break(())`.
+fn visit_receipts_from_index<F>(
+    backend: &dyn StorageBackend,
+    block_hash: &BlockHash,
+    start_index: u64,
+    mut visit: F,
+) -> Result<(), StoreError>
+where
+    F: FnMut(Receipt) -> std::ops::ControlFlow<()>,
+{
     let txn = backend.begin_read()?;
     let prefix = block_hash.as_bytes().to_vec();
     // Seek directly to block_hash || start_index to avoid O(start_index) scan.
@@ -15641,7 +15732,6 @@ fn read_receipts_from_index(
     let mut seek_key = prefix.clone();
     seek_key.extend_from_slice(&start_index.to_be_bytes());
     let iter = txn.prefix_iterator(RECEIPTS_V2, &seek_key)?;
-    let mut receipts = Vec::new();
     for result in iter {
         let (k, v) = result?;
         if !k.starts_with(&prefix) {
@@ -15650,14 +15740,11 @@ fn read_receipts_from_index(
         if k.len() != 40 {
             continue;
         }
-        receipts.push(Receipt::decode_storage(v.as_ref())?);
-        if let Some(max) = max_count
-            && receipts.len() >= max
-        {
+        if visit(Receipt::decode_storage(v.as_ref())?).is_break() {
             break;
         }
     }
-    Ok(receipts)
+    Ok(())
 }
 
 /// The canonical hash of `block_number` read from the database, kept in `canonical` unless

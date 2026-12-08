@@ -6,13 +6,14 @@ use bytes::BufMut;
 use ethrex_blockchain::mempool::Mempool;
 use ethrex_common::{
     H256,
-    types::{BYTES_PER_CELL, CELLS_PER_EXT_BLOB, MAX_BLOB_COUNT},
+    types::{BYTES_PER_CELL, BlobsBundle, CELLS_PER_EXT_BLOB, MAX_BLOB_COUNT},
 };
 use ethrex_rlp::{
     error::{RLPDecodeError, RLPEncodeError},
     structs::{Decoder, Encoder},
 };
 use rustc_hash::FxHashSet;
+use tokio_util::sync::CancellationToken;
 
 use super::eth72::transactions::{b16_to_u128, u128_to_b16};
 
@@ -55,6 +56,12 @@ const MAX_CELLS_BYTES: usize = 2 * MAX_CELLS_RESPONSE_BYTES;
 /// from the list [...] if they are unavailable or constrained", so a partial
 /// response is protocol-legal.
 pub const MAX_CELLS_SERVED: usize = MAX_CELLS_RESPONSE_BYTES / BYTES_PER_CELL;
+
+/// Upper bound on full-blob KZG expansions performed for a single `GetCells` request.
+/// Even when a peer asks for only 1 column, expanding a full blob computes all 128 cells
+/// via KZG FFT, so capping full-blob expansions bounds CPU work per request independently
+/// of the cell-count byte budget (always serving at least one transaction).
+pub const MAX_FULL_BLOB_EXPANSIONS_PER_GET_CELLS: usize = 16;
 
 /// Worst-case cells one requested hash can pull, used to size a `GetCells`
 /// request so a peer applying [`MAX_CELLS_SERVED`] can answer it in full.
@@ -308,7 +315,21 @@ impl GetCells {
     /// settled first by [`Self::plan`] from mempool bookkeeping alone; a request is cut
     /// to the budget before any cell is computed.
     pub fn handle(&self, mempool: &Mempool) -> Cells {
-        self.handle_with(mempool, get_cells_for_tx)
+        self.handle_with(mempool, get_cells_for_tx_from_bundle)
+    }
+
+    /// Cooperatively cancellable counterpart of [`Self::handle`] for bounded blocking
+    /// serving. Checks `cancel` before planning and before each transaction expansion,
+    /// caps full-blob KZG expansions to [`MAX_FULL_BLOB_EXPANSIONS_PER_GET_CELLS`] (always
+    /// serving at least one transaction) using the exact bundle snapshot passed to expansion,
+    /// and retains the post-expansion [`MAX_CELLS_SERVED`] cell-budget check. Returns `None`
+    /// if `cancel` fires before completion.
+    pub fn handle_cancellable(
+        &self,
+        mempool: &Mempool,
+        cancel: &CancellationToken,
+    ) -> Option<Cells> {
+        self.handle_with_cancellable(mempool, cancel, get_cells_for_tx_from_bundle)
     }
 
     /// [`Self::handle`] with the per-hash cell expansion injected. The expansion
@@ -317,14 +338,48 @@ impl GetCells {
     fn handle_with(
         &self,
         mempool: &Mempool,
-        mut expand: impl FnMut(&Mempool, H256, u128) -> Vec<Cell>,
+        expand: impl FnMut(&Mempool, H256, Option<&BlobsBundle>, u128) -> Vec<Cell>,
     ) -> Cells {
+        let never = CancellationToken::new();
+        self.handle_with_cancellable(mempool, &never, expand)
+            .unwrap_or_else(|| Cells::new(self.id, Vec::new(), Vec::new(), 0))
+    }
+
+    fn handle_with_cancellable(
+        &self,
+        mempool: &Mempool,
+        cancel: &CancellationToken,
+        mut expand: impl FnMut(&Mempool, H256, Option<&BlobsBundle>, u128) -> Vec<Cell>,
+    ) -> Option<Cells> {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let plan = self.plan(mempool);
         let mut served_hashes: Vec<H256> = Vec::with_capacity(plan.hashes.len());
         let mut all_cells: Vec<Vec<Cell>> = Vec::with_capacity(plan.hashes.len());
         let mut budget = MAX_CELLS_SERVED;
+        let mut full_blobs_expanded = 0usize;
         for tx_hash in plan.hashes {
-            let cells = expand(mempool, tx_hash, plan.served_mask);
+            if cancel.is_cancelled() {
+                return None;
+            }
+            // Take a single bundle snapshot and use it for BOTH expansion-budget charging
+            // and KZG cell computation so a concurrent elided -> full bundle upgrade cannot
+            // cause an uncharged KZG expansion.
+            let bundle = if plan.served_mask == 0 {
+                None
+            } else {
+                mempool.get_blobs_bundle(tx_hash).unwrap_or(None)
+            };
+            let full_blobs = bundle.as_ref().map_or(0, |b| b.blobs.len());
+            if full_blobs > 0
+                && !served_hashes.is_empty()
+                && full_blobs_expanded.saturating_add(full_blobs)
+                    > MAX_FULL_BLOB_EXPANSIONS_PER_GET_CELLS
+            {
+                break;
+            }
+            let cells = expand(mempool, tx_hash, bundle.as_ref(), plan.served_mask);
             // The plan sized this hash from its blob count; re-check the expanded
             // size so the response never exceeds the budget even if the pool
             // changed underneath us.
@@ -332,10 +387,16 @@ impl GetCells {
                 break;
             }
             budget -= cells.len();
+            full_blobs_expanded = full_blobs_expanded.saturating_add(full_blobs);
             served_hashes.push(tx_hash);
             all_cells.push(cells);
         }
-        Cells::new(self.id, served_hashes, all_cells, plan.served_mask)
+        Some(Cells::new(
+            self.id,
+            served_hashes,
+            all_cells,
+            plan.served_mask,
+        ))
     }
 
     /// Decide which hashes and columns [`Self::handle`] will serve, without
@@ -398,18 +459,23 @@ pub(crate) struct ServePlan {
     pub hashes: Vec<H256>,
 }
 
-/// Retrieve cells for `tx_hash` and the given `served_mask`.
+/// Retrieve cells for `tx_hash` and the given `served_mask` using the already-snapshotted
+/// `bundle` (avoiding a second mempool lookup between expansion-cap charging and expansion).
 ///
-/// When the tx has a full blob payload (non-empty blobs), compute cells from
-/// the bundle on demand (requires `c-kzg`). Otherwise fall back to the stored
-/// sampled cells.
-fn get_cells_for_tx(mempool: &Mempool, tx_hash: H256, served_mask: u128) -> Vec<Cell> {
+/// When `bundle` has a full blob payload (non-empty blobs), compute cells from the bundle on
+/// demand (requires `c-kzg`). Otherwise fall back to the stored sampled cells.
+fn get_cells_for_tx_from_bundle(
+    mempool: &Mempool,
+    tx_hash: H256,
+    bundle: Option<&BlobsBundle>,
+    served_mask: u128,
+) -> Vec<Cell> {
     if served_mask == 0 {
         return Vec::new();
     }
-    // Try to serve from full blob payload (c-kzg only).
+    // Try to serve from the exact full blob payload snapshot (c-kzg only).
     #[cfg(feature = "c-kzg")]
-    if let Some(bundle) = mempool.get_blobs_bundle(tx_hash).unwrap_or(None)
+    if let Some(bundle) = bundle
         && !bundle.blobs.is_empty()
         && let Ok(blob_cells) = bundle.cells_for_columns(served_mask)
     {
@@ -427,6 +493,8 @@ fn get_cells_for_tx(mempool: &Mempool, tx_hash: H256, served_mask: u128) -> Vec<
         }
         return result;
     }
+    #[cfg(not(feature = "c-kzg"))]
+    let _ = bundle;
     // Fall back to stored sampled cells.
     mempool.get_tx_cells_for_mask(tx_hash, served_mask)
 }
@@ -441,7 +509,7 @@ mod tests {
     /// are not needed to serve cells.
     fn full_bundle(blob_count: usize, seed: u8) -> BlobsBundle {
         let mut blob = [0u8; BYTES_PER_BLOB];
-        for (i, element) in blob.chunks_exact_mut(32).enumerate() {
+        for (i, element) in blob.as_chunks_mut::<32>().0.iter_mut().enumerate() {
             element[30] = (i % 251) as u8;
             element[31] = seed;
         }
@@ -524,7 +592,7 @@ mod tests {
         );
         // The rejection happens before any expansion: serving the request never
         // reaches the KZG step.
-        let response = request.handle_with(&mempool, |_, hash, _| {
+        let response = request.handle_with(&mempool, |_, hash, _, _| {
             panic!("expanded {hash:?} after the budget rejected it")
         });
         assert_eq!(response.cell_mask, u128::MAX);
@@ -559,9 +627,9 @@ mod tests {
         let mut expansions = 0;
         let response = GetCells::new(5, vec![hash; MAX_CELL_REQUEST_HASHES], mask).handle_with(
             &mempool,
-            |mempool, hash, mask| {
+            |mempool, hash, bundle, mask| {
                 expansions += 1;
-                get_cells_for_tx(mempool, hash, mask)
+                get_cells_for_tx_from_bundle(mempool, hash, bundle, mask)
             },
         );
 
@@ -588,9 +656,9 @@ mod tests {
         let mut expanded = Vec::new();
         let response = GetCells::new(1, vec![a, b, a], u128::MAX).handle_with(
             &mempool,
-            |mempool, hash, mask| {
+            |mempool, hash, bundle, mask| {
                 expanded.push(hash);
-                get_cells_for_tx(mempool, hash, mask)
+                get_cells_for_tx_from_bundle(mempool, hash, bundle, mask)
             },
         );
         // Only the hash that fits the budget is ever expanded; `b` is cut by
