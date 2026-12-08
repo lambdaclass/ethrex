@@ -738,9 +738,27 @@ pub fn eip7702_get_code(
     };
 
     accrued_substate.add_accessed_address(auth_address);
-    let authorized_bytecode = db.get_account_code(auth_address)?.clone();
+    let authorized_bytecode = delegated_code(db, auth_address, fork)?;
 
     Ok((true, access_cost, auth_address, authorized_bytecode))
+}
+
+/// The code a call that resolves a delegation to `delegate` executes.
+///
+/// From Hegota a protocol verifier (EIP-8141) is an address, not an account: a
+/// call reaching one through a delegation is not a call to it and executes
+/// nothing, whatever code its address holds. The delegate's code is read either
+/// way, as the access the delegation pays for.
+pub fn delegated_code(
+    db: &mut GeneralizedDatabase,
+    delegate: Address,
+    fork: Fork,
+) -> Result<Code, VMError> {
+    let code = db.get_account_code(delegate)?;
+    if fork >= Fork::Hegota && ethrex_common::types::is_protocol_verifier(&delegate) {
+        return Ok(Code::default());
+    }
+    Ok(code.clone())
 }
 
 /// A call target's code (`None` when it has none) and, when it is an EIP-7702

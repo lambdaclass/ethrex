@@ -18,6 +18,7 @@ mod eip7702_zero_transfer_tests;
 mod eip8037_block_gate_tests;
 mod eip8070_kzg_tests;
 mod eip8141_proof_frame_tests;
+mod eip8151_signer_dependency_tests;
 mod explicit_blob_tx_tests;
 mod frame_blob_tx_tests;
 mod l1_tx_type_tests;

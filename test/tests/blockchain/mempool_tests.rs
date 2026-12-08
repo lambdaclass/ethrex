@@ -4045,6 +4045,52 @@ mod signer_dependencies {
     }
 
     #[test]
+    fn an_update_past_a_share_keeps_the_old_dependencies() {
+        let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
+        for seed in 1..=(FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST as u64) {
+            add(&mempool, seed, dependency(false, None)).expect("within the share");
+        }
+        let other = SignerDependency {
+            signer: H160::repeat_byte(0x52),
+            over_sig_hash: false,
+            paymaster: None,
+        };
+        let hash = add(&mempool, 100, other).expect("another signer");
+
+        // Moving it onto the full signer fails and changes nothing: the caller evicts.
+        assert!(
+            !mempool
+                .update_frame_tx_signer_dependencies(&hash, vec![dependency(false, None)])
+                .unwrap()
+        );
+        assert_eq!(
+            mempool.frame_tx_signer_dependencies(&hash).unwrap(),
+            Some(vec![other])
+        );
+        assert_eq!(mempool.signer_pending_txs(other.signer, false).unwrap(), 1);
+        assert_eq!(
+            mempool.signer_pending_txs(SIGNER, false).unwrap(),
+            FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST
+        );
+
+        // Onto the other share it moves.
+        assert!(
+            mempool
+                .update_frame_tx_signer_dependencies(&hash, vec![dependency(true, None)])
+                .unwrap()
+        );
+        assert_eq!(mempool.signer_pending_txs(other.signer, false).unwrap(), 0);
+        assert_eq!(mempool.signer_pending_txs(SIGNER, true).unwrap(), 1);
+
+        // A transaction no longer pooled is left alone.
+        assert!(
+            mempool
+                .update_frame_tx_signer_dependencies(&H256::random(), Vec::new())
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn pay_frame_recoveries_count_once_per_paymaster() {
         let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
         for seed in 1..=(FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST as u64 + 2) {

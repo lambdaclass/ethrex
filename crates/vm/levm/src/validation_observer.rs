@@ -10,15 +10,14 @@
 //! else, so normal block execution and block building pay a single `if active`
 //! branch in the dispatch loop and nothing more (mirrors `LevmOpcodeTracer`).
 //!
-//! ## OQ4 — SETDELEGATE is vacuous
-//! The draft EIP's validation-trace rules reference a `SETDELEGATE` operation
-//! used by deploy frames to install an EIP-7702 delegation for the sender. There
-//! is no `SETDELEGATE` opcode in `opcodes.rs` (the ethrex LEVM opcode set), so
-//! the deploy-frame delegation allowance reduces to what the actual opcode set
-//! can express: `CREATE`/`CREATE2` plus `SSTORE` writing to the sender's own
-//! storage. The observer therefore permits exactly those state effects inside
-//! the deploy frame and bans all other state writes; there is no separate
-//! `SETDELEGATE` allowance to model.
+//! ## Deploy-frame state writes
+//! The deploy frame may install code at the sender: the observer permits
+//! `CREATE`/`CREATE2` and `SSTORE` to the sender's own storage inside it, and
+//! bans every other state write. The EIP's rules also name a `SETDELEGATE`
+//! operation (EIP-7819) for the deploy frame, which the opcode set does not
+//! have, so there is no allowance to model for it. EIP-7851's
+//! `SETSELFDELEGATE` (`0xA7`) is banned in every prefix frame, deploy frame
+//! included, as `SELFDESTRUCT` is (see `VM::check_validation_banned_opcode`).
 //!
 //! ## Canonical-pay-frame exemption
 //! ERC-7562 exempts the canonical paymaster's pay frame from the storage/call

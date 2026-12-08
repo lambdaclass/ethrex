@@ -81,8 +81,8 @@ use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisItem, Block, BlockHash, BlockHeader,
-    BlockNumber, Code, FRAME_TX_MAX_VERIFY_GAS, PrefixShape, Transaction, synthesize_bal_updates,
-    validate_block_body,
+    BlockNumber, Code, FRAME_TX_MAX_VERIFY_GAS, PrefixShape, Transaction, ValidationPrefix,
+    synthesize_bal_updates, validate_block_body,
 };
 use ethrex_common::types::{
     EIP7702_DELEGATED_CODE_LEN, is_ecdsa_disabled_delegation, is_eip7702_delegation,
@@ -108,6 +108,7 @@ use ethrex_storage::{
 };
 use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode};
 use ethrex_trie::{Nibbles, Node, NodeRef, Trie, TrieError, TrieLogger, TrieNode};
+use ethrex_vm::RecoveredSigner;
 #[cfg(feature = "rayon")]
 use ethrex_vm::backends::BLOATED_BATCH_THRESHOLD;
 use ethrex_vm::backends::CachingDatabase;
@@ -7839,6 +7840,31 @@ impl Blockchain {
             }
         };
 
+        // Like `remove_if_current`: `None` when a newer FCU generation took over,
+        // otherwise whether the transaction stays (see
+        // `Mempool::update_frame_tx_signer_dependencies`).
+        let update_signers_if_current = |hash: &H256,
+                                         dependencies: Vec<SignerDependency>|
+         -> Result<Option<bool>, StoreError> {
+            if let Some(expected_gen) = expected_generation {
+                let _evict = self
+                    .fcu_maintenance
+                    .eviction_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.current_fcu_generation() != expected_gen {
+                    return Ok(None);
+                }
+                return self
+                    .mempool
+                    .update_frame_tx_signer_dependencies(hash, dependencies)
+                    .map(Some);
+            }
+            self.mempool
+                .update_frame_tx_signer_dependencies(hash, dependencies)
+                .map(Some)
+        };
+
         let remove_if_current = |hash: &H256| -> Result<bool, StoreError> {
             if let Some(expected_gen) = expected_generation {
                 let _evict = self
@@ -7919,7 +7945,33 @@ impl Blockchain {
                         // non-canonical today (OQ1); the per-paymaster pending
                         // COUNT limit cannot be exceeded by a block, so only
                         // the balance/reserved aggregate needs re-checking.)
+                        // The payer the prefix establishes now is not the one the
+                        // pool reserved against: evict rather than keep a stale
+                        // reservation.
+                        Ok(outcome)
+                            if outcome.passed
+                                && outcome.accessed_paymaster.map(|(payer, _)| payer)
+                                    != Some(paymaster) =>
+                        {
+                            true
+                        }
                         Ok(outcome) if outcome.passed => {
+                            // EIP-8151: the block may have changed which addresses
+                            // the prefix recovers. Move the transaction's signer
+                            // dependencies to the new ones, or evict it when that
+                            // would take an address past its share.
+                            let dependencies =
+                                signer_dependencies(&prefix, paymaster, &outcome.recovered_signers);
+                            match update_signers_if_current(&hash, dependencies)? {
+                                None => return Ok(()),
+                                Some(false) => {
+                                    if !remove_if_current(&hash)? {
+                                        return Ok(());
+                                    }
+                                    continue;
+                                }
+                                Some(true) => {}
+                            }
                             // Best-effort post-block balance read. A read error
                             // is treated as "keep the tx" (consistent with the
                             // transient-failure handling above); never panic,
@@ -8492,26 +8544,8 @@ impl Blockchain {
                 // availability + the non-canonical limit under the write lock
                 // (this unlocked check is a pre-filter). A tx failing any later
                 // admission check must not leak a reservation.
-                // EIP-8151: the addresses the prefix recovers, other than the
-                // sender. A pay frame's recoveries are the paymaster's own and
-                // count once per paymaster.
-                let pay_frame = matches!(
-                    prefix.shape,
-                    PrefixShape::OnlyVerifyPay | PrefixShape::DeployOnlyVerifyPay
-                )
-                .then_some(prefix.pay_index)
-                .flatten();
-                let mut signer_dependencies: Vec<SignerDependency> = Vec::new();
-                for recovered in &outcome.recovered_signers {
-                    let dependency = SignerDependency {
-                        signer: recovered.address,
-                        over_sig_hash: recovered.over_sig_hash,
-                        paymaster: (Some(recovered.frame_index) == pay_frame).then_some(paymaster),
-                    };
-                    if !signer_dependencies.contains(&dependency) {
-                        signer_dependencies.push(dependency);
-                    }
-                }
+                let signer_dependencies =
+                    signer_dependencies(&prefix, paymaster, &outcome.recovered_signers);
 
                 frame_reservation = Some(FramePaymasterReservation {
                     paymaster,
@@ -12496,6 +12530,35 @@ fn attach_stateless_validator(evm: &mut Evm) {
     evm.stateless_validator = Some(Arc::new(stateless::StatelessExecutor {
         crypto: ethrex_crypto::native_crypto_arc(),
     }));
+}
+
+/// The signer dependencies of a pending frame transaction (EIP-8151): the
+/// addresses its validation prefix recovered, other than its sender, each listed
+/// once. A recovery in the pay frame of a prefix with a separate paymaster is the
+/// paymaster's own, so it counts against `paymaster`.
+fn signer_dependencies(
+    prefix: &ValidationPrefix,
+    paymaster: Address,
+    recovered: &[RecoveredSigner],
+) -> Vec<SignerDependency> {
+    let pay_frame = matches!(
+        prefix.shape,
+        PrefixShape::OnlyVerifyPay | PrefixShape::DeployOnlyVerifyPay
+    )
+    .then_some(prefix.pay_index)
+    .flatten();
+    let mut dependencies: Vec<SignerDependency> = Vec::new();
+    for recovered in recovered {
+        let dependency = SignerDependency {
+            signer: recovered.address,
+            over_sig_hash: recovered.over_sig_hash,
+            paymaster: (Some(recovered.frame_index) == pay_frame).then_some(paymaster),
+        };
+        if !dependencies.contains(&dependency) {
+            dependencies.push(dependency);
+        }
+    }
+    dependencies
 }
 
 /// Performs post-execution checks

@@ -1512,6 +1512,69 @@ impl Mempool {
         Ok(())
     }
 
+    /// Moves a pending frame transaction's signer dependencies (EIP-8151) to
+    /// `dependencies` after post-block revalidation, under one write lock.
+    /// Returns `false` when the transaction must be evicted instead, because the
+    /// new dependencies would take an address past its share; its old
+    /// dependencies then stay counted until the removal releases them. A
+    /// transaction no longer pooled, or whose dependencies did not change, is
+    /// left as it is.
+    pub fn update_frame_tx_signer_dependencies(
+        &self,
+        hash: &H256,
+        dependencies: Vec<SignerDependency>,
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.write()?;
+        let Some(reservation) = inner.frame_tx_paymaster.get(hash) else {
+            return Ok(true);
+        };
+        if reservation.signer_dependencies == dependencies {
+            return Ok(true);
+        }
+        let old = reservation.signer_dependencies.clone();
+        if inner
+            .check_signer_dependencies(&dependencies, &old)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        inner.remove_signer_dependencies(&old);
+        inner.add_signer_dependencies(&dependencies);
+        if let Some(reservation) = inner.frame_tx_paymaster.get_mut(hash) {
+            reservation.signer_dependencies = dependencies;
+        }
+        Ok(true)
+    }
+
+    /// The signer dependencies (EIP-8151) recorded for the pending frame
+    /// transaction `hash`, if it is pooled with a reservation.
+    pub fn frame_tx_signer_dependencies(
+        &self,
+        hash: &H256,
+    ) -> Result<Option<Vec<SignerDependency>>, StoreError> {
+        Ok(self
+            .read()?
+            .frame_tx_paymaster
+            .get(hash)
+            .map(|reservation| reservation.signer_dependencies.clone()))
+    }
+
+    /// How many pending frame transactions depend on `signer` through
+    /// recoveries outside a pay frame, in the share of `over_sig_hash`
+    /// (EIP-8151).
+    pub fn signer_pending_txs(
+        &self,
+        signer: Address,
+        over_sig_hash: bool,
+    ) -> Result<usize, StoreError> {
+        Ok(self
+            .read()?
+            .signer_pending_txs
+            .get(&(signer, over_sig_hash))
+            .copied()
+            .unwrap_or(0))
+    }
+
     /// Add a blobs bundle to the pool by its blob transaction hash
     pub fn add_blobs_bundle(
         &self,
