@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use tracing::{info, warn};
 
-use crate::store::tx_locations_merge;
+use crate::store::{detected_memory_limit_bytes, is_constrained, tx_locations_merge};
 
 /// Number of LSM levels to poll for per-level file counts. RocksDB's default
 /// `num_levels` is 7 and we don't override it; a larger configured value would
@@ -1942,14 +1942,14 @@ fn warm_multi_get_impl(
     cf: &Arc<BoundColumnFamily<'_>>,
     keys: &[&[u8]],
     batched_read_opts: &ReadOptions,
-    point_read_opts: &ReadOptions,
-    snapshot_for_point_reads: bool,
+    point_reads: (&ReadOptions, bool),
     should_stop: &(dyn Fn() -> bool + Sync),
     attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
 ) -> (usize, usize, bool) {
     if should_stop() {
         return (0, 0, false);
     }
+    let (point_read_opts, snapshot_for_point_reads) = point_reads;
     let record_attempt = |n: usize| {
         if let Some(c) = attempted_counter {
             c.fetch_add(n, Ordering::Release);
@@ -2586,13 +2586,75 @@ pub struct RocksDBBackend {
     /// Retained DB `Options` when RocksDB statistics are enabled, so block-cache
     /// hit/miss tickers can be read for observability. `None` when disabled.
     db_opts: Option<std::sync::Mutex<Options>>,
-    /// Retained shared HyperClock block cache handle and its configured byte capacity so
-    /// warm-start headroom checks read `Cache::get_usage()` directly without acquiring
-    /// RocksDB's global DB mutex. `None` on read-only opens.
-    block_cache: Option<(Cache, usize)>,
+    /// Retained hot and cold HyperClock block cache handles and their combined byte budget,
+    /// so warm-start headroom checks and stats read `Cache::get_usage()` directly without
+    /// acquiring RocksDB's global DB mutex. `None` on read-only opens.
+    block_caches: Option<RocksDBBlockCaches>,
     /// Range deletes committed per table since that table was last flushed by
     /// [`MAX_RANGE_DELETES_BEFORE_FLUSH`].
     range_deletes: Arc<RangeDeleteCounts>,
+}
+
+struct RocksDBBlockCaches {
+    hot: Cache,
+    cold: Cache,
+    /// RocksDB cannot build an empty HyperClockCache, so a budget too small to give the
+    /// cold column families any bytes leaves them on the hot cache, and `cold` is `hot`.
+    cold_is_hot: bool,
+    capacity: usize,
+}
+
+impl RocksDBBlockCaches {
+    fn usage(&self) -> usize {
+        let cold = if self.cold_is_hot {
+            0
+        } else {
+            self.cold.get_usage()
+        };
+        self.hot.get_usage() + cold
+    }
+
+    fn pinned_usage(&self) -> usize {
+        let cold = if self.cold_is_hot {
+            0
+        } else {
+            self.cold.get_pinned_usage()
+        };
+        self.hot.get_pinned_usage() + cold
+    }
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// Bytes of the block cache budget given to the cold column families. They come out of
+/// the budget rather than on top of it, so the total block cache memory stays the same.
+/// Never more than an eighth of the budget, so the share grows with the budget and the
+/// hot column families always keep at least seven eighths of it.
+fn cold_block_cache_bytes(block_cache_size: usize, memory_limit: Option<usize>) -> usize {
+    let target = if memory_limit.is_some_and(is_constrained) {
+        64 * MIB
+    } else {
+        128 * MIB
+    };
+    target.min(block_cache_size / 8)
+}
+
+/// Whether a column family uses the hot block cache. Execution state and the header
+/// lookups that block import and `BLOCKHASH` run on every block stay here, so scans of
+/// historical data in the cold cache can never evict their blocks, indexes or filters.
+fn uses_hot_block_cache(cf_name: &str) -> bool {
+    matches!(
+        cf_name,
+        ACCOUNT_TRIE_NODES
+            | STORAGE_TRIE_NODES
+            | ACCOUNT_FLATKEYVALUE
+            | STORAGE_FLATKEYVALUE
+            | ACCOUNT_CODES
+            | ACCOUNT_CODE_METADATA
+            | HEADERS
+            | BLOCK_NUMBERS
+            | CANONICAL_BLOCK_HASHES
+    )
 }
 
 /// Committed range deletes per table, keyed by table name.
@@ -2800,6 +2862,8 @@ impl RocksDBBackend {
                 "RocksDB block_cache_size ({block_cache_size}) exceeds maximum supported size ({MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE})"
             )));
         }
+        let cold_cache_bytes =
+            cold_block_cache_bytes(block_cache_size, detected_memory_limit_bytes());
         // Rocksdb optimizations options
         let mut opts = Options::default();
         opts.create_if_missing(true);
@@ -2944,45 +3008,43 @@ impl RocksDBBackend {
         all_cfs_to_open.extend(existing_cfs.iter().cloned());
         all_cfs_to_open.extend(TABLES.iter().map(|table| table.to_string()));
 
-        // Shared block cache for all column families. With
-        // `cache_index_and_filter_blocks(true)` below, this cache holds both data blocks
-        // and the index/filter blocks needed to look them up, bounding RocksDB's cached
-        // table memory (non-strict capacity: table metadata is charged to the cache, while
-        // pinned blocks, memtables, and other process memory can sit outside the limit).
-        // The caller chooses the size (see the `--rocksdb.block-cache-size` CLI flag); a
-        // value that is too small relative to the filter + working-set size will degrade
-        // block-import throughput (filter blocks displace data blocks, EVM reads spill to
-        // disk).
+        // Two block caches split one budget: the hot one serves the execution state and the
+        // header lookups block import runs on every block, and the cold one serves historical
+        // data, so scans of history cannot evict execution data. With
+        // `cache_index_and_filter_blocks(true)` below, each cache holds both data blocks and
+        // the index/filter blocks needed to look them up, bounding RocksDB's cached table
+        // memory (non-strict capacity: table metadata is charged to the cache, while pinned
+        // blocks, memtables, and other process memory can sit outside the limit). The caller
+        // chooses the total size (see the `--rocksdb.block-cache-size` CLI flag); a value that
+        // is too small relative to the filter + working-set size will degrade block-import
+        // throughput (filter blocks displace data blocks, EVM reads spill to disk).
         //
-        // A HyperClockCache rather than an LRU cache: a hit takes no shard mutex, so block
+        // HyperClockCaches rather than LRU caches: a hit takes no shard mutex, so block
         // execution and the threads warming its reads ahead of it, which look up the same
         // hot blocks at the same time, do not queue behind each other on a shard lock.
         // Passing a non-zero `estimated_entry_charge` (default 10 KiB for caches >= 1 MiB)
         // selects RocksDB's `FixedHyperClockTable` (flat open-addressed probing without
         // `AutoHyperClockTable`'s chained buckets, `SplitForGrow` resize locks, or ~1.92 GiB
         // virtual mmap reservation). Opt out back to `AutoHyperClockTable` via
-        // `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE=0`.
-        let block_cache_entry_charge = parse_hyper_clock_entry_charge(
-            std::env::var("ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE")
-                .ok()
-                .as_deref(),
-            block_cache_size,
-        );
-        let block_cache = Cache::new_hyper_clock_cache(block_cache_size, block_cache_entry_charge);
-
-        // Configures a CF's block-based table to keep its index and bloom-filter blocks
-        // inside the shared (bounded) block cache rather than pinning them per open file.
-        //
-        // With `max_open_files(-1)` every SST stays open, and RocksDB's default
-        // (`cache_index_and_filter_blocks = false`) pins each file's index + filter blocks
-        // in heap for the lifetime of the reader. On a large state DB this grows without
-        // bound with the number of SST files (on a 490 GB mainnet DB the pinned filters
-        // alone reached ~6 GB). Caching them instead bounds total table memory to the block
-        // cache size; pinning L0 keeps the hottest level resident to avoid a read-latency cliff.
-        let configure_block_cache = |block_opts: &mut BlockBasedOptions| {
-            block_opts.set_block_cache(&block_cache);
-            block_opts.set_cache_index_and_filter_blocks(true);
-            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+        // `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE=0`. The charge is checked against each
+        // cache's own capacity.
+        let entry_charge_override = std::env::var("ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE").ok();
+        let new_block_cache = |capacity: usize| {
+            let entry_charge =
+                parse_hyper_clock_entry_charge(entry_charge_override.as_deref(), capacity);
+            Cache::new_hyper_clock_cache(capacity, entry_charge)
+        };
+        let hot = new_block_cache(block_cache_size - cold_cache_bytes);
+        let cold_is_hot = cold_cache_bytes == 0;
+        let block_caches = RocksDBBlockCaches {
+            cold: if cold_is_hot {
+                hot.clone()
+            } else {
+                new_block_cache(cold_cache_bytes)
+            },
+            hot,
+            cold_is_hot,
+            capacity: block_cache_size,
         };
 
         // Hybrid Ribbon filter policy for the 4 large account/storage trie and flat-KV CFs:
@@ -3017,6 +3079,17 @@ impl RocksDBBackend {
         let mut cf_descriptors = Vec::new();
         for cf_name in &all_cfs_to_open {
             let mut cf_opts = Options::default();
+            let cache = if uses_hot_block_cache(cf_name) {
+                &block_caches.hot
+            } else {
+                &block_caches.cold
+            };
+
+            let mut block_opts = BlockBasedOptions::default();
+            block_opts.set_block_cache(cache);
+            // Bound SST metadata in the cache while keeping the newest level's metadata pinned.
+            block_opts.set_cache_index_and_filter_blocks(true);
+            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
 
             cf_opts.set_level_zero_file_num_compaction_trigger(4);
             cf_opts.set_level_zero_slowdown_writes_trigger(20);
@@ -3034,39 +3107,30 @@ impl RocksDBBackend {
                     cf_opts.set_max_write_buffer_number(4);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(32 * 1024); // 32KB blocks
                     // `engine_newPayload` looks a payload's block up by hash before the
                     // block is stored, so for every new block the lookup misses. Without
                     // a filter a miss reads an index and a data block in each level that
                     // could hold the hash; the filter rules those levels out from memory.
-                    // About 10 bits per header (some 30 MB on mainnet), kept in the shared
+                    // About 10 bits per header (some 30 MB on mainnet), kept in the hot
                     // block cache. Only SST files written after this setting carry a
                     // filter, so an existing database gains it as compaction rewrites them.
                     block_opts.set_bloom_filter(10.0, false); // 10 bits per key
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 BODIES => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(4);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(32 * 1024); // 32KB blocks
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 CANONICAL_BLOCK_HASHES | BLOCK_NUMBERS => {
                     cf_opts.set_write_buffer_size(64 * 1024 * 1024); // 64MB
                     cf_opts.set_max_write_buffer_number(3);
                     cf_opts.set_target_file_size_base(128 * 1024 * 1024); // 128MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
                     block_opts.set_bloom_filter(10.0, false);
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 TRANSACTION_LOCATIONS => {
                     cf_opts.set_write_buffer_size(64 * 1024 * 1024); // 64MB
@@ -3091,12 +3155,7 @@ impl RocksDBBackend {
                     // (Benchmarked: bloom didn't help the RMW variant either,
                     // since deep-level coverage lags and the memtable traversal
                     // floor is unaffected — see PR #6737.)
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
-                    // Bound this CF's index blocks in the shared cache too (no bloom
-                    // here, but index still grows with SST count if pinned in heap).
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 ACCOUNT_TRIE_NODES | STORAGE_TRIE_NODES => {
                     cf_opts.set_write_buffer_size(512 * 1024 * 1024); // 512MB
@@ -3109,11 +3168,8 @@ impl RocksDBBackend {
                     cf_opts.set_memtable_prefix_bloom_ratio(0.02);
                     cf_opts.set_memtable_whole_key_filtering(true);
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
                     configure_state_filter(&mut block_opts);
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 ACCOUNT_FLATKEYVALUE | STORAGE_FLATKEYVALUE => {
                     cf_opts.set_write_buffer_size(512 * 1024 * 1024); // 512MB
@@ -3126,11 +3182,8 @@ impl RocksDBBackend {
                     cf_opts.set_memtable_prefix_bloom_ratio(0.02);
                     cf_opts.set_memtable_whole_key_filtering(true);
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024); // 16KB
                     configure_state_filter(&mut block_opts);
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 ACCOUNT_CODES | ACCOUNT_CODE_METADATA => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
@@ -3144,7 +3197,6 @@ impl RocksDBBackend {
                         cf_opts.set_blob_compression_type(rocksdb::DBCompressionType::Lz4);
                     }
 
-                    let mut block_opts = BlockBasedOptions::default();
                     // Both CFs answer exact-key point lookups on the execution read path:
                     // EXT*/CALL* resolve a code hash to its bytecode or its length. The
                     // filter is what pays here, pruning the levels that cannot hold the
@@ -3166,18 +3218,13 @@ impl RocksDBBackend {
                         // used before it had an arm of its own.
                         block_opts.set_block_size(16 * 1024); // 16KB
                     }
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 RECEIPTS_V2 => {
                     cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(3);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(32 * 1024); // 32KB
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
                 _ => {
                     // Default for other CFs
@@ -3185,13 +3232,11 @@ impl RocksDBBackend {
                     cf_opts.set_max_write_buffer_number(3);
                     cf_opts.set_target_file_size_base(128 * 1024 * 1024); // 128MB
 
-                    let mut block_opts = BlockBasedOptions::default();
                     block_opts.set_block_size(16 * 1024);
-                    configure_block_cache(&mut block_opts);
-                    cf_opts.set_block_based_table_factory(&block_opts);
                 }
             }
 
+            cf_opts.set_block_based_table_factory(&block_opts);
             cf_descriptors.push(ColumnFamilyDescriptor::new(cf_name, cf_opts));
         }
 
@@ -3226,7 +3271,7 @@ impl RocksDBBackend {
             db,
             read_view,
             db_opts: stats_enabled.then(|| std::sync::Mutex::new(opts)),
-            block_cache: Some((block_cache, block_cache_size)),
+            block_caches: Some(block_caches),
             range_deletes: Arc::new(range_deletes),
         })
     }
@@ -3269,7 +3314,7 @@ impl RocksDBBackend {
             db,
             read_view,
             db_opts: None,
-            block_cache: None,
+            block_caches: None,
             range_deletes: Arc::new(Default::default()),
         })
     }
@@ -3508,11 +3553,25 @@ impl StorageBackend for RocksDBBackend {
             })
             .unwrap_or((0, 0));
 
+        let (block_cache_usage_bytes, block_cache_capacity_bytes, block_cache_pinned_bytes) =
+            match &self.block_caches {
+                Some(caches) => (
+                    caches.usage() as u64,
+                    caches.capacity as u64,
+                    caches.pinned_usage() as u64,
+                ),
+                None => (
+                    db_int("rocksdb.block-cache-usage"),
+                    db_int("rocksdb.block-cache-capacity"),
+                    db_int("rocksdb.block-cache-pinned-usage"),
+                ),
+            };
+
         Some(RocksDbStats {
             cfs,
-            block_cache_usage_bytes: db_int("rocksdb.block-cache-usage"),
-            block_cache_capacity_bytes: db_int("rocksdb.block-cache-capacity"),
-            block_cache_pinned_bytes: db_int("rocksdb.block-cache-pinned-usage"),
+            block_cache_usage_bytes,
+            block_cache_capacity_bytes,
+            block_cache_pinned_bytes,
             running_compactions: db_int("rocksdb.num-running-compactions"),
             block_cache_hits,
             block_cache_misses,
@@ -3520,11 +3579,11 @@ impl StorageBackend for RocksDBBackend {
     }
 
     fn block_cache_usage_and_capacity(&self) -> Option<(u64, u64)> {
-        let (cache, capacity) = self.block_cache.as_ref()?;
-        if *capacity == 0 {
+        let caches = self.block_caches.as_ref()?;
+        if caches.capacity == 0 {
             return None;
         }
-        Some((cache.get_usage() as u64, *capacity as u64))
+        Some((caches.usage() as u64, caches.capacity as u64))
     }
 
     fn hot_sst_filter_probe_keys(
@@ -3843,8 +3902,7 @@ impl StorageReadView for RocksDBReadTx {
             cf.as_cf(),
             keys,
             &WARM_READ_OPTS,
-            &DEFAULT_READ_OPTS,
-            true,
+            (&DEFAULT_READ_OPTS, true),
             should_stop,
             attempted_counter,
         )
@@ -4281,8 +4339,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             cf.as_cf(),
             keys,
             &self.read_opts,
-            &self.read_opts,
-            false,
+            (&self.read_opts, false),
             should_stop,
             attempted_counter,
         )
@@ -4541,6 +4598,228 @@ pub(crate) mod tests {
     /// Modest block-cache size for unit tests where production 12 GiB sizing is incidental,
     /// avoiding 128 MiB of eager `FixedHyperClockTable` metadata per parallel test DB.
     const TEST_ROCKSDB_BLOCK_CACHE_SIZE: usize = 8 * 1024 * 1024;
+
+    #[test]
+    fn cold_cache_is_carved_out_of_the_unchanged_block_cache_budget() {
+        use crate::store::rocksdb_block_cache_size_beside_flat_state_for;
+
+        const GIB: usize = 1024 * MIB;
+        for (limit, total, cold) in [
+            (31 * GIB, 10 * GIB, 64 * MIB),
+            (32 * GIB, 10 * GIB, 64 * MIB),
+            (32 * GIB + 1, 12 * GIB, 128 * MIB),
+            (64 * GIB, 12 * GIB, 128 * MIB),
+        ] {
+            let size = rocksdb_block_cache_size_beside_flat_state_for(Some(limit));
+            assert_eq!(size, total);
+            assert_eq!(cold_block_cache_bytes(size, Some(limit)), cold);
+        }
+        // Unknown memory limit: the 12 GiB ceiling, sized as an unconstrained host.
+        let size = rocksdb_block_cache_size_beside_flat_state_for(None);
+        assert_eq!(size, 12 * GIB);
+        assert_eq!(cold_block_cache_bytes(size, None), 128 * MIB);
+    }
+
+    #[test]
+    fn small_block_cache_budgets_give_an_eighth_to_the_cold_cache() {
+        const GIB: usize = 1024 * MIB;
+        for (total, constrained, unconstrained) in [
+            (0, 0, 0),
+            (7, 0, 0),
+            (MIB / 2, MIB / 16, MIB / 16),
+            (2 * MIB, MIB / 4, MIB / 4),
+            (8 * MIB, MIB, MIB),
+            (16 * MIB, 2 * MIB, 2 * MIB),
+            (256 * MIB, 32 * MIB, 32 * MIB),
+            (256 * MIB + 8, 32 * MIB + 1, 32 * MIB + 1),
+            (512 * MIB, 64 * MIB, 64 * MIB),
+            (GIB, 64 * MIB, 128 * MIB),
+            (2 * GIB, 64 * MIB, 128 * MIB),
+        ] {
+            assert_eq!(cold_block_cache_bytes(total, Some(31 * GIB)), constrained);
+            assert_eq!(cold_block_cache_bytes(total, None), unconstrained);
+        }
+    }
+
+    #[test]
+    fn cold_cache_share_never_shrinks_as_the_budget_grows() {
+        const GIB: usize = 1024 * MIB;
+        for limit in [Some(31 * GIB), Some(64 * GIB), None] {
+            let mut previous = 0;
+            // Steps of 1 MiB - 1 byte cross every MiB boundary off its alignment,
+            // including 256 MiB, 512 MiB and 1 GiB.
+            for total in (0..=2 * GIB).step_by(MIB - 1) {
+                let cold = cold_block_cache_bytes(total, limit);
+                assert!(cold >= previous, "{total} bytes: {cold} < {previous}");
+                assert!(cold <= total / 8, "{total} bytes: {cold} > an eighth");
+                previous = cold;
+            }
+        }
+    }
+
+    #[test]
+    fn header_lookups_and_execution_state_use_the_hot_block_cache() {
+        let hot = [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+            ACCOUNT_CODES,
+            ACCOUNT_CODE_METADATA,
+            HEADERS,
+            BLOCK_NUMBERS,
+            CANONICAL_BLOCK_HASHES,
+        ];
+        for table in TABLES {
+            assert_eq!(uses_hot_block_cache(table), hot.contains(&table), "{table}");
+        }
+    }
+
+    #[test]
+    fn disk_reads_fill_only_the_cache_their_column_family_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let value = vec![7; 16 * 1024];
+        let capacity = 16 * MIB;
+        let hot = [HEADERS, BLOCK_NUMBERS, CANONICAL_BLOCK_HASHES];
+        let cold = [
+            BODIES,
+            RECEIPTS_V2,
+            STATE_HISTORY,
+            TRANSACTION_LOCATIONS,
+            BLOCK_ACCESS_LISTS,
+        ];
+        {
+            let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            for &table in hot.iter().chain(&cold) {
+                tx.put(table, b"key", &value).unwrap();
+            }
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        // Reopen so every read below is served from an SST file, not the memtable.
+        let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+        let caches = backend.block_caches.as_ref().unwrap();
+        let live = backend.begin_read().unwrap();
+        for &table in hot.iter().chain(&cold) {
+            let hot_before = caches.hot.get_usage();
+            let cold_before = caches.cold.get_usage();
+            assert_eq!(
+                live.get(table, b"key").unwrap().as_deref(),
+                Some(value.as_slice())
+            );
+            if hot.contains(&table) {
+                assert!(caches.hot.get_usage() > hot_before, "{table}");
+                assert_eq!(caches.cold.get_usage(), cold_before, "{table}");
+            } else {
+                assert!(caches.cold.get_usage() > cold_before, "{table}");
+                assert_eq!(caches.hot.get_usage(), hot_before, "{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn block_access_list_no_cache_reads_leave_the_cold_cache_untouched() {
+        use crate::store::Store;
+        use ethrex_common::Address;
+        use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList};
+        use ethrex_rlp::encode::RLPEncode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capacity = 16 * MIB;
+        let hash = H256::repeat_byte(0xba);
+        let bal = BlockAccessList::from_accounts(
+            (1..=64)
+                .map(|n| AccountChanges::new(Address::from_low_u64_be(n)))
+                .collect(),
+        );
+        {
+            let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(BLOCK_ACCESS_LISTS, hash.as_bytes(), &bal.encode_to_vec())
+                .unwrap();
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        // Reopen so the list is read from an SST file, not the memtable.
+        let backend = Arc::new(RocksDBBackend::open(dir.path(), capacity).unwrap());
+        let store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+        let caches = backend.block_caches.as_ref().unwrap();
+
+        let cold_before = caches.cold.get_usage();
+        let uncached = store.get_block_access_list_no_cache(hash).unwrap();
+        assert_eq!(uncached.as_ref(), Some(&bal));
+        assert_eq!(caches.cold.get_usage(), cold_before);
+        assert_eq!(
+            store.get_block_access_list_no_cache(H256::zero()).unwrap(),
+            None
+        );
+
+        // The canonical read of the same row does fill the cold cache, so the read above
+        // went to disk and returned what the canonical read returns.
+        assert_eq!(store.get_block_access_list(hash).unwrap(), uncached);
+        assert!(caches.cold.get_usage() > cold_before);
+    }
+
+    #[test]
+    fn cold_reads_and_non_filling_snapshot_reads_leave_the_hot_cache_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_value = vec![1; 16 * 1024];
+        let new_value = vec![2; 16 * 1024];
+        let capacity = 16 * MIB;
+        {
+            let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, b"key", &old_value).unwrap();
+            tx.put(BODIES, b"key", &old_value).unwrap();
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        let backend = RocksDBBackend::open(dir.path(), capacity).unwrap();
+        let snapshot = backend.begin_snapshot_read().unwrap();
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(ACCOUNT_TRIE_NODES, b"key", &new_value).unwrap();
+        tx.commit().unwrap();
+        let caches = backend.block_caches.as_ref().unwrap();
+        let hot_before = caches.hot.get_usage();
+        let cold_before = caches.cold.get_usage();
+        let live = backend.begin_read().unwrap();
+        assert_eq!(
+            live.get(BODIES, b"key").unwrap().as_deref(),
+            Some(old_value.as_slice())
+        );
+        assert!(caches.cold.get_usage() > cold_before);
+        assert_eq!(caches.hot.get_usage(), hot_before);
+
+        assert_eq!(
+            live.get(ACCOUNT_TRIE_NODES, b"key").unwrap(),
+            Some(new_value)
+        );
+        assert!(
+            snapshot
+                .get_pinned_no_cache_with(ACCOUNT_TRIE_NODES, b"key", &mut |value| {
+                    assert_eq!(value, old_value);
+                })
+                .unwrap()
+        );
+        assert_eq!(caches.hot.get_usage(), hot_before);
+        assert_eq!(
+            snapshot.get(ACCOUNT_TRIE_NODES, b"key").unwrap(),
+            Some(old_value)
+        );
+        assert!(caches.hot.get_usage() > hot_before);
+
+        let stats = backend.db_stats().unwrap();
+        assert_eq!(stats.block_cache_capacity_bytes, capacity as u64);
+        assert_eq!(
+            stats.block_cache_usage_bytes,
+            (caches.hot.get_usage() + caches.cold.get_usage()) as u64
+        );
+        assert_eq!(
+            stats.block_cache_pinned_bytes,
+            (caches.hot.get_pinned_usage() + caches.cold.get_pinned_usage()) as u64
+        );
+    }
 
     /// A column family that receives only range deletes SHALL be flushed once its
     /// memtable holds `MAX_RANGE_DELETES_BEFORE_FLUSH` of them. Without the limit
@@ -8382,7 +8661,8 @@ pub(crate) mod tests {
     #[test]
     fn open_handles_tiny_test_and_production_block_cache_sizes() {
         // Exercise tiny positive capacities (Auto fallback), test sizes (8/16 MiB Fixed),
-        // and the 512 MiB production floor (Fixed with 8 MiB upfront metadata across 16 shards).
+        // and the 512 MiB production floor (Fixed with 5 MiB upfront metadata across the hot
+        // and cold caches).
         for cap in [
             1,
             16 * 1024 - 1,
@@ -8397,11 +8677,12 @@ pub(crate) mod tests {
 
             let initial_stats = backend.db_stats().expect("initial db_stats");
             if cap == crate::store::MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES {
-                // 512 MiB = 16 shards × 8,192 slots × 64 B = exactly 8 MiB upfront Fixed metadata.
+                // 512 MiB = 448 MiB hot (8 shards × 8,192 slots × 64 B = 4 MiB) + 64 MiB cold
+                // (2 shards × 8,192 slots × 64 B = 1 MiB) = exactly 5 MiB upfront Fixed metadata.
                 assert_eq!(
                     initial_stats.block_cache_usage_bytes,
-                    8 * 1024 * 1024,
-                    "expected 8 MiB FixedHyperClockTable upfront metadata at 512 MiB"
+                    5 * 1024 * 1024,
+                    "expected 5 MiB FixedHyperClockTable upfront metadata at 512 MiB"
                 );
             }
 
@@ -8508,21 +8789,25 @@ pub(crate) mod tests {
 
         match mode.as_str() {
             "fixed" => {
-                // At 16 MiB (1 shard) and 10 KiB estimated entry charge, FixedHyperClockTable
-                // allocates 4,096 slots * 64 B = 256 KiB upfront metadata on an empty DB.
+                // At 16 MiB and 10 KiB estimated entry charge, FixedHyperClockTable allocates
+                // 2,048 slots * 64 B = 128 KiB for the 14 MiB hot cache plus 512 slots * 64 B =
+                // 32 KiB for the 2 MiB cold cache (1 shard each) = 160 KiB upfront metadata on
+                // an empty DB.
                 assert_eq!(
                     stats.block_cache_usage_bytes,
-                    256 * 1024,
-                    "expected FixedHyperClockTable 256 KiB upfront metadata at 16 MiB, got {}",
+                    160 * 1024,
+                    "expected FixedHyperClockTable 160 KiB upfront metadata at 16 MiB, got {}",
                     stats.block_cache_usage_bytes
                 );
             }
             "auto" => {
-                // AutoHyperClockTable starts with a single memory page (4 KiB on x86_64, up to
-                // 64 KiB on 64 KiB page systems), well below FixedHyperClockTable's 256 KiB.
+                // AutoHyperClockTable starts with a single memory page per cache (4 KiB on
+                // x86_64, up to 64 KiB on 64 KiB page systems), so the hot and cold caches hold
+                // at most 128 KiB, below FixedHyperClockTable's 160 KiB.
                 assert!(
-                    stats.block_cache_usage_bytes > 0 && stats.block_cache_usage_bytes <= 64 * 1024,
-                    "expected AutoHyperClockTable single-page initial metadata (<= 64 KiB), got {}",
+                    stats.block_cache_usage_bytes > 0
+                        && stats.block_cache_usage_bytes <= 2 * 64 * 1024,
+                    "expected AutoHyperClockTable single-page initial metadata per cache (<= 128 KiB), got {}",
                     stats.block_cache_usage_bytes
                 );
             }

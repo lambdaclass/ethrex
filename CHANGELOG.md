@@ -14,6 +14,8 @@
 
 ### 2026-12-08
 
+- Protect execution state by partitioning the RocksDB block cache and disabling cache fills for snap serving: paired live mainnet block time improves 15.073 → 14.896 ms (−1.18% raw, −3.44% net), with 19.4% fewer NVMe read bytes; block time remains neutral under a 31 GiB memory limit.
+
 - Extend reactive read-ahead to wave-2 and non-publishing prelaunch runs, start the server earlier, and separate reactive triggers from store classification: 5,000-block cold mainnet replay total time −8.72%; paired live mainnet block time 20.64 → 20.47 ms (−0.80%), with p99 down 11.0% under a 31 GiB memory limit.
 
 - Reduce merkle drain by flushing streaming updates based on gas and pending storage writes, batching shard messages, and prefetching while peers finish routing: 2,000-block mainnet replay with 24 threads and warm caches improves block time 13.01 → 12.845 ms (−1.27%); a 375-block paired live mainnet soak on a node limited to 31 GiB RAM improves block time 19.87 → 19.29 ms (−2.91%, 95% CI [−4.02%, −1.83%]), with merkle drain down 9.12% and block-time p99 down 7.82%.

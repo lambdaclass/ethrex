@@ -1639,7 +1639,7 @@ impl FlatStateCacheBudget {
     }
 }
 
-fn is_constrained(memory_limit: usize) -> bool {
+pub(crate) fn is_constrained(memory_limit: usize) -> bool {
     (FLAT_STATE_CACHE_MIN_MEMORY_BYTES..=CONSTRAINED_MEMORY_MAX_BYTES).contains(&memory_limit)
 }
 
@@ -3950,6 +3950,19 @@ impl Store {
     }
 
     pub fn get_account_code(&self, code_hash: H256) -> Result<Option<Code>, StoreError> {
+        self.read_account_code(code_hash, true)
+    }
+
+    /// Reads bytecode from the write buffer, the code cache, or disk without populating caches.
+    pub fn get_account_code_no_cache(&self, code_hash: H256) -> Result<Option<Code>, StoreError> {
+        self.read_account_code(code_hash, false)
+    }
+
+    fn read_account_code(
+        &self,
+        code_hash: H256,
+        fill_cache: bool,
+    ) -> Result<Option<Code>, StoreError> {
         if let Some(code) = self.buffer()?.get_code(&code_hash) {
             return Ok(Some(code));
         }
@@ -3962,22 +3975,31 @@ impl Store {
         let io_start =
             ethrex_common::utils::backend_read_metrics::is_active().then(std::time::Instant::now);
         let mut io_elapsed = None;
-        self.backend
-            .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |bytes| {
-                // Stop timing before RLP/jumpdest decoding so legacy bitmap reconstruction
-                // CPU time is never charged to backend disk latency.
-                if let Some(start) = io_start {
-                    io_elapsed = Some(start.elapsed());
-                }
-                decoded = Some((|| {
-                    let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
-                    let (jumpdests, was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
-                    Ok((
-                        Code::from_parts_unchecked(code_hash, bytecode_slice, jumpdests),
-                        was_legacy,
-                    ))
-                })());
-            })?;
+        let mut decode = |bytes: &[u8]| {
+            // Stop timing before RLP/jumpdest decoding so legacy bitmap reconstruction
+            // CPU time is never charged to backend disk latency.
+            if let Some(start) = io_start {
+                io_elapsed = Some(start.elapsed());
+            }
+            decoded = Some((|| {
+                let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
+                let (jumpdests, was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
+                Ok((
+                    Code::from_parts_unchecked(code_hash, bytecode_slice, jumpdests),
+                    was_legacy,
+                ))
+            })());
+        };
+        if fill_cache {
+            self.backend
+                .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut decode)?;
+        } else {
+            self.backend.get_pinned_no_cache_with(
+                ACCOUNT_CODES,
+                code_hash.as_bytes(),
+                &mut decode,
+            )?;
+        }
         if let Some(start) = io_start {
             ethrex_common::utils::backend_read_metrics::record_duration(
                 io_elapsed.unwrap_or_else(|| start.elapsed()),
@@ -3987,6 +4009,9 @@ impl Store {
             return Ok(None);
         };
         let (code, was_legacy) = res?;
+        if !fill_cache {
+            return Ok(Some(code));
+        }
 
         // Self-heal a legacy (pre-bitmap) row so the jumpdest recompute above is
         // paid at most once. Fire-and-forget, and only when a Tokio runtime is
@@ -7275,6 +7300,24 @@ impl Store {
         }
     }
 
+    /// Returns the block access list for a given block hash, if stored, without
+    /// populating the block caches. For serving peers, whose requests reach historical
+    /// lists that block import will not read again.
+    pub fn get_block_access_list_no_cache(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<BlockAccessList>, StoreError> {
+        let mut decoded = None;
+        self.backend.get_pinned_no_cache_with(
+            BLOCK_ACCESS_LISTS,
+            block_hash.as_bytes(),
+            &mut |bytes| decoded = Some(BlockAccessList::decode(bytes)),
+        )?;
+        decoded
+            .transpose()
+            .map_err(|e| StoreError::Custom(format!("Failed to decode BAL: {e}")))
+    }
+
     /// Fetches block access lists for a slice of block hashes, preserving order.
     ///
     /// Returns `None` at any position where the BAL is unavailable (unknown block,
@@ -9110,7 +9153,7 @@ impl Store {
         let stop_check = || expiry.is_expired() || handoff.is_sealed();
         let view = match self.try_bind_flat_reads_inner(
             parent_state_root,
-            false,
+            UnreachableState::Skip,
             ReadViewMode::Normal,
             Some(&stop_check),
         )? {
@@ -9908,11 +9951,7 @@ impl Store {
         state_root: H256,
         starting_address: H256,
     ) -> Result<impl Iterator<Item = (H256, AccountState)>, StoreError> {
-        let mut iter = self.open_locked_state_trie(state_root)?.into_iter();
-        iter.advance(starting_address.0.to_vec())?;
-        Ok(iter.content().map_while(|(path, value)| {
-            Some((H256::from_slice(&path), AccountState::decode(&value).ok()?))
-        }))
+        iter_trie_content_from(self.open_locked_state_trie(state_root)?, starting_address)
     }
 
     // Returns an iterator across all accounts in the state trie given by the state_root
@@ -9937,13 +9976,9 @@ impl Store {
             return Ok(None);
         };
         let storage_root = AccountState::decode(&account_rlp)?.storage_root;
-        let mut iter = self
-            .open_locked_storage_trie(hashed_address, state_root, storage_root)?
-            .into_iter();
-        iter.advance(starting_slot.0.to_vec())?;
-        Ok(Some(iter.content().map_while(|(path, value)| {
-            Some((H256::from_slice(&path), U256::decode(&value).ok()?))
-        })))
+        let storage_trie =
+            self.open_locked_storage_trie(hashed_address, state_root, storage_root)?;
+        Ok(Some(iter_trie_content_from(storage_trie, starting_slot)?))
     }
 
     // Returns an iterator across all accounts in the state trie given by the state_root
@@ -9963,11 +9998,7 @@ impl Store {
         last_hash: Option<H256>,
     ) -> Result<Vec<Vec<u8>>, StoreError> {
         let state_trie = self.open_state_trie(state_root)?;
-        let mut proof = state_trie.get_proof(starting_hash.as_bytes())?;
-        if let Some(last_hash) = last_hash {
-            proof.extend_from_slice(&state_trie.get_proof(last_hash.as_bytes())?);
-        }
-        Ok(proof)
+        trie_range_proof(&state_trie, starting_hash, last_hash)
     }
 
     pub fn get_storage_range_proof(
@@ -9983,11 +10014,11 @@ impl Store {
         };
         let storage_root = AccountState::decode(&account_rlp)?.storage_root;
         let storage_trie = self.open_storage_trie(hashed_address, state_root, storage_root)?;
-        let mut proof = storage_trie.get_proof(starting_hash.as_bytes())?;
-        if let Some(last_hash) = last_hash {
-            proof.extend_from_slice(&storage_trie.get_proof(last_hash.as_bytes())?);
-        }
-        Ok(Some(proof))
+        Ok(Some(trie_range_proof(
+            &storage_trie,
+            starting_hash,
+            last_hash,
+        )?))
     }
 
     /// Receives the root of the state trie and a list of paths where the first path will correspond to a path in the state trie
@@ -10160,7 +10191,10 @@ impl Store {
     /// snapshot when `disk_root == EMPTY_TRIE_HASH` (so pre-seeded storage tries on an
     /// empty-account store remain readable), and isolates with [`EmptyReadView`] when disk holds
     /// a non-empty state root.
-    fn bind_empty_state_snapshot(&self) -> Result<FlatReadView, StoreError> {
+    fn bind_empty_state_snapshot(
+        &self,
+        view_mode: ReadViewMode,
+    ) -> Result<FlatReadView, StoreError> {
         self.wait_for_pending_trie_root(EMPTY_TRIE_HASH)?;
         let mut attempts = 0u32;
         loop {
@@ -10170,7 +10204,7 @@ impl Store {
                 .read()
                 .map_err(|_| StoreError::LockError)?
                 .clone();
-            let disk = self.backend.begin_snapshot_read()?;
+            let disk = self.open_snapshot_read_view(view_mode)?;
             let consistent = start.binds_one_state(self.trie_commits.marker(), |committing| {
                 trie_cache.chain_passes_through(EMPTY_TRIE_HASH, committing)
             });
@@ -10218,6 +10252,44 @@ impl Store {
     ///   unreachable / orphaned layers are rejected consistently with [`Self::has_state_root`] and
     ///   [`Self::pin_state`].
     pub fn open_trie_read_context(&self, state_root: H256) -> Result<TrieReadContext, StoreError> {
+        self.open_trie_read_context_inner(
+            state_root,
+            ReadViewMode::Normal,
+            UnreachableState::Reject,
+        )
+    }
+
+    /// Pins a trie read context whose disk reads leave the block caches untouched.
+    pub fn open_trie_read_context_no_cache(
+        &self,
+        state_root: H256,
+    ) -> Result<TrieReadContext, StoreError> {
+        self.open_trie_read_context_inner(
+            state_root,
+            ReadViewMode::NoCache,
+            UnreachableState::Reject,
+        )
+    }
+
+    /// Pins the iterator and proof reads for a Snap range request to the same snapshot.
+    /// Unreachable roots are examined through the trie with flat-KV shortcuts disabled.
+    pub fn open_snap_range_read_context(
+        &self,
+        state_root: H256,
+    ) -> Result<TrieReadContext, StoreError> {
+        self.open_trie_read_context_inner(
+            state_root,
+            ReadViewMode::NoCache,
+            UnreachableState::TrieOnly,
+        )
+    }
+
+    fn open_trie_read_context_inner(
+        &self,
+        state_root: H256,
+        view_mode: ReadViewMode,
+        unreachable: UnreachableState,
+    ) -> Result<TrieReadContext, StoreError> {
         if state_root == EMPTY_TRIE_HASH {
             let FlatReadView {
                 last_written,
@@ -10225,7 +10297,7 @@ impl Store {
                 disk: read_view,
                 commit_generation,
                 ..
-            } = self.bind_empty_state_snapshot()?;
+            } = self.bind_empty_state_snapshot(view_mode)?;
             let pinned_root = cache.pin_root(state_root);
             return Ok(TrieReadContext {
                 store: self.clone(),
@@ -10248,10 +10320,11 @@ impl Store {
             disk,
             commit_generation,
             reaches_disk_root,
-        } = self.bind_flat_reads(state_root)?;
+        } = self.bind_flat_reads_with_options(state_root, view_mode, unreachable)?;
         // For an uncached overlay pivot (`!reaches_disk_root && !trie_cache.contains(state_root)`),
         // verify that the overlay actually reconstructs `state_root` (matching
         // `has_state_root` and `pin_state`).
+        let mut trie_only = false;
         if !reaches_disk_root && !trie_cache.contains(state_root) {
             let check_trie = self.open_state_trie_shared(
                 state_root,
@@ -10260,16 +10333,19 @@ impl Store {
                 Vec::new(),
             )?;
             if !trie_holds_root(&check_trie, state_root)? {
-                return Err(StoreError::Custom(format!(
-                    "cannot read state {state_root:#x}: overlay does not reconstruct root"
-                )));
+                if unreachable != UnreachableState::TrieOnly {
+                    return Err(StoreError::Custom(format!(
+                        "cannot read state {state_root:#x}: overlay does not reconstruct root"
+                    )));
+                }
+                trie_only = true;
             }
         }
         // Even when `disk_root == EMPTY_TRIE_HASH`, a descendant whose layer chain passes through
         // `EMPTY_TRIE_HASH` must disable flat-KV and live-read cache reuse so stale flat-KV rows
         // from a previously-emptied disk state never leak into recreated accounts.
         let (last_written, storage_flat_trusted, live_reads_safe) =
-            if trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
+            if trie_only || trie_cache.chain_passes_through(state_root, EMPTY_TRIE_HASH) {
                 (Vec::new(), false, false)
             } else {
                 (
@@ -10675,18 +10751,16 @@ impl Store {
                 if should_stop.is_some_and(|f| f()) {
                     return Ok(PinStateOutcome::Cancelled);
                 }
-                let raw_view = self.backend.begin_snapshot_read()?;
-                let read_view = wrap_read_view(raw_view, view_mode);
+                let read_view = self.open_snapshot_read_view(view_mode)?;
                 (Vec::new(), cache, read_view, start.generation)
             } else {
                 let FlatReadView {
                     last_written,
                     trie_cache: cache,
-                    disk,
+                    disk: read_view,
                     commit_generation,
                     ..
-                } = self.bind_empty_state_snapshot()?;
-                let read_view = wrap_read_view(disk, view_mode);
+                } = self.bind_empty_state_snapshot(view_mode)?;
                 (last_written, cache, read_view, commit_generation)
             };
             let pinned_root = cache.pin_root(state_root);
@@ -10726,7 +10800,12 @@ impl Store {
             disk: read_view,
             commit_generation,
             reaches_disk_root,
-        } = match self.try_bind_flat_reads_inner(state_root, false, view_mode, should_stop)? {
+        } = match self.try_bind_flat_reads_inner(
+            state_root,
+            UnreachableState::Skip,
+            view_mode,
+            should_stop,
+        )? {
             BindFlatReadsOutcome::Ready(view) => view,
             BindFlatReadsOutcome::Unavailable => return Ok(PinStateOutcome::Unavailable),
             BindFlatReadsOutcome::Pending => return Ok(PinStateOutcome::Pending),
@@ -11458,7 +11537,20 @@ impl Store {
     /// Keys the flat tables cannot answer are read from the trie through the same view, so
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
-        match self.try_bind_flat_reads_inner(state_root, true, ReadViewMode::Normal, None)? {
+        self.bind_flat_reads_with_options(
+            state_root,
+            ReadViewMode::Normal,
+            UnreachableState::Reject,
+        )
+    }
+
+    fn bind_flat_reads_with_options(
+        &self,
+        state_root: H256,
+        view_mode: ReadViewMode,
+        unreachable: UnreachableState,
+    ) -> Result<FlatReadView, StoreError> {
+        match self.try_bind_flat_reads_inner(state_root, unreachable, view_mode, None)? {
             BindFlatReadsOutcome::Ready(view) => Ok(view),
             _ => Err(StoreError::Custom(format!(
                 "cannot read state {state_root:#x}: its layers do not lead to the disk root"
@@ -11467,16 +11559,31 @@ impl Store {
     }
 
     fn try_bind_flat_reads(&self, state_root: H256) -> Result<Option<FlatReadView>, StoreError> {
-        match self.try_bind_flat_reads_inner(state_root, false, ReadViewMode::Normal, None)? {
+        match self.try_bind_flat_reads_inner(
+            state_root,
+            UnreachableState::Skip,
+            ReadViewMode::Normal,
+            None,
+        )? {
             BindFlatReadsOutcome::Ready(view) => Ok(Some(view)),
             _ => Ok(None),
         }
     }
 
+    fn open_snapshot_read_view(
+        &self,
+        view_mode: ReadViewMode,
+    ) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        Ok(wrap_read_view(
+            self.backend.begin_snapshot_read()?,
+            view_mode,
+        ))
+    }
+
     fn try_bind_flat_reads_inner(
         &self,
         state_root: H256,
-        err_on_unreachable: bool,
+        unreachable: UnreachableState,
         view_mode: ReadViewMode,
         should_stop: Option<&dyn Fn() -> bool>,
     ) -> Result<BindFlatReadsOutcome, StoreError> {
@@ -11547,8 +11654,7 @@ impl Store {
             }
             #[cfg(test)]
             flat_read_cache_cloned();
-            let raw_disk = self.backend.begin_snapshot_read()?;
-            let disk = wrap_read_view(raw_disk, view_mode);
+            let disk = self.open_snapshot_read_view(view_mode)?;
             // Verify `fkv_table_gen` did not advance while opening the snapshot; if a flat-KV
             // clear or reorg invalidation overlapped, disable all flat-KV reads on this view so
             // it never trusts stale flags against a cleared table. Also re-check
@@ -11608,13 +11714,20 @@ impl Store {
             let reaches_disk_root = reaches_disk_root || FLAT_READ_CHECKS_OFF.get();
             let reaches_overlay = trie_cache.overlay_serves(state_root);
             if !(reaches_disk_root || reaches_overlay) {
-                if err_on_unreachable {
-                    return Err(StoreError::Custom(format!(
-                        "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
-                         which its layers do not lead to"
-                    )));
+                match unreachable {
+                    UnreachableState::Reject => {
+                        return Err(StoreError::Custom(format!(
+                            "cannot read state {state_root:#x}: the disk holds state {disk_root:#x}, \
+                             which its layers do not lead to"
+                        )));
+                    }
+                    UnreachableState::Skip => return Ok(BindFlatReadsOutcome::Unavailable),
+                    UnreachableState::TrieOnly => {
+                        last_written.clear();
+                        fkv_complete = false;
+                        storage_flat_trusted = false;
+                    }
                 }
-                return Ok(BindFlatReadsOutcome::Unavailable);
             }
             #[cfg(test)]
             flat_read_view_bound();
@@ -12305,6 +12418,29 @@ fn wrap_read_view(raw: Arc<dyn StorageReadView>, mode: ReadViewMode) -> Arc<dyn 
     }
 }
 
+fn iter_trie_content_from<T: RLPDecode>(
+    trie: Trie,
+    start: H256,
+) -> Result<impl Iterator<Item = (H256, T)>, StoreError> {
+    let mut iter = trie.into_iter();
+    iter.advance(start.0.to_vec())?;
+    Ok(iter
+        .content()
+        .map_while(|(path, value)| Some((H256::from_slice(&path), T::decode(&value).ok()?))))
+}
+
+fn trie_range_proof(
+    trie: &Trie,
+    starting_hash: H256,
+    last_hash: Option<H256>,
+) -> Result<Vec<Vec<u8>>, StoreError> {
+    let mut proof = trie.get_proof(starting_hash.as_bytes())?;
+    if let Some(last_hash) = last_hash {
+        proof.extend(trie.get_proof(last_hash.as_bytes())?);
+    }
+    Ok(proof)
+}
+
 /// Outcome of [`Store::warm_account_code_speculative`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeculativeCodeWarm {
@@ -12532,6 +12668,53 @@ impl TrieReadContext {
         self.state_root
     }
 
+    pub fn iter_accounts_from(
+        &self,
+        start: H256,
+    ) -> Result<impl Iterator<Item = (H256, AccountState)>, StoreError> {
+        iter_trie_content_from(self.open_state_trie()?, start)
+    }
+
+    pub fn get_account_range_proof(
+        &self,
+        start: H256,
+        last: Option<H256>,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
+        trie_range_proof(&self.open_state_trie()?, start, last)
+    }
+
+    fn open_storage_trie_for_account(
+        &self,
+        hashed_address: H256,
+    ) -> Result<Option<Trie>, StoreError> {
+        let Some(account) = self.open_state_trie()?.get(hashed_address.as_bytes())? else {
+            return Ok(None);
+        };
+        let storage_root = AccountState::decode(&account)?.storage_root;
+        Ok(Some(self.open_storage_trie(hashed_address, storage_root)?))
+    }
+
+    pub fn iter_storage_from(
+        &self,
+        hashed_address: H256,
+        start: H256,
+    ) -> Result<Option<impl Iterator<Item = (H256, U256)>>, StoreError> {
+        self.open_storage_trie_for_account(hashed_address)?
+            .map(|trie| iter_trie_content_from(trie, start))
+            .transpose()
+    }
+
+    pub fn get_storage_range_proof(
+        &self,
+        hashed_address: H256,
+        start: H256,
+        last: Option<H256>,
+    ) -> Result<Option<Vec<Vec<u8>>>, StoreError> {
+        self.open_storage_trie_for_account(hashed_address)?
+            .map(|trie| trie_range_proof(&trie, start, last))
+            .transpose()
+    }
+
     /// Returns `true` iff this context reads directly through disk (`live_reads_safe`), no trie
     /// commit was in progress at `since_generation`, and no trie commit or deep-reorg overlay
     /// swap has occurred between `since_generation` and now.
@@ -12685,6 +12868,13 @@ enum PendingCheck {
     Ready,
     Pending,
     Contended,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnreachableState {
+    Reject,
+    Skip,
+    TrieOnly,
 }
 
 enum BindFlatReadsOutcome {
@@ -17015,6 +17205,88 @@ mod account_code_tests {
 
     const JUMPDEST: u8 = 0x5b;
     const PUSH1: u8 = 0x60;
+
+    #[test]
+    fn no_cache_code_reads_use_resident_hits_and_leave_disk_hits_uncached() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let make_code = |tag| {
+            Code::from_bytecode(
+                bytes::Bytes::from(vec![PUSH1, tag, JUMPDEST]),
+                &ethrex_crypto::NativeCrypto,
+            )
+        };
+        let buffered = make_code(1);
+        let cached = make_code(2);
+        let persisted = make_code(3);
+        let legacy = make_code(4);
+        mutate_block_buffer(&store.block_data_buffer, |buffer| {
+            assert!(
+                buffer
+                    .insert(
+                        Block {
+                            header: BlockHeader::default(),
+                            body: Default::default(),
+                        },
+                        vec![],
+                        vec![(buffered.hash, buffered.clone())],
+                    )
+                    .is_some()
+            );
+        })
+        .unwrap();
+        store
+            .account_code_cache
+            .shard(&cached.hash)
+            .unwrap()
+            .insert(&cached)
+            .unwrap();
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.put(
+            ACCOUNT_CODES,
+            persisted.hash.as_bytes(),
+            &encode_code(&persisted),
+        )
+        .unwrap();
+        tx.put(
+            ACCOUNT_CODES,
+            legacy.hash.as_bytes(),
+            &encode_code_legacy(&legacy),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(
+            store.get_account_code_no_cache(buffered.hash).unwrap(),
+            Some(buffered)
+        );
+        assert_eq!(
+            store.get_account_code_no_cache(cached.hash).unwrap(),
+            Some(cached)
+        );
+        for code in [persisted, legacy] {
+            let hash = code.hash;
+            assert_eq!(
+                store.get_account_code_no_cache(hash).unwrap().as_ref(),
+                Some(&code)
+            );
+            assert!(
+                !store
+                    .account_code_cache
+                    .shard(&hash)
+                    .unwrap()
+                    .contains(&hash)
+            );
+            assert_eq!(store.get_account_code(hash).unwrap(), Some(code));
+            assert!(
+                store
+                    .account_code_cache
+                    .shard(&hash)
+                    .unwrap()
+                    .contains(&hash)
+            );
+        }
+        assert_eq!(store.get_account_code_no_cache(H256::zero()).unwrap(), None);
+    }
 
     /// `EXTCODESIZE` resolves a length through [`Store::get_code_metadata`], and
     /// execution runs on rayon workers, which are not inside a Tokio runtime. A hash
@@ -21703,6 +21975,10 @@ mod flat_batch_read_tests {
                 DEFAULT_PERSIST_CHANNEL_CAPACITY,
             )
             .unwrap();
+            // Trust the fixture's flat rows while keeping its narrow frontier to exercise
+            // both read paths in one batch.
+            store.fkv_complete.store(true, Ordering::Release);
+            store.fkv_wipe_clean.store(true, Ordering::Release);
             let storage_root =
                 write_storage_value(&store, uncovered, EMPTY_TRIE_HASH, slot, U256::from(1));
             let root = write_accounts(
@@ -21760,6 +22036,36 @@ mod flat_batch_read_tests {
                 .unwrap(),
             vec![Some(U256::from(1)), Some(U256::from(1))]
         );
+    }
+
+    #[test]
+    fn snap_range_context_keeps_iterators_and_proofs_on_the_original_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new_with_config(
+            dir.path(),
+            EngineType::RocksDB,
+            StoreConfig::with_rocksdb_block_cache_size(16 * 1024 * 1024),
+        )
+        .unwrap();
+        let address = address(1);
+        let hashed_address = hash_address_fixed(&address);
+        let root = write_accounts(&store, EMPTY_TRIE_HASH, &[(address, account(1))]);
+        let expected = store
+            .get_account_range_proof(root, H256::zero(), Some(hashed_address))
+            .unwrap();
+        let context = store.open_snap_range_read_context(root).unwrap();
+        let iter = context.iter_accounts_from(H256::zero()).unwrap();
+
+        let updated_root = write_accounts(&store, root, &[(address, account(2))]);
+        assert_ne!(root, updated_root);
+        assert_eq!(iter.collect::<Vec<_>>(), vec![(hashed_address, account(1))]);
+        assert_eq!(
+            context
+                .get_account_range_proof(H256::zero(), Some(hashed_address))
+                .unwrap(),
+            expected
+        );
+        assert!(store.open_trie_read_context_no_cache(root).is_err());
     }
 
     /// When one spawned flat-to-trie fallback chunk fails and another panics, the batch SHALL
@@ -21868,6 +22174,9 @@ mod flat_batch_read_tests {
             // The flat tables cover every slot of `covered` and nothing of `uncovered`.
             let frontier = prefixed_storage_leaf_key(&hash_address_fixed(&covered), &[0xff; 32]);
             let store = store_with_frontier(dir.path(), &frontier, 0, 0);
+            // Trust the fixture's flat rows while retaining the account-specific frontier.
+            store.fkv_complete.store(true, Ordering::Release);
+            store.fkv_wipe_clean.store(true, Ordering::Release);
             let mut tx = store.backend.begin_write().unwrap();
             tx.put(
                 STORAGE_FLATKEYVALUE,
@@ -21908,9 +22217,12 @@ mod flat_batch_read_tests {
             let committer = store.clone();
             let commit = move || {
                 let trie = committer.trie_cache.read().unwrap().clone();
+                // Keep the generator from rebuilding the synthetic flat rows during the test.
+                let (fkv_control, fkv_receiver) = sync_channel(1);
+                drop(fkv_receiver);
                 commit_to_disk(
                     committer.backend.as_ref(),
-                    &committer.flatkeyvalue_control_tx,
+                    &fkv_control,
                     &committer.trie_cache,
                     &committer.trie_commits,
                     &trie,
