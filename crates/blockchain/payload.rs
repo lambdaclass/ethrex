@@ -1,9 +1,14 @@
 use std::{
     cmp::{Ordering, max},
     collections::BTreeMap,
+    future::Future,
     ops::Div,
-    sync::Arc,
-    time::{Duration, Instant},
+    pin::Pin,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ethrex_common::{
@@ -37,6 +42,7 @@ use ethrex_metrics::metrics;
 use ethrex_metrics::blocks::METRICS_BLOCKS;
 #[cfg(feature = "metrics")]
 use ethrex_metrics::transactions::{METRICS_TX, MetricsTxType};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -52,51 +58,513 @@ use ethrex_vm::TX_BASE_COST_AMSTERDAM;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-#[derive(Debug)]
-pub struct PayloadBuildTask {
-    task: tokio::task::JoinHandle<Result<PayloadBuildResult, ChainError>>,
+/// Mainnet / L1 slot duration used as the upper bound for payload building.
+pub const L1_SLOT_DURATION: Duration = Duration::from_secs(12);
+/// Minimum cadence between consecutive speculative payload rebuild starts.
+pub const SPECULATIVE_REBUILD_INTERVAL: Duration = Duration::from_secs(1);
+/// Admission margin before the slot boundary: no new speculative rebuild is
+/// admitted at or after `slot_deadline - SLOT_END_ADMISSION_MARGIN`.
+pub const SLOT_END_ADMISSION_MARGIN: Duration = Duration::from_secs(1);
+/// Timestamps older than this relative to wall-clock time are treated as
+/// synthetic/historical test timestamps (e.g. Hive/unit tests) rather than
+/// overdue live L1 slots.
+const SYNTHETIC_TIMESTAMP_THRESHOLD: Duration = Duration::from_secs(600);
+
+/// Monotonic per-registration identity so an evicted or stale worker can never
+/// overwrite or remove a re-created entry that shares the same `payload_id`.
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Node-wide cap of at most 1 active speculative blocking payload build at a time.
+/// Empty baseline builds bypass this semaphore on a separate admission path so
+/// obsolete speculation cannot delay a new slot's baseline candidate.
+static NODE_SPECULATIVE_BUILD_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(1)));
+
+/// Node-wide cap on concurrent initial empty baseline payload builds (separate from
+/// `NODE_SPECULATIVE_BUILD_PERMITS` so obsolete speculation never delays a new slot's
+/// baseline, while stalled storage cannot accumulate unbounded baseline blocking threads).
+pub const MAX_CONCURRENT_BASELINE_BUILDS: usize = 2;
+
+struct PendingBaselineState {
+    /// Active waiter `(waiter_id, deadline)` entries so dropping a waiter with a later
+    /// deadline immediately restores the exact maximum/minimum deadline of the remaining
+    /// active waiters.
+    waiter_deadlines: Vec<(u64, tokio::time::Instant)>,
+    closed: bool,
     cancel: CancellationToken,
+    /// Optional Stage-2 fill cancellation token so a canonical head transition can
+    /// immediately cancel stale optional mempool filling without failing Stage 1.
+    stage2_cancel: Option<CancellationToken>,
+    /// Notified whenever the live waiter set changes (join or drop) so Stage 2 can
+    /// immediately tighten its hard timeout to the current earliest live waiter deadline.
+    deadline_notify: Arc<tokio::sync::Notify>,
 }
 
-static NEXT_FINISHING_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+impl PendingBaselineState {
+    fn max_active_deadline(&self) -> Option<tokio::time::Instant> {
+        self.waiter_deadlines.iter().map(|(_, d)| *d).max()
+    }
+
+    fn min_active_deadline(&self) -> Option<tokio::time::Instant> {
+        self.waiter_deadlines.iter().map(|(_, d)| *d).min()
+    }
+}
+
+struct PendingBaseline {
+    entry_id: u64,
+    parent_hash: BlockHash,
+    state: Arc<std::sync::Mutex<PendingBaselineState>>,
+    rx: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+}
+
+impl PendingBaseline {
+    /// Atomically joins this reservation only if it is still live (`!closed`, has active
+    /// waiters, `!cancel.is_cancelled()`), recording the joining caller's own deadline.
+    /// Serialized with [`BaselineWaiterGuard::drop`] and publication via `self.state`.
+    fn try_join(&self, caller_deadline: tokio::time::Instant) -> Option<BaselineWaiterGuard> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.waiter_deadlines.is_empty() || guard.cancel.is_cancelled() {
+            return None;
+        }
+        let waiter_id = NEXT_ENTRY_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        guard.waiter_deadlines.push((waiter_id, caller_deadline));
+        let notify = Arc::clone(&guard.deadline_notify);
+        drop(guard);
+        notify.notify_waiters();
+        Some(BaselineWaiterGuard {
+            waiter_id,
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        guard.cancel.cancel();
+    }
+
+    fn cancel_stage2(&self) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref stage2) = guard.stage2_cancel {
+            stage2.cancel();
+        }
+    }
+}
+
+/// Tracks a caller waiting on an in-flight initial baseline build. When the last waiter
+/// drops before completion (e.g. FCU timeout or dropped RPC future), atomically marks
+/// the reservation closed and cancels the shared token under `PendingBaseline::state`
+/// so no concurrent caller can join a reservation whose last waiter is tearing it down
+/// and publication is 100% linearizable with waiter abandonment.
+struct BaselineWaiterGuard {
+    waiter_id: u64,
+    state: Arc<std::sync::Mutex<PendingBaselineState>>,
+}
+
+impl Drop for BaselineWaiterGuard {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .waiter_deadlines
+            .retain(|(id, _)| *id != self.waiter_id);
+        let notify = if guard.waiter_deadlines.is_empty() && !guard.closed {
+            guard.closed = true;
+            guard.cancel.cancel();
+            None
+        } else {
+            Some(Arc::clone(&guard.deadline_notify))
+        };
+        drop(guard);
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+    }
+}
+
+/// Tracks spawned payload-builder background workers, in-flight baseline reservations,
+/// baseline concurrency permits, AND runtime-independent blocking closures (both baseline
+/// and speculative) independently of `MAX_PAYLOADS` registry retention so graceful shutdown
+/// can close admission, cancel both active and evicted workers, and wait for actual
+/// blocking closure completion (even if a dedicated Auth-RPC runtime has already torn down
+/// and dropped supervising async tasks) before flushing storage.
+pub(crate) struct PayloadWorkerTracker {
+    shutting_down: bool,
+    workers: Vec<(u64, CancellationToken, tokio::task::JoinHandle<()>)>,
+    /// Keyed by `(Arc::as_ptr(blockchain) as usize, payload_id)` so concurrent requests
+    /// on the same `Blockchain` deduplicate while separate `Blockchain` instances (e.g.
+    /// parallel tests sharing `NODE_PAYLOAD_WORKERS`) never cross-join each other's builds.
+    pending_baselines: SeededHashMap<(usize, u64), PendingBaseline>,
+    baseline_permits: Arc<Semaphore>,
+    active_blocking: Arc<std::sync::atomic::AtomicUsize>,
+    blocking_drained: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    initial_fill_hook: Option<TestInitialFillHook>,
+    #[cfg(test)]
+    initial_fill_hard_timeout: Option<Duration>,
+}
+
+impl Default for PayloadWorkerTracker {
+    fn default() -> Self {
+        Self {
+            shutting_down: false,
+            workers: Vec::new(),
+            pending_baselines: SeededHashMap::default(),
+            baseline_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BASELINE_BUILDS)),
+            active_blocking: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            blocking_drained: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            initial_fill_hook: None,
+            #[cfg(test)]
+            initial_fill_hard_timeout: None,
+        }
+    }
+}
+
+/// RAII drop guard moved into EVERY baseline and speculative `spawn_blocking` closure so
+/// `PayloadWorkerTracker::active_blocking` remains non-zero until the blocking thread
+/// actually exits and drops its `Blockchain`/`Store` handles (including on panic or after
+/// Auth-RPC runtime teardown drops the supervising async task).
+struct ActiveBlockingBuildGuard {
+    active_blocking: Arc<std::sync::atomic::AtomicUsize>,
+    blocking_drained: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ActiveBlockingBuildGuard {
+    fn drop(&mut self) {
+        if self.active_blocking.fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
+            self.blocking_drained.notify_waiters();
+        }
+    }
+}
+
+static NODE_PAYLOAD_WORKERS: LazyLock<Arc<tokio::sync::Mutex<PayloadWorkerTracker>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(PayloadWorkerTracker::default())));
+
+/// Abstraction over monotonic and wall-clock time so deadline derivation and
+/// cadence tests can run deterministically with a fake clock.
+pub(crate) trait PayloadClock: Send + Sync + 'static {
+    fn now_monotonic(&self) -> tokio::time::Instant;
+    fn now_wall(&self) -> SystemTime;
+    fn sleep_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+struct SystemPayloadClock;
+
+impl PayloadClock for SystemPayloadClock {
+    fn now_monotonic(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now()
+    }
+
+    fn now_wall(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
+    fn sleep_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(tokio::time::sleep_until(deadline))
+    }
+}
+
+/// Maximum time `initiate_payload_build` waits for the initial candidate build.
+/// Kept well below the 7s FCU wait timeout and further clamped by the RPC request's
+/// remaining wait budget.
+pub const INITIAL_BASELINE_BUILD_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Soft time budget for populating the optional initial candidate from the mempool before
+/// finalizing and publishing it. Ensures back-to-back `FCU(attrs) -> getPayload`
+/// callers (e.g. reorg flows, devnets, late FCUs) immediately receive pending mempool
+/// transactions while keeping FCU latency strictly bounded on heavy mainnet mempools.
+pub const INITIAL_BASELINE_FILL_BUDGET: Duration = Duration::from_millis(250);
+
+/// Hard async timeout for the optional Stage-2 populated initial fill. If mempool lock
+/// contention, a single heavy transaction, or trie finalization exceeds this cap, the
+/// optional fill is cooperatively cancelled and the already-finalized Stage-1 empty
+/// baseline is published immediately so FCU never times out due to optional tx filling.
+const INITIAL_BASELINE_FILL_HARD_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Guaranteed slack reserved before `max_active_deadline` when capping Stage-2's hard
+/// timeout so publishing the Stage-1 empty fallback and waking FCU waiters always fit.
+const INITIAL_BASELINE_FINALIZE_RESERVE: Duration = Duration::from_millis(250);
+
+/// Minimum remaining FCU deadline after Stage-1 empty baseline completes before attempting
+/// the optional Stage-2 populated fill (leaving >= 500ms after `INITIAL_BASELINE_FILL_HARD_TIMEOUT`).
+const INITIAL_BASELINE_MIN_REMAINING_FOR_FILL: Duration = Duration::from_secs(1);
+
+/// Derives the monotonic slot deadline once at payload registration from
+/// `payload_timestamp_secs` and `slot_duration` using overflow-free `u128`
+/// millisecond arithmetic (safe for any `u64` timestamp including `u64::MAX`).
+///
+/// - Live timestamps (`|payload_ms - now_ms| <= 600s`): uses the consistent live-slot
+///   boundary `payload_timestamp + slot_duration`, clamped to `[0, slot_duration]`, so
+///   there is no discontinuity across `now == payload_timestamp`, late FCUs stay pinned
+///   to the slot boundary, and overdue FCUs past `payload_timestamp + slot_duration`
+///   receive zero speculative budget.
+/// - Far-past or far-future synthetic/test timestamps (`|delta| > 600s`, including
+///   `u64::MAX`): falls back explicitly to `now_mono + slot_duration`.
+pub(crate) fn derive_slot_deadline(
+    now_mono: tokio::time::Instant,
+    now_wall: SystemTime,
+    payload_timestamp_secs: u64,
+    slot_duration: Duration,
+) -> tokio::time::Instant {
+    let now_ms: u128 = now_wall
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let payload_ms: u128 = u128::from(payload_timestamp_secs).saturating_mul(1_000);
+    let slot_ms: u128 = slot_duration.as_millis();
+    let threshold_ms: u128 = SYNTHETIC_TIMESTAMP_THRESHOLD.as_millis();
+
+    if payload_ms.abs_diff(now_ms) > threshold_ms {
+        return now_mono + slot_duration;
+    }
+
+    let live_end_ms = payload_ms.saturating_add(slot_ms);
+    let remaining_ms = live_end_ms.saturating_sub(now_ms).min(slot_ms) as u64;
+    now_mono + Duration::from_millis(remaining_ms)
+}
+
+/// Returns `true` if the currently committed canonical head in `storage` differs
+/// from `parent_hash` (via either FCU or full sync).
+fn is_parent_superseded(storage: &Store, parent_hash: BlockHash) -> bool {
+    let (_, cur_head) = storage.canonical_head_snapshot();
+    cur_head.hash() != parent_hash
+}
+
+/// Outcome of filling transactions from the mempool inside [`Blockchain::fill_transactions_inner`].
+enum FillTransactionsOutcome {
+    /// Drained all eligible transactions (or hit block gas / blob / RLP size limit).
+    Completed,
+    /// Soft time budget expired during initial-candidate fill; finalize already-included
+    /// transactions and let the background speculative loop immediately follow up.
+    SoftBudgetReached,
+    /// Hard cancellation or execution deadline fired; abort and discard the build.
+    Cancelled,
+}
+
+/// Distinct outcome of a cooperatively cancellable speculative payload build.
+#[derive(Debug)]
+pub(crate) enum SpeculativeBuildOutcome {
+    Built(Box<PayloadBuildResult>),
+    Cancelled,
+}
+
+/// Outcome of the optional Stage-2 time-boxed populated initial candidate fill.
+#[derive(Debug)]
+pub(crate) enum InitialFillOutcome {
+    /// Mempool was empty at `seq_before`; keep Stage 1's already-finalized empty baseline
+    /// and skip a redundant speculative rebuild until `tx_seq` advances.
+    MempoolEmpty { seq_before: u64 },
+    /// Populated initial candidate built and finalized. `built_seq` is `Some(seq_before)`
+    /// iff all eligible mempool transactions were drained without hitting the soft fill
+    /// budget; `None` when partial fill stopped at the soft budget so speculation runs
+    /// immediately at the same `tx_seq`.
+    Populated {
+        result: Box<PayloadBuildResult>,
+        built_seq: Option<u64>,
+    },
+    /// Cooperative cancellation fired or fill budget was zero.
+    Cancelled,
+}
+
+#[cfg(test)]
+type TestInitialHook = Arc<
+    dyn Fn(&Blockchain, Block, &CancellationToken) -> Result<SpeculativeBuildOutcome, ChainError>
+        + Send
+        + Sync,
+>;
+#[cfg(test)]
+type TestInitialFillHook = Arc<
+    dyn Fn(&Blockchain, Block, &CancellationToken) -> Result<InitialFillOutcome, ChainError>
+        + Send
+        + Sync,
+>;
+#[cfg(test)]
+type TestSpeculativeHook = Arc<
+    dyn Fn(
+            &Blockchain,
+            Block,
+            &CancellationToken,
+            Option<(&dyn PayloadClock, tokio::time::Instant)>,
+        ) -> Result<SpeculativeBuildOutcome, ChainError>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub(crate) struct PayloadBuildRuntime {
+    pub(crate) clock: Arc<dyn PayloadClock>,
+    pub(crate) speculative_permits: Arc<Semaphore>,
+    pub(crate) worker_tracker: Arc<tokio::sync::Mutex<PayloadWorkerTracker>>,
+    pub(crate) slot_duration: Duration,
+    pub(crate) rebuild_interval: Duration,
+    pub(crate) admission_margin: Duration,
+    pub(crate) baseline_timeout: Duration,
+    #[cfg(test)]
+    pub(crate) initial_hook: Option<TestInitialHook>,
+    #[cfg(test)]
+    pub(crate) speculative_hook: Option<TestSpeculativeHook>,
+}
+
+impl PayloadBuildRuntime {
+    pub(crate) fn production() -> Self {
+        Self {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::clone(&NODE_SPECULATIVE_BUILD_PERMITS),
+            worker_tracker: Arc::clone(&NODE_PAYLOAD_WORKERS),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            #[cfg(test)]
+            initial_hook: None,
+            #[cfg(test)]
+            speculative_hook: None,
+        }
+    }
+}
+
+async fn finish_pending_baseline(
+    worker_tracker: &tokio::sync::Mutex<PayloadWorkerTracker>,
+    pending_key: (usize, u64),
+    baseline_entry_id: u64,
+    state: &std::sync::Mutex<PendingBaselineState>,
+    tx: &tokio::sync::watch::Sender<Option<Result<(), String>>>,
+    outcome: Result<(), String>,
+) {
+    let mut tracker_guard = worker_tracker.lock().await;
+    if tracker_guard
+        .pending_baselines
+        .get(&pending_key)
+        .is_some_and(|pending| pending.entry_id == baseline_entry_id)
+    {
+        tracker_guard.pending_baselines.remove(&pending_key);
+    }
+    {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+    }
+    let _ = tx.send(Some(outcome));
+}
+
+struct PendingPayloadBuildInner {
+    payload_id: u64,
+    baseline_deadline: tokio::time::Instant,
+    rx: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+    waiter_guard: BaselineWaiterGuard,
+}
+
+/// Handle returned by [`Blockchain::reserve_payload_build_with_deadline`] representing a
+/// reserved (or already-registered) initial baseline build. Callers (such as Engine API FCU)
+/// hold `fcu_lock` across reservation — preserving arrival order and deduplication — then
+/// drop `fcu_lock` BEFORE awaiting [`PendingPayloadBuild::wait`].
+pub struct PendingPayloadBuild {
+    inner: Option<PendingPayloadBuildInner>,
+}
+
+impl PendingPayloadBuild {
+    pub async fn wait(self) -> Result<(), ChainError> {
+        let Some(PendingPayloadBuildInner {
+            payload_id,
+            baseline_deadline,
+            mut rx,
+            waiter_guard,
+        }) = self.inner
+        else {
+            return Ok(());
+        };
+        let wait_outcome = tokio::time::timeout_at(baseline_deadline, async {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return Ok(res);
+                }
+                if rx.changed().await.is_err() {
+                    return Err(());
+                }
+            }
+        })
+        .await;
+        // Drop `waiter_guard` first (linearizing on `PendingBaseline::state`): if the
+        // worker acquired `state` before our drop, it already completed publication AND
+        // sent `Some(Ok(()))` on `rx` while holding `state`; if our drop won `state` first,
+        // the worker observes `closed == true` and does NOT publish.
+        drop(waiter_guard);
+
+        match wait_outcome {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(msg))) => Err(ChainError::Custom(msg)),
+            Ok(Err(())) => {
+                warn!(
+                    payload_id,
+                    "Initial empty baseline payload build exited unexpectedly"
+                );
+                Err(ChainError::Custom(
+                    "Initial empty baseline payload build exited unexpectedly".to_owned(),
+                ))
+            }
+            Err(_) => {
+                if let Some(Ok(())) = rx.borrow().clone() {
+                    return Ok(());
+                }
+                warn!(payload_id, "Initial empty baseline payload build timed out");
+                Err(ChainError::Custom(
+                    "Initial empty baseline payload build timed out".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PayloadBuildTask {
+    entry_id: u64,
+    /// Monotonic FCU/reservation arrival sequence so `payloads` stays in arrival order
+    /// (for both Engine API registration ordering and FIFO eviction) even when concurrent
+    /// baseline builds finish out of order.
+    arrival_seq: u64,
+    parent_hash: BlockHash,
+    cancel: CancellationToken,
+    /// Latest finalized candidate produced for this entry (initialized to a
+    /// finalized empty baseline before `initiate_payload_build` returns).
+    /// Once `frozen` is `true`, no speculative worker may overwrite `latest`.
+    latest: Arc<PayloadBuildResult>,
+    /// Set atomically by `get_payload` so concurrent/subsequent callers receive
+    /// the exact same frozen candidate without waiting on speculative work.
+    frozen: bool,
+}
+
+impl Drop for PayloadBuildTask {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
 
 #[derive(Debug)]
 pub enum PayloadOrTask {
     Payload(Arc<PayloadBuildResult>),
     Task(PayloadBuildTask),
-    /// Another `get_payload` caller is currently awaiting the build task's completion.
-    /// Waiters clone this watch receiver and await it outside `Blockchain::payloads` lock.
-    Finishing {
-        token: u64,
-        rx: tokio::sync::watch::Receiver<Option<Result<Arc<PayloadBuildResult>, String>>>,
-    },
 }
 
 impl PayloadBuildTask {
-    /// Finishes the current payload build process and returns its result
+    /// Signals cancellation and returns the latest finalized candidate immediately.
     pub async fn finish(self) -> Result<PayloadBuildResult, ChainError> {
         self.cancel.cancel();
-        self.task
-            .await
-            .map_err(|_| ChainError::Custom("Failed to join task".to_string()))?
+        Ok((*self.latest).clone())
     }
 }
 
 impl PayloadOrTask {
-    /// Converts self into a `PayloadOrTask::Payload` by finishing the current build task
-    /// If self is already a `PayloadOrTask::Payload` this is a NoOp
+    /// Converts self into a `PayloadOrTask::Payload` by finishing the current build task.
+    /// If self is already a `PayloadOrTask::Payload` this is a NoOp.
     pub async fn to_payload(self) -> Result<Self, ChainError> {
         Ok(match self {
             PayloadOrTask::Payload(_) => self,
             PayloadOrTask::Task(task) => PayloadOrTask::Payload(Arc::new(task.finish().await?)),
-            PayloadOrTask::Finishing { mut rx, .. } => loop {
-                if let Some(res) = rx.borrow().clone() {
-                    return res.map(PayloadOrTask::Payload).map_err(ChainError::Custom);
-                }
-                if rx.changed().await.is_err() {
-                    return Err(ChainError::UnknownPayload);
-                }
-            },
         })
     }
 }
@@ -433,234 +901,1443 @@ impl From<PayloadBuildContext> for PayloadBuildResult {
 }
 
 impl Blockchain {
-    /// Attempts to fetch a payload given it's id. If the payload is still being built, it will be finished.
-    /// Fails if there is no payload or active payload build task for the given id.
+    /// Fetches the latest finalized payload for `payload_id`.
     ///
-    /// Releases the `payloads` registry lock before awaiting build completion so concurrent
-    /// `engine_forkchoiceUpdated` calls with payload attributes are never blocked behind a
-    /// finishing `engine_getPayload`.
+    /// Because `initiate_payload_build` publishes a finalized empty baseline before
+    /// returning `payload_id`, `get_payload` ALWAYS atomically freezes the latest
+    /// finalized candidate, signals cancellation to any running speculative rebuild
+    /// loop, releases the registry mutex, and clones/returns the frozen result
+    /// immediately without awaiting speculative work. Concurrent callers receive
+    /// the exact same frozen candidate.
     pub async fn get_payload(&self, payload_id: u64) -> Result<PayloadBuildResult, ChainError> {
-        let payloads = self.payloads.clone();
-        tokio::spawn(async move {
-            let (task_to_finish, notify_tx, my_token, mut waiter_rx) = {
-                let mut guard = payloads.lock().await;
-                let idx = guard
-                    .iter()
-                    .position(|(id, _)| id == &payload_id)
-                    .ok_or(ChainError::UnknownPayload)?;
-                match &guard[idx].1 {
-                    PayloadOrTask::Payload(payload) => return Ok((**payload).clone()),
-                    PayloadOrTask::Finishing { rx, .. } => (None, None, 0, Some(rx.clone())),
-                    PayloadOrTask::Task(_) => {
-                        let token =
-                            NEXT_FINISHING_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let (tx, rx) = tokio::sync::watch::channel(None);
-                        let prev = std::mem::replace(
-                            &mut guard[idx].1,
-                            PayloadOrTask::Finishing { token, rx },
-                        );
-                        let PayloadOrTask::Task(task) = prev else {
-                            unreachable!("matched PayloadOrTask::Task above")
-                        };
-                        (Some(task), Some(tx), token, None)
-                    }
+        let shared = {
+            let mut guard = self.payloads.lock().await;
+            let idx = guard
+                .iter()
+                .position(|(id, _)| *id == payload_id)
+                .ok_or(ChainError::UnknownPayload)?;
+            match &mut guard[idx].1 {
+                PayloadOrTask::Payload(payload) => Arc::clone(payload),
+                PayloadOrTask::Task(task) => {
+                    task.cancel.cancel();
+                    task.frozen = true;
+                    Arc::clone(&task.latest)
                 }
-            };
+            }
+        };
+        Ok((*shared).clone())
+    }
 
-            if let Some(mut rx) = waiter_rx.take() {
-                loop {
-                    if let Some(res) = rx.borrow().clone() {
-                        return res.map(|p| (*p).clone()).map_err(ChainError::Custom);
-                    }
-                    if rx.changed().await.is_err() {
-                        return Err(ChainError::UnknownPayload);
+    /// Reconciles active speculative payload-building loops AND in-flight optional Stage-2
+    /// initial fills against the CURRENT committed canonical head snapshot read INSIDE the
+    /// `worker_tracker` -> `payloads` mutexes (covering extensions, equal-height reorgs, and
+    /// sync-driven head advances without stale-hash sweep races).
+    ///
+    /// Completed candidates and payload IDs are retained under normal `MAX_PAYLOADS`
+    /// retention so a subsequent `engine_getPayload` for an older ID still succeeds.
+    pub async fn cancel_superseded_payload_builds(&self) {
+        self.cancel_superseded_payload_builds_with_tracker(&NODE_PAYLOAD_WORKERS)
+            .await;
+    }
+
+    pub(crate) async fn cancel_superseded_payload_builds_with_tracker(
+        &self,
+        tracker: &tokio::sync::Mutex<PayloadWorkerTracker>,
+    ) {
+        let tracker_guard = tracker.lock().await;
+        let payloads = self.payloads.lock().await;
+        let (_, canonical_head) = self.storage.canonical_head_snapshot();
+        let canonical_head_hash = canonical_head.hash();
+        let instance_key = (self as *const Blockchain) as usize;
+        for (&(inst, _), pending) in &tracker_guard.pending_baselines {
+            if inst == instance_key && pending.parent_hash != canonical_head_hash {
+                pending.cancel_stage2();
+            }
+        }
+        for (_, entry) in payloads.iter() {
+            if let PayloadOrTask::Task(task) = entry
+                && task.parent_hash != canonical_head_hash
+            {
+                task.cancel.cancel();
+            }
+        }
+    }
+
+    /// Immediately closes payload-builder admission and signals cancellation to all
+    /// registered, baseline, and evicted payload build workers without blocking on drain.
+    /// Called at the start of node shutdown (before Auth-RPC runtime teardown) so active
+    /// builders begin unwinding right away in parallel with RPC teardown.
+    pub async fn begin_payload_build_shutdown(&self) {
+        self.begin_payload_build_shutdown_with_tracker(&NODE_PAYLOAD_WORKERS)
+            .await;
+    }
+
+    pub(crate) async fn begin_payload_build_shutdown_with_tracker(
+        &self,
+        tracker: &tokio::sync::Mutex<PayloadWorkerTracker>,
+    ) {
+        {
+            let payloads = self.payloads.lock().await;
+            for (_, entry) in payloads.iter() {
+                if let PayloadOrTask::Task(task) = entry {
+                    task.cancel.cancel();
+                }
+            }
+        }
+        let mut guard = tracker.lock().await;
+        guard.shutting_down = true;
+        for (_, cancel, _) in &guard.workers {
+            cancel.cancel();
+        }
+        for pending in guard.pending_baselines.values() {
+            pending.cancel();
+        }
+    }
+
+    /// Closes payload-builder admission, cancels all active, baseline, and evicted
+    /// background payload build workers, and drains BOTH their async supervisor handles
+    /// and all runtime-independent active blocking closures (bounded by `timeout`) outside
+    /// the `payloads` registry lock before storage shutdown flushes the DB.
+    ///
+    /// Returns `true` only when ALL tracked workers AND all active blocking closures have
+    /// exited before `timeout`. Any workers that outlast `timeout` remain tracked in the
+    /// worker registry rather than being detached.
+    pub async fn cancel_and_drain_payload_builds(&self, timeout: Duration) -> bool {
+        self.cancel_and_drain_payload_builds_with_tracker(&NODE_PAYLOAD_WORKERS, timeout)
+            .await
+    }
+
+    pub(crate) async fn cancel_and_drain_payload_builds_with_tracker(
+        &self,
+        tracker: &tokio::sync::Mutex<PayloadWorkerTracker>,
+        timeout: Duration,
+    ) -> bool {
+        {
+            let payloads = self.payloads.lock().await;
+            for (_, entry) in payloads.iter() {
+                if let PayloadOrTask::Task(task) = entry {
+                    task.cancel.cancel();
+                }
+            }
+        }
+        let (mut workers, active_blocking, blocking_drained) = {
+            let mut guard = tracker.lock().await;
+            guard.shutting_down = true;
+            for (_, cancel, _) in &guard.workers {
+                cancel.cancel();
+            }
+            for pending in guard.pending_baselines.values() {
+                pending.cancel();
+            }
+            (
+                std::mem::take(&mut guard.workers),
+                Arc::clone(&guard.active_blocking),
+                Arc::clone(&guard.blocking_drained),
+            )
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut remaining = Vec::new();
+        let mut timed_out = false;
+        while let Some((entry_id, cancel, mut handle)) = workers.pop() {
+            if timed_out {
+                if !handle.is_finished() {
+                    remaining.push((entry_id, cancel, handle));
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut handle => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    if !handle.is_finished() {
+                        remaining.push((entry_id, cancel, handle));
                     }
                 }
             }
-
-            let task = task_to_finish.expect("either waiter or task");
-            let tx = notify_tx.expect("notifier accompanies task");
-            match task.finish().await {
-                Ok(finished) => {
-                    let shared = Arc::new(finished);
-                    {
-                        let mut guard = payloads.lock().await;
-                        if let Some((_, entry)) = guard.iter_mut().find(|(id, entry)| {
-                            *id == payload_id
-                                && matches!(entry, PayloadOrTask::Finishing { token, .. } if *token == my_token)
-                        }) {
-                            *entry = PayloadOrTask::Payload(Arc::clone(&shared));
-                        }
+        }
+        if !remaining.is_empty() {
+            let still_running = remaining.len();
+            let mut guard = tracker.lock().await;
+            guard.workers.extend(remaining);
+            warn!(
+                ?timeout,
+                still_running,
+                "Timed out waiting for payload-building workers to drain during shutdown; keeping unfinished workers tracked"
+            );
+            return false;
+        }
+        // Even if all async supervisor handles finished (for example because the dedicated
+        // Auth-RPC runtime tore down and dropped its tasks), wait for every admitted blocking
+        // closure to exit and release its `Blockchain`/`Store` handles before returning `true`.
+        loop {
+            let mut notified = std::pin::pin!(blocking_drained.notified());
+            notified.as_mut().enable();
+            if active_blocking.load(AtomicOrdering::Acquire) == 0 {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    let active = active_blocking.load(AtomicOrdering::Acquire);
+                    if active == 0 {
+                        return true;
                     }
-                    let _ = tx.send(Some(Ok(Arc::clone(&shared))));
-                    Ok((*shared).clone())
-                }
-                Err(err) => {
-                    {
-                        let mut guard = payloads.lock().await;
-                        if let Some(idx) = guard.iter().position(|(id, entry)| {
-                            *id == payload_id
-                                && matches!(entry, PayloadOrTask::Finishing { token, .. } if *token == my_token)
-                        }) {
-                            guard.remove(idx);
-                        }
-                    }
-                    let _ = tx.send(Some(Err(err.to_string())));
-                    Err(err)
+                    warn!(
+                        ?timeout,
+                        active_blocking = active,
+                        "Timed out waiting for active payload-building blocking closures to exit during shutdown"
+                    );
+                    return false;
                 }
             }
-        })
-        .await
-        .map_err(|_| ChainError::Custom("Failed to join get_payload task".to_string()))?
+        }
     }
 
     /// Starts a payload build process. The built payload can be retrieved by calling `get_payload`.
-    /// The build process will run for the full block building timeslot or until `get_payload` is called
-    pub async fn initiate_payload_build(self: Arc<Blockchain>, payload: Block, payload_id: u64) {
+    ///
+    /// Deduplicates by `payload_id`, tracks and bounds the finalized empty baseline build
+    /// BEFORE returning `Ok(())` (bypassing `speculative_permits` so `get_payload` can always
+    /// answer immediately, and returning `Err` on baseline failure, timeout, panic, or shutdown
+    /// so FCU never emits an unusable `payloadId`), then spawns a background worker that
+    /// immediately attempts a transaction-bearing build and runs coalesced, cooperatively
+    /// cancellable speculative rebuilds at `SPECULATIVE_REBUILD_INTERVAL` up to
+    /// `slot_deadline - SLOT_END_ADMISSION_MARGIN` (at most one active speculative build node-wide).
+    pub async fn initiate_payload_build(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+    ) -> Result<(), ChainError> {
+        self.initiate_payload_build_with_runtime(
+            payload,
+            payload_id,
+            PayloadBuildRuntime::production(),
+        )
+        .await
+    }
+
+    /// Reserves and starts (or joins) the initial empty baseline build for `payload_id`
+    /// under `worker_tracker` -> `self.payloads` without awaiting blocking completion.
+    ///
+    /// Engine API FCU holds `fcu_lock` across this call (so registration order and
+    /// deduplication follow FCU arrival order), then drops `fcu_lock` BEFORE calling
+    /// [`PendingPayloadBuild::wait`] so a stalled blocking baseline never blocks later FCUs.
+    pub async fn reserve_payload_build_with_deadline(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+        baseline_deadline: tokio::time::Instant,
+    ) -> Result<PendingPayloadBuild, ChainError> {
+        self.reserve_payload_build_with_runtime_and_deadline(
+            payload,
+            payload_id,
+            PayloadBuildRuntime::production(),
+            baseline_deadline,
+        )
+        .await
+    }
+
+    /// Like [`initiate_payload_build`], bounding the initial empty baseline build by an
+    /// absolute monotonic `baseline_deadline` (checked before admission/spawning so an
+    /// already-expired request budget never submits blocking work).
+    pub async fn initiate_payload_build_with_deadline(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+        baseline_deadline: tokio::time::Instant,
+    ) -> Result<(), ChainError> {
+        self.reserve_payload_build_with_deadline(payload, payload_id, baseline_deadline)
+            .await?
+            .wait()
+            .await
+    }
+
+    pub(crate) async fn initiate_payload_build_with_runtime(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+        runtime: PayloadBuildRuntime,
+    ) -> Result<(), ChainError> {
+        let baseline_deadline = tokio::time::Instant::now() + runtime.baseline_timeout;
+        self.initiate_payload_build_with_runtime_and_deadline(
+            payload,
+            payload_id,
+            runtime,
+            baseline_deadline,
+        )
+        .await
+    }
+
+    pub(crate) async fn initiate_payload_build_with_runtime_and_deadline(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+        runtime: PayloadBuildRuntime,
+        baseline_deadline: tokio::time::Instant,
+    ) -> Result<(), ChainError> {
+        self.reserve_payload_build_with_runtime_and_deadline(
+            payload,
+            payload_id,
+            runtime,
+            baseline_deadline,
+        )
+        .await?
+        .wait()
+        .await
+    }
+
+    pub(crate) async fn reserve_payload_build_with_runtime_and_deadline(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+        runtime: PayloadBuildRuntime,
+        baseline_deadline: tokio::time::Instant,
+    ) -> Result<PendingPayloadBuild, ChainError> {
         // EIP-8070: a node that builds payloads SHOULD permanently act as an eager
         // provider, so it holds complete blob data for every blob tx it may include.
         // Inert unless blob sampling is enabled.
         self.mempool.latch_eager_provider();
-        let self_clone = self.clone();
-        let cancel_token = CancellationToken::new();
-        let cancel_token_clone = cancel_token.clone();
-        let payload_build_task = tokio::task::spawn(async move {
-            // Keep warm-start paused across the initial build and every rebuild until
-            // payload building finishes or is cancelled.
-            let _fg_guard = self_clone.enter_foreground_activity();
-            // The first build runs on the blocking pool like every rebuild, so a
-            // forkchoiceUpdated with payload attributes never holds an async worker
-            // thread for a whole block build.
-            let start = Instant::now();
-            let last_built_seq = self_clone.mempool.tx_seq();
-            let blockchain = self_clone.clone();
-            let first_payload = payload.clone();
-            let res = tokio::task::spawn_blocking(move || blockchain.build_payload(first_payload))
-                .await
-                .map_err(|err| {
-                    ChainError::Custom(format!("Payload-building task panicked: {err}"))
-                })??;
-            self_clone
-                .rebuild_payload_until_done(payload, cancel_token_clone, start, last_built_seq, res)
-                .await
-        });
-        let mut payloads = self.payloads.lock().await;
-        if payloads.len() >= MAX_PAYLOADS {
-            // Remove oldest unclaimed payload
-            payloads.remove(0);
+
+        // Check the absolute request deadline BEFORE reserving or spawning any work so an
+        // already-expired FCU wait budget never submits a baseline build.
+        if tokio::time::Instant::now() >= baseline_deadline {
+            return Err(ChainError::Custom(
+                "Initial empty baseline payload build deadline already expired".to_owned(),
+            ));
         }
-        payloads.push((
-            payload_id,
-            PayloadOrTask::Task(PayloadBuildTask {
-                task: payload_build_task,
-                cancel: cancel_token,
+
+        let parent_hash = payload.header.parent_hash;
+        let now_mono = runtime.clock.now_monotonic();
+        let now_wall = runtime.clock.now_wall();
+        let slot_deadline = derive_slot_deadline(
+            now_mono,
+            now_wall,
+            payload.header.timestamp,
+            runtime.slot_duration,
+        );
+        let admission_cutoff = slot_deadline
+            .checked_sub(runtime.admission_margin)
+            .map_or(now_mono, |c| c.max(now_mono));
+
+        // Atomically deduplicate against BOTH already-registered payloads AND in-flight
+        // baseline reservations under `worker_tracker` -> `self.payloads` BEFORE spawning.
+        // Concurrent requests for the same `payload_id` share one baseline execution;
+        // distinct IDs are bounded by `baseline_permits` (separate from speculative permits)
+        // and capped at `MAX_PAYLOADS` pending reservations so stalled storage cannot pile
+        // up unbounded blocking baseline builds.
+        let worker_tracker = Arc::clone(&runtime.worker_tracker);
+        let pending_key = (Arc::as_ptr(&self) as usize, payload_id);
+        let (rx, waiter_guard) = {
+            let mut tracker_guard =
+                match tokio::time::timeout_at(baseline_deadline, worker_tracker.lock()).await {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        return Err(ChainError::Custom(
+                            "Initial empty baseline payload build timed out".to_owned(),
+                        ));
+                    }
+                };
+            if tracker_guard.shutting_down {
+                return Err(ChainError::Custom(
+                    "Payload builder is shutting down".to_owned(),
+                ));
+            }
+            tracker_guard
+                .workers
+                .retain(|(_, _, handle)| !handle.is_finished());
+
+            {
+                let payloads =
+                    match tokio::time::timeout_at(baseline_deadline, self.payloads.lock()).await {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            return Err(ChainError::Custom(
+                                "Initial empty baseline payload build timed out".to_owned(),
+                            ));
+                        }
+                    };
+                if payloads.iter().any(|(id, _)| *id == payload_id) {
+                    return Ok(PendingPayloadBuild { inner: None });
+                }
+            }
+
+            if tokio::time::Instant::now() >= baseline_deadline {
+                return Err(ChainError::Custom(
+                    "Initial empty baseline payload build deadline already expired".to_owned(),
+                ));
+            }
+
+            let joined = tracker_guard
+                .pending_baselines
+                .get(&pending_key)
+                .and_then(|pending| {
+                    pending
+                        .try_join(baseline_deadline)
+                        .map(|guard| (pending.rx.clone(), guard))
+                });
+
+            if let Some((rx, guard)) = joined {
+                (rx, guard)
+            } else {
+                let pending_for_instance = tracker_guard
+                    .pending_baselines
+                    .keys()
+                    .filter(|(inst, _)| *inst == pending_key.0)
+                    .count();
+                if !tracker_guard.pending_baselines.contains_key(&pending_key)
+                    && pending_for_instance >= MAX_PAYLOADS
+                {
+                    return Err(ChainError::Custom(
+                        "Too many pending initial baseline payload builds".to_owned(),
+                    ));
+                }
+
+                let baseline_entry_id = NEXT_ENTRY_ID.fetch_add(1, AtomicOrdering::Relaxed);
+                let initial_waiter_id = NEXT_ENTRY_ID.fetch_add(1, AtomicOrdering::Relaxed);
+                let baseline_cancel = CancellationToken::new();
+                let state = Arc::new(std::sync::Mutex::new(PendingBaselineState {
+                    waiter_deadlines: vec![(initial_waiter_id, baseline_deadline)],
+                    closed: false,
+                    cancel: baseline_cancel.clone(),
+                    stage2_cancel: None,
+                    deadline_notify: Arc::new(tokio::sync::Notify::new()),
+                }));
+                let (tx, rx) = tokio::sync::watch::channel::<Option<Result<(), String>>>(None);
+                tracker_guard.pending_baselines.insert(
+                    pending_key,
+                    PendingBaseline {
+                        entry_id: baseline_entry_id,
+                        parent_hash,
+                        state: Arc::clone(&state),
+                        rx: rx.clone(),
+                    },
+                );
+                let guard = BaselineWaiterGuard {
+                    waiter_id: initial_waiter_id,
+                    state: Arc::clone(&state),
+                };
+
+                let self_task = self.clone();
+                let worker_tracker_task = Arc::clone(&worker_tracker);
+                let baseline_permits = Arc::clone(&tracker_guard.baseline_permits);
+                let cancel_task = baseline_cancel.clone();
+                let state_task = Arc::clone(&state);
+
+                let baseline_worker = tokio::task::spawn(async move {
+                    enum PermitWaitCheck {
+                        Continue(tokio::time::Instant),
+                        Cancelled,
+                        TimedOut,
+                    }
+
+                    // Acquire a dedicated baseline permit (separate from speculative permits)
+                    // bounded by the active waiters' maximum deadline and cancellation before
+                    // spawning the blocking thread so stalled storage cannot accumulate
+                    // unbounded blocking baseline builds or submit work after all callers expire.
+                    let baseline_permit = loop {
+                        let check = {
+                            let mut st = state_task.lock().unwrap_or_else(|e| e.into_inner());
+                            let max_deadline = st.max_active_deadline();
+                            if st.closed || st.cancel.is_cancelled() || max_deadline.is_none() {
+                                st.closed = true;
+                                PermitWaitCheck::Cancelled
+                            } else if let Some(d) = max_deadline {
+                                if tokio::time::Instant::now() >= d {
+                                    // Atomically retire this reservation under `state_task` lock so
+                                    // no concurrent duplicate can join and extend `max_deadline`
+                                    // after we decide to time out.
+                                    st.closed = true;
+                                    st.cancel.cancel();
+                                    PermitWaitCheck::TimedOut
+                                } else {
+                                    PermitWaitCheck::Continue(d)
+                                }
+                            } else {
+                                st.closed = true;
+                                PermitWaitCheck::Cancelled
+                            }
+                        };
+                        let cur_deadline = match check {
+                            PermitWaitCheck::Continue(d) => d,
+                            PermitWaitCheck::Cancelled => {
+                                finish_pending_baseline(
+                                    &worker_tracker_task,
+                                    pending_key,
+                                    baseline_entry_id,
+                                    &state_task,
+                                    &tx,
+                                    Err("Initial empty baseline payload build was cancelled"
+                                        .to_owned()),
+                                )
+                                .await;
+                                return;
+                            }
+                            PermitWaitCheck::TimedOut => {
+                                finish_pending_baseline(
+                                    &worker_tracker_task,
+                                    pending_key,
+                                    baseline_entry_id,
+                                    &state_task,
+                                    &tx,
+                                    Err("Initial empty baseline payload build timed out"
+                                        .to_owned()),
+                                )
+                                .await;
+                                return;
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = cancel_task.cancelled() => {
+                                finish_pending_baseline(
+                                    &worker_tracker_task,
+                                    pending_key,
+                                    baseline_entry_id,
+                                    &state_task,
+                                    &tx,
+                                    Err("Initial empty baseline payload build was cancelled".to_owned()),
+                                )
+                                .await;
+                                return;
+                            }
+                            permit = baseline_permits.clone().acquire_owned() => match permit {
+                                Ok(permit) => break permit,
+                                Err(_) => {
+                                    finish_pending_baseline(
+                                        &worker_tracker_task,
+                                        pending_key,
+                                        baseline_entry_id,
+                                        &state_task,
+                                        &tx,
+                                        Err("Initial empty baseline permit semaphore closed".to_owned()),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            },
+                            _ = tokio::time::sleep_until(cur_deadline) => {
+                                // Loop atomically re-checks `max_active_deadline()` under
+                                // `state_task` lock in case another waiter joined with a later budget.
+                            }
+                        }
+                    };
+
+                    // Re-check shutdown, live reservation ownership, and active deadline
+                    // atomically under `tracker_guard` + `state_task` (retiring without
+                    // dropping the lock on rejection), and increment `active_blocking` BEFORE
+                    // releasing `tracker_guard` so shutdown draining can never observe zero
+                    // while this blocking job is admitted.
+                    let blocking_handle = {
+                        let mut tracker_guard = worker_tracker_task.lock().await;
+                        let owns_reservation = tracker_guard
+                            .pending_baselines
+                            .get(&pending_key)
+                            .is_some_and(|pending| pending.entry_id == baseline_entry_id);
+                        let submission_rejection = {
+                            let mut st = state_task.lock().unwrap_or_else(|e| e.into_inner());
+                            let max_deadline = st.max_active_deadline();
+                            if tracker_guard.shutting_down {
+                                st.closed = true;
+                                st.cancel.cancel();
+                                Some("Payload builder is shutting down".to_owned())
+                            } else if !owns_reservation
+                                || st.closed
+                                || st.cancel.is_cancelled()
+                                || max_deadline.is_none()
+                            {
+                                st.closed = true;
+                                Some(
+                                    "Initial empty baseline payload build was cancelled".to_owned(),
+                                )
+                            } else if max_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                            {
+                                st.closed = true;
+                                st.cancel.cancel();
+                                Some("Initial empty baseline payload build timed out".to_owned())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(reason) = submission_rejection {
+                            if owns_reservation {
+                                tracker_guard.pending_baselines.remove(&pending_key);
+                            }
+                            let _ = tx.send(Some(Err(reason)));
+                            drop(tracker_guard);
+                            drop(baseline_permit);
+                            return;
+                        }
+                        tracker_guard
+                            .active_blocking
+                            .fetch_add(1, AtomicOrdering::AcqRel);
+                        let blocking_guard = ActiveBlockingBuildGuard {
+                            active_blocking: Arc::clone(&tracker_guard.active_blocking),
+                            blocking_drained: Arc::clone(&tracker_guard.blocking_drained),
+                        };
+                        let blockchain_for_empty = self_task.clone();
+                        let empty_payload_template = payload.clone();
+                        let cancel_for_empty = cancel_task.clone();
+                        let state_for_blocking = Arc::clone(&state_task);
+                        #[cfg(test)]
+                        let initial_hook = runtime.initial_hook.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _blocking_guard = blocking_guard;
+                            let _baseline_permit = baseline_permit;
+                            let active_max_deadline = {
+                                let mut st =
+                                    state_for_blocking.lock().unwrap_or_else(|e| e.into_inner());
+                                let max_deadline = st.max_active_deadline();
+                                if st.closed || st.cancel.is_cancelled() || max_deadline.is_none() {
+                                    st.closed = true;
+                                    None
+                                } else if let Some(d) = max_deadline {
+                                    if tokio::time::Instant::now() >= d {
+                                        // Atomically retire under `state_for_blocking` lock so no
+                                        // concurrent duplicate can join and extend the deadline
+                                        // before async cleanup runs.
+                                        st.closed = true;
+                                        st.cancel.cancel();
+                                        None
+                                    } else {
+                                        Some(d)
+                                    }
+                                } else {
+                                    st.closed = true;
+                                    None
+                                }
+                            };
+                            if active_max_deadline.is_none() {
+                                return Ok((SpeculativeBuildOutcome::Cancelled, None, false));
+                            }
+                            #[cfg(test)]
+                            if let Some(hook) = initial_hook {
+                                let seq_before = blockchain_for_empty.mempool.tx_seq();
+                                let mempool_empty =
+                                    matches!(blockchain_for_empty.mempool.status(), Ok(0));
+                                let outcome = hook(
+                                    &blockchain_for_empty,
+                                    empty_payload_template,
+                                    &cancel_for_empty,
+                                )?;
+                                return Ok((outcome, mempool_empty.then_some(seq_before), true));
+                            }
+                            // Stage 1: Always build & finalize a fast empty baseline FIRST
+                            // without touching the mempool lock. This guarantees a valid
+                            // fallback candidate is ready to publish even if optional Stage-2
+                            // mempool filling hits lock contention, a heavy tx, or timeout.
+                            let outcome = blockchain_for_empty.build_empty_payload_cancellable(
+                                empty_payload_template,
+                                &cancel_for_empty,
+                            )?;
+                            Ok::<_, ChainError>((outcome, None, false))
+                        })
+                    };
+
+                    let built_outcome = match blocking_handle.await {
+                        Ok(Ok((
+                            SpeculativeBuildOutcome::Built(built),
+                            hook_built_seq,
+                            used_test_hook,
+                        ))) => Ok((built, hook_built_seq, used_test_hook)),
+                        Ok(Ok((SpeculativeBuildOutcome::Cancelled, _, _))) => {
+                            Err("Initial empty baseline payload build was cancelled".to_owned())
+                        }
+                        Ok(Err(err)) => {
+                            warn!(%err, payload_id, "Initial empty baseline payload build failed");
+                            Err(err.to_string())
+                        }
+                        Err(err) => {
+                            warn!(%err, payload_id, "Initial empty baseline payload build panicked");
+                            Err(format!(
+                                "Initial empty baseline payload build panicked: {err}"
+                            ))
+                        }
+                    };
+
+                    let (mut built, mut initial_built_seq, used_test_hook) = match built_outcome {
+                        Ok(res) => res,
+                        Err(msg) => {
+                            finish_pending_baseline(
+                                &worker_tracker_task,
+                                pending_key,
+                                baseline_entry_id,
+                                &state_task,
+                                &tx,
+                                Err(msg),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+
+                    // Stage 2 (Optional): Now that Stage 1 produced a valid, finalized empty
+                    // fallback, attempt a time-boxed populated fill so immediate `FCU -> getPayload`
+                    // callers (e.g. reorg flows, devnets) include pending mempool txs.
+                    //
+                    // Strict safety invariants:
+                    // - Bounded by the EARLIEST live waiter deadline (`min_active_deadline`) AND
+                    //   dynamically woken via `deadline_notify` whenever a tighter-budget duplicate
+                    //   waiter joins, so Stage 2 NEVER causes any live waiter (first or duplicate)
+                    //   to time out while Stage 1's ready empty baseline could be published.
+                    // - Skipped completely (zero mempool lock!) when the parent is already
+                    //   superseded, earliest live waiter budget is `< 1s`, or another node-wide
+                    //   speculative/fill build already holds the single speculative permit.
+                    // - Rechecks parent supersession at blocking entry and registers `stage2_cancel`
+                    //   so canonical head transitions immediately cancel stale Stage-2 work without
+                    //   failing Stage 1.
+                    // - On timeout, cancel, error, or panic, `fill_cancel` fires (unwinding closure
+                    //   retains `spec_permit` + `ActiveBlockingBuildGuard` until exit) and Stage 1's
+                    //   already-finalized empty baseline is published immediately.
+                    if !used_test_hook {
+                        let stage2_earliest_remaining = {
+                            let st = state_task.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.closed || st.cancel.is_cancelled() {
+                                None
+                            } else {
+                                st.min_active_deadline().and_then(|d| {
+                                    let now = tokio::time::Instant::now();
+                                    (now < d).then(|| d.saturating_duration_since(now))
+                                })
+                            }
+                        };
+                        if let Some(remaining) = stage2_earliest_remaining
+                            && remaining >= INITIAL_BASELINE_MIN_REMAINING_FOR_FILL
+                            && !is_parent_superseded(&self_task.storage, parent_hash)
+                            && let Ok(spec_permit) =
+                                runtime.speculative_permits.clone().try_acquire_owned()
+                        {
+                            struct Stage2Setup {
+                                fill_blocking_guard: ActiveBlockingBuildGuard,
+                                fill_hard_cap: Duration,
+                                fill_cancel: CancellationToken,
+                                deadline_notify: Arc<tokio::sync::Notify>,
+                                #[cfg(test)]
+                                fill_hook: Option<TestInitialFillHook>,
+                            }
+                            let stage2_setup = {
+                                let tracker_guard = worker_tracker_task.lock().await;
+                                if tracker_guard.shutting_down
+                                    || cancel_task.is_cancelled()
+                                    || is_parent_superseded(&self_task.storage, parent_hash)
+                                {
+                                    None
+                                } else {
+                                    let fill_cancel = cancel_task.child_token();
+                                    let deadline_notify = {
+                                        let mut st =
+                                            state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                        if st.closed
+                                            || st.cancel.is_cancelled()
+                                            || st.min_active_deadline().is_none_or(|d| {
+                                                d.saturating_duration_since(
+                                                    tokio::time::Instant::now(),
+                                                ) < INITIAL_BASELINE_MIN_REMAINING_FOR_FILL
+                                            })
+                                        {
+                                            None
+                                        } else {
+                                            st.stage2_cancel = Some(fill_cancel.clone());
+                                            Some(Arc::clone(&st.deadline_notify))
+                                        }
+                                    };
+                                    if let Some(deadline_notify) = deadline_notify {
+                                        tracker_guard
+                                            .active_blocking
+                                            .fetch_add(1, AtomicOrdering::AcqRel);
+                                        let fill_blocking_guard = ActiveBlockingBuildGuard {
+                                            active_blocking: Arc::clone(
+                                                &tracker_guard.active_blocking,
+                                            ),
+                                            blocking_drained: Arc::clone(
+                                                &tracker_guard.blocking_drained,
+                                            ),
+                                        };
+                                        #[cfg(test)]
+                                        let fill_hook = tracker_guard.initial_fill_hook.clone();
+                                        #[cfg(test)]
+                                        let fill_hard_cap = tracker_guard
+                                            .initial_fill_hard_timeout
+                                            .unwrap_or(INITIAL_BASELINE_FILL_HARD_TIMEOUT);
+                                        #[cfg(not(test))]
+                                        let fill_hard_cap = INITIAL_BASELINE_FILL_HARD_TIMEOUT;
+                                        Some(Stage2Setup {
+                                            fill_blocking_guard,
+                                            fill_hard_cap,
+                                            fill_cancel,
+                                            deadline_notify,
+                                            #[cfg(test)]
+                                            fill_hook,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(Stage2Setup {
+                                fill_blocking_guard,
+                                fill_hard_cap,
+                                fill_cancel,
+                                deadline_notify,
+                                #[cfg(test)]
+                                fill_hook,
+                            }) = stage2_setup
+                            {
+                                let fill_cancel_for_blocking = fill_cancel.clone();
+                                let blockchain_for_fill = self_task.clone();
+                                let payload_for_fill = payload.clone();
+                                let clock_for_fill = Arc::clone(&runtime.clock);
+                                let fill_handle = tokio::task::spawn_blocking(move || {
+                                    let _blocking_guard = fill_blocking_guard;
+                                    let _spec_permit = spec_permit;
+                                    if fill_cancel_for_blocking.is_cancelled()
+                                        || is_parent_superseded(
+                                            &blockchain_for_fill.storage,
+                                            parent_hash,
+                                        )
+                                    {
+                                        return Ok(InitialFillOutcome::Cancelled);
+                                    }
+                                    #[cfg(test)]
+                                    if let Some(hook) = fill_hook {
+                                        return hook(
+                                            &blockchain_for_fill,
+                                            payload_for_fill,
+                                            &fill_cancel_for_blocking,
+                                        );
+                                    }
+                                    blockchain_for_fill
+                                        .build_initial_payload_cancellable_with_clock(
+                                            payload_for_fill,
+                                            &fill_cancel_for_blocking,
+                                            INITIAL_BASELINE_FILL_BUDGET,
+                                            clock_for_fill.as_ref(),
+                                        )
+                                });
+                                let stage2_start = tokio::time::Instant::now();
+                                let max_fill_deadline = stage2_start + fill_hard_cap;
+                                tokio::pin!(fill_handle);
+                                loop {
+                                    let notified = deadline_notify.notified();
+                                    tokio::pin!(notified);
+                                    // Register BEFORE locking `state_task` so a concurrent
+                                    // `try_join` calling `notify_waiters()` cannot be missed.
+                                    notified.as_mut().enable();
+                                    let current_fill_deadline = {
+                                        let st =
+                                            state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                        if st.closed || st.cancel.is_cancelled() {
+                                            None
+                                        } else {
+                                            st.min_active_deadline().map(|earliest| {
+                                                let bounded = earliest
+                                                    .checked_sub(INITIAL_BASELINE_FINALIZE_RESERVE)
+                                                    .unwrap_or(stage2_start);
+                                                max_fill_deadline.min(bounded)
+                                            })
+                                        }
+                                    };
+                                    let Some(fill_hard_deadline) = current_fill_deadline else {
+                                        fill_cancel.cancel();
+                                        break;
+                                    };
+                                    if tokio::time::Instant::now() >= fill_hard_deadline {
+                                        fill_cancel.cancel();
+                                        warn!(
+                                            payload_id,
+                                            "Optional initial populated payload fill hit waiter deadline budget; publishing empty baseline"
+                                        );
+                                        break;
+                                    }
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel_task.cancelled() => {
+                                            // Parent cancel already propagated to `fill_cancel`.
+                                            // Publication block below will abort cleanly.
+                                            break;
+                                        }
+                                        fill_res = &mut fill_handle => {
+                                            match fill_res {
+                                                Ok(Ok(InitialFillOutcome::Populated { result, built_seq })) => {
+                                                    built = result;
+                                                    initial_built_seq = built_seq;
+                                                }
+                                                Ok(Ok(InitialFillOutcome::MempoolEmpty { seq_before })) => {
+                                                    // Keep already-finalized empty baseline and skip
+                                                    // redundant speculative rebuild until `tx_seq` advances.
+                                                    initial_built_seq = Some(seq_before);
+                                                }
+                                                Ok(Ok(InitialFillOutcome::Cancelled)) => {
+                                                    // Keep Stage-1 empty baseline; hand off `None`.
+                                                }
+                                                Ok(Err(err)) => {
+                                                    warn!(%err, payload_id, "Optional initial populated payload fill failed; publishing empty baseline");
+                                                }
+                                                Err(err) => {
+                                                    warn!(%err, payload_id, "Optional initial populated payload fill panicked; publishing empty baseline");
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        _ = fill_cancel.cancelled() => {
+                                            // Parent was superseded by a canonical head transition;
+                                            // publish Stage-1 empty baseline immediately.
+                                            break;
+                                        }
+                                        _ = tokio::time::sleep_until(fill_hard_deadline) => {
+                                            fill_cancel.cancel();
+                                            warn!(
+                                                payload_id,
+                                                "Optional initial populated payload fill timed out; publishing empty baseline"
+                                            );
+                                            break;
+                                        }
+                                        _ = notified => {
+                                            // Live waiter set changed (e.g. a tighter-budget
+                                            // duplicate FCU joined); recompute `fill_hard_deadline`.
+                                        }
+                                    }
+                                }
+                                let mut st = state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                st.stage2_cancel = None;
+                            } else {
+                                drop(spec_permit);
+                            }
+                        }
+                    }
+
+                    self_task
+                        .log_glamsterdam_banner_if_first_amsterdam_block(&built.payload.header);
+                    let empty_arc = Arc::new(*built);
+
+                    // Acquire BOTH async locks (`worker_tracker_task` -> `self_task.payloads`)
+                    // AND hold `state_task` through eviction, registry insertion, speculative
+                    // spawn, and `tx.send(Some(Ok(())))` (all synchronous O(1) ops, zero
+                    // `.await`s) so publication is 100% linearizable with `BaselineWaiterGuard::drop`.
+                    let evicted = {
+                        let mut tracker_guard = worker_tracker_task.lock().await;
+                        let mut payloads = self_task.payloads.lock().await;
+                        let owns_reservation = tracker_guard
+                            .pending_baselines
+                            .get(&pending_key)
+                            .is_some_and(|pending| pending.entry_id == baseline_entry_id);
+                        if owns_reservation {
+                            tracker_guard.pending_baselines.remove(&pending_key);
+                        }
+                        let mut st = state_task.lock().unwrap_or_else(|e| e.into_inner());
+                        let still_live = owns_reservation
+                            && !tracker_guard.shutting_down
+                            && !st.closed
+                            && !st.cancel.is_cancelled()
+                            && st
+                                .max_active_deadline()
+                                .is_some_and(|d| tokio::time::Instant::now() < d);
+                        st.closed = true;
+                        if !still_live {
+                            let reason = if tracker_guard.shutting_down {
+                                "Payload builder is shutting down"
+                            } else {
+                                "Initial empty baseline payload build was cancelled"
+                            };
+                            let _ = tx.send(Some(Err(reason.to_owned())));
+                            drop(st);
+                            drop(payloads);
+                            drop(tracker_guard);
+                            drop(empty_arc);
+                            return;
+                        }
+                        tracker_guard
+                            .workers
+                            .retain(|(_, _, handle)| !handle.is_finished());
+
+                        if payloads.iter().any(|(id, _)| *id == payload_id) {
+                            let _ = tx.send(Some(Ok(())));
+                            drop(st);
+                            drop(payloads);
+                            drop(tracker_guard);
+                            drop(empty_arc);
+                            return;
+                        }
+                        let evicted = if payloads.len() >= MAX_PAYLOADS {
+                            let (_, removed) = payloads.remove(0);
+                            if let PayloadOrTask::Task(ref task) = removed {
+                                task.cancel.cancel();
+                            }
+                            Some(removed)
+                        } else {
+                            None
+                        };
+
+                        let entry_id = NEXT_ENTRY_ID.fetch_add(1, AtomicOrdering::Relaxed);
+                        let cancel_token = CancellationToken::new();
+                        let already_superseded =
+                            is_parent_superseded(&self_task.storage, parent_hash);
+
+                        if already_superseded {
+                            // Canonical head already moved off `parent_hash` while baseline built:
+                            // still register the finalized empty baseline so `getPayload` never
+                            // fails with UnknownPayload, but do not spawn speculative rebuilds
+                            // for a stale parent.
+                            cancel_token.cancel();
+                        } else {
+                            let self_clone = self_task.clone();
+                            let cancel_for_worker = cancel_token.clone();
+                            let worker = tokio::task::spawn(async move {
+                                self_clone
+                                    .run_speculative_rebuilds(
+                                        payload,
+                                        payload_id,
+                                        entry_id,
+                                        parent_hash,
+                                        cancel_for_worker,
+                                        now_mono,
+                                        admission_cutoff,
+                                        slot_deadline,
+                                        initial_built_seq,
+                                        runtime,
+                                    )
+                                    .await;
+                            });
+
+                            tracker_guard
+                                .workers
+                                .push((entry_id, cancel_token.clone(), worker));
+                        }
+                        let insert_pos = payloads
+                            .iter()
+                            .position(|(_, entry)| match entry {
+                                PayloadOrTask::Task(t) => t.arrival_seq > baseline_entry_id,
+                                PayloadOrTask::Payload(_) => false,
+                            })
+                            .unwrap_or(payloads.len());
+                        payloads.insert(
+                            insert_pos,
+                            (
+                                payload_id,
+                                PayloadOrTask::Task(PayloadBuildTask {
+                                    entry_id,
+                                    arrival_seq: baseline_entry_id,
+                                    parent_hash,
+                                    cancel: cancel_token,
+                                    latest: empty_arc,
+                                    frozen: false,
+                                }),
+                            ),
+                        );
+                        let _ = tx.send(Some(Ok(())));
+                        drop(st);
+                        evicted
+                    };
+                    drop(evicted);
+                });
+
+                tracker_guard
+                    .workers
+                    .push((baseline_entry_id, baseline_cancel, baseline_worker));
+                (rx, guard)
+            }
+        };
+
+        Ok(PendingPayloadBuild {
+            inner: Some(PendingPayloadBuildInner {
+                payload_id,
+                baseline_deadline,
+                rx,
+                waiter_guard,
             }),
-        ));
+        })
     }
 
-    /// Build the given payload and keep on rebuilding it until either the time slot
-    /// given by `SECONDS_PER_SLOT` is up or the `cancel_token` is cancelled
+    #[allow(clippy::too_many_arguments)]
+    async fn run_speculative_rebuilds(
+        self: Arc<Blockchain>,
+        payload: Block,
+        payload_id: u64,
+        entry_id: u64,
+        parent_hash: BlockHash,
+        cancel_token: CancellationToken,
+        registered_at: tokio::time::Instant,
+        admission_cutoff: tokio::time::Instant,
+        slot_deadline: tokio::time::Instant,
+        initial_built_seq: Option<u64>,
+        runtime: PayloadBuildRuntime,
+    ) {
+        // When the initial candidate drained the mempool cleanly (or saw an empty mempool),
+        // `initial_built_seq` records `tx_seq` captured BEFORE that build, so we avoid any
+        // redundant speculative build until newer transactions arrive. When the initial build
+        // hit its soft fill budget (or fell back to empty under a tight FCU budget),
+        // `initial_built_seq` is `None` so the first full speculative build runs immediately.
+        let mut last_built_seq: Option<u64> = initial_built_seq;
+        let mut next_eligible_at = registered_at;
+
+        loop {
+            if cancel_token.is_cancelled() || is_parent_superseded(&self.storage, parent_hash) {
+                break;
+            }
+            let now = runtime.clock.now_monotonic();
+            if now >= admission_cutoff {
+                break;
+            }
+
+            // Enforce the minimum rebuild cadence (1s) measured from the previous
+            // build's actual blocking start so rapid mempool bursts coalesce into one
+            // speculative rebuild per tick.
+            if now < next_eligible_at {
+                if next_eligible_at >= admission_cutoff {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = runtime.clock.sleep_until(next_eligible_at) => {}
+                }
+                continue;
+            }
+
+            // Enable `notified` BEFORE sampling `tx_seq` so a concurrent `notify_waiters()`
+            // cannot be missed between checking `tx_seq` and awaiting notification.
+            let mut notified = std::pin::pin!(self.mempool.tx_added().notified());
+            notified.as_mut().enable();
+            let current_seq = self.mempool.tx_seq();
+            if last_built_seq.is_some_and(|built| current_seq <= built) {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = runtime.clock.sleep_until(admission_cutoff) => break,
+                    _ = &mut notified => {}
+                }
+                continue;
+            }
+
+            // Cap to 1 active speculative blocking build node-wide. Waiting for the permit
+            // cancels promptly on cancellation or cutoff.
+            let permit = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                _ = runtime.clock.sleep_until(admission_cutoff) => break,
+                acquired = Arc::clone(&runtime.speculative_permits).acquire_owned() => {
+                    match acquired {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    }
+                }
+            };
+
+            // Recheck cancellation, committed head supersession, cutoff, and sequence
+            // after acquiring the permit.
+            if cancel_token.is_cancelled()
+                || is_parent_superseded(&self.storage, parent_hash)
+                || runtime.clock.now_monotonic() >= admission_cutoff
+            {
+                drop(permit);
+                break;
+            }
+            let seq_before = self.mempool.tx_seq();
+            if last_built_seq.is_some_and(|built| seq_before <= built) {
+                drop(permit);
+                continue;
+            }
+
+            let blockchain = self.clone();
+            let payload_clone = payload.clone();
+            let cancel_for_blocking = cancel_token.clone();
+            let clock_for_blocking = Arc::clone(&runtime.clock);
+            #[cfg(test)]
+            let speculative_hook = runtime.speculative_hook.clone();
+
+            // Atomically check shutdown and register this blocking closure in
+            // `active_blocking` BEFORE spawning so shutdown drain cannot miss it even
+            // if the supervising async task is dropped during Auth-RPC runtime teardown.
+            let blocking_guard = {
+                let tracker_guard = runtime.worker_tracker.lock().await;
+                if tracker_guard.shutting_down
+                    || cancel_token.is_cancelled()
+                    || is_parent_superseded(&self.storage, parent_hash)
+                {
+                    drop(permit);
+                    break;
+                }
+                tracker_guard
+                    .active_blocking
+                    .fetch_add(1, AtomicOrdering::AcqRel);
+                ActiveBlockingBuildGuard {
+                    active_blocking: Arc::clone(&tracker_guard.active_blocking),
+                    blocking_drained: Arc::clone(&tracker_guard.blocking_drained),
+                }
+            };
+
+            // Move `permit` and `blocking_guard` into the blocking closure so both remain
+            // charged through actual blocking exit (including unwind on panic). Record the
+            // actual blocking execution start time for cadence accounting and enforce
+            // `slot_deadline` at cooperative checkpoints.
+            let build_res = tokio::task::spawn_blocking(move || {
+                let _blocking_guard = blocking_guard;
+                let _permit = permit;
+                let actual_start = clock_for_blocking.now_monotonic();
+                if cancel_for_blocking.is_cancelled()
+                    || actual_start >= admission_cutoff
+                    || is_parent_superseded(&blockchain.storage, parent_hash)
+                {
+                    return (actual_start, Ok(SpeculativeBuildOutcome::Cancelled));
+                }
+                #[cfg(test)]
+                if let Some(hook) = speculative_hook {
+                    return (
+                        actual_start,
+                        hook(
+                            &blockchain,
+                            payload_clone,
+                            &cancel_for_blocking,
+                            Some((clock_for_blocking.as_ref(), slot_deadline)),
+                        ),
+                    );
+                }
+                let res = blockchain.build_payload_speculative_with_deadline(
+                    payload_clone,
+                    &cancel_for_blocking,
+                    Some((clock_for_blocking.as_ref(), slot_deadline)),
+                );
+                (actual_start, res)
+            })
+            .await;
+
+            match build_res {
+                Ok((actual_start, Ok(SpeculativeBuildOutcome::Built(built)))) => {
+                    next_eligible_at = actual_start + runtime.rebuild_interval;
+                    self.log_glamsterdam_banner_if_first_amsterdam_block(&built.payload.header);
+                    last_built_seq = Some(seq_before);
+                    if cancel_token.is_cancelled() || runtime.clock.now_monotonic() >= slot_deadline
+                    {
+                        break;
+                    }
+                    let built_arc = Arc::new(*built);
+                    // Pure O(1) candidate swap under the `payloads` registry lock (no mempool
+                    // locks or I/O under the mutex so `get_payload` never stalls behind mempool
+                    // contention). Replaced candidate is dropped outside the mutex.
+                    let (published, replaced) = {
+                        let mut guard = self.payloads.lock().await;
+                        if let Some((_, PayloadOrTask::Task(task))) =
+                            guard.iter_mut().find(|(id, entry)| {
+                                *id == payload_id
+                                    && matches!(entry, PayloadOrTask::Task(t) if t.entry_id == entry_id)
+                            })
+                        {
+                            if !task.frozen
+                                && !task.cancel.is_cancelled()
+                                && runtime.clock.now_monotonic() < slot_deadline
+                                && !is_parent_superseded(&self.storage, task.parent_hash)
+                            {
+                                let prev = std::mem::replace(&mut task.latest, built_arc);
+                                (true, Some(prev))
+                            } else {
+                                (false, None)
+                            }
+                        } else {
+                            (false, None)
+                        }
+                    };
+                    drop(replaced);
+                    if !published {
+                        break;
+                    }
+                }
+                Ok((_, Ok(SpeculativeBuildOutcome::Cancelled))) => {
+                    break;
+                }
+                Ok((actual_start, Err(err))) => {
+                    // Never discard an already-finalized candidate on a speculative error.
+                    next_eligible_at = actual_start + runtime.rebuild_interval;
+                    warn!(%err, payload_id, "Speculative payload rebuild failed; keeping previous candidate");
+                    last_built_seq = Some(seq_before);
+                }
+                Err(err) => {
+                    // Never discard an already-finalized candidate on a speculative panic.
+                    next_eligible_at = runtime.clock.now_monotonic() + runtime.rebuild_interval;
+                    warn!(%err, payload_id, "Speculative payload rebuild task panicked; keeping previous candidate");
+                    last_built_seq = Some(seq_before);
+                }
+            }
+        }
+    }
+
+    /// Build the given payload and keep on rebuilding it until either the slot
+    /// admission cutoff is reached or `cancel_token` is cancelled.
     pub async fn build_payload_loop(
         self: Arc<Blockchain>,
         payload: Block,
         cancel_token: CancellationToken,
     ) -> Result<PayloadBuildResult, ChainError> {
-        let start = Instant::now();
-        // TODO(#4997): start with an empty block
-        // Snapshot the mempool sequence *before* the build so any tx that lands
-        // during the build is seen as newer than the current `res`.
-        let last_built_seq = self.mempool.tx_seq();
-        let res = self.build_payload(payload.clone())?;
-        self.rebuild_payload_until_done(payload, cancel_token, start, last_built_seq, res)
-            .await
-    }
+        let runtime = PayloadBuildRuntime::production();
+        let now_mono = runtime.clock.now_monotonic();
+        let now_wall = runtime.clock.now_wall();
+        let slot_deadline = derive_slot_deadline(
+            now_mono,
+            now_wall,
+            payload.header.timestamp,
+            runtime.slot_duration,
+        );
+        let admission_cutoff = slot_deadline
+            .checked_sub(runtime.admission_margin)
+            .map_or(now_mono, |c| c.max(now_mono));
 
-    /// The part of [`Self::build_payload_loop`] after the first build: rebuilds `payload`
-    /// as new transactions arrive until the slot that began at `start` ends or
-    /// `cancel_token` is cancelled, starting from `res`, the first build, which saw the
-    /// mempool up to `last_built_seq`.
-    async fn rebuild_payload_until_done(
-        self: Arc<Blockchain>,
-        payload: Block,
-        cancel_token: CancellationToken,
-        start: Instant,
-        mut last_built_seq: u64,
-        mut res: PayloadBuildResult,
-    ) -> Result<PayloadBuildResult, ChainError> {
-        const SECONDS_PER_SLOT: Duration = Duration::from_secs(12);
-        // Attempt to rebuild the payload as many times within the given timeframe to maximize fee revenue
-        while start.elapsed() < SECONDS_PER_SLOT && !cancel_token.is_cancelled() {
-            // Wait for new transactions, cancellation, or slot deadline before rebuilding
-            let remaining = SECONDS_PER_SLOT.saturating_sub(start.elapsed());
-            let notified = self.mempool.tx_added().notified();
-            tokio::select! {
-                _ = notified => {}
-                _ = cancel_token.cancelled() => break,
-                _ = tokio::time::sleep(remaining) => break,
+        let mut held_result_seq = self.mempool.tx_seq();
+        let mut last_attempted_seq = held_result_seq;
+        let mut res = self.build_payload(payload.clone())?;
+        self.log_glamsterdam_banner_if_first_amsterdam_block(&res.payload.header);
+        let mut next_eligible_at = now_mono + runtime.rebuild_interval;
+
+        loop {
+            if cancel_token.is_cancelled() {
+                break;
             }
-            let payload = payload.clone();
-            let self_clone = self.clone();
+            let now = runtime.clock.now_monotonic();
+            if now >= admission_cutoff {
+                break;
+            }
+            if now < next_eligible_at {
+                if next_eligible_at >= admission_cutoff {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = tokio::time::sleep_until(next_eligible_at) => {}
+                }
+                continue;
+            }
+
+            let mut notified = std::pin::pin!(self.mempool.tx_added().notified());
+            notified.as_mut().enable();
+            if self.mempool.tx_seq() <= last_attempted_seq {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = tokio::time::sleep_until(admission_cutoff) => break,
+                    _ = &mut notified => {}
+                }
+                continue;
+            }
+
+            let permit = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => break,
+                _ = tokio::time::sleep_until(admission_cutoff) => break,
+                acquired = Arc::clone(&runtime.speculative_permits).acquire_owned() => {
+                    match acquired {
+                        Ok(permit) => permit,
+                        Err(_) => break,
+                    }
+                }
+            };
+
+            if cancel_token.is_cancelled() || runtime.clock.now_monotonic() >= admission_cutoff {
+                drop(permit);
+                break;
+            }
             let seq_before = self.mempool.tx_seq();
-            let building_task =
-                tokio::task::spawn_blocking(move || self_clone.build_payload(payload));
-            // Cancel the current build process and return the previous payload if it is requested earlier
-            // TODO(#5011): this doesn't stop the building task, but only keeps it running in the background,
-            //   which wastes CPU resources.
-            match cancel_token.run_until_cancelled(building_task).await {
-                Some(Ok(current_res)) => {
-                    res = current_res?;
-                    last_built_seq = seq_before;
+            if seq_before <= last_attempted_seq {
+                drop(permit);
+                continue;
+            }
+
+            let blockchain = self.clone();
+            let payload_clone = payload.clone();
+            let cancel_for_blocking = cancel_token.clone();
+            let clock_for_blocking = Arc::clone(&runtime.clock);
+            let build_res = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let actual_start = clock_for_blocking.now_monotonic();
+                if cancel_for_blocking.is_cancelled() || actual_start >= admission_cutoff {
+                    return (actual_start, Ok(SpeculativeBuildOutcome::Cancelled));
                 }
-                Some(Err(err)) => {
-                    warn!(%err, "Payload-building task panicked");
+                let out = blockchain.build_payload_speculative_with_deadline(
+                    payload_clone,
+                    &cancel_for_blocking,
+                    Some((clock_for_blocking.as_ref(), slot_deadline)),
+                );
+                (actual_start, out)
+            })
+            .await;
+
+            match build_res {
+                Ok((actual_start, Ok(SpeculativeBuildOutcome::Built(current_res)))) => {
+                    next_eligible_at = actual_start + runtime.rebuild_interval;
+                    last_attempted_seq = seq_before;
+                    if !cancel_token.is_cancelled() && runtime.clock.now_monotonic() < slot_deadline
+                    {
+                        self.log_glamsterdam_banner_if_first_amsterdam_block(
+                            &current_res.payload.header,
+                        );
+                        res = *current_res;
+                        held_result_seq = seq_before;
+                    } else {
+                        break;
+                    }
                 }
-                None => {}
+                Ok((_, Ok(SpeculativeBuildOutcome::Cancelled))) => break,
+                Ok((actual_start, Err(err))) => {
+                    next_eligible_at = actual_start + runtime.rebuild_interval;
+                    warn!(%err, "Speculative payload rebuild failed; keeping previous result");
+                    last_attempted_seq = seq_before;
+                }
+                Err(err) => {
+                    next_eligible_at = runtime.clock.now_monotonic() + runtime.rebuild_interval;
+                    warn!(%err, "Payload-building task panicked; keeping previous result");
+                    last_attempted_seq = seq_before;
+                }
             }
         }
 
-        // If a tx landed after the snapshot that produced `res`, do one final
-        // build before returning. Covers both races: (a) cancellation dropping
-        // an in-progress rebuild via `run_until_cancelled`, and (b) the slot-
-        // timeout `select!` arm winning over a simultaneous `tx_added`
-        // notification near the slot boundary.
-        //
-        // When the loop was cancelled, `engine_getPayload` is blocked on this
-        // task and must answer within the Engine API deadline (1s), while a
-        // full rebuild of a large block can exceed that deadline on its own —
-        // under sustained mempool inflow `tx_seq() > last_built_seq` is true
-        // on essentially every call, so an unconditional rebuild here puts one
-        // whole extra block build on the proposal critical path. In that case
-        // only rebuild when the payload we hold is empty: returning a slightly
-        // stale block is fine (geth/reth return best-so-far too), but
-        // proposing an empty block while the mempool has transactions is not
-        // (race (a) with no completed rebuild yet).
-        //
-        // TODO(#5011): two paths below can still put a full build on the
-        // critical path, so this narrows the exposure rather than removing it.
-        // First, the empty-payload case still rebuilds over the whole mempool;
-        // that has to stay correct (it is the race this guard exists for), but
-        // a large mempool of txs that never make it into a block — low-fee or
-        // nonce-gapped — can make even that approach the deadline. Second, this
-        // rebuild is not cancellable: unlike the in-loop build it runs as a
-        // plain `spawn_blocking(..).await`, so a `getPayload` arriving while a
-        // slot-timeout rebuild is in flight waits for it to finish. Bounding
-        // either needs a time-boxed or partial build, not a guard here.
-        if self.mempool.tx_seq() > last_built_seq
-            && (!cancel_token.is_cancelled() || res.payload.body.transactions.is_empty())
-        {
+        // Standalone `build_payload_loop` contract: when the held payload is still
+        // empty and new transactions arrived since the held result was built (even if
+        // an intervening speculative attempt errored, panicked, or was cancelled),
+        // perform a single rescue drain (non-empty payloads return immediately).
+        // Engine API `initiate_payload_build` uses `run_speculative_rebuilds` and never
+        // runs a post-cancellation rebuild.
+        if res.payload.body.transactions.is_empty() && self.mempool.tx_seq() > held_result_seq {
             let blockchain = self.clone();
             match tokio::task::spawn_blocking(move || blockchain.build_payload(payload)).await {
                 Ok(Ok(final_res)) => res = final_res,
                 Ok(Err(err)) => {
-                    warn!(%err, "Final payload rebuild failed; returning previous result")
+                    warn!(%err, "Final empty-payload rescue build failed; returning previous result")
                 }
-                Err(err) => warn!(%err, "Final payload rebuild task panicked"),
+                Err(err) => warn!(%err, "Final empty-payload rescue build panicked"),
             }
         }
 
-        self.log_glamsterdam_banner_if_first_amsterdam_block(&res.payload.header);
-
         Ok(res)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_payload_worker_in(
+        &self,
+        tracker: &tokio::sync::Mutex<PayloadWorkerTracker>,
+        payload_id: u64,
+    ) {
+        let entry_id = {
+            let guard = self.payloads.lock().await;
+            guard.iter().find_map(|(id, entry)| {
+                if *id == payload_id
+                    && let PayloadOrTask::Task(task) = entry
+                {
+                    Some(task.entry_id)
+                } else {
+                    None
+                }
+            })
+        };
+        let worker = {
+            let mut guard = tracker.lock().await;
+            let pos = if let Some(eid) = entry_id {
+                guard.workers.iter().position(|(id, _, _)| *id == eid)
+            } else {
+                None
+            };
+            pos.map(|idx| guard.workers.remove(idx).2)
+        };
+        if let Some(worker) = worker {
+            let _ = worker.await;
+        }
     }
 
     /// Logs the Glamsterdam banner when `header`, a block this node just built, is the
@@ -689,13 +2366,132 @@ impl Blockchain {
         }
     }
 
+    /// Builds the initial finalized payload candidate published before
+    /// `initiate_payload_build` returns `Ok(())`.
+    ///
+    /// - When the mempool is empty, builds a fast empty block and returns `Some(seq_before)`.
+    /// - When the mempool is non-empty and `fill_budget > 0`, populates transactions from the
+    ///   mempool (never mutating or evicting from the shared mempool) up to the soft
+    ///   `fill_budget`, then finalizes withdrawals, requests, BAL, and state root. Returns
+    ///   `Some(seq_before)` if the mempool was completely drained, or `None` if `fill_budget`
+    ///   was reached so `run_speculative_rebuilds` follows up immediately.
+    /// - When `fill_budget == 0` (superseded parent or tight remaining FCU budget), falls back
+    ///   to a fast empty block and returns `None` so `run_speculative_rebuilds` populates it.
+    ///
+    /// Attempts a time-boxed populated initial candidate build (Stage 2) after Stage 1 has
+    /// already produced a finalized empty fallback.
+    ///
+    /// - If `fill_budget` is zero or `cancel` is already set, returns `Cancelled` immediately
+    ///   without touching the mempool lock.
+    /// - If the mempool is empty, returns [`InitialFillOutcome::MempoolEmpty`] without running
+    ///   a second empty EVM/trie build, allowing Stage 1's empty baseline to be published with
+    ///   `Some(seq_before)` so the speculative loop skips a redundant rebuild until `tx_seq` advances.
+    /// - Otherwise, fills transactions up to the soft `fill_budget` and finalizes the block,
+    ///   returning `built_seq = None` whenever the soft budget stopped early so the speculative
+    ///   loop immediately finishes filling the remaining mempool transactions at the same `tx_seq`.
+    pub(crate) fn build_initial_payload_cancellable_with_clock(
+        &self,
+        payload: Block,
+        cancel: &CancellationToken,
+        fill_budget: Duration,
+        clock: &dyn PayloadClock,
+    ) -> Result<InitialFillOutcome, ChainError> {
+        if cancel.is_cancelled() || fill_budget.is_zero() {
+            return Ok(InitialFillOutcome::Cancelled);
+        }
+        let seq_before = self.mempool.tx_seq();
+        if matches!(self.mempool.status(), Ok(0)) {
+            return Ok(InitialFillOutcome::MempoolEmpty { seq_before });
+        }
+        if cancel.is_cancelled() {
+            return Ok(InitialFillOutcome::Cancelled);
+        }
+        let _fg_guard = self.enter_foreground_activity();
+        let soft_fill_deadline = clock.now_monotonic() + fill_budget;
+        let (outcome, hit_soft_budget) = self.build_payload_inner(
+            payload,
+            None,
+            Some(cancel),
+            None,
+            Some((clock, soft_fill_deadline)),
+            false,
+        )?;
+        match outcome {
+            SpeculativeBuildOutcome::Built(result) => Ok(InitialFillOutcome::Populated {
+                result,
+                built_seq: (!hit_soft_budget).then_some(seq_before),
+            }),
+            SpeculativeBuildOutcome::Cancelled => Ok(InitialFillOutcome::Cancelled),
+        }
+    }
+
+    /// Builds a fully finalized empty baseline block (system operations, withdrawals,
+    /// requests, BAL, burned fees, and state root — no mempool transactions and no
+    /// mempool lock), checking `cancel` cooperatively at every phase boundary.
+    pub(crate) fn build_empty_payload_cancellable(
+        &self,
+        payload: Block,
+        cancel: &CancellationToken,
+    ) -> Result<SpeculativeBuildOutcome, ChainError> {
+        if cancel.is_cancelled() {
+            return Ok(SpeculativeBuildOutcome::Cancelled);
+        }
+        let _fg_guard = self.enter_foreground_activity();
+        let (outcome, _) =
+            self.build_payload_inner(payload, Some(Vec::new()), Some(cancel), None, None, false)?;
+        Ok(outcome)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_empty_payload(
+        &self,
+        payload: Block,
+    ) -> Result<PayloadBuildResult, ChainError> {
+        let never = CancellationToken::new();
+        match self.build_empty_payload_cancellable(payload, &never)? {
+            SpeculativeBuildOutcome::Built(res) => Ok(*res),
+            SpeculativeBuildOutcome::Cancelled => {
+                unreachable!("non-cancellable empty baseline build cannot return Cancelled")
+            }
+        }
+    }
+
     /// Completes the payload building process, return the block value.
     /// Transactions are pulled from the mempool.
     pub fn build_payload(&self, payload: Block) -> Result<PayloadBuildResult, ChainError> {
-        // Hold foreground guard for the actual blocking build (including detached rebuilds
-        // that outlive an async cancellation).
+        // Hold foreground guard strictly for the active blocking build.
         let _fg_guard = self.enter_foreground_activity();
-        self.build_payload_inner(payload, None)
+        match self
+            .build_payload_inner(payload, None, None, None, None, true)?
+            .0
+        {
+            SpeculativeBuildOutcome::Built(res) => Ok(*res),
+            SpeculativeBuildOutcome::Cancelled => {
+                unreachable!("non-cancellable build_payload cannot return Cancelled")
+            }
+        }
+    }
+
+    /// Cooperatively cancellable speculative payload build.
+    /// Checks cancellation before acquiring the foreground guard, before context creation,
+    /// around mempool snapshot/queue assembly, between transactions, and before
+    /// withdrawals/requests/finalization. Never mutates or evicts from the shared mempool
+    /// during speculative construction (canonical-head pool maintenance handles eviction).
+    pub(crate) fn build_payload_speculative_with_deadline(
+        &self,
+        payload: Block,
+        cancel: &CancellationToken,
+        deadline: Option<(&dyn PayloadClock, tokio::time::Instant)>,
+    ) -> Result<SpeculativeBuildOutcome, ChainError> {
+        if cancel.is_cancelled()
+            || deadline.is_some_and(|(clock, limit)| clock.now_monotonic() >= limit)
+        {
+            return Ok(SpeculativeBuildOutcome::Cancelled);
+        }
+        let _fg_guard = self.enter_foreground_activity();
+        let (outcome, _) =
+            self.build_payload_inner(payload, None, Some(cancel), deadline, None, false)?;
+        Ok(outcome)
     }
 
     /// Builds a payload from an explicit, ordered list of transactions instead of the
@@ -707,7 +2503,15 @@ impl Blockchain {
         payload: Block,
         transactions: Vec<Transaction>,
     ) -> Result<PayloadBuildResult, ChainError> {
-        self.build_payload_inner(payload, Some(transactions))
+        match self
+            .build_payload_inner(payload, Some(transactions), None, None, None, false)?
+            .0
+        {
+            SpeculativeBuildOutcome::Built(res) => Ok(*res),
+            SpeculativeBuildOutcome::Cancelled => {
+                unreachable!("non-cancellable explicit build cannot return Cancelled")
+            }
+        }
     }
 
     /// Builds a payload for the t8n tool from an explicit, ordered list of
@@ -868,26 +2672,70 @@ impl Blockchain {
 
     /// Shared block-building pipeline. When `explicit_transactions` is `None` the
     /// payload is filled from the mempool; otherwise the provided transactions are
-    /// applied verbatim.
+    /// applied verbatim. When `cancel` or `deadline` is `Some`, checks cooperative
+    /// cancellation and the execution deadline at every phase boundary. When
+    /// `soft_fill_deadline` is `Some`, reaching it exits the tx-fill loop cleanly
+    /// (returning `hit_soft_fill_budget = true`) and still finalizes all already-included
+    /// transactions. When `evict_from_mempool` is `false` (Engine API builds), invalid or
+    /// expired transactions are skipped locally without mutating the shared mempool.
+    #[allow(clippy::too_many_arguments)]
     fn build_payload_inner(
         &self,
         payload: Block,
         explicit_transactions: Option<Vec<Transaction>>,
-    ) -> Result<PayloadBuildResult, ChainError> {
+        cancel: Option<&CancellationToken>,
+        deadline: Option<(&dyn PayloadClock, tokio::time::Instant)>,
+        soft_fill_deadline: Option<(&dyn PayloadClock, tokio::time::Instant)>,
+        evict_from_mempool: bool,
+    ) -> Result<(SpeculativeBuildOutcome, bool), ChainError> {
+        let should_stop = || {
+            cancel.is_some_and(CancellationToken::is_cancelled)
+                || deadline.is_some_and(|(clock, limit)| clock.now_monotonic() >= limit)
+        };
+        if should_stop() {
+            return Ok((SpeculativeBuildOutcome::Cancelled, false));
+        }
+
         let since = Instant::now();
 
         debug!("Building payload");
         let base_fee = payload.header.base_fee_per_gas.unwrap_or_default();
         let mut context = PayloadBuildContext::new(payload, &self.storage, &self.options.r#type)?;
 
+        if should_stop() {
+            return Ok((SpeculativeBuildOutcome::Cancelled, false));
+        }
+
         if let BlockchainType::L1 = self.options.r#type {
             self.apply_system_operations(&mut context)?;
         }
+        if should_stop() {
+            return Ok((SpeculativeBuildOutcome::Cancelled, false));
+        }
+
         context.explicit_build = explicit_transactions.is_some();
+        let mut hit_soft_fill_budget = false;
         match explicit_transactions {
-            None => self.fill_transactions(&mut context)?,
+            None => match self.fill_transactions_inner(
+                &mut context,
+                cancel,
+                deadline,
+                soft_fill_deadline,
+                evict_from_mempool,
+            )? {
+                FillTransactionsOutcome::Completed => {}
+                FillTransactionsOutcome::SoftBudgetReached => hit_soft_fill_budget = true,
+                FillTransactionsOutcome::Cancelled => {
+                    return Ok((SpeculativeBuildOutcome::Cancelled, false));
+                }
+            },
             Some(transactions) => self.fill_explicit_transactions(&mut context, transactions)?,
         }
+
+        if should_stop() {
+            return Ok((SpeculativeBuildOutcome::Cancelled, false));
+        }
+
         // EIP-7928: Post-tx phase uses index n+1 for both withdrawals and requests.
         // Withdrawals precede the request system calls, as on block import; see the
         // ordering note in `LEVM::execute_block`.
@@ -907,7 +2755,13 @@ impl Blockchain {
         }
         self.apply_withdrawals(&mut context)?;
         self.extract_requests(&mut context)?;
+        if should_stop() {
+            return Ok((SpeculativeBuildOutcome::Cancelled, false));
+        }
         self.finalize_payload(&mut context)?;
+        if should_stop() {
+            return Ok((SpeculativeBuildOutcome::Cancelled, false));
+        }
 
         let interval = Instant::now().duration_since(since).as_millis();
 
@@ -931,7 +2785,10 @@ impl Blockchain {
             }
         }
 
-        Ok(context.into())
+        Ok((
+            SpeculativeBuildOutcome::Built(Box::new(context.into())),
+            hit_soft_fill_budget,
+        ))
     }
 
     pub fn apply_withdrawals(&self, context: &mut PayloadBuildContext) -> Result<(), EvmError> {
@@ -1009,12 +2866,44 @@ impl Blockchain {
     /// Fills the payload with transactions taken from the mempool
     /// Returns the block value
     pub fn fill_transactions(&self, context: &mut PayloadBuildContext) -> Result<(), ChainError> {
+        let _ = self.fill_transactions_inner(context, None, None, None, true)?;
+        Ok(())
+    }
+
+    /// Fills `context` from the mempool, returning [`FillTransactionsOutcome::Cancelled`]
+    /// if `cancel` or `deadline` fired cooperatively, or
+    /// [`FillTransactionsOutcome::SoftBudgetReached`] if `soft_fill_deadline` elapsed
+    /// while eligible transactions still remain. When `evict_from_mempool` is `false`
+    /// (Engine API builds), invalid or expired transactions are skipped locally without
+    /// mutating the shared mempool.
+    fn fill_transactions_inner(
+        &self,
+        context: &mut PayloadBuildContext,
+        cancel: Option<&CancellationToken>,
+        deadline: Option<(&dyn PayloadClock, tokio::time::Instant)>,
+        soft_fill_deadline: Option<(&dyn PayloadClock, tokio::time::Instant)>,
+        evict_from_mempool: bool,
+    ) -> Result<FillTransactionsOutcome, ChainError> {
+        let should_stop = || {
+            cancel.is_some_and(CancellationToken::is_cancelled)
+                || deadline.is_some_and(|(clock, limit)| clock.now_monotonic() >= limit)
+        };
+        if should_stop() {
+            return Ok(FillTransactionsOutcome::Cancelled);
+        }
+        if soft_fill_deadline.is_some_and(|(clock, limit)| clock.now_monotonic() >= limit) {
+            return Ok(FillTransactionsOutcome::SoftBudgetReached);
+        }
+
         let chain_config = context.chain_config();
         let max_blob_number_per_block = self.effective_max_blobs(context);
 
         debug!("Fetching transactions from mempool");
         // Fetch mempool transactions
         let (mut plain_txs, mut blob_txs) = self.fetch_mempool_transactions(context)?;
+        if should_stop() {
+            return Ok(FillTransactionsOutcome::Cancelled);
+        }
         // Execute and add transactions to payload (if suitable)
         // The least gas any transaction can take at this fork: 21,000 before Amsterdam, and the
         // 12,000 an EIP-2780 self-transfer takes from it. Ending the block at 21,000 left out a
@@ -1025,6 +2914,9 @@ impl Blockchain {
             TX_GAS_COST
         };
         loop {
+            if should_stop() {
+                return Ok(FillTransactionsOutcome::Cancelled);
+            }
             // Check if we have enough gas to run more transactions
             if context.remaining_gas < lowest_transaction_gas {
                 debug!("No more gas to run transactions");
@@ -1035,6 +2927,12 @@ impl Blockchain {
             {
                 debug!("No more blob gas to run blob transactions");
                 blob_txs.clear();
+            }
+            if plain_txs.is_empty() && blob_txs.is_empty() {
+                break;
+            }
+            if soft_fill_deadline.is_some_and(|(clock, limit)| clock.now_monotonic() >= limit) {
+                return Ok(FillTransactionsOutcome::SoftBudgetReached);
             }
             // Fetch the next transactions
             let (head_tx, is_blob) = match (plain_txs.peek(), blob_txs.peek()) {
@@ -1088,11 +2986,16 @@ impl Blockchain {
 
             // Check whether the tx is replay-protected
             if head_tx.tx.protected() && !chain_config.is_eip155_activated(context.block_number()) {
+                if should_stop() {
+                    return Ok(FillTransactionsOutcome::Cancelled);
+                }
                 // Ignore replay protected tx & all txs from the sender
                 // Pull transaction from the mempool
                 debug!("Ignoring replay-protected transaction: {}", tx_hash);
                 txs.pop();
-                self.remove_transaction_from_pool(&tx_hash)?;
+                if evict_from_mempool {
+                    self.remove_transaction_from_pool(&tx_hash)?;
+                }
                 continue;
             }
 
@@ -1102,9 +3005,14 @@ impl Blockchain {
             if head_tx.tx_type() == TxType::Frame
                 && !chain_config.is_hegota_activated(context.payload.header.timestamp)
             {
+                if should_stop() {
+                    return Ok(FillTransactionsOutcome::Cancelled);
+                }
                 debug!("Skipping frame transaction before Hegota fork: {}", tx_hash);
                 txs.pop();
-                self.remove_transaction_from_pool(&tx_hash)?;
+                if evict_from_mempool {
+                    self.remove_transaction_from_pool(&tx_hash)?;
+                }
                 continue;
             }
 
@@ -1116,41 +3024,33 @@ impl Blockchain {
                     .expiry_deadline()
                     .is_some_and(|deadline| deadline < context.payload.header.timestamp)
             {
+                if should_stop() {
+                    return Ok(FillTransactionsOutcome::Cancelled);
+                }
                 debug!("Skipping expired frame transaction: {}", tx_hash);
                 txs.pop();
-                self.remove_transaction_from_pool(&tx_hash)?;
+                if evict_from_mempool {
+                    self.remove_transaction_from_pool(&tx_hash)?;
+                }
                 continue;
             }
 
             let is_frame = head_tx.tx_type() == TxType::Frame;
 
-            match self.apply_tx_to_payload(head_tx, context) {
+            match self.apply_tx_to_payload_inner(head_tx, context, evict_from_mempool) {
                 Ok(()) => txs.shift()?,
                 Err(e) => {
-                    // Frame-tx failures are deterministic (signatures bind the
-                    // whole tx) EXCEPT nonce mismatches, which are transient
-                    // queue-ordering artifacts — keep those pooled for a later
-                    // block, mirroring how regular txs are treated.
-                    //
-                    // Regular txs are likewise kept pooled on failure, since the
-                    // usual cause is a transient queue-ordering/nonce/balance
-                    // artifact that a later block resolves. But a
-                    // DETERMINISTICALLY-invalid regular tx (intrinsic gas below
-                    // the minimum or the calldata floor, or initcode over the
-                    // size cap) can never become valid at its nonce; keeping it
-                    // pooled lets it re-occupy the sender's queue head on every
-                    // build and starve that sender's other txs indefinitely.
-                    // Evict those too.
+                    // Route cooperative cancellation / deadline expiry around the
+                    // transaction-invalid/eviction path.
+                    if should_stop() {
+                        return Ok(FillTransactionsOutcome::Cancelled);
+                    }
                     let evict = if is_frame {
                         !is_nonce_mismatch(&e)
                     } else {
                         is_deterministic_invalid(&e)
                     };
-                    if evict {
-                        // Neutral wording on purpose: the two branches evict for
-                        // different reasons (a frame tx for any non-nonce-mismatch
-                        // failure, a regular tx only for a deterministic one), so
-                        // naming either reason here would mislabel the other.
+                    if evict && evict_from_mempool {
                         debug!("Evicting transaction {tx_hash} from the pool: {e}");
                         self.remove_transaction_from_pool(&tx_hash)?;
                     }
@@ -1158,7 +3058,7 @@ impl Blockchain {
                 }
             }
         }
-        Ok(())
+        Ok(FillTransactionsOutcome::Completed)
     }
 
     /// Applies an explicit, ordered list of transactions to the payload, bypassing
@@ -1215,6 +3115,15 @@ impl Blockchain {
         head: HeadTransaction,
         context: &mut PayloadBuildContext,
     ) -> Result<(), ChainError> {
+        self.apply_tx_to_payload_inner(head, context, true)
+    }
+
+    fn apply_tx_to_payload_inner(
+        &self,
+        head: HeadTransaction,
+        context: &mut PayloadBuildContext,
+        evict_from_mempool: bool,
+    ) -> Result<(), ChainError> {
         let tx_hash = head.tx.hash(&NativeCrypto);
 
         // EIP-8037 (Amsterdam+, PR #2703): per-tx 2D inclusion check against
@@ -1258,7 +3167,7 @@ impl Blockchain {
             recorder.record_touched_address(head.tx.sender());
         }
 
-        let receipt = match self.apply_transaction(&head, context) {
+        let receipt = match self.apply_transaction(&head, context, evict_from_mempool) {
             Ok(receipt) => {
                 metrics!(METRICS_TX.inc_tx_with_type(MetricsTxType(head.tx_type())));
                 receipt
@@ -1287,9 +3196,12 @@ impl Blockchain {
         &self,
         head: &HeadTransaction,
         context: &mut PayloadBuildContext,
+        evict_from_mempool: bool,
     ) -> Result<Receipt, ChainError> {
         match **head {
-            Transaction::EIP4844Transaction(_) => self.apply_blob_transaction(head, context),
+            Transaction::EIP4844Transaction(_) => {
+                self.apply_blob_transaction(head, context, evict_from_mempool)
+            }
             _ => apply_plain_transaction(head, context),
         }
     }
@@ -1299,6 +3211,7 @@ impl Blockchain {
         &self,
         head: &HeadTransaction,
         context: &mut PayloadBuildContext,
+        evict_from_mempool: bool,
     ) -> Result<Receipt, ChainError> {
         // Fetch blobs bundle
         let tx_hash = head.tx.hash(&NativeCrypto);
@@ -1316,8 +3229,12 @@ impl Blockchain {
                 let blobs_bundle = if stored_bundle.blobs.is_empty() {
                     match self.mempool.reconstruct_blobs_bundle(tx_hash)? {
                         Some(full) => {
-                            // Cache the reconstructed bundle so future build ticks reuse it.
-                            self.mempool.add_blobs_bundle(tx_hash, full.clone())?;
+                            // Only cache reconstructed bundles back into the shared mempool on
+                            // non-speculative builds; speculative/cancellable builds must not
+                            // mutate or repopulate an evicted blob sidecar in the shared pool.
+                            if evict_from_mempool {
+                                self.mempool.add_blobs_bundle(tx_hash, full.clone())?;
+                            }
                             full
                         }
                         None => {
@@ -1359,7 +3276,9 @@ impl Blockchain {
                 .chain_config()
                 .is_osaka_activated(context.payload.header.timestamp)
         {
-            self.remove_transaction_from_pool(&tx_hash)?;
+            if evict_from_mempool {
+                self.remove_transaction_from_pool(&tx_hash)?;
+            }
             return Err(EvmError::Custom(format!(
                 "dropping blob tx {tx_hash}: pre-Osaka (v0) blob sidecar is invalid post-Osaka"
             ))
@@ -1836,7 +3755,10 @@ mod burned_fees_payload_tests {
             .await
             .expect("Failed to add genesis");
         let blockchain = Blockchain::default_with_store(store.clone());
-        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let genesis_header = store
+            .get_block_header(0)
+            .expect("failed to read genesis header")
+            .expect("genesis header missing");
         let args = BuildPayloadArgs {
             parent: genesis_header.hash(),
             timestamp: 1,
@@ -2086,6 +4008,2537 @@ mod tests {
             permanent.to_string(),
             "L1GasReservationTooLow and IntrinsicGasTooLow must not share a Display \
              string, or the transient case becomes unclassifiable"
+        );
+    }
+}
+
+#[cfg(test)]
+mod payload_lifecycle_tests {
+    use super::*;
+    use ethrex_common::types::{
+        DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, ELASTICITY_MULTIPLIER, Genesis,
+        GenesisAccount, TxKind, Withdrawal,
+    };
+    use ethrex_storage::EngineType;
+    use std::path::Path;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrd},
+    };
+
+    /// Deterministic fake clock driven explicitly by `advance()` without requiring
+    /// Tokio's `test-util` feature.
+    struct FakePayloadClock {
+        mono_origin: tokio::time::Instant,
+        wall_origin: SystemTime,
+        elapsed_ms: AtomicU64,
+        tick: tokio::sync::Notify,
+    }
+
+    impl FakePayloadClock {
+        fn new(wall_origin_secs: u64) -> Self {
+            Self {
+                mono_origin: tokio::time::Instant::now(),
+                wall_origin: UNIX_EPOCH + Duration::from_secs(wall_origin_secs),
+                elapsed_ms: AtomicU64::new(0),
+                tick: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            self.elapsed_ms
+                .fetch_add(delta.as_millis() as u64, AtomicOrd::SeqCst);
+            self.tick.notify_waiters();
+        }
+    }
+
+    impl PayloadClock for FakePayloadClock {
+        fn now_monotonic(&self) -> tokio::time::Instant {
+            self.mono_origin + Duration::from_millis(self.elapsed_ms.load(AtomicOrd::SeqCst))
+        }
+
+        fn now_wall(&self) -> SystemTime {
+            self.wall_origin + Duration::from_millis(self.elapsed_ms.load(AtomicOrd::SeqCst))
+        }
+
+        fn sleep_until(
+            &self,
+            deadline: tokio::time::Instant,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                loop {
+                    let mut notified = std::pin::pin!(self.tick.notified());
+                    notified.as_mut().enable();
+                    if self.now_monotonic() >= deadline {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+        }
+    }
+
+    fn load_execution_api_genesis(amsterdam: bool, lstar: bool) -> Genesis {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let mut genesis = Genesis::try_from(path).expect("load execution-api genesis");
+        genesis.config.amsterdam_time = amsterdam.then_some(0);
+        genesis.config.lstar_time = lstar.then_some(0);
+        if amsterdam || lstar {
+            genesis.slot_number = Some(0);
+        }
+        genesis
+    }
+
+    fn signed_eip1559_tx(
+        chain_id: u64,
+        nonce: u64,
+        gas_limit: u64,
+        tip: u64,
+    ) -> (Transaction, Address) {
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id,
+            nonce,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: 1_000_000_000_000 + tip,
+            gas_limit,
+            to: TxKind::Call(Address::from_low_u64_be(0xdead)),
+            value: U256::from(1u64),
+            data: Bytes::new(),
+            access_list: Vec::new(),
+            signature_y_parity: U256::zero(),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(1u64),
+            ..Default::default()
+        });
+        let sender = tx
+            .sender(&NativeCrypto)
+            .expect("valid synthetic ECDSA signature recovers sender");
+        (tx, sender)
+    }
+
+    async fn setup_blockchain(
+        mut genesis: Genesis,
+        funded: &[(Address, U256)],
+    ) -> (Arc<Blockchain>, Store, BlockHeader) {
+        for &(addr, balance) in funded {
+            genesis.alloc.insert(
+                addr,
+                GenesisAccount {
+                    code: Bytes::new(),
+                    storage: BTreeMap::new(),
+                    balance,
+                    nonce: 0,
+                },
+            );
+        }
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("create in-memory store");
+        store.add_initial_state(genesis).await.expect("add genesis");
+        let genesis_header = store
+            .get_block_header(0)
+            .expect("read genesis")
+            .expect("genesis exists");
+        let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
+        (blockchain, store, genesis_header)
+    }
+
+    fn make_template(
+        store: &Store,
+        parent_hash: BlockHash,
+        timestamp: u64,
+        slot_number: Option<u64>,
+        withdrawals: Option<Vec<Withdrawal>>,
+    ) -> Block {
+        let args = BuildPayloadArgs {
+            parent: parent_hash,
+            timestamp,
+            fee_recipient: Address::from_low_u64_be(0xfeed),
+            random: H256::zero(),
+            withdrawals,
+            beacon_root: Some(H256::zero()),
+            slot_number,
+            version: if slot_number.is_some() { 4 } else { 3 },
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        create_payload(&args, store, Bytes::new()).expect("create_payload")
+    }
+
+    fn add_pool_tx(blockchain: &Blockchain, tx: Transaction, sender: Address) {
+        let hash = tx.hash(&NativeCrypto);
+        blockchain
+            .mempool
+            .add_transaction(
+                hash,
+                sender,
+                MempoolTransaction::new(tx, sender),
+                None,
+                None,
+            )
+            .expect("add tx to mempool");
+    }
+
+    fn new_test_tracker() -> Arc<tokio::sync::Mutex<PayloadWorkerTracker>> {
+        Arc::new(tokio::sync::Mutex::new(PayloadWorkerTracker::default()))
+    }
+
+    async fn wait_for_tx_count(blockchain: &Blockchain, payload_id: u64, min_txs: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let count = {
+                    let guard = blockchain.payloads.lock().await;
+                    guard.iter().find_map(|(id, e)| {
+                        if *id == payload_id
+                            && let PayloadOrTask::Task(t) = e
+                        {
+                            Some(t.latest.payload.body.transactions.len())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if count.is_some_and(|n| n >= min_txs) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("speculative build should publish transactions promptly");
+    }
+
+    #[test]
+    fn derive_slot_deadline_handles_live_late_overdue_max_u64_and_synthetic_timestamps() {
+        let now_mono = tokio::time::Instant::now();
+        let now_wall_secs = 1_800_000_000u64;
+        let now_wall = UNIX_EPOCH + Duration::from_secs(now_wall_secs);
+
+        // Continuity across `payload_timestamp`: immediately before, at, and immediately
+        // after `payload_timestamp` all use the consistent `payload_timestamp + slot_duration`
+        // live-slot boundary clamped to `[0, slot_duration]`.
+        let just_before = derive_slot_deadline(
+            now_mono,
+            now_wall - Duration::from_millis(100),
+            now_wall_secs,
+            L1_SLOT_DURATION,
+        );
+        assert_eq!(just_before.duration_since(now_mono), L1_SLOT_DURATION);
+
+        let at_start = derive_slot_deadline(now_mono, now_wall, now_wall_secs, L1_SLOT_DURATION);
+        assert_eq!(at_start.duration_since(now_mono), L1_SLOT_DURATION);
+
+        let just_after = derive_slot_deadline(
+            now_mono,
+            now_wall + Duration::from_millis(100),
+            now_wall_secs,
+            L1_SLOT_DURATION,
+        );
+        assert_eq!(
+            just_after.duration_since(now_mono),
+            L1_SLOT_DURATION - Duration::from_millis(100)
+        );
+
+        // Normal future L1 FCU (10s ahead of now) -> clamped to L1_SLOT_DURATION (12s).
+        let normal = derive_slot_deadline(now_mono, now_wall, now_wall_secs + 10, L1_SLOT_DURATION);
+        assert_eq!(normal.duration_since(now_mono), L1_SLOT_DURATION);
+
+        // Live FCU 9s into the slot (3s left until `timestamp + 12s`) -> deadline = now + 3s.
+        let late = derive_slot_deadline(now_mono, now_wall, now_wall_secs - 9, L1_SLOT_DURATION);
+        assert_eq!(late.duration_since(now_mono), Duration::from_secs(3));
+
+        // Very late live FCU (11.5s into slot, 0.5s left) -> deadline = now + 500ms.
+        let very_late = derive_slot_deadline(
+            now_mono,
+            now_wall + Duration::from_millis(500),
+            now_wall_secs - 11,
+            L1_SLOT_DURATION,
+        );
+        assert_eq!(
+            very_late.duration_since(now_mono),
+            Duration::from_millis(500)
+        );
+
+        // Overdue live FCU at or past `timestamp + slot_duration` -> expired (0s).
+        let overdue_exact =
+            derive_slot_deadline(now_mono, now_wall, now_wall_secs - 12, L1_SLOT_DURATION);
+        assert_eq!(overdue_exact.duration_since(now_mono), Duration::ZERO);
+        let overdue_past =
+            derive_slot_deadline(now_mono, now_wall, now_wall_secs - 30, L1_SLOT_DURATION);
+        assert_eq!(overdue_past.duration_since(now_mono), Duration::ZERO);
+
+        // Synthetic historical timestamp (e.g. Hive test with timestamp = 12) -> fallback to +12s.
+        let synthetic = derive_slot_deadline(now_mono, now_wall, 12, L1_SLOT_DURATION);
+        assert_eq!(synthetic.duration_since(now_mono), L1_SLOT_DURATION);
+
+        // Representable Engine API V4 upper bound (`u64::MAX`) must NOT panic and falls back cleanly.
+        let max_ts = derive_slot_deadline(now_mono, now_wall, u64::MAX, L1_SLOT_DURATION);
+        assert_eq!(max_ts.duration_since(now_mono), L1_SLOT_DURATION);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fake_clock_burst_coalescing_late_fcu_and_exact_cutoff() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let wall_base = 1_800_000_000u64;
+        let clock = Arc::new(FakePayloadClock::new(wall_base));
+        let tracker = new_test_tracker();
+        let spec_calls = Arc::new(AtomicUsize::new(0));
+        let spec_calls_hook = Arc::clone(&spec_calls);
+        let spec_done = Arc::new(tokio::sync::Notify::new());
+        let spec_done_hook = Arc::clone(&spec_done);
+
+        let runtime = PayloadBuildRuntime {
+            clock: clock.clone(),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                spec_calls_hook.fetch_add(1, AtomicOrd::SeqCst);
+                let out = bc.build_payload_speculative_with_deadline(blk, cancel, deadline);
+                spec_done_hook.notify_one();
+                out
+            })),
+        };
+
+        // Late FCU (9s into the 12s slot -> `timestamp + 12s` is only 3s ahead of wall_now):
+        // slot_deadline = +3s and admission_cutoff = +2s. First tx at t=0 runs immediately
+        // (0ms delay), burst of 4 more txs within the 1s cooldown coalesces into ONE build at
+        // t=+1s, and t=+2s is at exact cutoff and must NOT admit any build.
+        let template = make_template(
+            &store,
+            genesis_header.hash(),
+            wall_base - 9,
+            None,
+            Some(vec![]),
+        );
+        let payload_id = 101u64;
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template, payload_id, runtime)
+            .await
+            .expect("register 101");
+
+        assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 0);
+
+        // First tx triggers the first tx-bearing build immediately at t=0 (sets next_eligible_at = +1s).
+        add_pool_tx(&blockchain, tx0, sender0);
+        tokio::time::timeout(Duration::from_secs(2), spec_done.notified())
+            .await
+            .expect("first tx-bearing build should run immediately at t=0");
+        assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 1);
+
+        // Burst of 4 more mempool additions within the 1s cooldown must NOT run until t=+1s,
+        // and must coalesce into ONE build at t=+1s.
+        for nonce in 1..5u64 {
+            let (tx, s) = signed_eip1559_tx(chain_id, nonce, 21_000, 10 + nonce);
+            add_pool_tx(&blockchain, tx, s);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 1);
+
+        // Advance to t = +1s: exactly one coalesced speculative build fires.
+        clock.advance(Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(2), spec_done.notified())
+            .await
+            .expect("coalesced build should run at t=+1s");
+        assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 2);
+
+        // Add another tx right before exact cutoff (t = +2s): advancing to exact cutoff must
+        // NOT admit any job at or after cutoff.
+        let (tx_late, s_late) = signed_eip1559_tx(chain_id, 10, 21_000, 100);
+        add_pool_tx(&blockchain, tx_late, s_late);
+        clock.advance(Duration::from_secs(2));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            blockchain.wait_for_payload_worker_in(&tracker, payload_id),
+        )
+        .await
+        .expect("worker exits at cutoff");
+
+        assert_eq!(
+            spec_calls.load(AtomicOrd::SeqCst),
+            2,
+            "burst must coalesce into 1 build per 1s tick and exact/post cutoff must admit 0 builds"
+        );
+
+        // Very late FCU (11.5s into slot, 0.5s left < 1s margin) admits ZERO speculative builds.
+        let spec_calls_late = Arc::new(AtomicUsize::new(0));
+        let spec_calls_late_hook = Arc::clone(&spec_calls_late);
+        let wall_base_2 = 1_800_001_000u64;
+        let clock2 = Arc::new(FakePayloadClock::new(wall_base_2));
+        let tracker2 = new_test_tracker();
+        let runtime2 = PayloadBuildRuntime {
+            clock: clock2.clone(),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker2),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                spec_calls_late_hook.fetch_add(1, AtomicOrd::SeqCst);
+                bc.build_payload_speculative_with_deadline(blk, cancel, deadline)
+            })),
+        };
+        // Advance 500ms so wall_now = wall_base_2 + 0.5s, while payload timestamp = wall_base_2 - 11s
+        // (live slot end = wall_base_2 + 1s, remaining = 0.5s < 1s margin).
+        clock2.advance(Duration::from_millis(500));
+        let template2 = make_template(
+            &store,
+            genesis_header.hash(),
+            wall_base_2 - 11,
+            None,
+            Some(vec![]),
+        );
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template2, 102, runtime2)
+            .await
+            .expect("register 102");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            blockchain.wait_for_payload_worker_in(&tracker2, 102),
+        )
+        .await
+        .expect("very late worker exits cleanly");
+        assert_eq!(
+            spec_calls_late.load(AtomicOrd::SeqCst),
+            0,
+            "FCU arriving inside the 1s admission margin must admit zero speculative builds"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tip_arriving_while_builder_is_busy_triggers_followup_build() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (tx1, sender1) = signed_eip1559_tx(chain_id, 1, 21_000, 20);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[
+                (sender0, U256::from(10_000_000_000_000_000_000u128)),
+                (sender1, U256::from(10_000_000_000_000_000_000u128)),
+            ],
+        )
+        .await;
+
+        let wall_base = 1_800_000_000u64;
+        let clock = Arc::new(FakePayloadClock::new(wall_base));
+        let tracker = new_test_tracker();
+        let first_spec_started = Arc::new(tokio::sync::Notify::new());
+        let first_spec_started_hook = Arc::clone(&first_spec_started);
+        let release_first_spec = Arc::new(Barrier::new(2));
+        let release_first_spec_hook = Arc::clone(&release_first_spec);
+        let second_spec_done = Arc::new(tokio::sync::Notify::new());
+        let second_spec_done_hook = Arc::clone(&second_spec_done);
+        let spec_count = Arc::new(AtomicUsize::new(0));
+        let spec_count_hook = Arc::clone(&spec_count);
+
+        let runtime = PayloadBuildRuntime {
+            clock: clock.clone(),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                let n = spec_count_hook.fetch_add(1, AtomicOrd::SeqCst);
+                if n == 0 {
+                    first_spec_started_hook.notify_one();
+                    release_first_spec_hook.wait();
+                }
+                let out = bc.build_payload_speculative_with_deadline(blk, cancel, deadline);
+                if n == 1 {
+                    second_spec_done_hook.notify_one();
+                }
+                out
+            })),
+        };
+
+        let template = make_template(
+            &store,
+            genesis_header.hash(),
+            wall_base + 12,
+            None,
+            Some(vec![]),
+        );
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template, 201, runtime)
+            .await
+            .expect("register 201");
+
+        // Trigger first speculative build immediately at t=0.
+        add_pool_tx(&blockchain, tx0, sender0);
+        tokio::time::timeout(Duration::from_secs(2), first_spec_started.notified())
+            .await
+            .expect("first speculative build started");
+
+        // While first speculative build is busy, a new tip arrives in the mempool!
+        add_pool_tx(&blockchain, tx1, sender1);
+        release_first_spec.wait();
+
+        // Advance to next eligible tick (t=+1s): follow-up build must pick up `tx1`.
+        clock.advance(Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(2), second_spec_done.notified())
+            .await
+            .expect("second speculative build completed");
+
+        assert_eq!(spec_count.load(AtomicOrd::SeqCst), 2);
+        let res = blockchain.get_payload(201).await.expect("get_payload");
+        assert!(
+            !res.payload.body.transactions.is_empty(),
+            "follow-up build should include transactions"
+        );
+        blockchain.wait_for_payload_worker_in(&tracker, 201).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_fcu_reuses_entry_without_spawning_duplicate_build() {
+        let genesis = load_execution_api_genesis(false, false);
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &[]).await;
+
+        let tracker = new_test_tracker();
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let init_calls_hook = Arc::clone(&init_calls);
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: Some(Arc::new(move |bc, blk, cancel| {
+                init_calls_hook.fetch_add(1, AtomicOrd::SeqCst);
+                bc.build_empty_payload_cancellable(blk, cancel)
+            })),
+            speculative_hook: None,
+        };
+
+        let template = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template.clone(), 301, runtime.clone())
+            .await
+            .expect("first register");
+        // Repeated FCU with identical attributes/payload_id must reuse the existing entry.
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template, 301, runtime)
+            .await
+            .expect("duplicate register");
+
+        let res = blockchain.get_payload(301).await.expect("get_payload");
+        blockchain.wait_for_payload_worker_in(&tracker, 301).await;
+        assert_eq!(res.payload.header.parent_hash, genesis_header.hash());
+        assert_eq!(
+            init_calls.load(AtomicOrd::SeqCst),
+            1,
+            "duplicate payload_id must not spawn a second build"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_head_transition_cancels_superseded_but_retains_candidate_and_same_head_peers()
+     {
+        let genesis = load_execution_api_genesis(false, false);
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &[]).await;
+
+        let tracker = new_test_tracker();
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: None,
+        };
+
+        // Register two distinct attribute sets (payload_id 401 and 402) on the same head.
+        let t1 = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        let t2 = make_template(&store, genesis_header.hash(), 112, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(t1, 401, runtime.clone())
+            .await
+            .expect("401");
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(t2, 402, runtime.clone())
+            .await
+            .expect("402");
+
+        // Reconciling when canonical head is still genesis does NOT cancel either build.
+        blockchain.cancel_superseded_payload_builds().await;
+        {
+            let guard = blockchain.payloads.lock().await;
+            for (_, entry) in guard.iter() {
+                if let PayloadOrTask::Task(task) = entry {
+                    assert!(!task.cancel.is_cancelled());
+                }
+            }
+        }
+
+        // Advance committed canonical head to block 1: reconciling cancels both superseded
+        // speculative loops while retaining both IDs and finalized candidates, AND a
+        // newly registered build on block 1 is NOT cancelled by a subsequent reconciliation.
+        let b1_tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let b1 = blockchain.build_empty_payload(b1_tpl).expect("build b1");
+        blockchain
+            .add_block_pipeline(b1.payload.clone(), None)
+            .expect("import b1");
+        store
+            .forkchoice_update(
+                Vec::new(),
+                b1.payload.header.number,
+                b1.payload.hash(),
+                None,
+                None,
+            )
+            .await
+            .expect("commit b1");
+
+        let t3 = make_template(&store, b1.payload.hash(), 24, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(t3, 403, runtime)
+            .await
+            .expect("403");
+
+        blockchain.cancel_superseded_payload_builds().await;
+        blockchain.wait_for_payload_worker_in(&tracker, 401).await;
+        blockchain.wait_for_payload_worker_in(&tracker, 402).await;
+
+        {
+            let guard = blockchain.payloads.lock().await;
+            let t403 = guard
+                .iter()
+                .find_map(|(id, e)| {
+                    if *id == 403
+                        && let PayloadOrTask::Task(t) = e
+                    {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                })
+                .expect("403 present");
+            assert!(
+                !t403.cancel.is_cancelled(),
+                "reconciliation sweep must never cancel builder targeting current canonical head"
+            );
+        }
+
+        let p1 = blockchain.get_payload(401).await.expect("401 retained");
+        let p2 = blockchain.get_payload(402).await.expect("402 retained");
+        let p3 = blockchain.get_payload(403).await.expect("403 retained");
+        blockchain.wait_for_payload_worker_in(&tracker, 403).await;
+        assert_eq!(p1.payload.header.timestamp, 100);
+        assert_eq!(p2.payload.header.timestamp, 112);
+        assert_eq!(p3.payload.header.timestamp, 24);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eviction_cancels_old_worker_and_entry_id_guards_recreated_payload_id() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let tracker = new_test_tracker();
+        let old_started = Arc::new(tokio::sync::Notify::new());
+        let old_started_hook = Arc::clone(&old_started);
+        let release_old = Arc::new(Barrier::new(2));
+        let release_old_hook = Arc::clone(&release_old);
+
+        let old_runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, mut blk, _cancel, _deadline| {
+                old_started_hook.notify_one();
+                release_old_hook.wait();
+                blk.header.extra_data = Bytes::from_static(b"stale-old-worker");
+                let built = bc.build_empty_payload(blk)?;
+                Ok(SpeculativeBuildOutcome::Built(Box::new(built)))
+            })),
+        };
+
+        let t_old = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(t_old, 1, old_runtime)
+            .await
+            .expect("register old 1");
+        add_pool_tx(&blockchain, tx0, sender0);
+        tokio::time::timeout(Duration::from_secs(2), old_started.notified())
+            .await
+            .expect("stale worker started");
+
+        // Evict payload_id=1 by inserting MAX_PAYLOADS newer entries.
+        let fast_runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(|_bc, _blk, _cancel, _deadline| {
+                Ok(SpeculativeBuildOutcome::Cancelled)
+            })),
+        };
+        for id in 2..=(MAX_PAYLOADS as u64 + 1) {
+            let t = make_template(&store, genesis_header.hash(), 100 + id, None, Some(vec![]));
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(t, id, fast_runtime.clone())
+                .await
+                .expect("register filler");
+        }
+
+        // Re-register payload_id=1 with fresh extra_data.
+        let mut t_new = make_template(&store, genesis_header.hash(), 500, None, Some(vec![]));
+        t_new.header.extra_data = Bytes::from_static(b"fresh-new-worker");
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(t_new, 1, fast_runtime)
+            .await
+            .expect("re-register 1");
+
+        // Release the stale evicted worker BEFORE freezing the fresh payload_id=1 so
+        // `entry_id` (not `frozen`) is what blocks the stale overwrite!
+        release_old.wait();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let after = blockchain
+            .get_payload(1)
+            .await
+            .expect("payload after stale exit");
+        assert_eq!(
+            after.payload.header.extra_data,
+            Bytes::from_static(b"fresh-new-worker")
+        );
+        assert_eq!(after.payload.header.timestamp, 500);
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn immediate_get_payload_returns_empty_baseline_while_background_build_is_stalled() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let tracker = new_test_tracker();
+        let spec_permits = Arc::new(Semaphore::new(1));
+        let spec_entered = Arc::new(tokio::sync::Notify::new());
+        let spec_entered_hook = Arc::clone(&spec_entered);
+        let release_spec = Arc::new(Barrier::new(2));
+        let release_spec_hook = Arc::clone(&release_spec);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_hook = Arc::clone(&saw_cancel);
+
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::clone(&spec_permits),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: Duration::from_millis(10),
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |_bc, _blk, cancel, _deadline| {
+                spec_entered_hook.notify_one();
+                release_spec_hook.wait();
+                saw_cancel_hook.store(cancel.is_cancelled(), AtomicOrd::SeqCst);
+                Ok(SpeculativeBuildOutcome::Cancelled)
+            })),
+        };
+
+        let template = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template, 601, runtime)
+            .await
+            .expect("register 601");
+
+        // Trigger the background speculative build and wait until it stalls on the barrier.
+        add_pool_tx(&blockchain, tx0, sender0);
+        tokio::time::timeout(Duration::from_secs(2), spec_entered.notified())
+            .await
+            .expect("background tx-bearing build entered");
+        assert_eq!(spec_permits.available_permits(), 0);
+
+        // Two concurrent immediate `get_payload` calls must return IMMEDIATELY with the same
+        // valid finalized empty baseline WITHOUT waiting for the stalled background build.
+        let (r1, r2) = tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::join!(blockchain.get_payload(601), blockchain.get_payload(601))
+        })
+        .await
+        .expect("get_payload must not wait for stalled background build");
+        let p1 = r1.expect("r1");
+        let p2 = r2.expect("r2");
+        assert_eq!(p1.payload.header.hash(), p2.payload.header.hash());
+        assert!(p1.payload.body.transactions.is_empty());
+        // The returned empty baseline must be a fully finalized, importable block.
+        blockchain
+            .add_block_pipeline(
+                p1.payload.clone(),
+                p1.block_access_list.clone().map(Arc::new),
+            )
+            .expect("immediate empty baseline must import cleanly");
+
+        // Permit MUST remain charged until the blocking speculative job actually exits.
+        assert_eq!(spec_permits.available_permits(), 0);
+        release_spec.wait();
+        blockchain.wait_for_payload_worker_in(&tracker, 601).await;
+        assert!(saw_cancel.load(AtomicOrd::SeqCst));
+        assert_eq!(spec_permits.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dev_fcu_at_current_second_accepts_late_tx_while_preserving_immediate_get_payload() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let tx0_hash = tx0.hash(&NativeCrypto);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let wall_base = 1_800_000_000u64;
+        let clock = Arc::new(FakePayloadClock::new(wall_base));
+        let tracker = new_test_tracker();
+        let runtime = PayloadBuildRuntime {
+            clock: clock.clone(),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: None,
+        };
+
+        // Mimic `dev/block_producer.rs`: FCU timestamp = floor(now), wall clock is 300ms into second.
+        clock.advance(Duration::from_millis(300));
+        let template = make_template(&store, genesis_header.hash(), wall_base, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template, 610, runtime)
+            .await
+            .expect("register 610");
+
+        // A transaction arrives during the dev producer's wait window after FCU.
+        add_pool_tx(&blockchain, tx0, sender0);
+        wait_for_tx_count(&blockchain, 610, 1).await;
+
+        let res = tokio::time::timeout(Duration::from_millis(200), blockchain.get_payload(610))
+            .await
+            .expect("immediate retrieval")
+            .expect("valid payload");
+        assert!(
+            res.payload
+                .body
+                .transactions
+                .iter()
+                .any(|tx| tx.hash(&NativeCrypto) == tx0_hash),
+            "late tx arriving after current-second FCU must be included"
+        );
+        blockchain.wait_for_payload_worker_in(&tracker, 610).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_error_and_panic_keep_valid_candidate_and_release_permit() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (tx1, sender1) = signed_eip1559_tx(chain_id, 1, 21_000, 20);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[
+                (sender0, U256::from(10_000_000_000_000_000_000u128)),
+                (sender1, U256::from(10_000_000_000_000_000_000u128)),
+            ],
+        )
+        .await;
+
+        let tracker = new_test_tracker();
+        let spec_permits = Arc::new(Semaphore::new(1));
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_hook = Arc::clone(&attempt);
+        let first_done = Arc::new(tokio::sync::Notify::new());
+        let first_done_hook = Arc::clone(&first_done);
+        let second_done = Arc::new(tokio::sync::Notify::new());
+        let second_done_hook = Arc::clone(&second_done);
+
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::clone(&spec_permits),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: Duration::from_millis(10),
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |_bc, _blk, _cancel, _deadline| {
+                let n = attempt_hook.fetch_add(1, AtomicOrd::SeqCst);
+                if n == 0 {
+                    first_done_hook.notify_one();
+                    Err(ChainError::Custom("injected speculative error".into()))
+                } else {
+                    second_done_hook.notify_one();
+                    panic!("injected speculative panic");
+                }
+            })),
+        };
+
+        let template = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template, 701, runtime)
+            .await
+            .expect("register 701");
+
+        add_pool_tx(&blockchain, tx0, sender0);
+        tokio::time::timeout(Duration::from_secs(2), first_done.notified())
+            .await
+            .expect("error attempt ran");
+
+        add_pool_tx(&blockchain, tx1, sender1);
+        tokio::time::timeout(Duration::from_secs(2), second_done.notified())
+            .await
+            .expect("panic attempt ran");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while spec_permits.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("permit released after panic");
+
+        // Valid baseline candidate must still be returned intact!
+        let valid = blockchain
+            .get_payload(701)
+            .await
+            .expect("valid baseline candidate must survive speculative error and panic");
+        assert_eq!(valid.payload.header.parent_hash, genesis_header.hash());
+        blockchain.wait_for_payload_worker_in(&tracker, 701).await;
+        assert_eq!(spec_permits.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn node_wide_speculative_cap_serializes_speculation_without_blocking_initial_candidate() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let tracker = new_test_tracker();
+        let shared_permits = Arc::new(Semaphore::new(1));
+        let active_spec = Arc::new(AtomicUsize::new(0));
+        let high_water = Arc::new(AtomicUsize::new(0));
+        let spec1_started = Arc::new(tokio::sync::Notify::new());
+        let spec1_started_hook = Arc::clone(&spec1_started);
+        let release_spec1 = Arc::new(Barrier::new(2));
+        let release_spec1_hook = Arc::clone(&release_spec1);
+        let spec2_done = Arc::new(tokio::sync::Notify::new());
+        let spec2_done_hook = Arc::clone(&spec2_done);
+
+        let active_1 = Arc::clone(&active_spec);
+        let hw_1 = Arc::clone(&high_water);
+        let spec1_blocked_once = Arc::new(AtomicBool::new(false));
+        let runtime1 = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::clone(&shared_permits),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: Duration::from_millis(10),
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                let cur = active_1.fetch_add(1, AtomicOrd::SeqCst) + 1;
+                hw_1.fetch_max(cur, AtomicOrd::SeqCst);
+                if !spec1_blocked_once.swap(true, AtomicOrd::SeqCst) {
+                    spec1_started_hook.notify_one();
+                    release_spec1_hook.wait();
+                }
+                let out = bc.build_payload_speculative_with_deadline(blk, cancel, deadline);
+                active_1.fetch_sub(1, AtomicOrd::SeqCst);
+                out
+            })),
+        };
+
+        let active_2 = Arc::clone(&active_spec);
+        let hw_2 = Arc::clone(&high_water);
+        let runtime2 = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::clone(&shared_permits),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: Duration::from_millis(10),
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                let cur = active_2.fetch_add(1, AtomicOrd::SeqCst) + 1;
+                hw_2.fetch_max(cur, AtomicOrd::SeqCst);
+                let out = bc.build_payload_speculative_with_deadline(blk, cancel, deadline);
+                active_2.fetch_sub(1, AtomicOrd::SeqCst);
+                spec2_done_hook.notify_one();
+                out
+            })),
+        };
+
+        let t1 = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(t1, 801, runtime1)
+            .await
+            .expect("register 801");
+
+        add_pool_tx(&blockchain, tx0, sender0);
+        tokio::time::timeout(Duration::from_secs(2), spec1_started.notified())
+            .await
+            .expect("payload 1 speculative job entered");
+        assert_eq!(shared_permits.available_permits(), 0);
+
+        // While payload 1 holds the single speculative permit, payload 2's initial baseline
+        // MUST publish immediately on its separate admission path!
+        let t2 = make_template(&store, genesis_header.hash(), 112, None, Some(vec![]));
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(t2, 802, runtime2),
+        )
+        .await
+        .expect("payload 2 initial baseline must not be blocked by payload 1 speculation")
+        .expect("register 802");
+
+        // Trigger a speculative rebuild for payload 2 too; it must wait until payload 1 exits.
+        let (tx1, sender1) = signed_eip1559_tx(chain_id, 1, 21_000, 15);
+        add_pool_tx(&blockchain, tx1, sender1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(high_water.load(AtomicOrd::SeqCst), 1);
+
+        // Release payload 1's blocking speculative job so payload 2 can run.
+        release_spec1.wait();
+        tokio::time::timeout(Duration::from_secs(2), spec2_done.notified())
+            .await
+            .expect("payload 2 speculative job ran after payload 1 exited");
+
+        let _ = blockchain.get_payload(801).await.expect("801");
+        let _ = blockchain.get_payload(802).await.expect("802");
+        blockchain.wait_for_payload_worker_in(&tracker, 801).await;
+        blockchain.wait_for_payload_worker_in(&tracker, 802).await;
+
+        assert_eq!(
+            high_water.load(AtomicOrd::SeqCst),
+            1,
+            "at most 1 speculative blocking build may run node-wide at a time"
+        );
+        assert_eq!(shared_permits.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn speculative_build_never_evicts_invalid_tx_from_mempool() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        // Intrinsic gas 1_000 < 21_000 -> deterministically invalid; speculative builds must
+        // skip it locally without mutating the shared mempool (canonical-head maintenance owns
+        // pool eviction, and speculative publication must stay a pure O(1) candidate swap).
+        let (doomed_tx, sender) = signed_eip1559_tx(chain_id, 0, 1_000, 10);
+        let doomed_hash = doomed_tx.hash(&NativeCrypto);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let tracker = new_test_tracker();
+        let spec_done = Arc::new(tokio::sync::Notify::new());
+        let spec_done_hook = Arc::clone(&spec_done);
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                let res = bc.build_payload_speculative_with_deadline(blk, cancel, deadline);
+                spec_done_hook.notify_one();
+                res
+            })),
+        };
+
+        let template = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(template, 850, runtime)
+            .await
+            .expect("register 850");
+        add_pool_tx(&blockchain, doomed_tx, sender);
+        assert!(
+            blockchain
+                .mempool
+                .contains_tx(doomed_hash)
+                .expect("contains")
+        );
+        tokio::time::timeout(Duration::from_secs(2), spec_done.notified())
+            .await
+            .expect("speculative build completed");
+
+        let res = blockchain.get_payload(850).await.expect("get_payload");
+        assert!(res.payload.body.transactions.is_empty());
+        blockchain.wait_for_payload_worker_in(&tracker, 850).await;
+
+        assert!(
+            blockchain
+                .mempool
+                .contains_tx(doomed_hash)
+                .expect("contains"),
+            "speculative payload builds must never evict transactions from the shared mempool"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_driven_canonical_head_advance_supersedes_active_and_late_registered_builders() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let tracker = new_test_tracker();
+        let spec_calls = Arc::new(AtomicUsize::new(0));
+        let spec_calls_hook = Arc::clone(&spec_calls);
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: Duration::from_millis(10),
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                spec_calls_hook.fetch_add(1, AtomicOrd::SeqCst);
+                bc.build_payload_speculative_with_deadline(blk, cancel, deadline)
+            })),
+        };
+
+        let tpl = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl.clone(), 860, runtime.clone())
+            .await
+            .expect("register 860");
+
+        // Advance the canonical head directly through storage (simulating full sync) WITHOUT
+        // calling `cancel_superseded_payload_builds`.
+        let block1 = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let built1 = blockchain
+            .build_empty_payload(block1)
+            .expect("build block 1");
+        blockchain
+            .add_block_pipeline(built1.payload.clone(), None)
+            .expect("import block 1");
+        store
+            .forkchoice_update(
+                Vec::new(),
+                built1.payload.header.number,
+                built1.payload.hash(),
+                None,
+                None,
+            )
+            .await
+            .expect("commit canonical head");
+
+        // 1. Existing worker (860) observes committed head mismatch and exits with 0 builds.
+        add_pool_tx(&blockchain, tx0, sender0);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            blockchain.wait_for_payload_worker_in(&tracker, 860),
+        )
+        .await
+        .expect("superseded worker should exit on committed head mismatch");
+        assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 0);
+
+        // 2. Late registration targeting the already-superseded parent (genesis) AFTER full sync
+        // committed block 1: baseline is registered so `get_payload` works, but ZERO speculative
+        // rebuilds are spawned for the stale parent!
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 861, runtime)
+            .await
+            .expect("baseline still registers for stale parent");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            spec_calls.load(AtomicOrd::SeqCst),
+            0,
+            "late registration for superseded parent must not spawn speculative rebuilds"
+        );
+        let stale_baseline = blockchain
+            .get_payload(861)
+            .await
+            .expect("baseline still retrievable");
+        assert!(stale_baseline.payload.body.transactions.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn baseline_error_panic_timeout_and_dropped_fcu_are_bounded_and_tracked() {
+        let genesis = load_execution_api_genesis(false, false);
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &[]).await;
+        let tpl = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+
+        // 1. Baseline error returns Err and does NOT register payload_id.
+        let tracker_err = new_test_tracker();
+        let rt_err = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker_err),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: Some(Arc::new(|_bc, _blk, _cancel| {
+                Err(ChainError::Custom("injected baseline error".into()))
+            })),
+            speculative_hook: None,
+        };
+        assert!(
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(tpl.clone(), 880, rt_err)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            blockchain.get_payload(880).await,
+            Err(ChainError::UnknownPayload)
+        ));
+
+        // 2. Baseline panic returns Err and does NOT register payload_id.
+        let tracker_panic = new_test_tracker();
+        let rt_panic = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker_panic),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: Some(Arc::new(|_bc, _blk, _cancel| {
+                panic!("injected baseline panic")
+            })),
+            speculative_hook: None,
+        };
+        assert!(
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(tpl.clone(), 881, rt_panic)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            blockchain.get_payload(881).await,
+            Err(ChainError::UnknownPayload)
+        ));
+
+        // 3. Stalled baseline times out promptly under `baseline_timeout`, cancels its token,
+        // does NOT register payload_id, and stays tracked until it exits on drain.
+        let tracker_to = new_test_tracker();
+        let to_started = Arc::new(tokio::sync::Notify::new());
+        let to_started_hook = Arc::clone(&to_started);
+        let to_saw_cancel = Arc::new(AtomicBool::new(false));
+        let to_saw_cancel_hook = Arc::clone(&to_saw_cancel);
+        let release_to = Arc::new(Barrier::new(2));
+        let release_to_hook = Arc::clone(&release_to);
+        let rt_to = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker_to),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: Duration::from_millis(50),
+            initial_hook: Some(Arc::new(move |_bc, _blk, cancel| {
+                to_started_hook.notify_one();
+                release_to_hook.wait();
+                to_saw_cancel_hook.store(cancel.is_cancelled(), AtomicOrd::SeqCst);
+                Ok(SpeculativeBuildOutcome::Cancelled)
+            })),
+            speculative_hook: None,
+        };
+        let to_res = blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl.clone(), 882, rt_to)
+            .await;
+        assert!(to_res.is_err(), "stalled baseline must time out with Err");
+        assert!(matches!(
+            blockchain.get_payload(882).await,
+            Err(ChainError::UnknownPayload)
+        ));
+        // Drain with a short timeout while barrier is still held -> returns false and keeps
+        // worker tracked (never detached!).
+        assert!(
+            !blockchain
+                .cancel_and_drain_payload_builds_with_tracker(
+                    &tracker_to,
+                    Duration::from_millis(20)
+                )
+                .await,
+            "drain timeout must return false when worker outlasts budget"
+        );
+        assert_eq!(
+            tracker_to.lock().await.workers.len(),
+            1,
+            "timed-out worker must remain tracked rather than detached"
+        );
+        release_to.wait();
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker_to, Duration::from_secs(2))
+                .await,
+            "subsequent drain must observe worker exit cleanly"
+        );
+        assert!(to_saw_cancel.load(AtomicOrd::SeqCst));
+
+        // 4. Dropped FCU future mid-baseline cancels baseline token AND keeps baseline tracked
+        // for shutdown drain!
+        let tracker_drop = new_test_tracker();
+        let drop_started = Arc::new(tokio::sync::Notify::new());
+        let drop_started_hook = Arc::clone(&drop_started);
+        let drop_exited = Arc::new(AtomicBool::new(false));
+        let drop_exited_hook = Arc::clone(&drop_exited);
+        let rt_drop = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker_drop),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: Some(Arc::new(move |_bc, _blk, cancel| {
+                drop_started_hook.notify_one();
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                drop_exited_hook.store(true, AtomicOrd::SeqCst);
+                Ok(SpeculativeBuildOutcome::Cancelled)
+            })),
+            speculative_hook: None,
+        };
+        let bc_drop = blockchain.clone();
+        let fcu_task = tokio::spawn(async move {
+            bc_drop
+                .initiate_payload_build_with_runtime(tpl, 883, rt_drop)
+                .await
+        });
+        drop_started.notified().await;
+        fcu_task.abort();
+        let _ = fcu_task.await;
+
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker_drop, Duration::from_secs(2))
+                .await
+        );
+        assert!(
+            drop_exited.load(AtomicOrd::SeqCst),
+            "shutdown drain must wait for cancelled baseline whose FCU future was dropped"
+        );
+
+        // 5. Simulate dedicated Auth-RPC runtime teardown dropping the supervising async task
+        // while its blocking closure is still running: `active_blocking` must still keep
+        // `cancel_and_drain_payload_builds_with_tracker` waiting until the blocking thread exits!
+        let tracker_rt = new_test_tracker();
+        let rt_started = Arc::new(tokio::sync::Notify::new());
+        let rt_started_hook = Arc::clone(&rt_started);
+        let release_rt_blocking = Arc::new(Barrier::new(2));
+        let release_rt_blocking_hook = Arc::clone(&release_rt_blocking);
+        let rt_blocking_exited = Arc::new(AtomicBool::new(false));
+        let rt_blocking_exited_hook = Arc::clone(&rt_blocking_exited);
+        let rt_cfg = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker_rt),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: Duration::from_secs(5),
+            initial_hook: Some(Arc::new(move |_bc, _blk, _cancel| {
+                rt_started_hook.notify_one();
+                release_rt_blocking_hook.wait();
+                rt_blocking_exited_hook.store(true, AtomicOrd::SeqCst);
+                Ok(SpeculativeBuildOutcome::Cancelled)
+            })),
+            speculative_hook: None,
+        };
+        let auth_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build temp auth-rpc runtime");
+        let bc_auth = blockchain.clone();
+        let tpl_auth = make_template(&store, genesis_header.hash(), 222, None, Some(vec![]));
+        auth_rt.spawn(async move {
+            let _ = bc_auth
+                .initiate_payload_build_with_runtime(tpl_auth, 884, rt_cfg)
+                .await;
+        });
+        rt_started.notified().await;
+        // Tear down the temp Auth-RPC runtime on a blocking thread (as production Auth-RPC
+        // teardown does) so it drops the async supervisor while the blocking closure is
+        // still parked on `release_rt_blocking`.
+        tokio::task::spawn_blocking(move || {
+            auth_rt.shutdown_timeout(Duration::from_millis(10));
+        })
+        .await
+        .expect("shutdown temp auth-rpc runtime");
+
+        assert!(
+            !blockchain
+                .cancel_and_drain_payload_builds_with_tracker(
+                    &tracker_rt,
+                    Duration::from_millis(25)
+                )
+                .await,
+            "drain must return false while blocking closure outlives Auth-RPC runtime teardown"
+        );
+        assert!(!rt_blocking_exited.load(AtomicOrd::SeqCst));
+
+        release_rt_blocking.wait();
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker_rt, Duration::from_secs(2))
+                .await,
+            "drain must return true once the blocking closure exits"
+        );
+        assert!(rt_blocking_exited.load(AtomicOrd::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execution_deadline_aborts_in_flight_build_and_prevents_post_deadline_publish() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let wall_base = 1_800_000_000u64;
+        let clock = Arc::new(FakePayloadClock::new(wall_base));
+        let clock_hook = Arc::clone(&clock);
+        let tracker = new_test_tracker();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_hook = Arc::clone(&entered);
+        let release = Arc::new(Barrier::new(2));
+        let release_hook = Arc::clone(&release);
+
+        let runtime = PayloadBuildRuntime {
+            clock: clock.clone(),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                entered_hook.notify_one();
+                release_hook.wait();
+                // Clock has now passed `slot_deadline`; cooperative deadline check must abort!
+                let out = bc.build_payload_speculative_with_deadline(blk, cancel, deadline)?;
+                assert!(
+                    matches!(out, SpeculativeBuildOutcome::Cancelled),
+                    "expected execution deadline to cooperatively abort build"
+                );
+                let _ = &clock_hook;
+                Ok(out)
+            })),
+        };
+
+        // 9s into slot -> `slot_deadline = +3s`, `admission_cutoff = +2s`.
+        let tpl = make_template(
+            &store,
+            genesis_header.hash(),
+            wall_base - 9,
+            None,
+            Some(vec![]),
+        );
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 870, runtime)
+            .await
+            .expect("register 870");
+        add_pool_tx(&blockchain, tx0, sender0);
+
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("build entered");
+        // Advance past `slot_deadline` while build is in flight.
+        clock.advance(Duration::from_secs(4));
+        release.wait();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            blockchain.wait_for_payload_worker_in(&tracker, 870),
+        )
+        .await
+        .expect("worker exits after deadline abort");
+
+        // Published candidate must still be the empty baseline (post-deadline build never published).
+        let res = blockchain.get_payload(870).await.expect("baseline intact");
+        assert!(res.payload.body.transactions.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_closes_admission_and_drains_both_active_and_evicted_workers() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+
+        let tracker = new_test_tracker();
+        let evicted_started = Arc::new(tokio::sync::Notify::new());
+        let evicted_started_hook = Arc::clone(&evicted_started);
+        let evicted_exited = Arc::new(AtomicBool::new(false));
+        let evicted_exited_hook = Arc::clone(&evicted_exited);
+
+        // Give worker 1 a dedicated permit so it stays active even while newer entries register.
+        let evicted_runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |_bc, _blk, cancel, _deadline| {
+                evicted_started_hook.notify_one();
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Simulate brief cleanup work after cancellation so drain must await us.
+                std::thread::sleep(Duration::from_millis(25));
+                evicted_exited_hook.store(true, AtomicOrd::SeqCst);
+                Ok(SpeculativeBuildOutcome::Cancelled)
+            })),
+        };
+
+        let t1 = make_template(&store, genesis_header.hash(), 100, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(t1, 1, evicted_runtime)
+            .await
+            .expect("register 1");
+        add_pool_tx(&blockchain, tx0, sender0);
+        tokio::time::timeout(Duration::from_secs(2), evicted_started.notified())
+            .await
+            .expect("worker 1 started");
+
+        // Evict payload_id=1 from `self.payloads` by registering MAX_PAYLOADS newer entries.
+        let fast_runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(|_bc, _blk, _cancel, _deadline| {
+                Ok(SpeculativeBuildOutcome::Cancelled)
+            })),
+        };
+        for id in 2..=(MAX_PAYLOADS as u64 + 1) {
+            let t = make_template(&store, genesis_header.hash(), 100 + id, None, Some(vec![]));
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(t, id, fast_runtime.clone())
+                .await
+                .expect("register filler");
+        }
+
+        // Shutdown must drain EVEN the already-evicted worker 1 before returning!
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
+        );
+        assert!(
+            evicted_exited.load(AtomicOrd::SeqCst),
+            "shutdown drain must await evicted workers as well as active ones"
+        );
+
+        // Admission must now be closed: new payload registrations return Err and do not register ID.
+        let t_after = make_template(&store, genesis_header.hash(), 999, None, Some(vec![]));
+        assert!(
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(t_after, 9999, fast_runtime)
+                .await
+                .is_err(),
+            "initiate_payload_build must return Err after shutdown closes admission"
+        );
+        assert!(
+            matches!(
+                blockchain.get_payload(9999).await,
+                Err(ChainError::UnknownPayload)
+            ),
+            "new payload builds must be rejected after shutdown closes admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn returned_empty_and_populated_candidates_import_cleanly_across_forks() {
+        for (amsterdam, lstar, label) in [
+            (false, false, "prague"),
+            (true, false, "amsterdam"),
+            (true, true, "lstar"),
+        ] {
+            let genesis = load_execution_api_genesis(amsterdam, lstar);
+            let chain_id = genesis.config.chain_id;
+            let (tx, sender) = signed_eip1559_tx(chain_id, 0, 21_000, 100);
+            let (blockchain, store, genesis_header) = setup_blockchain(
+                genesis,
+                &[(sender, U256::from(10_000_000_000_000_000_000u128))],
+            )
+            .await;
+
+            // 1. Empty candidate via initiate_payload_build + immediate get_payload.
+            let tracker = new_test_tracker();
+            let runtime = PayloadBuildRuntime {
+                clock: Arc::new(SystemPayloadClock),
+                speculative_permits: Arc::new(Semaphore::new(1)),
+                worker_tracker: Arc::clone(&tracker),
+                slot_duration: L1_SLOT_DURATION,
+                rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+                admission_margin: SLOT_END_ADMISSION_MARGIN,
+                baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+                initial_hook: None,
+                speculative_hook: None,
+            };
+            let slot_num = (amsterdam || lstar).then_some(1);
+            let withdrawals = Some(vec![Withdrawal {
+                index: 0,
+                validator_index: 0,
+                address: Address::from_low_u64_be(0xabcd),
+                amount: 100,
+            }]);
+            let empty_tpl = make_template(
+                &store,
+                genesis_header.hash(),
+                12,
+                slot_num,
+                withdrawals.clone(),
+            );
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(empty_tpl, 901, runtime.clone())
+                .await
+                .expect("register empty");
+            let empty_res = blockchain.get_payload(901).await.expect("empty candidate");
+            blockchain.wait_for_payload_worker_in(&tracker, 901).await;
+            assert!(empty_res.payload.body.transactions.is_empty());
+            if lstar {
+                assert!(empty_res.payload.header.burned_fees.is_some());
+            } else {
+                assert!(empty_res.payload.header.burned_fees.is_none());
+            }
+            if amsterdam {
+                assert!(empty_res.block_access_list.is_some());
+                assert!(empty_res.payload.header.block_access_list_hash.is_some());
+            }
+            blockchain
+                .add_block_pipeline(
+                    empty_res.payload.clone(),
+                    empty_res.block_access_list.clone().map(Arc::new),
+                )
+                .unwrap_or_else(|e| panic!("{label} empty block failed import: {e}"));
+            store
+                .forkchoice_update(
+                    Vec::new(),
+                    empty_res.payload.header.number,
+                    empty_res.payload.hash(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("commit block 1");
+
+            // 2. Populated candidate built in background on top of the imported canonical block 1.
+            add_pool_tx(&blockchain, tx, sender);
+            let pop_slot = (amsterdam || lstar).then_some(2);
+            let pop_tpl =
+                make_template(&store, empty_res.payload.hash(), 24, pop_slot, withdrawals);
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(pop_tpl, 902, runtime)
+                .await
+                .expect("register populated");
+            wait_for_tx_count(&blockchain, 902, 1).await;
+            let pop_res = blockchain
+                .get_payload(902)
+                .await
+                .expect("populated candidate");
+            blockchain.wait_for_payload_worker_in(&tracker, 902).await;
+            assert_eq!(
+                pop_res.payload.body.transactions.len(),
+                1,
+                "{label} populated block must include tx"
+            );
+            assert!(pop_res.payload.header.gas_used > 0);
+            if lstar {
+                assert!(pop_res.payload.header.burned_fees.is_some());
+            }
+            if amsterdam {
+                assert!(pop_res.block_access_list.is_some());
+            }
+            blockchain
+                .add_block_pipeline(
+                    pop_res.payload.clone(),
+                    pop_res.block_access_list.clone().map(Arc::new),
+                )
+                .unwrap_or_else(|e| panic!("{label} populated block failed import: {e}"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_duplicate_baseline_builds_share_single_execution_and_survive_single_waiter_drop()
+     {
+        let genesis = load_execution_api_genesis(false, false);
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &[]).await;
+        let tracker = new_test_tracker();
+        let baseline_starts = Arc::new(AtomicUsize::new(0));
+        let baseline_started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(AtomicBool::new(false));
+        let starts_hook = Arc::clone(&baseline_starts);
+        let started_hook = Arc::clone(&baseline_started);
+        let release_hook = Arc::clone(&release);
+
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: Duration::from_secs(5),
+            initial_hook: Some(Arc::new(move |bc, blk, cancel| {
+                starts_hook.fetch_add(1, AtomicOrd::SeqCst);
+                started_hook.notify_one();
+                while !release_hook.load(AtomicOrd::Acquire) {
+                    if cancel.is_cancelled() {
+                        return Ok(SpeculativeBuildOutcome::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                bc.build_empty_payload_cancellable(blk, cancel)
+            })),
+            speculative_hook: None,
+        };
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let bc1 = blockchain.clone();
+        let rt1 = runtime.clone();
+        let tpl1 = tpl.clone();
+        let f1 = tokio::spawn(async move {
+            bc1.initiate_payload_build_with_runtime(tpl1, 950, rt1)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), baseline_started.notified())
+            .await
+            .expect("first baseline should start");
+
+        // Second concurrent caller for the exact same `payload_id` joins the reserved
+        // in-flight baseline instead of spawning a duplicate blocking build.
+        let bc2 = blockchain.clone();
+        let rt2 = runtime.clone();
+        let tpl2 = tpl.clone();
+        let f2 = tokio::spawn(async move {
+            bc2.initiate_payload_build_with_runtime(tpl2, 950, rt2)
+                .await
+        });
+
+        // Third concurrent caller with a very short deadline times out & drops its waiter
+        // guard while callers 1 and 2 are still waiting — must NOT cancel their shared build.
+        let short_err = blockchain
+            .clone()
+            .initiate_payload_build_with_runtime_and_deadline(
+                tpl,
+                950,
+                runtime.clone(),
+                tokio::time::Instant::now() + Duration::from_millis(25),
+            )
+            .await
+            .expect_err("short-deadline duplicate caller should time out");
+        assert!(short_err.to_string().contains("timed out"));
+
+        assert_eq!(
+            baseline_starts.load(AtomicOrd::SeqCst),
+            1,
+            "concurrent duplicate payload_id requests must run strictly one baseline build"
+        );
+
+        release.store(true, AtomicOrd::Release);
+        f1.await.expect("join f1").expect("caller 1 succeeds");
+        f2.await.expect("join f2").expect("caller 2 succeeds");
+        assert_eq!(baseline_starts.load(AtomicOrd::SeqCst), 1);
+        assert!(blockchain.get_payload(950).await.is_ok());
+
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn distinct_stalled_baselines_are_bounded_by_baseline_semaphore_and_expired_deadline_skips_spawn()
+     {
+        let genesis = load_execution_api_genesis(false, false);
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &[]).await;
+        let tracker = new_test_tracker();
+        let blocking_starts = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let starts_hook = Arc::clone(&blocking_starts);
+        let release_hook = Arc::clone(&release);
+
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: Duration::from_millis(40),
+            initial_hook: Some(Arc::new(move |_bc, _blk, _cancel| {
+                starts_hook.fetch_add(1, AtomicOrd::SeqCst);
+                while !release_hook.load(AtomicOrd::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(SpeculativeBuildOutcome::Cancelled)
+            })),
+            speculative_hook: None,
+        };
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+
+        // 1. An already-expired deadline must return immediately WITHOUT spawning any job.
+        let expired_err = blockchain
+            .clone()
+            .initiate_payload_build_with_runtime_and_deadline(
+                tpl.clone(),
+                960,
+                runtime.clone(),
+                tokio::time::Instant::now(),
+            )
+            .await
+            .expect_err("already-expired deadline must fail immediately");
+        assert!(expired_err.to_string().contains("deadline already expired"));
+        assert_eq!(blocking_starts.load(AtomicOrd::SeqCst), 0);
+
+        // 2. Saturate all `MAX_CONCURRENT_BASELINE_BUILDS` permits with stalled blocking builds
+        // that ignore cooperative cancellation until `release` is flipped (simulating stalled storage).
+        for id in 0..MAX_CONCURRENT_BASELINE_BUILDS as u64 {
+            let err = blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(tpl.clone(), 961 + id, runtime.clone())
+                .await
+                .expect_err("stalled baseline should time out");
+            assert!(err.to_string().contains("timed out"));
+        }
+        assert_eq!(
+            blocking_starts.load(AtomicOrd::SeqCst),
+            MAX_CONCURRENT_BASELINE_BUILDS
+        );
+
+        // 3. A subsequent distinct `payload_id` must wait on `baseline_permits` and fail at its
+        // deadline WITHOUT spawning a 3rd blocking baseline thread!
+        let bounded_err = blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 999, runtime)
+            .await
+            .expect_err("3rd distinct baseline must time out while baseline permits are saturated");
+        assert!(bounded_err.to_string().contains("timed out"));
+        assert_eq!(
+            blocking_starts.load(AtomicOrd::SeqCst),
+            MAX_CONCURRENT_BASELINE_BUILDS,
+            "stalled baselines must not allow retries with distinct IDs to spawn beyond MAX_CONCURRENT_BASELINE_BUILDS"
+        );
+
+        // Release the stalled blocking builds and verify full drain.
+        release.store(true, AtomicOrd::Release);
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abandoned_baseline_worker_never_publishes_or_evicts_retained_payloads() {
+        let genesis = load_execution_api_genesis(false, false);
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &[]).await;
+        let tracker = new_test_tracker();
+
+        // Fill the payload registry to `MAX_PAYLOADS` retained entries.
+        let fast_runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: Duration::from_secs(5),
+            initial_hook: None,
+            speculative_hook: None,
+        };
+        let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        for id in 1..=(MAX_PAYLOADS as u64) {
+            blockchain
+                .clone()
+                .initiate_payload_build_with_runtime(tpl.clone(), id, fast_runtime.clone())
+                .await
+                .expect("register retained entry");
+        }
+
+        // Start a baseline for a new ID whose hook ignores `cancel` and returns `Built(...)`
+        // AFTER its sole waiter has timed out and dropped its `BaselineWaiterGuard`.
+        let release = Arc::new(AtomicBool::new(false));
+        let release_hook = Arc::clone(&release);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_hook = Arc::clone(&started);
+        let spec_called = Arc::new(AtomicBool::new(false));
+        let spec_called_hook = Arc::clone(&spec_called);
+        let abandoned_runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: Duration::from_millis(40),
+            initial_hook: Some(Arc::new(move |bc, blk, _cancel| {
+                started_hook.notify_one();
+                while !release_hook.load(AtomicOrd::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let never = CancellationToken::new();
+                bc.build_empty_payload_cancellable(blk, &never)
+            })),
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                spec_called_hook.store(true, AtomicOrd::SeqCst);
+                bc.build_payload_speculative_with_deadline(blk, cancel, deadline)
+            })),
+        };
+
+        let err = blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 7777, abandoned_runtime)
+            .await
+            .expect_err("sole waiter should time out");
+        assert!(err.to_string().contains("timed out"));
+
+        // Release the abandoned worker so it finishes building AFTER its reservation closed.
+        release.store(true, AtomicOrd::Release);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The abandoned worker must NOT have published ID 7777, must NOT have evicted ID 1,
+        // and must NOT have spawned speculative rebuilds.
+        assert!(
+            blockchain.get_payload(7777).await.is_err(),
+            "abandoned baseline worker must not publish after its reservation closed"
+        );
+        assert!(
+            blockchain.get_payload(1).await.is_ok(),
+            "abandoned baseline worker must not evict retained payloads"
+        );
+        assert!(
+            !spec_called.load(AtomicOrd::SeqCst),
+            "abandoned baseline worker must not spawn speculative rebuilds"
+        );
+
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn immediate_get_payload_after_fcu_includes_preexisting_mempool_txs_and_timeboxed_fill_hands_off()
+     {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+        // Mempool ALREADY contains a pending tx BEFORE FCU(attrs) arrives (as in `reorgs`
+        // `test_one_block_reorg_and_back` and back-to-back `FCU -> getPayload` flows).
+        add_pool_tx(&blockchain, tx0, sender0);
+
+        let tracker = new_test_tracker();
+        let spec_calls = Arc::new(AtomicUsize::new(0));
+        let spec_calls_hook = Arc::clone(&spec_calls);
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                spec_calls_hook.fetch_add(1, AtomicOrd::SeqCst);
+                bc.build_payload_speculative_with_deadline(blk, cancel, deadline)
+            })),
+        };
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl.clone(), 980, runtime)
+            .await
+            .expect("register 980");
+
+        // Call `get_payload` IMMEDIATELY (0ms delay): must already include `tx0`!
+        let res = blockchain
+            .get_payload(980)
+            .await
+            .expect("immediate get_payload");
+        assert_eq!(
+            res.payload.body.transactions.len(),
+            1,
+            "immediate get_payload after FCU must include preexisting mempool txs"
+        );
+        blockchain
+            .add_block_pipeline(
+                res.payload.clone(),
+                res.block_access_list.clone().map(Arc::new),
+            )
+            .expect("populated initial candidate must import cleanly");
+
+        // Because the initial candidate drained the mempool cleanly, no redundant
+        // speculative rebuild should have run while `tx_seq` stayed unchanged.
+        blockchain.wait_for_payload_worker_in(&tracker, 980).await;
+        assert_eq!(spec_calls.load(AtomicOrd::SeqCst), 0);
+
+        // Now verify the tight-budget fallback (`baseline_timeout < 1s`): Stage 2 is skipped
+        // completely (zero mempool lock), Stage 1's empty fallback is published immediately,
+        // and `initial_built_seq = None` hands off to the speculative loop to include `tx0`.
+        let never = CancellationToken::new();
+        let zero_outcome = blockchain
+            .build_initial_payload_cancellable_with_clock(
+                tpl.clone(),
+                &never,
+                Duration::ZERO,
+                &SystemPayloadClock,
+            )
+            .expect("zero fill budget exits immediately without touching mempool");
+        assert!(matches!(zero_outcome, InitialFillOutcome::Cancelled));
+
+        let spec_done = Arc::new(tokio::sync::Notify::new());
+        let spec_done_hook = Arc::clone(&spec_done);
+        let tight_runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            // Below INITIAL_BASELINE_MIN_REMAINING_FOR_FILL (1s) -> skips Stage 2 -> hands off!
+            baseline_timeout: Duration::from_millis(200),
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                let out = bc.build_payload_speculative_with_deadline(blk, cancel, deadline);
+                spec_done_hook.notify_one();
+                out
+            })),
+        };
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 981, tight_runtime)
+            .await
+            .expect("register 981 with tight baseline timeout");
+        tokio::time::timeout(Duration::from_secs(2), spec_done.notified())
+            .await
+            .expect(
+                "speculative loop must immediately follow up after tight-budget initial fallback",
+            );
+        wait_for_tx_count(&blockchain, 981, 1).await;
+        let populated = blockchain.get_payload(981).await.expect("get_payload 981");
+        assert_eq!(populated.payload.body.transactions.len(), 1);
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn partial_initial_fill_finalizes_amsterdam_bal_and_withdrawals_and_hands_off_to_speculation()
+     {
+        /// Deterministic clock driving the REAL `initiate_payload_build_with_runtime` path:
+        /// - call 0: `now_mono` in `reserve_payload_build_with_runtime_and_deadline` -> `base`
+        /// - call 1: `soft_fill_deadline` capture in Stage 2 (`base + 250ms`) -> `base`
+        /// - call 2: pre-fetch check in `fill_transactions_inner` -> `base`
+        /// - call 3: loop check before 1st eligible tx (`tx0`) -> `base`
+        /// - call 4+: loop check before 2nd eligible tx (`tx1`) -> `base + 1s >= base + 250ms`,
+        ///   triggering `SoftBudgetReached` after exactly 1 tx while remaining `< admission_cutoff`
+        ///   (`base + 11s`) so `run_speculative_rebuilds` immediately upgrades to 2 txs!
+        struct PartialFillClock {
+            base: tokio::time::Instant,
+            calls: AtomicUsize,
+        }
+
+        impl PayloadClock for PartialFillClock {
+            fn now_monotonic(&self) -> tokio::time::Instant {
+                let n = self.calls.fetch_add(1, AtomicOrd::SeqCst);
+                if n < 4 {
+                    self.base
+                } else {
+                    self.base + Duration::from_secs(1)
+                }
+            }
+
+            fn now_wall(&self) -> SystemTime {
+                UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+            }
+
+            fn sleep_until(
+                &self,
+                deadline: tokio::time::Instant,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                Box::pin(tokio::time::sleep_until(deadline))
+            }
+        }
+
+        let genesis = load_execution_api_genesis(true, false);
+        let chain_id = genesis.config.chain_id;
+        // Synthetic ECDSA `(r=1, s=1)` recovers a distinct sender per signing hash; use nonce 0
+        // with distinct tips so both senders are independently eligible and ordered (`tx0` first).
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 15);
+        let (tx1, sender1) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        assert_ne!(sender0, sender1);
+        let funded = [
+            (sender0, U256::from(10_000_000_000_000_000_000u128)),
+            (sender1, U256::from(10_000_000_000_000_000_000u128)),
+        ];
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis.clone(), &funded).await;
+        // Separate fresh Amsterdam instance with identical genesis/alloc to validate importing
+        // the intermediate partial 1-tx block without advancing `blockchain`'s canonical head.
+        let (verify_partial_bc, _, _) = setup_blockchain(genesis, &funded).await;
+
+        add_pool_tx(&blockchain, tx0, sender0);
+        add_pool_tx(&blockchain, tx1, sender1);
+        let seq_before = blockchain.mempool.tx_seq();
+
+        let withdrawals = Some(vec![Withdrawal {
+            index: 0,
+            validator_index: 1,
+            address: Address::from_low_u64_be(0xBEEF),
+            amount: 100,
+        }]);
+        let tpl = make_template(&store, genesis_header.hash(), 12, Some(1), withdrawals);
+
+        let tracker = new_test_tracker();
+        let clock = Arc::new(PartialFillClock {
+            base: tokio::time::Instant::now(),
+            calls: AtomicUsize::new(0),
+        });
+        struct ReleaseFlagOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseFlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrd::Release);
+            }
+        }
+
+        let spec_entered = Arc::new(tokio::sync::Notify::new());
+        let spec_entered_hook = Arc::clone(&spec_entered);
+        let release_spec = Arc::new(AtomicBool::new(false));
+        let _release_spec_guard = ReleaseFlagOnDrop(Arc::clone(&release_spec));
+        let release_spec_hook = Arc::clone(&release_spec);
+        let runtime = PayloadBuildRuntime {
+            clock,
+            speculative_permits: Arc::new(Semaphore::new(1)),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: Some(Arc::new(move |bc, blk, cancel, deadline| {
+                spec_entered_hook.notify_one();
+                while !release_spec_hook.load(AtomicOrd::Acquire) && !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                bc.build_payload_speculative_with_deadline(blk, cancel, deadline)
+            })),
+        };
+
+        // Drive the REAL production reservation + Stage 1 + Stage 2 + publication + handoff!
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 982, runtime)
+            .await
+            .expect("register 982 through real Stage 1 + Stage 2");
+
+        // Wait until speculative worker ACTUALLY enters at unchanged `tx_seq`, proving the real
+        // production path forwarded `initial_built_seq = None` from Stage 2's partial fill.
+        tokio::time::timeout(Duration::from_secs(2), spec_entered.notified())
+            .await
+            .expect(
+                "speculative loop must enter immediately at unchanged tx_seq after partial fill",
+            );
+        assert_eq!(blockchain.mempool.tx_seq(), seq_before);
+
+        // Inspect the published partial 1-tx Amsterdam candidate BEFORE speculation overwrites it.
+        let partial = {
+            let payloads = blockchain.payloads.lock().await;
+            let entry = payloads
+                .iter()
+                .find(|(id, _)| *id == 982)
+                .map(|(_, e)| e)
+                .expect("payload 982 registered");
+            match entry {
+                PayloadOrTask::Task(t) => t.latest.clone(),
+                PayloadOrTask::Payload(p) => p.clone(),
+            }
+        };
+        assert_eq!(
+            partial.payload.body.transactions.len(),
+            1,
+            "partial initial candidate should include exactly 1 tx before soft budget stop"
+        );
+        assert!(partial.block_access_list.is_some());
+        assert!(partial.payload.header.block_access_list_hash.is_some());
+        assert_eq!(
+            partial.payload.body.withdrawals.as_ref().map(Vec::len),
+            Some(1)
+        );
+        // Partial Amsterdam candidate with BAL + withdrawals must validate and import cleanly.
+        verify_partial_bc
+            .add_block_pipeline(
+                partial.payload.clone(),
+                partial.block_access_list.clone().map(Arc::new),
+            )
+            .expect("partial initial Amsterdam candidate must import cleanly");
+
+        // Release speculation and verify it upgrades the payload to all 2 txs at unchanged `tx_seq`.
+        release_spec.store(true, AtomicOrd::Release);
+        wait_for_tx_count(&blockchain, 982, 2).await;
+        assert_eq!(blockchain.mempool.tx_seq(), seq_before);
+        let full = blockchain.get_payload(982).await.expect("get_payload 982");
+        assert_eq!(full.payload.body.transactions.len(), 2);
+        assert!(full.block_access_list.is_some());
+        assert!(full.payload.header.block_access_list_hash.is_some());
+        assert_eq!(
+            full.payload.body.withdrawals.as_ref().map(Vec::len),
+            Some(1)
+        );
+        blockchain
+            .add_block_pipeline(
+                full.payload.clone(),
+                full.block_access_list.clone().map(Arc::new),
+            )
+            .expect("speculative full Amsterdam candidate must import cleanly");
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn optional_initial_fill_timeout_publishes_empty_baseline_without_failing_fcu() {
+        struct ReleaseFlagOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseFlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrd::Release);
+            }
+        }
+
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+        add_pool_tx(&blockchain, tx0, sender0);
+
+        let fill_started = Arc::new(tokio::sync::Notify::new());
+        let fill_started_hook = Arc::clone(&fill_started);
+        let fill_saw_cancel = Arc::new(AtomicBool::new(false));
+        let fill_saw_cancel_hook = Arc::clone(&fill_saw_cancel);
+        let release_fill = Arc::new(AtomicBool::new(false));
+        let _release_fill_guard = ReleaseFlagOnDrop(Arc::clone(&release_fill));
+        let release_fill_hook = Arc::clone(&release_fill);
+
+        let tracker = new_test_tracker();
+        {
+            let mut guard = tracker.lock().await;
+            guard.initial_fill_hard_timeout = Some(Duration::from_millis(40));
+            guard.initial_fill_hook = Some(Arc::new(move |_bc, _blk, cancel| {
+                fill_started_hook.notify_one();
+                while !release_fill_hook.load(AtomicOrd::Acquire) {
+                    if cancel.is_cancelled() {
+                        fill_saw_cancel_hook.store(true, AtomicOrd::Release);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if cancel.is_cancelled() {
+                    fill_saw_cancel_hook.store(true, AtomicOrd::Release);
+                }
+                Ok(InitialFillOutcome::Cancelled)
+            }));
+        }
+
+        let spec_permits = Arc::new(Semaphore::new(1));
+        let runtime = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::clone(&spec_permits),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: None,
+        };
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let started = tokio::time::Instant::now();
+        // Even though Stage-2 optional fill stalls indefinitely, FCU MUST succeed promptly
+        // with the already-finalized Stage-1 empty baseline rather than timing out!
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 983, runtime)
+            .await
+            .expect("stalled optional Stage-2 fill must fall back to Stage-1 empty baseline");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FCU fallback should return right after Stage-2 hard timeout"
+        );
+        tokio::time::timeout(Duration::from_secs(1), fill_started.notified())
+            .await
+            .expect("Stage-2 fill hook entered");
+
+        // `get_payload` immediately receives the valid finalized empty baseline.
+        let res = blockchain.get_payload(983).await.expect("get_payload 983");
+        assert!(res.payload.body.transactions.is_empty());
+        blockchain
+            .add_block_pipeline(
+                res.payload.clone(),
+                res.block_access_list.clone().map(Arc::new),
+            )
+            .expect("Stage-1 empty fallback must import cleanly");
+
+        // While the stalled Stage-2 blocking closure has not yet unwound, it MUST keep
+        // holding the single speculative permit AND keep `ActiveBlockingBuildGuard` live
+        // so shutdown drain remains pending until the blocking closure actually exits!
+        assert_eq!(spec_permits.available_permits(), 0);
+        let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !fill_saw_cancel.load(AtomicOrd::Acquire) {
+            assert!(tokio::time::Instant::now() < cancel_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let drain_task = tokio::spawn({
+            let bc = blockchain.clone();
+            let tr = Arc::clone(&tracker);
+            async move {
+                bc.cancel_and_drain_payload_builds_with_tracker(&tr, Duration::from_secs(2))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !drain_task.is_finished(),
+            "shutdown drain must wait for the unwinding Stage-2 ActiveBlockingBuildGuard"
+        );
+
+        // Release the stalled Stage-2 hook and verify drain finishes + permit is restored.
+        release_fill.store(true, AtomicOrd::Release);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), drain_task)
+                .await
+                .expect("drain task completes after Stage-2 unwind")
+                .expect("drain task join")
+        );
+        assert_eq!(spec_permits.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_tight_waiter_wakes_stage2_and_receives_empty_baseline() {
+        struct ReleaseFlagOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseFlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrd::Release);
+            }
+        }
+
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let (tx0, sender0) = signed_eip1559_tx(chain_id, 0, 21_000, 10);
+        let (blockchain, store, genesis_header) = setup_blockchain(
+            genesis,
+            &[(sender0, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+        add_pool_tx(&blockchain, tx0, sender0);
+
+        let fill_started = Arc::new(tokio::sync::Notify::new());
+        let fill_started_hook = Arc::clone(&fill_started);
+        let release_fill = Arc::new(AtomicBool::new(false));
+        let _release_fill_guard = ReleaseFlagOnDrop(Arc::clone(&release_fill));
+        let release_fill_hook = Arc::clone(&release_fill);
+
+        let tracker = new_test_tracker();
+        {
+            let mut guard = tracker.lock().await;
+            // Full 500ms hard cap so only waking on the tight duplicate waiter can return fast!
+            guard.initial_fill_hard_timeout = Some(Duration::from_millis(500));
+            guard.initial_fill_hook = Some(Arc::new(move |_bc, _blk, cancel| {
+                fill_started_hook.notify_one();
+                while !release_fill_hook.load(AtomicOrd::Acquire) && !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(InitialFillOutcome::Cancelled)
+            }));
+        }
+
+        let spec_permits = Arc::new(Semaphore::new(1));
+        let runtime_long = PayloadBuildRuntime {
+            clock: Arc::new(SystemPayloadClock),
+            speculative_permits: Arc::clone(&spec_permits),
+            worker_tracker: Arc::clone(&tracker),
+            slot_duration: L1_SLOT_DURATION,
+            rebuild_interval: SPECULATIVE_REBUILD_INTERVAL,
+            admission_margin: SLOT_END_ADMISSION_MARGIN,
+            baseline_timeout: INITIAL_BASELINE_BUILD_TIMEOUT,
+            initial_hook: None,
+            speculative_hook: None,
+        };
+        let mut runtime_tight = runtime_long.clone();
+        runtime_tight.baseline_timeout = Duration::from_millis(120);
+
+        let tpl = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let first = tokio::spawn({
+            let bc = blockchain.clone();
+            let tpl = tpl.clone();
+            async move {
+                bc.initiate_payload_build_with_runtime(tpl, 984, runtime_long)
+                    .await
+            }
+        });
+
+        // Wait until Waiter #1 has finished Stage 1 and entered the stalled Stage-2 fill.
+        tokio::time::timeout(Duration::from_secs(2), fill_started.notified())
+            .await
+            .expect("Stage-2 fill started");
+
+        // Now Waiter #2 joins with a tight 120ms budget (below the 250ms finalize reserve).
+        // Stage 2 MUST wake immediately via `deadline_notify`, cancel optional fill, and
+        // publish Stage 1's ready empty baseline so BOTH Waiter #1 and Waiter #2 succeed!
+        let second_started = tokio::time::Instant::now();
+        blockchain
+            .clone()
+            .initiate_payload_build_with_runtime(tpl, 984, runtime_tight)
+            .await
+            .expect(
+                "tight duplicate waiter must receive Stage-1 empty baseline without timing out",
+            );
+        assert!(
+            second_started.elapsed() < Duration::from_millis(120),
+            "tight duplicate waiter should wake Stage 2 immediately"
+        );
+        first
+            .await
+            .expect("first join")
+            .expect("first waiter must also succeed");
+
+        let res = blockchain.get_payload(984).await.expect("get_payload 984");
+        assert!(res.payload.body.transactions.is_empty());
+        release_fill.store(true, AtomicOrd::Release);
+        assert!(
+            blockchain
+                .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
+                .await
         );
     }
 }

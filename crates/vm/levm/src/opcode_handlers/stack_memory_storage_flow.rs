@@ -854,7 +854,7 @@ fn build_jumpdest_step(vm: &VM<'_>, target: usize) -> ethrex_common::tracing::Op
         Vec::new()
     };
     let return_data = if cfg.enable_return_data {
-        vm.current_call_frame.sub_return_data.clone()
+        vm.current_call_frame.sub_return_data.clone().into_bytes()
     } else {
         Bytes::new()
     };

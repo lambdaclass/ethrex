@@ -12,6 +12,15 @@
         feature = "nightly-tco",
         not(feature = "perf_opcode_timings"),
         not(target_os = "zkvm"),
+        target_arch = "x86_64"
+    ),
+    feature(fn_align)
+)]
+#![cfg_attr(
+    all(
+        feature = "nightly-tco",
+        not(feature = "perf_opcode_timings"),
+        not(target_os = "zkvm"),
         any(target_arch = "x86_64", target_arch = "aarch64")
     ),
     allow(incomplete_features)

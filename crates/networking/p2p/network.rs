@@ -29,7 +29,7 @@ use std::{
 };
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio::sync::watch;
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info};
 
 pub const MAX_MESSAGES_TO_BROADCAST: usize = 100000;
@@ -56,11 +56,29 @@ pub struct P2PContext {
     /// dials can't accumulate connection actors/sockets without bound. Each inbound connection
     /// actor holds a permit for its lifetime; the permit is released when the actor is dropped.
     pub(crate) inbound_admission: Arc<tokio::sync::Semaphore>,
+    /// Shared FIFO concurrency limiter and shutdown drainer for blocking snap serving jobs
+    /// across all inbound and outbound peer connections (`GetAccountRange`, `GetStorageRanges`,
+    /// `GetByteCodes`, `GetTrieNodes`, and `Snap2GetBlockAccessLists`).
+    pub(crate) snap_serving_limiter: crate::snap::SnapServingLimiter,
+    /// Node-wide shutdown token; each established connection derives a child token so node
+    /// shutdown cancels queued and in-flight snap serving across all connections.
+    pub(crate) shutdown: CancellationToken,
 }
 
 /// Max concurrent inbound connections (peer_table TARGET_PEERS = 100, plus headroom for
 /// pre-handshake churn and short-lived overlap).
 const MAX_INBOUND_CONNECTIONS: usize = 150;
+
+/// Computes the node-wide concurrent snap serving cap from the host's fast CPU count:
+/// `(fast_cpus / 3).clamp(1, 4)` (`2` on 6-thread hosts, `4` on 16-thread hosts).
+pub(crate) fn snap_serving_permits_for_cpus(fast_cpus: usize) -> usize {
+    (fast_cpus / 3).clamp(1, 4)
+}
+
+/// Default node-wide concurrent snap serving cap for this host.
+pub(crate) fn default_snap_serving_permits() -> usize {
+    snap_serving_permits_for_cpus(ethrex_common::utils::effective_fast_cpus())
+}
 
 impl P2PContext {
     #[allow(clippy::too_many_arguments)]
@@ -109,7 +127,32 @@ impl P2PContext {
             tx_broadcaster,
             initial_lookup_interval: lookup_interval,
             inbound_admission: Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS)),
+            snap_serving_limiter: crate::snap::SnapServingLimiter::new(
+                default_snap_serving_permits(),
+            ),
+            shutdown: CancellationToken::new(),
         })
+    }
+
+    /// Closes snap serving admission and cancels all connection-scoped snap tokens
+    /// immediately (non-blocking) so active handlers begin unwinding right away.
+    pub fn begin_snap_serving_shutdown(&self) {
+        self.shutdown.cancel();
+        self.snap_serving_limiter.close();
+    }
+
+    /// Waits for all admitted blocking snap serving jobs to finish (bounded by `timeout`).
+    /// Returns `true` if all jobs drained before `timeout`.
+    pub async fn drain_snap_serving(&self, timeout: Duration) -> bool {
+        self.snap_serving_limiter.drain(timeout).await
+    }
+
+    /// Cancels all connection-scoped snap serving tokens, closes the shared snap serving
+    /// limiter, and drains admitted blocking snap jobs (bounded by `timeout`) so no snap
+    /// serving worker outlives shutdown or holds storage handles during DB flush.
+    pub async fn shutdown_snap_serving(&self, timeout: Duration) -> bool {
+        self.begin_snap_serving_shutdown();
+        self.drain_snap_serving(timeout).await
     }
 }
 
@@ -926,4 +969,21 @@ fn spawn_fork_id_publisher(
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod snap_serving_cap_tests {
+    use super::snap_serving_permits_for_cpus;
+
+    #[test]
+    fn snap_serving_permits_scales_with_fast_cpus() {
+        assert_eq!(snap_serving_permits_for_cpus(0), 1);
+        assert_eq!(snap_serving_permits_for_cpus(1), 1);
+        assert_eq!(snap_serving_permits_for_cpus(3), 1);
+        assert_eq!(snap_serving_permits_for_cpus(6), 2);
+        assert_eq!(snap_serving_permits_for_cpus(9), 3);
+        assert_eq!(snap_serving_permits_for_cpus(12), 4);
+        assert_eq!(snap_serving_permits_for_cpus(16), 4);
+        assert_eq!(snap_serving_permits_for_cpus(64), 4);
+    }
 }
