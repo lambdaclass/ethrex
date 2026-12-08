@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
-use crate::engine::in_flight::{self, Role};
+use crate::engine::in_flight::{self, InFlightPayloads, ReceivingGuard, Role};
 use crate::response::RpcOutput;
 use crate::rpc::{AuthRpcClassifierGate, RpcApiContext, RpcHandler};
 use crate::types::payload::{
@@ -65,6 +65,11 @@ impl NewPayloadV1Request {
         ingress_at: Option<std::time::Instant>,
     ) -> Result<Value, RpcErr> {
         validate_execution_payload_v1(&self.payload)?;
+        // A forkchoice update for this block waits for this request from here on.
+        let receiving = context
+            .block_worker_channel
+            .in_flight()
+            .begin_receiving(self.payload.block_hash);
         let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             None,
@@ -86,6 +91,7 @@ impl NewPayloadV1Request {
             PayloadBackup::from_payload(&self.payload),
             block,
             claimed_header,
+            Some(receiving),
             context,
             None,
             false,
@@ -125,6 +131,11 @@ impl NewPayloadV2Request {
             // Behave as a v1
             validate_execution_payload_v1(&self.payload)?;
         }
+        // A forkchoice update for this block waits for this request from here on.
+        let receiving = context
+            .block_worker_channel
+            .in_flight()
+            .begin_receiving(self.payload.block_hash);
         let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             None,
@@ -146,6 +157,7 @@ impl NewPayloadV2Request {
             PayloadBackup::from_payload(&self.payload),
             block,
             claimed_header,
+            Some(receiving),
             context,
             None,
             false,
@@ -204,6 +216,11 @@ impl NewPayloadV3Request {
         context: RpcApiContext,
         ingress_at: Option<std::time::Instant>,
     ) -> Result<Value, RpcErr> {
+        // A forkchoice update for this block waits for this request from here on.
+        let receiving = context
+            .block_worker_channel
+            .in_flight()
+            .begin_receiving(self.payload.block_hash);
         let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
@@ -228,6 +245,7 @@ impl NewPayloadV3Request {
             context,
             block,
             claimed_header,
+            Some(receiving),
             &self.expected_blob_versioned_hashes,
             None,
             false,
@@ -316,6 +334,11 @@ impl NewPayloadV4Request {
         validate_execution_requests(&self.execution_requests)?;
 
         let requests_hash = compute_requests_hash(&self.execution_requests);
+        // A forkchoice update for this block waits for this request from here on.
+        let receiving = context
+            .block_worker_channel
+            .in_flight()
+            .begin_receiving(self.payload.block_hash);
         let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
@@ -369,6 +392,7 @@ impl NewPayloadV4Request {
             context,
             block,
             claimed_header,
+            Some(receiving),
             &self.expected_blob_versioned_hashes,
             None,
             make_witness,
@@ -438,6 +462,40 @@ fn deserialize_present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<&'de RawValue>, D::Error> {
     <&RawValue>::deserialize(deserializer).map(Some)
+}
+
+/// The `blockHash` member of a payload object. Every other member is skipped without
+/// being decoded.
+#[derive(Deserialize)]
+struct PayloadBlockHashField {
+    #[serde(rename = "blockHash")]
+    block_hash: H256,
+}
+
+/// The block hash the payload in `params` claims, read without decoding its transactions
+/// or its block access list. `None` when it can't be read.
+fn peek_payload_block_hash(params: &Option<Vec<Box<RawValue>>>) -> Option<H256> {
+    let payload = params.as_ref()?.first()?;
+    serde_json::from_str::<PayloadBlockHashField>(payload.get())
+        .ok()
+        .map(|field| field.block_hash)
+}
+
+/// Registers a `newPayload` request as receiving the block its payload claims to be,
+/// before the request is parsed: parsing an `engine_newPayloadV5` payload decodes its
+/// block access list. `None` when the claimed hash can't be read, in which case the parse
+/// rejects the request.
+pub(crate) fn begin_receiving_claimed_block(
+    params: &Option<Vec<Box<RawValue>>>,
+    context: &RpcApiContext,
+) -> Option<ReceivingGuard> {
+    let block_hash = peek_payload_block_hash(params)?;
+    Some(
+        context
+            .block_worker_channel
+            .in_flight()
+            .begin_receiving(block_hash),
+    )
 }
 
 pub struct NewPayloadV5Request {
@@ -551,17 +609,22 @@ impl RpcHandler for NewPayloadV5Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.handle_with_witness(context, false, None).await
+        self.handle_with_witness(context, false, None, None).await
     }
 }
 
 impl NewPayloadV5Request {
+    /// `receiving` is the request's registration as receiving its block when it was made
+    /// before the request was parsed (see [`begin_receiving_claimed_block`]); without
+    /// one, the request registers itself.
     pub(crate) async fn handle_with_ingress(
         &self,
         context: RpcApiContext,
         ingress_at: Option<std::time::Instant>,
+        receiving: Option<ReceivingGuard>,
     ) -> Result<Value, RpcErr> {
-        self.handle_with_witness(context, false, ingress_at).await
+        self.handle_with_witness(context, false, ingress_at, receiving)
+            .await
     }
 
     async fn handle_with_witness(
@@ -569,6 +632,7 @@ impl NewPayloadV5Request {
         context: RpcApiContext,
         make_witness: bool,
         ingress_at: Option<std::time::Instant>,
+        receiving: Option<ReceivingGuard>,
     ) -> Result<Value, RpcErr> {
         // Must precede every other check: a present-but-undecodable BAL answers
         // `{status: INVALID, latestValidHash: null}` (engine spec, amsterdam.md
@@ -596,6 +660,14 @@ impl NewPayloadV5Request {
         // so the block hash check correctly detects BAL corruption.
         let block_access_list_hash = self.raw_bal_hash;
 
+        // A forkchoice update for this block waits for this request from here on, if it
+        // did not already from before the request was parsed.
+        let receiving = receiving.unwrap_or_else(|| {
+            context
+                .block_worker_channel
+                .in_flight()
+                .begin_receiving(self.payload.block_hash)
+        });
         let (block, claimed_header) = match get_block_and_claimed_header_from_payload(
             &self.payload,
             Some(self.parent_beacon_block_root),
@@ -623,6 +695,7 @@ impl NewPayloadV5Request {
             context,
             block,
             claimed_header,
+            Some(receiving),
             &self.expected_blob_versioned_hashes,
             bal,
             make_witness,
@@ -685,6 +758,8 @@ struct NewPayloadV5Parts<'a> {
     expected_blob_versioned_hashes: Vec<H256>,
     parent_beacon_block_root: H256,
     execution_requests: Vec<EncodedRequests>,
+    /// The request's registration as receiving the block, from when its hash was read.
+    receiving: ReceivingGuard,
 }
 
 /// The parts of the `engine_newPayloadV5` parameters at `ranges` of `body`, when the
@@ -693,15 +768,21 @@ struct NewPayloadV5Parts<'a> {
 /// text whose bytes decode, the payload fields Amsterdam requires, and well-ordered
 /// execution requests. `None` for anything else, all of which the standard handler
 /// answers.
+///
+/// The request is registered in `in_flight` as receiving the block as soon as its hash is
+/// read, before the block access list is decoded and hashed.
 fn well_formed_new_payload_v5<'a>(
     body: &'a str,
     ranges: &[Range<usize>],
+    in_flight: &Arc<InFlightPayloads>,
 ) -> Option<NewPayloadV5Parts<'a>> {
     let [payload, blob_hashes, beacon_root, requests] = ranges else {
         return None;
     };
     let payload: BorrowedExecutionPayloadV5<'a> =
         serde_json::from_str(body.get(payload.clone())?).ok()?;
+    // A forkchoice update for this block waits for this request from here on.
+    let receiving = in_flight.begin_receiving(payload.block_hash);
     let (payload, block_access_list_text) = payload.split_block_access_list();
     // The header commits to the bytes `hex::decode` reads after exactly one `0x`.
     // `decode_hex_into` would strip any further `0x` that decoder rejects, so such a
@@ -735,16 +816,21 @@ fn well_formed_new_payload_v5<'a>(
         expected_blob_versioned_hashes,
         parent_beacon_block_root,
         execution_requests,
+        receiving,
     })
 }
 
 /// Answers an `engine_newPayloadV5` request the fast path leaves alone with
 /// [`NewPayloadV5Request`], from the text of the parameters at `ranges` of `body`.
+///
+/// `receiving` is the fast path's registration of the request, if it made one; otherwise
+/// the request is registered here, before the parse decodes its block access list.
 async fn new_payload_v5_from_body(
     body: &str,
     ranges: Option<&[Range<usize>]>,
     context: RpcApiContext,
     ingress_at: Option<std::time::Instant>,
+    receiving: Option<ReceivingGuard>,
 ) -> Result<Value, RpcErr> {
     let params = ranges
         .map(|ranges| {
@@ -760,8 +846,9 @@ async fn new_payload_v5_from_body(
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
+    let receiving = receiving.or_else(|| begin_receiving_claimed_block(&params, &context));
     NewPayloadV5Request::parse(&params)?
-        .handle_with_ingress(context, ingress_at)
+        .handle_with_ingress(context, ingress_at, receiving)
         .await
 }
 
@@ -793,17 +880,22 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
     ingress_at: Option<std::time::Instant>,
 ) -> Result<RpcOutput, RpcErr> {
     let Some(ranges) = param_ranges else {
-        return Box::pin(new_payload_v5_from_body(&body, None, context, ingress_at))
-            .await
-            .map(RpcOutput::Value);
+        return Box::pin(new_payload_v5_from_body(
+            &body, None, context, ingress_at, None,
+        ))
+        .await
+        .map(RpcOutput::Value);
     };
-    let (block, claimed_header, block_access_list, expected_blob_versioned_hashes) = {
-        let Some(parts) = well_formed_new_payload_v5(&body, &ranges) else {
+    let (block, claimed_header, block_access_list, expected_blob_versioned_hashes, receiving) = {
+        let Some(parts) =
+            well_formed_new_payload_v5(&body, &ranges, context.block_worker_channel.in_flight())
+        else {
             return Box::pin(new_payload_v5_from_body(
                 &body,
                 Some(&ranges),
                 context,
                 ingress_at,
+                None,
             ))
             .await
             .map(RpcOutput::Value);
@@ -823,6 +915,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
                 Some(&ranges),
                 context,
                 ingress_at,
+                Some(parts.receiving),
             ))
             .await
             .map(RpcOutput::Value);
@@ -854,6 +947,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
             },
             parts.block_access_list,
             parts.expected_blob_versioned_hashes,
+            parts.receiving,
         )
     };
     let claimed_hash = claimed_header.claimed_hash;
@@ -874,6 +968,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         context,
         block,
         claimed_header,
+        Some(receiving),
         &expected_blob_versioned_hashes,
         Some(block_access_list),
         false,
@@ -907,17 +1002,21 @@ impl RpcHandler for NewPayloadWithWitnessV5Request {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.0.handle_with_witness(context, true, None).await
+        self.0.handle_with_witness(context, true, None, None).await
     }
 }
 
 impl NewPayloadWithWitnessV5Request {
+    /// As [`NewPayloadV5Request::handle_with_ingress`].
     pub(crate) async fn handle_with_ingress(
         &self,
         context: RpcApiContext,
         ingress_at: Option<std::time::Instant>,
+        receiving: Option<ReceivingGuard>,
     ) -> Result<Value, RpcErr> {
-        self.0.handle_with_witness(context, true, ingress_at).await
+        self.0
+            .handle_with_witness(context, true, ingress_at, receiving)
+            .await
     }
 }
 
@@ -1509,10 +1608,16 @@ fn validate_payload_v1_v2(block: &Block, context: &RpcApiContext) -> Result<(), 
     Ok(())
 }
 
-// This function is used to make sure neither the current block nor its parent have been invalidated
+/// Answers `INVALID` for a block known to be invalid or whose parent is. In the second
+/// case it records the block as invalid too.
+///
+/// That record is written on a task of its own that holds `receiving`, the request's
+/// registration as receiving the block, until the write is done, even if the request is
+/// cancelled first: a forkchoice update waiting for the request then reads the record.
 async fn validate_ancestors(
     block: &Block,
     context: &RpcApiContext,
+    receiving: &mut Option<ReceivingGuard>,
 ) -> Result<Option<PayloadStatus>, RpcErr> {
     let block_hash = block.hash();
     let (child_invalid, parent_invalid) = context
@@ -1531,10 +1636,16 @@ async fn validate_ancestors(
     // Check if the parent block has already been invalidated
     if let Some(latest_valid_hash) = parent_invalid {
         // Invalidate child too
-        context
-            .storage
-            .set_latest_valid_ancestor(block_hash, latest_valid_hash)
-            .await?;
+        let receiving = receiving.take();
+        let storage = context.storage.clone();
+        tokio::spawn(async move {
+            let _receiving = receiving;
+            storage
+                .set_latest_valid_ancestor(block_hash, latest_valid_hash)
+                .await
+        })
+        .await
+        .map_err(|e| RpcErr::Internal(format!("invalid ancestor record task failed: {e}")))??;
         return Ok(Some(PayloadStatus::invalid_with(
             latest_valid_hash,
             "Parent header has been previously invalidated.".into(),
@@ -1661,7 +1772,7 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
     }
 
     let payload_range = ranges[0].clone();
-    let (block, claimed_header, claimed_block_hash, expected_blob_versioned_hashes) = {
+    let (block, claimed_header, claimed_block_hash, expected_blob_versioned_hashes, receiving) = {
         let payload_str = body
             .get(payload_range.clone())
             .ok_or_else(|| RpcErr::WrongParam("payload".to_string()))?;
@@ -1707,6 +1818,11 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
         };
 
         let claimed_hash = borrowed.block_hash;
+        // A forkchoice update for this block waits for this request from here on.
+        let receiving = context
+            .block_worker_channel
+            .in_flight()
+            .begin_receiving(claimed_hash);
         let block_number = borrowed.block_number;
         let tx_count = borrowed.transactions.len();
         let lookup = (tx_count >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
@@ -1775,6 +1891,7 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
             claimed_header,
             claimed_hash,
             expected_blob_versioned_hashes,
+            receiving,
         )
     };
 
@@ -1788,6 +1905,7 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
         context,
         block,
         claimed_header,
+        Some(receiving),
         &expected_blob_versioned_hashes,
         None,
         false,
@@ -1804,6 +1922,7 @@ async fn handle_new_payload_v1_v2(
     payload_backup: PayloadBackup,
     block: Block,
     claimed_header: ClaimedBlockHeader,
+    mut receiving: Option<ReceivingGuard>,
     context: RpcApiContext,
     bal: Option<BlockAccessList>,
     make_witness: bool,
@@ -1820,7 +1939,7 @@ async fn handle_new_payload_v1_v2(
     }
 
     // Check for invalid ancestors
-    if let Some(status) = validate_ancestors(&block, &context).await? {
+    if let Some(status) = validate_ancestors(&block, &context, &mut receiving).await? {
         return Ok(status);
     }
 
@@ -1837,6 +1956,7 @@ async fn handle_new_payload_v1_v2(
         payload_backup,
         block,
         claimed_header,
+        receiving,
         &context,
         latest_valid_hash,
         bal,
@@ -1854,6 +1974,7 @@ async fn handle_new_payload_v3(
     context: RpcApiContext,
     block: Block,
     claimed_header: ClaimedBlockHeader,
+    receiving: Option<ReceivingGuard>,
     expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
@@ -1880,6 +2001,7 @@ async fn handle_new_payload_v3(
         payload_backup,
         block,
         claimed_header,
+        receiving,
         context,
         bal,
         make_witness,
@@ -1895,6 +2017,7 @@ async fn handle_new_payload_v4(
     context: RpcApiContext,
     block: Block,
     claimed_header: ClaimedBlockHeader,
+    receiving: Option<ReceivingGuard>,
     expected_blob_versioned_hashes: &[H256],
     bal: Option<BlockAccessList>,
     make_witness: bool,
@@ -1914,6 +2037,7 @@ async fn handle_new_payload_v4(
         context,
         block,
         claimed_header,
+        receiving,
         expected_blob_versioned_hashes,
         bal,
         make_witness,
@@ -2081,6 +2205,7 @@ async fn try_execute_payload(
     payload_backup: PayloadBackup,
     block: Block,
     claimed_header: ClaimedBlockHeader,
+    receiving: Option<ReceivingGuard>,
     context: &RpcApiContext,
     latest_valid_hash: H256,
     bal: Option<BlockAccessList>,
@@ -2154,6 +2279,8 @@ async fn try_execute_payload(
             .is_block_validated_async(block_number, block_hash, known_header.state_root)
             .await?;
         if state_materialized && block_validated {
+            // The block is stored: a waiting forkchoice update need not wait for a witness.
+            drop(receiving);
             return payload_status_for_existing_block(
                 &block,
                 &context.storage,
@@ -2188,6 +2315,7 @@ async fn try_execute_payload(
         };
         if !parent_reachable {
             if is_canonical {
+                drop(receiving);
                 return payload_status_for_existing_block(
                     &block,
                     &context.storage,
@@ -2203,6 +2331,7 @@ async fn try_execute_payload(
                     context.block_worker_channel.classifier_gate(),
                     storage,
                     block,
+                    receiving,
                 )
                 .await?;
             }
@@ -2270,6 +2399,7 @@ async fn try_execute_payload(
             context.block_worker_channel.classifier_gate(),
             storage,
             block,
+            receiving,
         )
         .await?;
         return Ok(PayloadStatus::accepted());
@@ -2285,7 +2415,7 @@ async fn try_execute_payload(
     );
     let in_flight_payloads = context.block_worker_channel.in_flight();
     let payload_backup = Arc::new(payload_backup);
-    let outcome = match in_flight_payloads.join_or_start(block_hash, || {
+    let joined = in_flight_payloads.join_or_start_with_receiving(block_hash, receiving, || {
         // Reserve a classifier slot *before* sending the block to `block_executor` so once
         // Auth-RPC closes its classifier gate on shutdown, no late connection task can
         // enqueue a new block whose classifier would be dropped during runtime teardown.
@@ -2312,7 +2442,8 @@ async fn try_execute_payload(
             execution_result,
             enqueued_at,
         ))
-    }) {
+    });
+    let outcome = match joined {
         Ok(Role::Follower { outcome }) => outcome,
         Ok(Role::Leader {
             outcome,
@@ -2404,10 +2535,15 @@ async fn try_execute_payload(
 /// The write runs in its own task holding a classifier gate token and ignores
 /// cancellation, so it completes even if the request is cancelled on shutdown, and
 /// Auth-RPC shutdown waits for it before the node's final `store.shutdown()` flush.
+///
+/// `receiving`, the request's registration as receiving the block, is released only once
+/// the write is done, even if the request is cancelled first, so a forkchoice update
+/// waiting for the request reads the stashed block.
 pub(crate) async fn stash_accepted_block(
     gate: &AuthRpcClassifierGate,
     storage: &Store,
     block: Block,
+    receiving: Option<ReceivingGuard>,
 ) -> Result<(), RpcErr> {
     let (write_token, _force_cancel) = gate.try_reserve().ok_or_else(|| {
         RpcErr::Internal("Auth-RPC server is shutting down; refusing payload stash".to_string())
@@ -2415,6 +2551,7 @@ pub(crate) async fn stash_accepted_block(
     let stash_storage = storage.clone();
     tokio::spawn(async move {
         let _write_token = write_token;
+        let _receiving = receiving;
         // Persist header/body AND durable ACCEPTED marker atomically, after updating the
         // in-memory set so no concurrent reader can observe the header without seeing its
         // unexecuted status (and restarts retain the marker until execution flushes it).
@@ -3546,7 +3683,7 @@ mod tests {
     ) -> Value {
         let (body, ranges) = new_payload_v5_body(payload, requests);
         assert_eq!(
-            well_formed_new_payload_v5(&body, &ranges).is_some(),
+            well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_some(),
             well_formed,
             "{payload}"
         );
@@ -3709,5 +3846,620 @@ mod tests {
         let valid = serde_json::json!(ExecutionPayload::from_block(block.clone(), Some(bal)));
         let response = v5_parity(&valid, &requests, true, true).await;
         assert_executed(&response, &block);
+    }
+
+    /// Stores the header of a block like `block` whose state is missing, as a block
+    /// received before its state is available is, and returns a payload for a child of it
+    /// with `block`'s other fields, no transactions, and `block_access_list`.
+    ///
+    /// `newPayload` cannot execute the child before its parent's state exists, so it
+    /// stashes the child instead. The stash is written on a task of its own, which on a
+    /// test's single-threaded runtime runs only once the test yields: polled once, the
+    /// request stops there, before it starts or joins an execution.
+    async fn child_of_a_parent_without_state(
+        store: &Store,
+        block: &Block,
+        block_access_list: Option<BlockAccessList>,
+    ) -> ExecutionPayload {
+        let mut parent = block.header.clone();
+        parent.state_root = H256::repeat_byte(0x5a);
+        parent.hash = Default::default();
+        let parent_hash = parent.hash();
+        store
+            .add_block_header(parent_hash, parent.clone())
+            .await
+            .expect("store the parent's header");
+        let block_access_list_hash = block_access_list
+            .as_ref()
+            .map(|list| ethrex_common::utils::keccak(list.encode_to_vec()));
+        let mut child = ExecutionPayload::from_block(block.clone(), block_access_list);
+        child.parent_hash = parent_hash;
+        child.block_number = parent.number + 1;
+        child.timestamp = parent.timestamp + 12;
+        child.transactions = Vec::new();
+        child.block_hash = get_block_from_payload(
+            &child,
+            Some(H256::zero()),
+            Some(compute_requests_hash(&[])),
+            block_access_list_hash,
+        )
+        .expect("the child decodes")
+        .hash();
+        child
+    }
+
+    /// A JSON-RPC request body for `method` with `params` written compactly, and the byte
+    /// range of each parameter in it.
+    fn request_with_ranges(method: &str, params: &[Value]) -> (String, Vec<Range<usize>>) {
+        let texts: Vec<String> = params
+            .iter()
+            .map(|param| serde_json::to_string(param).unwrap())
+            .collect();
+        request_text_with_ranges(method, &texts)
+    }
+
+    /// [`request_with_ranges`] with each parameter given as JSON text.
+    fn request_text_with_ranges(method: &str, params: &[String]) -> (String, Vec<Range<usize>>) {
+        let mut body = format!(r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":["#);
+        let mut ranges = Vec::new();
+        for (index, param) in params.iter().enumerate() {
+            if index > 0 {
+                body.push(',');
+            }
+            let start = body.len();
+            body.push_str(param);
+            ranges.push(start..body.len());
+        }
+        body.push_str("]}");
+        (body, ranges)
+    }
+
+    /// The permit an Auth-RPC request body holds against the in-flight body budget.
+    fn body_permit() -> tokio::sync::OwnedSemaphorePermit {
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap()
+    }
+
+    /// Polls `new_payload`, a request for a [`child_of_a_parent_without_state`], until it
+    /// stops at the stash, and checks that it still counts as receiving `block_hash` there,
+    /// so that a forkchoice update for the block waits for it. Returns what the request
+    /// and then the update answer once the stash is written.
+    async fn receiving_until_stashed<T>(
+        context: &RpcApiContext,
+        block_hash: H256,
+        new_payload: impl std::future::Future<Output = Result<T, RpcErr>>,
+    ) -> (T, PayloadValidationStatus) {
+        use crate::types::fork_choice::ForkChoiceState;
+
+        let in_flight = context.block_worker_channel.in_flight();
+        let mut new_payload = std::pin::pin!(tokio::task::unconstrained(new_payload));
+        assert!(
+            futures::poll!(new_payload.as_mut()).is_pending(),
+            "newPayload must stop at the stash"
+        );
+        assert!(
+            in_flight.is_receiving(block_hash),
+            "newPayload must count as receiving its block until the stash is written"
+        );
+        assert!(
+            in_flight.get(block_hash).is_none(),
+            "a stashed block does not execute"
+        );
+
+        let state = ForkChoiceState {
+            head_block_hash: block_hash,
+            safe_block_hash: H256::zero(),
+            finalized_block_hash: H256::zero(),
+        };
+        let mut update = std::pin::pin!(tokio::task::unconstrained(
+            crate::engine::fork_choice::handle_forkchoice_with_wait_timeout(
+                &state,
+                context.clone(),
+                4,
+                false,
+                std::time::Duration::from_secs(60),
+            )
+        ));
+        assert!(
+            futures::poll!(update.as_mut()).is_pending(),
+            "a forkchoice update for the block must wait for its newPayload"
+        );
+        assert_eq!(in_flight.receiving_waiter_count(block_hash), 1);
+
+        let (new_payload, update) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(new_payload, update)
+            })
+            .await
+            .expect("newPayload and the update must answer once the stash is written");
+        assert!(!in_flight.is_receiving(block_hash));
+        let (_, response) = update.expect("forkchoiceUpdated returns a response");
+        (
+            new_payload.expect("newPayload returns a response"),
+            response.payload_status.status,
+        )
+    }
+
+    #[tokio::test]
+    async fn raw_new_payload_v4_counts_as_receiving_its_block_until_the_block_is_stashed() {
+        let (block, store) = prague_block_and_store().await;
+        let child = child_of_a_parent_without_state(&store, &block, None).await;
+        let ctx = default_context_with_storage(store).await;
+        let (body, ranges) = request_with_ranges(
+            "engine_newPayloadV4",
+            &[
+                serde_json::json!(child),
+                serde_json::json!(Vec::<H256>::new()),
+                serde_json::json!(H256::zero()),
+                serde_json::json!(Vec::<EncodedRequests>::new()),
+            ],
+        );
+
+        let (response, update_status) = receiving_until_stashed(
+            &ctx,
+            child.block_hash,
+            handle_new_payload_v3_v4_raw_json(
+                RpcRequestId::Number(7),
+                true,
+                body,
+                Some(ranges),
+                body_permit(),
+                ctx.clone(),
+                None,
+            ),
+        )
+        .await;
+
+        let response: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response["result"]["status"], "ACCEPTED", "{response}");
+        assert_eq!(update_status, PayloadValidationStatus::Syncing);
+    }
+
+    #[tokio::test]
+    async fn raw_new_payload_v5_counts_as_receiving_its_block_until_the_block_is_stashed() {
+        let (block, _, _) = amsterdam_block(0).await;
+        let store = amsterdam_store(true).await;
+        let child =
+            child_of_a_parent_without_state(&store, &block, Some(BlockAccessList::default())).await;
+        let ctx = default_context_with_storage(store).await;
+        let (body, ranges) = request_with_ranges(
+            "engine_newPayloadV5",
+            &[
+                serde_json::json!(child),
+                serde_json::json!(Vec::<H256>::new()),
+                serde_json::json!(H256::zero()),
+                serde_json::json!(Vec::<EncodedRequests>::new()),
+            ],
+        );
+        assert!(
+            well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_some(),
+            "the request must take the fast path"
+        );
+
+        let (output, update_status) = receiving_until_stashed(
+            &ctx,
+            child.block_hash,
+            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), ctx.clone(), None),
+        )
+        .await;
+
+        let status: Value = match output {
+            RpcOutput::Value(value) => value,
+            RpcOutput::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        };
+        assert_eq!(status["status"], "ACCEPTED", "{status}");
+        assert_eq!(update_status, PayloadValidationStatus::Syncing);
+    }
+
+    #[tokio::test]
+    async fn new_payload_v4_counts_as_receiving_its_block_until_the_block_is_stashed() {
+        let (block, store) = prague_block_and_store().await;
+        let child = child_of_a_parent_without_state(&store, &block, None).await;
+        let block_hash = child.block_hash;
+        let ctx = default_context_with_storage(store).await;
+        let request = NewPayloadV4Request {
+            payload: child,
+            expected_blob_versioned_hashes: Vec::new(),
+            parent_beacon_block_root: H256::zero(),
+            execution_requests: Vec::new(),
+        };
+
+        let (status, update_status) =
+            receiving_until_stashed(&ctx, block_hash, request.handle(ctx.clone())).await;
+
+        assert_eq!(status["status"], "ACCEPTED", "{status}");
+        assert_eq!(update_status, PayloadValidationStatus::Syncing);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_new_payload_counts_as_receiving_its_block_until_the_stash_is_written() {
+        use crate::types::fork_choice::ForkChoiceState;
+
+        let (block, store) = prague_block_and_store().await;
+        let child = child_of_a_parent_without_state(&store, &block, None).await;
+        let block_hash = child.block_hash;
+        let ctx = default_context_with_storage(store).await;
+        let in_flight = ctx.block_worker_channel.in_flight();
+        let request = NewPayloadV4Request {
+            payload: child,
+            expected_blob_versioned_hashes: Vec::new(),
+            parent_beacon_block_root: H256::zero(),
+            execution_requests: Vec::new(),
+        };
+        let mut new_payload = Box::pin(tokio::task::unconstrained(request.handle(ctx.clone())));
+        assert!(
+            futures::poll!(new_payload.as_mut()).is_pending(),
+            "newPayload must stop at the stash"
+        );
+
+        // The consensus client that sent the request went away.
+        drop(new_payload);
+
+        assert!(
+            in_flight.is_receiving(block_hash),
+            "a cancelled request must count as receiving its block until the stash is written"
+        );
+        assert_eq!(
+            ctx.storage.get_block_header_by_hash(block_hash).unwrap(),
+            None,
+            "the stash is not written yet"
+        );
+        let state = ForkChoiceState {
+            head_block_hash: block_hash,
+            safe_block_hash: H256::zero(),
+            finalized_block_hash: H256::zero(),
+        };
+        let mut update = std::pin::pin!(tokio::task::unconstrained(
+            crate::engine::fork_choice::handle_forkchoice_with_wait_timeout(
+                &state,
+                ctx.clone(),
+                4,
+                false,
+                std::time::Duration::from_secs(60),
+            )
+        ));
+        assert!(
+            futures::poll!(update.as_mut()).is_pending(),
+            "a forkchoice update for the block must wait for the stash"
+        );
+        assert_eq!(in_flight.receiving_waiter_count(block_hash), 1);
+
+        let (_, response) = tokio::time::timeout(std::time::Duration::from_secs(30), update)
+            .await
+            .expect("the update must answer once the stash is written")
+            .expect("forkchoiceUpdated returns a response");
+
+        assert!(!in_flight.is_receiving(block_hash));
+        assert!(
+            ctx.storage
+                .get_block_header_by_hash(block_hash)
+                .unwrap()
+                .is_some(),
+            "the update must answer only after the stash is written"
+        );
+        assert_eq!(
+            response.payload_status.status,
+            PayloadValidationStatus::Syncing
+        );
+    }
+
+    /// The version a forkchoice update waiting on the requests receiving `hash` saw last.
+    /// It changes whenever those updates are woken.
+    fn receiving_version(context: &RpcApiContext, hash: H256) -> u64 {
+        match context.block_worker_channel.in_flight().observe(hash) {
+            crate::engine::in_flight::InFlightState::Receiving { seen_version, .. } => seen_version,
+            _ => panic!("{hash:#x} is not being received"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_new_payload_counts_as_receiving_its_block_until_it_is_recorded_invalid() {
+        use crate::types::fork_choice::ForkChoiceState;
+        use std::time::Duration;
+        use tokio::{
+            runtime::Handle,
+            task::unconstrained,
+            time::{Instant, timeout},
+        };
+
+        let (block, store) = prague_block_and_store().await;
+        let ctx = default_context_with_storage(store).await;
+        let in_flight = ctx.block_worker_channel.in_flight();
+        let latest_valid = block.header.parent_hash;
+        let invalid_parent = H256::repeat_byte(0x13);
+        ctx.storage
+            .set_latest_valid_ancestor(invalid_parent, latest_valid)
+            .await
+            .expect("record the parent as invalid");
+        let mut child = ExecutionPayload::from_block(block, None);
+        child.parent_hash = invalid_parent;
+        child.transactions = Vec::new();
+        child.block_hash = get_block_from_payload(
+            &child,
+            Some(H256::zero()),
+            Some(compute_requests_hash(&[])),
+            None,
+        )
+        .expect("the child decodes")
+        .hash();
+        let child_hash = child.block_hash;
+        // A duplicate of the child's newPayload is slow to decode the payload.
+        let slow_duplicate = in_flight.begin_receiving(child_hash);
+        let state = ForkChoiceState {
+            head_block_hash: child_hash,
+            safe_block_hash: H256::zero(),
+            finalized_block_hash: H256::zero(),
+        };
+        let mut update = std::pin::pin!(unconstrained(
+            crate::engine::fork_choice::handle_forkchoice_with_wait_timeout(
+                &state,
+                ctx.clone(),
+                4,
+                false,
+                Duration::from_secs(60),
+            )
+        ));
+        // The paused clock moves only while the runtime is idle and no blocking-pool task
+        // runs, so by then the update has read the store and waits on the requests
+        // receiving the child alone.
+        let a_while = Duration::from_millis(100);
+        let started = Instant::now();
+        assert!(
+            timeout(a_while, update.as_mut()).await.is_err(),
+            "the update must wait while the child's newPayload is received"
+        );
+
+        // The request reads the store on the blocking pool, finds the parent invalid and
+        // spawns the task that records the child as invalid. That task cannot run before
+        // the test yields to the runtime.
+        let request = NewPayloadV4Request {
+            payload: child,
+            expected_blob_versioned_hashes: Vec::new(),
+            parent_beacon_block_root: H256::zero(),
+            execution_requests: Vec::new(),
+        };
+        let tasks = Handle::current().metrics().num_alive_tasks();
+        let mut new_payload = Box::pin(unconstrained(request.handle(ctx.clone())));
+        let polling = std::time::Instant::now();
+        while Handle::current().metrics().num_alive_tasks() == tasks {
+            assert!(
+                futures::poll!(new_payload.as_mut()).is_pending(),
+                "newPayload must wait for the record of the child as invalid"
+            );
+            assert!(
+                polling.elapsed() < Duration::from_secs(5),
+                "newPayload must record the child as invalid on a task of its own"
+            );
+            std::thread::yield_now();
+        }
+        let version = receiving_version(&ctx, child_hash);
+
+        // The consensus client that sent the request went away before the record was written.
+        drop(new_payload);
+
+        assert_eq!(
+            receiving_version(&ctx, child_hash),
+            version,
+            "a cancelled request must not wake the update before the record is written"
+        );
+        assert!(
+            futures::poll!(update.as_mut()).is_pending(),
+            "the update must wait for the record"
+        );
+        let (_, response) = timeout(a_while, update)
+            .await
+            .expect("the update must answer once the record is written")
+            .expect("forkchoiceUpdated returns a response");
+
+        assert_eq!(
+            started.elapsed(),
+            a_while,
+            "the update must not wait for the slow duplicate"
+        );
+        assert_eq!(
+            response.payload_status.status,
+            PayloadValidationStatus::Invalid
+        );
+        assert_eq!(
+            response.payload_status.latest_valid_hash,
+            Some(latest_valid)
+        );
+        assert_eq!(
+            ctx.storage
+                .get_latest_valid_ancestor(child_hash)
+                .await
+                .unwrap(),
+            Some(latest_valid)
+        );
+        assert!(
+            in_flight.is_receiving(child_hash),
+            "the duplicate is still being received"
+        );
+        drop(slow_duplicate);
+    }
+
+    #[test]
+    fn peek_payload_block_hash_reads_only_the_claimed_hash() {
+        let block_hash = H256::repeat_byte(0x33);
+        // Members a full parse would reject: neither the transactions nor the block
+        // access list are decoded.
+        let params = Some(vec![
+            serde_json::value::to_raw_value(&serde_json::json!({
+                "parentHash": "not a hash",
+                "blockHash": block_hash,
+                "transactions": ["0xzz"],
+                "blockAccessList": "0x0x",
+                "unknownMember": [1, 2, 3],
+            }))
+            .unwrap(),
+        ]);
+        assert_eq!(peek_payload_block_hash(&params), Some(block_hash));
+
+        let without_hash = Some(vec![
+            serde_json::value::to_raw_value(&serde_json::json!({"transactions": []})).unwrap(),
+        ]);
+        assert_eq!(peek_payload_block_hash(&without_hash), None);
+        assert_eq!(peek_payload_block_hash(&Some(Vec::new())), None);
+        assert_eq!(peek_payload_block_hash(&None), None);
+    }
+
+    #[tokio::test]
+    async fn new_payload_with_witness_v5_counts_as_receiving_its_block_until_the_block_is_stashed()
+    {
+        let (block, _, _) = amsterdam_block(0).await;
+        let store = amsterdam_store(true).await;
+        let child =
+            child_of_a_parent_without_state(&store, &block, Some(BlockAccessList::default())).await;
+        let ctx = default_context_with_storage(store).await;
+        let request = RpcRequest::new(
+            "engine_newPayloadWithWitnessV5",
+            Some(vec![
+                serde_json::json!(child),
+                serde_json::json!(Vec::<H256>::new()),
+                serde_json::json!(H256::zero()),
+                serde_json::json!(Vec::<EncodedRequests>::new()),
+            ]),
+        );
+
+        let (status, update_status) = receiving_until_stashed(
+            &ctx,
+            child.block_hash,
+            crate::rpc::map_authrpc_requests(&request, ctx.clone()),
+        )
+        .await;
+
+        assert_eq!(status["status"], "ACCEPTED", "{status}");
+        assert_eq!(update_status, PayloadValidationStatus::Syncing);
+    }
+
+    #[tokio::test]
+    async fn raw_new_payload_v5_left_to_the_standard_handler_counts_as_receiving_its_block() {
+        let (block, _, _) = amsterdam_block(0).await;
+        let store = amsterdam_store(true).await;
+        let child =
+            child_of_a_parent_without_state(&store, &block, Some(BlockAccessList::default())).await;
+        let ctx = default_context_with_storage(store).await;
+        // A block access list written with a JSON escape is the same list, but the fast
+        // path only borrows the text, so it leaves the request to the standard handler.
+        let payload = serde_json::to_string(&child).unwrap().replacen(
+            r#""blockAccessList":"0x"#,
+            r#""blockAccessList":"\u0030x"#,
+            1,
+        );
+        assert!(payload.contains(r#"\u0030x"#));
+        let (body, ranges) = request_text_with_ranges(
+            "engine_newPayloadV5",
+            &[
+                payload,
+                "[]".to_string(),
+                serde_json::to_string(&H256::zero()).unwrap(),
+                "[]".to_string(),
+            ],
+        );
+        assert!(
+            well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_none(),
+            "the request must be left to the standard handler"
+        );
+
+        let (output, update_status) = receiving_until_stashed(
+            &ctx,
+            child.block_hash,
+            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), ctx.clone(), None),
+        )
+        .await;
+
+        let status: Value = match output {
+            RpcOutput::Value(value) => value,
+            RpcOutput::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        };
+        assert_eq!(status["status"], "ACCEPTED", "{status}");
+        assert_eq!(update_status, PayloadValidationStatus::Syncing);
+    }
+
+    /// Leaves `block_hash` with a duplicate request still receiving it after an execution
+    /// of it ended, so a forkchoice update finds nothing to wait for, and returns the
+    /// duplicate. Only a new request that starts receiving the block changes that.
+    fn ended_execution_with_a_duplicate_receiving(
+        context: &RpcApiContext,
+        block_hash: H256,
+    ) -> ReceivingGuard {
+        let in_flight = context.block_worker_channel.in_flight();
+        let duplicate = in_flight.begin_receiving(block_hash);
+        let joined: Result<Role<()>, RpcErr> = in_flight.join_or_start(block_hash, || Ok(()));
+        let Ok(Role::Leader { completion, .. }) = joined else {
+            panic!("nothing else may be executing {block_hash:#x}");
+        };
+        completion.publish(Ok(PayloadStatus::valid_with_hash(block_hash)));
+        assert!(matches!(
+            in_flight.observe(block_hash),
+            in_flight::InFlightState::Idle
+        ));
+        duplicate
+    }
+
+    /// `engine_newPayloadV5` params whose payload has a readable `blockHash` and nothing
+    /// else, so parsing the request fails.
+    fn unparsable_new_payload_v5_params(block_hash: H256) -> Vec<Value> {
+        vec![
+            serde_json::json!({ "blockHash": block_hash }),
+            serde_json::json!(Vec::<H256>::new()),
+            serde_json::json!(H256::zero()),
+            serde_json::json!(Vec::<EncodedRequests>::new()),
+        ]
+    }
+
+    /// A V5 request is registered as receiving its block before it is parsed, which a
+    /// request whose parse fails shows: its registration marks the block as received again
+    /// even though nothing after the parse runs.
+    #[tokio::test]
+    async fn new_payload_v5_requests_are_registered_before_they_are_parsed() {
+        let ctx = default_context_with_storage(amsterdam_store(true).await).await;
+        let in_flight = ctx.block_worker_channel.in_flight();
+        for (index, method) in ["engine_newPayloadV5", "engine_newPayloadWithWitnessV5"]
+            .into_iter()
+            .enumerate()
+        {
+            let block_hash = H256::repeat_byte(0x60 + index as u8);
+            let _duplicate = ended_execution_with_a_duplicate_receiving(&ctx, block_hash);
+            let request =
+                RpcRequest::new(method, Some(unparsable_new_payload_v5_params(block_hash)));
+
+            let answer = crate::rpc::map_authrpc_requests(&request, ctx.clone()).await;
+
+            assert!(
+                matches!(answer, Err(RpcErr::WrongParam(_))),
+                "{method}: {answer:?}"
+            );
+            assert!(
+                matches!(
+                    in_flight.observe(block_hash),
+                    in_flight::InFlightState::Receiving { .. }
+                ),
+                "{method} must register the request before parsing it"
+            );
+        }
+
+        // A request the raw-body fast path leaves to the standard handler.
+        let block_hash = H256::repeat_byte(0x6f);
+        let _duplicate = ended_execution_with_a_duplicate_receiving(&ctx, block_hash);
+        let (body, ranges) = request_with_ranges(
+            "engine_newPayloadV5",
+            &unparsable_new_payload_v5_params(block_hash),
+        );
+        assert!(well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_none());
+
+        let answer =
+            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), ctx.clone(), None)
+                .await;
+
+        assert!(matches!(answer, Err(RpcErr::WrongParam(_))));
+        assert!(
+            matches!(
+                in_flight.observe(block_hash),
+                in_flight::InFlightState::Receiving { .. }
+            ),
+            "the standard handler must register the request before parsing it"
+        );
     }
 }
