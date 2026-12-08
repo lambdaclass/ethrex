@@ -370,6 +370,7 @@ pub struct TrieWarmOutcome {
 #[derive(Clone, Default)]
 struct SpeculativeExpiry {
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    sealed: Option<Arc<std::sync::atomic::AtomicBool>>,
     deadline: Option<std::time::Instant>,
 }
 
@@ -380,6 +381,19 @@ impl SpeculativeExpiry {
     ) -> Self {
         Self {
             cancel: cancel.cloned(),
+            sealed: None,
+            deadline,
+        }
+    }
+
+    fn from_parts_with_sealed(
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        sealed: Option<Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self {
+            cancel: cancel.cloned(),
+            sealed,
             deadline,
         }
     }
@@ -389,11 +403,23 @@ impl SpeculativeExpiry {
         self.cancel.is_some() || self.deadline.is_some()
     }
 
+    /// `true` when any stop signal (`cancel`, `sealed`, or `deadline`) is attached so
+    /// queue admission and shard-result waits poll with a bounded timeout instead of blocking
+    /// indefinitely after handoff sealing.
+    #[inline]
+    fn has_any_stop_signal(&self) -> bool {
+        self.cancel.is_some() || self.sealed.is_some() || self.deadline.is_some()
+    }
+
     #[inline]
     fn is_expired(&self) -> bool {
         self.cancel
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Acquire))
+            || self
+                .sealed
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Acquire))
             || self
                 .deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
@@ -587,18 +613,35 @@ impl ShardQueue {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         poll_timeout: std::time::Duration,
     ) -> Option<ShardRoom<'a>> {
-        self.hold_room_with_expiry(foreground, cancel, None, poll_timeout)
+        self.hold_room_with_cancel_ref(foreground, cancel, None, None, poll_timeout)
     }
 
     fn hold_room_with_expiry<'a>(
         &'a self,
         foreground: bool,
+        expiry: &SpeculativeExpiry,
+        poll_timeout: std::time::Duration,
+    ) -> Option<ShardRoom<'a>> {
+        self.hold_room_with_cancel_ref(
+            foreground,
+            expiry.cancel.as_deref(),
+            expiry.sealed.as_deref(),
+            expiry.deadline,
+            poll_timeout,
+        )
+    }
+
+    fn hold_room_with_cancel_ref<'a>(
+        &'a self,
+        foreground: bool,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        sealed: Option<&std::sync::atomic::AtomicBool>,
         deadline: Option<std::time::Instant>,
         poll_timeout: std::time::Duration,
     ) -> Option<ShardRoom<'a>> {
         let is_expired = || {
             cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || sealed.is_some_and(|s| s.load(Ordering::Acquire))
                 || deadline.is_some_and(|d| std::time::Instant::now() >= d)
         };
         let mut slots = self.slots();
@@ -621,7 +664,7 @@ impl ShardQueue {
             }
             #[cfg(test)]
             fire_speculative_hold_wait_hook();
-            slots = if cancel.is_some() || deadline.is_some() {
+            slots = if cancel.is_some() || sealed.is_some() || deadline.is_some() {
                 let wait = match deadline {
                     Some(d) => {
                         poll_timeout.min(d.saturating_duration_since(std::time::Instant::now()))
@@ -914,7 +957,6 @@ fn run_shards_on_queue_with_expiry<T: Send + 'static>(
     expiry: &SpeculativeExpiry,
     mut shard: impl FnMut(usize) -> Box<dyn FnOnce() -> T + Send>,
 ) -> Vec<Option<T>> {
-    let cancel_ref = expiry.cancel.as_deref();
     let in_flight_cap = max_in_flight.max(1);
     let (done, outputs) = std::sync::mpsc::channel();
     let mut ordered: Vec<Option<T>> = (0..count).map(|_| None).collect();
@@ -932,8 +974,7 @@ fn run_shards_on_queue_with_expiry<T: Send + 'static>(
             }
             let Some(room) = queue.hold_room_with_expiry(
                 foreground,
-                cancel_ref,
-                expiry.deadline,
+                expiry,
                 std::time::Duration::from_millis(1),
             ) else {
                 cancelled = true;
@@ -1013,7 +1054,7 @@ fn run_shards_on_queue_with_expiry<T: Send + 'static>(
         // Every queued shard sends its output (or fires CompletionGuard when purged), and `done`
         // lives until this loop ends. When a speculative cancel flag or deadline is attached, poll
         // periodically so queued shards are purged promptly if expiry trips mid-wait.
-        let received = if !foreground && expiry.has_expiry() {
+        let received = if !foreground && expiry.has_any_stop_signal() {
             #[cfg(test)]
             fire_speculative_recv_wait_hook();
             let wait = expiry.wait_duration(std::time::Duration::from_millis(1));
@@ -9005,6 +9046,789 @@ impl Store {
         })
     }
 
+    /// Speculatively walks dirty account and storage-slot paths against a non-blocking,
+    /// materialized snapshot of `parent_state_root` (`reaches_disk_root && !overlay_serves`),
+    /// cryptographically authenticating each fetched RLP row (`keccak256(rlp) == expected_hash`)
+    /// while borrowed and admitting owned decoded [`Node`]s into `handoff`.
+    ///
+    /// - Never blocks waiting for pending trie roots or contended locks (`try_bind_flat_reads_inner`).
+    /// - Routes disk misses strictly through the expiry-aware speculative `shard-read` lane
+    ///   (`run_shards_in_lane_with_expiry`) with zero foreground interference.
+    /// - Drops its short-lived snapshot view before returning so `handoff` retains zero DB
+    ///   snapshots or `TrieLayerCache` pins.
+    /// - Marks a key in `walked_accounts` / `walked_slots` only when its full trie traversal
+    ///   reached a proven terminal state cleanly (no cancel, deadline, seal, budget cap,
+    ///   hash mismatch, or I/O error).
+    pub fn prepare_decoded_trie_handoff(
+        &self,
+        parent_state_root: H256,
+        handoff: &crate::trie_handoff::PrewarmedTrieHandoff,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<crate::trie_handoff::TrieHandoffOutcome, StoreError> {
+        use crate::trie_handoff::TrieHandoffOutcome;
+
+        let expiry = SpeculativeExpiry::from_parts_with_sealed(
+            cancel,
+            Some(handoff.sealed_flag()),
+            deadline,
+        );
+        if handoff.is_sealed() {
+            return Ok(TrieHandoffOutcome {
+                sealed: true,
+                ..Default::default()
+            });
+        }
+        if !handoff.has_budget() {
+            return Ok(TrieHandoffOutcome {
+                budget_exhausted: true,
+                ..Default::default()
+            });
+        }
+        if expiry.is_expired() || handoff.parent_state_root() != parent_state_root {
+            return Ok(TrieHandoffOutcome::default());
+        }
+        if accounts.is_empty() && storage_slots.is_empty() {
+            return Ok(TrieHandoffOutcome {
+                completed: true,
+                ..Default::default()
+            });
+        }
+        if parent_state_root == EMPTY_TRIE_HASH {
+            return Ok(TrieHandoffOutcome {
+                walked_accounts: accounts.to_vec(),
+                walked_slots: storage_slots.to_vec(),
+                completed: true,
+                ..Default::default()
+            });
+        }
+
+        let stop_check = || expiry.is_expired() || handoff.is_sealed();
+        let view = match self.try_bind_flat_reads_inner(
+            parent_state_root,
+            false,
+            ReadViewMode::Normal,
+            Some(&stop_check),
+        )? {
+            BindFlatReadsOutcome::Ready(view) => view,
+            _ => {
+                return Ok(TrieHandoffOutcome {
+                    sealed: handoff.is_sealed(),
+                    ..Default::default()
+                });
+            }
+        };
+        if !view.reaches_disk_root || view.trie_cache.overlay_serves(parent_state_root) {
+            return Ok(TrieHandoffOutcome::default());
+        }
+        let pinned_root = view.trie_cache.pin_root(parent_state_root);
+        let disk = view.disk;
+        Ok(Self::prepare_decoded_trie_handoff_with_bound_view(
+            parent_state_root,
+            handoff,
+            &pinned_root,
+            &disk,
+            storage_slots,
+            accounts,
+            &expiry,
+        ))
+    }
+
+    fn prepare_decoded_trie_handoff_with_bound_view(
+        parent_state_root: H256,
+        handoff: &crate::trie_handoff::PrewarmedTrieHandoff,
+        pinned_root: &crate::layering::PinnedTrieRoot,
+        disk: &Arc<dyn StorageReadView>,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        expiry: &SpeculativeExpiry,
+    ) -> crate::trie_handoff::TrieHandoffOutcome {
+        use crate::trie_handoff::{
+            AuthenticatedNode, ChildFrontier, HandoffInsertOutcome, MAX_HANDOFF_BFS_LEVELS,
+            TrieHandoffOutcome, authenticate_and_decode_rlp, decode_authenticated_storage_root,
+            expand_authenticated_node,
+        };
+        use rustc_hash::{FxHashMap, FxHashSet};
+
+        let stop_check = || expiry.is_expired() || handoff.is_sealed();
+        let disk = Arc::clone(disk);
+
+        enum FetchNodeResult {
+            Node(AuthenticatedNode),
+            Aborted,
+            IoError,
+        }
+
+        // Speculative expiry-aware batch fetcher: resolves from `pinned_root` layers first
+        // (zero-copy authenticate + decode), then batches misses in sorted physical-key order
+        // onto the speculative `shard-read` lane (never the foreground lane).
+        let fetch_authenticated_batch = |table: &'static str,
+                                         requests: &[(Vec<u8>, H256, bool)]|
+         -> (Vec<FetchNodeResult>, bool) {
+            let mut results: Vec<Option<FetchNodeResult>> =
+                (0..requests.len()).map(|_| None).collect();
+            let mut miss_indices: Vec<usize> = Vec::new();
+            for (idx, (phys_key, expected_hash, is_root)) in requests.iter().enumerate() {
+                if stop_check() {
+                    return (
+                        results
+                            .into_iter()
+                            .map(|r| r.unwrap_or(FetchNodeResult::Aborted))
+                            .collect(),
+                        false,
+                    );
+                }
+                if let Some(auth) = pinned_root.get_with(phys_key, |rlp| {
+                    authenticate_and_decode_rlp(rlp, *expected_hash, *is_root)
+                }) {
+                    results[idx] = Some(FetchNodeResult::Node(auth));
+                    continue;
+                }
+                if let Some(overlay_val) = pinned_root.lookup_overlay(phys_key) {
+                    let auth = match overlay_val {
+                        Some(rlp) => authenticate_and_decode_rlp(&rlp, *expected_hash, *is_root),
+                        None => AuthenticatedNode::Absent,
+                    };
+                    results[idx] = Some(FetchNodeResult::Node(auth));
+                    continue;
+                }
+                miss_indices.push(idx);
+            }
+
+            if miss_indices.is_empty() {
+                return (
+                    results
+                        .into_iter()
+                        .map(|r| r.unwrap_or(FetchNodeResult::Aborted))
+                        .collect(),
+                    !stop_check(),
+                );
+            }
+
+            // Sort misses by physical key for RocksDB SST block locality and multi-get efficiency.
+            miss_indices.sort_unstable_by(|&a, &b| requests[a].0.cmp(&requests[b].0));
+            let total_misses = miss_indices.len();
+
+            #[cfg(test)]
+            let unavailable =
+                TRIE_WARM_POOL_UNAVAILABLE.get() || SHARD_READ_THREADS_UNAVAILABLE.get();
+            #[cfg(not(test))]
+            let unavailable = false;
+            let queue = (!unavailable).then(shard_queue).flatten();
+
+            let mut all_ok = true;
+            if let Some(queue) = queue {
+                let started_threads = queue.started_threads().max(1);
+                let max_in_flight = speculative_worker_limit(started_threads).max(1);
+                let num_shards = total_misses.div_ceil(KEYS_PER_SHARD);
+                let sorted_reqs: Arc<Vec<(Vec<u8>, H256, bool)>> = Arc::new(
+                    miss_indices
+                        .iter()
+                        .map(|&idx| (requests[idx].0.clone(), requests[idx].1, requests[idx].2))
+                        .collect(),
+                );
+                let outputs = run_shards_in_lane_with_expiry(
+                    num_shards,
+                    max_in_flight,
+                    false,
+                    true,
+                    expiry,
+                    |shard_i| {
+                        let start = shard_i * KEYS_PER_SHARD;
+                        let end = (start + KEYS_PER_SHARD).min(total_misses);
+                        let reqs_ref = Arc::clone(&sorted_reqs);
+                        let rv = Arc::clone(&disk);
+                        let shard_expiry = expiry.clone();
+                        Box::new(move || -> Option<Vec<FetchNodeResult>> {
+                            if shard_expiry.is_expired() {
+                                return None;
+                            }
+                            let slice = &reqs_ref[start..end];
+                            let refs: Vec<&[u8]> =
+                                slice.iter().map(|(k, _, _)| k.as_slice()).collect();
+                            let mut out: Vec<Option<FetchNodeResult>> =
+                                (0..slice.len()).map(|_| None).collect();
+                            rv.multi_get_pinned_with(table, &refs, &mut |pos, res| {
+                                let Some(slot) = out.get_mut(pos) else {
+                                    return;
+                                };
+                                if shard_expiry.is_expired() {
+                                    *slot = Some(FetchNodeResult::Aborted);
+                                    return;
+                                }
+                                let (_, expected_hash, is_root) = slice[pos];
+                                *slot = Some(match res {
+                                    Ok(Some(rlp)) => FetchNodeResult::Node(
+                                        authenticate_and_decode_rlp(rlp, expected_hash, is_root),
+                                    ),
+                                    Ok(None) => FetchNodeResult::Node(AuthenticatedNode::Absent),
+                                    Err(_) => FetchNodeResult::IoError,
+                                });
+                            });
+                            Some(
+                                out.into_iter()
+                                    .map(|r| r.unwrap_or(FetchNodeResult::IoError))
+                                    .collect(),
+                            )
+                        })
+                    },
+                );
+                if outputs.len() != num_shards {
+                    all_ok = false;
+                }
+                for (shard_i, shard_out) in outputs.into_iter().enumerate() {
+                    let start = shard_i * KEYS_PER_SHARD;
+                    let end = (start + KEYS_PER_SHARD).min(total_misses);
+                    match shard_out {
+                        Some(Some(vec)) if vec.len() == end - start => {
+                            for (offset, res) in vec.into_iter().enumerate() {
+                                if !matches!(res, FetchNodeResult::Node(_)) {
+                                    all_ok = false;
+                                }
+                                let orig_idx = miss_indices[start + offset];
+                                results[orig_idx] = Some(res);
+                            }
+                        }
+                        _ => {
+                            all_ok = false;
+                            for &orig_idx in &miss_indices[start..end] {
+                                results[orig_idx] = Some(FetchNodeResult::Aborted);
+                            }
+                        }
+                    }
+                }
+            } else if expiry.has_any_stop_signal() || expiry.is_expired() {
+                all_ok = false;
+            } else {
+                let refs: Vec<&[u8]> = miss_indices
+                    .iter()
+                    .map(|&idx| requests[idx].0.as_slice())
+                    .collect();
+                let mut out: Vec<Option<FetchNodeResult>> =
+                    (0..miss_indices.len()).map(|_| None).collect();
+                let ok = catch_shard_unwind(|| {
+                    disk.multi_get_pinned_with(table, &refs, &mut |pos, res| {
+                        let Some(slot) = out.get_mut(pos) else {
+                            return;
+                        };
+                        let orig_idx = miss_indices[pos];
+                        let (_, expected_hash, is_root) = requests[orig_idx];
+                        *slot =
+                            Some(match res {
+                                Ok(Some(rlp)) => FetchNodeResult::Node(
+                                    authenticate_and_decode_rlp(rlp, expected_hash, is_root),
+                                ),
+                                Ok(None) => FetchNodeResult::Node(AuthenticatedNode::Absent),
+                                Err(_) => FetchNodeResult::IoError,
+                            });
+                    });
+                })
+                .is_some();
+                if !ok {
+                    all_ok = false;
+                }
+                for (pos, res) in out.into_iter().enumerate() {
+                    let res = res.unwrap_or(FetchNodeResult::IoError);
+                    if !matches!(res, FetchNodeResult::Node(_)) {
+                        all_ok = false;
+                    }
+                    results[miss_indices[pos]] = Some(res);
+                }
+            }
+
+            (
+                results
+                    .into_iter()
+                    .map(|r| r.unwrap_or(FetchNodeResult::Aborted))
+                    .collect(),
+                all_ok && !stop_check(),
+            )
+        };
+
+        let mut admitted_nodes = 0usize;
+        let mut budget_exhausted = false;
+        let mut sealed = false;
+        let mut any_incomplete = false;
+
+        // ── Phase A: Authenticated State Trie BFS across union(accounts, unique slot contracts) ──
+        let mut all_addrs: Vec<(H256, Address)> =
+            Vec::with_capacity(accounts.len().saturating_add(storage_slots.len()));
+        for &addr in accounts {
+            all_addrs.push((hash_address_fixed(&addr), addr));
+        }
+        for &(addr, _) in storage_slots {
+            all_addrs.push((hash_address_fixed(&addr), addr));
+        }
+        all_addrs.sort_unstable_by_key(|(h, _)| *h);
+        all_addrs.dedup_by_key(|(h, _)| *h);
+
+        let acct_nibbles: Vec<Nibbles> = all_addrs
+            .iter()
+            .map(|(h, _)| Nibbles::from_bytes(h.as_bytes()))
+            .collect();
+        let mut acct_terminal = vec![false; all_addrs.len()];
+        let mut acct_failed = vec![false; all_addrs.len()];
+        let mut acct_storage_roots: Vec<Option<H256>> = vec![None; all_addrs.len()];
+
+        let mut state_frontier = vec![ChildFrontier {
+            path: Nibbles::default(),
+            expected_hash: parent_state_root,
+            start: 0,
+            end: all_addrs.len(),
+        }];
+
+        for _level in 0..MAX_HANDOFF_BFS_LEVELS {
+            if state_frontier.is_empty() || stop_check() || budget_exhausted {
+                if !state_frontier.is_empty() {
+                    any_incomplete = true;
+                }
+                break;
+            }
+            let mut next_frontier: Vec<ChildFrontier> = Vec::new();
+            let mut to_fetch_items: Vec<ChildFrontier> = Vec::new();
+            let mut to_fetch_reqs: Vec<(Vec<u8>, H256, bool)> = Vec::new();
+
+            for item in state_frontier.drain(..) {
+                if stop_check() {
+                    sealed |= handoff.is_sealed();
+                    any_incomplete = true;
+                    for f in &mut acct_failed[item.start..item.end] {
+                        *f = true;
+                    }
+                    continue;
+                }
+                let mut hit_existing = false;
+                let _ = handoff.with_present_node(
+                    None,
+                    item.path.as_ref(),
+                    item.expected_hash,
+                    |existing| {
+                        hit_existing = true;
+                        expand_authenticated_node(
+                            existing,
+                            &item.path,
+                            &acct_nibbles,
+                            item.start,
+                            item.end,
+                            0,
+                            &mut acct_terminal,
+                            &mut acct_failed,
+                            &mut next_frontier,
+                            &mut |idx, leaf_val| {
+                                if let Some(sr) = decode_authenticated_storage_root(leaf_val) {
+                                    acct_storage_roots[idx] = Some(sr);
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                        );
+                    },
+                );
+                if !hit_existing {
+                    if !handoff.has_budget() {
+                        budget_exhausted = true;
+                        any_incomplete = true;
+                        for f in &mut acct_failed[item.start..item.end] {
+                            *f = true;
+                        }
+                        continue;
+                    }
+                    let is_root = item.path.is_empty();
+                    to_fetch_reqs.push((item.path.as_ref().to_vec(), item.expected_hash, is_root));
+                    to_fetch_items.push(item);
+                }
+            }
+
+            if !to_fetch_reqs.is_empty() {
+                let (fetched, batch_ok) =
+                    fetch_authenticated_batch(ACCOUNT_TRIE_NODES, &to_fetch_reqs);
+                if !batch_ok {
+                    any_incomplete = true;
+                }
+                for (item, res) in to_fetch_items.into_iter().zip(fetched) {
+                    if stop_check() || budget_exhausted {
+                        sealed |= handoff.is_sealed();
+                        any_incomplete = true;
+                        for f in &mut acct_failed[item.start..item.end] {
+                            *f = true;
+                        }
+                        continue;
+                    }
+                    match res {
+                        FetchNodeResult::Node(AuthenticatedNode::Valid(auth_node)) => {
+                            let mut local_children = Vec::new();
+                            expand_authenticated_node(
+                                auth_node.node(),
+                                &item.path,
+                                &acct_nibbles,
+                                item.start,
+                                item.end,
+                                0,
+                                &mut acct_terminal,
+                                &mut acct_failed,
+                                &mut local_children,
+                                &mut |idx, leaf_val| {
+                                    if let Some(sr) = decode_authenticated_storage_root(leaf_val) {
+                                        acct_storage_roots[idx] = Some(sr);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
+                            );
+                            match handoff.insert_node(None, item.path.as_ref(), auth_node) {
+                                HandoffInsertOutcome::Inserted => {
+                                    admitted_nodes += 1;
+                                    next_frontier.extend(local_children);
+                                }
+                                HandoffInsertOutcome::AlreadyPresent => {
+                                    next_frontier.extend(local_children);
+                                }
+                                HandoffInsertOutcome::BudgetFull => {
+                                    budget_exhausted = true;
+                                    any_incomplete = true;
+                                    for f in &mut acct_failed[item.start..item.end] {
+                                        *f = true;
+                                    }
+                                }
+                                HandoffInsertOutcome::Sealed => {
+                                    sealed = true;
+                                    any_incomplete = true;
+                                    for f in &mut acct_failed[item.start..item.end] {
+                                        *f = true;
+                                    }
+                                }
+                                HandoffInsertOutcome::InvalidPath => {
+                                    any_incomplete = true;
+                                    for f in &mut acct_failed[item.start..item.end] {
+                                        *f = true;
+                                    }
+                                }
+                            }
+                        }
+                        FetchNodeResult::Node(AuthenticatedNode::Absent)
+                        | FetchNodeResult::Node(AuthenticatedNode::Invalid)
+                        | FetchNodeResult::Aborted
+                        | FetchNodeResult::IoError => {
+                            any_incomplete = true;
+                            for f in &mut acct_failed[item.start..item.end] {
+                                *f = true;
+                            }
+                        }
+                    }
+                }
+            }
+            state_frontier = next_frontier;
+        }
+        if !state_frontier.is_empty() {
+            any_incomplete = true;
+            for item in &state_frontier {
+                for f in &mut acct_failed[item.start..item.end] {
+                    *f = true;
+                }
+            }
+        }
+
+        // Map hashed address -> (clean_terminal, Option<storage_root>)
+        let mut acct_status: FxHashMap<H256, (bool, Option<H256>)> =
+            FxHashMap::with_capacity_and_hasher(all_addrs.len(), Default::default());
+        for (idx, &(hashed, _)) in all_addrs.iter().enumerate() {
+            let clean = acct_terminal[idx] && !acct_failed[idx];
+            acct_status.insert(hashed, (clean, acct_storage_roots[idx]));
+        }
+
+        let mut walked_accounts = Vec::with_capacity(accounts.len());
+        let mut seen_walked_accts: FxHashSet<Address> = FxHashSet::default();
+        for &addr in accounts {
+            let ha = hash_address_fixed(&addr);
+            if acct_status.get(&ha).is_some_and(|(clean, _)| *clean)
+                && seen_walked_accts.insert(addr)
+            {
+                walked_accounts.push(addr);
+            }
+        }
+
+        // ── Phase B: Unified Cross-Contract Authenticated Storage Trie BFS ──
+        let mut walked_slots = Vec::with_capacity(storage_slots.len());
+        let mut seen_walked_slots: FxHashSet<(Address, H256)> = FxHashSet::default();
+
+        if !storage_slots.is_empty() && !stop_check() && !budget_exhausted {
+            struct ContractSlots {
+                hashed_addr: H256,
+                storage_root: H256,
+                /// Sorted, deduplicated `(hashed_slot_nibbles, raw_addr, raw_slot)`.
+                nibbles: Vec<Nibbles>,
+                raw: Vec<(Address, H256)>,
+                terminal: Vec<bool>,
+                failed: Vec<bool>,
+            }
+
+            type GroupedSlotList = Vec<(H256, Address, H256)>;
+            let mut grouped: FxHashMap<H256, (H256, GroupedSlotList)> = FxHashMap::default();
+            for &(addr, slot) in storage_slots {
+                let ha = hash_address_fixed(&addr);
+                match acct_status.get(&ha).copied() {
+                    Some((true, None)) => {
+                        // Proven absent account in state trie -> storage slot is proven absent.
+                        if seen_walked_slots.insert((addr, slot)) {
+                            walked_slots.push((addr, slot));
+                        }
+                    }
+                    Some((true, Some(sr))) if sr == EMPTY_TRIE_HASH => {
+                        if seen_walked_slots.insert((addr, slot)) {
+                            walked_slots.push((addr, slot));
+                        }
+                    }
+                    Some((true, Some(sr))) => {
+                        let hs = H256::from(hash_key_fixed(&slot));
+                        grouped
+                            .entry(ha)
+                            .or_insert_with(|| (sr, Vec::new()))
+                            .1
+                            .push((hs, addr, slot));
+                    }
+                    _ => {
+                        any_incomplete = true;
+                    }
+                }
+            }
+
+            let mut contracts: Vec<ContractSlots> = Vec::with_capacity(grouped.len());
+            for (ha, (sr, mut items)) in grouped {
+                items.sort_unstable_by_key(|(hs, _, _)| *hs);
+                items.dedup_by_key(|(hs, _, _)| *hs);
+                let n = items.len();
+                let nibbles = items
+                    .iter()
+                    .map(|(hs, _, _)| Nibbles::from_bytes(hs.as_bytes()))
+                    .collect();
+                let raw = items.into_iter().map(|(_, a, s)| (a, s)).collect();
+                contracts.push(ContractSlots {
+                    hashed_addr: ha,
+                    storage_root: sr,
+                    nibbles,
+                    raw,
+                    terminal: vec![false; n],
+                    failed: vec![false; n],
+                });
+            }
+
+            struct StorageFrontier {
+                contract_idx: usize,
+                child: ChildFrontier,
+            }
+
+            let mut storage_frontier: Vec<StorageFrontier> = contracts
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| StorageFrontier {
+                    contract_idx: ci,
+                    child: ChildFrontier {
+                        path: Nibbles::default(),
+                        expected_hash: c.storage_root,
+                        start: 0,
+                        end: c.nibbles.len(),
+                    },
+                })
+                .collect();
+
+            for _level in 0..MAX_HANDOFF_BFS_LEVELS {
+                if storage_frontier.is_empty() || stop_check() || budget_exhausted {
+                    if !storage_frontier.is_empty() {
+                        any_incomplete = true;
+                    }
+                    break;
+                }
+                let mut next_frontier: Vec<StorageFrontier> = Vec::new();
+                let mut to_fetch_items: Vec<StorageFrontier> = Vec::new();
+                let mut to_fetch_reqs: Vec<(Vec<u8>, H256, bool)> = Vec::new();
+
+                for sf in storage_frontier.drain(..) {
+                    let c = &mut contracts[sf.contract_idx];
+                    if stop_check() {
+                        sealed |= handoff.is_sealed();
+                        any_incomplete = true;
+                        for f in &mut c.failed[sf.child.start..sf.child.end] {
+                            *f = true;
+                        }
+                        continue;
+                    }
+                    let owner = Some(c.hashed_addr);
+                    let mut hit_existing = false;
+                    let mut local_children = Vec::new();
+                    let _ = handoff.with_present_node(
+                        owner,
+                        sf.child.path.as_ref(),
+                        sf.child.expected_hash,
+                        |existing| {
+                            hit_existing = true;
+                            expand_authenticated_node(
+                                existing,
+                                &sf.child.path,
+                                &c.nibbles,
+                                sf.child.start,
+                                sf.child.end,
+                                0,
+                                &mut c.terminal,
+                                &mut c.failed,
+                                &mut local_children,
+                                &mut |_, _| true,
+                            );
+                        },
+                    );
+                    if hit_existing {
+                        for child in local_children {
+                            next_frontier.push(StorageFrontier {
+                                contract_idx: sf.contract_idx,
+                                child,
+                            });
+                        }
+                    } else {
+                        if !handoff.has_budget() {
+                            budget_exhausted = true;
+                            any_incomplete = true;
+                            for f in &mut c.failed[sf.child.start..sf.child.end] {
+                                *f = true;
+                            }
+                            continue;
+                        }
+                        let is_root = sf.child.path.is_empty();
+                        let phys_key =
+                            apply_prefix(Some(c.hashed_addr), sf.child.path.clone()).into_vec();
+                        to_fetch_reqs.push((phys_key, sf.child.expected_hash, is_root));
+                        to_fetch_items.push(sf);
+                    }
+                }
+
+                if !to_fetch_reqs.is_empty() {
+                    let (fetched, batch_ok) =
+                        fetch_authenticated_batch(STORAGE_TRIE_NODES, &to_fetch_reqs);
+                    if !batch_ok {
+                        any_incomplete = true;
+                    }
+                    for (sf, res) in to_fetch_items.into_iter().zip(fetched) {
+                        let c = &mut contracts[sf.contract_idx];
+                        if stop_check() || budget_exhausted {
+                            sealed |= handoff.is_sealed();
+                            any_incomplete = true;
+                            for f in &mut c.failed[sf.child.start..sf.child.end] {
+                                *f = true;
+                            }
+                            continue;
+                        }
+                        match res {
+                            FetchNodeResult::Node(AuthenticatedNode::Valid(auth_node)) => {
+                                let mut local_children = Vec::new();
+                                expand_authenticated_node(
+                                    auth_node.node(),
+                                    &sf.child.path,
+                                    &c.nibbles,
+                                    sf.child.start,
+                                    sf.child.end,
+                                    0,
+                                    &mut c.terminal,
+                                    &mut c.failed,
+                                    &mut local_children,
+                                    &mut |_, _| true,
+                                );
+                                match handoff.insert_node(
+                                    Some(c.hashed_addr),
+                                    sf.child.path.as_ref(),
+                                    auth_node,
+                                ) {
+                                    HandoffInsertOutcome::Inserted => {
+                                        admitted_nodes += 1;
+                                        for child in local_children {
+                                            next_frontier.push(StorageFrontier {
+                                                contract_idx: sf.contract_idx,
+                                                child,
+                                            });
+                                        }
+                                    }
+                                    HandoffInsertOutcome::AlreadyPresent => {
+                                        for child in local_children {
+                                            next_frontier.push(StorageFrontier {
+                                                contract_idx: sf.contract_idx,
+                                                child,
+                                            });
+                                        }
+                                    }
+                                    HandoffInsertOutcome::BudgetFull => {
+                                        budget_exhausted = true;
+                                        any_incomplete = true;
+                                        for f in &mut c.failed[sf.child.start..sf.child.end] {
+                                            *f = true;
+                                        }
+                                    }
+                                    HandoffInsertOutcome::Sealed => {
+                                        sealed = true;
+                                        any_incomplete = true;
+                                        for f in &mut c.failed[sf.child.start..sf.child.end] {
+                                            *f = true;
+                                        }
+                                    }
+                                    HandoffInsertOutcome::InvalidPath => {
+                                        any_incomplete = true;
+                                        for f in &mut c.failed[sf.child.start..sf.child.end] {
+                                            *f = true;
+                                        }
+                                    }
+                                }
+                            }
+                            FetchNodeResult::Node(AuthenticatedNode::Absent)
+                            | FetchNodeResult::Node(AuthenticatedNode::Invalid)
+                            | FetchNodeResult::Aborted
+                            | FetchNodeResult::IoError => {
+                                any_incomplete = true;
+                                for f in &mut c.failed[sf.child.start..sf.child.end] {
+                                    *f = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                storage_frontier = next_frontier;
+            }
+            if !storage_frontier.is_empty() {
+                any_incomplete = true;
+                for sf in &storage_frontier {
+                    let c = &mut contracts[sf.contract_idx];
+                    for f in &mut c.failed[sf.child.start..sf.child.end] {
+                        *f = true;
+                    }
+                }
+            }
+            for c in contracts {
+                for idx in 0..c.raw.len() {
+                    if c.terminal[idx] && !c.failed[idx] && seen_walked_slots.insert(c.raw[idx]) {
+                        walked_slots.push(c.raw[idx]);
+                    }
+                }
+            }
+        } else if !storage_slots.is_empty() {
+            sealed |= handoff.is_sealed();
+            any_incomplete = true;
+        }
+
+        let unique_req_accts: FxHashSet<Address> = accounts.iter().copied().collect();
+        let unique_req_slots: FxHashSet<(Address, H256)> = storage_slots.iter().copied().collect();
+        let all_requested_clean = walked_accounts.len() == unique_req_accts.len()
+            && walked_slots.len() == unique_req_slots.len();
+        let completed =
+            !any_incomplete && !budget_exhausted && !sealed && !stop_check() && all_requested_clean;
+        TrieHandoffOutcome {
+            admitted_nodes,
+            walked_accounts,
+            walked_slots,
+            budget_exhausted,
+            sealed: sealed || handoff.is_sealed(),
+            completed,
+        }
+    }
+
     /// Constructs a merkle proof for the given account address against a given state.
     /// If storage_keys are provided, also constructs the storage proofs for those keys.
     ///
@@ -11754,6 +12578,93 @@ impl TrieReadContext {
             self.pinned_root.clone(),
             last_written,
         )
+    }
+
+    /// Returns `true` iff a deep-reorg overlay currently serves this pinned state root.
+    #[inline]
+    pub fn overlay_serves(&self) -> bool {
+        self.pinned_root.overlay_serves()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_root_for_test(&self) -> PinnedTrieRoot {
+        self.pinned_root.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_view_for_test(&self) -> Arc<dyn StorageReadView> {
+        self.read_view.clone()
+    }
+
+    /// Opens a state trie backed by the shared read resources, probing `handoff` before
+    /// `TrieWrapper` whenever `handoff` matches `self.state_root` and no deep-reorg overlay
+    /// is active. Falls back directly to [`Self::open_state_trie`] otherwise.
+    pub fn open_state_trie_with_handoff(
+        &self,
+        handoff: &Arc<crate::trie_handoff::PrewarmedTrieHandoff>,
+    ) -> Result<Trie, StoreError> {
+        if handoff.parent_state_root() != self.state_root
+            || self.overlay_serves()
+            || !handoff.has_state_nodes()
+        {
+            return self.open_state_trie();
+        }
+        let inner = TrieWrapper::new_pinned(
+            self.pinned_root.clone(),
+            Box::new(BackendTrieDB::new_for_accounts_with_view(
+                self.store.backend.clone(),
+                self.read_view.clone(),
+                self.last_written.clone(),
+            )?),
+            None,
+        );
+        let db = crate::trie_handoff::HandoffTrieDB::new(inner, Arc::clone(handoff), None, true);
+        Ok(Trie::open(Box::new(db), self.state_root))
+    }
+
+    /// Opens a storage trie for `account_hash` backed by the shared read resources, probing
+    /// `handoff` before `TrieWrapper` whenever `handoff` matches `self.state_root`,
+    /// `storage_root != EMPTY_TRIE_HASH`, and no deep-reorg overlay is active.
+    ///
+    /// Pass `destructive = true` for exclusively owned tries (sharded storage tries) so hits
+    /// move owned [`Node`]s with `Arc::strong_count == 1`; pass `destructive = false` for local
+    /// storage tries (both pre-finalization overlap, which may promote to sharded workers, and
+    /// local finalization, which shares shard buckets concurrently with sibling workers).
+    pub fn open_storage_trie_with_handoff(
+        &self,
+        account_hash: H256,
+        storage_root: H256,
+        handoff: &Arc<crate::trie_handoff::PrewarmedTrieHandoff>,
+        destructive: bool,
+    ) -> Result<Trie, StoreError> {
+        if storage_root == EMPTY_TRIE_HASH
+            || handoff.parent_state_root() != self.state_root
+            || self.overlay_serves()
+            || !handoff.may_have_storage_owner(account_hash)
+        {
+            return self.open_storage_trie(account_hash, storage_root);
+        }
+        let last_written = if !self.storage_flat_trusted {
+            Vec::new()
+        } else {
+            self.last_written.clone()
+        };
+        let inner = TrieWrapper::new_pinned(
+            self.pinned_root.clone(),
+            Box::new(BackendTrieDB::new_for_storages_with_view(
+                self.store.backend.clone(),
+                self.read_view.clone(),
+                last_written,
+            )?),
+            Some(account_hash),
+        );
+        let db = crate::trie_handoff::HandoffTrieDB::new(
+            inner,
+            Arc::clone(handoff),
+            Some(account_hash),
+            destructive,
+        );
+        Ok(Trie::open(Box::new(db), storage_root))
     }
 }
 

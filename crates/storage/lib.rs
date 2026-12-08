@@ -80,6 +80,7 @@ pub mod reorg_marker;
 pub mod rlp;
 pub mod store;
 pub mod trie;
+pub mod trie_handoff;
 pub mod utils;
 
 pub use api::{CfStats, RocksDbStats, SpeculativeBatchResult, SstFilterProbe};
@@ -99,6 +100,7 @@ pub use store::{
     rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
     thread_trie_root_wait_us,
 };
+pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
 
 /// Registers the calling persistent thread to run RocksDB batched reads inline (zero-copy pinned
 /// slices without `POOL` channel handoff) when `rocksdb-io-uring` is enabled.
