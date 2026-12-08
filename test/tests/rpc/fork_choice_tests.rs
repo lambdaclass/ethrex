@@ -86,7 +86,8 @@ async fn context_with_built_payload_at(timestamp: u64, payload_id: u64) -> TestC
         .blockchain
         .clone()
         .initiate_payload_build(payload, payload_id)
-        .await;
+        .await
+        .expect("initiate_payload_build");
 
     context
 }
@@ -321,16 +322,18 @@ fn payload_attributes_v4_rejects_null_target_gas_limit() {
     assert!(serde_json::from_value::<PayloadAttributesV4>(json).is_err());
 }
 
-// Builds an in-memory store from l1.json with Amsterdam (= upstream
-// "Glamsterdam") activated at t=0 so the V4 validator paths added by
-// execution-apis#796 are reachable.
+// Builds an in-memory store from execution-api.json (which includes the
+// Amsterdam system contracts such as EIP-7843 slot-number contract) with
+// Amsterdam (= upstream "Glamsterdam") activated at t=0 so the V4 validator
+// and baseline-finalization paths added by execution-apis#796 are reachable.
 async fn amsterdam_test_store() -> Store {
-    let file = File::open(workspace_root().join("fixtures/genesis/l1.json"))
+    let file = File::open(workspace_root().join("fixtures/genesis/execution-api.json"))
         .expect("Failed to open genesis file");
     let reader = BufReader::new(file);
     let mut genesis: Genesis =
         serde_json::from_reader(reader).expect("Failed to deserialize genesis file");
     genesis.config.amsterdam_time = Some(0);
+    genesis.slot_number = Some(0);
     let mut store = Store::new("amsterdam-store.db", EngineType::InMemory)
         .expect("Failed to build DB for testing");
     store
@@ -388,6 +391,112 @@ async fn fcu_v4_accepts_target_gas_limit_present() {
         "payloadId must be set when V4 attributes are valid; got {:?}",
         response["payloadId"]
     );
+}
+
+// Regression test: representable V4 `u64::MAX` timestamp must not panic during
+// slot-deadline derivation and must return a normal JSON-RPC response with a valid payloadId.
+#[tokio::test]
+async fn fcu_v4_accepts_max_u64_timestamp_without_panicking() {
+    let store = amsterdam_test_store().await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let request = fcu_v4_request(genesis.hash(), u64::MAX, Some("0x2faf080"));
+
+    let context = default_context_with_storage(store).await;
+    let response = ForkChoiceUpdatedV4::call(&request, context.clone())
+        .await
+        .expect("FCU V4 with u64::MAX timestamp must return a normal JSON-RPC response");
+
+    assert_eq!(response["payloadStatus"]["status"], "VALID");
+    assert!(
+        !response["payloadId"].is_null(),
+        "payloadId must be set for valid u64::MAX V4 attributes; got {:?}",
+        response["payloadId"]
+    );
+}
+
+// Regression test: when baseline payload registration fails (e.g. Amsterdam system
+// contract missing from genesis state so `build_empty_payload_cancellable` fails),
+// FCU must return an RPC error instead of emitting an unusable `payloadId` that
+// would fail `getPayload` with `-38001`.
+#[tokio::test]
+async fn fcu_v4_returns_rpc_error_when_baseline_build_fails() {
+    // `l1.json` lacks the EIP-7843 Amsterdam slot-number system contract, so enabling
+    // Amsterdam at t=0 deterministically causes empty baseline finalization to fail.
+    let file = File::open(workspace_root().join("fixtures/genesis/l1.json"))
+        .expect("Failed to open genesis file");
+    let reader = BufReader::new(file);
+    let mut genesis: Genesis =
+        serde_json::from_reader(reader).expect("Failed to deserialize genesis file");
+    genesis.config.amsterdam_time = Some(0);
+    let mut store =
+        Store::new("broken-amsterdam-store.db", EngineType::InMemory).expect("create store");
+    store
+        .add_initial_state(genesis)
+        .await
+        .expect("add genesis state");
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+
+    let request = fcu_v4_request(
+        genesis_header.hash(),
+        genesis_header.timestamp + 12,
+        Some("0x2faf080"),
+    );
+    let context = default_context_with_storage(store).await;
+    let err = ForkChoiceUpdatedV4::call(&request, context.clone())
+        .await
+        .expect_err("FCU V4 must return an RPC error instead of an unusable payloadId");
+    assert!(
+        matches!(err, RpcErr::Internal(_) | RpcErr::Vm(_)),
+        "expected internal/VM error, got {err:?}"
+    );
+}
+
+// Regression test: releasing `fcu_lock` before awaiting baseline finalization ensures
+// a concurrent or queued attribute-free FCU answers `VALID` promptly instead of timing
+// out behind earlier baseline builds with `SYNCING`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_attribute_free_fcu_returns_valid_promptly_alongside_attributed_fcu() {
+    let store = amsterdam_test_store().await;
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let context = default_context_with_storage(store).await;
+
+    let with_attrs = fcu_v4_request(genesis.hash(), genesis.timestamp + 12, Some("0x2faf080"));
+    let without_attrs: RpcRequest = serde_json::from_str(&format!(
+        r#"{{
+            "jsonrpc": "2.0",
+            "method": "engine_forkchoiceUpdatedV4",
+            "params": [
+                {{
+                    "headBlockHash": "{:#x}",
+                    "safeBlockHash": "{:#x}",
+                    "finalizedBlockHash": "{:#x}"
+                }},
+                null
+            ],
+            "id": 2
+        }}"#,
+        genesis.hash(),
+        genesis.hash(),
+        genesis.hash()
+    ))
+    .expect("valid attribute-free FCU");
+
+    let (res_attrs, res_no_attrs) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(
+                ForkChoiceUpdatedV4::call(&with_attrs, context.clone()),
+                ForkChoiceUpdatedV4::call(&without_attrs, context.clone()),
+            )
+        })
+        .await
+        .expect("both FCUs must finish well under the 7s wait timeout");
+
+    let res_attrs = res_attrs.expect("attributed FCU succeeds");
+    let res_no_attrs = res_no_attrs.expect("attribute-free FCU succeeds");
+    assert_eq!(res_attrs["payloadStatus"]["status"], "VALID");
+    assert!(!res_attrs["payloadId"].is_null());
+    assert_eq!(res_no_attrs["payloadStatus"]["status"], "VALID");
+    assert!(res_no_attrs["payloadId"].is_null());
 }
 
 // execution-apis#796: targetGasLimit is required on V4; an absent field is

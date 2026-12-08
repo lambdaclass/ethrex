@@ -766,6 +766,8 @@ async fn add_blocks_in_batch(
         )
         .await?;
 
+    blockchain.cancel_superseded_payload_builds().await;
+
     let execution_time: f64 = execution_start.elapsed().as_millis() as f64 / 1000.0;
     let blocks_per_second = blocks_len as f64 / execution_time;
 

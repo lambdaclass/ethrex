@@ -2753,6 +2753,11 @@ enum WorkerRequest {
         value: U256,
         storage_root: H256,
     },
+    MerklizeStorageBatch {
+        prefix: H256,
+        storage_root: H256,
+        slots: Vec<(H256, U256)>,
+    },
     DeleteStorage(H256),
     // Cross-shard storage results (routed by account bucket)
     StorageShard {
@@ -8936,7 +8941,7 @@ fn apply_storage_slots(
 /// Per-account buffered sharded storage state owned by a single nibble shard worker.
 ///
 /// Mid-block overlap (`ExecWarming`, `ExecPostWarm`, and `STREAM_STORAGE_FLUSH_BATCH` threshold)
-/// strictly prefetches `unprefetched_keys` (`len <= STREAM_STORAGE_FLUSH_BATCH`) into
+/// prefetches `unprefetched_keys` in chunks of at most `STREAM_STORAGE_FLUSH_BATCH` into
 /// `storage_tries[prefix]` via `Trie::prefetch_sorted` (zero trie mutation or branch collapse),
 /// while `final_slots` (`BTreeMap`) maintains last-write-wins ordered final slot values with
 /// strictly O(log N) worst-case per-slot updates (zero full-table reallocation/rehashing on hot
@@ -8947,7 +8952,20 @@ struct ShardedStorageBuffer {
     unprefetched_keys: Vec<H256>,
 }
 
-/// Prefetch all currently unprefetched keys in `buf` into `storage_tries[prefix]`.
+/// Prefetch a bounded chunk from the tail so a large backlog never has to be moved.
+fn prefetch_sharded_keys(
+    trie: &mut Trie,
+    keys: &mut Vec<H256>,
+    max_keys: usize,
+) -> Result<usize, StoreError> {
+    let count = keys.len().min(max_keys).min(STREAM_STORAGE_FLUSH_BATCH);
+    let remaining = keys.len() - count;
+    prefetch_storage_keys(trie, &keys[remaining..])?;
+    keys.truncate(remaining);
+    Ok(count)
+}
+
+/// Prefetch one chunk of unprefetched keys in `buf` into `storage_tries[prefix]`.
 fn prefetch_sharded_buffer(
     storage_tries: &mut std::collections::BTreeMap<H256, ShardStorageTrie>,
     trie_ctx: &TrieReadContext,
@@ -8957,9 +8975,13 @@ fn prefetch_sharded_buffer(
     if buf.unprefetched_keys.is_empty() {
         return Ok(());
     }
-    let keys = std::mem::take(&mut buf.unprefetched_keys);
     let entry = get_or_open_storage_trie(storage_tries, trie_ctx, prefix, buf.storage_root)?;
-    prefetch_storage_keys(&mut entry.trie, &keys)
+    prefetch_sharded_keys(
+        &mut entry.trie,
+        &mut buf.unprefetched_keys,
+        STREAM_STORAGE_FLUSH_BATCH,
+    )?;
+    Ok(())
 }
 
 /// Lazy O(1)-setup chunked finalizer for a single sharded storage buffer during drain so even a
@@ -8968,6 +8990,7 @@ fn prefetch_sharded_buffer(
 /// applying deduplicated final slot values in ascending hashed-key order.
 struct PendingShardedFinalize {
     prefix: H256,
+    unprefetched_keys: Vec<H256>,
     slots: std::collections::btree_map::IntoIter<H256, U256>,
 }
 
@@ -9420,32 +9443,24 @@ impl PendingShardedFinalize {
         prefix: H256,
         buf: ShardedStorageBuffer,
         failed_payload: &mut Option<Box<dyn Send>>,
-    ) -> Result<(Self, usize), StoreError> {
-        let entry =
-            match get_or_open_storage_trie(storage_tries, trie_ctx, prefix, buf.storage_root) {
-                Ok(e) => e,
-                Err(err) => {
-                    park_failed_payload(buf, failed_payload);
-                    return Err(err);
-                }
-            };
-        let prefetched = if buf.unprefetched_keys.len() >= STREAM_STORAGE_PREFETCH_THRESHOLD {
-            let count = buf.unprefetched_keys.len();
-            if let Err(err) = prefetch_storage_keys(&mut entry.trie, &buf.unprefetched_keys) {
-                park_failed_payload(buf, failed_payload);
-                return Err(err);
-            }
-            count
+    ) -> Result<Self, StoreError> {
+        if let Err(err) =
+            get_or_open_storage_trie(storage_tries, trie_ctx, prefix, buf.storage_root)
+        {
+            park_failed_payload(buf, failed_payload);
+            return Err(err);
+        }
+        let unprefetched_keys = if buf.unprefetched_keys.len() >= STREAM_STORAGE_PREFETCH_THRESHOLD
+        {
+            buf.unprefetched_keys
         } else {
-            0
+            Vec::new()
         };
-        Ok((
-            Self {
-                prefix,
-                slots: buf.final_slots.into_iter(),
-            },
-            prefetched,
-        ))
+        Ok(Self {
+            prefix,
+            unprefetched_keys,
+            slots: buf.final_slots.into_iter(),
+        })
     }
 
     fn apply_chunk(
@@ -9472,7 +9487,7 @@ impl PendingShardedFinalize {
 
     #[inline]
     fn is_done(&self) -> bool {
-        self.slots.len() == 0
+        self.unprefetched_keys.is_empty() && self.slots.len() == 0
     }
 }
 
@@ -9721,8 +9736,23 @@ struct SchedulerState {
     /// storage prefetch on idle peer shards.
     urgent_streak: u8,
     phase: SchedulerPhase,
+    /// Number of worker threads currently blocked inside `worker_cv.wait(...)`.
+    sleeping_workers: usize,
+    /// Number of `worker_cv` wakeups issued that have not yet been observed by a waking worker.
+    /// Inductive invariant: `pending_wakes <= sleeping_workers` and never exceeds the number of
+    /// sleepers already woken or guaranteed to wake from in-flight notifications.
+    pending_wakes: usize,
+    /// Number of coordinator threads currently blocked inside `completion_cv.wait(...)`.
+    completion_waiters: usize,
     error: Option<StoreError>,
     shutdown: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerWakePlan {
+    None,
+    One(usize),
+    All,
 }
 
 /// Fixed chunk capacity per segment inside [`SegmentedInbox`] so pushing onto a growing
@@ -9811,7 +9841,18 @@ struct MerkleScheduler {
     unrouted_shards: AtomicUsize,
     shutdown_flag: AtomicBool,
     state: std::sync::Mutex<SchedulerState>,
-    cvar: std::sync::Condvar,
+    /// Condition variable waited on exclusively by Merkle pool workers in `claim_next_shard`.
+    worker_cv: std::sync::Condvar,
+    /// Condition variable waited on exclusively by the coordinator in `wait_until_done`.
+    /// Kept separate from `worker_cv` so worker `notify_one()` calls can never wake the
+    /// coordinator instead of a worker.
+    completion_cv: std::sync::Condvar,
+    #[cfg(test)]
+    test_worker_notify_one_calls: AtomicUsize,
+    #[cfg(test)]
+    test_worker_notify_all_calls: AtomicUsize,
+    #[cfg(test)]
+    test_completion_notify_all_calls: AtomicUsize,
 }
 
 impl MerkleScheduler {
@@ -9849,10 +9890,20 @@ impl MerkleScheduler {
                 flush_rr_cursor: 0,
                 urgent_streak: 0,
                 phase: initial_phase,
+                sleeping_workers: 0,
+                pending_wakes: 0,
+                completion_waiters: 0,
                 error: None,
                 shutdown: false,
             }),
-            cvar: std::sync::Condvar::new(),
+            worker_cv: std::sync::Condvar::new(),
+            completion_cv: std::sync::Condvar::new(),
+            #[cfg(test)]
+            test_worker_notify_one_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_worker_notify_all_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_completion_notify_all_calls: AtomicUsize::new(0),
         }
     }
 
@@ -9887,55 +9938,141 @@ impl MerkleScheduler {
             .drain_into(dst, limit)
     }
 
+    /// Plans the minimal `worker_cv` notifications needed to saturate the current phase budget
+    /// across runnable shards, accounting for active workers, parked sleepers, and wakeups
+    /// already in flight (`st.pending_wakes`).
+    ///
+    /// Must be called while holding `self.state`. Execute the returned [`WorkerWakePlan`] via
+    /// [`Self::execute_worker_wake_plan`] AFTER releasing `self.state`.
+    #[inline]
+    fn plan_worker_wakes(&self, st: &mut SchedulerState) -> WorkerWakePlan {
+        debug_assert!(st.pending_wakes <= st.sleeping_workers);
+        if st.shutdown || st.completed_mask == 0xFFFF {
+            return WorkerWakePlan::None;
+        }
+        let unnotified_sleepers = st.sleeping_workers.saturating_sub(st.pending_wakes);
+        if unnotified_sleepers == 0 {
+            return WorkerWakePlan::None;
+        }
+        let active = st.running_mask.count_ones() as usize;
+        let budget = self.budgets.for_phase(st.phase);
+        let spare_budget = budget.saturating_sub(active);
+        if spare_budget == 0 {
+            return WorkerWakePlan::None;
+        }
+        let runnable = ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask)
+            .count_ones() as usize;
+        let desired_additional = spare_budget.min(runnable);
+        let to_wake = desired_additional
+            .saturating_sub(st.pending_wakes)
+            .min(unnotified_sleepers);
+        if to_wake == 0 {
+            return WorkerWakePlan::None;
+        }
+        st.pending_wakes += to_wake;
+        debug_assert!(st.pending_wakes <= st.sleeping_workers);
+        if to_wake > 1 && to_wake == unnotified_sleepers {
+            WorkerWakePlan::All
+        } else {
+            WorkerWakePlan::One(to_wake)
+        }
+    }
+
+    #[inline]
+    fn execute_worker_wake_plan(&self, plan: WorkerWakePlan) {
+        match plan {
+            WorkerWakePlan::None => {}
+            WorkerWakePlan::One(n) => {
+                #[cfg(test)]
+                self.test_worker_notify_one_calls
+                    .fetch_add(n, Ordering::Relaxed);
+                for _ in 0..n {
+                    self.worker_cv.notify_one();
+                }
+            }
+            WorkerWakePlan::All => {
+                #[cfg(test)]
+                self.test_worker_notify_all_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                self.worker_cv.notify_all();
+            }
+        }
+    }
+
+    #[inline]
+    fn notify_terminal(&self, wake_workers: bool, wake_completion: bool) {
+        if wake_workers {
+            #[cfg(test)]
+            self.test_worker_notify_all_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.worker_cv.notify_all();
+        }
+        if wake_completion {
+            #[cfg(test)]
+            self.test_completion_notify_all_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.completion_cv.notify_all();
+        }
+    }
+
     fn notify_urgent_mask(&self, mask: u16) {
         if mask == 0 {
             return;
         }
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let newly_runnable = mask & !st.running_mask & !st.completed_mask;
-        st.urgent_mask |= mask & !st.completed_mask;
-        if newly_runnable.count_ones() > 1 {
-            self.cvar.notify_all();
-        } else if newly_runnable != 0 {
-            self.cvar.notify_one();
-        }
-    }
-
-    fn notify_warming_done(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if st.phase == SchedulerPhase::ExecWarming {
-            st.phase = SchedulerPhase::ExecPostWarm;
-            st.flush_mask |= st.deferred_flush_mask;
-            st.deferred_flush_mask = 0;
-            self.cvar.notify_all();
-        }
-    }
-
-    fn enter_drain(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.phase = SchedulerPhase::Drain;
-        st.flush_mask |= st.deferred_flush_mask;
-        st.deferred_flush_mask = 0;
-        self.cvar.notify_all();
-    }
-
-    fn finish_shard_routing(&self) {
-        if self.unrouted_shards.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let wake_plan = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.urgent_mask |= !st.completed_mask;
-            self.cvar.notify_all();
+            st.urgent_mask |= mask & !st.completed_mask;
+            self.plan_worker_wakes(&mut st)
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn notify_warming_done(&self) {
+        let wake_plan = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.phase == SchedulerPhase::ExecWarming {
+                st.phase = SchedulerPhase::ExecPostWarm;
+                st.flush_mask |= st.deferred_flush_mask;
+                st.deferred_flush_mask = 0;
+                self.plan_worker_wakes(&mut st)
+            } else {
+                WorkerWakePlan::None
+            }
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn enter_drain(&self) {
+        let wake_plan = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.phase = SchedulerPhase::Drain;
+            st.flush_mask |= st.deferred_flush_mask;
+            st.deferred_flush_mask = 0;
+            self.plan_worker_wakes(&mut st)
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn finish_shard_routing(&self) {
+        if self.unrouted_shards.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let wake_plan = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.urgent_mask |= !st.completed_mask;
+                self.plan_worker_wakes(&mut st)
+            };
+            self.execute_worker_wake_plan(wake_plan);
         }
     }
 
@@ -9950,10 +10087,83 @@ impl MerkleScheduler {
         preferred: u8,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Option<(u8, SchedulerPhase)> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.claim_next_shard_locked(
+            st,
+            preferred,
+            #[cfg(test)]
+            test_counters,
+        )
+    }
+
+    /// Releases `shard` with `outcome` and immediately claims the next runnable shard under a
+    /// single `self.state` lock acquisition, eliminating the intermediate `active = budget - 1`
+    /// window that would otherwise ping-pong wake a sleeping worker on every worker step.
+    fn release_and_claim_next_shard(
+        &self,
+        shard: u8,
+        outcome: StepOutcome,
+        preferred: u8,
+        #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
+    ) -> Option<(u8, SchedulerPhase)> {
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Self::apply_release_locked(&mut st, shard, outcome) {
+            let wake_workers = !st.shutdown && st.sleeping_workers > 0;
+            let wake_completion = !st.shutdown && st.completion_waiters > 0;
+            drop(st);
+            self.notify_terminal(wake_workers, wake_completion);
+            return None;
+        }
+        self.claim_next_shard_locked(
+            st,
+            preferred,
+            #[cfg(test)]
+            test_counters,
+        )
+    }
+
+    /// Applies a shard release to `st`, returning `true` iff this release transitioned
+    /// `st.completed_mask` to `0xFFFF`.
+    #[inline]
+    fn apply_release_locked(st: &mut SchedulerState, shard: u8, outcome: StepOutcome) -> bool {
+        let bit = 1u16 << shard;
+        st.running_mask &= !bit;
+        if outcome.completed {
+            let was_all_completed = st.completed_mask == 0xFFFF;
+            st.completed_mask |= bit;
+            st.urgent_mask &= !bit;
+            st.flush_mask &= !bit;
+            st.deferred_flush_mask &= !bit;
+            return !was_all_completed && st.completed_mask == 0xFFFF;
+        }
+        if outcome.still_urgent {
+            st.urgent_mask |= bit;
+        }
+        if outcome.still_flush {
+            st.flush_mask |= bit;
+        }
+        if outcome.deferred_flush {
+            if st.phase == SchedulerPhase::ExecWarming {
+                st.deferred_flush_mask |= bit;
+            } else {
+                st.flush_mask |= bit;
+            }
+        }
+        false
+    }
+
+    fn claim_next_shard_locked(
+        &self,
+        mut st: std::sync::MutexGuard<'_, SchedulerState>,
+        preferred: u8,
+        #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
+    ) -> Option<(u8, SchedulerPhase)> {
         loop {
             if st.shutdown || st.completed_mask == 0xFFFF {
                 return None;
@@ -9993,13 +10203,14 @@ impl MerkleScheduler {
                 st.urgent_mask &= !bit;
                 st.flush_mask &= !bit;
                 st.deferred_flush_mask &= !bit;
+                let phase = st.phase;
                 #[cfg(test)]
                 if let Some(counters) = test_counters {
                     let now_active = st.running_mask.count_ones() as usize;
                     counters
                         .max_concurrent_workers
                         .fetch_max(now_active, Ordering::AcqRel);
-                    match st.phase {
+                    match phase {
                         SchedulerPhase::ExecWarming => {
                             counters
                                 .max_warming_concurrent_workers
@@ -10015,84 +10226,69 @@ impl MerkleScheduler {
                         SchedulerPhase::Drain => {}
                     }
                 }
-                return Some((shard, st.phase));
+                // Top up any remaining runnable work allowed by the current phase budget (for
+                // example after `release_and_claim_next_shard` re-queued a peer shard while
+                // `active < budget`).
+                let wake_plan = self.plan_worker_wakes(&mut st);
+                drop(st);
+                self.execute_worker_wake_plan(wake_plan);
+                return Some((shard, phase));
             }
 
             // Purely event-driven wait (zero timed polling): woken directly by
-            // `notify_urgent_mask`, `notify_warming_done`, `enter_drain`, `release_shard`,
-            // `finish_shard_routing`, `fail`, or `abort`.
+            // `notify_urgent_mask`, `notify_warming_done`, `enter_drain`,
+            // `release_and_claim_next_shard`, `finish_shard_routing`, `fail`, or `abort`.
+            st.sleeping_workers += 1;
             st = self
-                .cvar
+                .worker_cv
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    fn release_shard(&self, shard: u8, outcome: StepOutcome) {
-        let bit = 1u16 << shard;
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.running_mask &= !bit;
-        if outcome.completed {
-            st.completed_mask |= bit;
-            st.urgent_mask &= !bit;
-            st.flush_mask &= !bit;
-            st.deferred_flush_mask &= !bit;
-            if st.completed_mask == 0xFFFF {
-                self.cvar.notify_all();
-            } else if ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask)
-                != 0
-            {
-                self.cvar.notify_one();
-            }
-            return;
-        }
-        if outcome.still_urgent {
-            st.urgent_mask |= bit;
-        }
-        if outcome.still_flush {
-            st.flush_mask |= bit;
-        }
-        if outcome.deferred_flush {
-            if st.phase == SchedulerPhase::ExecWarming {
-                st.deferred_flush_mask |= bit;
-            } else {
-                st.flush_mask |= bit;
-            }
-        }
-        if ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask) != 0 {
-            self.cvar.notify_one();
+            st.sleeping_workers -= 1;
+            st.pending_wakes = st.pending_wakes.saturating_sub(1);
+            debug_assert!(st.pending_wakes <= st.sleeping_workers);
         }
     }
 
     fn fail(&self, shard: Option<u8>, err: StoreError) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(shard) = shard {
-            st.running_mask &= !(1u16 << shard);
-        }
-        if st.error.is_none() {
-            st.error = Some(err);
-        }
-        st.shutdown = true;
-        // Publish `shutdown_flag` AFTER storing `st.error` under `self.state` so any caller
-        // observing `is_shutdown() == true` is guaranteed to see `Some(err)` in `take_error()`.
-        self.shutdown_flag.store(true, Ordering::Release);
-        self.cvar.notify_all();
+        let (wake_workers, wake_completion) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_terminal = st.shutdown || st.completed_mask == 0xFFFF;
+            if let Some(shard) = shard {
+                st.running_mask &= !(1u16 << shard);
+            }
+            if st.error.is_none() {
+                st.error = Some(err);
+            }
+            st.shutdown = true;
+            // Publish `shutdown_flag` AFTER storing `st.error` under `self.state` so any caller
+            // observing `is_shutdown() == true` is guaranteed to see `Some(err)` in `take_error()`.
+            self.shutdown_flag.store(true, Ordering::Release);
+            (
+                !was_terminal && st.sleeping_workers > 0,
+                !was_terminal && st.completion_waiters > 0,
+            )
+        };
+        self.notify_terminal(wake_workers, wake_completion);
     }
 
     fn abort(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.shutdown = true;
-        self.shutdown_flag.store(true, Ordering::Release);
-        self.cvar.notify_all();
+        let (wake_workers, wake_completion) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_terminal = st.shutdown || st.completed_mask == 0xFFFF;
+            st.shutdown = true;
+            self.shutdown_flag.store(true, Ordering::Release);
+            (
+                !was_terminal && st.sleeping_workers > 0,
+                !was_terminal && st.completion_waiters > 0,
+            )
+        };
+        self.notify_terminal(wake_workers, wake_completion);
     }
 
     fn wait_until_done(&self) {
@@ -10101,10 +10297,12 @@ impl MerkleScheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !st.shutdown && st.completed_mask != 0xFFFF {
+            st.completion_waiters += 1;
             st = self
-                .cvar
+                .completion_cv
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.completion_waiters -= 1;
         }
     }
 
@@ -10329,9 +10527,7 @@ struct ShardState {
     /// `pending_slot_routing` continuation, preserving strict per-shard FIFO order.
     inbox_carryover: VecDeque<WorkerRequest>,
     pending_slot_routing: Option<PendingSlotRouting>,
-    drain_buffers: Option<
-        std::iter::Peekable<std::collections::btree_map::IntoIter<H256, ShardedStorageBuffer>>,
-    >,
+    drain_buffers: Option<std::collections::btree_map::IntoIter<H256, ShardedStorageBuffer>>,
     pending_sharded_finalize: Option<PendingShardedFinalize>,
     storage_to_collect:
         Option<std::iter::Peekable<std::collections::btree_map::IntoIter<H256, ShardStorageTrie>>>,
@@ -10482,14 +10678,17 @@ impl ShardState {
         self.dirty_local.remove(prefix);
     }
 
-    #[inline]
-    fn enqueue_ready_sharded(&mut self, prefix: H256) {
-        self.ready_sharded.insert(prefix);
-    }
-
-    #[inline]
-    fn enqueue_any_sharded(&mut self, prefix: H256) {
+    fn update_sharded_prefetch_pending(&mut self, prefix: H256, unprefetched_len: usize) {
+        if unprefetched_len == 0 {
+            self.remove_sharded_prefetch_pending(&prefix);
+            return;
+        }
         self.any_sharded.insert(prefix);
+        if unprefetched_len >= STREAM_STORAGE_PREFETCH_THRESHOLD {
+            self.ready_sharded.insert(prefix);
+        } else {
+            self.ready_sharded.remove(&prefix);
+        }
     }
 
     #[inline]
@@ -10498,56 +10697,65 @@ impl ShardState {
         self.any_sharded.remove(prefix);
     }
 
-    /// Push one sharded slot into this shard's buffer, triggering an inline threshold prefetch if
-    /// `unprefetched_keys.len() >= STREAM_STORAGE_FLUSH_BATCH`. Returns `Ok(true)` iff an inline
-    /// threshold prefetch executed.
     fn push_sharded_slot(
         &mut self,
         prefix: H256,
         storage_root: H256,
         key: H256,
         value: U256,
+        allow_inline_prefetch: bool,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<bool, StoreError> {
-        let new_unprefetched_len = if let Some(buf) = self.storage_buffer.get_mut(&prefix) {
+        self.push_sharded_slots_batch(
+            prefix,
+            storage_root,
+            &[(key, value)],
+            allow_inline_prefetch,
+            #[cfg(test)]
+            test_counters,
+        )
+    }
+
+    /// Buffer writes in arrival order, prefetching at most one chunk inline and queuing any
+    /// remainder for background prefetch. Returns whether an inline prefetch ran.
+    fn push_sharded_slots_batch(
+        &mut self,
+        prefix: H256,
+        storage_root: H256,
+        slots: &[(H256, U256)],
+        allow_inline_prefetch: bool,
+        #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
+    ) -> Result<bool, StoreError> {
+        if slots.is_empty() {
+            return Ok(false);
+        }
+        let buf = self
+            .storage_buffer
+            .entry(prefix)
+            .or_insert_with(|| ShardedStorageBuffer {
+                storage_root,
+                final_slots: std::collections::BTreeMap::new(),
+                unprefetched_keys: Vec::with_capacity(slots.len()),
+            });
+        for &(key, value) in slots {
             if buf.final_slots.insert(key, value).is_none() {
                 buf.unprefetched_keys.push(key);
             }
-            buf.unprefetched_keys.len()
-        } else {
-            let mut final_slots = std::collections::BTreeMap::new();
-            final_slots.insert(key, value);
-            self.storage_buffer.insert(
-                prefix,
-                ShardedStorageBuffer {
-                    storage_root,
-                    final_slots,
-                    unprefetched_keys: vec![key],
-                },
-            );
-            1
-        };
-        if new_unprefetched_len >= STREAM_STORAGE_FLUSH_BATCH {
-            let buf = self
-                .storage_buffer
-                .get_mut(&prefix)
-                .expect("buffer just inserted");
+        }
+        let did_prefetch =
+            allow_inline_prefetch && buf.unprefetched_keys.len() >= STREAM_STORAGE_FLUSH_BATCH;
+        if did_prefetch {
             prefetch_sharded_buffer(&mut self.storage_tries, &self.trie_ctx, prefix, buf)?;
-            self.remove_sharded_prefetch_pending(&prefix);
             #[cfg(test)]
             if let Some(counters) = test_counters {
                 counters
                     .sharded_threshold_flushes
                     .fetch_add(1, Ordering::Release);
             }
-            return Ok(true);
-        } else if new_unprefetched_len > 0 {
-            self.enqueue_any_sharded(prefix);
-            if new_unprefetched_len >= STREAM_STORAGE_PREFETCH_THRESHOLD {
-                self.enqueue_ready_sharded(prefix);
-            }
         }
-        Ok(false)
+        let remaining = buf.unprefetched_keys.len();
+        self.update_sharded_prefetch_pending(prefix, remaining);
+        Ok(did_prefetch)
     }
 
     fn hash_slot_slice(items: &[(H256, U256)]) -> Vec<(H256, U256)> {
@@ -10573,11 +10781,11 @@ impl ShardState {
 
     fn route_sharded_slots(
         &mut self,
-        prefix: H256,
-        storage_root: H256,
+        (prefix, storage_root): (H256, H256),
         hashed_slots: Vec<(H256, U256)>,
         scheduler: &MerkleScheduler,
         dirty_buckets: &mut u16,
+        allow_inline_prefetch: bool,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<(usize, bool), StoreError> {
         let already_sharded = self.expected_shards.contains_key(&prefix);
@@ -10618,60 +10826,63 @@ impl ShardState {
             None
         };
 
+        enum RoutedBucket {
+            Empty,
+            One((H256, U256)),
+            Many(Vec<(H256, U256)>),
+        }
+
         let mut routed_count = 0usize;
         let mut did_prefetch = false;
-        if let Some((local_root, prev_slots)) = promoted_slots {
-            routed_count += prev_slots.len();
-            for (hashed_key, value) in prev_slots {
+        // Replay promoted writes before routing the new ones, keeping each batch's storage root.
+        for (storage_root, slots) in promoted_slots
+            .into_iter()
+            .chain(std::iter::once((storage_root, hashed_slots)))
+        {
+            routed_count += slots.len();
+            let mut per_shard = [const { RoutedBucket::Empty }; 16];
+            for (hashed_key, value) in slots {
                 let bucket = hashed_key.as_fixed_bytes()[0] >> 4;
                 *self.expected_shards.entry(prefix).or_insert(0u16) |= 1 << bucket;
                 if bucket == self.index {
                     did_prefetch |= self.push_sharded_slot(
                         prefix,
-                        local_root,
+                        storage_root,
                         hashed_key,
                         value,
+                        allow_inline_prefetch && !did_prefetch,
                         #[cfg(test)]
                         test_counters,
                     )?;
                 } else {
-                    scheduler.push_request_unnotified(
-                        bucket,
-                        WorkerRequest::MerklizeStorage {
-                            prefix,
-                            key: hashed_key,
-                            value,
-                            storage_root: local_root,
-                        },
-                    );
-                    *dirty_buckets |= 1u16 << bucket;
+                    let slot = (hashed_key, value);
+                    let bucket = &mut per_shard[bucket as usize];
+                    match bucket {
+                        RoutedBucket::Empty => *bucket = RoutedBucket::One(slot),
+                        RoutedBucket::One(first) => {
+                            *bucket = RoutedBucket::Many(vec![*first, slot])
+                        }
+                        RoutedBucket::Many(slots) => slots.push(slot),
+                    }
                 }
             }
-        }
-        routed_count += hashed_slots.len();
-        for (hashed_key, value) in hashed_slots {
-            let bucket = hashed_key.as_fixed_bytes()[0] >> 4;
-            *self.expected_shards.entry(prefix).or_insert(0u16) |= 1 << bucket;
-            if bucket == self.index {
-                did_prefetch |= self.push_sharded_slot(
-                    prefix,
-                    storage_root,
-                    hashed_key,
-                    value,
-                    #[cfg(test)]
-                    test_counters,
-                )?;
-            } else {
-                scheduler.push_request_unnotified(
-                    bucket,
-                    WorkerRequest::MerklizeStorage {
+            for (shard_idx, bucket) in per_shard.into_iter().enumerate() {
+                let request = match bucket {
+                    RoutedBucket::Empty => continue,
+                    RoutedBucket::One((key, value)) => WorkerRequest::MerklizeStorage {
                         prefix,
-                        key: hashed_key,
+                        key,
                         value,
                         storage_root,
                     },
-                );
-                *dirty_buckets |= 1u16 << bucket;
+                    RoutedBucket::Many(slots) => WorkerRequest::MerklizeStorageBatch {
+                        prefix,
+                        storage_root,
+                        slots,
+                    },
+                };
+                *dirty_buckets |= 1u16 << shard_idx;
+                scheduler.push_request_unnotified(shard_idx as u8, request);
             }
         }
         Ok((routed_count, did_prefetch))
@@ -10691,11 +10902,11 @@ impl ShardState {
 
         let mut dirty_buckets = 0u16;
         let res = self.route_sharded_slots(
-            pending.prefix,
-            pending.storage_root,
+            (pending.prefix, pending.storage_root),
             hashed_chunk,
             scheduler,
             &mut dirty_buckets,
+            false,
             #[cfg(test)]
             test_counters,
         );
@@ -10742,9 +10953,21 @@ impl ShardState {
     }
 
     #[inline]
-    fn flush_readiness(&self, phase: SchedulerPhase) -> (bool, bool) {
+    fn flush_readiness(&self, phase: SchedulerPhase, all_routing_finished: bool) -> (bool, bool) {
         if self.own_routing_finished {
-            return (false, false);
+            if all_routing_finished || self.any_sharded.is_empty() {
+                return (false, false);
+            }
+            return match phase {
+                SchedulerPhase::ExecWarming => {
+                    if !self.ready_sharded.is_empty() {
+                        (true, false)
+                    } else {
+                        (false, true)
+                    }
+                }
+                SchedulerPhase::ExecPostWarm | SchedulerPhase::Drain => (true, false),
+            };
         }
         if !self.dirty_local.is_empty() {
             return (true, false);
@@ -11107,6 +11330,7 @@ impl ShardState {
         // messages, bounding both retained memory and per-claim work.
         if !self.pending_worker_drops.is_empty() {
             self.advance_pending_worker_drops(STREAM_ROUTING_SLOT_QUANTUM);
+            let drops_all_rf = scheduler.all_routing_finished();
             let still_urgent = !self.pending_worker_drops.is_empty()
                 || self.pending_slot_routing.is_some()
                 || !self.inbox_carryover.is_empty()
@@ -11116,8 +11340,8 @@ impl ShardState {
                 || self.has_pending_storage_work()
                 || self.pending_sharded_finalize.is_some()
                 || self.drain_buffers.is_some()
-                || (scheduler.all_routing_finished() && !self.sharded_collection_started);
-            let (still_flush, deferred_flush) = self.flush_readiness(phase);
+                || (drops_all_rf && !self.sharded_collection_started);
+            let (still_flush, deferred_flush) = self.flush_readiness(phase, drops_all_rf);
             return Ok(StepOutcome {
                 still_urgent,
                 still_flush,
@@ -11140,6 +11364,7 @@ impl ShardState {
             )?;
             let has_inbox =
                 !self.inbox_carryover.is_empty() || !scheduler.inbox_is_empty(self.index);
+            let local_finalize_arf = scheduler.all_routing_finished();
             let still_urgent = has_inbox
                 || !self.pending_worker_drops.is_empty()
                 || self.ready_to_collect_state()
@@ -11147,11 +11372,12 @@ impl ShardState {
                 || self.has_pending_storage_work()
                 || self.pending_sharded_finalize.is_some()
                 || self.drain_buffers.is_some()
-                || (scheduler.all_routing_finished() && !self.sharded_collection_started);
+                || (local_finalize_arf && !self.sharded_collection_started);
+            let (still_flush, deferred_flush) = self.flush_readiness(phase, local_finalize_arf);
             return Ok(StepOutcome {
                 still_urgent,
-                still_flush: false,
-                deferred_flush: false,
+                still_flush,
+                deferred_flush,
                 completed: false,
             });
         }
@@ -11180,7 +11406,7 @@ impl ShardState {
                 || self.pending_slot_routing.is_some()
                 || !self.inbox_carryover.is_empty()
                 || !scheduler.inbox_is_empty(self.index);
-            let (still_flush, deferred_flush) = self.flush_readiness(phase);
+            let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
             return Ok(StepOutcome {
                 still_urgent,
                 still_flush,
@@ -11229,6 +11455,7 @@ impl ShardState {
                         }
                     }
                     WorkerRequest::MerklizeStorage { .. } => 1,
+                    WorkerRequest::MerklizeStorageBatch { slots, .. } => slots.len(),
                     _ => 0,
                 };
                 if next_slots > 0 && slots_routed + next_slots > STREAM_ROUTING_SLOT_QUANTUM {
@@ -11239,6 +11466,7 @@ impl ShardState {
             let (routed, msg_prefetched) = self.handle_message(
                 msg,
                 scheduler,
+                phase,
                 #[cfg(test)]
                 test_counters,
             )?;
@@ -11259,7 +11487,7 @@ impl ShardState {
             }
         }
         if !self.pending_worker_drops.is_empty() {
-            let (still_flush, deferred_flush) = self.flush_readiness(phase);
+            let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
             return Ok(StepOutcome {
                 still_urgent: true,
                 still_flush,
@@ -11275,7 +11503,7 @@ impl ShardState {
         // `MerklizeStorage` / `DeleteStorage` (`!has_more_inbox`), stream `storage_buffer` once
         // via a retained `drain_buffers` iterator (zero quadratic hash-table prefix scans) and
         // apply deduplicated final sharded slot values bounded by BOTH `COLLECT_STORAGE_BATCH_SIZE`
-        // accounts AND `STREAM_ROUTING_SLOT_QUANTUM` (64) slots per claim.
+        // accounts AND `STREAM_DRAIN_SLOT_QUANTUM` slots per claim, including prefetch work.
         if all_routing_finished && !has_more_inbox && !self.sharded_collection_started {
             // Yield before entering buffer finalization if this claim already spent its budget
             // draining inbox messages or executing an inline threshold prefetch.
@@ -11300,16 +11528,11 @@ impl ShardState {
                 });
             }
             if self.drain_buffers.is_none() && !self.storage_buffer.is_empty() {
-                self.drain_buffers = Some(
-                    std::mem::take(&mut self.storage_buffer)
-                        .into_iter()
-                        .peekable(),
-                );
+                self.drain_buffers = Some(std::mem::take(&mut self.storage_buffer).into_iter());
             }
-            let mut slots_applied = 0usize;
+            let mut slots_processed = 0usize;
             let mut accounts_started = 0usize;
-            let mut did_drain_prefetch = false;
-            while slots_applied < STREAM_DRAIN_SLOT_QUANTUM && !did_drain_prefetch {
+            while slots_processed < STREAM_DRAIN_SLOT_QUANTUM {
                 if scheduler.is_shutdown() {
                     return Ok(StepOutcome::idle());
                 }
@@ -11317,61 +11540,40 @@ impl ShardState {
                     if accounts_started >= COLLECT_STORAGE_BATCH_SIZE {
                         break;
                     }
-                    // Peek-before-pop prefetch budget check: if this claim already mutated slots
-                    // and the next buffer needs a setup prefetch that would push total work past
-                    // `STREAM_DRAIN_SLOT_QUANTUM`, yield cleanly before popping it.
-                    if slots_applied > 0 {
-                        let next_prefetch = self
-                            .drain_buffers
-                            .as_mut()
-                            .and_then(|iter| iter.peek())
-                            .map_or(0, |(_, b)| {
-                                if b.unprefetched_keys.len() >= STREAM_STORAGE_PREFETCH_THRESHOLD {
-                                    b.unprefetched_keys.len()
-                                } else {
-                                    0
-                                }
-                            });
-                        if next_prefetch > 0
-                            && slots_applied + next_prefetch > STREAM_DRAIN_SLOT_QUANTUM
-                        {
-                            break;
-                        }
-                    }
                     let next_entry = self.drain_buffers.as_mut().and_then(|iter| iter.next());
                     let Some((prefix, buf)) = next_entry else {
                         self.drain_buffers = None;
                         break;
                     };
-                    let (fin, prefetched) = PendingShardedFinalize::from_buffer(
+                    self.pending_sharded_finalize = Some(PendingShardedFinalize::from_buffer(
                         &mut self.storage_tries,
                         &self.trie_ctx,
                         prefix,
                         buf,
                         &mut self.failed_payload,
-                    )?;
+                    )?);
                     accounts_started += 1;
-                    slots_applied += prefetched;
-                    did_drain_prefetch |= prefetched > 0;
-                    if !fin.is_done() {
-                        self.pending_sharded_finalize = Some(fin);
-                    }
-                    if did_drain_prefetch || slots_applied >= STREAM_DRAIN_SLOT_QUANTUM {
-                        break;
-                    }
                 }
-                if let Some(fin) = self.pending_sharded_finalize.as_mut() {
-                    let budget = STREAM_DRAIN_SLOT_QUANTUM - slots_applied;
-                    let trie = self
-                        .storage_tries
-                        .get_mut(&fin.prefix)
-                        .expect("opened in from_buffer");
-                    slots_applied += fin.apply_chunk(trie, budget)?;
-                    if fin.is_done() {
-                        self.pending_sharded_finalize = None;
-                    } else {
-                        break;
-                    }
+                let fin = self
+                    .pending_sharded_finalize
+                    .as_mut()
+                    .expect("finalizer initialized");
+                let budget = STREAM_DRAIN_SLOT_QUANTUM - slots_processed;
+                let trie = self
+                    .storage_tries
+                    .get_mut(&fin.prefix)
+                    .expect("opened in from_buffer");
+                let prefetched =
+                    prefetch_sharded_keys(&mut trie.trie, &mut fin.unprefetched_keys, budget)?;
+                if prefetched > 0 {
+                    // Yield after one prefetch chunk, even when there is budget left to apply.
+                    break;
+                }
+                slots_processed += fin.apply_chunk(trie, budget)?;
+                if fin.is_done() {
+                    self.pending_sharded_finalize = None;
+                } else {
+                    break;
                 }
             }
             let has_more_buffers = self
@@ -11398,7 +11600,7 @@ impl ShardState {
             // Yield before entering trie commit if this claim already spent its mutation budget
             // finalizing sharded storage buffers so commit never piles on top of a full mutation
             // quantum.
-            if (slots_applied > 0 || accounts_started > 0) && self.has_storage_to_collect() {
+            if (slots_processed > 0 || accounts_started > 0) && self.has_storage_to_collect() {
                 return Ok(StepOutcome {
                     still_urgent: true,
                     still_flush: false,
@@ -11436,7 +11638,7 @@ impl ShardState {
                     test_counters,
                 )?;
             }
-            let (still_flush, deferred_flush) = self.flush_readiness(phase);
+            let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
             return Ok(StepOutcome {
                 still_urgent: has_more_inbox,
                 still_flush,
@@ -11455,13 +11657,37 @@ impl ShardState {
             if self.has_pending_local_work() {
                 self.local_finalize_turn = true;
             }
+            let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
             return Ok(StepOutcome {
                 still_urgent: has_more_inbox
                     || self.ready_to_collect_state()
                     || self.has_pending_storage_work()
                     || self.has_pending_local_work(),
-                still_flush: false,
-                deferred_flush: false,
+                still_flush,
+                deferred_flush,
+                completed: false,
+            });
+        }
+
+        // Peer prefetch: when waiting for other shards to finish routing, prefetch arriving
+        // sharded storage buffers so they are ready when all_routing_finished flips true.
+        if !all_routing_finished
+            && !self.any_sharded.is_empty()
+            && !self.has_pending_storage_work()
+            && !self.has_pending_local_work()
+            && (phase != SchedulerPhase::ExecWarming || !self.ready_sharded.is_empty())
+        {
+            self.run_background_flush_step(
+                scheduler,
+                phase,
+                #[cfg(test)]
+                test_counters,
+            )?;
+            let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
+            return Ok(StepOutcome {
+                still_urgent: false,
+                still_flush,
+                deferred_flush,
                 completed: false,
             });
         }
@@ -11478,14 +11704,16 @@ impl ShardState {
 
         // Yield once before entering incremental state subtrie commit if this claim just executed
         // storage/local finalization work.
+        let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
         let still_urgent = !self.pending_worker_drops.is_empty()
             || self.ready_to_collect_state()
             || self.has_pending_storage_work()
-            || self.has_pending_local_work();
+            || self.has_pending_local_work()
+            || (all_routing_finished && !self.sharded_collection_started);
         Ok(StepOutcome {
             still_urgent,
-            still_flush: false,
-            deferred_flush: false,
+            still_flush,
+            deferred_flush,
             completed: false,
         })
     }
@@ -11528,6 +11756,10 @@ impl ShardState {
                 && !buf.unprefetched_keys.is_empty()
             {
                 prefetch_sharded_buffer(&mut self.storage_tries, &self.trie_ctx, prefix, buf)?;
+                let remaining = buf.unprefetched_keys.len();
+                if remaining > 0 {
+                    self.update_sharded_prefetch_pending(prefix, remaining);
+                }
                 sharded_flushed += 1;
                 #[cfg(test)]
                 if let Some(counters) = test_counters {
@@ -11573,6 +11805,7 @@ impl ShardState {
         &mut self,
         msg: WorkerRequest,
         scheduler: &MerkleScheduler,
+        phase: SchedulerPhase,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<(usize, bool), StoreError> {
         let mut slots_routed = 0usize;
@@ -11814,12 +12047,15 @@ impl ShardState {
                     } else {
                         // Already sharded OR crossing the threshold: route across 16 shards,
                         // charging BOTH promoted local slots and new slots against the budget.
+                        let inline_prefetch = self.pending_slot_routing.is_none()
+                            && self.inbox_carryover.is_empty()
+                            && phase != SchedulerPhase::Drain;
                         let (routed, prefetched) = self.route_sharded_slots(
-                            prefix,
-                            storage_root,
+                            (prefix, storage_root),
                             hashed_slots,
                             scheduler,
                             &mut dirty_buckets,
+                            inline_prefetch,
                             #[cfg(test)]
                             test_counters,
                         )?;
@@ -11842,6 +12078,22 @@ impl ShardState {
                     storage_root,
                     key,
                     value,
+                    true,
+                    #[cfg(test)]
+                    test_counters,
+                )?;
+            }
+            WorkerRequest::MerklizeStorageBatch {
+                prefix,
+                storage_root,
+                slots,
+            } => {
+                slots_routed += slots.len();
+                did_prefetch |= self.push_sharded_slots_batch(
+                    prefix,
+                    storage_root,
+                    &slots,
+                    true,
                     #[cfg(test)]
                     test_counters,
                 )?;
@@ -12062,11 +12314,12 @@ fn run_merkle_worker_loop(
 ) {
     let active_shard = std::cell::Cell::new(None::<u8>);
     let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        while let Some((shard_idx, phase)) = scheduler.claim_next_shard(
+        let mut next = scheduler.claim_next_shard(
             preferred_shard,
             #[cfg(test)]
             test_counters,
-        ) {
+        );
+        while let Some((shard_idx, phase)) = next {
             active_shard.set(Some(shard_idx));
             let step_result = {
                 let mut shard = scheduler.shards[shard_idx as usize]
@@ -12081,8 +12334,14 @@ fn run_merkle_worker_loop(
             };
             match step_result {
                 Ok(outcome) => {
-                    scheduler.release_shard(shard_idx, outcome);
                     active_shard.set(None);
+                    next = scheduler.release_and_claim_next_shard(
+                        shard_idx,
+                        outcome,
+                        preferred_shard,
+                        #[cfg(test)]
+                        test_counters,
+                    );
                 }
                 Err(err) => {
                     scheduler.fail(Some(shard_idx), err);
@@ -15544,6 +15803,7 @@ mod tests {
                 *EMPTY_TRIE_HASH,
                 H256::from_low_u64_be(1),
                 U256::from(1u64),
+                true,
                 None,
             )
             .expect("push sentinel slot");
@@ -15559,6 +15819,7 @@ mod tests {
                         *EMPTY_TRIE_HASH,
                         H256::from_low_u64_be(acct_idx * 1000 + slot_idx as u64),
                         U256::from(slot_idx as u64 + 1),
+                        true,
                         None,
                     )
                     .expect("push sharded slot");
@@ -15666,7 +15927,7 @@ mod tests {
         assert_eq!(counters.warming_local_flushes.load(Ordering::Acquire), 1);
         assert_eq!(shard.dirty_local.len(), 0);
         assert_eq!(
-            shard.flush_readiness(SchedulerPhase::ExecWarming),
+            shard.flush_readiness(SchedulerPhase::ExecWarming, false),
             (false, true),
             "only the sub-threshold sentinel should remain deferred during ExecWarming"
         );
@@ -15677,7 +15938,7 @@ mod tests {
         assert_eq!(counters.sharded_idle_flushes.load(Ordering::Acquire), 1);
         assert_eq!(shard.any_sharded.len(), 0);
         assert_eq!(
-            shard.flush_readiness(SchedulerPhase::ExecPostWarm),
+            shard.flush_readiness(SchedulerPhase::ExecPostWarm, false),
             (false, false)
         );
     }
@@ -16268,7 +16529,7 @@ mod tests {
             };
             for msg in order {
                 shard
-                    .handle_message(msg, &sched, None)
+                    .handle_message(msg, &sched, SchedulerPhase::ExecPostWarm, None)
                     .expect("handle StorageShard");
             }
             let root = std::mem::take(&mut shard.storage_roots)
@@ -16479,6 +16740,7 @@ mod tests {
                         *EMPTY_TRIE_HASH,
                         H256::from_low_u64_be(i * 1000 + k as u64),
                         U256::from(1u64),
+                        true,
                         None,
                     )
                     .expect("seed 63 keys");
@@ -16598,8 +16860,8 @@ mod tests {
             "receiver drain after all_routing_finished must remain bounded by STREAM_INBOX_MSG_QUANTUM"
         );
 
-        // Case F: Single hot account buffer finalization during drain is bounded to
-        // `STREAM_DRAIN_SLOT_QUANTUM` (256) slots per claim, AND adversarial nonzero->zero flips
+        // Case F: Single hot account buffer finalization during drain is bounded to one prefetch
+        // chunk or `STREAM_DRAIN_SLOT_QUANTUM` (256) slot applications per claim. Nonzero->zero flips
         // leave a strictly dense ordered `final_slots` BTreeMap with zero sparse hash-table gaps!
         let trie_ctx_f = store
             .open_trie_read_context(*EMPTY_TRIE_HASH)
@@ -16620,14 +16882,28 @@ mod tests {
         for k in 369u64..=768 {
             hot_slots.insert(H256::from_low_u64_be(k), U256::zero());
         }
+        let unprefetched_keys: Vec<_> = hot_slots.keys().copied().collect();
+        let slot_count = hot_slots.len();
         shard_f.storage_buffer.insert(
             hot_prefix,
             ShardedStorageBuffer {
                 storage_root: *EMPTY_TRIE_HASH,
                 final_slots: hot_slots,
-                unprefetched_keys: Vec::new(),
+                unprefetched_keys,
             },
         );
+        for remaining in (0..slot_count).step_by(STREAM_STORAGE_FLUSH_BATCH).rev() {
+            let outcome = shard_f
+                .step(&scheduler_f, SchedulerPhase::Drain, None)
+                .expect("bounded drain prefetch");
+            assert!(outcome.still_urgent);
+            let pending = shard_f
+                .pending_sharded_finalize
+                .as_ref()
+                .expect("prefetch claim must leave writes pending");
+            assert_eq!(pending.unprefetched_keys.len(), remaining);
+            assert_eq!(pending.slots.len(), slot_count);
+        }
         let outcome_f = shard_f
             .step(&scheduler_f, SchedulerPhase::Drain, None)
             .expect("hot account drain step 1");
@@ -18162,6 +18438,516 @@ mod tests {
                 "collapse_root_node re-emitted duplicate path {nib:?}"
             );
         }
+    }
+
+    #[test]
+    fn batch_message_produces_same_buffer_as_single_messages() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie_ctx");
+
+        let prefix = H256::from_low_u64_be(0xAA);
+        let storage_root = *EMPTY_TRIE_HASH;
+        let slots: Vec<(H256, U256)> = (0u64..10)
+            .map(|i| (H256::from_low_u64_be(i + 1), U256::from(i + 100)))
+            .collect();
+
+        let mut shard_single = ShardState::new(0, trie_ctx.clone(), false);
+        for &(key, value) in &slots {
+            shard_single
+                .push_sharded_slot(prefix, storage_root, key, value, true, None)
+                .expect("push single");
+        }
+
+        let mut shard_batch = ShardState::new(0, trie_ctx, false);
+        let counters = SubtrieTestCounters::default();
+        let (routed, did_prefetch) = shard_batch
+            .handle_message(
+                WorkerRequest::MerklizeStorageBatch {
+                    prefix,
+                    storage_root,
+                    slots,
+                },
+                &MerkleScheduler::new(
+                    store.open_trie_read_context(*EMPTY_TRIE_HASH).expect("ctx"),
+                    MerkleWorkerBudgets::for_host(6, 6),
+                    false,
+                    false,
+                ),
+                SchedulerPhase::ExecPostWarm,
+                Some(&counters),
+            )
+            .expect("handle batch");
+
+        assert_eq!(routed, 10);
+        assert!(!did_prefetch);
+
+        let buf_s = shard_single
+            .storage_buffer
+            .get(&prefix)
+            .expect("single buf");
+        let buf_b = shard_batch.storage_buffer.get(&prefix).expect("batch buf");
+        assert_eq!(buf_s.final_slots.len(), buf_b.final_slots.len());
+        for (k, v) in &buf_s.final_slots {
+            assert_eq!(buf_b.final_slots.get(k), Some(v));
+        }
+        assert_eq!(buf_s.unprefetched_keys.len(), buf_b.unprefetched_keys.len());
+    }
+
+    #[test]
+    fn empty_sharded_storage_batch_is_a_no_op() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie context");
+        let scheduler = MerkleScheduler::new(
+            trie_ctx.clone(),
+            MerkleWorkerBudgets::for_host(1, 1),
+            false,
+            true,
+        );
+        let mut shard = ShardState::new(0, trie_ctx, false);
+
+        let work = shard
+            .handle_message(
+                WorkerRequest::MerklizeStorageBatch {
+                    prefix: H256::from_low_u64_be(1),
+                    storage_root: *EMPTY_TRIE_HASH,
+                    slots: Vec::new(),
+                },
+                &scheduler,
+                SchedulerPhase::ExecPostWarm,
+                None,
+            )
+            .expect("handle empty batch");
+
+        assert_eq!(work, (0, false));
+        assert!(shard.storage_buffer.is_empty());
+        assert!(shard.storage_tries.is_empty());
+        assert!(shard.any_sharded.is_empty());
+        assert!(shard.ready_sharded.is_empty());
+    }
+
+    #[test]
+    fn sharded_batch_leaves_inline_prefetch_remainder_queued() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie context");
+        let scheduler = MerkleScheduler::new(
+            trie_ctx.clone(),
+            MerkleWorkerBudgets::for_host(1, 1),
+            false,
+            true,
+        );
+        let mut shard = ShardState::new(0, trie_ctx, false);
+        let prefix = H256::from_low_u64_be(1);
+        let slots: Vec<_> = (0..(2 * STREAM_STORAGE_FLUSH_BATCH + 1) as u64)
+            .map(|key| (H256::from_low_u64_be(key), U256::one()))
+            .collect();
+        let slot_count = slots.len();
+
+        let work = shard
+            .handle_message(
+                WorkerRequest::MerklizeStorageBatch {
+                    prefix,
+                    storage_root: *EMPTY_TRIE_HASH,
+                    slots,
+                },
+                &scheduler,
+                SchedulerPhase::ExecWarming,
+                None,
+            )
+            .expect("handle oversized batch");
+        assert_eq!(work, (slot_count, true));
+        assert_eq!(
+            shard.storage_buffer[&prefix].unprefetched_keys.len(),
+            STREAM_STORAGE_FLUSH_BATCH + 1,
+        );
+        assert_eq!(shard.any_sharded.len(), 1);
+        assert_eq!(shard.ready_sharded.len(), 1);
+
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::ExecWarming, None)
+            .expect("prefetch one warming chunk");
+        assert_eq!(shard.storage_buffer[&prefix].unprefetched_keys.len(), 1);
+        assert_eq!(shard.any_sharded.len(), 1);
+        assert!(shard.ready_sharded.is_empty());
+
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, None)
+            .expect("prefetch post-warm remainder");
+        assert!(shard.storage_buffer[&prefix].unprefetched_keys.is_empty());
+        assert!(shard.any_sharded.is_empty());
+    }
+
+    #[test]
+    fn batch_message_with_duplicates_keeps_last_write() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie_ctx");
+        let scheduler = MerkleScheduler::new(
+            trie_ctx.clone(),
+            MerkleWorkerBudgets::for_host(6, 6),
+            false,
+            false,
+        );
+
+        let prefix = H256::from_low_u64_be(0xBB);
+        let key = H256::from_low_u64_be(42);
+        let slots = vec![
+            (key, U256::from(1u64)),
+            (key, U256::from(2u64)),
+            (key, U256::from(3u64)),
+        ];
+
+        let mut shard = ShardState::new(0, trie_ctx, false);
+        let counters = SubtrieTestCounters::default();
+        shard
+            .handle_message(
+                WorkerRequest::MerklizeStorageBatch {
+                    prefix,
+                    storage_root: *EMPTY_TRIE_HASH,
+                    slots,
+                },
+                &scheduler,
+                SchedulerPhase::ExecPostWarm,
+                Some(&counters),
+            )
+            .expect("handle batch dup");
+
+        let buf = shard.storage_buffer.get(&prefix).expect("buf");
+        assert_eq!(buf.final_slots.len(), 1);
+        assert_eq!(*buf.final_slots.get(&key).expect("key"), U256::from(3u64));
+        assert_eq!(buf.unprefetched_keys.len(), 1);
+    }
+
+    #[test]
+    fn deferred_inline_prefetch_enqueues_instead_of_blocking() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie_ctx");
+        let mut shard = ShardState::new(0, trie_ctx, false);
+
+        let prefix = H256::from_low_u64_be(0xCC);
+        for i in 0..STREAM_STORAGE_FLUSH_BATCH {
+            let prefetched = shard
+                .push_sharded_slot(
+                    prefix,
+                    *EMPTY_TRIE_HASH,
+                    H256::from_low_u64_be(i as u64),
+                    U256::from(i as u64 + 1),
+                    false,
+                    None,
+                )
+                .expect("push deferred");
+            assert!(!prefetched, "deferred prefetch must never return true");
+        }
+
+        assert!(
+            !shard.any_sharded.is_empty(),
+            "deferred buffer must be in any_sharded"
+        );
+        assert!(
+            !shard.ready_sharded.is_empty(),
+            "deferred buffer must be in ready_sharded"
+        );
+        let buf = shard.storage_buffer.get(&prefix).expect("buf exists");
+        assert_eq!(
+            buf.unprefetched_keys.len(),
+            STREAM_STORAGE_FLUSH_BATCH,
+            "all keys should remain unprefetched when deferred"
+        );
+    }
+
+    #[test]
+    fn inline_prefetch_allowed_clears_unprefetched_keys() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie_ctx");
+        let mut shard = ShardState::new(0, trie_ctx, false);
+
+        let prefix = H256::from_low_u64_be(0xDD);
+        let mut did_inline = false;
+        for i in 0..STREAM_STORAGE_FLUSH_BATCH {
+            let prefetched = shard
+                .push_sharded_slot(
+                    prefix,
+                    *EMPTY_TRIE_HASH,
+                    H256::from_low_u64_be(i as u64),
+                    U256::from(i as u64 + 1),
+                    true,
+                    None,
+                )
+                .expect("push allowed");
+            did_inline |= prefetched;
+        }
+
+        assert!(did_inline, "inline prefetch should fire when allowed");
+        let buf = shard.storage_buffer.get(&prefix).expect("buf exists");
+        assert_eq!(
+            buf.unprefetched_keys.len(),
+            0,
+            "unprefetched_keys should be drained after inline prefetch"
+        );
+    }
+
+    #[test]
+    fn flush_readiness_peer_prefetch_when_routing_not_finished() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie_ctx");
+        let mut shard = ShardState::new(0, trie_ctx, false);
+
+        shard.own_routing_finished = true;
+
+        let prefix = H256::from_low_u64_be(0xEE);
+        shard
+            .push_sharded_slot(
+                prefix,
+                *EMPTY_TRIE_HASH,
+                H256::from_low_u64_be(1),
+                U256::from(1u64),
+                true,
+                None,
+            )
+            .expect("push");
+        assert!(!shard.any_sharded.is_empty());
+
+        let (still_flush, deferred_flush) =
+            shard.flush_readiness(SchedulerPhase::ExecPostWarm, false);
+        assert!(
+            still_flush,
+            "peer shard with buffers should report flush readiness when routing not finished"
+        );
+        assert!(!deferred_flush);
+
+        let (still_flush_done, _) = shard.flush_readiness(SchedulerPhase::ExecPostWarm, true);
+        assert!(
+            !still_flush_done,
+            "peer shard should not report flush when all routing finished"
+        );
+    }
+
+    #[test]
+    fn flush_readiness_peer_prefetch_respects_warming_phase() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("trie_ctx");
+        let mut shard = ShardState::new(0, trie_ctx, false);
+
+        shard.own_routing_finished = true;
+
+        let prefix = H256::from_low_u64_be(0xFF);
+        shard
+            .push_sharded_slot(
+                prefix,
+                *EMPTY_TRIE_HASH,
+                H256::from_low_u64_be(1),
+                U256::from(1u64),
+                true,
+                None,
+            )
+            .expect("push");
+
+        let (still_flush, deferred_flush) =
+            shard.flush_readiness(SchedulerPhase::ExecWarming, false);
+        assert!(
+            !still_flush,
+            "sub-threshold buffer should be deferred during ExecWarming"
+        );
+        assert!(
+            deferred_flush,
+            "sub-threshold buffer should report deferred during ExecWarming"
+        );
+    }
+
+    #[tokio::test]
+    async fn merkle_scheduler_prefetches_peer_storage_before_final_routing_wakeup() {
+        let address = Address::from_low_u64_be(1);
+        let prefix = keccak(address);
+        let owner = prefix.as_fixed_bytes()[0] >> 4;
+        let peer = (owner + 1) & 15;
+        let singleton_peer = (owner + 2) & 15;
+        let mut peer_keys = (1u64..)
+            .map(H256::from_low_u64_be)
+            .filter(|key| keccak(*key).as_fixed_bytes()[0] >> 4 == peer);
+        let removed_key = peer_keys.next().expect("key in peer shard");
+        let unchanged_key = peer_keys.next().expect("another key in peer shard");
+        let singleton_key = (1u64..)
+            .map(H256::from_low_u64_be)
+            .find(|key| keccak(*key).as_fixed_bytes()[0] >> 4 == singleton_peer)
+            .expect("singleton key in a different peer shard");
+        let peer_slot_count = STREAM_LOCAL_STORAGE_SHARD_THRESHOLD;
+        let updates: SeededHashMap<_, _> = peer_keys
+            .take(peer_slot_count - 1)
+            .map(|key| (key, U256::from(3)))
+            .chain([(removed_key, U256::zero()), (singleton_key, U256::from(4))])
+            .collect();
+
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(
+            address,
+            ethrex_common::types::GenesisAccount {
+                code: Bytes::new(),
+                storage: [
+                    (U256::from_big_endian(removed_key.as_bytes()), U256::one()),
+                    (
+                        U256::from_big_endian(unchanged_key.as_bytes()),
+                        U256::from(2),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                balance: U256::one(),
+                nonce: 1,
+            },
+        );
+        let mut store = Store::new("store.db", EngineType::InMemory).expect("store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("seed parent state");
+        let parent_root = store
+            .get_block_header(0)
+            .expect("header lookup")
+            .expect("genesis")
+            .state_root;
+        let trie_ctx = store
+            .open_trie_read_context(parent_root)
+            .expect("trie context");
+        let mut canonical_trie = trie_ctx.open_state_trie().expect("canonical state trie");
+        let canonical = store
+            .apply_account_updates_from_trie_batch(
+                &mut canonical_trie,
+                &[AccountUpdate {
+                    address,
+                    added_storage: updates.clone(),
+                    ..Default::default()
+                }],
+            )
+            .expect("canonical update");
+        let canonical_account = canonical_trie
+            .get(prefix.as_bytes())
+            .expect("account lookup")
+            .expect("canonical account");
+        let expected_storage_root = AccountState::decode(&canonical_account)
+            .expect("decode account")
+            .storage_root;
+
+        let scheduler = MerkleScheduler::new(
+            trie_ctx.clone(),
+            MerkleWorkerBudgets::for_host(1, 1),
+            true,
+            true,
+        );
+        let counters = SubtrieTestCounters::default();
+        let wait_for = |condition: &dyn Fn(&SchedulerState) -> bool, description: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state = scheduler.state.lock().expect("scheduler state");
+                assert!(state.error.is_none(), "scheduler failed: {:?}", state.error);
+                if condition(&state) {
+                    break;
+                }
+                drop(state);
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {description}"
+                );
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|scope| {
+            struct AbortGuard<'a>(&'a MerkleScheduler);
+            impl Drop for AbortGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _guard = AbortGuard(&scheduler);
+            scope.spawn(|| run_merkle_worker_loop(&scheduler, 0, Some(&counters)));
+
+            for shard in (0..16).filter(|&shard| shard != owner) {
+                scheduler.push_request_unnotified(shard, WorkerRequest::FinishRouting);
+                scheduler.push_request_unnotified(shard, WorkerRequest::CollectState);
+            }
+            scheduler.notify_urgent_mask(!(1 << owner));
+            wait_for(
+                &|state| {
+                    state.sleeping_workers == 1
+                        && scheduler.unrouted_shards.load(Ordering::Acquire) == 1
+                },
+                "all peer shards to finish routing",
+            );
+
+            scheduler.push_request_unnotified(
+                owner,
+                WorkerRequest::ProcessAccount {
+                    prefix,
+                    parent_state: None,
+                    info: None,
+                    storage: ProcessAccountStorage::Owned(updates),
+                    removed: false,
+                    removed_storage: false,
+                    has_code: false,
+                },
+            );
+            scheduler.notify_urgent_mask(1 << owner);
+            wait_for(
+                &|state| {
+                    state.sleeping_workers == 1
+                        && counters.sharded_idle_flushes.load(Ordering::Acquire) == 2
+                },
+                "the batched and singleton peer shards to prefetch",
+            );
+            assert!(!scheduler.all_routing_finished());
+            assert_eq!(
+                counters.sharded_threshold_flushes.load(Ordering::Acquire),
+                0
+            );
+            {
+                let shard = scheduler.shards[peer as usize].lock().expect("peer shard");
+                assert!(shard.own_routing_finished);
+                assert!(!shard.sharded_collection_started);
+                let buffer = &shard.storage_buffer[&prefix];
+                assert_eq!(buffer.final_slots.len(), peer_slot_count);
+                assert!(buffer.unprefetched_keys.is_empty());
+                assert_eq!(shard.storage_tries[&prefix].dirty_slots, 0);
+            }
+
+            // Only wake the owner. Its final FinishRouting must wake the parked peer shards.
+            scheduler.enter_drain();
+            scheduler.push_request_unnotified(owner, WorkerRequest::FinishRouting);
+            scheduler.push_request_unnotified(owner, WorkerRequest::CollectState);
+            scheduler.notify_urgent_mask(1 << owner);
+            wait_for(
+                &|state| state.completed_mask == u16::MAX,
+                "all shards to collect",
+            );
+        });
+
+        let mut root = BranchNode::default();
+        let mut storage_roots = Vec::new();
+        for mut msg in scheduler.take_collected().expect("all 16 shards collected") {
+            let index = msg.index as usize;
+            root.choices[index] = std::mem::take(&mut msg.subroot.choices[index]);
+            storage_roots.extend(msg.storage_roots.into_iter_flat());
+        }
+        let root = collapse_root_node(&trie_ctx, None, root)
+            .expect("collapse state root")
+            .expect("non-empty state");
+        let state_root = NodeRef::from(root)
+            .compute_hash(&NativeCrypto)
+            .finalize(&NativeCrypto);
+        assert_eq!(state_root, canonical.state_trie_hash);
+        assert_eq!(storage_roots, [(prefix, expected_storage_root)]);
     }
 }
 
@@ -20107,5 +20893,598 @@ mod fcu_pool_maintenance_tests {
             "drop emitter count must equal 1"
         );
         drop(race_drop_worker);
+    }
+
+    /// Verifies Firedancer-style budget-gated `MerkleScheduler` signaling invariants:
+    /// - Zero `worker_cv` wakeups when `sleeping_workers == 0` or `active >= phase_budget`.
+    /// - Zero redundant wakeups while `pending_wakes` already saturates spare budget/demand.
+    /// - Exact `notify_one` counts on partial budget promotion (`ExecWarming -> ExecPostWarm`)
+    ///   and single `notify_all` when waking all remaining sleepers (`ExecPostWarm -> Drain`).
+    /// - Separate `completion_cv` so worker notifications never wake the coordinator, and
+    ///   post-completion `abort()` emits zero redundant broadcasts.
+    #[test]
+    fn merkle_scheduler_budget_gated_wakeup_counts() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("open trie_ctx");
+        let budgets = MerkleWorkerBudgets::for_host(6, 6);
+        assert_eq!(
+            budgets,
+            MerkleWorkerBudgets {
+                exec_warming: 1,
+                exec_post_warm: 3,
+                drain: 6,
+            }
+        );
+
+        // 1. Zero wakeups when no workers are parked (`sleeping_workers == 0`).
+        {
+            let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+            sched.notify_urgent_mask(0xFFFF);
+            sched.notify_warming_done();
+            sched.enter_drain();
+            for _ in 0..16 {
+                sched.finish_shard_routing();
+            }
+            assert_eq!(
+                sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                sched
+                    .test_completion_notify_all_calls
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+
+        // 2. Unit-check `plan_worker_wakes` + `pending_wakes` deduplication under lock.
+        {
+            let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+            let mut st = sched.state.lock().unwrap();
+            st.sleeping_workers = 5;
+            st.urgent_mask = 0xFFFF;
+            // ExecWarming budget = 1: wakes exactly 1, second call deduplicated by `pending_wakes`.
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(1));
+            assert_eq!(st.pending_wakes, 1);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+            // Promote to ExecPostWarm (budget = 3): wakes exactly 2 more (not `All`).
+            st.phase = SchedulerPhase::ExecPostWarm;
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(2));
+            assert_eq!(st.pending_wakes, 3);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+            // Promote to Drain (budget = 6) with 2 unnotified sleepers left: wakes all 2 in 1 `All`.
+            st.phase = SchedulerPhase::Drain;
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::All);
+            assert_eq!(st.pending_wakes, 5);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+        }
+
+        // 3. Live 6-worker + coordinator test verifying exact wake counts across every phase
+        //    transition and strict `worker_cv` / `completion_cv` separation.
+        let sched = Arc::new(MerkleScheduler::new(trie_ctx, budgets, false, false));
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let active_at_gate = Arc::new(AtomicUsize::new(0));
+
+        let wait_for = |pred: &dyn Fn() -> bool, msg: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(Instant::now() < deadline, "timed out waiting for: {msg}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let mut workers = Vec::new();
+        for worker_idx in 0..6u8 {
+            let sched_w = Arc::clone(&sched);
+            let gate_w = Arc::clone(&release_gate);
+            let active_w = Arc::clone(&active_at_gate);
+            workers.push(std::thread::spawn(move || {
+                let mut next = sched_w.claim_next_shard(worker_idx, None);
+                while let Some((shard_idx, _phase)) = next {
+                    active_w.fetch_add(1, Ordering::AcqRel);
+                    {
+                        let mut open = gate_w.0.lock().unwrap();
+                        while !*open {
+                            open = gate_w.1.wait(open).unwrap();
+                        }
+                    }
+                    active_w.fetch_sub(1, Ordering::AcqRel);
+                    next = sched_w.release_and_claim_next_shard(
+                        shard_idx,
+                        StepOutcome::completed(),
+                        worker_idx,
+                        None,
+                    );
+                }
+            }));
+        }
+
+        // Park coordinator on `completion_cv` before any worker notifications.
+        let coord_done = Arc::new(AtomicBool::new(false));
+        let coord_handle = {
+            let sched_c = Arc::clone(&sched);
+            let done_c = Arc::clone(&coord_done);
+            std::thread::spawn(move || {
+                sched_c.wait_until_done();
+                done_c.store(true, Ordering::Release);
+            })
+        };
+
+        wait_for(
+            &|| {
+                let st = sched.state.lock().unwrap();
+                st.sleeping_workers == 6 && st.completion_waiters == 1
+            },
+            "all 6 workers and coordinator parked",
+        );
+
+        // ExecWarming (budget = 1): notify 8 urgent shards -> wakes EXACTLY 1 worker.
+        sched.notify_urgent_mask(0x00FF);
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 1,
+            "1 worker active in ExecWarming",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // At budget (1/1): 50 urgent bursts MUST emit ZERO additional wakeups!
+        for _ in 0..50 {
+            sched.notify_urgent_mask(0xFFFF);
+        }
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+
+        // Promote ExecWarming (1) -> ExecPostWarm (3): wakes EXACTLY 2 more workers via `notify_one`.
+        sched.notify_warming_done();
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 3,
+            "3 workers active in ExecPostWarm",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+
+        // At ExecPostWarm budget (3/3): 50 urgent bursts MUST emit ZERO additional wakeups!
+        for _ in 0..50 {
+            sched.notify_urgent_mask(0xFFFF);
+        }
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+        assert!(!coord_done.load(Ordering::Acquire));
+
+        // Promote ExecPostWarm (3) -> Drain (6): wakes all 3 remaining sleepers via 1 `notify_all`.
+        sched.enter_drain();
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 6,
+            "all 6 workers active in Drain",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // Open gate so all 16 shards complete via `release_and_claim_next_shard`.
+        {
+            let mut open = release_gate.0.lock().unwrap();
+            *open = true;
+            release_gate.1.notify_all();
+        }
+        wait_for(
+            &|| coord_done.load(Ordering::Acquire),
+            "coordinator woken after all 16 shards complete",
+        );
+        for w in workers {
+            w.join().expect("worker join");
+        }
+        coord_handle.join().expect("coordinator join");
+        assert!(coord_done.load(Ordering::Acquire));
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            1,
+            "completion_cv must fire exactly once when all 16 shards finish"
+        );
+
+        // Post-completion `abort()` (as run by `SchedulerAbortGuard::drop`) must emit ZERO broadcasts.
+        let one_before = sched.test_worker_notify_one_calls.load(Ordering::Acquire);
+        let all_before = sched.test_worker_notify_all_calls.load(Ordering::Acquire);
+        let comp_before = sched
+            .test_completion_notify_all_calls
+            .load(Ordering::Acquire);
+        sched.abort();
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            one_before
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            all_before
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            comp_before
+        );
+
+        // 4. Deterministic parked-waiter verification for BOTH `abort()` and `fail()`:
+        //    ensure every worker AND the coordinator are genuinely blocked on `worker_cv` /
+        //    `completion_cv` BEFORE triggering terminal shutdown.
+        for trigger_fail in [false, true] {
+            let term_sched = Arc::new(MerkleScheduler::new(
+                store
+                    .open_trie_read_context(*EMPTY_TRIE_HASH)
+                    .expect("open trie_ctx"),
+                budgets,
+                false,
+                false,
+            ));
+            let mut term_workers = Vec::new();
+            let exited_workers = Arc::new(AtomicUsize::new(0));
+            for worker_idx in 0..6u8 {
+                let s = Arc::clone(&term_sched);
+                let ex = Arc::clone(&exited_workers);
+                term_workers.push(std::thread::spawn(move || {
+                    assert!(s.claim_next_shard(worker_idx, None).is_none());
+                    ex.fetch_add(1, Ordering::AcqRel);
+                }));
+            }
+            let term_coord_done = Arc::new(AtomicBool::new(false));
+            let term_coord = {
+                let s = Arc::clone(&term_sched);
+                let done = Arc::clone(&term_coord_done);
+                std::thread::spawn(move || {
+                    s.wait_until_done();
+                    done.store(true, Ordering::Release);
+                })
+            };
+            wait_for(
+                &|| {
+                    let st = term_sched.state.lock().unwrap();
+                    st.sleeping_workers == 6 && st.completion_waiters == 1
+                },
+                "parked workers and coordinator before terminal signal",
+            );
+            if trigger_fail {
+                term_sched.fail(None, StoreError::Custom("injected test error".to_string()));
+            } else {
+                term_sched.abort();
+            }
+            wait_for(
+                &|| {
+                    term_coord_done.load(Ordering::Acquire)
+                        && exited_workers.load(Ordering::Acquire) == 6
+                },
+                "all parked workers and coordinator woken by terminal signal",
+            );
+            for w in term_workers {
+                w.join().expect("term worker join");
+            }
+            term_coord.join().expect("term coord join");
+            assert_eq!(
+                term_sched
+                    .test_worker_notify_all_calls
+                    .load(Ordering::Acquire),
+                1
+            );
+            assert_eq!(
+                term_sched
+                    .test_completion_notify_all_calls
+                    .load(Ordering::Acquire),
+                1
+            );
+            if trigger_fail {
+                assert!(matches!(
+                    term_sched.take_error(),
+                    Some(StoreError::Custom(ref m)) if m == "injected test error"
+                ));
+            }
+        }
+    }
+
+    /// Exhaustive multi-thread stress test for budget-gated `MerkleScheduler` signaling across
+    /// 1-, 2-, 6-, and 16-thread pools: heavy urgent bursts, rapid concurrent phase promotions,
+    /// deferred flush transitions, zero-work blocks, mid-flight aborts, and mid-flight worker
+    /// panics — verifying zero lost wakeups and zero deadlocks.
+    #[test]
+    fn merkle_scheduler_stress_zero_lost_wakeups_and_deadlocks() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("open trie_ctx");
+
+        for num_threads in [1usize, 2, 6, 16] {
+            let budgets = MerkleWorkerBudgets::for_host(num_threads, num_threads);
+            let pool = Blockchain::build_merkle_pool_with_threads(num_threads);
+
+            // A. Heavy urgent bursts + rapid phase promotions + deferred flush handoff.
+            for round in 0..40usize {
+                let sched = Arc::new(MerkleScheduler::new(
+                    trie_ctx.clone(),
+                    budgets,
+                    false,
+                    false,
+                ));
+                let counters = Arc::new(SubtrieTestCounters::default());
+                let remaining_steps: Arc<[AtomicUsize; 16]> = Arc::new(std::array::from_fn(|i| {
+                    AtomicUsize::new(2 + ((round + i) % 5))
+                }));
+                let routing_done_by_shard: Arc<[AtomicBool; 16]> =
+                    Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
+
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_w = Arc::clone(&sched);
+                        let counters_w = Arc::clone(&counters);
+                        let steps_w = Arc::clone(&remaining_steps);
+                        let routed_w = Arc::clone(&routing_done_by_shard);
+                        s.spawn(move |_| {
+                            let mut next =
+                                sched_w.claim_next_shard(worker_idx as u8, Some(&counters_w));
+                            while let Some((shard_idx, phase)) = next {
+                                let idx = shard_idx as usize;
+                                let outcome = if phase == SchedulerPhase::Drain
+                                    && sched_w.all_routing_finished()
+                                    && steps_w[idx].load(Ordering::Acquire) == 0
+                                {
+                                    StepOutcome::completed()
+                                } else {
+                                    let prev = {
+                                        let mut cur = steps_w[idx].load(Ordering::Acquire);
+                                        loop {
+                                            let Some(next_val) = cur.checked_sub(1) else {
+                                                break 0;
+                                            };
+                                            match steps_w[idx].compare_exchange_weak(
+                                                cur,
+                                                next_val,
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                            ) {
+                                                Ok(v) => break v,
+                                                Err(actual) => cur = actual,
+                                            }
+                                        }
+                                    };
+                                    if phase == SchedulerPhase::Drain
+                                        && prev <= 1
+                                        && !routed_w[idx].swap(true, Ordering::AcqRel)
+                                    {
+                                        sched_w.finish_shard_routing();
+                                    }
+                                    match (round + idx + prev) % 4 {
+                                        0 => StepOutcome {
+                                            still_urgent: prev > 1,
+                                            still_flush: false,
+                                            deferred_flush: phase == SchedulerPhase::ExecWarming,
+                                            completed: false,
+                                        },
+                                        1 => StepOutcome {
+                                            still_urgent: false,
+                                            still_flush: prev > 1,
+                                            deferred_flush: false,
+                                            completed: false,
+                                        },
+                                        2 => StepOutcome {
+                                            still_urgent: prev > 1,
+                                            still_flush: prev > 1,
+                                            deferred_flush: false,
+                                            completed: false,
+                                        },
+                                        _ => StepOutcome {
+                                            still_urgent: phase == SchedulerPhase::Drain
+                                                && prev <= 1,
+                                            still_flush: false,
+                                            deferred_flush: prev > 1,
+                                            completed: false,
+                                        },
+                                    }
+                                };
+                                next = sched_w.release_and_claim_next_shard(
+                                    shard_idx,
+                                    outcome,
+                                    worker_idx as u8,
+                                    Some(&counters_w),
+                                );
+                            }
+                        });
+                    }
+
+                    // Concurrent warmer thread firing `notify_warming_done` while coordinator
+                    // hammers urgent masks and transitions into drain.
+                    let sched_warm = Arc::clone(&sched);
+                    let warm_thread = std::thread::spawn(move || {
+                        if round % 3 == 0 {
+                            std::thread::yield_now();
+                        }
+                        sched_warm.notify_warming_done();
+                    });
+
+                    for burst in 0..24u16 {
+                        let mask = 1u16 << ((burst as usize + round) & 15)
+                            | (1u16 << (((burst as usize) * 3 + round) & 15));
+                        sched.notify_urgent_mask(mask);
+                        if burst == 10 {
+                            sched.enter_drain();
+                        }
+                    }
+                    sched.enter_drain();
+                    sched.notify_urgent_mask(0xFFFF);
+                    let watchdog_done =
+                        Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                    let timed_out = Arc::new(AtomicBool::new(false));
+                    let watchdog = {
+                        let sched_wd = Arc::clone(&sched);
+                        let done_wd = Arc::clone(&watchdog_done);
+                        let to_wd = Arc::clone(&timed_out);
+                        std::thread::spawn(move || {
+                            let guard = done_wd.0.lock().unwrap();
+                            let (guard, wait_res) = done_wd
+                                .1
+                                .wait_timeout_while(guard, Duration::from_secs(10), |done| !*done)
+                                .unwrap();
+                            if !*guard && wait_res.timed_out() {
+                                to_wd.store(true, Ordering::Release);
+                                sched_wd.abort();
+                            }
+                        })
+                    };
+                    sched.wait_until_done();
+                    {
+                        let mut done = watchdog_done.0.lock().unwrap();
+                        *done = true;
+                        watchdog_done.1.notify_all();
+                    }
+                    watchdog.join().expect("watchdog join");
+                    warm_thread.join().expect("warm thread");
+                    assert!(
+                        !timed_out.load(Ordering::Acquire),
+                        "scheduler deadlocked/lost wakeup (threads={num_threads}, round={round})"
+                    );
+                });
+
+                let st = sched.state.lock().unwrap();
+                assert_eq!(
+                    st.completed_mask, 0xFFFF,
+                    "all 16 shards must complete (threads={num_threads}, round={round})"
+                );
+                assert_eq!(st.sleeping_workers, 0);
+                assert_eq!(st.completion_waiters, 0);
+                assert!(
+                    counters
+                        .max_warming_concurrent_workers
+                        .load(Ordering::Acquire)
+                        <= budgets.exec_warming
+                );
+                assert!(
+                    counters
+                        .max_post_warm_concurrent_workers
+                        .load(Ordering::Acquire)
+                        <= budgets.exec_post_warm
+                );
+                assert!(counters.max_concurrent_workers.load(Ordering::Acquire) <= budgets.drain);
+            }
+
+            // B. Zero-work blocks on real `run_merkle_worker_loop`.
+            for _ in 0..10 {
+                let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_ref = &sched;
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(sched_ref, worker_idx as u8, None);
+                        });
+                    }
+                    sched.enter_drain();
+                    for i in 0..16u8 {
+                        sched.push_request_unnotified(i, WorkerRequest::FinishRouting);
+                        sched.push_request_unnotified(i, WorkerRequest::CollectState);
+                    }
+                    sched.notify_urgent_mask(0xFFFF);
+                    sched.wait_until_done();
+                });
+                assert!(sched.take_error().is_none());
+                assert_eq!(sched.take_collected().expect("collected").len(), 16);
+            }
+
+            // C. Mid-flight abort while coordinator is waiting on `completion_cv`.
+            for round in 0..10usize {
+                let sched = Arc::new(MerkleScheduler::new(
+                    trie_ctx.clone(),
+                    budgets,
+                    false,
+                    false,
+                ));
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_w = Arc::clone(&sched);
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(&sched_w, worker_idx as u8, None);
+                        });
+                    }
+                    let sched_abort = Arc::clone(&sched);
+                    let aborter = std::thread::spawn(move || {
+                        if round % 2 == 0 {
+                            std::thread::yield_now();
+                        }
+                        sched_abort.abort();
+                    });
+                    sched.notify_urgent_mask(0x000F);
+                    sched.wait_until_done();
+                    aborter.join().expect("aborter");
+                });
+                assert!(sched.is_shutdown());
+            }
+
+            // D. Mid-flight worker panic with panicking payload Drop while coordinator waits.
+            for round in 0..10usize {
+                let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_ref = &sched;
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(sched_ref, worker_idx as u8, None);
+                        });
+                    }
+                    let panic_shard = (round % 16) as u8;
+                    sched.push_request_unnotified(
+                        panic_shard,
+                        WorkerRequest::TestPanicWithDroppingPayload,
+                    );
+                    sched.notify_urgent_mask(1u16 << panic_shard);
+                    sched.wait_until_done();
+                });
+                assert!(matches!(
+                    sched.take_error(),
+                    Some(StoreError::Custom(ref m)) if m.contains("panicked")
+                ));
+            }
+        }
     }
 }

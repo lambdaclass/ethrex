@@ -182,23 +182,10 @@ async fn fill_mempool(b: &Blockchain, accounts: Vec<SecretKey>) {
 
 pub async fn bench_payload(input: &(Arc<Blockchain>, Block, &Store)) -> (Duration, u64) {
     let (blockchain, genesis_block, store) = input;
-    // 1. engine_forkChoiceUpdated is called, which ends up calling fork_choice::build_payload,
-    // which finally calls payload::create_payload(), this mimics this step without
-    // the RPC handling. The payload is then sent to `Blockchain` to initiate the payload building
-    // Blockchain::initiate_payload_build eventually calls 'fill_transactions'
-    // which should take transactions from the previously filled mempool
-    let (payload_block, payload_id) = create_payload_block(genesis_block, store);
-    blockchain
-        .clone()
-        .initiate_payload_build(payload_block, payload_id)
-        .await;
-    // 2. engine_getPayload is called, this code path ends up calling Blockchain::get_payload(id),
-    // so we also mimic that here without the RPC part.
-    // This method will wait for the building process to finish and retrieve the finalized block
-    let block = {
-        let PayloadBuildResult { payload, .. } = blockchain.get_payload(payload_id).await.unwrap();
-        payload
-    };
+    // Build the populated candidate explicitly before starting the import timer so the
+    // benchmark is not schedule-dependent on background speculative payload updates.
+    let (payload_block, _payload_id) = create_payload_block(genesis_block, store);
+    let block = blockchain.build_payload(payload_block).unwrap().payload;
     let hash = &block.hash();
 
     // 3. engine_newPayload is called, this eventually calls Blockchain::add_block
