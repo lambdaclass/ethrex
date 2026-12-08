@@ -680,12 +680,23 @@ async fn block_parts(
     Ok(body.map(|body| (header, body)))
 }
 
+/// What [`serialized_block`] found of a block in its first hop.
+enum BlockRead {
+    /// The block, serialized.
+    Built(Bytes),
+    /// The block's header is not stored.
+    MissingHeader,
+    /// The block's body is not stored; its header is handed back.
+    MissingBody(Box<BlockHeader>),
+}
+
 /// The block `hash` serialized, from the result cache or read and built.
 ///
-/// The header is read in place; the body is read where the block is built, off the async
-/// workers, in the same hop. A body not found there is looked for again as
-/// [`block_parts`] looks for it: missing below the earliest block with history it is
-/// pruned history, and backfill may have stored it since.
+/// The header and the body are both read where the block is built, off the async workers,
+/// in one hop, which waits only for a build permit, never for the permits of scans over
+/// many blocks. A body not found there is looked for again as [`block_parts`] looks for it:
+/// missing below the earliest block with history it is pruned history, and backfill may
+/// have stored it since.
 async fn serialized_block(
     context: &RpcApiContext,
     hash: BlockHash,
@@ -693,23 +704,23 @@ async fn serialized_block(
 ) -> Result<RpcOutput, RpcErr> {
     let build = async {
         let storage = &context.storage;
-        let Some(header) = storage.get_block_header_by_hash(hash)? else {
-            return Ok(None);
-        };
-        let number = header.number;
         let reader = storage.clone();
         let read_and_built = run_build(context, false, move || {
+            let Some(header) = reader.get_block_header_by_hash(hash)? else {
+                return Ok(BlockRead::MissingHeader);
+            };
             match reader.get_block_body_by_hash_sync(hash)? {
-                Some(body) => serialize_block(header, body, hash, hydrated).map(Ok),
-                None => Ok(Err(header)),
+                Some(body) => serialize_block(header, body, hash, hydrated).map(BlockRead::Built),
+                None => Ok(BlockRead::MissingBody(Box::new(header))),
             }
         })
         .await?;
         let header = match read_and_built {
-            Ok(block) => return Ok(Some(block)),
-            Err(header) => header,
+            BlockRead::Built(block) => return Ok(Some(block)),
+            BlockRead::MissingHeader => return Ok(None),
+            BlockRead::MissingBody(header) => *header,
         };
-        ensure_history_retained(storage, number).await?;
+        ensure_history_retained(storage, header.number).await?;
         let Some(body) = storage.get_block_body_by_hash(hash).await? else {
             return Ok(None);
         };
@@ -725,7 +736,9 @@ async fn serialized_block(
 }
 
 /// Block `hash` serialized as `eth_getBlockByHash` answers it, with full transactions if
-/// `hydrated`. Call from a blocking context.
+/// `hydrated`. Without them the transactions are only hashed, which takes too little to be
+/// worth the build pool; with them each one's sender is recovered, on the build pool for a
+/// large block. Call from a blocking context.
 fn serialize_block(
     header: BlockHeader,
     body: BlockBody,
@@ -735,43 +748,39 @@ fn serialize_block(
     if hydrated {
         RpcBlock::serialize_hydrated_in_parallel(header, body, hash).map(Bytes::from)
     } else {
-        serialize_result(&RpcBlock::build_in_parallel(header, body, hash, false)?)
+        serialize_result(&RpcBlock::build(header, body, hash, false)?)
     }
 }
 
 /// The receipts of block `hash`, read and built serialized.
 ///
-/// The header is read in place. The body and the receipts are read at once, on the build
-/// pool, in the same hop that builds the receipts, and are checked as [`block_parts`] and
-/// [`block_receipts_of`] check them, in the same order: the body first, which, when not
-/// found, is looked for again as [`block_parts`] looks for it, then the genesis block,
-/// which has no receipts, then the receipts' count.
+/// The block is read and its receipts built on a blocking thread once a build permit is
+/// free, header included, as [`block_receipts_json`] does; a body not found there is looked
+/// for again as [`block_parts`] looks for it.
 async fn serialize_block_receipts(
     context: &RpcApiContext,
     hash: BlockHash,
 ) -> Result<Option<Arc<BlockReceiptsJson>>, RpcErr> {
     let storage = &context.storage;
-    let Some(header) = storage.get_block_header_by_hash(hash)? else {
-        return Ok(None);
-    };
-    let number = header.number;
-    let read_and_build = |header: BlockHeader| {
+    let read_and_build = || {
         let reader = storage.clone();
-        run_build(context, false, move || {
-            block_receipts_json(&reader, header, hash)
-        })
+        run_build(context, false, move || block_receipts_json(&reader, hash))
     };
-    let receipts = match read_and_build(header).await? {
-        BlockReceiptsRead::MissingBody(header) => {
+    let receipts = match read_and_build().await? {
+        BlockReceiptsRead::MissingBody(number) => {
             ensure_history_retained(storage, number).await?;
-            read_and_build(*header).await?
+            read_and_build().await?
         }
         read => read,
     };
     match receipts {
         BlockReceiptsRead::Built(json) => Ok(Some(json)),
-        BlockReceiptsRead::MissingBody(_) => Ok(None),
-        BlockReceiptsRead::CountMismatch { expected, found } => {
+        BlockReceiptsRead::MissingHeader | BlockReceiptsRead::MissingBody(_) => Ok(None),
+        BlockReceiptsRead::CountMismatch {
+            number,
+            expected,
+            found,
+        } => {
             ensure_receipts_retained(storage, number).await?;
             Err(RpcErr::Internal(format!(
                 "Expected {expected} receipts, got {found}"
@@ -784,21 +793,28 @@ async fn serialize_block_receipts(
 enum BlockReceiptsRead {
     /// The block's receipts, serialized.
     Built(Arc<BlockReceiptsJson>),
-    /// The block's body is not stored; its header is handed back.
-    MissingBody(Box<BlockHeader>),
-    /// The block's receipts are not as many as its transactions.
-    CountMismatch { expected: usize, found: usize },
+    /// The block's header is not stored.
+    MissingHeader,
+    /// The block's body is not stored; the block's number is handed back.
+    MissingBody(BlockNumber),
+    /// The receipts of block `number` are not as many as its transactions.
+    CountMismatch {
+        number: BlockNumber,
+        expected: usize,
+        found: usize,
+    },
 }
 
-/// Reads the body and the receipts of block `hash`, whose header is `header`, at once on
-/// the build pool, and builds its receipts serialized: each receipt is serialized where it
-/// is built, in parallel for a large block, and the array is then joined at its exact
-/// length. Call from a blocking context.
-fn block_receipts_json(
-    storage: &Store,
-    header: BlockHeader,
-    hash: BlockHash,
-) -> Result<BlockReceiptsRead, RpcErr> {
+/// Reads block `hash` and builds its receipts serialized: the header first, then the body
+/// and the receipts at once on the build pool, and each receipt built and serialized there,
+/// in parallel for a large block, the array then joined at its exact length. What was read
+/// is checked as [`block_parts`] and [`block_receipts_of`] check it, in the same order: the
+/// header, then the body, then the genesis block, which has no receipts, then the
+/// receipts, then their count. Call from a blocking context.
+fn block_receipts_json(storage: &Store, hash: BlockHash) -> Result<BlockReceiptsRead, RpcErr> {
+    let Some(header) = storage.get_block_header_by_hash(hash)? else {
+        return Ok(BlockReceiptsRead::MissingHeader);
+    };
     let genesis = header.parent_hash.is_zero();
     let (body, receipts) = join_on_build_pool(
         || storage.get_block_body_by_hash_sync(hash),
@@ -811,7 +827,7 @@ fn block_receipts_json(
         },
     );
     let Some(body) = body? else {
-        return Ok(BlockReceiptsRead::MissingBody(Box::new(header)));
+        return Ok(BlockReceiptsRead::MissingBody(header.number));
     };
     if genesis {
         return BlockReceiptsJson::serialize::<RpcReceipt>(&[])
@@ -825,6 +841,7 @@ fn block_receipts_json(
     receipts.truncate(expected);
     if receipts.len() != expected {
         return Ok(BlockReceiptsRead::CountMismatch {
+            number: header.number,
             expected,
             found: receipts.len(),
         });
@@ -851,8 +868,8 @@ fn serialize_receipt(receipt: RpcReceipt) -> Result<Vec<u8>, RpcErr> {
     Ok(json)
 }
 
-/// Runs a result build on a blocking thread once a build permit is free, or right here when
-/// `inline`, for a block without transactions, whose build is cheap.
+/// Runs a single-block result build on a blocking thread once a build permit is free, or
+/// right here when `inline`, for a block without transactions, whose build is cheap.
 pub(crate) async fn run_build<T: Send + 'static>(
     context: &RpcApiContext,
     inline: bool,
@@ -862,7 +879,30 @@ pub(crate) async fn run_build<T: Send + 'static>(
         return build();
     }
     let _permit = context.result_cache.build_permit().await?;
-    tokio::task::spawn_blocking(build)
+    on_blocking_thread(build).await
+}
+
+/// Runs a scan over many blocks, or what finishes one, on a blocking thread once a scan
+/// permit is free, or right here when `inline`, for a scan cheap enough. Scans have
+/// permits of their own, so they never wait for a permit behind single-block builds nor
+/// hold one up; their reads still share the build pool's threads with those builds.
+pub(crate) async fn run_scan<T: Send + 'static>(
+    context: &RpcApiContext,
+    inline: bool,
+    scan: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
+) -> Result<T, RpcErr> {
+    if inline {
+        return scan();
+    }
+    let _permit = context.result_cache.scan_permit().await?;
+    on_blocking_thread(scan).await
+}
+
+/// Runs `work` on a blocking thread of the async runtime and gives its result.
+async fn on_blocking_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
+) -> Result<T, RpcErr> {
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| RpcErr::Internal(error.to_string()))?
 }
@@ -1563,6 +1603,103 @@ mod tests {
             .await
             .unwrap();
         block
+    }
+
+    /// A block large enough for the build pool SHALL be served byte for byte as building
+    /// it gives, by hash and by number, with and without full transactions, and its
+    /// receipts as building them gives; without full transactions it SHALL be built without
+    /// handing anything to the build pool, with them on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_blocks_serialize_as_built_and_hashes_skip_the_build_pool() {
+        use crate::cache::{PARALLEL_BUILD_MIN_TXS, pool_dispatches};
+        use serde_json::json;
+        let store = setup_store().await;
+        let block = canonical_block(&store, 2 * PARALLEL_BUILD_MIN_TXS as u64).await;
+        let hash = block.hash();
+        let hash_param = format!("{hash:#x}");
+        let context = crate::test_utils::context_without_p2p(store.clone());
+
+        for hydrated in [false, true] {
+            let expected = serde_json::to_vec(
+                &RpcBlock::build(block.header.clone(), block.body.clone(), hash, hydrated).unwrap(),
+            )
+            .unwrap();
+            let before = pool_dispatches();
+            let built =
+                serialize_block(block.header.clone(), block.body.clone(), hash, hydrated).unwrap();
+            assert_eq!(built, expected, "hydrated: {hydrated}");
+            assert_eq!(
+                pool_dispatches() - before,
+                usize::from(hydrated),
+                "hydrated: {hydrated}"
+            );
+            let by_hash = raw(
+                &context,
+                "eth_getBlockByHash",
+                json!([hash_param, hydrated]),
+            );
+            assert_eq!(by_hash.await.unwrap(), expected, "by hash, {hydrated}");
+            let by_number = raw(&context, "eth_getBlockByNumber", json!(["0x1", hydrated]));
+            assert_eq!(by_number.await.unwrap(), expected, "by number, {hydrated}");
+        }
+
+        let all = get_all_block_rpc_receipts(block.header.clone(), block.body.clone(), &store)
+            .await
+            .unwrap();
+        let expected = serde_json::to_vec(&all).unwrap();
+        for params in [json!(["0x1"]), json!([hash_param])] {
+            let receipts = raw(&context, "eth_getBlockReceipts", params.clone());
+            assert_eq!(receipts.await.unwrap(), expected, "{params}");
+        }
+    }
+
+    /// Block and receipt reads SHALL be answered while scans over many blocks hold every
+    /// scan permit, and a log scan SHALL wait for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_reads_never_wait_for_scan_permits() {
+        use serde_json::json;
+        use std::time::Duration;
+        let store = setup_store().await;
+        let block = canonical_block(&store, 3).await;
+        let hash_param = format!("{:#x}", block.hash());
+        let context = crate::test_utils::context_without_p2p(store);
+        let scans = context.result_cache.take_all_scan_permits();
+
+        let reads = [
+            ("eth_getBlockByHash", json!([hash_param, false])),
+            ("eth_getBlockByHash", json!([hash_param, true])),
+            ("eth_getBlockByNumber", json!(["0x1", true])),
+            ("eth_getBlockReceipts", json!([hash_param])),
+        ];
+        for (method, params) in reads {
+            let read = raw(&context, method, params.clone());
+            let answered = tokio::time::timeout(Duration::from_secs(10), read)
+                .await
+                .unwrap_or_else(|_| panic!("{method} {params} waited for a scan permit"))
+                .unwrap();
+            assert_ne!(&answered[..], b"null", "{method} {params}");
+        }
+        let logs = raw(
+            &context,
+            "eth_getLogs",
+            json!([{"fromBlock": "0x0", "toBlock": "0x1"}]),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), logs)
+                .await
+                .is_err(),
+            "a log scan ran without a scan permit"
+        );
+        drop(scans);
+        let logs = raw(
+            &context,
+            "eth_getLogs",
+            json!([{"fromBlock": "0x0", "toBlock": "0x1"}]),
+        );
+        tokio::time::timeout(Duration::from_secs(10), logs)
+            .await
+            .expect("a log scan waited with scan permits free")
+            .unwrap();
     }
 
     /// Blocks and receipts served from the result cache SHALL be byte for byte what
