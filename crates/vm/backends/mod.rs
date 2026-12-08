@@ -519,6 +519,9 @@ pub struct FrameValidationOutcome {
     /// Sender storage slots touched during the prefix, recorded for the
     /// admission-time revalidation affected-set (Phase 3).
     pub touched_sender_slots: Vec<ethrex_common::H256>,
+    /// The addresses `ecrecover` recovered during the prefix, other than the
+    /// sender (EIP-8151).
+    pub recovered_signers: Vec<ethrex_levm::validation_observer::RecoveredSigner>,
 }
 
 #[derive(Clone, Debug)]

@@ -2413,6 +2413,133 @@ mod validation_observer_tests {
         );
     }
 
+    /// Code of a sender whose VERIFY frame approves both scopes only if
+    /// `ecrecover` returns `signer` for `signature` over `digest`, or over the
+    /// transaction's signature hash when `digest` is `None`.
+    fn ecrecover_verify_code(digest: Option<H256>, signature: [u8; 65], signer: Address) -> Bytes {
+        let mut code = match digest {
+            None => vec![0x60, 0x08, 0xB0], // TXPARAM(0x08)
+            Some(digest) => [&[0x7F][..], digest.as_bytes()].concat(),
+        };
+        code.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE(0, digest)
+        let v = H256::from_low_u64_be(u64::from(signature[64]) + 27);
+        let r = H256::from_slice(&signature[..32]);
+        let s = H256::from_slice(&signature[32..64]);
+        for (offset, word) in [(0x20u8, v), (0x40, r), (0x60, s)] {
+            code.push(0x7F);
+            code.extend_from_slice(word.as_bytes());
+            code.extend_from_slice(&[0x60, offset, 0x52]);
+        }
+        // STATICCALL(0x2000, 0x01, 0, 128, 128, 32); POP; MLOAD(128) == signer
+        code.extend_from_slice(&[
+            0x60, 0x20, 0x60, 0x80, 0x60, 0x80, 0x60, 0x00, 0x60, 0x01, 0x61, 0x20, 0x00, 0xFA,
+            0x50, 0x60, 0x80, 0x51, 0x73,
+        ]);
+        code.extend_from_slice(signer.as_bytes());
+        code.push(0x14); // EQ
+        let approve = u8::try_from(code.len() + 8).unwrap();
+        code.extend_from_slice(&[
+            0x60, approve, 0x57, // JUMPI(approve)
+            0x60, 0x00, 0x60, 0x00, 0xFD, // REVERT(0, 0)
+            0x5B, 0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00, // APPROVE(0, 0, 3)
+        ]);
+        assert_eq!(code[usize::from(approve)], 0x5B);
+        Bytes::from(code)
+    }
+
+    /// The address of a fixed test key, and its signature over `digest`.
+    fn sign(digest: H256) -> (Address, [u8; 65]) {
+        use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
+        let secret = SecretKey::from_slice(&[0x81; 32]).unwrap();
+        let public = PublicKey::from_secret_key(SECP256K1, &secret).serialize_uncompressed();
+        let signer =
+            Address::from_slice(&ethrex_common::utils::keccak(&public[1..]).as_bytes()[12..]);
+        let (recovery_id, compact) = SECP256K1
+            .sign_ecdsa_recoverable(&Message::from_digest(digest.0), &secret)
+            .serialize_compact();
+        let mut signature = [0u8; 65];
+        signature[..64].copy_from_slice(&compact);
+        signature[64] = u8::try_from(i32::from(recovery_id)).unwrap();
+        (signer, signature)
+    }
+
+    /// Simulates a single-VERIFY-frame prefix of `sender`, whose code is
+    /// [`ecrecover_verify_code`], and returns the result with the signers the
+    /// observer recorded.
+    fn simulate_ecrecover_prefix(
+        over_sig_hash: bool,
+        signer_code: Option<Bytes>,
+    ) -> (
+        PrefixSimResult,
+        Vec<ethrex_levm::validation_observer::RecoveredSigner>,
+        Address,
+    ) {
+        let sender = addr(0x8151);
+        let tx = frame_tx_for_obs(
+            sender,
+            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
+        );
+        let Transaction::FrameTransaction(frame_tx) = &tx else {
+            unreachable!()
+        };
+        let digest = if over_sig_hash {
+            frame_tx.compute_sig_hash()
+        } else {
+            H256::repeat_byte(0x51)
+        };
+        let (signer, signature) = sign(digest);
+        let code = ecrecover_verify_code((!over_sig_hash).then_some(digest), signature, signer);
+        let mut accounts = vec![(sender, account_with_code(0, code))];
+        if let Some(signer_code) = signer_code {
+            accounts.push((signer, account_with_code(0, signer_code)));
+        }
+        let mut db = build_db(accounts);
+        let mut vm = VM::new(
+            hegota_env(sender),
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            &ethrex_crypto::NativeCrypto,
+            None,
+        )
+        .unwrap();
+        let result = vm.run_frame_validation_prefix(&[0], None, None).unwrap();
+        assert!(vm.validation_observer.violation.is_none());
+        (
+            result,
+            vm.validation_observer.recovered_signers.clone(),
+            signer,
+        )
+    }
+
+    /// EIP-8151: a prefix depends on the code of each address `ecrecover`
+    /// recovers, so the observer records it with the digest kind.
+    #[test]
+    fn the_observer_records_the_signers_ecrecover_recovers() {
+        for over_sig_hash in [true, false] {
+            let (result, recovered, signer) = simulate_ecrecover_prefix(over_sig_hash, None);
+            assert!(!result.any_revert, "an empty-code signer passes");
+            assert_eq!(
+                recovered,
+                vec![ethrex_levm::validation_observer::RecoveredSigner {
+                    address: signer,
+                    frame_index: 0,
+                    over_sig_hash,
+                }]
+            );
+        }
+    }
+
+    /// A recovered signer that gains code no longer passes the prefix it passed:
+    /// the post-block revalidation re-simulates every pending frame transaction,
+    /// so such a transaction is evicted.
+    #[test]
+    fn a_recovered_signer_with_code_fails_the_prefix() {
+        let (result, _, _) = simulate_ecrecover_prefix(true, Some(Bytes::from_static(&[0x00])));
+        assert!(result.any_revert);
+    }
+
     /// EIP-8141 relaxed the banned list: `ORIGIN` (0x32), `BLOBHASH` (0x49),
     /// `TLOAD` (0x5C) and `TSTORE` (0x5D) were banned originally and are not any
     /// more. None of them can make a prefix pass at admission and then fail in a
@@ -3897,6 +4024,16 @@ mod proof_frame_tests {
         // A protocol verifier is not a precompile either.
         let result = run_contract_verifier(&staticcall_code([0x81, 0xA1]));
         assert!(is_invalid_proof(&result), "got {result:?}");
+    }
+
+    #[test]
+    fn the_pure_context_halts_a_staticcall_to_ecrecover() {
+        // EIP-8151's ecrecover reads the code of the account it recovers, so it is
+        // a precompile that reads state, which the pure context does not admit.
+        let result = run_contract_verifier(&staticcall_code([0x00, 0x01]));
+        assert!(is_invalid_proof(&result), "got {result:?}");
+        // Another precompile is still admitted.
+        assert!(run_contract_verifier(&staticcall_code([0x00, 0x02])).is_ok());
     }
 
     /// Account code of a post-quantum account controlled by the leanSPHINCS key

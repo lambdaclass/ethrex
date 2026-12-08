@@ -835,6 +835,7 @@ fn frame_tx_reservation_maps_clear_after_add_and_remove() {
         reserved_cost: U256::from(1_000u64),
         is_canonical: false,
         paymaster_balance: U256::from(1_000_000u64),
+        signer_dependencies: Vec::new(),
     };
     mempool
         .add_transaction(
@@ -1942,6 +1943,7 @@ async fn mempool_rejects_underfunded_paymaster() {
                 reserved_cost: max_cost,
                 is_canonical: false,
                 paymaster_balance: max_cost,
+                signer_dependencies: Vec::new(),
             }),
             None,
         )
@@ -2020,6 +2022,7 @@ async fn mempool_enforces_noncanonical_paymaster_limit() {
                 reserved_cost: U256::from(1u64),
                 is_canonical: false,
                 paymaster_balance: funded_balance,
+                signer_dependencies: Vec::new(),
             }),
             None,
         )
@@ -2340,6 +2343,7 @@ async fn mempool_fee_bump_rejected_leaves_original_intact() {
                 reserved_cost: U256::from(1u64),
                 is_canonical: true,
                 paymaster_balance: balance,
+                signer_dependencies: Vec::new(),
             }),
             None,
         )
@@ -3954,5 +3958,98 @@ mod ecdsa_disabled_senders {
         assert!(!pooled(retired_transfer), "an ECDSA tx of a retired key");
         assert!(pooled(retired_frame_tx), "a frame tx authenticates by code");
         assert!(pooled(delegated_transfer), "an ECDSA-enabled delegation");
+    }
+}
+
+// --- EIP-8151: pending frame txs per recovered signer --------------------------
+
+mod signer_dependencies {
+    use super::*;
+    use ethrex_blockchain::mempool::SignerDependency;
+    use ethrex_common::types::{
+        FRAME_TX_MAX_PENDING_PER_SIGNER, FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST,
+    };
+
+    const SIGNER: Address = H160::repeat_byte(0x51);
+    const PAYMASTER: Address = H160::repeat_byte(0x9A);
+
+    /// Adds a frame tx of a fresh sender whose prefix recovers `SIGNER`, and
+    /// returns its hash, or the pool's rejection.
+    fn add(
+        mempool: &Mempool,
+        sender_seed: u64,
+        dependency: SignerDependency,
+    ) -> Result<H256, MempoolError> {
+        let sender = Address::from_low_u64_be(0x1_0000 + sender_seed);
+        let tx = Transaction::FrameTransaction(FrameTransaction {
+            sender,
+            ..minimal_valid_frame_tx()
+        });
+        let hash = tx.hash(&NativeCrypto);
+        // A canonical paymaster is not limited to one pending tx, so many txs can
+        // share `PAYMASTER`.
+        let reservation = FramePaymasterReservation {
+            paymaster: dependency.paymaster.unwrap_or(sender),
+            reserved_cost: U256::one(),
+            is_canonical: true,
+            paymaster_balance: U256::MAX,
+            signer_dependencies: vec![dependency],
+        };
+        mempool
+            .add_transaction(
+                hash,
+                sender,
+                MempoolTransaction::new(tx, sender),
+                Some(reservation),
+                None,
+            )
+            .map(|()| hash)
+    }
+
+    fn dependency(over_sig_hash: bool, paymaster: Option<Address>) -> SignerDependency {
+        SignerDependency {
+            signer: SIGNER,
+            over_sig_hash,
+            paymaster,
+        }
+    }
+
+    #[test]
+    fn each_digest_kind_has_its_own_share_per_signer() {
+        let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
+        let mut seed = 0;
+        let mut other = Vec::new();
+        for _ in 0..FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST {
+            seed += 1;
+            other.push(add(&mempool, seed, dependency(false, None)).expect("within the share"));
+        }
+        seed += 1;
+        assert!(matches!(
+            add(&mempool, seed, dependency(false, None)),
+            Err(MempoolError::FrameTxSignerDependencyLimit)
+        ));
+        // The signature-hash share is separate and larger.
+        for _ in 0..FRAME_TX_MAX_PENDING_PER_SIGNER {
+            seed += 1;
+            add(&mempool, seed, dependency(true, None)).expect("within the share");
+        }
+        seed += 1;
+        assert!(matches!(
+            add(&mempool, seed, dependency(true, None)),
+            Err(MempoolError::FrameTxSignerDependencyLimit)
+        ));
+        // Removing a transaction frees its place.
+        mempool.remove_transaction(&other[0]).unwrap();
+        seed += 1;
+        add(&mempool, seed, dependency(false, None)).expect("a freed place");
+    }
+
+    #[test]
+    fn pay_frame_recoveries_count_once_per_paymaster() {
+        let mempool = Mempool::new(MEMPOOL_MAX_SIZE_TEST);
+        for seed in 1..=(FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST as u64 + 2) {
+            add(&mempool, seed, dependency(false, Some(PAYMASTER)))
+                .expect("one paymaster takes one place");
+        }
     }
 }

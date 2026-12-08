@@ -81,7 +81,7 @@ use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisItem, Block, BlockHash, BlockHeader,
-    BlockNumber, Code, FRAME_TX_MAX_VERIFY_GAS, Transaction, synthesize_bal_updates,
+    BlockNumber, Code, FRAME_TX_MAX_VERIFY_GAS, PrefixShape, Transaction, synthesize_bal_updates,
     validate_block_body,
 };
 use ethrex_common::types::{
@@ -124,7 +124,7 @@ use flat_state_cache::{
 };
 use mempool::{
     BalanceCheck, FRAME_CANONICAL_PAYMASTER_CODE_HASH, FramePaymasterReservation, Mempool,
-    SenderAdmission, is_canonical_paymaster,
+    SenderAdmission, SignerDependency, is_canonical_paymaster,
 };
 use payload::PayloadOrTask;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -8492,11 +8492,33 @@ impl Blockchain {
                 // availability + the non-canonical limit under the write lock
                 // (this unlocked check is a pre-filter). A tx failing any later
                 // admission check must not leak a reservation.
+                // EIP-8151: the addresses the prefix recovers, other than the
+                // sender. A pay frame's recoveries are the paymaster's own and
+                // count once per paymaster.
+                let pay_frame = matches!(
+                    prefix.shape,
+                    PrefixShape::OnlyVerifyPay | PrefixShape::DeployOnlyVerifyPay
+                )
+                .then_some(prefix.pay_index)
+                .flatten();
+                let mut signer_dependencies: Vec<SignerDependency> = Vec::new();
+                for recovered in &outcome.recovered_signers {
+                    let dependency = SignerDependency {
+                        signer: recovered.address,
+                        over_sig_hash: recovered.over_sig_hash,
+                        paymaster: (Some(recovered.frame_index) == pay_frame).then_some(paymaster),
+                    };
+                    if !signer_dependencies.contains(&dependency) {
+                        signer_dependencies.push(dependency);
+                    }
+                }
+
                 frame_reservation = Some(FramePaymasterReservation {
                     paymaster,
                     reserved_cost: max_cost,
                     is_canonical,
                     paymaster_balance,
+                    signer_dependencies,
                 });
             }
         }

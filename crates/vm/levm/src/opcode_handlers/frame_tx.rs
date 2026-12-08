@@ -25,7 +25,7 @@ use ethrex_common::{
     Address, H256, U256,
     types::{
         APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT,
-        FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode,
+        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode,
     },
 };
 
@@ -369,7 +369,9 @@ impl OpcodeHandler for OpHasClaimHandler {
 }
 
 /// `STATICCALL` in the pure context of a proof frame's verifier: a call to an
-/// account other than an active precompile halts before anything is charged.
+/// account other than an active precompile, or to a precompile that reads state,
+/// halts before anything is charged. EIP-8151's `ecrecover` reads the code of the
+/// account it recovers, so it is one.
 pub struct OpPureStaticCallHandler;
 impl OpcodeHandler for OpPureStaticCallHandler {
     #[inline(always)]
@@ -380,11 +382,19 @@ impl OpcodeHandler for OpPureStaticCallHandler {
             .get(stack.offset.wrapping_add(1))
             .copied()
             .ok_or(ExceptionalHalt::StackUnderflow)?;
-        if !vm.address_is_precompile(&word_to_address(callee)) {
+        let callee = word_to_address(callee);
+        if !vm.address_is_precompile(&callee) || reads_state(vm, callee) {
             return Err(ExceptionalHalt::InvalidOpcode.into());
         }
         OpStaticCallHandler::eval(vm)
     }
+}
+
+/// Whether the precompile at `address` reads state: from Hegota, EIP-8151's
+/// `ecrecover`.
+fn reads_state(vm: &VM<'_>, address: Address) -> bool {
+    vm.env.config.fork >= Fork::Hegota
+        && vm.effective_precompile_address(address) == crate::precompiles::ECRECOVER.address
 }
 
 pub fn address_to_u256(addr: Address) -> U256 {

@@ -167,6 +167,10 @@ pub enum MempoolError {
         "Non-canonical paymaster already sponsors the maximum number of pending frame transactions"
     )]
     FrameTxNonCanonicalPaymasterLimit,
+    #[error(
+        "An address the validation prefix recovers with ecrecover already backs the maximum number of pending frame transactions"
+    )]
+    FrameTxSignerDependencyLimit,
     #[error("EIP-7702 transaction has an empty authorization list")]
     EmptyAuthorizationList,
     #[error("EIP-7702 (type-4) transaction is not valid before Prague")]

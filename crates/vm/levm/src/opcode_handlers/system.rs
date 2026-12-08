@@ -1482,9 +1482,17 @@ impl<'a> VM<'a> {
             let settle_res: Result<(), VMError> =
                 (|| {
                     // The precompile reads the arguments in place in the caller's memory.
-                    let mut ctx_result = guard.vm.execute_precompile_exclusive(
+                    let digest = guard.vm.ecrecover_digest(code_address, &calldata)?;
+                    let ctx_result = guard.vm.execute_precompile_exclusive(
                         code_address,
                         calldata,
+                        gas_limit,
+                        &mut gas_remaining,
+                    )?;
+                    let mut ctx_result = guard.vm.check_ecrecover_signer_code(
+                        code_address,
+                        digest,
+                        ctx_result,
                         gas_limit,
                         &mut gas_remaining,
                     )?;

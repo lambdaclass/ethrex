@@ -3382,12 +3382,24 @@ impl<'a> VM<'a> {
             let state_gas_used_before_precompile = self.state_gas_used;
             let precompile_gas_limit = self.current_call_frame.gas_limit;
             let mut gas_remaining = self.current_call_frame.gas_remaining as u64;
-            let result = self.execute_precompile(
-                self.current_call_frame.code_address,
-                &self.current_call_frame.calldata,
-                precompile_gas_limit,
-                &mut gas_remaining,
-            );
+            let code_address = self.current_call_frame.code_address;
+            let digest = self.ecrecover_digest(code_address, &self.current_call_frame.calldata)?;
+            let result = self
+                .execute_precompile(
+                    code_address,
+                    &self.current_call_frame.calldata,
+                    precompile_gas_limit,
+                    &mut gas_remaining,
+                )
+                .and_then(|ctx_result| {
+                    self.check_ecrecover_signer_code(
+                        code_address,
+                        digest,
+                        ctx_result,
+                        precompile_gas_limit,
+                        &mut gas_remaining,
+                    )
+                });
 
             debug_assert_eq!(
                 self.state_gas_used, state_gas_used_before_precompile,
@@ -4677,6 +4689,99 @@ impl<'a> VM<'a> {
             count_frame(frame);
         }
         Rc::strong_count(buffer) != owned
+    }
+
+    /// EIP-8151 (Hegota+): a successful `ecrecover` also pays for an access to the
+    /// recovered address and a read of its code (cold or warm from the warm set
+    /// before the read, plus one warm access), then warms the address, records it as
+    /// a block access list read and reads its raw code. It returns empty output, as a
+    /// failed recovery does, unless that code is empty or exactly an EIP-7702
+    /// designation. It runs on the precompile's result, so the precompile cache keeps
+    /// holding only what the calldata determines. An unpaid check halts the call out
+    /// of gas and accesses nothing.
+    ///
+    /// During mempool simulation, `digest` is the digest the call recovered from, so
+    /// the observer can record the signer it checked (see [`Self::ecrecover_digest`]).
+    pub(crate) fn check_ecrecover_signer_code(
+        &mut self,
+        code_address: Address,
+        digest: Option<H256>,
+        ctx_result: ContextResult,
+        gas_limit: u64,
+        gas_remaining: &mut u64,
+    ) -> Result<ContextResult, VMError> {
+        if self.env.config.fork < Fork::Hegota
+            || !ctx_result.is_success()
+            || self.effective_precompile_address(code_address) != precompiles::ECRECOVER.address
+        {
+            return Ok(ctx_result);
+        }
+        // A failed recovery returns empty output and reads no state.
+        let Some(signer) = ctx_result
+            .output
+            .as_slice()
+            .get(12..32)
+            .map(Address::from_slice)
+        else {
+            return Ok(ctx_result);
+        };
+
+        let access_cost = if self.substate.is_address_accessed(&signer) {
+            crate::gas_cost::WARM_ADDRESS_ACCESS_COST
+        } else {
+            crate::gas_cost::cold_account_access_cost(self.env.config.fork)
+        };
+        let code_check_cost = access_cost
+            .checked_add(crate::gas_cost::WARM_ADDRESS_ACCESS_COST)
+            .ok_or(InternalError::Overflow)?;
+        if let Err(out_of_gas) =
+            precompiles::increase_precompile_consumed_gas(code_check_cost, gas_remaining)
+        {
+            return Self::handle_precompile_result(Err(out_of_gas), gas_limit, *gas_remaining);
+        }
+
+        self.substate.add_accessed_address(signer);
+        if let Some(recorder) = self.db.bal_recorder.as_mut() {
+            recorder.record_touched_address(signer);
+        }
+        if self.validation_observer.active {
+            let over_sig_hash = digest.is_some_and(|digest| {
+                self.frame_tx_context
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.sig_hash == digest)
+            });
+            self.validation_observer
+                .record_recovered_signer(signer, over_sig_hash);
+        }
+        let code = self.db.get_account_code(signer)?.code();
+        let output = if code.is_empty() || ethrex_common::types::is_eip7702_delegation(code) {
+            ctx_result.output.into_bytes()
+        } else {
+            Bytes::new()
+        };
+        Self::handle_precompile_result(Ok(output), gas_limit, *gas_remaining)
+    }
+
+    /// The digest an `ecrecover` call at `code_address` recovers from (the first word
+    /// of its input, zero-padded), read only while a mempool simulation observes it.
+    pub(crate) fn ecrecover_digest(
+        &self,
+        code_address: Address,
+        calldata: &CallData,
+    ) -> Result<Option<H256>, VMError> {
+        if !self.validation_observer.active
+            || self.effective_precompile_address(code_address) != precompiles::ECRECOVER.address
+        {
+            return Ok(None);
+        }
+        calldata.with_slice(|input| {
+            let mut digest = [0u8; 32];
+            let len = input.len().min(32);
+            if let (Some(to), Some(from)) = (digest.get_mut(..len), input.get(..len)) {
+                to.copy_from_slice(from);
+            }
+            Some(H256(digest))
+        })
     }
 
     /// Exclusive-borrow (`&mut self`) entry point used by EVM `CALL`/`STATICCALL`/`DELEGATECALL`

@@ -3335,6 +3335,15 @@ pub const APPROVE_EXECUTION_AND_PAYMENT: u8 = 0x3;
 /// paymaster address. No canonical paymaster code is recognized, so this
 /// limits sponsored frame txs to one per paymaster in the pool.
 pub const FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER: u8 = 1;
+/// Maximum number of pending frame txs whose validation prefix recovers one
+/// address with `ecrecover` over the transaction's signature hash (EIP-8151).
+/// Recoveries in pay frames count once per paymaster instead of once per
+/// transaction. A local policy value: the EIP fixes no number.
+pub const FRAME_TX_MAX_PENDING_PER_SIGNER: usize = 16;
+/// Like [`FRAME_TX_MAX_PENDING_PER_SIGNER`], for recoveries over any other
+/// digest, which anyone holding an old signature can replay: a separate,
+/// smaller share.
+pub const FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST: usize = 4;
 
 /// Returns the ENTRY_POINT `Address` (0x…00aa) used as caller for
 /// DEFAULT/VERIFY/PROOF frames per EIP-8141.
