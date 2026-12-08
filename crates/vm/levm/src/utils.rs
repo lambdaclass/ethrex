@@ -1363,7 +1363,7 @@ impl<'a> VM<'a> {
     ) -> Result<(Address, bool), VMError> {
         match tx.to() {
             TxKind::Call(address_to) => {
-                substate.add_accessed_address(address_to);
+                substate.warm_tx_recipient(address_to);
 
                 Ok((address_to, false))
             }
@@ -1373,7 +1373,7 @@ impl<'a> VM<'a> {
 
                 let created_address = calculate_create_address(env.origin, sender_nonce);
 
-                substate.add_accessed_address(created_address);
+                substate.warm_tx_recipient(created_address);
                 substate.add_created_account(created_address);
 
                 Ok((created_address, true))

@@ -14,6 +14,8 @@
 
 ### 2026-12-08
 
+- Reduce LEVM transaction overhead by storing initial warm addresses inline and reusing call frame buffers: 2,000-block warm mainnet replay improves mean block time by 0.34%; paired live mainnet validation with a 31 GiB memory limit improves block time 18.49 → 18.17 ms (−1.75% raw, −2.89% net), with p99 down 13.9%.
+
 - Protect execution state by partitioning the RocksDB block cache and disabling cache fills for snap serving: paired live mainnet block time improves 15.073 → 14.896 ms (−1.18% raw, −3.44% net), with 19.4% fewer NVMe read bytes; block time remains neutral under a 31 GiB memory limit.
 
 - Extend reactive read-ahead to wave-2 and non-publishing prelaunch runs, start the server earlier, and separate reactive triggers from store classification: 5,000-block cold mainnet replay total time −8.72%; paired live mainnet block time 20.64 → 20.47 ms (−0.80%), with p99 down 11.0% under a 31 GiB memory limit.
