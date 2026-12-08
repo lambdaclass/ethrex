@@ -1539,6 +1539,9 @@ impl L1Committer {
 }
 
 /// Generate the blob bundle necessary for the EIP-4844 transaction.
+// The newer nightly's `large_unopt_stack_frames` measures the unoptimised frame. Allowing it
+// changes no code.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 pub fn generate_blobs_bundle(
     blocks: &[Block],
     fee_configs: &[FeeConfig],

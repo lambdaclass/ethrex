@@ -1336,12 +1336,13 @@ where
 
 async fn send_disconnect_message(state: &mut Established, reason: Option<DisconnectReason>) {
     let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
-    if let Err(_) = send_with_ack(
+    if send_with_ack(
         state,
         Message::Disconnect(DisconnectMessage { reason }),
         Some(flushed_tx),
     )
     .await
+    .is_err()
     {
         debug!(
             peer=%state.node,

@@ -223,7 +223,7 @@ pub fn light_client_spec_from(
             .map_err(|_| BeaconApiError::Spec(format!("{name}={value}")))
     };
     let mut forks = vec![(0u64, genesis_fork_version)];
-    for (key, _) in spec.iter() {
+    for key in spec.keys() {
         let Some(fork) = key.strip_suffix("_FORK_EPOCH") else {
             continue;
         };

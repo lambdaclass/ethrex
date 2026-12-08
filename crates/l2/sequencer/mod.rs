@@ -46,6 +46,9 @@ pub mod setup;
 pub mod utils;
 
 #[expect(clippy::too_many_arguments)]
+// `SequencerError` is large; boxing it would change the public signature, so the newer
+// nightly's `result_large_err` is allowed here instead.
+#[allow(clippy::result_large_err)]
 pub async fn start_l2(
     store: Store,
     rollup_store: StoreRollup,

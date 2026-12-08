@@ -43,6 +43,9 @@ use super::{
 const ALIGNED_VERIFY_FUNCTION_SIGNATURE: &str =
     "verifyBatchesAligned(uint256,uint256,bytes32[][],bytes32[][])";
 
+// `SequencerError` is large; boxing it would change the public signature, so the newer
+// nightly's `result_large_err` is allowed here instead.
+#[allow(clippy::result_large_err)]
 pub async fn start_l1_proof_verifier(
     cfg: SequencerConfig,
     rollup_store: StoreRollup,
