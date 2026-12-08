@@ -3603,6 +3603,25 @@ fn should_collect_pipeline_gas_breakdowns(is_amsterdam: bool) -> bool {
     is_amsterdam || detailed_pre_amsterdam_gas_diagnostics_enabled()
 }
 
+fn should_flush_streaming_transitions(
+    queue_idle: bool,
+    tx_since_last_flush: usize,
+    flush_threshold: usize,
+    gas_since_last_flush: u64,
+    dirty_slots: usize,
+) -> bool {
+    const STREAM_FLUSH_GAS_THRESHOLD: u64 = 3_000_000;
+    const STREAM_FLUSH_DIRTY_SLOTS_IDLE: usize = 128;
+    const STREAM_FLUSH_DIRTY_SLOTS_FORCE: usize = 512;
+
+    (queue_idle
+        && (tx_since_last_flush >= flush_threshold
+            || gas_since_last_flush >= STREAM_FLUSH_GAS_THRESHOLD
+            || dirty_slots >= STREAM_FLUSH_DIRTY_SLOTS_IDLE))
+        || tx_since_last_flush >= 24
+        || dirty_slots >= STREAM_FLUSH_DIRTY_SLOTS_FORCE
+}
+
 /// Registers a process-wide callback invoked on each persistent worker thread spawned by LEVM's
 /// process-lifetime warming pools (`read-ahead` and `warm-rewarm`), allowing storage backends
 /// (such as RocksDB with `io_uring`) to register those threads for inline batched reads.
@@ -10031,6 +10050,7 @@ impl LEVM {
         // Starts at 2 to account for the two precompile calls done in `Self::prepare_block`.
         // The value itself can be safely changed.
         let mut tx_since_last_flush = 2;
+        let mut gas_since_last_flush: u64 = 0;
         let mut reused_txs = 0_usize;
         #[cfg(feature = "rayon")]
         let same_parent_store = warmed.is_some_and(|w| w.matches_parent_store(&db.store));
@@ -10335,11 +10355,20 @@ impl LEVM {
 
             let remaining_txs = n_txs.saturating_sub(tx_idx + 1);
             let flush_threshold = if remaining_txs <= 16 { 4 } else { 8 };
-            if (queue_length.load(Ordering::Relaxed) == 0 && tx_since_last_flush >= flush_threshold)
-                || tx_since_last_flush >= 24
-            {
+            gas_since_last_flush = gas_since_last_flush.saturating_add(report.gas_used);
+
+            let queue_idle = queue_length.load(Ordering::Relaxed) == 0;
+            let dirty_slots = db.pending_dirty_storage_len();
+            if should_flush_streaming_transitions(
+                queue_idle,
+                tx_since_last_flush,
+                flush_threshold,
+                gas_since_last_flush,
+                dirty_slots,
+            ) {
                 LEVM::send_state_transitions_tx(&merkleizer, db, queue_length)?;
                 tx_since_last_flush = 0;
+                gas_since_last_flush = 0;
             } else {
                 tx_since_last_flush += 1;
             }
@@ -18577,6 +18606,36 @@ mod first_failure_by_key_tests {
             })
         });
         assert_eq!(result, Err((7, 3)));
+    }
+}
+
+#[cfg(test)]
+mod streaming_transition_flush_tests {
+    use super::should_flush_streaming_transitions;
+
+    #[test]
+    fn idle_queue_flushes_on_transaction_gas_or_dirty_slot_threshold() {
+        assert!(!should_flush_streaming_transitions(true, 1, 8, 500_000, 10));
+        assert!(!should_flush_streaming_transitions(
+            true, 7, 8, 2_999_999, 127
+        ));
+        assert!(should_flush_streaming_transitions(true, 8, 8, 500_000, 10));
+        assert!(should_flush_streaming_transitions(true, 4, 4, 500_000, 10));
+        assert!(should_flush_streaming_transitions(true, 1, 8, 3_000_000, 5));
+        assert!(should_flush_streaming_transitions(true, 2, 8, 500_000, 128));
+    }
+
+    #[test]
+    fn busy_queue_flushes_on_forced_transaction_or_dirty_slot_threshold() {
+        assert!(!should_flush_streaming_transitions(
+            false, 23, 8, 3_500_000, 511
+        ));
+        assert!(should_flush_streaming_transitions(
+            false, 24, 8, 500_000, 10
+        ));
+        assert!(should_flush_streaming_transitions(
+            false, 2, 8, 500_000, 512
+        ));
     }
 }
 

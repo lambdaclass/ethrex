@@ -994,6 +994,15 @@ impl GeneralizedDatabase {
     /// falling back to a full per-account storage scan for the current flush (~200 KiB cap).
     const MAX_DIRTY_STORAGE_LOG: usize = 4096;
 
+    #[inline]
+    pub fn pending_dirty_storage_len(&self) -> usize {
+        if self.dirty_storage_overflowed {
+            Self::MAX_DIRTY_STORAGE_LOG
+        } else {
+            self.dirty_storage.len()
+        }
+    }
+
     /// Opts this database into write-only dirty-slot tracking for streaming
     /// [`Self::get_state_transitions_tx`] flushes. Seeds any already-present non-unmodified
     /// storage entries so enabling after pre-population remains exact.
@@ -2467,5 +2476,41 @@ mod tx_reads_tests {
         let _ = db.get_state_transitions().unwrap();
         assert!(db.deployed_code_cache.entries.is_empty());
         assert_eq!(db.deployed_code_cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn pending_dirty_storage_len_normal() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.track_dirty_storage = true;
+        assert_eq!(db.pending_dirty_storage_len(), 0);
+
+        let addr = holder();
+        db.dirty_storage.push((addr, H256::from_low_u64_be(1)));
+        db.dirty_storage.push((addr, H256::from_low_u64_be(2)));
+        assert_eq!(db.pending_dirty_storage_len(), 2);
+    }
+
+    #[test]
+    fn pending_dirty_storage_len_deduplicated() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.track_dirty_storage = true;
+
+        let addr = holder();
+        let slot = H256::from_low_u64_be(42);
+        db.dirty_storage.push((addr, slot));
+        db.dirty_storage.push((addr, slot));
+        assert_eq!(db.pending_dirty_storage_len(), 2);
+    }
+
+    #[test]
+    fn pending_dirty_storage_len_overflowed() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.track_dirty_storage = true;
+        db.dirty_storage_overflowed = true;
+        db.dirty_storage.clear();
+        assert_eq!(
+            db.pending_dirty_storage_len(),
+            GeneralizedDatabase::MAX_DIRTY_STORAGE_LOG
+        );
     }
 }
