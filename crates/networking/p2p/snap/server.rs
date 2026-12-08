@@ -255,8 +255,9 @@ pub async fn process_storage_ranges_request_bounded(
         let mut bytes_used = 0;
 
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
-        // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
-        // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
+        // storage trie, and the byte budget charges only the slots served, so on its own it
+        // would let a list of accounts with one slot each open thousands of tries. Partial
+        // responses are protocol-legal.
         for hashed_address in request.account_hashes.into_iter().take(MAX_SERVE_LOOKUPS) {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
@@ -264,27 +265,44 @@ pub async fn process_storage_ranges_request_bounded(
             let mut account_slots = vec![];
             let mut res_capped = false;
 
-            if let Some(storage_iter) =
-                store.iter_storage_from(request.root_hash, hashed_address, request.starting_hash)?
-            {
-                for (hash, data) in storage_iter {
-                    if cancel.is_cancelled() {
-                        return Err(SnapError::Cancelled);
+            // The spec requires an empty reply when any requested account is absent: skipping
+            // it would shift the later slot lists onto the wrong requested accounts.
+            let Some(storage_iter) = store.iter_storage_from(
+                request.root_hash,
+                hashed_address,
+                request.starting_hash,
+            )?
+            else {
+                return Ok(StorageRanges {
+                    id: request.id,
+                    slots: vec![],
+                    proof: vec![],
+                });
+            };
+            for (hash, data) in storage_iter {
+                if cancel.is_cancelled() {
+                    return Err(SnapError::Cancelled);
+                }
+                debug_assert!(hash >= request.starting_hash);
+                bytes_used += 64_u64; // slot size
+                account_slots.push(StorageSlot { hash, data });
+                if hash >= request.limit_hash || bytes_used >= byte_budget {
+                    if bytes_used >= byte_budget {
+                        res_capped = true;
                     }
-                    debug_assert!(hash >= request.starting_hash);
-                    bytes_used += 64_u64; // slot size
-                    account_slots.push(StorageSlot { hash, data });
-                    if hash >= request.limit_hash || bytes_used >= byte_budget {
-                        if bytes_used >= byte_budget {
-                            res_capped = true;
-                        }
-                        break;
-                    }
+                    break;
                 }
             }
 
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
+            }
+
+            // An account with no slots in the range ends the reply: leaving it out would put
+            // the slot lists of the later accounts at its position. Past the first account the
+            // reply ends with the previous account's range, so this one is not proved either.
+            if account_slots.is_empty() && !slots.is_empty() {
+                break;
             }
 
             // Generate proofs only if the response doesn't contain the full storage range for the account
@@ -302,11 +320,12 @@ pub async fn process_storage_ranges_request_bounded(
                 ));
             }
 
-            // Absent accounts / empty ranges return no slots and aren't included; the
-            // lookup-count cap (not a byte charge) bounds an all-miss `account_hashes` walk.
-            if !account_slots.is_empty() {
-                slots.push(account_slots);
+            // A first account with no slots in the range ends the reply with no slot list, and
+            // with the proof of absence above when the starting hash is not zero.
+            if account_slots.is_empty() {
+                break;
             }
+            slots.push(account_slots);
 
             if bytes_used >= byte_budget {
                 break;
