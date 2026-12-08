@@ -100,6 +100,9 @@ pub enum ExceptionalHalt {
     OutOfBounds,
     #[error("Out Of Gas")]
     OutOfGas,
+    /// EIP-7851: `SETSELFDELEGATE` in an account whose code is not a delegation indicator.
+    #[error("Self Delegate Without Delegation")]
+    SelfDelegateWithoutDelegation,
     #[error("Precompile execution error: {0}")]
     Precompile(#[from] PrecompileError),
 }

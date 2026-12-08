@@ -15,7 +15,7 @@ use ethrex_rlp::{
     structs::{Decoder, Encoder},
 };
 
-use super::GenesisAccount;
+use super::{Fork, GenesisAccount};
 use crate::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
 
 std::thread_local! {
@@ -864,6 +864,25 @@ pub fn is_eip7702_delegation(code: &[u8]) -> bool {
     code.len() == EIP7702_DELEGATED_CODE_LEN && code.starts_with(&EIP7702_DELEGATION_PREFIX)
 }
 
+/// EIP-7851 ECDSA-disabled delegation: `0xef0101 || address`. It executes like an
+/// EIP-7702 designation, but the account's ECDSA key no longer authorizes
+/// transactions or EIP-7702 authorizations.
+/// See <https://eips.ethereum.org/EIPS/eip-7851>.
+pub const ECDSA_DISABLED_DELEGATION_PREFIX: [u8; 3] = [0xef, 0x01, 0x01];
+
+/// Returns true iff `code` is an EIP-7851 ECDSA-disabled delegation
+/// (exactly 23 bytes, prefixed with `0xef0101`).
+pub fn is_ecdsa_disabled_delegation(code: &[u8]) -> bool {
+    code.len() == EIP7702_DELEGATED_CODE_LEN && code.starts_with(&ECDSA_DISABLED_DELEGATION_PREFIX)
+}
+
+/// Returns true iff `code` is a delegation indicator at `fork`: an EIP-7702
+/// designation, and from Hegota also an EIP-7851 ECDSA-disabled delegation. Before
+/// Hegota, `0xef0101 || address` is ordinary code.
+pub fn is_delegation_indicator(code: &[u8], fork: Fork) -> bool {
+    is_eip7702_delegation(code) || (fork >= Fork::Hegota && is_ecdsa_disabled_delegation(code))
+}
+
 impl RLPEncode for AccountInfo {
     fn encode(&self, buf: &mut dyn bytes::BufMut) {
         Encoder::new(buf)
@@ -1247,6 +1266,31 @@ mod test {
         // Real contract code starting with anything else.
         let code = vec![0x60, 0x60, 0x60, 0x40, 0x52 /* ... */];
         assert!(!is_eip7702_delegation(&code));
+    }
+
+    #[test]
+    fn ecdsa_disabled_delegation_is_a_delegation_indicator_from_hegota() {
+        let mut code = Vec::with_capacity(23);
+        code.extend_from_slice(&ECDSA_DISABLED_DELEGATION_PREFIX);
+        code.extend_from_slice(&[0x42; 20]);
+        assert!(is_ecdsa_disabled_delegation(&code));
+        assert!(!is_eip7702_delegation(&code));
+        assert!(is_delegation_indicator(&code, Fork::Hegota));
+        assert!(!is_delegation_indicator(&code, Fork::Amsterdam));
+
+        code.push(0);
+        assert!(!is_ecdsa_disabled_delegation(&code));
+        assert!(!is_delegation_indicator(&code, Fork::Hegota));
+    }
+
+    #[test]
+    fn eip7702_delegation_is_a_delegation_indicator_at_every_fork() {
+        let mut code = Vec::with_capacity(23);
+        code.extend_from_slice(&EIP7702_DELEGATION_PREFIX);
+        code.extend_from_slice(&[0x42; 20]);
+        assert!(!is_ecdsa_disabled_delegation(&code));
+        assert!(is_delegation_indicator(&code, Fork::Prague));
+        assert!(is_delegation_indicator(&code, Fork::Hegota));
     }
 
     // On these targets `compute_jumpdests` runs `by_block`, so the scan it replaces only

@@ -195,7 +195,9 @@ fn failure_reason(error: &VMError) -> String {
             StackUnderflow => "stack underflow",
             StackOverflow => "stack overflow",
             InvalidOpcode => "invalid opcode",
-            VeryLargeNumber | OutOfBounds | Precompile(_) => return error.to_string(),
+            VeryLargeNumber | OutOfBounds | SelfDelegateWithoutDelegation | Precompile(_) => {
+                return error.to_string();
+            }
         },
         _ => return error.to_string(),
     };

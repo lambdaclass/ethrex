@@ -1351,6 +1351,30 @@ impl Mempool {
         Ok(())
     }
 
+    /// Removes every pooled transaction of `senders` other than a frame
+    /// transaction, all under a single write lock. EIP-7851: the ECDSA key of an
+    /// ECDSA-disabled account authorizes no transaction, while its frame
+    /// transactions authenticate through the account's code.
+    pub fn remove_ecdsa_signed_txs_of(&self, senders: &[Address]) -> Result<(), StoreError> {
+        let mut inner = self.write()?;
+        for &sender in senders {
+            let ecdsa_signed: Vec<H256> = inner
+                .txs_by_sender_nonce
+                .range((sender, 0)..=(sender, u64::MAX))
+                .map(|(_, hash)| *hash)
+                .filter(|hash| {
+                    inner.transaction_pool.get(hash).is_some_and(|tx| {
+                        !matches!(tx.transaction(), Transaction::FrameTransaction(_))
+                    })
+                })
+                .collect();
+            for hash in ecdsa_signed {
+                inner.remove_transaction_with_lock(&hash)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Add a blobs bundle to the pool by its blob transaction hash
     pub fn add_blobs_bundle(
         &self,

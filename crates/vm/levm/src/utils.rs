@@ -188,22 +188,24 @@ pub fn word_to_address(word: U256) -> Address {
 
 // ================== EIP-7702 related functions =====================
 
-pub fn code_has_delegation(code: &[u8]) -> Result<bool, VMError> {
-    // Delegate to the canonical predicate in `ethrex-common` so the
-    // EIP-7702 designation check (`0xef0100 || address`, exactly 23 bytes)
-    // has a single source of truth. Signature kept as `&[u8]` for callers.
-    Ok(ethrex_common::types::is_eip7702_delegation(code))
+/// Whether `code` is a delegation indicator whose target execution follows at
+/// `fork`: an EIP-7702 designation (`0xef0100 || address`), and from Hegota also an
+/// EIP-7851 ECDSA-disabled delegation (`0xef0101 || address`).
+pub fn code_has_delegation(code: &[u8], fork: Fork) -> Result<bool, VMError> {
+    Ok(ethrex_common::types::is_delegation_indicator(code, fork))
 }
 
 /// Gets the address inside the bytecode if it has been
 /// delegated as the EIP7702 determines.
 pub fn get_authorized_address_from_code(code: &[u8]) -> Result<Address, VMError> {
-    if code_has_delegation(code)? {
+    if ethrex_common::types::is_eip7702_delegation(code)
+        || ethrex_common::types::is_ecdsa_disabled_delegation(code)
+    {
         let address_bytes = &code
             .get(SET_CODE_DELEGATION_BYTES.len()..)
             .ok_or(InternalError::Slicing)?;
         // It shouldn't panic when doing Address::from_slice()
-        // because the length is checked inside the code_has_delegation() function
+        // because both predicates above check the length
         let address = Address::from_slice(address_bytes);
         Ok(address)
     } else {
@@ -777,7 +779,7 @@ pub fn eip7702_peek_delegation(
     }
     let code_hash = account.info.code_hash;
     let bytecode = db.get_code(code_hash)?.clone();
-    if !follows_delegation(&address, fork) || !code_has_delegation(bytecode.code())? {
+    if !follows_delegation(&address, fork) || !code_has_delegation(bytecode.code(), fork)? {
         return Ok((Some(bytecode), None));
     }
     let auth_address = get_authorized_address_from_code(bytecode.code())?;
@@ -941,7 +943,10 @@ impl<'a> VM<'a> {
             // 5. Verify the code of authority is either empty or already delegated.
             // Check this BEFORE recording to BAL so we can release the borrow on authority_code.
             let authority_code_is_empty = authority_code.is_empty();
-            let delegated_now = code_has_delegation(authority_code.code())?;
+            let delegated_now = code_has_delegation(authority_code.code(), self.env.config.fork)?;
+            // EIP-7851: the ECDSA key of an ECDSA-disabled authority authorizes nothing.
+            let ecdsa_disabled = self.env.config.fork >= Fork::Hegota
+                && ethrex_common::types::is_ecdsa_disabled_delegation(authority_code.code());
             let empty_or_delegated = authority_code_is_empty || delegated_now;
             // First sighting of an authority captures its pre-tx delegation state
             // (EELS `delegated_before_tx` from `get_pre_state_account`).
@@ -957,7 +962,7 @@ impl<'a> VM<'a> {
                 recorder.record_touched_address(authority_address);
             }
 
-            if !empty_or_delegated {
+            if !empty_or_delegated || ecdsa_disabled {
                 continue;
             }
 

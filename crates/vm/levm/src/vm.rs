@@ -109,6 +109,7 @@ pub(crate) struct SubstateCheckpoint {
     logs_len: usize,
     refunded_gas: u64,
     transient_journal_len: usize,
+    pending_delegations_len: usize,
 }
 
 #[derive(Debug, Default)]
@@ -142,6 +143,11 @@ pub struct Substate {
     pub(crate) transient_journal: Vec<((Address, U256), Option<U256>)>,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
+    /// EIP-7851 delegations recorded by `SETSELFDELEGATE` as `(authority, delegate)`,
+    /// in order; a later entry for an authority replaces an earlier one. Written when
+    /// the top-level frame ends without reverting or halting, and dropped with the
+    /// frame that recorded them otherwise.
+    pending_delegations: Vec<(Address, Address)>,
     /// Reusable scratch buffer for large custom-`Crypto` `KECCAK256` (>128B) and precompile
     /// (>256B) snapshots. Lives on `Substate` so `VM::new_pooled_with_substate` /
     /// `reclaim_into_with_substate` reuses its capacity across transactions on bump-allocated
@@ -182,6 +188,7 @@ impl Substate {
             transient_storage: TransientStorage::default(),
             transient_journal: Vec::new(),
             logs: Vec::new(),
+            pending_delegations: Vec::new(),
             keccak_scratch: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -217,6 +224,7 @@ impl Substate {
             logs_len: self.logs.len(),
             refunded_gas: self.refunded_gas,
             transient_journal_len: self.transient_journal.len(),
+            pending_delegations_len: self.pending_delegations.len(),
         });
     }
 
@@ -238,6 +246,8 @@ impl Substate {
         if let Some(cp) = self.checkpoints.pop() {
             self.refunded_gas = cp.refunded_gas;
             self.logs.truncate(cp.logs_len);
+            self.pending_delegations
+                .truncate(cp.pending_delegations_len);
             while self.transient_journal.len() > cp.transient_journal_len {
                 if let Some((key, prev)) = self.transient_journal.pop() {
                     match prev {
@@ -524,6 +534,18 @@ impl Substate {
     #[inline]
     pub fn add_log(&mut self, log: Log) {
         self.logs.push(log);
+    }
+
+    /// Record an EIP-7851 `SETSELFDELEGATE` of `authority` to `delegate`.
+    #[inline]
+    pub(crate) fn add_pending_delegation(&mut self, authority: Address, delegate: Address) {
+        self.pending_delegations.push((authority, delegate));
+    }
+
+    /// Take every pending EIP-7851 delegation, in the order recorded.
+    #[inline]
+    pub(crate) fn take_pending_delegations(&mut self) -> Vec<(Address, Address)> {
+        std::mem::take(&mut self.pending_delegations)
     }
 }
 
@@ -2213,6 +2235,9 @@ impl<'a> VM<'a> {
                     exec_guard.vm.substate.revert_backup();
                 }
             }
+            if context_result.is_success() {
+                exec_guard.vm.commit_pending_delegations()?;
+            }
 
             exec_guard.vm.finalize_execution(context_result)
         })();
@@ -2234,6 +2259,31 @@ impl<'a> VM<'a> {
                 Err(err)
             }
         }
+    }
+
+    /// EIP-7851: write the delegations `SETSELFDELEGATE` left pending, once the
+    /// top-level frame (of a transaction, or of each EIP-8141 frame) ends without
+    /// reverting or halting. A later delegation of an authority replaces an earlier
+    /// one. The write charges no gas.
+    pub(crate) fn commit_pending_delegations(&mut self) -> Result<(), VMError> {
+        let pending = self.substate.take_pending_delegations();
+        for (index, &(authority, delegate)) in pending.iter().enumerate() {
+            if pending
+                .get(index.saturating_add(1)..)
+                .is_some_and(|later| later.iter().any(|(other, _)| *other == authority))
+            {
+                continue;
+            }
+            let code: Bytes = [
+                &ethrex_common::types::ECDSA_DISABLED_DELEGATION_PREFIX[..],
+                delegate.as_bytes(),
+            ]
+            .concat()
+            .into();
+            let code = self.db.build_deployed_code(&code, self.crypto);
+            self.update_account_bytecode(authority, code)?;
+        }
+        Ok(())
     }
 
     /// Execute a frame transaction (EIP-8141).
@@ -2528,7 +2578,9 @@ impl<'a> VM<'a> {
         // The verifier's own code: a delegation designation is not followed, and a
         // verifier whose code is one halts, since that code can change.
         let code = self.db.get_account_code(verifier)?.clone();
-        if code.is_empty() || ethrex_common::types::is_eip7702_delegation(code.code()) {
+        if code.is_empty()
+            || ethrex_common::types::is_delegation_indicator(code.code(), self.env.config.fork)
+        {
             return Ok(false);
         }
 
@@ -3025,6 +3077,7 @@ impl<'a> VM<'a> {
                 while self.substate.backup_depth() >= backup_depth {
                     self.substate.commit_backup();
                 }
+                self.commit_pending_delegations()?;
                 let mut merged_logs = self.substate.current_logs();
                 let logs = merged_logs.split_off(logs_before.min(merged_logs.len()));
                 Ok((
@@ -4305,10 +4358,10 @@ impl<'a> VM<'a> {
     /// BEFORE the handler runs, gated by `self.validation_observer.active`. Byte
     /// values are pinned against `opcodes.rs`.
     ///
-    /// Static bans: `ORIGIN`, `GASPRICE`, `BLOCKHASH`, `COINBASE`, `TIMESTAMP`
-    /// (except when the current frame's target is EXPIRY_VERIFIER), `NUMBER`,
-    /// `PREVRANDAO`, `GASLIMIT`, `BASEFEE`, `BLOBHASH`, `BLOBBASEFEE`, `INVALID`,
-    /// `SELFDESTRUCT`, `BALANCE`, `SELFBALANCE`, `TLOAD`, `TSTORE`, and `CALLCODE`
+    /// Static bans: `GASPRICE`, `BLOCKHASH`, `COINBASE`, `TIMESTAMP` (except when
+    /// the current frame's target is EXPIRY_VERIFIER), `NUMBER`, `PREVRANDAO`,
+    /// `GASLIMIT`, `BASEFEE`, `BLOBBASEFEE`, `SLOTNUM`, `INVALID`, `SELFDESTRUCT`,
+    /// `SETSELFDELEGATE` (EIP-7851), `BALANCE`, `SELFBALANCE`, and `CALLCODE`
     /// in non-deploy prefix frames (ERC-7562 bans CALLCODE in validation;
     /// DELEGATECALL is allowed subject to the CALL-family trace rules in the
     /// handlers). `SSTORE`/`CREATE`/`CREATE2` are allowed only inside the deploy
@@ -4339,6 +4392,7 @@ impl<'a> VM<'a> {
         const SELFDESTRUCT: u8 = 0xFF;
         const BALANCE: u8 = 0x31;
         const SELFBALANCE: u8 = 0x47;
+        const SETSELFDELEGATE: u8 = 0xA7;
         const GAS: u8 = 0x5A;
         const CALL: u8 = 0xF1;
         const CALLCODE: u8 = 0xF2;
@@ -4362,7 +4416,8 @@ impl<'a> VM<'a> {
 
         let banned = match opcode {
             GASPRICE | BLOCKHASH | COINBASE | NUMBER | PREVRANDAO | GASLIMIT | BASEFEE
-            | BLOBBASEFEE | SLOTNUM | INVALID | SELFDESTRUCT | BALANCE | SELFBALANCE => true,
+            | BLOBBASEFEE | SLOTNUM | INVALID | SELFDESTRUCT | SETSELFDELEGATE | BALANCE
+            | SELFBALANCE => true,
             // TIMESTAMP is permitted only when the currently executing contract
             // IS the EXPIRY_VERIFIER predeploy (checked by code_address so the
             // rule tracks the executing contract at every call depth, not just the
@@ -5445,6 +5500,7 @@ impl Substate {
         if self.logs.capacity() > 64 {
             self.logs.shrink_to(0);
         }
+        self.pending_delegations.clear();
         // Keep `keccak_scratch` capacity across transactions in the block so bump-allocated
         // zkVM guests reuse the single buffer instead of re-allocating per transaction.
         self.keccak_scratch.clear_poison();

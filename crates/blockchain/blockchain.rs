@@ -84,7 +84,9 @@ use ethrex_common::types::{
     BlockNumber, Code, FRAME_TX_MAX_VERIFY_GAS, Transaction, synthesize_bal_updates,
     validate_block_body,
 };
-use ethrex_common::types::{EIP7702_DELEGATED_CODE_LEN, is_eip7702_delegation};
+use ethrex_common::types::{
+    EIP7702_DELEGATED_CODE_LEN, is_ecdsa_disabled_delegation, is_eip7702_delegation,
+};
 use ethrex_common::types::{ELASTICITY_MULTIPLIER, P2PTransaction};
 use ethrex_common::types::{Fork, MempoolTransaction};
 use ethrex_common::utils::keccak;
@@ -7697,6 +7699,15 @@ impl Blockchain {
         let accounts = self
             .storage
             .get_account_states_batch_by_root(head.state_root, &senders)?;
+        let retired = if self
+            .storage
+            .get_chain_config()
+            .is_hegota_activated(head.timestamp)
+        {
+            self.ecdsa_disabled_senders(&senders, &accounts)?
+        } else {
+            Vec::new()
+        };
         // Only take the pool's write lock for senders that hold stale txs. A
         // missing account has nonce 0, so none of its txs are stale.
         let stale: Vec<(Address, u64)> = lowest_nonces
@@ -7707,7 +7718,7 @@ impl Blockchain {
                 (lowest_nonce < account_nonce).then_some((sender, account_nonce))
             })
             .collect();
-        if stale.is_empty() {
+        if stale.is_empty() && retired.is_empty() {
             return Ok(());
         }
         if let Some(expected_gen) = expected_generation {
@@ -7719,9 +7730,45 @@ impl Blockchain {
             if self.current_fcu_generation() != expected_gen {
                 return Ok(());
             }
-            return self.mempool.remove_txs_below_nonce(&stale);
+            self.mempool.remove_txs_below_nonce(&stale)?;
+            return self.mempool.remove_ecdsa_signed_txs_of(&retired);
         }
-        self.mempool.remove_txs_below_nonce(&stale)
+        self.mempool.remove_txs_below_nonce(&stale)?;
+        self.mempool.remove_ecdsa_signed_txs_of(&retired)
+    }
+
+    /// The `senders` whose code, in `accounts`, is an EIP-7851 ECDSA-disabled
+    /// delegation: the ECDSA transactions they have pooled can no longer be
+    /// included.
+    fn ecdsa_disabled_senders(
+        &self,
+        senders: &[Address],
+        accounts: &[Option<AccountState>],
+    ) -> Result<Vec<Address>, StoreError> {
+        let mut retired = Vec::new();
+        for (sender, account) in senders.iter().zip(accounts) {
+            let Some(account) = account else {
+                continue;
+            };
+            // Code of any other length cannot be a delegation: skip the code read.
+            if account.code_hash == *EMPTY_KECCAK_HASH
+                || self
+                    .storage
+                    .get_code_metadata(account.code_hash)?
+                    .map(|metadata| metadata.length)
+                    != Some(EIP7702_DELEGATED_CODE_LEN as u64)
+            {
+                continue;
+            }
+            if self
+                .storage
+                .get_account_code(account.code_hash)?
+                .is_some_and(|code| is_ecdsa_disabled_delegation(code.code()))
+            {
+                retired.push(*sender);
+            }
+        }
+        Ok(retired)
     }
 
     /// Re-simulate pending frame transactions (EIP-8141) whose validity may have

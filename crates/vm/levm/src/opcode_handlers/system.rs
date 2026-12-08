@@ -29,6 +29,41 @@ use ethrex_common::{
 };
 use std::mem;
 
+/// Implementation for the `SETSELFDELEGATE` opcode (EIP-7851).
+///
+/// Records `0xef0101 || delegate` as the pending code of the executing account,
+/// written when the top-level frame ends without reverting or halting. The
+/// executing account's own code, not the code it runs, must be a delegation
+/// indicator. A zero `delegate` pushes `0` and records nothing.
+pub struct OpSetSelfDelegateHandler;
+impl OpcodeHandler for OpSetSelfDelegateHandler {
+    #[inline(always)]
+    fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        if vm.current_call_frame.is_static {
+            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+        }
+        let [delegate] = *vm.current_call_frame.stack.pop()?;
+        let delegate = word_to_address(delegate);
+        vm.current_call_frame
+            .increase_consumed_gas(gas_cost::SETSELFDELEGATE)?;
+
+        let authority = vm.current_call_frame.to;
+        let fork = vm.env.config.fork;
+        if !code_has_delegation(vm.db.get_account_code(authority)?.code(), fork)? {
+            return Err(ExceptionalHalt::SelfDelegateWithoutDelegation.into());
+        }
+
+        let recorded = !delegate.is_zero();
+        if recorded {
+            vm.substate.add_pending_delegation(authority, delegate);
+        }
+        vm.current_call_frame
+            .stack
+            .push(U256::from(u8::from(recorded)))?;
+        Ok(OpcodeResult::Continue)
+    }
+}
+
 pub struct OpCallHandler;
 impl OpcodeHandler for OpCallHandler {
     #[inline(always)]
@@ -87,7 +122,7 @@ impl OpcodeHandler for OpCallHandler {
             let code_hash = account.info.code_hash;
             let bytecode = vm.db.get_code(code_hash)?.clone();
             if !crate::utils::follows_delegation(&callee, vm.env.config.fork)
-                || !code_has_delegation(bytecode.code())?
+                || !code_has_delegation(bytecode.code(), vm.env.config.fork)?
             {
                 (Some(bytecode), None)
             } else {

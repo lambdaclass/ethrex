@@ -552,7 +552,9 @@ fn halt_kind(halt: &ExceptionalHalt, target: Option<&Address>) -> HaltKind {
         // (vm/interpreter.py process_create).
         ExceptionalHalt::ContractOutputTooBig => HaltKind::OutOfGas,
         // Names of LEVM's own, which exclusions translate where the spec's class is known.
-        ExceptionalHalt::VeryLargeNumber | ExceptionalHalt::OutOfBounds => named(),
+        ExceptionalHalt::VeryLargeNumber
+        | ExceptionalHalt::OutOfBounds
+        | ExceptionalHalt::SelfDelegateWithoutDelegation => named(),
     }
 }
 

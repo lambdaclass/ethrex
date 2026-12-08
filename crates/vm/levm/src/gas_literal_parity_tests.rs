@@ -908,6 +908,9 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         0xF0 => vec![unchecked("CREATE", &[0, 0, 0])],
         0xF5 => vec![unchecked("CREATE2", &[0, 0, 0, 0])],
         0xFF => vec![unchecked("SELFDESTRUCT", &[cold])],
+        // EIP-7851 SETSELFDELEGATE halts unless the executing account's code is a
+        // delegation indicator, which the code under test here is not.
+        0xA7 => vec![unchecked("SETSELFDELEGATE", &[0])],
         // EIP-8141 frame-transaction opcodes (APPROVE, TXPARAM, FRAMEDATALOAD,
         // FRAMEDATACOPY, FRAMEPARAM, HASCLAIM) need a frame transaction context.
         0xAA | 0xB0..=0xB4 => vec![unchecked(
@@ -1037,7 +1040,7 @@ fn introduced_in(op: u8) -> Option<Fork> {
         0x49 | 0x4A | 0x5C | 0x5D | 0x5E => Some(Fork::Cancun),
         0x1E => Some(Fork::Osaka),
         0x4B | 0xE6 | 0xE7 | 0xE8 => Some(Fork::Amsterdam),
-        0xAA | 0xB0..=0xB4 => Some(Fork::Hegota),
+        0xA7 | 0xAA | 0xB0..=0xB4 => Some(Fork::Hegota),
         _ => None,
     }
 }

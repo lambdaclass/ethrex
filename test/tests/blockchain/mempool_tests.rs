@@ -3822,3 +3822,137 @@ async fn mempool_rejects_a_prefix_state_budget_over_the_cap() {
         "got {result:?}"
     );
 }
+
+// --- EIP-7851: ECDSA-disabled senders ----------------------------------------
+
+mod ecdsa_disabled_senders {
+    use super::*;
+
+    const RETIRED: u64 = 0x7851;
+    const DELEGATED: u64 = 0x7702;
+    const WALLET: u64 = 0x3000;
+
+    fn indicator(prefix: [u8; 3]) -> Bytes {
+        [&prefix[..], Address::from_low_u64_be(WALLET).as_bytes()]
+            .concat()
+            .into()
+    }
+
+    /// A Hegota store holding `RETIRED`, whose code is an ECDSA-disabled
+    /// delegation, and `DELEGATED`, whose code is an EIP-7702 designation.
+    async fn store() -> Store {
+        let account = |code: Bytes| GenesisAccount {
+            code,
+            storage: BTreeMap::new(),
+            balance: U256::from(10u64).pow(18.into()),
+            nonce: 0,
+        };
+        let genesis = Genesis {
+            config: ChainConfig {
+                chain_id: 0,
+                shanghai_time: Some(0),
+                hegota_time: Some(0),
+                ..Default::default()
+            },
+            gas_limit: 100_000_000,
+            alloc: [
+                (
+                    Address::from_low_u64_be(RETIRED),
+                    account(indicator([0xef, 0x01, 0x01])),
+                ),
+                (
+                    Address::from_low_u64_be(DELEGATED),
+                    account(indicator([0xef, 0x01, 0x00])),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let mut store = Store::new("eip7851-test", EngineType::InMemory).expect("Storage setup");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("add genesis state");
+        store
+    }
+
+    fn transfer(nonce: u64) -> Transaction {
+        Transaction::EIP1559Transaction(EIP1559Transaction {
+            nonce,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 10_000_000_000,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::from_low_u64_be(1)),
+            ..Default::default()
+        })
+    }
+
+    fn pool(blockchain: &Blockchain, sender: Address, tx: Transaction) -> H256 {
+        let hash = H256::random();
+        blockchain
+            .mempool
+            .add_transaction(
+                hash,
+                sender,
+                MempoolTransaction::new(tx, sender),
+                None,
+                None,
+            )
+            .expect("add transaction");
+        hash
+    }
+
+    #[tokio::test]
+    async fn mempool_rejects_an_ecdsa_transaction_from_an_ecdsa_disabled_sender() {
+        let blockchain = Blockchain::default_with_store(store().await);
+
+        let retired = blockchain
+            .validate_transaction(&transfer(0), Address::from_low_u64_be(RETIRED))
+            .await;
+        assert!(
+            matches!(retired, Err(MempoolError::SenderIsContract)),
+            "got {retired:?}"
+        );
+        let delegated = blockchain
+            .validate_transaction(&transfer(0), Address::from_low_u64_be(DELEGATED))
+            .await;
+        assert!(
+            !matches!(delegated, Err(MempoolError::SenderIsContract)),
+            "got {delegated:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_head_evicts_the_ecdsa_transactions_of_an_ecdsa_disabled_sender() {
+        let store = store().await;
+        let head = store
+            .get_block_header(0)
+            .expect("read genesis")
+            .expect("genesis header");
+        let blockchain = Blockchain::default_with_store(store);
+        let retired = Address::from_low_u64_be(RETIRED);
+        let delegated = Address::from_low_u64_be(DELEGATED);
+
+        let retired_transfer = pool(&blockchain, retired, transfer(0));
+        let retired_frame_tx = pool(
+            &blockchain,
+            retired,
+            Transaction::FrameTransaction(FrameTransaction {
+                sender: retired,
+                nonce: 1,
+                ..minimal_valid_frame_tx()
+            }),
+        );
+        let delegated_transfer = pool(&blockchain, delegated, transfer(0));
+
+        blockchain
+            .remove_stale_txs(&head)
+            .expect("remove stale txs");
+
+        let pooled = |hash| blockchain.mempool.contains_tx(hash).expect("read pool");
+        assert!(!pooled(retired_transfer), "an ECDSA tx of a retired key");
+        assert!(pooled(retired_frame_tx), "a frame tx authenticates by code");
+        assert!(pooled(delegated_transfer), "an ECDSA-enabled delegation");
+    }
+}

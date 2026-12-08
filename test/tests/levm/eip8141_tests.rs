@@ -2392,6 +2392,27 @@ mod validation_observer_tests {
         );
     }
 
+    /// EIP-7851: `SETSELFDELEGATE` is banned during prefix simulation, as
+    /// `SELFDESTRUCT` is, since it changes the code a pending transaction's
+    /// validation runs.
+    #[test]
+    fn setselfdelegate_is_banned() {
+        let sender = addr(0xA700);
+        // SETSELFDELEGATE(0) then STOP.
+        let code = Bytes::from(vec![0x60, 0x00, 0xA7, 0x00]);
+        let tx = frame_tx_for_obs(
+            sender,
+            vec![verify_frame_obs(sender, 50_000, 0x03, Bytes::new())],
+        );
+        let mut db = build_db(vec![(sender, account_with_code(0, code))]);
+        let (_result, violation) = run(&tx, &mut db, sender, &[0], None);
+        assert_eq!(
+            violation,
+            Some(FrameSimViolation::BannedOpcode(0xA7)),
+            "SETSELFDELEGATE must be a banned opcode during prefix simulation"
+        );
+    }
+
     /// EIP-8141 relaxed the banned list: `ORIGIN` (0x32), `BLOBHASH` (0x49),
     /// `TLOAD` (0x5C) and `TSTORE` (0x5D) were banned originally and are not any
     /// more. None of them can make a prefix pass at admission and then fail in a
