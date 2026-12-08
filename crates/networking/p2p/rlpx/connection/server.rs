@@ -56,6 +56,7 @@ use ethrex_blockchain::{
     sampling::{is_provider_role, pick_random_extra_column},
 };
 use ethrex_common::H256;
+use ethrex_common::constants::EMPTY_TRIE_HASH;
 #[cfg(feature = "l2")]
 use ethrex_common::types::Transaction;
 use ethrex_common::types::block_access_list::BlockAccessList;
@@ -1915,14 +1916,20 @@ async fn handle_incoming_message(
         Message::GetReceipts68(GetReceipts68 { id, block_hashes }) if peer_supports_eth => {
             let mut receipts = Vec::new();
             for hash in block_hashes.iter() {
-                receipts.push(state.storage.get_receipts_for_block(hash).await?);
+                let Some(block_receipts) = stored_receipts(&state.storage, hash, 0).await? else {
+                    break;
+                };
+                receipts.push(block_receipts);
             }
             send(state, Message::Receipts68(Receipts68::new(id, receipts))).await?;
         }
         Message::GetReceipts69(GetReceipts68 { id, block_hashes }) if peer_supports_eth => {
             let mut receipts = Vec::new();
             for hash in block_hashes.iter() {
-                receipts.push(state.storage.get_receipts_for_block(hash).await?);
+                let Some(block_receipts) = stored_receipts(&state.storage, hash, 0).await? else {
+                    break;
+                };
+                receipts.push(block_receipts);
             }
             send(state, Message::Receipts69(Receipts69::new(id, receipts))).await?;
         }
@@ -1939,10 +1946,11 @@ async fn handle_incoming_message(
 
             for (i, hash) in block_hashes.iter().enumerate() {
                 let start_index = if i == 0 { first_block_receipt_index } else { 0 };
-                let block_receipts = state
-                    .storage
-                    .get_receipts_for_block_from_index(hash, start_index, None)
-                    .await?;
+                let Some(block_receipts) =
+                    stored_receipts(&state.storage, hash, start_index).await?
+                else {
+                    break;
+                };
 
                 let mut block_receipt_list = Vec::new();
                 let mut hit_limit = false;
@@ -2619,6 +2627,36 @@ async fn handle_incoming_message(
         message => return Err(PeerConnectionError::MessageNotHandled(format!("{message}"))),
     };
     Ok(())
+}
+
+/// The receipts of `block_hash` from `start_index` on, or `None` if we do not have them:
+/// the block is unknown, or its header commits to receipts that are not stored (as below
+/// the snap-sync pivot). devp2p `eth` ends a `Receipts` response at such a block, as an
+/// empty list there would read as a block without transactions.
+async fn stored_receipts(
+    storage: &Store,
+    block_hash: &H256,
+    start_index: u64,
+) -> Result<Option<Vec<Receipt>>, StoreError> {
+    let receipts = storage
+        .get_receipts_for_block_from_index(block_hash, start_index, None)
+        .await?;
+    if !receipts.is_empty() {
+        return Ok(Some(receipts));
+    }
+    let have_receipts = match storage.get_block_header_by_hash(*block_hash)? {
+        None => false,
+        Some(header) if header.receipts_root == *EMPTY_TRIE_HASH => true,
+        // An index past the end of a stored list is served as an empty list, as geth does.
+        Some(_) => {
+            start_index > 0
+                && !storage
+                    .get_receipts_for_block_from_index(block_hash, 0, Some(1))
+                    .await?
+                    .is_empty()
+        }
+    };
+    Ok(have_receipts.then_some(receipts))
 }
 
 /// Build a `BlockAccessLists` (eth/71, EIP-8159) response for a `GetBlockAccessLists` request.
@@ -3371,7 +3409,7 @@ mod tx_announcement_tests {
 
     /// An established, synced session with a peer speaking `eth_version`, and the receiving end
     /// of its outbound queue, to see what the handler sends back.
-    fn session(eth_version: u8) -> (Established, mpsc::Receiver<Message>) {
+    pub(super) fn session(eth_version: u8) -> (Established, mpsc::Receiver<Message>) {
         let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
         let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
         blockchain.set_synced();
@@ -4005,6 +4043,82 @@ mod tx_announcement_tests {
                 ),
                 "eth/{eth_version}: got {result:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod receipts_serving_tests {
+    use super::tx_announcement_tests::session;
+    use super::*;
+    use ethrex_common::types::{BlockHeader, TxType, compute_receipts_root};
+
+    /// Stores a header committing to `receipts`, and the receipts unless `pruned`.
+    async fn store_block(store: &Store, number: u64, receipts: Vec<Receipt>, pruned: bool) -> H256 {
+        let header = BlockHeader {
+            number,
+            receipts_root: compute_receipts_root(&receipts, &NativeCrypto),
+            ..Default::default()
+        };
+        let hash = header.hash();
+        store.add_block_header(hash, header).await.expect("header");
+        if !pruned {
+            store.add_receipts(hash, receipts).await.expect("receipts");
+        }
+        hash
+    }
+
+    /// A response ends at the first block whose receipts we do not have, and an empty
+    /// block is still served as an empty list.
+    #[tokio::test]
+    async fn receipts_end_at_the_first_block_we_do_not_have() {
+        let receipt = Receipt::new(TxType::EIP1559, true, 21_000, vec![]);
+        let unknown = H256::repeat_byte(0xab);
+        for eth_version in [68, 69, 70] {
+            let (mut state, mut outbound) = session(eth_version);
+            let store = state.storage.clone();
+            let empty = store_block(&store, 1, vec![], false).await;
+            let full = store_block(&store, 2, vec![receipt.clone()], false).await;
+            let pruned = store_block(&store, 3, vec![receipt.clone()], true).await;
+            let second = Receipt::new(TxType::EIP1559, true, 42_000, vec![]);
+            let two = store_block(&store, 4, vec![receipt.clone(), second.clone()], false).await;
+            // (first_block_receipt_index, request, expected); a non-zero index is eth/70 only.
+            let cases = [
+                (0, vec![unknown], vec![]),
+                (0, vec![unknown, empty], vec![]),
+                (0, vec![empty, unknown], vec![vec![]]),
+                (0, vec![full, unknown, full], vec![vec![receipt.clone()]]),
+                (0, vec![empty, full], vec![vec![], vec![receipt.clone()]]),
+                (0, vec![pruned, full], vec![]),
+                (1, vec![two, empty], vec![vec![second.clone()], vec![]]),
+                (1, vec![full, empty], vec![vec![], vec![]]),
+                (1, vec![pruned, full], vec![]),
+            ];
+            for (index, hashes, expected) in cases {
+                let request = match eth_version {
+                    68 if index == 0 => {
+                        Message::GetReceipts68(GetReceipts68::new(1, hashes.clone()))
+                    }
+                    69 if index == 0 => {
+                        Message::GetReceipts69(GetReceipts68::new(1, hashes.clone()))
+                    }
+                    70 => Message::GetReceipts70(GetReceipts70::new(1, index, hashes.clone())),
+                    _ => continue,
+                };
+                handle_incoming_message(&mut state, request)
+                    .await
+                    .expect("served");
+                let served = match outbound.try_recv().expect("a reply") {
+                    Message::Receipts68(reply) => reply.receipts,
+                    Message::Receipts69(reply) => reply.receipts,
+                    Message::Receipts70(reply) => {
+                        assert!(!reply.last_block_incomplete);
+                        reply.receipts
+                    }
+                    other => panic!("unexpected reply {other}"),
+                };
+                assert_eq!(served, expected, "eth/{eth_version} {index} {hashes:?}");
+            }
         }
     }
 }
