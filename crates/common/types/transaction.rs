@@ -115,6 +115,54 @@ impl VerifiedSignerRecord {
             cache.insert_protected(self.tx_hash, self.sender);
         }
     }
+
+    /// Promotes or restores a batch of verified `(tx_hash, sender)` records into
+    /// `GLOBAL_SIGNER_CACHE`'s bounded protected tier, acquiring each shard mutex at most once
+    /// (at most `SIGNER_CACHE_SHARDS` lock acquisitions regardless of batch size). No-op on
+    /// `zkvm` targets.
+    pub fn refresh_batch_in_global_cache<'a>(
+        records: impl IntoIterator<Item = &'a VerifiedSignerRecord>,
+    ) {
+        Self::refresh_batch_in_global_cache_until(records, || false);
+    }
+
+    /// Like [`Self::refresh_batch_in_global_cache`], checking `should_stop` before acquiring each
+    /// shard mutex so an incoming `engine_newPayload` cancellation yields immediately.
+    pub fn refresh_batch_in_global_cache_until<'a>(
+        records: impl IntoIterator<Item = &'a VerifiedSignerRecord>,
+        should_stop: impl Fn() -> bool,
+    ) {
+        #[cfg(target_os = "zkvm")]
+        {
+            let _ = (records, should_stop);
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            if should_stop() {
+                return;
+            }
+            let mut buckets: [Vec<VerifiedSignerRecord>; SIGNER_CACHE_SHARDS] =
+                core::array::from_fn(|_| Vec::new());
+            for &rec in records {
+                let idx = signer_cache_shard_index(&rec.tx_hash);
+                buckets[idx].push(rec);
+            }
+            for (idx, bucket) in buckets.into_iter().enumerate() {
+                if bucket.is_empty() {
+                    continue;
+                }
+                if should_stop() {
+                    break;
+                }
+                let mut cache = GLOBAL_SIGNER_CACHE[idx]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for rec in bucket {
+                    cache.insert_protected(rec.tx_hash, rec.sender);
+                }
+            }
+        }
+    }
 }
 
 /// Opaque, crate-sealed verified canonical transaction digest paired with an immutable snapshot
@@ -254,9 +302,14 @@ static GLOBAL_SIGNER_CACHE: LazyLock<[Mutex<SignerCacheShard>; SIGNER_CACHE_SHAR
 
 #[cfg(not(target_os = "zkvm"))]
 #[inline]
+fn signer_cache_shard_index(tx_hash: &H256) -> usize {
+    (SIGNER_CACHE_SHARD_HASHER.hash_one(tx_hash) as usize) & (SIGNER_CACHE_SHARDS - 1)
+}
+
+#[cfg(not(target_os = "zkvm"))]
+#[inline]
 fn signer_cache_shard(tx_hash: &H256) -> &'static Mutex<SignerCacheShard> {
-    let idx = (SIGNER_CACHE_SHARD_HASHER.hash_one(tx_hash) as usize) & (SIGNER_CACHE_SHARDS - 1);
-    &GLOBAL_SIGNER_CACHE[idx]
+    &GLOBAL_SIGNER_CACHE[signer_cache_shard_index(tx_hash)]
 }
 use rkyv::{Archive, Deserialize as RDeserialize, Serialize as RSerialize};
 use serde::{Serialize, ser::SerializeStruct};
@@ -7108,6 +7161,44 @@ mod tests {
             let canonical_encoded = p2p_tx.encode_canonical_to_vec();
             assert_eq!(p2p_tx.encode_canonical_len(), canonical_encoded.len());
             assert_eq!(canonical_from_fields, canonical_encoded.len());
+        }
+    }
+
+    #[cfg(not(target_os = "zkvm"))]
+    #[test]
+    fn test_verified_signer_record_batch_refresh_restores_protected_entries() {
+        let mut records = Vec::new();
+        for i in 0u64..8 {
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[..8]
+                .copy_from_slice(&0xfeed_0000_0000_0000u64.wrapping_add(i).to_be_bytes());
+            hash_bytes[24..].copy_from_slice(&0xcafe_babe_1234_5678u64.to_be_bytes());
+            let tx_hash = H256::from(hash_bytes);
+            let sender = Address::from_low_u64_be(0x9000 + i);
+            records.push(VerifiedSignerRecord { tx_hash, sender });
+        }
+
+        // First insert via batch refresh, then explicitly evict the first record from its shard's
+        // protected LRU and verify that a second batch refresh restores it cleanly.
+        VerifiedSignerRecord::refresh_batch_in_global_cache(records.iter());
+        let evicted = records[0];
+        {
+            let shard = signer_cache_shard(&evicted.tx_hash);
+            let mut cache = shard.lock().unwrap();
+            assert_eq!(cache.protected.pop(&evicted.tx_hash), Some(evicted.sender));
+            assert!(cache.protected.get(&evicted.tx_hash).is_none());
+        }
+
+        VerifiedSignerRecord::refresh_batch_in_global_cache(records.iter());
+
+        for rec in &records {
+            let shard = signer_cache_shard(&rec.tx_hash);
+            let mut cache = shard.lock().unwrap();
+            assert_eq!(
+                cache.protected.get(&rec.tx_hash).copied(),
+                Some(rec.sender),
+                "batch refresh must restore every verified record into its shard's protected tier"
+            );
         }
     }
 }
