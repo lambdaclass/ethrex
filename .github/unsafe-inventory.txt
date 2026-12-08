@@ -86,7 +86,8 @@
 47 crates/vm/levm/src/basic_block.rs exempt pure Rust (unchecked bytecode/stack access); levm not yet in the Miri job
 12 crates/vm/levm/src/call_frame.rs exempt pure Rust (unchecked stack); levm not yet in the Miri job
 2 crates/vm/levm/src/db/gen_db.rs exempt pure Rust (raw &mut account reborrow); levm not yet in the Miri job
-35 crates/vm/levm/src/memory.rs exempt pure Rust (shared buffer + cached base pointer); levm not yet in the Miri job
+35 crates/vm/levm/src/memory.rs exempt pure Rust (shared buffer + cached base pointer); its growth/refresh paths run under Miri (miri.sh levm, memory::), but levm does not yet deny clippy::undocumented_unsafe_blocks
+3 crates/vm/levm/src/memory/miri_growth_tests.rs exempt test only: the cached accessors under test, run by miri.sh levm; levm does not yet deny clippy::undocumented_unsafe_blocks
 1 crates/vm/levm/src/opcode_handlers/bitwise_comparison.rs exempt pure Rust; levm not yet in the Miri job
 3 crates/vm/levm/src/opcode_handlers/block.rs exempt pure Rust; levm not yet in the Miri job
 1 crates/vm/levm/src/opcode_handlers/dup.rs exempt pure Rust; levm not yet in the Miri job

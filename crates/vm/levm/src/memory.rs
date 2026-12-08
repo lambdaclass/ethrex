@@ -1439,6 +1439,9 @@ pub(crate) fn calculate_memory_size_u64(offset: u64, size: u64) -> Result<u64, V
 }
 
 #[cfg(test)]
+mod miri_growth_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
