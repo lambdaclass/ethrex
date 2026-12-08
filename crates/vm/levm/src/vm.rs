@@ -42,6 +42,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     mem,
+    mem::size_of,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -99,17 +100,16 @@ pub(crate) enum SubstateJournalEntry {
     AccessedSlot(Address, H256),
     SlotOriginal(Address, H256),
     CreatedAccount(Address),
-    TransientStorage {
-        key: (Address, U256),
-        prev: Option<U256>,
-    },
 }
+
+const _: () = assert!(size_of::<SubstateJournalEntry>() <= 64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SubstateCheckpoint {
     journal_len: usize,
     logs_len: usize,
     refunded_gas: u64,
+    transient_journal_len: usize,
 }
 
 #[derive(Debug, Default)]
@@ -138,6 +138,9 @@ pub struct Substate {
     pub refunded_gas: u64,
     /// Transient storage (EIP-1153), cleared at end of transaction.
     pub(crate) transient_storage: TransientStorage,
+    /// Separate undo journal for transient storage mutations, split out of `SubstateJournalEntry`
+    /// so that the main journal entries fit in <= 64 bytes (down from ~96B with inline transient).
+    pub(crate) transient_journal: Vec<((Address, U256), Option<U256>)>,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
     /// Reusable scratch buffer for large custom-`Crypto` `KECCAK256` (>128B) and precompile
@@ -178,6 +181,7 @@ impl Substate {
             created_accounts: FxHashSet::default(),
             refunded_gas: 0,
             transient_storage: TransientStorage::default(),
+            transient_journal: Vec::new(),
             logs: Vec::new(),
             keccak_scratch: std::sync::Mutex::new(Vec::new()),
         }
@@ -213,6 +217,7 @@ impl Substate {
             journal_len: self.journal.len(),
             logs_len: self.logs.len(),
             refunded_gas: self.refunded_gas,
+            transient_journal_len: self.transient_journal.len(),
         });
     }
 
@@ -223,6 +228,7 @@ impl Substate {
     pub fn commit_backup(&mut self) {
         if self.checkpoints.pop().is_some() && self.checkpoints.is_empty() {
             self.journal.clear();
+            self.transient_journal.clear();
         }
     }
 
@@ -233,6 +239,18 @@ impl Substate {
         if let Some(cp) = self.checkpoints.pop() {
             self.refunded_gas = cp.refunded_gas;
             self.logs.truncate(cp.logs_len);
+            while self.transient_journal.len() > cp.transient_journal_len {
+                if let Some((key, prev)) = self.transient_journal.pop() {
+                    match prev {
+                        Some(val) => {
+                            self.transient_storage.insert(key, val);
+                        }
+                        None => {
+                            self.transient_storage.remove(&key);
+                        }
+                    }
+                }
+            }
             while self.journal.len() > cp.journal_len {
                 if let Some(entry) = self.journal.pop() {
                     match entry {
@@ -255,14 +273,6 @@ impl Substate {
                         SubstateJournalEntry::CreatedAccount(addr) => {
                             self.created_accounts.remove(&addr);
                         }
-                        SubstateJournalEntry::TransientStorage { key, prev } => match prev {
-                            Some(val) => {
-                                self.transient_storage.insert(key, val);
-                            }
-                            None => {
-                                self.transient_storage.remove(&key);
-                            }
-                        },
                     }
                 }
             }
@@ -438,10 +448,7 @@ impl Substate {
     pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
         let prev = self.transient_storage.insert((*to, *key), value);
         if !self.checkpoints.is_empty() {
-            self.journal.push(SubstateJournalEntry::TransientStorage {
-                key: (*to, *key),
-                prev,
-            });
+            self.transient_journal.push(((*to, *key), prev));
         }
     }
 
@@ -451,10 +458,7 @@ impl Substate {
             self.transient_storage.clear();
         } else {
             for (key, val) in self.transient_storage.drain() {
-                self.journal.push(SubstateJournalEntry::TransientStorage {
-                    key,
-                    prev: Some(val),
-                });
+                self.transient_journal.push((key, Some(val)));
             }
         }
     }
@@ -1880,7 +1884,9 @@ impl<'a> VM<'a> {
             root_frame_pc: usize,
             root_frame_gas_remaining: i64,
             root_frame_code_address: Address,
-            root_frame_bytecode: Option<Code>,
+            /// `Some(None)` = originally empty canonical default code; `Some(Some(code))` =
+            /// saved non-empty code; `None` = already restored (idempotent if `Drop` retries).
+            root_frame_bytecode: Option<Option<Code>>,
             root_frame_stack: Option<Vec<U256>>,
             root_frame_memory: Option<Vec<u8>>,
             root_frame_sub_return_data: Vec<u8>,
@@ -1931,8 +1937,8 @@ impl<'a> VM<'a> {
                 self.vm.current_call_frame.pc = self.root_frame_pc;
                 self.vm.current_call_frame.gas_remaining = self.root_frame_gas_remaining;
                 self.vm.current_call_frame.code_address = self.root_frame_code_address;
-                if let Some(code) = self.root_frame_bytecode.take() {
-                    self.vm.current_call_frame.bytecode = code;
+                if let Some(saved_code) = self.root_frame_bytecode.take() {
+                    self.vm.current_call_frame.bytecode = saved_code.unwrap_or_default();
                 }
                 self.vm.current_call_frame.stack.clear();
                 if let Some(saved_stack) = self.root_frame_stack.take() {
@@ -2019,7 +2025,16 @@ impl<'a> VM<'a> {
         let root_frame_pc = self.current_call_frame.pc;
         let root_frame_gas_remaining = self.current_call_frame.gas_remaining;
         let root_frame_code_address = self.current_call_frame.code_address;
-        let root_frame_bytecode = self.current_call_frame.bytecode.clone();
+        let root_frame_bytecode = Some(
+            if self.current_call_frame.bytecode.is_empty()
+                && self.current_call_frame.bytecode.hash
+                    == *ethrex_common::constants::EMPTY_KECCAK_HASH
+            {
+                None
+            } else {
+                Some(self.current_call_frame.bytecode.clone())
+            },
+        );
         let root_frame_stack = if self.current_call_frame.stack.is_empty() {
             None
         } else {
@@ -2070,7 +2085,7 @@ impl<'a> VM<'a> {
             root_frame_pc,
             root_frame_gas_remaining,
             root_frame_code_address,
-            root_frame_bytecode: Some(root_frame_bytecode),
+            root_frame_bytecode,
             root_frame_stack,
             root_frame_memory,
             root_frame_sub_return_data,
@@ -5623,30 +5638,44 @@ impl Substate {
         if self.checkpoints.capacity() > 64 {
             self.checkpoints.shrink_to(16);
         }
-        self.selfdestruct_set.clear();
+        if !self.selfdestruct_set.is_empty() {
+            self.selfdestruct_set.clear();
+        }
         if self.selfdestruct_set.capacity() > 64 {
             self.selfdestruct_set.shrink_to(0);
         }
-        self.accessed_addresses.clear();
+        if !self.accessed_addresses.is_empty() {
+            self.accessed_addresses.clear();
+        }
         if self.accessed_addresses.capacity() > 256 {
             self.accessed_addresses.shrink_to(64);
         }
-        self.accessed_storage_slots.clear();
-        if self.accessed_storage_slots.capacity() > 512 {
+        if !self.accessed_storage_slots.is_empty() {
+            self.accessed_storage_slots.clear();
+        }
+        if self.accessed_storage_slots.capacity() > 256 {
             self.accessed_storage_slots.shrink_to(64);
         }
         self.initial_access_list_addresses.clear();
         if self.initial_access_list_addresses.capacity() > 64 {
             self.initial_access_list_addresses.shrink_to(0);
         }
-        self.created_accounts.clear();
+        if !self.created_accounts.is_empty() {
+            self.created_accounts.clear();
+        }
         if self.created_accounts.capacity() > 64 {
             self.created_accounts.shrink_to(0);
         }
         self.refunded_gas = 0;
-        self.transient_storage.clear();
+        if !self.transient_storage.is_empty() {
+            self.transient_storage.clear();
+        }
         if self.transient_storage.capacity() > 64 {
             self.transient_storage.shrink_to(0);
+        }
+        self.transient_journal.clear();
+        if self.transient_journal.capacity() > 64 {
+            self.transient_journal.shrink_to(0);
         }
         self.logs.clear();
         if self.logs.capacity() > 64 {
@@ -6053,6 +6082,126 @@ mod substate_pool_tests {
         assert_eq!(gas_rem, insufficient);
         assert!(res.output.is_empty());
 
+        Ok(())
+    }
+
+    #[test]
+    fn transient_journal_rollback_across_nested_checkpoints() {
+        let addr = Address::from_low_u64_be(0x1234);
+        let key1 = U256::from(1u64);
+        let key2 = U256::from(2u64);
+
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+
+        sub.push_backup();
+        sub.set_transient(&addr, &key1, U256::from(100u64));
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+
+        sub.push_backup();
+        sub.set_transient(&addr, &key1, U256::from(200u64));
+        sub.set_transient(&addr, &key2, U256::from(300u64));
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(200u64));
+        assert_eq!(sub.get_transient(&addr, &key2), U256::from(300u64));
+
+        sub.revert_backup();
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+        assert_eq!(sub.get_transient(&addr, &key2), U256::zero());
+
+        sub.commit_backup();
+        assert!(sub.transient_journal.is_empty());
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+    }
+
+    #[test]
+    fn transient_journal_clear_transient_storage_reverts() {
+        let addr = Address::from_low_u64_be(0xABCD);
+        let key = U256::from(42u64);
+
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        sub.set_transient(&addr, &key, U256::from(999u64));
+
+        sub.push_backup();
+        sub.clear_transient_storage();
+        assert_eq!(sub.get_transient(&addr, &key), U256::zero());
+
+        sub.revert_backup();
+        assert_eq!(sub.get_transient(&addr, &key), U256::from(999u64));
+    }
+
+    #[test]
+    fn clear_for_pool_shrinks_oversized_accessed_storage_slots() {
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        for i in 0..300u64 {
+            sub.accessed_storage_slots.insert(
+                (Address::from_low_u64_be(i), H256::from_low_u64_be(i)),
+                SlotAccess {
+                    warm: true,
+                    original: None,
+                },
+            );
+        }
+        assert!(sub.accessed_storage_slots.capacity() > 256);
+
+        sub.clear_for_pool();
+        assert!(sub.accessed_storage_slots.is_empty());
+        assert!(sub.accessed_storage_slots.capacity() < 300);
+    }
+
+    #[test]
+    fn clear_for_pool_always_clears_subsequent_mutations() {
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        sub.refunded_gas = 42;
+        sub.clear_for_pool();
+        assert_eq!(sub.refunded_gas, 0);
+
+        sub.refunded_gas = 99;
+        sub.clear_for_pool();
+        assert_eq!(sub.refunded_gas, 0);
+    }
+
+    #[test]
+    fn reset_for_reuse_clears_transient_journal() -> Result<(), VMError> {
+        let env = Environment {
+            origin: Address::from_low_u64_be(0x1111),
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+            to: TxKind::Call(Address::from_low_u64_be(0x5555)),
+            ..Default::default()
+        });
+
+        let mut sub = Substate::initialize(&env, &tx)?;
+        sub.transient_journal.push((
+            (Address::from_low_u64_be(1), U256::from(1u64)),
+            Some(U256::from(2u64)),
+        ));
+        sub.refunded_gas = 42;
+        sub.clear_for_pool();
+        assert!(sub.transient_journal.is_empty());
+
+        sub.reset_for_reuse(&env, &tx);
+        assert!(sub.transient_journal.is_empty());
+        assert_eq!(sub.refunded_gas, 0);
         Ok(())
     }
 }

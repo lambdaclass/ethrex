@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-12-08
+
+- Reduce LEVM call and transaction overhead by combining memory expansion with calldata views, reusing callee lookups, skipping disabled-tracer storage allocation and canonical empty-code snapshots, and separating transient-storage undo entries from the main journal: 2,000-block mainnet replay with 24 threads and warm caches improves block time 13.09 → 12.93 ms (−1.18%); a 377-block paired live mainnet soak improves 15.27 → 14.53 ms (−4.85%, 95% CI [−7.40%, −2.18%]), with p99 down 6.32% on a node limited to 31 GiB RAM.
+
 ### 2026-12-07
 
 - Keep `STORAGE_FLATKEYVALUE` reads enabled on upgraded legacy unversioned databases (`last_written == [0xff]` without `fkv_wipe_clean_version` and with no active deep-reorg marker) instead of falling back permanently to storage trie walks, while preserving `storage_flat_reads_wipe_safe()` accuracy, deep-reorg invalidation/clean rebuilds, unrecognized-version guards, and opt-in strict mode via `ETHREX_STRICT_FKV_WIPE_CLEAN=1`.

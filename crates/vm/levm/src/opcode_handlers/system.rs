@@ -68,19 +68,36 @@ impl OpcodeHandler for OpCallHandler {
         if address_was_cold {
             vm.substate.add_accessed_address(callee);
         }
-        // `address_is_empty` only feeds gates that also require `value != 0`,
-        // so skip the read entirely when value is zero (matches EELS' gating
-        // of `is_account_alive` on `value != 0`).
+        // Fetch `callee` once and reuse it for both the positive-value emptiness check and
+        // EIP-7702 delegation detection. Zero-value CALLs skip the emptiness check (matching
+        // EELS' gating of `is_account_alive` on `value != 0`), while still loading `callee`
+        // to inspect its code for delegation.
+        let account = vm.db.get_account(callee)?;
         let address_is_empty = if value.is_zero() {
             false
         } else {
-            vm.db.get_account(callee)?.is_empty()
+            account.is_empty()
         };
         // Detect a 7702 delegation without reading the delegate account: per
         // EELS the delegate access cost is gas-checked first, so an OOG must
         // not leak the delegate read into execution witnesses (EIP-8025).
-        let (callee_code, delegation) =
-            eip7702_peek_delegation(vm.db, &vm.substate, callee, vm.env.config.fork)?;
+        let (callee_code, delegation) = if !account.has_code() {
+            (None, None)
+        } else {
+            let code_hash = account.info.code_hash;
+            let bytecode = vm.db.get_code(code_hash)?.clone();
+            if !code_has_delegation(bytecode.code())? {
+                (Some(bytecode), None)
+            } else {
+                let auth_address = get_authorized_address_from_code(bytecode.code())?;
+                let access_cost = if vm.substate.is_address_accessed(&auth_address) {
+                    gas_cost::WARM_ADDRESS_ACCESS_COST
+                } else {
+                    gas_cost::cold_account_access_cost(vm.env.config.fork)
+                };
+                (Some(bytecode), Some((auth_address, access_cost)))
+            }
+        };
         let is_delegation_7702 = delegation.is_some();
         let (eip7702_gas_consumed, code_address) = match delegation {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
@@ -203,14 +220,14 @@ impl OpcodeHandler for OpCallHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(geth_cost);
         }
 
-        // Resize memory: this is necessary for multiple reasons:
-        //   - Make sure the memory is expanded.
-        //   - When there is return data, preallocate it because it won't be possible while the next
-        //     call frame is active.
-        vm.current_call_frame.memory.resize(new_memory_size)?;
+        // Resize memory and build calldata view in one pass.
+        let data = vm.current_call_frame.memory.resize_and_calldata_view(
+            new_memory_size,
+            args_offset,
+            args_len,
+        )?;
 
         // Trace CALL operation.
-        let data = vm.get_calldata(args_offset, args_len)?;
         vm.tracer.enter(
             CallType::CALL,
             vm.current_call_frame.to,
@@ -345,14 +362,14 @@ impl OpcodeHandler for OpCallCodeHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(geth_cost);
         }
 
-        // Resize memory: this is necessary for multiple reasons:
-        //   - Make sure the memory is expanded.
-        //   - When there is return data, preallocate it because it won't be possible while the next
-        //     call frame is active.
-        vm.current_call_frame.memory.resize(new_memory_size)?;
+        // Resize memory and build calldata view in one pass.
+        let data = vm.current_call_frame.memory.resize_and_calldata_view(
+            new_memory_size,
+            args_offset,
+            args_len,
+        )?;
 
         // Trace CALL operation.
-        let data = vm.get_calldata(args_offset, args_len)?;
         vm.tracer.enter(
             CallType::CALLCODE,
             vm.current_call_frame.to,
@@ -468,14 +485,14 @@ impl OpcodeHandler for OpDelegateCallHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(geth_cost);
         }
 
-        // Resize memory: this is necessary for multiple reasons:
-        //   - Make sure the memory is expanded.
-        //   - When there is return data, preallocate it because it won't be possible while the next
-        //     call frame is available.
-        vm.current_call_frame.memory.resize(new_memory_size)?;
+        // Resize memory and build calldata view in one pass.
+        let data = vm.current_call_frame.memory.resize_and_calldata_view(
+            new_memory_size,
+            args_offset,
+            args_len,
+        )?;
 
         // Trace CALL operation.
-        let data = vm.get_calldata(args_offset, args_len)?;
         // In this trace the `from` is the current contract, we don't want the `from` to be,
         // for example, the EOA that sent the transaction.
         vm.tracer.enter(
@@ -593,14 +610,14 @@ impl OpcodeHandler for OpStaticCallHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(geth_cost);
         }
 
-        // Resize memory: this is necessary for multiple reasons:
-        //   - Make sure the memory is expanded.
-        //   - When there is return data, preallocate it because it won't be possible while the next
-        //     call frame is active.
-        vm.current_call_frame.memory.resize(new_memory_size)?;
+        // Resize memory and build calldata view in one pass.
+        let data = vm.current_call_frame.memory.resize_and_calldata_view(
+            new_memory_size,
+            args_offset,
+            args_len,
+        )?;
 
         // Trace CALL operation.
-        let data = vm.get_calldata(args_offset, args_len)?;
         vm.tracer.enter(
             CallType::STATICCALL,
             vm.current_call_frame.to,
@@ -1852,11 +1869,6 @@ impl<'a> VM<'a> {
         self.recycle_initcode(bytecode);
 
         Ok(())
-    }
-
-    /// A call's arguments, read in place in the caller's memory rather than copied.
-    fn get_calldata(&mut self, offset: usize, size: usize) -> Result<CallData, VMError> {
-        self.current_call_frame.memory.calldata_view(offset, size)
     }
 
     /// Returns a finished CREATE frame's initcode buffers to the pool, except those something
