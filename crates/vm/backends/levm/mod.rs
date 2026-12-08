@@ -7,8 +7,9 @@ use super::{
 };
 use crate::system_contracts::{
     AMSTERDAM_REQUEST_PREDEPLOYS, BEACON_ROOTS_ADDRESS, BUILDER_DEPOSIT_CONTRACT_ADDRESS,
-    BUILDER_EXIT_CONTRACT_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
-    HISTORY_STORAGE_ADDRESS, PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS,
+    BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
+    CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, HEGOTA_REQUEST_PREDEPLOYS, HISTORY_STORAGE_ADDRESS,
+    PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
     WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
 };
 use crate::{EvmError, ExecutionResult, SimulationTxError};
@@ -16797,6 +16798,40 @@ impl LEVM {
         }
     }
 
+    /// Dequeues the EIP-8483 post-quantum registration requests queued in the
+    /// predeploy at `predeploy`, by a system call with empty calldata. Missing
+    /// code or a failed call invalidates the block.
+    pub(crate) fn dequeue_pq_registration_requests(
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        predeploy: Address,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+    ) -> Result<ExecutionReport, EvmError> {
+        if let VMType::L2(_) = vm_type {
+            return Err(EvmError::InvalidEVM(
+                "dequeue_pq_registration_requests should not be called for L2 VM".to_string(),
+            ));
+        }
+
+        let report = generic_system_contract_levm(
+            block_header,
+            Bytes::new(),
+            db,
+            predeploy,
+            SYSTEM_ADDRESS,
+            vm_type,
+            crypto,
+        )?;
+
+        match report.result {
+            TxResult::Success => Ok(report),
+            TxResult::Revert(vm_error) => Err(EvmError::SystemContractCallFailed(format!(
+                "REVERT when dequeuing post-quantum registration requests from {predeploy:#x} with error: {vm_error:?}. According to EIP-8483, the revert of this system call invalidates the block.",
+            ))),
+        }
+    }
+
     pub fn create_access_list(
         mut tx: GenericTransaction,
         header: &BlockHeader,
@@ -16919,13 +16954,15 @@ pub fn generic_system_contract_levm(
     // The error that should be returned for the relevant contracts is indicated in the following:
     // https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7002.md#empty-code-failure
     // https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7251.md#empty-code-failure
-    // EIP-8282 applies the same empty-code-failure rule to the builder deposit/exit predeploys.
-    // No extra fork guard is needed here: builder predeploy addresses only reach this function via
-    // extract_all_requests_levm, which gates them on fork >= Amsterdam, so a Prague/Osaka block
-    // never passes a builder address to this check.
+    // EIP-8282 applies the same empty-code-failure rule to the builder deposit/exit predeploys,
+    // and EIP-8483 to the post-quantum registration predeploys.
+    // No extra fork guard is needed here: these predeploy addresses only reach this function via
+    // extract_all_requests_levm, which gates them on their fork, so an earlier block never passes
+    // one of them to this check.
     if PRAGUE_SYSTEM_CONTRACTS
         .iter()
         .chain(AMSTERDAM_REQUEST_PREDEPLOYS.iter())
+        .chain(HEGOTA_REQUEST_PREDEPLOYS.iter())
         .any(|contract| contract.address == contract_address)
         && db.get_account_code(contract_address)?.is_empty()
     {
@@ -16970,6 +17007,8 @@ struct SystemRequestsData {
     withdrawals_data: Vec<u8>,
     consolidation_data: Vec<u8>,
     amsterdam_builder_data: Option<(Vec<u8>, Vec<u8>)>,
+    /// EIP-8483 validator and builder post-quantum registration request data (Hegota+).
+    hegota_pq_registration_data: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Runs the DB-mutating Prague/Amsterdam system request calls (`read_withdrawal_requests`,
@@ -17012,10 +17051,36 @@ fn extract_system_requests_levm(
     } else {
         None
     };
+    // EIP-8483: after the EIP-8282 builder exits, the post-quantum registration
+    // requests of validators and then of builders.
+    let hegota_pq_registration_data = if fork >= Fork::Hegota {
+        let validator_data: Vec<u8> = LEVM::dequeue_pq_registration_requests(
+            header,
+            db,
+            VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+            vm_type,
+            crypto,
+        )?
+        .output
+        .into();
+        let builder_data: Vec<u8> = LEVM::dequeue_pq_registration_requests(
+            header,
+            db,
+            BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+            vm_type,
+            crypto,
+        )?
+        .output
+        .into();
+        Some((validator_data, builder_data))
+    } else {
+        None
+    };
     Ok(Some(SystemRequestsData {
         withdrawals_data,
         consolidation_data,
         amsterdam_builder_data,
+        hegota_pq_registration_data,
     }))
 }
 
@@ -17028,17 +17093,17 @@ fn finish_all_requests_levm(
         .ok_or(EvmError::InvalidDepositRequest)?;
     let withdrawals = Requests::from_withdrawals_data(sys.withdrawals_data);
     let consolidation = Requests::from_consolidation_data(sys.consolidation_data);
-    let mut requests = Vec::with_capacity(if sys.amsterdam_builder_data.is_some() {
-        5
-    } else {
-        3
-    });
+    let mut requests = Vec::with_capacity(7);
     requests.push(deposits);
     requests.push(withdrawals);
     requests.push(consolidation);
     if let Some((builder_deposit_data, builder_exit_data)) = sys.amsterdam_builder_data {
         requests.push(Requests::from_builder_deposit_data(builder_deposit_data));
         requests.push(Requests::from_builder_exit_data(builder_exit_data));
+    }
+    if let Some((validator_data, builder_data)) = sys.hegota_pq_registration_data {
+        requests.push(Requests::ValidatorPqRegistration(validator_data));
+        requests.push(Requests::BuilderPqRegistration(builder_data));
     }
     Ok(requests)
 }
@@ -18040,6 +18105,17 @@ mod burned_fees_tests {
             .with_account(
                 BUILDER_EXIT_CONTRACT_ADDRESS.address,
                 U256::zero(),
+                Some(stop.clone()),
+            )
+            // EIP-8483 (Hegota, so LStar) registration predeploys require non-empty code.
+            .with_account(
+                VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+                U256::zero(),
+                Some(stop.clone()),
+            )
+            .with_account(
+                BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+                U256::zero(),
                 Some(stop),
             );
         GeneralizedDatabase::new(Arc::new(mock))
@@ -18112,6 +18188,17 @@ mod burned_fees_tests {
             )
             .with_account(
                 BUILDER_EXIT_CONTRACT_ADDRESS.address,
+                U256::zero(),
+                Some(stop.clone()),
+            )
+            // EIP-8483 (Hegota, so LStar) registration predeploys require non-empty code.
+            .with_account(
+                VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+                U256::zero(),
+                Some(stop.clone()),
+            )
+            .with_account(
+                BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
                 U256::zero(),
                 Some(stop),
             )

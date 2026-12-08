@@ -19,6 +19,10 @@ const CONSOLIDATION_TYPE: u8 = 0x02;
 // (BUILDER_DEPOSIT_REQUEST_TYPE = 0x03, BUILDER_EXIT_REQUEST_TYPE = 0x04).
 const BUILDER_DEPOSIT_TYPE: u8 = 0x03;
 const BUILDER_EXIT_TYPE: u8 = 0x04;
+// EIP-8483 post-quantum registration request types. Provisional: the final values
+// are coordinated with the consensus layer.
+const VALIDATOR_PQ_REGISTRATION_TYPE: u8 = 0x05;
+const BUILDER_PQ_REGISTRATION_TYPE: u8 = 0x06;
 
 #[derive(Clone, Debug)]
 pub struct EncodedRequests(pub Bytes);
@@ -69,6 +73,8 @@ pub enum Requests {
     Consolidation(Vec<u8>),
     BuilderDeposit(Vec<u8>),
     BuilderExit(Vec<u8>),
+    ValidatorPqRegistration(Vec<u8>),
+    BuilderPqRegistration(Vec<u8>),
 }
 
 impl Requests {
@@ -88,6 +94,14 @@ impl Requests {
                 .chain(data.iter().cloned())
                 .collect(),
             Requests::BuilderExit(data) => std::iter::once(BUILDER_EXIT_TYPE)
+                .chain(data.iter().cloned())
+                .collect(),
+            Requests::ValidatorPqRegistration(data) => {
+                std::iter::once(VALIDATOR_PQ_REGISTRATION_TYPE)
+                    .chain(data.iter().cloned())
+                    .collect()
+            }
+            Requests::BuilderPqRegistration(data) => std::iter::once(BUILDER_PQ_REGISTRATION_TYPE)
                 .chain(data.iter().cloned())
                 .collect(),
         };

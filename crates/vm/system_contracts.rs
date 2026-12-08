@@ -72,7 +72,28 @@ pub const BUILDER_EXIT_CONTRACT_ADDRESS: SystemContract = SystemContract {
     active_since_fork: Amsterdam,
 };
 
-pub const SYSTEM_CONTRACTS: [SystemContract; 7] = [
+// EIP-8483 post-quantum registration request predeploys. The EIP sets no
+// addresses yet: these are provisional, the addresses at which the EIP-7997
+// factory deploys the contracts' current initialization code.
+pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
+    address: H160([
+        0x00, 0x00, 0xCB, 0x47, 0x7F, 0xCD, 0xAF, 0xCE, 0x22, 0x30, 0x7A, 0x89, 0xF9, 0x90, 0xBF,
+        0xF8, 0xF8, 0x77, 0x95, 0xAA,
+    ]),
+    name: "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+    active_since_fork: Hegota,
+};
+
+pub const BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
+    address: H160([
+        0x00, 0x00, 0x18, 0x97, 0x3C, 0x6A, 0xDD, 0xCD, 0x2A, 0xBD, 0xDE, 0x52, 0x1F, 0x97, 0xBC,
+        0x7B, 0xC5, 0xF4, 0xB9, 0xA3,
+    ]),
+    name: "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+    active_since_fork: Hegota,
+};
+
+pub const SYSTEM_CONTRACTS: [SystemContract; 9] = [
     BEACON_ROOTS_ADDRESS,
     HISTORY_STORAGE_ADDRESS,
     DEPOSIT_CONTRACT_ADDRESS,
@@ -80,6 +101,8 @@ pub const SYSTEM_CONTRACTS: [SystemContract; 7] = [
     CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
     BUILDER_DEPOSIT_CONTRACT_ADDRESS,
     BUILDER_EXIT_CONTRACT_ADDRESS,
+    VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
+    BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
 ];
 
 pub fn system_contracts_for_fork(fork: Fork) -> impl Iterator<Item = SystemContract> {
@@ -99,6 +122,13 @@ pub const PRAGUE_SYSTEM_CONTRACTS: [SystemContract; 2] = [
 pub const AMSTERDAM_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
     BUILDER_DEPOSIT_CONTRACT_ADDRESS,
     BUILDER_EXIT_CONTRACT_ADDRESS,
+];
+
+// EIP-8483 request predeploys, active from Hegota, under the same rule: empty
+// code at either address on a Hegota+ block invalidates the block.
+pub const HEGOTA_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
+    VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
+    BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
 ];
 
 // The EIP-8141 expiry verifier is an ordinary contract, created by a keyless

@@ -14,10 +14,12 @@ use ethrex_common::{
     H160, H256,
     types::{
         Block, BlockHeader, ChainConfig, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis,
+        GenesisAccount,
     },
     validate_burned_fees,
 };
 use ethrex_storage::{EngineType, Store};
+use ethrex_vm::system_contracts::HEGOTA_REQUEST_PREDEPLOYS;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -33,6 +35,18 @@ async fn setup_store(lstar: bool) -> Store {
     if lstar {
         genesis.config.hegota_time = Some(0);
         genesis.config.lstar_time = Some(0);
+        // EIP-8483: a Hegota block calls the post-quantum registration predeploys.
+        for predeploy in HEGOTA_REQUEST_PREDEPLOYS {
+            genesis.alloc.insert(
+                predeploy.address,
+                GenesisAccount {
+                    code: Bytes::from_static(&[0x00]),
+                    storage: Default::default(),
+                    balance: Default::default(),
+                    nonce: 1,
+                },
+            );
+        }
     }
     let mut store = Store::new("store.db", EngineType::InMemory).expect("in-memory store");
     store.add_initial_state(genesis).await.expect("genesis");

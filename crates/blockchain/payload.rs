@@ -3734,6 +3734,22 @@ mod burned_fees_payload_tests {
     use ethrex_vm::compute_burned_fees;
     use std::path::Path;
 
+    /// LStar comes after Hegota, whose blocks call the EIP-8483 registration
+    /// predeploys: give them code, which the execution-api genesis lacks.
+    pub(super) fn allocate_hegota_request_predeploys(genesis: &mut Genesis) {
+        for predeploy in ethrex_vm::system_contracts::HEGOTA_REQUEST_PREDEPLOYS {
+            genesis.alloc.insert(
+                predeploy.address,
+                ethrex_common::types::GenesisAccount {
+                    code: Bytes::from_static(&[0x00]),
+                    storage: Default::default(),
+                    balance: Default::default(),
+                    nonce: 1,
+                },
+            );
+        }
+    }
+
     /// Load the execution-api genesis (has all Prague system contracts deployed) and
     /// override the chain config to add Amsterdam / LStar activation timestamps.
     fn load_genesis_with_forks(amsterdam: bool, lstar: bool) -> Genesis {
@@ -3748,6 +3764,9 @@ mod burned_fees_payload_tests {
         // Amsterdam/LStar require slot_number in the genesis header; set it here.
         if amsterdam || lstar {
             genesis.slot_number = Some(0);
+        }
+        if lstar {
+            allocate_hegota_request_predeploys(&mut genesis);
         }
         genesis
     }
@@ -4095,6 +4114,9 @@ mod payload_lifecycle_tests {
         genesis.config.lstar_time = lstar.then_some(0);
         if amsterdam || lstar {
             genesis.slot_number = Some(0);
+        }
+        if lstar {
+            super::burned_fees_payload_tests::allocate_hegota_request_predeploys(&mut genesis);
         }
         genesis
     }
