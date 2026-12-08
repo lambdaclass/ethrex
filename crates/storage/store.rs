@@ -3,7 +3,7 @@ use crate::backend::rocksdb::RocksDBBackend;
 use crate::{
     STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
     api::{
-        StorageBackend, StorageReadView, StorageWriteBatch,
+        SpeculativeBatchResult, SstFilterProbe, StorageBackend, StorageReadView, StorageWriteBatch,
         tables::{
             ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
             BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES,
@@ -3644,6 +3644,37 @@ impl Store {
     /// stores, sized to the detected memory limit otherwise ([`flat_state_cache_budget_for`]).
     pub fn flat_state_cache_budget(&self) -> FlatStateCacheBudget {
         self.flat_state_cache_budget
+    }
+
+    /// Lock-free sample of the backend block cache `(usage_bytes, capacity_bytes)`, or `None`
+    /// when the backend does not expose a bounded block cache.
+    pub fn block_cache_usage_and_capacity(&self) -> Option<(u64, u64)> {
+        self.backend.block_cache_usage_and_capacity()
+    }
+
+    /// Best-effort enumeration of live L1..L6 SST filter/index warmup probe keys for the
+    /// prioritized `tables` (capped at `max_keys`), aborting promptly when `should_stop()` fires.
+    pub fn hot_sst_filter_probe_keys(
+        &self,
+        tables: &[&'static str],
+        max_keys: usize,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<SstFilterProbe>, StoreError> {
+        self.backend
+            .hot_sst_filter_probe_keys(tables, max_keys, should_stop)
+    }
+
+    /// Warms a small batch of SST filter/index probe keys on a short-lived live (non-snapshot)
+    /// read view on `ReadLane::Speculative`, checking `should_stop` before starting and between
+    /// fallback point reads.
+    pub fn warm_sst_probe_batch_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(usize, usize, bool), StoreError> {
+        self.backend
+            .warm_sst_probe_batch_until(table, keys, should_stop)
     }
 
     /// Whether the flat key-value table has been generated in full.
@@ -9537,7 +9568,7 @@ impl Store {
     /// `latest_block_header`'s recent-state table (avoiding `HeadStateReads` lock overhead
     /// for block execution and prewarming, which keep their own caches).
     pub fn unshared_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
-        match self.pin_state_inner(state_root, false, false, None)? {
+        match self.pin_state_inner(state_root, false, ReadViewMode::Normal, None)? {
             PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
                 store: self.clone(),
                 pinned: Arc::from(pinned),
@@ -9550,7 +9581,7 @@ impl Store {
     /// from the very first lookup (including disk-root binding and root existence verification),
     /// preventing speculative warm-start setup from polluting RocksDB's shared block cache.
     pub fn state_view_no_cache(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
-        match self.pin_state_inner(state_root, false, true, None)? {
+        match self.pin_state_inner(state_root, false, ReadViewMode::NoCache, None)? {
             PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
                 store: self.clone(),
                 pinned: Arc::from(pinned),
@@ -9571,7 +9602,35 @@ impl Store {
         if should_stop() {
             return Ok(TryStateViewOutcome::Cancelled);
         }
-        match self.pin_state_inner(state_root, false, true, Some(should_stop))? {
+        match self.pin_state_inner(state_root, false, ReadViewMode::NoCache, Some(should_stop))? {
+            PinStateOutcome::Ready(pinned) => Ok(TryStateViewOutcome::Ready(Box::new(StateView {
+                store: self.clone(),
+                pinned: Arc::from(pinned),
+            }))),
+            PinStateOutcome::Unavailable => Ok(TryStateViewOutcome::Unavailable),
+            PinStateOutcome::Pending => Ok(TryStateViewOutcome::Pending),
+            PinStateOutcome::Contended => Ok(TryStateViewOutcome::Contended),
+            PinStateOutcome::Cancelled => Ok(TryStateViewOutcome::Cancelled),
+        }
+    }
+
+    /// Bounded, non-blocking, cancellable speculative state pin whose setup and scalar reads
+    /// strictly enforce `fill_cache = false` and `MAX_TRIE_NODE_RLP_BYTES`, while its underlying
+    /// `speculative_multi_get_until` supports dynamic per-round `fill_cache` control.
+    pub fn try_state_view_speculative(
+        &self,
+        state_root: H256,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<TryStateViewOutcome, StoreError> {
+        if should_stop() {
+            return Ok(TryStateViewOutcome::Cancelled);
+        }
+        match self.pin_state_inner(
+            state_root,
+            false,
+            ReadViewMode::Speculative,
+            Some(should_stop),
+        )? {
             PinStateOutcome::Ready(pinned) => Ok(TryStateViewOutcome::Ready(Box::new(StateView {
                 store: self.clone(),
                 pinned: Arc::from(pinned),
@@ -9607,7 +9666,7 @@ impl Store {
     /// matching layer chain or reorg overlay, returns `Ok(None)` so block execution never builds
     /// an unreachable child layer on top of an isolated `EmptyReadView`.
     pub fn extendable_state_view(&self, state_root: H256) -> Result<Option<StateView>, StoreError> {
-        match self.pin_state_inner(state_root, true, false, None)? {
+        match self.pin_state_inner(state_root, true, ReadViewMode::Normal, None)? {
             PinStateOutcome::Ready(pinned) => Ok(Some(StateView {
                 store: self.clone(),
                 pinned: Arc::from(pinned),
@@ -9681,7 +9740,7 @@ impl Store {
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
     /// node does not hold that state.
     fn pin_state(&self, state_root: H256) -> Result<Option<PinnedState>, StoreError> {
-        match self.pin_state_inner(state_root, false, false, None)? {
+        match self.pin_state_inner(state_root, false, ReadViewMode::Normal, None)? {
             PinStateOutcome::Ready(pinned) => Ok(Some(*pinned)),
             _ => Ok(None),
         }
@@ -9691,7 +9750,7 @@ impl Store {
         &self,
         state_root: H256,
         require_extendable: bool,
-        no_cache: bool,
+        view_mode: ReadViewMode,
         should_stop: Option<&dyn Fn() -> bool>,
     ) -> Result<PinStateOutcome, StoreError> {
         if should_stop.is_some_and(|f| f()) {
@@ -9725,11 +9784,7 @@ impl Store {
                     return Ok(PinStateOutcome::Cancelled);
                 }
                 let raw_view = self.backend.begin_snapshot_read()?;
-                let read_view: Arc<dyn StorageReadView> = if no_cache {
-                    Arc::new(NoCacheReadView(raw_view))
-                } else {
-                    raw_view
-                };
+                let read_view = wrap_read_view(raw_view, view_mode);
                 (Vec::new(), cache, read_view, start.generation)
             } else {
                 let FlatReadView {
@@ -9739,11 +9794,7 @@ impl Store {
                     commit_generation,
                     ..
                 } = self.bind_empty_state_snapshot()?;
-                let read_view: Arc<dyn StorageReadView> = if no_cache {
-                    Arc::new(NoCacheReadView(disk))
-                } else {
-                    disk
-                };
+                let read_view = wrap_read_view(disk, view_mode);
                 (last_written, cache, read_view, commit_generation)
             };
             let pinned_root = cache.pin_root(state_root);
@@ -9783,7 +9834,7 @@ impl Store {
             disk: read_view,
             commit_generation,
             reaches_disk_root,
-        } = match self.try_bind_flat_reads_inner(state_root, false, no_cache, should_stop)? {
+        } = match self.try_bind_flat_reads_inner(state_root, false, view_mode, should_stop)? {
             BindFlatReadsOutcome::Ready(view) => view,
             BindFlatReadsOutcome::Unavailable => return Ok(PinStateOutcome::Unavailable),
             BindFlatReadsOutcome::Pending => return Ok(PinStateOutcome::Pending),
@@ -9815,7 +9866,17 @@ impl Store {
             pinned_root.clone(),
             last_written.clone(),
         )?;
-        if !trie_holds_root(&state_trie, state_root)? {
+        let holds_root = if matches!(view_mode, ReadViewMode::Speculative | ReadViewMode::NoCache) {
+            trie_holds_root_bounded(
+                &pinned_root,
+                read_view.as_ref(),
+                state_root,
+                MAX_TRIE_NODE_RLP_BYTES,
+            )?
+        } else {
+            trie_holds_root(&state_trie, state_root)?
+        };
+        if !holds_root {
             return Ok(PinStateOutcome::Unavailable);
         }
         if should_stop.is_some_and(|f| f()) {
@@ -10505,7 +10566,7 @@ impl Store {
     /// Keys the flat tables cannot answer are read from the trie through the same view, so
     /// both kinds of key in one batch come from the same state.
     fn bind_flat_reads(&self, state_root: H256) -> Result<FlatReadView, StoreError> {
-        match self.try_bind_flat_reads_inner(state_root, true, false, None)? {
+        match self.try_bind_flat_reads_inner(state_root, true, ReadViewMode::Normal, None)? {
             BindFlatReadsOutcome::Ready(view) => Ok(view),
             _ => Err(StoreError::Custom(format!(
                 "cannot read state {state_root:#x}: its layers do not lead to the disk root"
@@ -10514,7 +10575,7 @@ impl Store {
     }
 
     fn try_bind_flat_reads(&self, state_root: H256) -> Result<Option<FlatReadView>, StoreError> {
-        match self.try_bind_flat_reads_inner(state_root, false, false, None)? {
+        match self.try_bind_flat_reads_inner(state_root, false, ReadViewMode::Normal, None)? {
             BindFlatReadsOutcome::Ready(view) => Ok(Some(view)),
             _ => Ok(None),
         }
@@ -10524,7 +10585,7 @@ impl Store {
         &self,
         state_root: H256,
         err_on_unreachable: bool,
-        no_cache: bool,
+        view_mode: ReadViewMode,
         should_stop: Option<&dyn Fn() -> bool>,
     ) -> Result<BindFlatReadsOutcome, StoreError> {
         let non_blocking = should_stop.is_some();
@@ -10595,11 +10656,7 @@ impl Store {
             #[cfg(test)]
             flat_read_cache_cloned();
             let raw_disk = self.backend.begin_snapshot_read()?;
-            let disk: Arc<dyn StorageReadView> = if no_cache {
-                Arc::new(NoCacheReadView(raw_disk))
-            } else {
-                raw_disk
-            };
+            let disk = wrap_read_view(raw_disk, view_mode);
             // Verify `fkv_table_gen` did not advance while opening the snapshot; if a flat-KV
             // clear or reorg invalidation overlapped, disable all flat-KV reads on this view so
             // it never trusts stale flags against a cleared table. Also re-check
@@ -10648,7 +10705,12 @@ impl Store {
             if should_stop.is_some_and(|f| f()) {
                 return Ok(BindFlatReadsOutcome::Cancelled);
             }
-            let disk_root = disk_state_root(disk.as_ref())?;
+            let disk_root =
+                if matches!(view_mode, ReadViewMode::Speculative | ReadViewMode::NoCache) {
+                    disk_state_root_bounded(disk.as_ref(), MAX_TRIE_NODE_RLP_BYTES)?
+                } else {
+                    disk_state_root(disk.as_ref())?
+                };
             let reaches_disk_root = trie_cache.chain_passes_through(state_root, disk_root);
             #[cfg(test)]
             let reaches_disk_root = reaches_disk_root || FLAT_READ_CHECKS_OFF.get();
@@ -11272,6 +11334,85 @@ fn disk_state_root(view: &dyn StorageReadView) -> Result<H256, StoreError> {
     root_of_row(view.get(ACCOUNT_TRIE_NODES, &[])?.as_deref())
 }
 
+/// Bounded zero-copy variant of [`disk_state_root`] using `get_pinned_no_cache_with` so
+/// speculative state-pin setup never fills the block cache and rejects oversized root rows before
+/// copying or RLP-decoding them.
+fn disk_state_root_bounded(
+    view: &dyn StorageReadView,
+    max_bytes: usize,
+) -> Result<H256, StoreError> {
+    let mut result: Option<Result<H256, StoreError>> = None;
+    view.get_pinned_no_cache_with(ACCOUNT_TRIE_NODES, &[], &mut |bytes| {
+        if bytes.len() > max_bytes {
+            result = Some(Err(StoreError::Custom(format!(
+                "disk state root node exceeds max size ({} bytes > {max_bytes})",
+                bytes.len()
+            ))));
+        } else {
+            result = Some(root_of_row(Some(bytes)));
+        }
+    })?;
+    match result {
+        Some(res) => res,
+        None => Ok(EMPTY_TRIE_HASH),
+    }
+}
+
+/// Bounded zero-copy variant of [`trie_holds_root`] checking `PinnedTrieRoot` -> overlay ->
+/// `get_pinned_no_cache_with` without filling block cache or copying oversized root rows.
+fn trie_holds_root_bounded(
+    pinned_root: &PinnedTrieRoot,
+    view: &dyn StorageReadView,
+    state_root: H256,
+    max_bytes: usize,
+) -> Result<bool, StoreError> {
+    let mut layer_res: Option<Result<H256, StoreError>> = None;
+    if pinned_root
+        .get_with(&[], |bytes| {
+            if bytes.len() > max_bytes {
+                layer_res = Some(Err(StoreError::Custom(format!(
+                    "layered state root node exceeds max size ({} bytes > {max_bytes})",
+                    bytes.len()
+                ))));
+            } else if bytes.is_empty() {
+                layer_res = Some(Ok(EMPTY_TRIE_HASH));
+            } else {
+                layer_res = Some(root_of_row(Some(bytes)));
+            }
+        })
+        .is_some()
+    {
+        return Ok(layer_res.transpose()?.unwrap_or(EMPTY_TRIE_HASH) == state_root);
+    }
+    if let Some(res) = pinned_root.lookup_overlay_with(&[], |opt| match opt {
+        None => Ok(EMPTY_TRIE_HASH),
+        Some(bytes) if bytes.len() > max_bytes => Err(StoreError::Custom(format!(
+            "overlay state root node exceeds max size ({} bytes > {max_bytes})",
+            bytes.len()
+        ))),
+        Some([]) => Ok(EMPTY_TRIE_HASH),
+        Some(bytes) => root_of_row(Some(bytes)),
+    }) {
+        return Ok(res? == state_root);
+    }
+    Ok(disk_state_root_bounded(view, max_bytes)? == state_root)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadViewMode {
+    Normal,
+    NoCache,
+    Speculative,
+}
+
+fn wrap_read_view(raw: Arc<dyn StorageReadView>, mode: ReadViewMode) -> Arc<dyn StorageReadView> {
+    match mode {
+        ReadViewMode::Normal => raw,
+        ReadViewMode::NoCache => Arc::new(NoCacheReadView(raw)),
+        ReadViewMode::Speculative => Arc::new(SpeculativeReadView(raw)),
+    }
+}
+
 /// Outcome of [`Store::warm_account_code_speculative`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeculativeCodeWarm {
@@ -11339,6 +11480,90 @@ impl StorageReadView for NoCacheReadView {
     ) -> (usize, usize, bool) {
         self.0
             .warm_multi_get_until(table, keys, should_stop, attempted_counter)
+    }
+
+    fn speculative_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        _fill_cache: bool,
+        max_value_bytes: Option<usize>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> SpeculativeBatchResult {
+        self.0
+            .speculative_multi_get_until(table, keys, false, max_value_bytes, should_stop)
+    }
+
+    fn prefix_iterator(
+        &self,
+        table: &'static str,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError> {
+        self.0.prefix_iterator(table, prefix)
+    }
+
+    fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.first_key(table)
+    }
+
+    fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.last_key(table)
+    }
+}
+
+/// Read-view adapter for speculative state pins: routes ALL scalar and setup reads through
+/// `get_pinned_no_cache_with` (`fill_cache = false`), while forwarding `speculative_multi_get_until`
+/// with caller-supplied per-round `fill_cache` control.
+struct SpeculativeReadView(Arc<dyn StorageReadView>);
+
+impl StorageReadView for SpeculativeReadView {
+    fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut out = None;
+        self.0.get_pinned_no_cache_with(table, key, &mut |bytes| {
+            out = Some(bytes.to_vec());
+        })?;
+        Ok(out)
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.0.get_pinned_no_cache_with(table, key, f)
+    }
+
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        self.0.get_pinned_no_cache_with(table, key, f)
+    }
+
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
+        self.0
+            .warm_multi_get_until(table, keys, should_stop, attempted_counter)
+    }
+
+    fn speculative_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        fill_cache: bool,
+        max_value_bytes: Option<usize>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> SpeculativeBatchResult {
+        self.0
+            .speculative_multi_get_until(table, keys, fill_cache, max_value_bytes, should_stop)
     }
 
     fn prefix_iterator(
@@ -11525,6 +11750,221 @@ pub enum VerifiedSlotLookup {
     Present(U256),
     Absent,
     Cancelled,
+}
+
+/// Hard upper bound on a single RLP-encoded trie node accepted by speculative verified walks.
+pub const MAX_TRIE_NODE_RLP_BYTES: usize = 64 * 1024;
+
+/// Cryptographically authenticated storage-trie owner token bound to the [`StateView`]'s pinned
+/// `state_root` and `address`. Can ONLY be constructed inside `ethrex-storage` after verifying
+/// the account leaf against `state_root`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedStorageOwner {
+    state_root: H256,
+    address: Address,
+    hashed_address: H256,
+    storage_root: H256,
+}
+
+impl VerifiedStorageOwner {
+    #[inline]
+    pub fn state_root(&self) -> H256 {
+        self.state_root
+    }
+
+    #[inline]
+    pub fn address(&self) -> Address {
+        self.address
+    }
+
+    #[inline]
+    pub fn hashed_address(&self) -> H256 {
+        self.hashed_address
+    }
+
+    #[inline]
+    pub fn storage_root(&self) -> H256 {
+        self.storage_root
+    }
+
+    #[inline]
+    pub fn has_empty_storage(&self) -> bool {
+        self.storage_root == EMPTY_TRIE_HASH
+    }
+}
+
+/// Per-item outcome of [`StateView::verified_accounts_batch`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum VerifiedAccountBatchItem {
+    Present {
+        state: AccountState,
+        owner: VerifiedStorageOwner,
+    },
+    Absent,
+    Error(String),
+}
+
+/// Per-item outcome of [`StateView::verified_storage_slots_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifiedSlotBatchItem {
+    Present(U256),
+    Absent,
+    Error(String),
+}
+
+/// Outcome of a level-by-level batched cryptographically verified trie lookup.
+#[derive(Debug)]
+pub enum VerifiedBatchOutcome<T> {
+    Completed {
+        items: Vec<T>,
+        disk_nodes_read: usize,
+        filled_disk_nodes: usize,
+        memo_hits: usize,
+        layer_hits: usize,
+        backend_errors: usize,
+    },
+    Cancelled {
+        filled_disk_nodes: usize,
+    },
+    Deferred {
+        filled_disk_nodes: usize,
+    },
+}
+
+/// Key identifying a disk-verified interior MPT node within a single immutable pinned snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VerifiedNodeKey {
+    table_id: u8,
+    physical_key: Vec<u8>,
+    expected_hash: H256,
+}
+
+/// Byte- and entry-bounded, pin-scoped memoization cache of cryptographically hash-verified
+/// **disk** interior MPT nodes (`Branch` and `Extension` only).
+///
+/// Always bound to a single [`PinnedState::id`] (automatically cleared on pin change) and ONLY
+/// consulted after `PinnedTrieRoot` and deep-reorg overlay lookup miss, so it can never mask a
+/// newer pin's layer/overlay tombstone, empty row, or corrupt row.
+pub struct VerifiedNodeCache {
+    pin_id: Option<u64>,
+    nodes: HashMap<VerifiedNodeKey, Arc<Node>>,
+    max_entries: usize,
+    max_bytes: usize,
+    used_bytes: usize,
+}
+
+impl VerifiedNodeCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            pin_id: None,
+            nodes: HashMap::with_capacity(max_entries.min(1_024)),
+            max_entries,
+            max_bytes,
+            used_bytes: 0,
+        }
+    }
+
+    fn bind_pin(&mut self, pin_id: u64) {
+        if self.pin_id != Some(pin_id) {
+            self.nodes.clear();
+            self.used_bytes = 0;
+            self.pin_id = Some(pin_id);
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[inline]
+    fn get(&self, table_id: u8, physical_key: &[u8], expected_hash: H256) -> Option<Arc<Node>> {
+        let key = VerifiedNodeKey {
+            table_id,
+            physical_key: physical_key.to_vec(),
+            expected_hash,
+        };
+        self.nodes.get(&key).map(Arc::clone)
+    }
+
+    fn estimate_interior_node_bytes(physical_key_len: usize, node: &Node) -> Option<usize> {
+        let base = std::mem::size_of::<VerifiedNodeKey>()
+            + physical_key_len
+            + std::mem::size_of::<Arc<Node>>()
+            + std::mem::size_of::<Node>()
+            + 64;
+        match node {
+            Node::Branch(branch) => Some(
+                base.saturating_add(16 * std::mem::size_of::<NodeRef>())
+                    .saturating_add(branch.value.capacity()),
+            ),
+            Node::Extension(ext) => Some(base.saturating_add(ext.prefix.len())),
+            Node::Leaf(_) => None,
+        }
+    }
+
+    fn insert_verified_disk_interior(
+        &mut self,
+        table_id: u8,
+        physical_key: Vec<u8>,
+        expected_hash: H256,
+        node: Arc<Node>,
+    ) {
+        if self.nodes.len() >= self.max_entries {
+            return;
+        }
+        let Some(est) = Self::estimate_interior_node_bytes(physical_key.len(), &node) else {
+            return;
+        };
+        if self.used_bytes.saturating_add(est) > self.max_bytes {
+            return;
+        }
+        let key = VerifiedNodeKey {
+            table_id,
+            physical_key,
+            expected_hash,
+        };
+        if self.nodes.contains_key(&key) {
+            return;
+        }
+        self.used_bytes = self.used_bytes.saturating_add(est);
+        self.nodes.insert(key, node);
+    }
+}
+
+struct BatchTrieWalker {
+    query_idx: usize,
+    owner_prefix: Option<[u8; 66]>,
+    full_path: [u8; 65],
+    pos: usize,
+    expected_hash: H256,
+    steps: usize,
+    current_node: Option<Arc<Node>>,
+}
+
+impl BatchTrieWalker {
+    fn build_physical_key(&self) -> Vec<u8> {
+        let slice = &self.full_path[..self.pos];
+        match &self.owner_prefix {
+            Some(prefix) => {
+                let mut key = Vec::with_capacity(66 + slice.len());
+                key.extend_from_slice(prefix);
+                key.extend_from_slice(slice);
+                key
+            }
+            None => slice.to_vec(),
+        }
+    }
 }
 
 struct PinnedState {
@@ -12047,6 +12487,679 @@ impl StateView {
             keys,
             &expiry,
         )
+    }
+
+    /// Level-by-level batched cryptographically hash-verified account lookup against
+    /// `self.pinned.state_root` with flat-KV leaf shortcuts disabled.
+    ///
+    /// - Verifies `keccak(rlp) == expected_hash` on the state trie root and EVERY hashed child
+    ///   node before decoding or inserting interior nodes into `node_cache`.
+    /// - Preserves exact `PinnedTrieRoot` layer -> overlay -> snapshot disk precedence; empty
+    ///   layer rows and overlay tombstones are terminal proof errors (never falling through).
+    /// - Routes disk misses strictly on `ReadLane::Speculative` via
+    ///   [`StorageReadView::speculative_multi_get_until`] with dynamic `fill_cache`.
+    /// - Returns one [`VerifiedAccountBatchItem`] per input address in input order, including
+    ///   opaque [`VerifiedStorageOwner`] tokens bound to `self.pinned.state_root`.
+    pub fn verified_accounts_batch(
+        &self,
+        addresses: &[Address],
+        node_cache: &mut VerifiedNodeCache,
+        allow_fill_cache: &dyn Fn(usize) -> bool,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> VerifiedBatchOutcome<VerifiedAccountBatchItem> {
+        if should_stop() {
+            return VerifiedBatchOutcome::Cancelled {
+                filled_disk_nodes: 0,
+            };
+        }
+        let state_root = self.pinned.state_root;
+        if addresses.is_empty() {
+            return VerifiedBatchOutcome::Completed {
+                items: Vec::new(),
+                disk_nodes_read: 0,
+                filled_disk_nodes: 0,
+                memo_hits: 0,
+                layer_hits: 0,
+                backend_errors: 0,
+            };
+        }
+        if state_root == EMPTY_TRIE_HASH {
+            return VerifiedBatchOutcome::Completed {
+                items: vec![VerifiedAccountBatchItem::Absent; addresses.len()],
+                disk_nodes_read: 0,
+                filled_disk_nodes: 0,
+                memo_hits: 0,
+                layer_hits: 0,
+                backend_errors: 0,
+            };
+        }
+
+        let mut hashed_addrs = Vec::with_capacity(addresses.len());
+        let mut walkers = Vec::with_capacity(addresses.len());
+        for (idx, &addr) in addresses.iter().enumerate() {
+            let hashed = hash_address_fixed(&addr);
+            let full_path = account_leaf_key(&hashed);
+            hashed_addrs.push(hashed);
+            walkers.push(BatchTrieWalker {
+                query_idx: idx,
+                owner_prefix: None,
+                full_path,
+                pos: 0,
+                expected_hash: state_root,
+                steps: 0,
+                current_node: None,
+            });
+        }
+
+        self.walk_verified_trie_batch(
+            ACCOUNT_TRIE_NODES,
+            0,
+            addresses.len(),
+            walkers,
+            node_cache,
+            allow_fill_cache,
+            should_stop,
+            |idx, rlp| match AccountState::decode(rlp) {
+                Ok(state) => VerifiedAccountBatchItem::Present {
+                    owner: VerifiedStorageOwner {
+                        state_root,
+                        address: addresses[idx],
+                        hashed_address: hashed_addrs[idx],
+                        storage_root: state.storage_root,
+                    },
+                    state,
+                },
+                Err(err) => VerifiedAccountBatchItem::Error(format!(
+                    "failed to decode verified account state: {err}"
+                )),
+            },
+            || VerifiedAccountBatchItem::Absent,
+            VerifiedAccountBatchItem::Error,
+        )
+    }
+
+    /// Level-by-level batched cryptographically hash-verified storage slot lookup requiring
+    /// opaque [`VerifiedStorageOwner`] tokens authenticated against `self.pinned.state_root`.
+    ///
+    /// - Rejects any query whose `owner.state_root() != self.pinned.state_root` with `Error`
+    ///   (never returning `Absent` for an unauthenticated or stale owner token).
+    /// - Verifies `keccak(rlp) == expected_hash` on every storage trie root and hashed child
+    ///   node with flat-KV leaf shortcuts disabled.
+    pub fn verified_storage_slots_batch(
+        &self,
+        queries: &[(VerifiedStorageOwner, H256)],
+        node_cache: &mut VerifiedNodeCache,
+        allow_fill_cache: &dyn Fn(usize) -> bool,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> VerifiedBatchOutcome<VerifiedSlotBatchItem> {
+        if should_stop() {
+            return VerifiedBatchOutcome::Cancelled {
+                filled_disk_nodes: 0,
+            };
+        }
+        let state_root = self.pinned.state_root;
+        if queries.is_empty() {
+            return VerifiedBatchOutcome::Completed {
+                items: Vec::new(),
+                disk_nodes_read: 0,
+                filled_disk_nodes: 0,
+                memo_hits: 0,
+                layer_hits: 0,
+                backend_errors: 0,
+            };
+        }
+
+        let mut pre_resolved: Vec<Option<VerifiedSlotBatchItem>> = vec![None; queries.len()];
+        let mut walkers = Vec::with_capacity(queries.len());
+        for (idx, &(owner, slot)) in queries.iter().enumerate() {
+            if owner.state_root != state_root {
+                pre_resolved[idx] = Some(VerifiedSlotBatchItem::Error(format!(
+                    "verified storage owner state_root mismatch: expected {state_root:#x}, got {:#x}",
+                    owner.state_root
+                )));
+                continue;
+            }
+            if state_root == EMPTY_TRIE_HASH || owner.storage_root == EMPTY_TRIE_HASH {
+                pre_resolved[idx] = Some(VerifiedSlotBatchItem::Absent);
+                continue;
+            }
+            let mut owner_prefix = [0u8; 66];
+            owner_prefix[..65].copy_from_slice(&account_leaf_key(&owner.hashed_address));
+            owner_prefix[65] = 17;
+            let hashed_slot = H256::from(hash_key_fixed(&slot));
+            let full_path = account_leaf_key(&hashed_slot);
+            walkers.push(BatchTrieWalker {
+                query_idx: idx,
+                owner_prefix: Some(owner_prefix),
+                full_path,
+                pos: 0,
+                expected_hash: owner.storage_root,
+                steps: 0,
+                current_node: None,
+            });
+        }
+
+        if walkers.is_empty() {
+            let items = pre_resolved
+                .into_iter()
+                .map(|opt| opt.unwrap_or(VerifiedSlotBatchItem::Absent))
+                .collect();
+            return VerifiedBatchOutcome::Completed {
+                items,
+                disk_nodes_read: 0,
+                filled_disk_nodes: 0,
+                memo_hits: 0,
+                layer_hits: 0,
+                backend_errors: 0,
+            };
+        }
+
+        match self.walk_verified_trie_batch(
+            STORAGE_TRIE_NODES,
+            1,
+            queries.len(),
+            walkers,
+            node_cache,
+            allow_fill_cache,
+            should_stop,
+            |_idx, rlp| match U256::decode(rlp) {
+                Ok(val) => VerifiedSlotBatchItem::Present(val),
+                Err(err) => VerifiedSlotBatchItem::Error(format!(
+                    "failed to decode verified storage value: {err}"
+                )),
+            },
+            || VerifiedSlotBatchItem::Absent,
+            VerifiedSlotBatchItem::Error,
+        ) {
+            VerifiedBatchOutcome::Completed {
+                mut items,
+                disk_nodes_read,
+                filled_disk_nodes,
+                memo_hits,
+                layer_hits,
+                backend_errors,
+            } => {
+                for (idx, preset) in pre_resolved.into_iter().enumerate() {
+                    if let Some(item) = preset {
+                        items[idx] = item;
+                    }
+                }
+                VerifiedBatchOutcome::Completed {
+                    items,
+                    disk_nodes_read,
+                    filled_disk_nodes,
+                    memo_hits,
+                    layer_hits,
+                    backend_errors,
+                }
+            }
+            VerifiedBatchOutcome::Cancelled { filled_disk_nodes } => {
+                VerifiedBatchOutcome::Cancelled { filled_disk_nodes }
+            }
+            VerifiedBatchOutcome::Deferred { filled_disk_nodes } => {
+                VerifiedBatchOutcome::Deferred { filled_disk_nodes }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_verified_trie_batch<T>(
+        &self,
+        table: &'static str,
+        table_id: u8,
+        total_queries: usize,
+        mut active: Vec<BatchTrieWalker>,
+        node_cache: &mut VerifiedNodeCache,
+        allow_fill_cache: &dyn Fn(usize) -> bool,
+        should_stop: &(dyn Fn() -> bool + Sync),
+        decode_value: impl Fn(usize, &[u8]) -> T,
+        make_absent: impl Fn() -> T,
+        make_error: impl Fn(String) -> T,
+    ) -> VerifiedBatchOutcome<T> {
+        const MAX_STEPS: usize = 65;
+        let pinned = &self.pinned;
+        // Scope disk-node memoization strictly to this immutable pinned snapshot id.
+        node_cache.bind_pin(pinned.id);
+        let mut results: Vec<Option<T>> = (0..total_queries).map(|_| None).collect();
+        let mut disk_nodes_read = 0usize;
+        let mut filled_disk_nodes = 0usize;
+        let mut memo_hits = 0usize;
+        let mut layer_hits = 0usize;
+        let mut backend_errors = 0usize;
+
+        while !active.is_empty() {
+            if should_stop() {
+                return VerifiedBatchOutcome::Cancelled { filled_disk_nodes };
+            }
+
+            // Phase 1: advance walkers that already carry a decoded node (inline child or node
+            // verified in the previous step). Never consult `node_cache` before checking
+            // `PinnedTrieRoot` and deep-reorg overlay precedence in Phase 2.
+            let mut need_lookup: Vec<BatchTrieWalker> = Vec::with_capacity(active.len());
+            for mut walker in active {
+                let mut resolved_outcome: Option<T> = None;
+                loop {
+                    let Some(node) = walker.current_node.take() else {
+                        break;
+                    };
+                    if walker.steps > MAX_STEPS {
+                        resolved_outcome =
+                            Some(make_error("trie walk exceeded max depth".to_string()));
+                        break;
+                    }
+                    match node.as_ref() {
+                        Node::Leaf(leaf) => {
+                            if leaf.partial.as_ref() == &walker.full_path[walker.pos..] {
+                                if leaf.value.is_empty() {
+                                    resolved_outcome = Some(make_absent());
+                                } else {
+                                    resolved_outcome =
+                                        Some(decode_value(walker.query_idx, &leaf.value));
+                                }
+                            } else {
+                                resolved_outcome = Some(make_absent());
+                            }
+                            break;
+                        }
+                        Node::Extension(ext) => {
+                            let pref = ext.prefix.as_ref();
+                            if pref.is_empty() {
+                                resolved_outcome = Some(make_error(
+                                    "empty extension prefix in verified trie walk".to_string(),
+                                ));
+                                break;
+                            }
+                            if !walker.full_path[walker.pos..].starts_with(pref) {
+                                resolved_outcome = Some(make_absent());
+                                break;
+                            }
+                            walker.pos += pref.len();
+                            walker.steps += 1;
+                            match &ext.child {
+                                NodeRef::Node(child, _) => {
+                                    walker.current_node = Some(Arc::new((**child).clone()));
+                                }
+                                NodeRef::Hash(NodeHash::Inline((slice, len))) => {
+                                    let n = usize::from(*len);
+                                    if n == 0 {
+                                        resolved_outcome = Some(make_error(
+                                            "empty inline child on extension node".to_string(),
+                                        ));
+                                        break;
+                                    }
+                                    match Node::decode(&slice[..n]) {
+                                        Ok(decoded) => {
+                                            walker.current_node = Some(Arc::new(decoded));
+                                        }
+                                        Err(err) => {
+                                            resolved_outcome = Some(make_error(format!(
+                                                "inline extension child RLP decode error: {err}"
+                                            )));
+                                            break;
+                                        }
+                                    }
+                                }
+                                NodeRef::Hash(NodeHash::Hashed(expected_hash)) => {
+                                    walker.expected_hash = *expected_hash;
+                                }
+                            }
+                        }
+                        Node::Branch(branch) => {
+                            if walker.pos >= walker.full_path.len()
+                                || walker.full_path[walker.pos] >= 16
+                            {
+                                if branch.value.is_empty() {
+                                    resolved_outcome = Some(make_absent());
+                                } else {
+                                    resolved_outcome =
+                                        Some(decode_value(walker.query_idx, &branch.value));
+                                }
+                                break;
+                            }
+                            let choice = usize::from(walker.full_path[walker.pos]);
+                            walker.pos += 1;
+                            walker.steps += 1;
+                            let child_ref = &branch.choices[choice];
+                            if !child_ref.is_valid() {
+                                resolved_outcome = Some(make_absent());
+                                break;
+                            }
+                            match child_ref {
+                                NodeRef::Node(child, _) => {
+                                    walker.current_node = Some(Arc::new((**child).clone()));
+                                }
+                                NodeRef::Hash(NodeHash::Inline((_, 0))) => {
+                                    resolved_outcome = Some(make_absent());
+                                    break;
+                                }
+                                NodeRef::Hash(NodeHash::Inline((slice, len))) => {
+                                    let n = usize::from(*len);
+                                    match Node::decode(&slice[..n]) {
+                                        Ok(decoded) => {
+                                            walker.current_node = Some(Arc::new(decoded));
+                                        }
+                                        Err(err) => {
+                                            resolved_outcome = Some(make_error(format!(
+                                                "inline branch child RLP decode error: {err}"
+                                            )));
+                                            break;
+                                        }
+                                    }
+                                }
+                                NodeRef::Hash(NodeHash::Hashed(expected_hash)) => {
+                                    walker.expected_hash = *expected_hash;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(outcome) = resolved_outcome {
+                    results[walker.query_idx] = Some(outcome);
+                } else {
+                    need_lookup.push(walker);
+                }
+            }
+
+            if need_lookup.is_empty() {
+                break;
+            }
+            if should_stop() {
+                return VerifiedBatchOutcome::Cancelled { filled_disk_nodes };
+            }
+
+            // Phase 2: resolve in-memory layers (`PinnedTrieRoot` -> overlay) first, and collect
+            // unique physical disk keys for a single speculative batched lookup.
+            let mut next_active: Vec<BatchTrieWalker> = Vec::with_capacity(need_lookup.len());
+            let mut disk_keys: Vec<Vec<u8>> = Vec::new();
+            let mut disk_key_map: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut disk_waiters: Vec<(BatchTrieWalker, usize)> = Vec::new();
+            let mut layer_error_keys: HashSet<Vec<u8>> = HashSet::new();
+
+            for mut walker in need_lookup {
+                if walker.pos > 64 {
+                    results[walker.query_idx] = Some(make_error(
+                        "trie node prefix exceeded 64 nibbles".to_string(),
+                    ));
+                    continue;
+                }
+                let physical_key = walker.build_physical_key();
+                // Defensive check: physical trie node keys MUST NEVER collide with flat-KV leaf
+                // lengths (65 or 131).
+                let (is_leaf_len, _) = classify_trie_key(physical_key.len());
+                if is_leaf_len {
+                    results[walker.query_idx] = Some(make_error(format!(
+                        "invalid trie node key length {}",
+                        physical_key.len()
+                    )));
+                    continue;
+                }
+
+                // Precedence 1: forward layer cache (`PinnedTrieRoot::get_with`), zero-clone
+                // length check before verification/decoding.
+                let mut layer_hit: Option<Result<Arc<Node>, String>> = None;
+                let found_in_layer = pinned.pinned_root.get_with(&physical_key, |bytes| {
+                    if bytes.is_empty() {
+                        layer_hit = Some(Err(format!(
+                            "missing trie node (empty layer row) for expected hash {:#x}",
+                            walker.expected_hash
+                        )));
+                    } else if bytes.len() > MAX_TRIE_NODE_RLP_BYTES {
+                        layer_hit = Some(Err(format!(
+                            "trie node exceeds max size ({} bytes)",
+                            bytes.len()
+                        )));
+                    } else {
+                        layer_hit = Some(Self::verify_and_decode_node(bytes, walker.expected_hash));
+                    }
+                });
+                if found_in_layer.is_some() {
+                    layer_hits += 1;
+                    match layer_hit.unwrap_or_else(|| Err("empty layer lookup".to_string())) {
+                        Ok(node) => {
+                            walker.current_node = Some(node);
+                            next_active.push(walker);
+                        }
+                        Err(msg) => {
+                            if layer_error_keys.insert(physical_key) {
+                                backend_errors += 1;
+                            }
+                            results[walker.query_idx] = Some(make_error(msg));
+                        }
+                    }
+                    continue;
+                }
+
+                // Precedence 2: deep-reorg overlay (`PinnedTrieRoot::lookup_overlay_with`),
+                // zero-clone length check before verification/decoding.
+                if let Some(overlay_res) =
+                    pinned
+                        .pinned_root
+                        .lookup_overlay_with(&physical_key, |opt| match opt {
+                            Some(rlp) if !rlp.is_empty() => {
+                                if rlp.len() > MAX_TRIE_NODE_RLP_BYTES {
+                                    Err(format!(
+                                        "overlay trie node exceeds max size ({} bytes)",
+                                        rlp.len()
+                                    ))
+                                } else {
+                                    Self::verify_and_decode_node(rlp, walker.expected_hash)
+                                }
+                            }
+                            _ => Err(format!(
+                                "missing trie node in overlay for expected hash {:#x}",
+                                walker.expected_hash
+                            )),
+                        })
+                {
+                    layer_hits += 1;
+                    match overlay_res {
+                        Ok(node) => {
+                            walker.current_node = Some(node);
+                            next_active.push(walker);
+                        }
+                        Err(msg) => {
+                            if layer_error_keys.insert(physical_key) {
+                                backend_errors += 1;
+                            }
+                            results[walker.query_idx] = Some(make_error(msg));
+                        }
+                    }
+                    continue;
+                }
+
+                // Precedence 3: pin-scoped disk interior-node memoization. Only consulted after
+                // both `PinnedTrieRoot` and deep-reorg overlay miss, so it is mathematically
+                // equivalent to re-reading and re-verifying `physical_key` on this immutable
+                // RocksDB snapshot.
+                if let Some(cached) = node_cache.get(table_id, &physical_key, walker.expected_hash)
+                {
+                    memo_hits += 1;
+                    walker.current_node = Some(cached);
+                    next_active.push(walker);
+                    continue;
+                }
+
+                // Precedence 4: deduplicate physical disk key for a single speculative batch read.
+                let slot_idx = if let Some(&existing) = disk_key_map.get(&physical_key) {
+                    existing
+                } else {
+                    let idx = disk_keys.len();
+                    disk_key_map.insert(physical_key.clone(), idx);
+                    disk_keys.push(physical_key);
+                    idx
+                };
+                disk_waiters.push((walker, slot_idx));
+            }
+
+            if !disk_keys.is_empty() {
+                if should_stop() {
+                    return VerifiedBatchOutcome::Cancelled { filled_disk_nodes };
+                }
+                let round_fill_cache =
+                    allow_fill_cache(filled_disk_nodes.saturating_add(disk_keys.len()));
+                let key_refs: Vec<&[u8]> = disk_keys.iter().map(Vec::as_slice).collect();
+                let batch_res = pinned.read_view.speculative_multi_get_until(
+                    table,
+                    &key_refs,
+                    round_fill_cache,
+                    Some(MAX_TRIE_NODE_RLP_BYTES),
+                    should_stop,
+                );
+                let raw_rows = match batch_res {
+                    SpeculativeBatchResult::Completed(rows) => {
+                        if round_fill_cache {
+                            filled_disk_nodes = filled_disk_nodes.saturating_add(disk_keys.len());
+                        }
+                        rows
+                    }
+                    SpeculativeBatchResult::Cancelled => {
+                        // Conservatively count keys in a cancelled fill_cache round because point
+                        // reads or a racing batched read may have admitted blocks before stopping.
+                        if round_fill_cache {
+                            filled_disk_nodes = filled_disk_nodes.saturating_add(disk_keys.len());
+                        }
+                        return VerifiedBatchOutcome::Cancelled { filled_disk_nodes };
+                    }
+                    SpeculativeBatchResult::Deferred => {
+                        return VerifiedBatchOutcome::Deferred { filled_disk_nodes };
+                    }
+                };
+                disk_nodes_read += disk_keys.len();
+
+                // Pre-hash each returned unique disk row once, then check every waiter's expected
+                // hash independently and decode/cache verified nodes at most once per unique row.
+                enum PreparedDiskRow {
+                    Hashed {
+                        actual_hash: H256,
+                        rlp: Vec<u8>,
+                        decoded: Option<Result<Arc<Node>, String>>,
+                    },
+                    Missing,
+                    Err(String),
+                }
+
+                let mut prepared: Vec<PreparedDiskRow> = Vec::with_capacity(disk_keys.len());
+                let mut failed_disk_slots: Vec<bool> = vec![false; disk_keys.len()];
+                let mut rows_iter = raw_rows.into_iter();
+                for _ in 0..disk_keys.len() {
+                    match rows_iter.next() {
+                        Some(Ok(Some(rlp))) if !rlp.is_empty() => {
+                            let actual_hash = keccak(&rlp);
+                            prepared.push(PreparedDiskRow::Hashed {
+                                actual_hash,
+                                rlp,
+                                decoded: None,
+                            });
+                        }
+                        Some(Ok(_)) => {
+                            prepared.push(PreparedDiskRow::Missing);
+                        }
+                        Some(Err(err)) => {
+                            prepared.push(PreparedDiskRow::Err(err.to_string()));
+                        }
+                        None => {
+                            prepared.push(PreparedDiskRow::Err(
+                                "short result vector from speculative_multi_get_until".to_string(),
+                            ));
+                        }
+                    }
+                }
+
+                for (mut walker, slot_idx) in disk_waiters {
+                    match &mut prepared[slot_idx] {
+                        PreparedDiskRow::Hashed {
+                            actual_hash,
+                            rlp,
+                            decoded,
+                        } => {
+                            if *actual_hash != walker.expected_hash {
+                                if !failed_disk_slots[slot_idx] {
+                                    failed_disk_slots[slot_idx] = true;
+                                    backend_errors += 1;
+                                }
+                                results[walker.query_idx] = Some(make_error(format!(
+                                    "trie node hash mismatch: expected {:#x}, got {actual_hash:#x}",
+                                    walker.expected_hash
+                                )));
+                                continue;
+                            }
+                            let node_res = decoded.get_or_insert_with(|| {
+                                Node::decode(rlp)
+                                    .map(|n| {
+                                        let arc = Arc::new(n);
+                                        node_cache.insert_verified_disk_interior(
+                                            table_id,
+                                            disk_keys[slot_idx].clone(),
+                                            *actual_hash,
+                                            Arc::clone(&arc),
+                                        );
+                                        arc
+                                    })
+                                    .map_err(|e| format!("trie node RLP decode error: {e}"))
+                            });
+                            match node_res {
+                                Ok(node) => {
+                                    walker.current_node = Some(Arc::clone(node));
+                                    next_active.push(walker);
+                                }
+                                Err(msg) => {
+                                    if !failed_disk_slots[slot_idx] {
+                                        failed_disk_slots[slot_idx] = true;
+                                        backend_errors += 1;
+                                    }
+                                    results[walker.query_idx] = Some(make_error(msg.clone()));
+                                }
+                            }
+                        }
+                        PreparedDiskRow::Missing => {
+                            if !failed_disk_slots[slot_idx] {
+                                failed_disk_slots[slot_idx] = true;
+                                backend_errors += 1;
+                            }
+                            results[walker.query_idx] = Some(make_error(format!(
+                                "missing trie node for expected hash {:#x}",
+                                walker.expected_hash
+                            )));
+                        }
+                        PreparedDiskRow::Err(msg) => {
+                            if !failed_disk_slots[slot_idx] {
+                                failed_disk_slots[slot_idx] = true;
+                                backend_errors += 1;
+                            }
+                            results[walker.query_idx] = Some(make_error(msg.clone()));
+                        }
+                    }
+                }
+            }
+
+            active = next_active;
+        }
+
+        let items = results
+            .into_iter()
+            .map(|opt| {
+                opt.unwrap_or_else(|| make_error("unsettled verified trie walker".to_string()))
+            })
+            .collect();
+        VerifiedBatchOutcome::Completed {
+            items,
+            disk_nodes_read,
+            filled_disk_nodes,
+            memo_hits,
+            layer_hits,
+            backend_errors,
+        }
+    }
+
+    fn verify_and_decode_node(rlp: &[u8], expected_hash: H256) -> Result<Arc<Node>, String> {
+        let actual_hash = keccak(rlp);
+        if actual_hash != expected_hash {
+            return Err(format!(
+                "trie node hash mismatch: expected {expected_hash:#x}, got {actual_hash:#x}"
+            ));
+        }
+        let decoded = Node::decode(rlp).map_err(|e| format!("trie node RLP decode error: {e}"))?;
+        Ok(Arc::new(decoded))
     }
 
     /// The state trie of this view's state, for a caller that changes it in memory to
@@ -26203,5 +27316,353 @@ mod canonical_cache_tests {
             res1.is_err() || res2.is_err(),
             "corrupted child node must trigger cryptographic hash mismatch error"
         );
+    }
+
+    #[tokio::test]
+    async fn verified_batch_authenticates_owners_memoizes_and_isolates_errors() {
+        let addr1 = Address::from_low_u64_be(0xA101);
+        let addr2 = Address::from_low_u64_be(0xA102);
+        let addr_absent = Address::from_low_u64_be(0xA199);
+        let slot1 = H256::from_low_u64_be(11);
+        let slot2 = H256::from_low_u64_be(22);
+        let slot_absent = H256::from_low_u64_be(99);
+
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = 1;
+        genesis.alloc.insert(
+            addr1,
+            GenesisAccount {
+                balance: U256::from(111),
+                nonce: 1,
+                storage: BTreeMap::from([(U256::from(11), U256::from(777))]),
+                code: Bytes::new(),
+            },
+        );
+        genesis.alloc.insert(
+            addr2,
+            GenesisAccount {
+                balance: U256::from(222),
+                nonce: 2,
+                storage: BTreeMap::from([(U256::from(22), U256::from(888))]),
+                code: Bytes::new(),
+            },
+        );
+
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let h0 = store.get_block_header(0).unwrap().unwrap();
+
+        let sv = match store
+            .try_state_view_speculative(h0.state_root, &|| false)
+            .unwrap()
+        {
+            TryStateViewOutcome::Ready(v) => v,
+            other => panic!("expected Ready, got {:?}", std::mem::discriminant(&other)),
+        };
+
+        let mut node_cache = VerifiedNodeCache::new(128, 1024 * 1024);
+        let (owner1, owner2) = match sv.verified_accounts_batch(
+            &[addr1, addr2, addr_absent, addr1],
+            &mut node_cache,
+            &|_| false,
+            &|| false,
+        ) {
+            VerifiedBatchOutcome::Completed {
+                items,
+                disk_nodes_read,
+                filled_disk_nodes,
+                ..
+            } => {
+                assert_eq!(items.len(), 4);
+                assert!(disk_nodes_read > 0);
+                assert_eq!(filled_disk_nodes, 0);
+                let o1 = match &items[0] {
+                    VerifiedAccountBatchItem::Present { state, owner } => {
+                        assert_eq!(state.balance, U256::from(111));
+                        assert_eq!(owner.state_root(), h0.state_root);
+                        *owner
+                    }
+                    other => panic!("expected Present for addr1, got {other:?}"),
+                };
+                let o2 = match &items[1] {
+                    VerifiedAccountBatchItem::Present { state, owner } => {
+                        assert_eq!(state.balance, U256::from(222));
+                        *owner
+                    }
+                    other => panic!("expected Present for addr2, got {other:?}"),
+                };
+                assert_eq!(items[2], VerifiedAccountBatchItem::Absent);
+                assert_eq!(items[3], items[0], "duplicate address must match");
+                (o1, o2)
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        };
+
+        // Re-running on the same pin must hit memoized disk interior nodes.
+        assert!(!node_cache.is_empty());
+        assert!(node_cache.used_bytes() > 0);
+        match sv.verified_accounts_batch(&[addr1, addr2], &mut node_cache, &|_| false, &|| false) {
+            VerifiedBatchOutcome::Completed { memo_hits, .. } => {
+                assert!(memo_hits > 0, "expected VerifiedNodeCache memo hits");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Batched verified storage slots with authenticated `VerifiedStorageOwner` tokens.
+        match sv.verified_storage_slots_batch(
+            &[
+                (owner1, slot1),
+                (owner1, slot_absent),
+                (owner2, slot2),
+                (owner2, slot1),
+            ],
+            &mut node_cache,
+            &|_| false,
+            &|| false,
+        ) {
+            VerifiedBatchOutcome::Completed { items, .. } => {
+                assert_eq!(items[0], VerifiedSlotBatchItem::Present(U256::from(777)));
+                assert_eq!(items[1], VerifiedSlotBatchItem::Absent);
+                assert_eq!(items[2], VerifiedSlotBatchItem::Present(U256::from(888)));
+                assert_eq!(items[3], VerifiedSlotBatchItem::Absent);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Immediate cancellation must return Cancelled without errors.
+        assert!(matches!(
+            sv.verified_accounts_batch(&[addr1], &mut node_cache, &|_| false, &|| true),
+            VerifiedBatchOutcome::Cancelled {
+                filled_disk_nodes: 0
+            }
+        ));
+        assert!(matches!(
+            sv.verified_storage_slots_batch(
+                &[(owner1, slot1)],
+                &mut node_cache,
+                &|_| false,
+                &|| true
+            ),
+            VerifiedBatchOutcome::Cancelled {
+                filled_disk_nodes: 0
+            }
+        ));
+
+        // Corrupted storage trie root for `owner1` on a new pin must NOT be masked by the
+        // `VerifiedNodeCache` populated on the previous pin, must return Error (never Absent),
+        // count the shared failing root ONCE in `backend_errors`, and still resolve `owner2`.
+        let mut corrupt_storage_root_key = [0u8; 66];
+        corrupt_storage_root_key[..65].copy_from_slice(&account_leaf_key(&owner1.hashed_address));
+        corrupt_storage_root_key[65] = 17;
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.put(
+            STORAGE_TRIE_NODES,
+            &corrupt_storage_root_key,
+            b"corrupt-root",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let sv_corrupt = store.state_view_no_cache(h0.state_root).unwrap().unwrap();
+        // Reuse the PREVIOUS `node_cache` populated on `sv` to prove pin-scoping clears it!
+        match sv_corrupt.verified_storage_slots_batch(
+            &[(owner1, slot1), (owner1, slot_absent), (owner2, slot2)],
+            &mut node_cache,
+            &|_| false,
+            &|| false,
+        ) {
+            VerifiedBatchOutcome::Completed {
+                items,
+                backend_errors,
+                ..
+            } => {
+                assert_eq!(
+                    backend_errors, 1,
+                    "shared corrupted storage root must count once in backend_errors"
+                );
+                assert!(
+                    matches!(items[0], VerifiedSlotBatchItem::Error(_)),
+                    "corrupted storage root must produce Error, never Absent"
+                );
+                assert!(
+                    matches!(items[1], VerifiedSlotBatchItem::Error(_)),
+                    "corrupted storage root must produce Error for absent slot too"
+                );
+                assert_eq!(
+                    items[2],
+                    VerifiedSlotBatchItem::Present(U256::from(888)),
+                    "unrelated account must remain isolated from owner1's corrupt root"
+                );
+            }
+            other => panic!("expected Completed with errors, got {other:?}"),
+        }
+
+        // Stale `VerifiedStorageOwner` from another state_root must be rejected with Error.
+        let wrong_owner = VerifiedStorageOwner {
+            state_root: H256::repeat_byte(0xFF),
+            ..owner1
+        };
+        match sv.verified_storage_slots_batch(
+            &[(wrong_owner, slot1)],
+            &mut node_cache,
+            &|_| false,
+            &|| false,
+        ) {
+            VerifiedBatchOutcome::Completed { items, .. } => {
+                assert!(
+                    matches!(items[0], VerifiedSlotBatchItem::Error(_)),
+                    "owner token bound to wrong state_root must return Error, never Absent"
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn rocksdb_sst_filter_probes_and_lock_free_block_cache_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut genesis = Genesis::default();
+        genesis.config.chain_id = 1;
+        for i in 1..=32u64 {
+            genesis.alloc.insert(
+                Address::from_low_u64_be(i),
+                GenesisAccount {
+                    balance: U256::from(i * 100),
+                    nonce: 1,
+                    storage: BTreeMap::from([(U256::from(i), U256::from(i * 7))]),
+                    code: Bytes::new(),
+                },
+            );
+        }
+        let rocks_backend = Arc::new(RocksDBBackend::open(dir.path(), 32 * 1024 * 1024).unwrap());
+        let mut store = Store::from_backend(
+            rocks_backend.clone(),
+            dir.path().to_path_buf(),
+            128,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        store.backend.flush().unwrap();
+        rocks_backend.compact_table_for_test(ACCOUNT_TRIE_NODES);
+        rocks_backend.compact_table_for_test(STORAGE_TRIE_NODES);
+
+        // Reopen the compacted DB with a fresh empty HyperClockCache and RocksDB statistics
+        // enabled to prove synthetic probes insert compacted SST filter blocks (filter_add > 0)
+        // with zero data-block reads (data_add == 0).
+        drop(store);
+        drop(rocks_backend);
+        let reopened_backend = Arc::new(
+            RocksDBBackend::open_with_stats_for_test(dir.path(), 32 * 1024 * 1024).unwrap(),
+        );
+        let store = Store::from_backend(
+            reopened_backend.clone(),
+            dir.path().to_path_buf(),
+            128,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+
+        let (usage_before, capacity) = store
+            .block_cache_usage_and_capacity()
+            .expect("RocksDB backend must expose lock-free block cache usage and capacity");
+        let (filter_adds_before, data_adds_before) = reopened_backend
+            .block_cache_filter_and_data_adds_for_test()
+            .expect("stats enabled");
+        assert!(capacity >= 32 * 1024 * 1024);
+        assert!(usage_before <= capacity * 2);
+
+        // Cancelled enumeration returns empty immediately.
+        let cancelled = store
+            .hot_sst_filter_probe_keys(&[ACCOUNT_TRIE_NODES, STORAGE_TRIE_NODES], 128, &|| true)
+            .unwrap();
+        assert!(cancelled.is_empty());
+
+        // Lock-free synthetic probe schedule covers all prioritized CFs including ACCOUNT_CODE_METADATA.
+        let probes = store
+            .hot_sst_filter_probe_keys(
+                &[
+                    ACCOUNT_TRIE_NODES,
+                    STORAGE_TRIE_NODES,
+                    ACCOUNT_FLATKEYVALUE,
+                    STORAGE_FLATKEYVALUE,
+                    HEADERS,
+                    ACCOUNT_CODE_METADATA,
+                ],
+                256,
+                &|| false,
+            )
+            .unwrap();
+        assert!(!probes.is_empty());
+        assert!(probes.iter().all(|p| p.level >= 1));
+        assert!(
+            probes.iter().any(|p| p.table == ACCOUNT_CODE_METADATA),
+            "ACCOUNT_CODE_METADATA must be covered by the synthetic SST probe schedule"
+        );
+
+        // Warming synthetic probes on compacted SSTs yields 0 value hits, populates SST filter
+        // blocks into HyperClockCache, and performs ZERO data-block insertions.
+        let acct_keys: Vec<&[u8]> = probes
+            .iter()
+            .filter(|p| p.table == ACCOUNT_TRIE_NODES)
+            .take(16)
+            .map(|p| p.key.as_slice())
+            .collect();
+        assert!(!acct_keys.is_empty());
+        let (hits, attempted, completed) = store
+            .warm_sst_probe_batch_until(ACCOUNT_TRIE_NODES, &acct_keys, &|| false)
+            .unwrap();
+        assert_eq!(
+            hits, 0,
+            "synthetic SST filter probes must never hit live keys"
+        );
+        assert_eq!(attempted, acct_keys.len());
+        assert!(completed);
+        let (usage_after, _) = store.block_cache_usage_and_capacity().unwrap();
+        let (filter_adds_after, data_adds_after) = reopened_backend
+            .block_cache_filter_and_data_adds_for_test()
+            .expect("stats enabled");
+        assert!(
+            usage_after > usage_before,
+            "SST filter probes must populate compacted SST filter blocks into block cache ({usage_before} -> {usage_after})"
+        );
+        assert!(
+            filter_adds_after > filter_adds_before,
+            "expected filter block insertions ({filter_adds_before} -> {filter_adds_after})"
+        );
+        assert_eq!(
+            data_adds_after, data_adds_before,
+            "synthetic SST filter probes must not insert cold data blocks into block cache"
+        );
+
+        // Immediate cancellation on `warm_sst_probe_batch_until` issues 0 reads.
+        let (hits, attempted, completed) = store
+            .warm_sst_probe_batch_until(ACCOUNT_TRIE_NODES, &[b"a", b"b"], &|| true)
+            .unwrap();
+        assert_eq!((hits, attempted, completed), (0, 0, false));
+
+        // `speculative_multi_get_until` respects `max_value_bytes` and `should_stop`.
+        let rv = store.backend.begin_read().unwrap();
+        assert!(matches!(
+            rv.speculative_multi_get_until(
+                ACCOUNT_TRIE_NODES,
+                &[&[]],
+                false,
+                Some(64 * 1024),
+                &|| true
+            ),
+            SpeculativeBatchResult::Cancelled
+        ));
+        match rv.speculative_multi_get_until(ACCOUNT_TRIE_NODES, &[&[]], false, Some(1), &|| false)
+        {
+            SpeculativeBatchResult::Completed(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert!(
+                    rows[0].is_err(),
+                    "oversized node must be rejected before copy"
+                );
+            }
+            other => panic!("expected Completed with oversized error, got {other:?}"),
+        }
     }
 }

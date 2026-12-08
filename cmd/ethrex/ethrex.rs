@@ -102,9 +102,10 @@ async fn server_shutdown(
     // closures, plus all admitted blocking snap serving jobs, to exit before flushing
     // storage. Enforce both drain results at the flush boundary so `store.shutdown()`
     // never overlaps live blocking storage readers/builders.
-    let (payload_drained, snap_drained) = tokio::join!(
+    let (payload_drained, snap_drained, warm_start_drained) = tokio::join!(
         blockchain.cancel_and_drain_payload_builds(Duration::from_secs(5)),
         p2p_context.drain_snap_serving(Duration::from_secs(5)),
+        blockchain.drain_warm_start_db_reads(Duration::from_secs(5)),
     );
     if !payload_drained {
         tracing::error!(
@@ -116,10 +117,11 @@ async fn server_shutdown(
             "Active snap-serving blocking work did not finish within shutdown drain budget; skipping database flush to avoid overlapping live storage access"
         );
     }
-    // Drain any in-flight warm-start DB read so it releases its `Store` handle before DB flush.
-    blockchain
-        .drain_warm_start_db_reads(Duration::from_millis(500))
-        .await;
+    if !warm_start_drained {
+        tracing::warn!(
+            "Active read-only warm-start DB reads did not finish within shutdown drain budget; proceeding with database durability flush"
+        );
+    }
     let store_shutdown_ok = if payload_drained && snap_drained {
         info!("Flushing database to disk...");
         match store.shutdown().await {
