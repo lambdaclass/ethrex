@@ -16,6 +16,7 @@ use ethrex_common::{
     H256,
     types::{AccountState, AccountStateSlimCodec},
 };
+use ethrex_trie::EMPTY_TRIE_HASH;
 
 use super::constants::MAX_RESPONSE_BYTES;
 use super::error::SnapError;
@@ -254,6 +255,25 @@ pub async fn process_storage_ranges_request_bounded(
         let mut proof = vec![];
         let mut bytes_used = 0;
 
+        // The spec requires an empty reply for a state root we do not hold. Trie nodes are
+        // stored by path, so a read under another root, or one made after a commit replaced
+        // this root, would serve the slots of another state. Every read therefore goes through
+        // one view of the state, checked to hold the root when it opens. The empty state holds
+        // no storage, and a view of it would read accounts through the flat key-values of the
+        // state we do hold, so it gets the empty reply without opening one.
+        let view = if request.root_hash == EMPTY_TRIE_HASH {
+            None
+        } else {
+            store.state_view(request.root_hash)?
+        };
+        let Some(view) = view else {
+            return Ok(StorageRanges {
+                id: request.id,
+                slots,
+                proof,
+            });
+        };
+
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
         // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
         // budget alone wouldn't bound the walk. Partial responses are protocol-legal.
@@ -265,7 +285,7 @@ pub async fn process_storage_ranges_request_bounded(
             let mut res_capped = false;
 
             if let Some(storage_iter) =
-                store.iter_storage_from(request.root_hash, hashed_address, request.starting_hash)?
+                view.iter_storage_from(hashed_address, request.starting_hash)?
             {
                 for (hash, data) in storage_iter {
                     if cancel.is_cancelled() {
@@ -291,14 +311,12 @@ pub async fn process_storage_ranges_request_bounded(
             // Aka if the starting hash is not zero or if the response was capped due to byte limit
             if !request.starting_hash.is_zero() || res_capped && !account_slots.is_empty() {
                 proof.extend(proof_to_encodable(
-                    store
-                        .get_storage_range_proof(
-                            request.root_hash,
-                            hashed_address,
-                            request.starting_hash,
-                            account_slots.last().map(|acc| acc.hash),
-                        )?
-                        .unwrap_or_default(),
+                    view.get_storage_range_proof(
+                        hashed_address,
+                        request.starting_hash,
+                        account_slots.last().map(|acc| acc.hash),
+                    )?
+                    .unwrap_or_default(),
                 ));
             }
 
