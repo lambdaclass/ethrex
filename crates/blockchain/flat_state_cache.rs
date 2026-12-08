@@ -3943,10 +3943,13 @@ mod tests {
         let cache = cache(1 << 20, 1 << 20);
         cache.attach(hash(0), FORK, true, || true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        // Reads the readers have checked at a state the writer applied, all of them together.
+        let progress = Arc::new(AtomicU64::new(0));
         let mut threads = Vec::new();
         for reader in 0..4u64 {
             let cache = Arc::clone(&cache);
             let stop = Arc::clone(&stop);
+            let progress = Arc::clone(&progress);
             threads.push(std::thread::spawn(move || {
                 let mut checked = 0u64;
                 while !stop.load(Ordering::Relaxed) {
@@ -3959,6 +3962,11 @@ mod tests {
                         if let Some(seen) = slot(&view, 1, key) {
                             assert_eq!(seen, value, "a read crossed states");
                             checked += 1;
+                            // A read at the attached genesis state can come before the
+                            // writer applies anything, so it doesn't count as progress.
+                            if value != 0 {
+                                progress.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         // What the store holds at the view's state, offered late.
                         if (key + reader) % 3 == 0 {
@@ -3971,7 +3979,25 @@ mod tests {
             }));
         }
         let mut parent = 0u64;
-        for number in 1..400u64 {
+        // At least 399 blocks, and then more until a reader has checked a read while blocks
+        // were being applied: on a loaded runner the readers may not be scheduled until the
+        // first 399 are in. Past 399 the writer waits a millisecond between blocks, so a
+        // reader gets through a view before the next block replaces it. Stops early if a
+        // reader has failed, and gives up 60 s after the first 399 are in.
+        let mut paced_since = None;
+        let mut number = 0u64;
+        while number < 399
+            || (progress.load(Ordering::Relaxed) == 0
+                && !threads.iter().any(|thread| thread.is_finished())
+                && paced_since
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    < std::time::Duration::from_secs(60))
+        {
+            if number >= 399 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            number += 1;
             apply(
                 &cache,
                 block(number, parent, vec![write(1, 0..KEYS, number)], hash(1)),
@@ -3993,6 +4019,10 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let checked: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
         assert!(checked > 0);
+        assert!(
+            progress.load(Ordering::Relaxed) > 0,
+            "no reader checked a read at a state the writer applied"
+        );
     }
 
     /// Five blocks each writing slot 1 and the balance of account 1 to their number, block 2
