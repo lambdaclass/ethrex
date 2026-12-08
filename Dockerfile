@@ -3,11 +3,16 @@
 # --- Chef base ---
 # Slim rust image + apt deps needed to compile native crates (rocksdb, openssl-sys, bindgen).
 FROM rust:1.93-slim-bookworm AS chef
+ARG TARGETARCH
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    set -eux; \
+    EXTRA_PKGS=""; \
+    if [ "$TARGETARCH" = "amd64" ]; then EXTRA_PKGS="clang"; fi; \
     apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
+        $EXTRA_PKGS \
         libclang-dev \
         libssl-dev \
         liburing-dev \
@@ -106,6 +111,24 @@ RUN case "$TARGETARCH" in \
         -o /usr/bin/solc "$SOLC_URL" \
     && chmod +x /usr/bin/solc
 
+# On Linux amd64, compile native C/C++ dependencies (secp256k1-sys, librocksdb-sys,
+# tikv-jemalloc-sys, lz4-sys, blst, c-kzg) with Clang + `-O3 -march=x86-64-v3`,
+# matching the x86-64-v3 Rust target baseline in `.cargo/config.toml`. Guarded
+# strictly by `TARGETARCH=amd64` so `arm64` stays on GCC and never receives x86 flags.
+RUN case "$TARGETARCH" in \
+        amd64) \
+            command -v clang >/dev/null && command -v clang++ >/dev/null \
+            && printf 'export CC=clang CXX=clang++ CFLAGS="-O3 -march=x86-64-v3" CXXFLAGS="-O3 -march=x86-64-v3"\n' \
+                > /etc/ethrex-cc.env \
+            ;; \
+        arm64) \
+            : > /etc/ethrex-cc.env \
+            ;; \
+        *) \
+            echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 \
+            ;; \
+    esac
+
 # vergen-git2 reads .git unless these env vars are set. Pass via build args
 # so we don't ship the 1 GB .git directory into the build context.
 ARG GIT_BRANCH=unknown
@@ -127,6 +150,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/ethrex/target,id=ethrex-target-${TARGETARCH},sharing=locked \
     <<'EOF'
 set -eu
+. /etc/ethrex-cc.env
 case "$PGO" in
     0)
         cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
@@ -167,6 +191,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/ethrex/target,id=ethrex-target-${TARGETARCH},sharing=locked \
     <<'EOF'
 set -eu
+. /etc/ethrex-cc.env
 
 case "$PROFILE" in
     dev|test) PROFILE_DIR="debug" ;;
