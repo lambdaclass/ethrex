@@ -926,6 +926,36 @@ pub fn ecrecover(
     Ok(Bytes::copy_from_slice(&out))
 }
 
+#[inline]
+fn charge_identity_gas(len: usize, gas_remaining: &mut u64) -> Result<(), VMError> {
+    let gas_cost = gas_cost::identity(len)?;
+    increase_precompile_consumed_gas(gas_cost, gas_remaining)
+}
+
+/// Charges gas and executes `IDENTITY` (`0x04`) using a zero-copy owned [`Bytes`] producer.
+#[inline]
+pub(crate) fn identity_with_output(
+    len: usize,
+    gas_remaining: &mut u64,
+    into_output: impl FnOnce() -> Bytes,
+) -> Result<Bytes, VMError> {
+    #[cfg(feature = "perf_opcode_timings")]
+    let precompile_time_start = std::time::Instant::now();
+
+    let result = charge_identity_gas(len, gas_remaining).map(|()| into_output());
+
+    #[cfg(feature = "perf_opcode_timings")]
+    {
+        let time = precompile_time_start.elapsed();
+        let mut timings = crate::timings::PRECOMPILES_TIMINGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        timings.update(IDENTITY.address, time);
+    }
+
+    result
+}
+
 /// Returns the calldata received
 pub fn identity(
     calldata: &[u8],
@@ -933,9 +963,7 @@ pub fn identity(
     _fork: Fork,
     _crypto: &dyn Crypto,
 ) -> Result<Bytes, VMError> {
-    let gas_cost = gas_cost::identity(calldata.len())?;
-
-    increase_precompile_consumed_gas(gas_cost, gas_remaining)?;
+    charge_identity_gas(calldata.len(), gas_remaining)?;
 
     Ok(Bytes::copy_from_slice(calldata))
 }
@@ -1153,6 +1181,10 @@ pub fn modexp(
     let modulus_limit = modulus_size
         .checked_add(exponent_limit)
         .ok_or(InternalError::Overflow)?;
+
+    if fork >= Fork::Osaka && crypto.is_native_keccak256() && calldata.len() <= exponent_limit {
+        return Ok(Bytes::from(vec![0u8; modulus_size]));
+    }
 
     let b = get_slice_or_default(calldata, 96, base_limit, base_size)?;
     let e = get_slice_or_default(calldata, base_limit, exponent_limit, exponent_size)?;
@@ -2221,6 +2253,115 @@ mod tests {
         ));
         // LStar on L1: is a precompile.
         assert!(is_precompile(&execute_addr, Fork::LStar, VMType::L1));
+    }
+
+    #[test]
+    fn modexp_osaka_absent_modulus_short_circuit_preserves_gas_output_and_custom_provider() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingCrypto {
+            calls: AtomicUsize,
+        }
+
+        impl Crypto for CountingCrypto {
+            fn is_native_crypto(&self) -> bool {
+                // Intentionally spoof `is_native_crypto() == true` to ensure `modexp` relies on
+                // the sealed `is_native_keccak256()` singleton check rather than this trait method.
+                true
+            }
+
+            fn modexp(
+                &self,
+                base: &[u8],
+                exp: &[u8],
+                modulus: &[u8],
+            ) -> Result<Vec<u8>, CryptoError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                NativeCrypto.modexp(base, exp, modulus)
+            }
+        }
+
+        let native = ethrex_crypto::native_crypto();
+        assert!(native.is_native_keccak256());
+
+        // Case 1: calldata.len() < exponent_limit (truncated exponent, absent modulus).
+        // Under EIP-7883 (Osaka), base=32, exp=32 (head = 8 bytes of 0x03 followed by 24 zero bytes,
+        // bit_length = 250 -> iter_count = 249), mod=48 (max_len=48 -> words=6 -> mult=72):
+        // gas = 72 * 249 = 17_928.
+        let calldata_trunc = modexp_calldata(32, 32, 48, &[0x03; 40]);
+        let mut exact_gas = 17_928;
+        let out_native = modexp(&calldata_trunc, &mut exact_gas, Fork::Osaka, native).unwrap();
+        assert_eq!(exact_gas, 0);
+        assert_eq!(out_native.as_ref(), &[0u8; 48]);
+
+        let mut one_short = 17_927;
+        let oog_trunc = modexp(&calldata_trunc, &mut one_short, Fork::Osaka, native);
+        assert!(matches!(
+            oog_trunc,
+            Err(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::NotEnoughGas
+            )))
+        ));
+        assert_eq!(one_short, 17_927);
+
+        let mut gas_ref = 100_000;
+        let out_ref = modexp(&calldata_trunc, &mut gas_ref, Fork::Osaka, &NativeCrypto).unwrap();
+        assert_eq!(100_000 - gas_ref, 17_928);
+        assert_eq!(out_native, out_ref);
+
+        // Case 1b: Osaka >1024 length error takes precedence over OOG.
+        let calldata_over_cap = modexp_calldata(1025, 1, 1, &[]);
+        let mut zero_gas = 0;
+        assert!(matches!(
+            modexp(&calldata_over_cap, &mut zero_gas, Fork::Osaka, native),
+            Err(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::ModExpBaseTooLarge
+            )))
+        ));
+
+        // Case 2: calldata.len() == exponent_limit (exact boundary: modulus wholly absent).
+        let calldata_exact = modexp_calldata(4, 4, 32, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut gas_native = 100_000;
+        let out_native = modexp(&calldata_exact, &mut gas_native, Fork::Osaka, native).unwrap();
+        let mut gas_ref = 100_000;
+        let out_ref = modexp(&calldata_exact, &mut gas_ref, Fork::Osaka, &NativeCrypto).unwrap();
+        assert_eq!(gas_native, gas_ref);
+        assert_eq!(out_native, out_ref);
+        assert_eq!(out_native.as_ref(), &[0u8; 32]);
+
+        // Case 3: calldata.len() == exponent_limit + 1 (1 byte into modulus -> normal path).
+        let calldata_plus_one = modexp_calldata(1, 1, 1, &[2, 3, 5]);
+        let mut gas_native = 100_000;
+        let out_native = modexp(&calldata_plus_one, &mut gas_native, Fork::Osaka, native).unwrap();
+        assert_eq!(out_native.as_ref(), &[3]); // 2^3 mod 5 = 3
+
+        // Case 4: modulus_size == 0 with non-zero base_size and absent modulus.
+        let calldata_zero_mod = modexp_calldata(4, 4, 0, &[1, 2]);
+        let mut gas_native = 100_000;
+        let out_native = modexp(&calldata_zero_mod, &mut gas_native, Fork::Osaka, native).unwrap();
+        assert!(out_native.is_empty());
+
+        // Case 5: Out-of-gas still fires before short-circuit.
+        let mut low_gas = 1;
+        let oog = modexp(&calldata_exact, &mut low_gas, Fork::Osaka, native);
+        assert!(matches!(
+            oog,
+            Err(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::NotEnoughGas
+            )))
+        ));
+        assert_eq!(low_gas, 1);
+
+        // Case 6: Custom Crypto provider callback is still invoked.
+        let custom = CountingCrypto {
+            calls: AtomicUsize::new(0),
+        };
+        let mut gas_custom = 100_000;
+        let out_custom = modexp(&calldata_exact, &mut gas_custom, Fork::Osaka, &custom).unwrap();
+        assert_eq!(custom.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(out_custom.as_ref(), &[0u8; 32]);
+        assert_eq!(gas_custom, gas_ref);
     }
 }
 
