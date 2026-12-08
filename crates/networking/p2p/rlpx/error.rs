@@ -145,6 +145,7 @@ impl From<SnapError> for PeerConnectionError {
             SnapError::Store(e) => PeerConnectionError::StoreError(e),
             SnapError::Protocol(e) => e,
             SnapError::BadRequest(msg) => PeerConnectionError::BadRequest(msg),
+            SnapError::Cancelled => PeerConnectionError::Disconnected,
             other => PeerConnectionError::InternalError(other.to_string()),
         }
     }

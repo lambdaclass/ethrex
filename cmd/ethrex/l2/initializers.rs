@@ -301,7 +301,7 @@ pub async fn init_l2(
 
     let cancel_token = tokio_util::sync::CancellationToken::new();
 
-    let (peer_handler, syncer) = if !opts.node_opts.p2p_disabled {
+    let (peer_handler, syncer, p2p_context) = if !opts.node_opts.p2p_disabled {
         if !opts.sequencer_opts.based {
             blockchain.set_synced();
         }
@@ -376,11 +376,15 @@ pub async fn init_l2(
             peer_handler.clone(),
             tracker.clone(),
             blockchain.clone(),
-            p2p_context,
+            p2p_context.clone(),
             shared_local_node.clone(),
         )
         .await;
-        (Some(peer_handler), Some(Arc::new(syncer)))
+        (
+            Some(peer_handler),
+            Some(Arc::new(syncer)),
+            Some(p2p_context),
+        )
     } else {
         // No sync manager runs here to reconcile the history bounds of a database created
         // before they were tracked, and `eth_capabilities` reports no history until then.
@@ -388,7 +392,7 @@ pub async fn init_l2(
             store.clone(),
             cancel_token.clone(),
         ));
-        (None, None)
+        (None, None, None)
     };
 
     let l2_gas_limit = ethrex_l2::sequencer::utils::get_l2_gas_limit(
@@ -437,8 +441,9 @@ pub async fn init_l2(
         initializers::spawn_rocksdb_metrics_collector(
             store.clone(),
             &tracker,
-            sequencer_cancellation_token.clone(),
+            cancel_token.clone(),
         );
+        initializers::spawn_datadir_size_collector(datadir.clone(), &tracker, cancel_token.clone());
     }
 
     let l2_url = Url::parse(&format!(
@@ -449,7 +454,7 @@ pub async fn init_l2(
     let (committer_handle, block_producer_handle, l2_sequencer) = ethrex_l2::start_l2(
         store,
         rollup_store,
-        blockchain,
+        blockchain.clone(),
         opts.sequencer_opts.try_into()?,
         sequencer_cancellation_token.clone(),
         l2_url,
@@ -477,6 +482,24 @@ pub async fn init_l2(
     let node_config_path = datadir.join("node_config.json");
     info!(path = %node_config_path.display(), "Storing node config");
     cancel_token.cancel();
+    if let Some(ref p2p_ctx) = p2p_context {
+        p2p_ctx.begin_snap_serving_shutdown();
+    }
+    if !blockchain
+        .cancel_and_drain_payload_builds(Duration::from_secs(5))
+        .await
+    {
+        tracing::error!(
+            "Active payload-building blocking work did not finish within L2 shutdown drain budget"
+        );
+    }
+    if let Some(ref p2p_ctx) = p2p_context
+        && !p2p_ctx.drain_snap_serving(Duration::from_secs(5)).await
+    {
+        tracing::error!(
+            "Active snap-serving blocking work did not finish within L2 shutdown drain budget"
+        );
+    }
     if !opts.node_opts.p2p_disabled {
         let peer_handler = peer_handler.ok_or_eyre("Peer handler not initialized")?;
         // Clone the current (possibly updated) record out and drop the guard.

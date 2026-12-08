@@ -61,12 +61,78 @@ pub(crate) struct LocalState {
     pub(crate) init_message: Vec<u8>,
 }
 
+/// Shared wrapper around `Arc<TcpStream>` allowing the RLPx reader task to observe
+/// peer TCP `READ_CLOSED` (`EPOLLRDHUP` / `EV_EOF`) independently of inbound mailbox
+/// backpressure while `Framed<ArcTcpStream, RLPxCodec>` owns frame I/O.
+#[derive(Clone, Debug)]
+pub(crate) struct ArcTcpStream(pub(crate) Arc<TcpStream>);
+
+impl AsyncRead for ArcTcpStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        loop {
+            match self.0.try_read(buf.initialize_unfilled()) {
+                Ok(n) => {
+                    buf.advance(n);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    futures::ready!(self.0.poll_read_ready(cx))?;
+                }
+                Err(e) => return std::task::Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ArcTcpStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        loop {
+            match self.0.try_write(buf) {
+                Ok(n) => return std::task::Poll::Ready(Ok(n)),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    futures::ready!(self.0.poll_write_ready(cx))?;
+                }
+                Err(e) => return std::task::Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 pub(crate) async fn perform(
     state: ConnectionState,
     eth_version: Arc<RwLock<EthCapVersion>>,
     snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
-) -> Result<(Established, SplitStream<Framed<TcpStream, RLPxCodec>>), PeerConnectionError> {
-    let (context, node, framed, is_inbound) = match state {
+) -> Result<
+    (
+        Established,
+        SplitStream<Framed<ArcTcpStream, RLPxCodec>>,
+        Arc<TcpStream>,
+    ),
+    PeerConnectionError,
+> {
+    let (context, node, peer_socket, framed, is_inbound) = match state {
         ConnectionState::Initiator(Initiator { context, node }) => {
             let addr = SocketAddr::new(node.ip, node.tcp_port);
             let mut stream = match tcp_stream(addr).await {
@@ -91,7 +157,9 @@ pub(crate) async fn perform(
                 snap_version,
             )?;
             trace!(peer=%node, "Completed handshake as initiator");
-            (context, node, Framed::new(stream, codec), false)
+            let peer_socket = Arc::new(stream);
+            let framed = Framed::new(ArcTcpStream(Arc::clone(&peer_socket)), codec);
+            (context, node, peer_socket, framed, false)
         }
         ConnectionState::Receiver(Receiver {
             context,
@@ -123,7 +191,9 @@ pub(crate) async fn perform(
                 remote_state.public_key,
             );
             trace!(peer=%node, "Completed handshake as receiver");
-            (context, node, Framed::new(stream, codec), true)
+            let peer_socket = Arc::new(stream);
+            let framed = Framed::new(ArcTcpStream(Arc::clone(&peer_socket)), codec);
+            (context, node, peer_socket, framed, true)
         }
         ConnectionState::Established(_) => {
             return Err(PeerConnectionError::StateError(
@@ -139,15 +209,18 @@ pub(crate) async fn perform(
         }
     };
     let (sink, stream) = framed.split();
+    let connection_closed = context.shutdown.child_token();
     // Move the socket sink into a dedicated writer task; the actor keeps only a bounded
     // sender, so it never blocks on a slow peer's network write (see `spawn_outbound_writer`).
     let (outbound_tx, outbound_writer_timed_out) =
-        crate::rlpx::connection::server::spawn_outbound_writer(sink);
+        crate::rlpx::connection::server::spawn_outbound_writer(sink, connection_closed.clone());
     Ok((
         Established {
             signer: context.signer,
             outbound_tx,
             outbound_writer_timed_out,
+            snap_serving_limiter: context.snap_serving_limiter.clone(),
+            connection_closed,
             node,
             is_inbound,
             storage: context.storage.clone(),
@@ -184,6 +257,7 @@ pub(crate) async fn perform(
             missed_pongs: 0,
         },
         stream,
+        peer_socket,
     ))
 }
 

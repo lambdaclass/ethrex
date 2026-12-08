@@ -155,10 +155,33 @@ pub fn init_metrics(opts: &Options, network: &Network, tracker: TaskTracker) {
     spawn_logged(&tracker, "metrics server", metrics_api);
 }
 
-/// Interval between RocksDB observability samples. Property reads are cheap
-/// metadata lookups, so a tight-ish cadence gives responsive Grafana panels
-/// without measurable overhead.
-const DB_METRICS_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Interval between RocksDB observability samples. 60 seconds keeps Grafana panels
+/// responsive while reducing periodic RocksDB sample frequency by 4x compared to 15s.
+const DB_METRICS_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Periodically computes the total on-disk size of `datadir` off the async runtime
+/// and publishes it to `METRICS_PROCESS` (`datadir_size_bytes`).
+///
+/// A no-op for in-memory datadirs. Spawned only when metrics are enabled.
+pub(crate) fn spawn_datadir_size_collector(
+    datadir: PathBuf,
+    tracker: &TaskTracker,
+    cancel_token: CancellationToken,
+) {
+    if is_memory_datadir(&datadir) {
+        return;
+    }
+    tracker.spawn(async move {
+        ethrex_metrics::process::run_datadir_size_sampler(
+            &ethrex_metrics::process::METRICS_PROCESS,
+            datadir,
+            ethrex_metrics::process::DATADIR_SIZE_SAMPLE_INTERVAL,
+            cancel_token.cancelled(),
+            ethrex_metrics::process::directory_size_cancellable,
+        )
+        .await;
+    });
+}
 
 /// Periodically exports RocksDB observability metrics: per-column-family sizes,
 /// key/file counts and compaction debt, plus DB-wide block-cache usage and the
@@ -291,8 +314,6 @@ pub fn open_store_with_config(datadir: &Path, config: StoreConfig) -> Result<Sto
     } else {
         #[cfg(feature = "rocksdb")]
         let engine_type = EngineType::RocksDB;
-        #[cfg(feature = "metrics")]
-        ethrex_metrics::process::set_datadir_path(datadir.to_path_buf());
         Store::new_with_config(datadir, engine_type, config)
     }
 }
@@ -874,6 +895,7 @@ pub async fn init_l1(
     SharedLocalNode,
     Store,
     Arc<Blockchain>,
+    P2PContext,
 )> {
     let network = get_network(&opts);
     let datadir = crate::cli::compute_effective_datadir(&opts.datadir, &network, opts.dev);
@@ -1029,6 +1051,7 @@ pub async fn init_l1(
     if opts.metrics_enabled {
         init_metrics(&opts, &network, tracker.clone());
         spawn_rocksdb_metrics_collector(store.clone(), &tracker, cancel_token.clone());
+        spawn_datadir_size_collector(datadir.clone(), &tracker, cancel_token.clone());
     }
 
     if opts.dev {
@@ -1042,7 +1065,7 @@ pub async fn init_l1(
             peer_handler.clone(),
             tracker.clone(),
             blockchain.clone(),
-            p2p_context,
+            p2p_context.clone(),
             shared_local_node.clone(),
         )
         .await;
@@ -1058,6 +1081,7 @@ pub async fn init_l1(
         shared_local_node,
         store,
         blockchain,
+        p2p_context,
     ))
 }
 

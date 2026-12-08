@@ -194,6 +194,7 @@ impl PartialCommand {
         )?;
         let initiator = RLPxInitiator::spawn(p2p_context.clone());
         let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
+        let p2p_context_shutdown = p2p_context.clone();
         init_network(
             &opts,
             &network,
@@ -307,7 +308,16 @@ impl PartialCommand {
 
         tokio::signal::ctrl_c().await?;
         info!("shutting down");
+        p2p_context_shutdown.begin_snap_serving_shutdown();
         cancel.cancel();
+        if !p2p_context_shutdown
+            .drain_snap_serving(Duration::from_secs(5))
+            .await
+        {
+            warn!(
+                "Active snap-serving blocking work did not finish within partial-node shutdown drain budget"
+            );
+        }
         tracker.close();
         tokio::time::timeout(Duration::from_secs(10), tracker.wait())
             .await
