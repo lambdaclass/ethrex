@@ -16,7 +16,7 @@ use crate::{
     constants::{AMSTERDAM_INIT_CODE_MAX_SIZE, FAIL, INIT_CODE_MAX_SIZE, SUCCESS},
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, TxResult, VMError},
     gas_cost,
-    memory::{self, CallData, calculate_memory_size},
+    memory::{self, CallData, ReturnData, calculate_memory_size},
     opcode_handlers::OpcodeHandler,
     utils::{address_to_word, word_to_address, *},
     vm::VM,
@@ -661,7 +661,10 @@ impl OpcodeHandler for OpReturnHandler {
             )?)?;
 
         if len != 0 {
-            vm.current_call_frame.output = vm.current_call_frame.memory.load_range(offset, len)?;
+            vm.current_call_frame.output =
+                vm.current_call_frame
+                    .memory
+                    .with_range(offset, len, ReturnData::from_slice)?;
         }
 
         Ok(OpcodeResult::Halt)
@@ -905,7 +908,10 @@ impl OpcodeHandler for OpRevertHandler {
             )?)?;
 
         if len != 0 {
-            vm.current_call_frame.output = vm.current_call_frame.memory.load_range(offset, len)?;
+            vm.current_call_frame.output =
+                vm.current_call_frame
+                    .memory
+                    .with_range(offset, len, ReturnData::from_slice)?;
         }
 
         Err(VMError::RevertOpcode)
@@ -963,8 +969,7 @@ impl<'a> VM<'a> {
             return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
         }
 
-        // Clear callframe subreturn data
-        current_call_frame.sub_return_data = Bytes::new();
+        current_call_frame.sub_return_data = ReturnData::default();
 
         // Copy the initcode out of memory, once, into the reused buffer.
         self.current_call_frame.memory.with_range(
@@ -1274,7 +1279,6 @@ impl<'a> VM<'a> {
         new_account_charged: bool,
         callcode_target: Option<Address>,
     ) -> Result<OpcodeResult, VMError> {
-        // Clear callframe subreturn data
         self.current_call_frame.sub_return_data.clear();
 
         // Validate sender has enough value
@@ -1348,7 +1352,7 @@ impl<'a> VM<'a> {
                     // unwind and early `Err` return (e.g. active-borrow refresh failure or
                     // settlement error) so inspecting or resuming the VM always sees a balanced
                     // stack, state, gas, logs, and call tracer.
-                    self.vm.current_call_frame.sub_return_data = Bytes::new();
+                    self.vm.current_call_frame.sub_return_data.clear();
                     let _ = self.vm.current_call_frame.stack.push(FAIL);
                     let refund_res = if !self.state_gas_refunded {
                         self.vm
@@ -1371,7 +1375,7 @@ impl<'a> VM<'a> {
                             result: TxResult::Revert(err),
                             gas_used: self.gas_limit,
                             gas_spent: self.gas_limit,
-                            output: Bytes::new(),
+                            output: ReturnData::default(),
                         };
                         let _ = self.vm.tracer.exit_context(&aborted, false);
                     }
@@ -1538,9 +1542,6 @@ impl<'a> VM<'a> {
                     if let Some(updated_gas) = success_gas_remaining {
                         guard.vm.current_call_frame.gas_remaining = updated_gas;
                     }
-                    // Move the output into the return-data buffer instead of cloning it:
-                    // a `Vec`-backed `Bytes` allocates a shared header on its first clone.
-                    // `exit_context` already consumed `ctx_result.output` above.
                     guard.vm.current_call_frame.sub_return_data =
                         std::mem::take(&mut ctx_result.output);
                     guard
@@ -1726,8 +1727,6 @@ impl<'a> VM<'a> {
             },
         )?;
 
-        // Move `ctx_result.output` directly when no tracer needs it, avoiding promoting the
-        // `Vec`-backed `Bytes` into a heap-allocated `Shared` refcount box on every returning CALL.
         parent_call_frame.sub_return_data = if self.tracer.active {
             ctx_result.output.clone()
         } else {

@@ -3,10 +3,9 @@ use crate::{
     constants::STACK_LIMIT,
     db::gen_db::GeneralizedDatabase,
     errors::{ExceptionalHalt, InternalError, VMError},
-    memory::{CallData, Memory},
+    memory::{CallData, Memory, ReturnData},
     vm::VM,
 };
-use bytes::Bytes;
 use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_common::types::{AccountInfo, block_access_list::BlockAccessListCheckpoint};
 use ethrex_common::{Address, H256, U256, types::Code};
@@ -401,9 +400,9 @@ pub struct CallFrame {
     /// Value sent along the transaction
     pub msg_value: U256,
     /// Return data of the CURRENT CONTEXT (see docs for more details)
-    pub output: Bytes,
+    pub output: ReturnData,
     /// Return data of the SUB-CONTEXT (see docs for more details)
-    pub sub_return_data: Bytes,
+    pub sub_return_data: ReturnData,
     /// Call stack current depth
     pub depth: usize,
     /// This is set to true if the function that created this callframe is CREATE or CREATE2
@@ -853,9 +852,9 @@ impl CallFrame {
             stack,
             memory,
             journal_checkpoint: StateJournalCheckpoint::default(),
-            output: Bytes::default(),
+            output: ReturnData::default(),
             pc: 0,
-            sub_return_data: Bytes::default(),
+            sub_return_data: ReturnData::default(),
             state_gas_used_at_entry: 0,
             frame_state_gas_spilled: 0,
             target_alive: false,

@@ -16,7 +16,7 @@ use crate::{
         default_hook::DefaultHook,
         hook::{Hook, VmHooks},
     },
-    memory::{CallData, Memory},
+    memory::{CallData, Memory, ReturnData},
     opcode_tracer::{LevmOpcodeTracer, OpcodeTracerCheckpoint},
     opcodes::OpCodeFn,
     precompiles::{
@@ -1971,20 +1971,26 @@ impl<'a> VM<'a> {
                 self.vm
                     .opcode_tracer
                     .rollback(self.saved_opcode_tracer_checkpoint.clone());
-                // Only replace `sub_return_data` if it changed during execution (avoiding
-                // dropping an untouched pre-existing `Bytes` buffer during unwind), and run
-                // after all state/DB/gas/tracer restoration has completed.
                 if (
-                    self.vm.current_call_frame.sub_return_data.as_ptr().addr(),
+                    self.vm
+                        .current_call_frame
+                        .sub_return_data
+                        .as_slice()
+                        .as_ptr()
+                        .addr(),
                     self.vm.current_call_frame.sub_return_data.len(),
                 ) != (
                     self.root_frame_sub_return_data_ptr,
                     self.root_frame_sub_return_data_len,
-                ) || self.vm.current_call_frame.sub_return_data.as_ref()
+                ) || self.vm.current_call_frame.sub_return_data.as_slice()
                     != self.root_frame_sub_return_data.as_slice()
                 {
-                    self.vm.current_call_frame.sub_return_data =
-                        Bytes::from(mem::take(&mut self.root_frame_sub_return_data));
+                    let saved = mem::take(&mut self.root_frame_sub_return_data);
+                    self.vm.current_call_frame.sub_return_data = if saved.len() <= 64 {
+                        ReturnData::from_slice(&saved)
+                    } else {
+                        ReturnData::from_bytes(Bytes::from(saved))
+                    };
                 }
                 rollback_res
             }
@@ -2044,16 +2050,17 @@ impl<'a> VM<'a> {
                 .get(self.current_call_frame.stack.offset..)
                 .map(<[U256]>::to_vec)
         };
-        // Copy non-empty return data into a plain `Vec<u8>` (empty `Vec::new()` in the common
-        // case) and record its `(ptr, len)` identity so dropping `exec_guard` on commit never
-        // invokes a custom `Bytes` destructor and rollback skips overwriting an unchanged buffer.
-        let root_frame_sub_return_data_ptr =
-            self.current_call_frame.sub_return_data.as_ptr().addr();
+        let root_frame_sub_return_data_ptr = self
+            .current_call_frame
+            .sub_return_data
+            .as_slice()
+            .as_ptr()
+            .addr();
         let root_frame_sub_return_data_len = self.current_call_frame.sub_return_data.len();
         let root_frame_sub_return_data = if self.current_call_frame.sub_return_data.is_empty() {
             Vec::new()
         } else {
-            self.current_call_frame.sub_return_data.to_vec()
+            self.current_call_frame.sub_return_data.as_slice().to_vec()
         };
         let saved_root_journal_checkpoint = self.current_call_frame.journal_checkpoint.clone();
         let saved_prep_region_backup_marker = self.prep_region_backup_marker.clone();
@@ -2123,7 +2130,7 @@ impl<'a> VM<'a> {
                     result: TxResult::Success,
                     gas_used,
                     gas_spent: gas_used,
-                    output: Bytes::new(),
+                    output: ReturnData::default(),
                 };
                 return exec_guard.vm.finalize_execution(context_result);
             }
@@ -3537,7 +3544,7 @@ impl<'a> VM<'a> {
                 result: TxResult::Revert(ExceptionalHalt::OutOfGas.into()),
                 gas_used: self.current_call_frame.gas_limit,
                 gas_spent: self.current_call_frame.gas_limit,
-                output: Bytes::new(),
+                output: ReturnData::default(),
             });
         }
 
@@ -3552,7 +3559,7 @@ impl<'a> VM<'a> {
                 result: TxResult::Revert(ExceptionalHalt::OutOfGas.into()),
                 gas_used: self.current_call_frame.gas_limit,
                 gas_spent: self.current_call_frame.gas_limit,
-                output: Bytes::new(),
+                output: ReturnData::default(),
             });
         }
 
@@ -4760,7 +4767,7 @@ impl<'a> VM<'a> {
         let mem_size_for_trace = self.current_call_frame.memory.len() as u64;
         let storage_kv = self.read_storage_for_trace(opcode);
         let return_data = if self.opcode_tracer.cfg.enable_return_data {
-            self.current_call_frame.sub_return_data.clone()
+            self.current_call_frame.sub_return_data.clone().into_bytes()
         } else {
             Bytes::new()
         };
@@ -5429,7 +5436,7 @@ impl<'a> VM<'a> {
         // `opcode_tracer.output` still sees intact call-tracer and state-journal rollback state.
         // gas matches geth's `executionResult.Gas` which is post-refund (`receipt.GasUsed`).
         if self.opcode_tracer.active {
-            self.opcode_tracer.output = ctx_result.output.clone();
+            self.opcode_tracer.output = ctx_result.output.clone().into_bytes();
             self.opcode_tracer.gas_used = ctx_result.gas_spent;
             self.opcode_tracer.error = match ctx_result.result {
                 TxResult::Revert(ref err) => Some(err.to_string()),
@@ -5462,7 +5469,7 @@ impl<'a> VM<'a> {
             gas_spent: ctx_result.gas_spent,
             gas_refunded: self.substate.refunded_gas,
             state_gas_used: net_state_gas_used,
-            output: std::mem::take(&mut ctx_result.output),
+            output: std::mem::take(&mut ctx_result.output).into_bytes(),
             logs,
             payer_address: None,
             frame_results: None,
@@ -6028,8 +6035,8 @@ mod substate_pool_tests {
         assert!(res.is_success());
         assert_eq!(res.gas_used, expected_gas);
         assert_eq!(gas_rem, 10_000 - expected_gas);
-        assert_eq!(res.output, payload);
-        assert_eq!(res.output.as_ptr(), expected_ptr);
+        assert_eq!(res.output.as_slice(), payload.as_ref());
+        assert_eq!(res.output.as_slice().as_ptr(), expected_ptr);
 
         // Exclusive dispatcher (`execute_precompile_exclusive`): moves Bytes directly.
         let mut gas_rem = 10_000u64;
@@ -6043,8 +6050,8 @@ mod substate_pool_tests {
         assert!(res.is_success());
         assert_eq!(res.gas_used, expected_gas);
         assert_eq!(gas_rem, 10_000 - expected_gas);
-        assert_eq!(res.output, payload);
-        assert_eq!(res.output.as_ptr(), expected_ptr);
+        assert_eq!(res.output.as_slice(), payload.as_ref());
+        assert_eq!(res.output.as_slice().as_ptr(), expected_ptr);
 
         // OOG preserves gas_remaining and returns NotEnoughGas revert with empty output.
         let insufficient = expected_gas - 1;
