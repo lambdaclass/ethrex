@@ -736,16 +736,20 @@ fn warm_eip7702_authorizations(
     }
 }
 
-/// Recovers transaction senders in parallel; skips Rayon dispatch entirely when senders are
-/// already cached (e.g. from `GLOBAL_SIGNER_CACHE` when `crypto` opts in), and only fans out
-/// uncached indices across Rayon workers so mixed mempool/private blocks load-balance evenly.
-/// Stops scheduling work on cancellation (`Ok(None)`) or for indices above the lowest failing
-/// index while allowing lower indices to finish so error reporting remains deterministic.
+/// Recovers transaction senders in parallel via ascending index claims; skips Rayon dispatch
+/// entirely when senders are already cached (e.g. from `GLOBAL_SIGNER_CACHE` when `crypto` opts
+/// in), and pulls uncached indices via an ascending `AtomicUsize` cursor so workers prioritize
+/// the canonical prefix ahead of execution. Already-overtaken indices
+/// (`base_offset + idx <= executed`) are checked via `cached_sender()` and otherwise deferred to
+/// post-pass cleanup so warmers avoid colliding with Core 0 on `OnceCell`. Stops scheduling work
+/// on cancellation (`Ok(None)`) or for indices above the lowest failing index while allowing lower
+/// indices (including deferred ones) to finish so error reporting remains deterministic.
 #[cfg(feature = "rayon")]
 fn recover_tx_slice_senders<'a>(
     txs: &'a [Transaction],
     crypto: &dyn Crypto,
-    fine_grained: bool,
+    base_offset: usize,
+    executed: Option<&AtomicUsize>,
     should_stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<Vec<(&'a Transaction, Address)>>, EvmError> {
     use rayon::prelude::*;
@@ -778,6 +782,9 @@ fn recover_tx_slice_senders<'a>(
     if should_stop() {
         return Ok(None);
     }
+    if missing.is_empty() {
+        return Ok(Some(out));
+    }
     let recover_one = |tx: &'a Transaction| -> Result<Address, EvmError> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tx.sender(crypto))) {
             Ok(Ok(sender)) => Ok(sender),
@@ -792,57 +799,84 @@ fn recover_tx_slice_senders<'a>(
             }
         }
     };
+    let is_overtaken = |idx: usize| -> bool {
+        executed.is_some_and(|exec| base_offset.saturating_add(idx) <= exec.load(Ordering::Relaxed))
+    };
+    let mut first_err: Option<(usize, EvmError)> = None;
+    let mut deferred: Vec<usize> = Vec::new();
     if missing.len() <= 2 {
-        for idx in missing {
+        for &idx in &missing {
             if should_stop() {
                 return Ok(None);
+            }
+            if use_local_cache && let Some(sender) = txs[idx].cached_sender() {
+                out[idx].1 = sender;
+                continue;
+            }
+            if is_overtaken(idx) {
+                deferred.push(idx);
+                continue;
             }
             let res = recover_one(&txs[idx]);
             if should_stop() {
                 return Ok(None);
             }
-            out[idx].1 = res?;
+            match res {
+                Ok(sender) => out[idx].1 = sender,
+                Err(err) => {
+                    first_err = Some((idx, err));
+                    break;
+                }
+            }
         }
     } else {
-        // Process uncached indices in strictly ascending bounded chunks so cancellation stops
-        // promptly between chunks without scanning the remaining slice, and any error in an
-        // earlier chunk deterministically short-circuits all higher-index chunks.
-        const SENDER_RECOVER_CHUNK: usize = 128;
-        let mut first_err: Option<(usize, EvmError)> = None;
-        for chunk in missing.chunks(SENDER_RECOVER_CHUNK) {
-            if should_stop() {
-                return Ok(None);
-            }
-            let earliest_err_idx = AtomicUsize::new(usize::MAX);
-            let cancelled_any = AtomicBool::new(false);
-            let worker_fn = |&idx: &usize| -> Option<(usize, Result<Address, EvmError>)> {
-                if should_stop() {
-                    cancelled_any.store(true, Ordering::Relaxed);
-                    return None;
+        let cursor = AtomicUsize::new(0);
+        let earliest_err_idx = AtomicUsize::new(usize::MAX);
+        let cancelled_any = AtomicBool::new(false);
+        let n_workers = rayon::current_num_threads().min(missing.len()).max(1);
+        let worker_results: Vec<_> = (0..n_workers)
+            .into_par_iter()
+            .with_min_len(1)
+            .map(|_| {
+                let mut local_recovered = Vec::new();
+                let mut local_deferred = Vec::new();
+                if cursor.load(Ordering::Relaxed) >= missing.len() {
+                    return (local_recovered, local_deferred);
                 }
-                if idx >= earliest_err_idx.load(Ordering::Relaxed) {
-                    return None;
+                loop {
+                    if should_stop() {
+                        cancelled_any.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&idx) = missing.get(pos) else {
+                        break;
+                    };
+                    if idx >= earliest_err_idx.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if use_local_cache && let Some(sender) = txs[idx].cached_sender() {
+                        local_recovered.push((idx, Ok(sender)));
+                        continue;
+                    }
+                    if is_overtaken(idx) {
+                        local_deferred.push(idx);
+                        continue;
+                    }
+                    let res = recover_one(&txs[idx]);
+                    if res.is_err() {
+                        earliest_err_idx.fetch_min(idx, Ordering::Relaxed);
+                    }
+                    local_recovered.push((idx, res));
                 }
-                let res = recover_one(&txs[idx]);
-                if res.is_err() {
-                    earliest_err_idx.fetch_min(idx, Ordering::Relaxed);
-                }
-                Some((idx, res))
-            };
-            let recovered: Vec<(usize, Result<Address, EvmError>)> =
-                if fine_grained || chunk.len() < 64 {
-                    chunk
-                        .par_iter()
-                        .with_min_len(1)
-                        .filter_map(worker_fn)
-                        .collect()
-                } else {
-                    chunk.par_iter().filter_map(worker_fn).collect()
-                };
-            if cancelled_any.load(Ordering::Relaxed) || should_stop() {
-                return Ok(None);
-            }
-            for (idx, res) in recovered {
+                (local_recovered, local_deferred)
+            })
+            .collect();
+        if cancelled_any.load(Ordering::Relaxed) || should_stop() {
+            return Ok(None);
+        }
+        for (local_recovered, local_deferred) in worker_results {
+            for (idx, res) in local_recovered {
                 match res {
                     Ok(sender) => out[idx].1 = sender,
                     Err(err) => {
@@ -855,10 +889,41 @@ fn recover_tx_slice_senders<'a>(
                     }
                 }
             }
-            if let Some((_, err)) = first_err {
-                return Err(err);
+            deferred.extend(local_deferred);
+        }
+        deferred.sort_unstable();
+    }
+    for idx in deferred {
+        if first_err
+            .as_ref()
+            .is_some_and(|(err_idx, _)| idx >= *err_idx)
+        {
+            break;
+        }
+        if should_stop() {
+            return Ok(None);
+        }
+        if use_local_cache && let Some(sender) = txs[idx].cached_sender() {
+            out[idx].1 = sender;
+            continue;
+        }
+        let res = recover_one(&txs[idx]);
+        if should_stop() {
+            return Ok(None);
+        }
+        match res {
+            Ok(sender) => out[idx].1 = sender,
+            Err(err) => {
+                first_err = Some((idx, err));
+                break;
             }
         }
+    }
+    if should_stop() {
+        return Ok(None);
+    }
+    if let Some((_, err)) = first_err {
+        return Err(err);
     }
     Ok(Some(out))
 }
@@ -3452,6 +3517,14 @@ const NONZERO_SLOT_ANSWER: [u8; 32] = [0x01; 32];
 #[cfg(feature = "rayon")]
 const MAX_DISCOVERY_ROUND_RERUNS: usize = 4;
 
+/// Unseen miss count at or above which [`ReadAhead::discovery_round`] skips the synthetic retry
+/// ladder (alternate slot answers + callable stubs) and immediately batch-fetches the keys already
+/// found. The retry ladder exists to unstick reruns that reverted early on a guard check after
+/// only a handful of misses; once a rerun has already uncovered a substantial batch of new keys,
+/// fetching those real values immediately avoids extra full-gas reruns before the first I/O.
+#[cfg(feature = "rayon")]
+const DISCOVERY_RETRY_SKIP_MISSES: usize = 32;
+
 /// Bytecode a discovery view runs for an account it lacks once a round answers missing accounts
 /// as callable stubs ([`MissingAccount::CallableStub`]): `mstore(0, 1); return(0, 32)`. It
 /// returns one 32-byte word holding 1, so a caller that requires the callee to have code, or
@@ -4600,6 +4673,7 @@ impl ReadAhead {
         gas: RerunBudget<'_>,
         gas_limit: u64,
         sender: Address,
+        seen: &WarmMisses,
         view_base: &dyn Fn() -> Arc<dyn Database>,
         rerun: &mut dyn FnMut(Arc<DiscoveryDb>) -> RerunReport,
         stopped: &dyn Fn() -> bool,
@@ -4647,6 +4721,9 @@ impl ReadAhead {
             missed_account |= missed_a_callee(&found, sender, self.coinbase.get().copied());
             let missed_slot = !found.slots.is_empty();
             round.misses.extend(found);
+            if round.misses.unseen_len(seen) >= DISCOVERY_RETRY_SKIP_MISSES {
+                return Some(round);
+            }
             match next_slot_answer(answer, &report) {
                 Some(next) if missed_slot => answer = next,
                 _ => break,
@@ -4721,6 +4798,7 @@ impl ReadAhead {
                 self.lane_gas(is_wave1),
                 gas_limit,
                 sender,
+                &seen,
                 view_base,
                 rerun,
                 stopped,
@@ -6439,6 +6517,32 @@ impl WarmMisses {
         self.codes.retain(|key| seen.codes.insert(*key));
         self.code_lengths
             .retain(|key| seen.code_lengths.insert(*key));
+    }
+
+    /// Counts how many keys in `self` are not already present in `seen`.
+    fn unseen_len(&self, seen: &WarmMisses) -> usize {
+        if seen.is_empty() {
+            return self.len();
+        }
+        self.accounts
+            .iter()
+            .filter(|k| !seen.accounts.contains(*k))
+            .count()
+            + self
+                .slots
+                .iter()
+                .filter(|k| !seen.slots.contains(*k))
+                .count()
+            + self
+                .codes
+                .iter()
+                .filter(|k| !seen.codes.contains(*k))
+                .count()
+            + self
+                .code_lengths
+                .iter()
+                .filter(|k| !seen.code_lengths.contains(*k))
+                .count()
     }
 
     /// Keys these misses are charged against a read-ahead's key budget: one per key, and one
@@ -12748,8 +12852,13 @@ impl LEVM {
             && txs.len() > HEAD_PRE_RECOVER_TXS
             && rayon::current_num_threads() >= 2
         {
-            let Some(head_with_sender) =
-                recover_tx_slice_senders(&txs[..HEAD_PRE_RECOVER_TXS], crypto, true, &should_stop)?
+            let Some(head_with_sender) = recover_tx_slice_senders(
+                &txs[..HEAD_PRE_RECOVER_TXS],
+                crypto,
+                0,
+                Some(&results.executed),
+                &should_stop,
+            )?
             else {
                 return Ok(());
             };
@@ -13440,7 +13549,8 @@ impl LEVM {
                         let Some(tail_with_sender) = (match recover_tx_slice_senders(
                             &txs[HEAD_PRE_RECOVER_TXS..],
                             crypto,
-                            false,
+                            HEAD_PRE_RECOVER_TXS,
+                            Some(&results.executed),
                             &head_stopped,
                         ) {
                             Ok(v) => v,
@@ -13690,7 +13800,8 @@ impl LEVM {
                 let Some(mut v) = recover_tx_slice_senders(
                     &txs[..HEAD_PRE_RECOVER_TXS],
                     crypto,
-                    true,
+                    0,
+                    results.map(|r| &r.executed),
                     &should_stop,
                 )?
                 else {
@@ -13699,7 +13810,8 @@ impl LEVM {
                 let Some(tail) = recover_tx_slice_senders(
                     &txs[HEAD_PRE_RECOVER_TXS..],
                     crypto,
-                    false,
+                    HEAD_PRE_RECOVER_TXS,
+                    results.map(|r| &r.executed),
                     &should_stop,
                 )?
                 else {
@@ -13708,7 +13820,14 @@ impl LEVM {
                 v.extend(tail);
                 v
             } else {
-                let Some(v) = recover_tx_slice_senders(txs, crypto, false, &should_stop)? else {
+                let Some(v) = recover_tx_slice_senders(
+                    txs,
+                    crypto,
+                    0,
+                    results.map(|r| &r.executed),
+                    &should_stop,
+                )?
+                else {
                     return Ok(());
                 };
                 v
@@ -14271,6 +14390,7 @@ impl LEVM {
                 },
                 gas_limit,
                 unit.sender,
+                &seen,
                 &view_base,
                 &mut round_rerun,
                 &overtaken,
@@ -22888,12 +23008,14 @@ mod read_ahead_retry_tests {
             charged.push((rerun_gas_used(&report, tx.gas_limit()), gas, answer));
             report
         };
+        let empty_seen = WarmMisses::default();
         let misses = read_ahead
             .discovery_round(
                 false,
                 read_ahead.lane_gas(false),
                 tx.gas_limit(),
                 SENDER,
+                &empty_seen,
                 &|| cache.clone(),
                 &mut rerun,
                 stopped,
@@ -26417,7 +26539,7 @@ mod read_ahead_retry_tests {
         assert_eq!(tx_b.cached_sender(), None);
 
         let slice = [tx_a_fresh, tx_b];
-        let recovered = recover_tx_slice_senders(&slice, &crypto, true, &|| false)
+        let recovered = recover_tx_slice_senders(&slice, &crypto, 0, None, &|| false)
             .unwrap()
             .expect("not cancelled");
         assert_eq!(recovered[0].1, sender_a);
@@ -26428,7 +26550,7 @@ mod read_ahead_retry_tests {
         // Pre-cancelled slice stops immediately without invoking `recover_signer`.
         let tx_c = signed_call(0x33, Address::from_low_u64_be(0x9003), 71_333);
         assert!(
-            recover_tx_slice_senders(std::slice::from_ref(&tx_c), &crypto, true, &|| true)
+            recover_tx_slice_senders(std::slice::from_ref(&tx_c), &crypto, 0, None, &|| true)
                 .unwrap()
                 .is_none()
         );
@@ -26481,7 +26603,8 @@ mod read_ahead_retry_tests {
             let recovered = recover_tx_slice_senders(
                 std::slice::from_ref(&tx_iso_fresh),
                 &custom_crypto,
-                true,
+                0,
+                None,
                 &|| false,
             )
             .unwrap()
@@ -26521,7 +26644,8 @@ mod read_ahead_retry_tests {
         let err = recover_tx_slice_senders(
             &[good_0, bad_lo, good_1, bad_hi],
             &IndexedFailCrypto,
-            true,
+            0,
+            None,
             &|| false,
         )
         .unwrap_err();
@@ -27061,5 +27185,266 @@ mod read_ahead_retry_tests {
         assert!(!ReadAhead::low_core_warm_cutoff_applies(true, 21_000, 6));
         assert!(!ReadAhead::low_core_warm_cutoff_applies(false, 21_000, 8));
         assert!(!ReadAhead::low_core_warm_cutoff_applies(false, 21_000, 16));
+    }
+
+    #[test]
+    fn frontier_recover_tx_slice_senders_ascending_order_defers_overtaken_and_preserves_error_order()
+     {
+        #[derive(Debug)]
+        struct RecordingOrderCrypto {
+            order: std::sync::Mutex<Vec<u8>>,
+        }
+        impl Crypto for RecordingOrderCrypto {
+            fn recover_signer(
+                &self,
+                sig: &[u8; 65],
+                _msg: &[u8; 32],
+            ) -> Result<Address, ethrex_crypto::CryptoError> {
+                let tag = sig[0];
+                self.order.lock().unwrap().push(tag);
+                if tag == 0xAA {
+                    return Err(ethrex_crypto::CryptoError::InvalidSignature);
+                }
+                if tag == 0xBB {
+                    return Err(ethrex_crypto::CryptoError::RecoveryFailed);
+                }
+                Ok(Address::repeat_byte(tag))
+            }
+        }
+
+        let make_tagged_txs = |tags: &[u8], base_gas: u64| -> Vec<Transaction> {
+            tags.iter()
+                .enumerate()
+                .map(|(i, &tag)| {
+                    let mut tx = signed_call(
+                        0x50 + i as u8,
+                        Address::from_low_u64_be(0xA000 + i as u64),
+                        base_gas + i as u64,
+                    );
+                    if let Transaction::EIP1559Transaction(ref mut inner) = tx {
+                        inner.signature_r = U256::from_big_endian(&[tag; 32]);
+                    }
+                    tx
+                })
+                .collect()
+        };
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("single-thread rayon pool");
+
+        // 1) Strictly ascending order when `executed` is None.
+        let txs_asc = make_tagged_txs(&[1, 2, 3, 4, 5, 6], 81_000);
+        let crypto_asc = RecordingOrderCrypto {
+            order: std::sync::Mutex::new(Vec::new()),
+        };
+        let recovered = pool
+            .install(|| recover_tx_slice_senders(&txs_asc, &crypto_asc, 0, None, &|| false))
+            .unwrap()
+            .expect("not cancelled");
+        assert_eq!(*crypto_asc.order.lock().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        for (i, (_, addr)) in recovered.iter().enumerate() {
+            assert_eq!(*addr, Address::repeat_byte((i + 1) as u8));
+        }
+
+        // 2) Overtaken indices (`base_offset + idx <= executed`) are deferred until after
+        // ahead-of-frontier indices, and hit `cached_sender()` in post-pass cleanup when Core 0
+        // populates `sender_cache` in the meantime.
+        let txs_defer: Vec<Transaction> = (0u8..6)
+            .map(|i| {
+                signed_call(
+                    0x61 + i,
+                    Address::from_low_u64_be(0xB000 + i as u64),
+                    82_000 + i as u64,
+                )
+            })
+            .collect();
+        let sig_rs: Vec<[u8; 32]> = txs_defer
+            .iter()
+            .map(|tx| match tx {
+                Transaction::EIP1559Transaction(inner) => inner.signature_r.to_big_endian(),
+                _ => unreachable!(),
+            })
+            .collect();
+        // Compute expected senders via an opt-out wrapper so `GLOBAL_SIGNER_CACHE` is untouched.
+        #[derive(Debug)]
+        struct NoCacheNativeCrypto;
+        impl Crypto for NoCacheNativeCrypto {
+            fn recover_signer(
+                &self,
+                sig: &[u8; 65],
+                msg: &[u8; 32],
+            ) -> Result<Address, ethrex_crypto::CryptoError> {
+                NativeCrypto.recover_signer(sig, msg)
+            }
+        }
+        let expected_senders: Vec<Address> = txs_defer
+            .iter()
+            .map(|tx| tx.sender(&NoCacheNativeCrypto).unwrap())
+            .collect();
+        #[derive(Debug)]
+        struct DeferProbeCrypto<'a> {
+            sig_rs: &'a [[u8; 32]],
+            tx0: &'a Transaction,
+            tx0_sender: Address,
+            order: std::sync::Mutex<Vec<usize>>,
+        }
+        impl Crypto for DeferProbeCrypto<'_> {
+            fn uses_global_recovery_cache(&self) -> bool {
+                true
+            }
+
+            fn recover_signer(
+                &self,
+                sig: &[u8; 65],
+                msg: &[u8; 32],
+            ) -> Result<Address, ethrex_crypto::CryptoError> {
+                let idx = self
+                    .sig_rs
+                    .iter()
+                    .position(|r| r == &sig[..32])
+                    .expect("matching signature r");
+                self.order.lock().unwrap().push(idx);
+                // Simulate Core 0 finishing `txs_defer[0]` while warmers work ahead on idx 3.
+                if idx == 3
+                    && let Transaction::EIP1559Transaction(inner) = self.tx0
+                {
+                    let _ = inner.sender_cache.set(self.tx0_sender);
+                }
+                NativeCrypto.recover_signer(sig, msg)
+            }
+        }
+        let executed = AtomicUsize::new(12); // base_offset 10 -> idx 0, 1, 2 <= 12 deferred
+        let crypto_defer = DeferProbeCrypto {
+            sig_rs: &sig_rs,
+            tx0: &txs_defer[0],
+            tx0_sender: expected_senders[0],
+            order: std::sync::Mutex::new(Vec::new()),
+        };
+        let recovered_defer = pool
+            .install(|| {
+                recover_tx_slice_senders(&txs_defer, &crypto_defer, 10, Some(&executed), &|| false)
+            })
+            .unwrap()
+            .expect("not cancelled");
+        for (i, (_, addr)) in recovered_defer.iter().enumerate() {
+            assert_eq!(*addr, expected_senders[i]);
+        }
+        // Ahead-of-frontier indices `3, 4, 5` ran first, then deferred `1, 2`; deferred `0` hit
+        // `cached_sender()` in post-pass cleanup and never invoked `recover_signer`.
+        assert_eq!(*crypto_defer.order.lock().unwrap(), vec![3, 4, 5, 1, 2]);
+
+        // 3) Deterministic lowest-index error reporting even when the lower failing index was
+        // deferred behind `executed` and a higher index failed first in the frontier pass.
+        let txs_err = make_tagged_txs(&[1, 0xAA, 3, 4, 0xBB, 6], 83_000);
+        let crypto_err = RecordingOrderCrypto {
+            order: std::sync::Mutex::new(Vec::new()),
+        };
+        let exec_err = AtomicUsize::new(11); // base_offset 10 -> idx 0, 1 deferred; idx 4 fails first
+        let err = pool
+            .install(|| {
+                recover_tx_slice_senders(&txs_err, &crypto_err, 10, Some(&exec_err), &|| false)
+            })
+            .unwrap_err();
+        let err_msg = format!("{err}");
+        assert!(
+            err_msg.contains("Invalid") || err_msg.contains("invalid"),
+            "expected deferred lower failing index (InvalidSignature), got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn discovery_round_skips_retry_ladder_only_on_substantial_unseen_misses() {
+        let ra = new_read_ahead();
+        let base_store = cache(GUARDED);
+        let empty_seen = WarmMisses::default();
+        let reruns = AtomicUsize::new(0);
+        let round = ra
+            .discovery_round(
+                false,
+                ra.lane_gas(false),
+                5_000_000,
+                SENDER,
+                &empty_seen,
+                &|| base_store.clone(),
+                &mut |view| {
+                    reruns.fetch_add(1, Ordering::Relaxed);
+                    // Also miss a callee account so both slot retries and the callable-stub rerun
+                    // would trigger unless `DISCOVERY_RETRY_SKIP_MISSES` short-circuits them.
+                    let _ = view.get_account_state(CALLEE_LOOP);
+                    for i in 0..DISCOVERY_RETRY_SKIP_MISSES {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(i as u64));
+                    }
+                    Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(
+                            ethrex_levm::errors::ExceptionalHalt::OutOfGas.into(),
+                        ),
+                        gas_used: 1_000_000,
+                        gas_spent: 1_000_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }))
+                },
+                &|| false,
+            )
+            .expect("round should return discovered misses");
+        assert_eq!(reruns.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            round.misses.unseen_len(&empty_seen),
+            DISCOVERY_RETRY_SKIP_MISSES + 1
+        );
+        assert_eq!(stat(&ra.stats.retries), 0);
+        assert_eq!(stat(&ra.stats.stub_reruns), 0);
+
+        // When those keys are already in `seen`, `unseen_len` is 0 and must NOT suppress retries.
+        let mut already_seen = WarmMisses::default();
+        already_seen.accounts.insert(CALLEE_LOOP);
+        for i in 0..DISCOVERY_RETRY_SKIP_MISSES {
+            already_seen
+                .slots
+                .insert((GUARDED, H256::from_low_u64_be(i as u64)));
+        }
+        assert_eq!(round.misses.unseen_len(&already_seen), 0);
+        let reruns2 = AtomicUsize::new(0);
+        let _ = ra
+            .discovery_round(
+                false,
+                ra.lane_gas(false),
+                5_000_000,
+                SENDER,
+                &already_seen,
+                &|| base_store.clone(),
+                &mut |view| {
+                    reruns2.fetch_add(1, Ordering::Relaxed);
+                    for i in 0..DISCOVERY_RETRY_SKIP_MISSES {
+                        let _ = view.get_storage_value(GUARDED, H256::from_low_u64_be(i as u64));
+                    }
+                    Ok(Ok(ExecutionReport {
+                        result: TxResult::Revert(
+                            ethrex_levm::errors::ExceptionalHalt::OutOfGas.into(),
+                        ),
+                        gas_used: 1_000_000,
+                        gas_spent: 1_000_000,
+                        gas_refunded: 0,
+                        state_gas_used: 0,
+                        output: Bytes::new(),
+                        logs: Vec::new(),
+                        payer_address: None,
+                        frame_results: None,
+                    }))
+                },
+                &|| false,
+            )
+            .expect("round should retry when all misses were previously seen");
+        assert!(
+            reruns2.load(Ordering::Relaxed) >= 2,
+            "previously seen keys must not suppress the retry ladder"
+        );
+        assert!(stat(&ra.stats.retries) >= 1);
     }
 }
