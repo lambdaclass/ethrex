@@ -14,6 +14,8 @@
 
 ### 2026-12-08
 
+- Extend reactive read-ahead to wave-2 and non-publishing prelaunch runs, start the server earlier, and separate reactive triggers from store classification: 5,000-block cold mainnet replay total time −8.72%; paired live mainnet block time 20.64 → 20.47 ms (−0.80%), with p99 down 11.0% under a 31 GiB memory limit.
+
 - Reduce merkle drain by flushing streaming updates based on gas and pending storage writes, batching shard messages, and prefetching while peers finish routing: 2,000-block mainnet replay with 24 threads and warm caches improves block time 13.01 → 12.845 ms (−1.27%); a 375-block paired live mainnet soak on a node limited to 31 GiB RAM improves block time 19.87 → 19.29 ms (−2.91%, 95% CI [−4.02%, −1.83%]), with merkle drain down 9.12% and block-time p99 down 7.82%.
 
 - Reduce LEVM return-data allocation and dispatch overhead by storing returns of up to 64 bytes inline and handling caller-memory `CALLDATACOPY` within TCO: 2,000-block mainnet replay with 24 threads and warm caches improves block time 13.06 → 12.81 ms (−1.91%); paired live mainnet execution improves 11.88 → 11.57 ms (−2.65%, 95% CI [−3.84%, −1.48%]), with block-time p99 down 4.41% on a node limited to 31 GiB RAM.
