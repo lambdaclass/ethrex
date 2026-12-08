@@ -3542,7 +3542,7 @@ pub(crate) fn build_snap2_bal_response_cancellable(
             break;
         }
         let raw_bal = storage
-            .get_block_access_list(*hash)
+            .get_block_access_list_no_cache(*hash)
             .map_err(|e| SnapError::Protocol(PeerConnectionError::InternalError(e.to_string())))?;
 
         bytes_used += match &raw_bal {

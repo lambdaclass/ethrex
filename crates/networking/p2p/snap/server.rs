@@ -88,7 +88,8 @@ pub async fn process_account_range_request_bounded(
         let byte_budget = request.response_bytes.min(MAX_RESPONSE_BYTES);
         let mut accounts = vec![];
         let mut bytes_used = 0;
-        for (hash, account) in store.iter_accounts_from(request.root_hash, request.starting_hash)? {
+        let trie_ctx = store.open_snap_range_read_context(request.root_hash)?;
+        for (hash, account) in trie_ctx.iter_accounts_from(request.starting_hash)? {
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
@@ -102,11 +103,11 @@ pub async fn process_account_range_request_bounded(
         if cancel.is_cancelled() {
             return Err(SnapError::Cancelled);
         }
-        let proof = proof_to_encodable(store.get_account_range_proof(
-            request.root_hash,
-            request.starting_hash,
-            accounts.last().map(|acc| acc.hash),
-        )?);
+        let proof =
+            proof_to_encodable(trie_ctx.get_account_range_proof(
+                request.starting_hash,
+                accounts.last().map(|acc| acc.hash),
+            )?);
         Ok(AccountRange {
             id: request.id,
             accounts,
@@ -138,6 +139,14 @@ pub async fn process_storage_ranges_request_bounded(
         let mut slots = vec![];
         let mut proof = vec![];
         let mut bytes_used = 0;
+        if request.account_hashes.is_empty() {
+            return Ok(StorageRanges {
+                id: request.id,
+                slots,
+                proof,
+            });
+        }
+        let trie_ctx = store.open_snap_range_read_context(request.root_hash)?;
 
         // Cap the number of accounts probed per request (`MAX_SERVE_LOOKUPS`): each opens a
         // storage trie, and an all-miss `account_hashes` list returns nothing, so the byte
@@ -150,7 +159,7 @@ pub async fn process_storage_ranges_request_bounded(
             let mut res_capped = false;
 
             if let Some(storage_iter) =
-                store.iter_storage_from(request.root_hash, hashed_address, request.starting_hash)?
+                trie_ctx.iter_storage_from(hashed_address, request.starting_hash)?
             {
                 for (hash, data) in storage_iter {
                     if cancel.is_cancelled() {
@@ -176,9 +185,8 @@ pub async fn process_storage_ranges_request_bounded(
             // Aka if the starting hash is not zero or if the response was capped due to byte limit
             if !request.starting_hash.is_zero() || res_capped && !account_slots.is_empty() {
                 proof.extend(proof_to_encodable(
-                    store
+                    trie_ctx
                         .get_storage_range_proof(
-                            request.root_hash,
                             hashed_address,
                             request.starting_hash,
                             account_slots.last().map(|acc| acc.hash),
@@ -236,7 +244,7 @@ pub async fn process_byte_codes_request_bounded(
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
-            if let Some(code) = store.get_account_code(code_hash)? {
+            if let Some(code) = store.get_account_code_no_cache(code_hash)? {
                 let code = code.code_bytes();
                 bytes_used += code.len() as u64;
                 codes.push(code);
@@ -294,7 +302,7 @@ pub async fn process_trie_nodes_request_bounded(
         // every storage pathset read from the exact same pinned snapshot and layer cache
         // (immune to concurrent commits between opens) while checking `cancel` on every
         // storage path and charging exactly one account lookup per pathset.
-        let trie_ctx = store.open_trie_read_context(request.root_hash)?;
+        let trie_ctx = store.open_trie_read_context_no_cache(request.root_hash)?;
         let state_trie = trie_ctx.open_state_trie()?;
         for paths in request.paths {
             if cancel.is_cancelled() {
@@ -362,7 +370,7 @@ mod tests {
     use ethrex_common::{Address, H256, U256};
     use ethrex_crypto::NativeCrypto;
     use ethrex_crypto::keccak::keccak_hash;
-    use ethrex_storage::EngineType;
+    use ethrex_storage::{EngineType, StoreConfig};
     use std::collections::BTreeMap;
     use std::sync::{
         Arc, Barrier,
@@ -609,9 +617,34 @@ mod tests {
 
     #[tokio::test]
     async fn all_five_snap_handlers_preserve_ids_data_proofs_and_bal_ordering() {
-        let mut store = Store::new("store.db", EngineType::InMemory).expect("store");
+        assert_snap_responses(EngineType::InMemory).await;
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test]
+    async fn snap_handlers_serve_from_sst_files_without_filling_the_block_cache() {
+        assert_snap_responses(EngineType::RocksDB).await;
+    }
+
+    async fn assert_snap_responses(engine: EngineType) {
+        // Only an on-disk engine needs a directory; the in-memory store never touches its path.
+        let dir = (engine != EngineType::InMemory).then(|| tempfile::tempdir().expect("tempdir"));
+        let path = dir
+            .as_ref()
+            .map_or(std::path::Path::new("store.db"), |dir| dir.path());
+        let open_store = || {
+            Store::new_with_config(
+                path,
+                engine,
+                StoreConfig::with_rocksdb_block_cache_size(16 * 1024 * 1024),
+            )
+            .expect("store")
+        };
+        let mut store = open_store();
         let addr = Address::from_low_u64_be(0x1234);
-        let code_bytes = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let mut code = vec![0x60, 0x00, 0x60, 0x00, 0xf3];
+        code.resize(128, 0);
+        let code_bytes = Bytes::from(code);
         let code = Code::from_bytecode(code_bytes.clone(), &NativeCrypto);
         let code_hash = code.hash;
         let slot_key = U256::from(1);
@@ -689,6 +722,48 @@ mod tests {
             .store_block_access_list(bal_hash_present, &BlockAccessList::default())
             .expect("store bal");
 
+        if engine != EngineType::InMemory {
+            // The depth-based commit starts at the parent of the submitted block.
+            store
+                .store_block_updates(ethrex_storage::UpdateBatch {
+                    account_updates: vec![],
+                    storage_updates: vec![],
+                    wiped_storages: vec![],
+                    receipts: vec![],
+                    blocks: vec![ethrex_common::types::Block {
+                        header: ethrex_common::types::BlockHeader {
+                            parent_hash: b1_hash,
+                            number: 2,
+                            state_root: root1,
+                            ..Default::default()
+                        },
+                        body: Default::default(),
+                    }],
+                    code_updates: vec![],
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                })
+                .expect("commit block 1 state");
+            store.shutdown().await.expect("flush store");
+            drop(store);
+            store = open_store();
+            // Releasing the first snapshot after the reopen lets RocksDB rewrite the flushed
+            // bottommost files. Opening the new files and closing the old ones moves block
+            // cache charges, so run that before any baseline: release one snapshot, then wait
+            // until no compaction runs and the files stop changing.
+            drop(
+                store
+                    .open_trie_read_context_no_cache(root1)
+                    .expect("trie context"),
+            );
+            wait_for_quiet_database(&store).await;
+        }
+        let cached_bytes = || {
+            store
+                .rocksdb_stats()
+                .map(|stats| stats.block_cache_usage_bytes)
+        };
+        let before = cached_bytes();
         let limiter = SnapServingLimiter::new(2);
         let cancel = CancellationToken::new();
 
@@ -711,6 +786,7 @@ mod tests {
         assert_eq!(acc_res.accounts.len(), 1);
         assert_eq!(acc_res.accounts[0].hash, hashed_addr);
         assert_eq!(acc_res.accounts[0].account.nonce, 4);
+        assert!(!acc_res.proof.is_empty());
 
         // 2. GetStorageRanges
         let stor_res = process_storage_ranges_request_bounded(
@@ -720,7 +796,7 @@ mod tests {
                 account_hashes: vec![hashed_addr],
                 starting_hash: H256::zero(),
                 limit_hash: H256::repeat_byte(0xff),
-                response_bytes: 1024 * 1024,
+                response_bytes: 64,
             },
             store.clone(),
             &limiter,
@@ -731,7 +807,10 @@ mod tests {
         assert_eq!(stor_res.id, 22);
         assert_eq!(stor_res.slots.len(), 1);
         assert_eq!(stor_res.slots[0].len(), 1);
+        let hashed_slot = H256(keccak_hash(&slot_key.to_big_endian()));
+        assert_eq!(stor_res.slots[0][0].hash, hashed_slot);
         assert_eq!(stor_res.slots[0][0].data, slot_val);
+        assert!(!stor_res.proof.is_empty());
 
         // 3. GetByteCodes (hit + genuine miss)
         let code_res = process_byte_codes_request_bounded(
@@ -749,12 +828,15 @@ mod tests {
         assert_eq!(code_res.id, 33);
         assert_eq!(code_res.codes, vec![code_bytes]);
 
-        // 4. GetTrieNodes (root node)
+        // 4. GetTrieNodes (state and storage roots)
         let trie_res = process_trie_nodes_request_bounded(
             GetTrieNodes {
                 id: 44,
                 root_hash: root1,
-                paths: vec![vec![Bytes::new()]],
+                paths: vec![
+                    vec![Bytes::new()],
+                    vec![Bytes::copy_from_slice(hashed_addr.as_bytes()), Bytes::new()],
+                ],
                 bytes: 1024 * 1024,
             },
             store.clone(),
@@ -764,9 +846,42 @@ mod tests {
         .await
         .expect("trie nodes");
         assert_eq!(trie_res.id, 44);
-        assert!(!trie_res.nodes.is_empty());
+        assert_eq!(trie_res.nodes.len(), 2);
+        assert_eq!(cached_bytes(), before);
+
+        assert_eq!(
+            acc_res.proof,
+            proof_to_encodable(
+                store
+                    .get_account_range_proof(root1, H256::zero(), Some(hashed_addr))
+                    .expect("account proof")
+            )
+        );
+        assert_eq!(
+            stor_res.proof,
+            proof_to_encodable(
+                store
+                    .get_storage_range_proof(root1, hashed_addr, H256::zero(), Some(hashed_slot))
+                    .expect("storage proof")
+                    .expect("storage account")
+            )
+        );
+        let mut expected_nodes = store
+            .get_trie_nodes(root1, vec![vec![]], 1024 * 1024)
+            .expect("state root node");
+        expected_nodes.extend(
+            store
+                .get_trie_nodes(
+                    root1,
+                    vec![hashed_addr.as_bytes().to_vec(), vec![]],
+                    1024 * 1024,
+                )
+                .expect("storage root node"),
+        );
+        assert_eq!(trie_res.nodes, proof_to_encodable(expected_nodes));
 
         // 5. Snap2GetBlockAccessLists through run_snap_blocking (preserves order & None)
+        let before = cached_bytes();
         let bal_store = store.clone();
         let bal_res = run_snap_blocking(&limiter, &cancel, move |cancel| {
             build_snap2_bal_response_cancellable(
@@ -785,8 +900,60 @@ mod tests {
         assert_eq!(bal_res.bals.len(), 2);
         assert!(bal_res.bals[0].is_none());
         assert!(bal_res.bals[1].is_some());
+        assert_eq!(cached_bytes(), before);
+        assert_eq!(
+            bal_res.bals[1],
+            store
+                .get_block_access_list(bal_hash_present)
+                .expect("canonical bal")
+        );
         assert_eq!(limiter.available_permits(), 2);
         assert_eq!(limiter.active_jobs(), 0);
+    }
+
+    /// Waits until RocksDB runs no compaction and neither its SST files nor its block cache
+    /// charges change across several consecutive samples.
+    async fn wait_for_quiet_database(store: &Store) {
+        let sample = || {
+            store.rocksdb_stats().map(|stats| {
+                let files: Vec<_> = stats
+                    .cfs
+                    .iter()
+                    .map(|cf| {
+                        (
+                            cf.num_files,
+                            cf.total_sst_bytes,
+                            cf.pending_compaction_bytes,
+                        )
+                    })
+                    .collect();
+                (
+                    stats.running_compactions,
+                    files,
+                    stats.block_cache_usage_bytes,
+                    stats.block_cache_pinned_bytes,
+                )
+            })
+        };
+        let mut last = sample();
+        let mut stable_samples = 0;
+        for _ in 0..500 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let current = sample();
+            let idle = current
+                .as_ref()
+                .is_some_and(|(running_compactions, ..)| *running_compactions == 0);
+            stable_samples = if idle && current == last {
+                stable_samples + 1
+            } else {
+                0
+            };
+            if stable_samples == 5 {
+                return;
+            }
+            last = current;
+        }
+        panic!("database did not settle: {last:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -108,12 +108,12 @@ impl MetricsDB {
             .expect("Failed to create ethrex_db_total_live_sst_bytes"),
             block_cache_usage_bytes: register_int_gauge!(
                 "ethrex_db_block_cache_usage_bytes",
-                "RocksDB shared block cache bytes in use"
+                "Total RocksDB block cache bytes in use"
             )
             .expect("Failed to create ethrex_db_block_cache_usage_bytes"),
             block_cache_capacity_bytes: register_int_gauge!(
                 "ethrex_db_block_cache_capacity_bytes",
-                "RocksDB shared block cache capacity in bytes"
+                "Total RocksDB block cache capacity in bytes"
             )
             .expect("Failed to create ethrex_db_block_cache_capacity_bytes"),
             block_cache_pinned_bytes: register_int_gauge!(
