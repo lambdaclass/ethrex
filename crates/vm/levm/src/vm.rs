@@ -4862,6 +4862,12 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
+        if precompile_address == precompiles::IDENTITY.address
+            && let CallData::Owned(bytes) = calldata
+        {
+            let output = precompiles::identity_with_output(bytes.len(), gas_remaining, || bytes);
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
         let is_execute = self.env.config.fork >= Fork::LStar
             && precompile_address == precompiles::EXECUTE.address;
 
@@ -4928,6 +4934,13 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
+        if precompile_address == precompiles::IDENTITY.address
+            && let CallData::Owned(bytes) = calldata
+        {
+            let output =
+                precompiles::identity_with_output(bytes.len(), gas_remaining, || bytes.clone());
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
         let is_execute = self.env.config.fork >= Fork::LStar
             && precompile_address == precompiles::EXECUTE.address;
 
@@ -5907,6 +5920,139 @@ mod substate_pool_tests {
                 Some((v.warm, v.original))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn identity_owned_calldata_is_zero_copy_and_preserves_oog() -> Result<(), VMError> {
+        use crate::db::gen_db::GeneralizedDatabase;
+        use crate::errors::{DatabaseError, PrecompileError};
+        use crate::memory::CallData;
+        use ethrex_common::types::{ChainConfig, CodeMetadata, Transaction};
+        use std::sync::Arc;
+
+        struct EmptyDb;
+        impl crate::db::Database for EmptyDb {
+            fn get_account_state(
+                &self,
+                _address: Address,
+            ) -> Result<ethrex_common::types::AccountState, DatabaseError> {
+                Ok(Default::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(
+                &self,
+                _code_hash: H256,
+            ) -> Result<ethrex_common::types::Code, DatabaseError> {
+                Ok(Default::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        let mut db = GeneralizedDatabase::new(Arc::new(EmptyDb));
+        let env = Environment {
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction::default());
+        let mut vm = VM::new(
+            env,
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )?;
+
+        let payload = Bytes::from(vec![0x42u8; 128]);
+        let expected_ptr = payload.as_ptr();
+        let expected_gas = crate::gas_cost::identity(payload.len())?;
+
+        // Borrowed dispatcher (`execute_precompile`): clones Bytes without copying buffer.
+        let mut gas_rem = 10_000u64;
+        let borrowed_cd = CallData::Owned(payload.clone());
+        let res = vm.execute_precompile(
+            precompiles::IDENTITY.address,
+            &borrowed_cd,
+            10_000,
+            &mut gas_rem,
+        )?;
+        assert!(res.is_success());
+        assert_eq!(res.gas_used, expected_gas);
+        assert_eq!(gas_rem, 10_000 - expected_gas);
+        assert_eq!(res.output, payload);
+        assert_eq!(res.output.as_ptr(), expected_ptr);
+
+        // Exclusive dispatcher (`execute_precompile_exclusive`): moves Bytes directly.
+        let mut gas_rem = 10_000u64;
+        let owned_cd = CallData::Owned(payload.clone());
+        let res = vm.execute_precompile_exclusive(
+            precompiles::IDENTITY.address,
+            owned_cd,
+            10_000,
+            &mut gas_rem,
+        )?;
+        assert!(res.is_success());
+        assert_eq!(res.gas_used, expected_gas);
+        assert_eq!(gas_rem, 10_000 - expected_gas);
+        assert_eq!(res.output, payload);
+        assert_eq!(res.output.as_ptr(), expected_ptr);
+
+        // OOG preserves gas_remaining and returns NotEnoughGas revert with empty output.
+        let insufficient = expected_gas - 1;
+        let mut gas_rem = insufficient;
+        let res = vm.execute_precompile(
+            precompiles::IDENTITY.address,
+            &borrowed_cd,
+            insufficient,
+            &mut gas_rem,
+        )?;
+        assert!(matches!(
+            res.result,
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::NotEnoughGas
+            )))
+        ));
+        assert_eq!(res.gas_used, insufficient);
+        assert_eq!(gas_rem, insufficient);
+        assert!(res.output.is_empty());
+
+        let mut gas_rem = insufficient;
+        let res = vm.execute_precompile_exclusive(
+            precompiles::IDENTITY.address,
+            CallData::Owned(payload),
+            insufficient,
+            &mut gas_rem,
+        )?;
+        assert!(matches!(
+            res.result,
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::NotEnoughGas
+            )))
+        ));
+        assert_eq!(res.gas_used, insufficient);
+        assert_eq!(gas_rem, insufficient);
+        assert!(res.output.is_empty());
+
         Ok(())
     }
 }

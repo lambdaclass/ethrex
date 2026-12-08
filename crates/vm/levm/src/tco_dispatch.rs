@@ -557,6 +557,7 @@ macro_rules! def_binop_u256 {
         $gas:expr,
         |$vm:ident, $code_ptr:ident, $ip:ident, $gas_rem:ident, $sp_bytes:ident, $stack_end:ident, $table:ident, $lhs:ident, $rhs:ident| $body:block
     ) => {
+        #[cfg_attr(target_arch = "x86_64", rustc_align(64))]
         extern "rust-preserve-none" fn $name<$($generics)*>(
             $vm: *mut VM<'_>,
             $code_ptr: *const u8,
@@ -1922,6 +1923,7 @@ extern "rust-preserve-none" fn op_jump<const CANCEL_MODE: u8>(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_jumpi<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2073,6 +2075,7 @@ extern "rust-preserve-none" fn op_push0(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2196,6 +2199,7 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_push2<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2327,6 +2331,7 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2381,6 +2386,7 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_swap1(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2428,6 +2434,7 @@ extern "rust-preserve-none" fn op_swap1(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_swap<const DEPTH: usize>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
