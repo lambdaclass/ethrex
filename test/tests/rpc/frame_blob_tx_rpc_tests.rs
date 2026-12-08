@@ -88,6 +88,10 @@ fn a_frame_tx_sent_in_its_blob_network_wrapper_is_pooled_and_its_blobs_are_serve
         .expect("the test thread must not panic");
 }
 
+#[expect(
+    clippy::large_unopt_stack_frames,
+    reason = "runs on the 8 MiB thread above, sized for the blobs it holds"
+)]
 async fn send_a_frame_tx_in_its_blob_network_wrapper() {
     let (store, chain_id) = setup_store().await;
     let ctx = default_context_with_storage(store).await;
