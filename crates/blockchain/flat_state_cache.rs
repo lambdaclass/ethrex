@@ -2328,13 +2328,16 @@ mod tests {
         // were being applied: on a loaded runner the readers may not be scheduled until the
         // first 399 are in. Past 399 the writer waits a millisecond between blocks, so a
         // reader gets through a view before the next block replaces it. Stops early if a
-        // reader has failed, and gives up after 60 s.
-        let started = std::time::Instant::now();
+        // reader has failed, and gives up 60 s after the first 399 are in.
+        let mut paced_since = None;
         let mut number = 0u64;
         while number < 399
             || (progress.load(Ordering::Relaxed) == 0
                 && !threads.iter().any(|thread| thread.is_finished())
-                && started.elapsed() < std::time::Duration::from_secs(60))
+                && paced_since
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    < std::time::Duration::from_secs(60))
         {
             if number >= 399 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
