@@ -4204,6 +4204,41 @@ impl ReadAhead {
         self.armed.load(Ordering::Acquire) == position || self.executed_past(position)
     }
 
+    /// Returns Core 0's current transaction progress once execution has started (either actively
+    /// executing a miss or having finished at least one transaction), or `None` before execution
+    /// begins (including standalone `warm_block` calls). Loads `armed` before `executed` so
+    /// `disarm(0)` (which stores `executed = 1` before `armed = NO_POSITION`) can never produce a
+    /// transient `None` between `tx 0` and `tx 1`.
+    fn core0_progress(&self) -> Option<usize> {
+        let armed = self.armed.load(Ordering::Acquire);
+        let exec = self.executed.load(Ordering::Acquire);
+        if armed != NO_POSITION {
+            Some(exec.max(armed))
+        } else if exec > 0 {
+            Some(exec)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn low_core_warm_min_lead(gas_limit: u64, fast_cpus: usize) -> usize {
+        if fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
+            && gas_limit < LOW_CORE_WARM_LIGHT_GAS_LIMIT
+        {
+            LOW_CORE_WARM_MIN_LEAD
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn low_core_warm_cutoff_applies(cold: bool, gas_limit: u64, fast_cpus: usize) -> bool {
+        !cold
+            && fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
+            && gas_limit < LOW_CORE_WARM_LIGHT_GAS_LIMIT
+    }
+
     fn atomic_position_cutoff(&self, position: usize) -> AtomicPositionCutoff<'_> {
         AtomicPositionCutoff {
             armed: &self.armed,
@@ -6805,6 +6840,22 @@ const HEAVY_DISCOVERY_GAS: u64 = 500_000;
 /// Maximum discovery passes for heavy units when the store is cold.
 #[cfg(feature = "rayon")]
 const HEAVY_DISCOVERY_PASSES: usize = 3;
+
+/// Maximum `effective_fast_cpus()` for low-core warm-store lookahead skipping and overtaken
+/// light-tx cancellation (aligned with `wave2_pool_threads`'s `0..=7` low-core regime).
+#[cfg(feature = "rayon")]
+const LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS: usize = 7;
+
+/// Minimum transaction lead ahead of Core 0 for light/medium warm-store units on low-core hosts
+/// so warmer workers leapfrog past doomed near-frontier transactions instead of chasing Core 0.
+#[cfg(feature = "rayon")]
+const LOW_CORE_WARM_MIN_LEAD: usize = 8;
+
+/// Gas-limit ceiling below which low-core warm-store lookahead skipping and overtaken-tx
+/// cancellation apply. Heavy transactions (`>= 500k` gas) are kept running even when overtaken so
+/// their reads continue warming shared store caches ahead of Core 0.
+#[cfg(feature = "rayon")]
+const LOW_CORE_WARM_LIGHT_GAS_LIMIT: u64 = 500_000;
 
 /// Order in which Wave 1's heavy lanes take heavy units, lowest first:
 /// - units discovered up front go first, so their discovery starts as warming does instead of
@@ -12639,10 +12690,9 @@ impl LEVM {
             results.read_ahead.set_coinbase(block.header.coinbase);
         }
         let cold = store_reads_are_cold();
-        let writes = writes.filter(|_| {
-            (discovery && cold)
-                || warm_store_trie_prefetch_enabled(ethrex_common::utils::effective_fast_cpus())
-        });
+        let fast_cpus = ethrex_common::utils::effective_fast_cpus();
+        let writes =
+            writes.filter(|_| (discovery && cold) || warm_store_trie_prefetch_enabled(fast_cpus));
         let block_chain_config = store.get_chain_config()?;
         let block_chain_id = block_chain_config.chain_id;
         let block_fork = block_chain_config.fork(block.header.timestamp);
@@ -12757,6 +12807,18 @@ impl LEVM {
                     if initial_db.is_none() {
                         if aborted() || results.passed(unit) {
                             return;
+                        }
+                        if allow_upfront
+                            && fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
+                            && let Some(core0_pos) = results.read_ahead.core0_progress()
+                        {
+                            let min_lead =
+                                ReadAhead::low_core_warm_min_lead(unit.gas_limit(), fast_cpus);
+                            if min_lead > 0
+                                && unit.last_position() < core0_pos.saturating_add(min_lead)
+                            {
+                                return;
+                            }
                         }
                         let exec_pos = results.executed.load(Ordering::Relaxed);
                         if unit
@@ -12906,6 +12968,23 @@ impl LEVM {
                                     continue;
                                 }
                                 let _ = tx.hash(crypto);
+                                let tx_atomic_cancel = if unit_atomic_cancel.cutoff.is_none()
+                                    && allow_upfront
+                                    && batch_idx + 1 == batch.len()
+                                    && ReadAhead::low_core_warm_cutoff_applies(
+                                        false,
+                                        tx.gas_limit(),
+                                        fast_cpus,
+                                    ) {
+                                    AtomicCancel {
+                                        cutoff: Some(
+                                            results.read_ahead.atomic_position_cutoff(position),
+                                        ),
+                                        ..unit_atomic_cancel
+                                    }
+                                } else {
+                                    unit_atomic_cancel
+                                };
                                 if !keep_results || !*chain_valid {
                                     if *rebase_through_tx > 0 {
                                         let published_through = results
@@ -12948,7 +13027,7 @@ impl LEVM {
                                         evm_config,
                                         chain_id,
                                         None,
-                                        unit_atomic_cancel,
+                                        tx_atomic_cancel,
                                     );
                                     continue;
                                 }
@@ -13014,7 +13093,7 @@ impl LEVM {
                                     evm_config,
                                     chain_id,
                                     None,
-                                    unit_atomic_cancel,
+                                    tx_atomic_cancel,
                                 );
                                 drop(_wave1_ra_watch);
                                 match result {
@@ -13081,7 +13160,7 @@ impl LEVM {
                                             evm_config,
                                             chain_id,
                                             None,
-                                            unit_atomic_cancel,
+                                            tx_atomic_cancel,
                                         );
                                     }
                                     _ => {
@@ -14363,6 +14442,19 @@ impl LEVM {
                     if publish {
                         let _ = tx.hash(crypto);
                     }
+                    let tx_atomic_cancel = if publish
+                        && run_atomic_cancel.cutoff.is_none()
+                        && position == unit.last_position()
+                        && ReadAhead::low_core_warm_cutoff_applies(cold, tx.gas_limit(), fast_cpus)
+                    {
+                        AtomicCancel {
+                            cutoff: block_results
+                                .map(|block| block.read_ahead.atomic_position_cutoff(position)),
+                            ..run_atomic_cancel
+                        }
+                    } else {
+                        run_atomic_cancel
+                    };
                     if keep_results {
                         // The balance check stays on: turning it off also skips charging the
                         // sender, which would leave its balance wrong.
@@ -14426,7 +14518,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
-                            run_atomic_cancel,
+                            tx_atomic_cancel,
                         );
                         match result {
                             Ok(Ok(report)) => {
@@ -14516,7 +14608,7 @@ impl LEVM {
                         evm_config,
                         chain_id,
                         None,
-                        run_atomic_cancel,
+                        tx_atomic_cancel,
                     );
                     gas_used = gas_used.saturating_add(match report {
                         Ok(Ok(r)) => r.gas_used,
@@ -14885,6 +14977,21 @@ impl LEVM {
                 if passed(unit) {
                     return;
                 }
+                // A tail unit whose sender also sent a head transaction is not a warm-store
+                // probe: its run does not read the parent state alone.
+                let is_probe = !unit.prior_head_sender && i.is_multiple_of(DISCOVERY_PROBE_EVERY);
+                if !cold
+                    && fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
+                    && n_txs > LOW_CORE_WARM_MIN_LEAD
+                    && !is_probe
+                    && let Some(results) = results
+                    && let Some(core0_pos) = results.read_ahead.core0_progress()
+                {
+                    let min_lead = ReadAhead::low_core_warm_min_lead(unit.gas_limit(), fast_cpus);
+                    if min_lead > 0 && unit.last_position() < core0_pos.saturating_add(min_lead) {
+                        return;
+                    }
+                }
                 // Skip units whose remaining unexecuted transactions are already seeded from the
                 // inter-slot mempool prewarmer (treating already-executed prefixes as done).
                 if let Some(results) = results {
@@ -14897,14 +15004,12 @@ impl LEVM {
                         return;
                     }
                 }
-                // A tail unit whose sender also sent a head transaction is not a warm-store
-                // probe: its run does not read the parent state alone.
                 let (passes, upfront) = unit_discovery_passes(
                     discovery,
                     discover,
                     results.is_some() && unit.txs.len() == 1 && !unit.split,
                     unit.gas_limit(),
-                    !unit.prior_head_sender && i.is_multiple_of(DISCOVERY_PROBE_EVERY),
+                    is_probe,
                 );
                 warm_one(
                     &mut stack_pool,
@@ -15124,7 +15229,12 @@ impl LEVM {
                         let wave2_atomic_cancel = AtomicCancel {
                             primary: &results.overlay.done,
                             extra: [Some(cancelled), Some(&local_abort), None],
-                            cutoff: None,
+                            cutoff: ReadAhead::low_core_warm_cutoff_applies(
+                                cold,
+                                tx.gas_limit(),
+                                fast_cpus,
+                            )
+                            .then(|| results.read_ahead.atomic_position_cutoff(pos)),
                             progress: None,
                         };
                         let result = Self::run_tx_in_block_with_atomic_cancel(
@@ -26839,5 +26949,58 @@ mod read_ahead_retry_tests {
                 );
             }
         });
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn read_ahead_core0_progress_and_low_core_warm_lookahead_policy() {
+        let overlay = Arc::new(CommittedOverlay::default());
+        let ra = ReadAhead::new(overlay);
+
+        assert_eq!(ra.core0_progress(), None);
+
+        ra.arm(0);
+        assert_eq!(ra.core0_progress(), Some(0));
+
+        ra.disarm(0);
+        assert_eq!(ra.core0_progress(), Some(1));
+
+        ra.arm(5);
+        assert_eq!(ra.core0_progress(), Some(5));
+
+        ra.disarm(5);
+        assert_eq!(ra.core0_progress(), Some(6));
+
+        // Low-core warm-store frontier & cutoff apply only to light/medium txs (< 500k gas)
+        // on <= 7 fast CPUs when reads are warm.
+        assert_eq!(
+            ReadAhead::low_core_warm_min_lead(21_000, 6),
+            LOW_CORE_WARM_MIN_LEAD
+        );
+        assert_eq!(
+            ReadAhead::low_core_warm_min_lead(LOW_CORE_WARM_LIGHT_GAS_LIMIT - 1, 7),
+            LOW_CORE_WARM_MIN_LEAD
+        );
+        assert_eq!(
+            ReadAhead::low_core_warm_min_lead(LOW_CORE_WARM_LIGHT_GAS_LIMIT, 6),
+            0
+        );
+        assert_eq!(ReadAhead::low_core_warm_min_lead(21_000, 8), 0);
+        assert_eq!(ReadAhead::low_core_warm_min_lead(21_000, 16), 0);
+
+        assert!(ReadAhead::low_core_warm_cutoff_applies(false, 21_000, 6));
+        assert!(ReadAhead::low_core_warm_cutoff_applies(
+            false,
+            LOW_CORE_WARM_LIGHT_GAS_LIMIT - 1,
+            7
+        ));
+        assert!(!ReadAhead::low_core_warm_cutoff_applies(
+            false,
+            LOW_CORE_WARM_LIGHT_GAS_LIMIT,
+            6
+        ));
+        assert!(!ReadAhead::low_core_warm_cutoff_applies(true, 21_000, 6));
+        assert!(!ReadAhead::low_core_warm_cutoff_applies(false, 21_000, 8));
+        assert!(!ReadAhead::low_core_warm_cutoff_applies(false, 21_000, 16));
     }
 }
