@@ -2000,6 +2000,11 @@ mod tests {
         let context = context_without_p2p(store);
         let mut answered = 0;
         for config in tracer_configs() {
+            // The fixture's looping transaction spends 16M gas, and its opcode trace with
+            // memory takes longer than the default 5 s to build and serialize in a debug
+            // build. This test compares the two paths' answers, not their speed (the
+            // deadline has its own test), so neither path is allowed to time out.
+            let config = with(&config, json!({"timeout": "10m"}));
             for hash in &hashes {
                 let req = request(
                     "debug_traceTransaction",
