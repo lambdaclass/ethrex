@@ -13,12 +13,12 @@ use serde_json::{Value, value::RawValue};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::OwnedMutexGuard,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
 use tracing::{debug, info, warn};
 
 use crate::{
-    engine::in_flight::{self, InFlightPayloads},
+    engine::in_flight::{self, InFlightPayloads, InFlightState},
     rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     subscription_manager::SubscriptionManagerProtocol,
     types::{
@@ -397,7 +397,9 @@ fn parse(
 }
 
 /// How long a forkchoice update may wait before it applies: first for the updates that
-/// arrived before it to finish, then for a running `engine_newPayload` of its head block.
+/// arrived before it to finish, then for an `engine_newPayload` of its head block, while
+/// that request is still being received (decoded and checked before execution) and then
+/// while the block executes. One budget bounds all three waits together.
 /// It is counted from the update's arrival and is below the 8 s timeout the Engine API sets
 /// for `engine_forkchoiceUpdated`, so an update that cannot apply in time answers `SYNCING`
 /// (or `INVALID`, for a head known to be invalid) rather than running into the consensus
@@ -409,34 +411,155 @@ const FORKCHOICE_WAIT_TIMEOUT: Duration = Duration::from_secs(7);
 /// the next update runs only after that.
 type NewHead = (BlockHeader, OwnedMutexGuard<()>);
 
-/// Waits, for at most `wait_timeout`, for the running `engine_newPayload` execution of
-/// `head_hash`, if there is one.
+/// Waits, for at most `wait_timeout` in all, for an `engine_newPayload` of `head_hash`,
+/// if one is being received or executing.
 ///
 /// A consensus client may send the forkchoice update for a block right after the block's
-/// `newPayload`, while the block is still executing. An execution makes its writes to the
-/// store (the block, or the record that the block is invalid) before it publishes its
-/// outcome, so once the outcome is out the update reads them like any later request. If
-/// the execution is abandoned or the wait times out, the update goes on as if no execution
-/// were running.
+/// `newPayload`, while the request is still decoding and checking the payload, or while
+/// the block executes. A request being received either starts or joins the block's
+/// execution, in the same step as it stops receiving, or answers without executing; the
+/// update waits through the first stage into the second, or until the last request
+/// receiving the block stops, and looks at the store again each time one of them stops.
+/// An execution makes its writes to the store (the block, or the record that the block is
+/// invalid) before it publishes its outcome, so once the outcome is out the update reads
+/// them like any later request. If the execution is abandoned or the wait times out, the
+/// update goes on as if no request were running.
+///
+/// The update does not wait for a request still receiving a head that `storage` already
+/// settles (see [`is_head_settled`]): such a request is a slow duplicate, or a payload that
+/// only claims the head's hash, and could not change the answer. That check counts against
+/// `wait_timeout` too, since it may wait while the head's state is still being built.
 async fn wait_for_in_flight_payload(
     in_flight: &InFlightPayloads,
+    storage: &Store,
     head_hash: H256,
     wait_timeout: Duration,
 ) {
-    let Some(outcome) = in_flight.get(head_hash) else {
-        return;
+    let wait_deadline = Instant::now() + wait_timeout;
+    let mut logged_receiving = false;
+    loop {
+        match in_flight.observe(head_hash) {
+            InFlightState::Idle => return,
+            InFlightState::Receiving {
+                mut notify,
+                seen_version,
+            } => {
+                // `notify` is subscribed already, so a request that starts executing or
+                // stops receiving meanwhile still wakes the wait below.
+                match timeout_at(wait_deadline, is_head_settled(storage, head_hash)).await {
+                    Ok(true) => {
+                        debug!(
+                            %head_hash,
+                            "Forkchoice head is already settled in the store, not waiting for its newPayload"
+                        );
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        debug!(
+                            %head_hash,
+                            ?wait_timeout,
+                            "Timed out checking whether the store settles the forkchoice head"
+                        );
+                        return;
+                    }
+                }
+                if !logged_receiving {
+                    debug!(
+                        %head_hash,
+                        "Forkchoice head newPayload is being received, waiting before execution"
+                    );
+                    logged_receiving = true;
+                }
+                // Changed when the head starts executing or a request receiving it stops;
+                // closed once no request receives it. Either way, look again.
+                if timeout_at(
+                    wait_deadline,
+                    notify.wait_for(|&version| version != seen_version),
+                )
+                .await
+                .is_err()
+                {
+                    debug!(
+                        %head_hash,
+                        ?wait_timeout,
+                        "Timed out waiting for the forkchoice head newPayload to be received"
+                    );
+                    return;
+                }
+            }
+            InFlightState::Executing(outcome) => {
+                debug!(%head_hash, "Forkchoice head is still executing, waiting for its newPayload");
+                match timeout_at(wait_deadline, in_flight::wait(outcome)).await {
+                    Ok(Ok(status)) => {
+                        debug!(%head_hash, status = ?status.status, "Forkchoice head finished executing");
+                    }
+                    Ok(Err(error)) => {
+                        debug!(%head_hash, %error, "Forkchoice head execution ended without a status");
+                    }
+                    Err(_) => {
+                        debug!(%head_hash, ?wait_timeout, "Timed out waiting for the forkchoice head to execute");
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Whether the store already answers a forkchoice update for `head_hash` without a
+/// `newPayload` that is still being received: the head or, for a stored head, its parent
+/// is known to be invalid (as [`check_invalid_ancestors`] finds), or the head is stored,
+/// validated, and its state is available. A store error, or a lookup that panicked, counts
+/// too, so the update goes on and reports it instead of waiting.
+///
+/// A head that is not stored, whose state is missing, or that was only stashed without
+/// being executed is not settled: the request being received may still execute it.
+///
+/// The header read and the state check run on the blocking pool: the state check waits
+/// while the head's state is still being built, and must not block the runtime thread.
+async fn is_head_settled(storage: &Store, head_hash: H256) -> bool {
+    let header = {
+        let storage = storage.clone();
+        tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(head_hash)).await
     };
-    debug!(%head_hash, "Forkchoice head is still executing, waiting for its newPayload");
-    match timeout(wait_timeout, in_flight::wait(outcome)).await {
-        Ok(Ok(status)) => {
-            debug!(%head_hash, status = ?status.status, "Forkchoice head finished executing");
+    let header = match header {
+        Ok(Ok(Some(header))) => header,
+        Ok(Ok(None)) => {
+            return matches!(
+                storage.get_latest_valid_ancestor(head_hash).await,
+                Ok(Some(_)) | Err(_)
+            );
         }
-        Ok(Err(error)) => {
-            debug!(%head_hash, %error, "Forkchoice head execution ended without a status");
-        }
-        Err(_) => {
-            debug!(%head_hash, ?wait_timeout, "Timed out waiting for the forkchoice head to execute");
-        }
+        Ok(Err(_)) | Err(_) => return true,
+    };
+    if matches!(
+        storage
+            .get_latest_valid_ancestors_pair(head_hash, header.parent_hash)
+            .await,
+        Ok((Some(_), _) | (_, Some(_))) | Err(_)
+    ) {
+        return true;
+    }
+    let state_root = header.state_root;
+    let has_state = {
+        let storage = storage.clone();
+        tokio::task::spawn_blocking(move || storage.has_state_root(state_root)).await
+    };
+    match has_state {
+        Ok(Ok(true)) => match storage.get_canonical_block_hash(header.number).await {
+            Ok(Some(canonical_hash)) if canonical_hash == head_hash => true,
+            Ok(_) => {
+                let storage = storage.clone();
+                tokio::task::spawn_blocking(move || storage.is_state_in_layer_cache(state_root))
+                    .await
+                    .unwrap_or(Ok(true))
+                    .unwrap_or(true)
+            }
+            Err(_) => true,
+        },
+        Ok(Ok(false)) => false,
+        Ok(Err(_)) | Err(_) => true,
     }
 }
 
@@ -577,12 +700,14 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
         return Ok((None, PayloadStatus::syncing().into()));
     };
 
-    // Look the head up among running executions before reading it from the store: an
-    // execution writes the block before leaving that set, so the store read below sees it.
+    // Look the head up among the newPayload requests being received or executing before
+    // reading it from the store: a request writes the block before leaving them, so the
+    // store read below sees it.
     // During snap sync `newPayload` executes nothing, so there is nothing to wait for.
     if syncer.sync_mode() != SyncMode::Snap && !fork_choice_state.head_block_hash.is_zero() {
         wait_for_in_flight_payload(
             context.block_worker_channel.in_flight(),
+            &context.storage,
             fork_choice_state.head_block_hash,
             wait_deadline.saturating_duration_since(Instant::now()),
         )
@@ -992,19 +1117,43 @@ mod tests {
 
     use super::wait_for_in_flight_payload;
     use crate::{
-        engine::in_flight::{Completion, InFlightPayloads, Role},
+        engine::in_flight::{Completion, InFlightPayloads, ReceivingGuard, Role},
         types::payload::PayloadStatus,
         utils::RpcErr,
     };
     use ethrex_common::H256;
+    use ethrex_storage::{EngineType, Store};
     use futures::FutureExt;
-    use std::{sync::Arc, time::Duration};
-    use tokio::time::{Instant, timeout};
+    use std::{
+        pin::{Pin, pin},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+        time::Duration,
+    };
+    use tokio::{
+        task::unconstrained,
+        time::{Instant, advance, timeout},
+    };
 
     /// Far longer than any test here runs, so a wait that ends within [`PROMPTLY`] ended
     /// for a reason other than its own timeout.
     const LONG_WAIT: Duration = Duration::from_secs(60);
     const PROMPTLY: Duration = Duration::from_secs(5);
+    /// How far before a deadline the paused-clock tests check that a wait is still going.
+    const JUST_BEFORE: Duration = Duration::from_millis(5);
+    /// How long the paused-clock tests let a wait run to see that it keeps waiting. The
+    /// clock moves only while the runtime has nothing to do and no blocking-pool task is
+    /// running, so it gets there only once the wait has finished its store reads and waits
+    /// on the requests for its head alone.
+    const A_WHILE: Duration = Duration::from_millis(100);
+
+    /// A store without blocks, so it settles no head.
+    fn empty_store() -> Store {
+        Store::new("", EngineType::InMemory).expect("an in-memory store")
+    }
 
     /// Registers `hash` as executing, as the `newPayload` request that enqueues a block
     /// does.
@@ -1016,13 +1165,114 @@ mod tests {
         completion
     }
 
+    /// Starts the execution of `hash` from the request that holds `receiving`, as that
+    /// request does once it has checked the block.
+    fn start_execution_from_receiving(
+        in_flight: &Arc<InFlightPayloads>,
+        hash: H256,
+        receiving: ReceivingGuard,
+    ) -> Completion {
+        let role: Result<Role<()>, RpcErr> =
+            in_flight.join_or_start_with_receiving(hash, Some(receiving), || Ok(()));
+        let Ok(Role::Leader { completion, .. }) = role else {
+            panic!("nothing else may be executing {hash:#x}");
+        };
+        completion
+    }
+
+    /// Polls `wait` until it finishes or `done` holds, and returns whether it finished.
+    ///
+    /// While its head is being received, a wait reads the store on the blocking pool, so it
+    /// may take several polls to get past those reads. Between polls the thread yields to
+    /// the OS, not to the runtime, so a paused clock stays put and no task on the runtime
+    /// runs meanwhile.
+    async fn poll_until<F: Future>(
+        mut wait: Pin<&mut F>,
+        what: &str,
+        mut done: impl FnMut() -> bool,
+    ) -> bool {
+        let started = std::time::Instant::now();
+        loop {
+            if futures::poll!(unconstrained(wait.as_mut())).is_ready() {
+                return true;
+            }
+            if done() {
+                return false;
+            }
+            assert!(started.elapsed() < PROMPTLY, "{what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A waker that records being woken, so a test sees what wakes a wait.
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl WakeFlag {
+        /// Polls `wait` once, so that whatever wakes it next sets this flag.
+        fn poll<F: Future>(self: &Arc<Self>, wait: Pin<&mut F>) -> Poll<F::Output> {
+            let waker = Waker::from(Arc::clone(self));
+            pin!(unconstrained(wait)).poll(&mut Context::from_waker(&waker))
+        }
+
+        /// Whether the flag was woken since this was last called.
+        fn take(&self) -> bool {
+            self.0.swap(false, Ordering::SeqCst)
+        }
+
+        /// Whether the flag is woken within `limit` of real time, spinning meanwhile.
+        fn woken_within(&self, limit: Duration) -> bool {
+            let started = std::time::Instant::now();
+            while !self.take() {
+                if started.elapsed() >= limit {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            true
+        }
+    }
+
+    /// Marks a state root as still being built until dropped, even when the test panics:
+    /// a state check left waiting on it would keep the runtime from shutting down.
+    struct PendingStateRoot<'a> {
+        store: &'a Store,
+        root: H256,
+    }
+
+    impl<'a> PendingStateRoot<'a> {
+        fn register(store: &'a Store, root: H256) -> Self {
+            store
+                .register_pending_root_for_test(root)
+                .expect("mark the state root as being built");
+            Self { store, root }
+        }
+    }
+
+    impl Drop for PendingStateRoot<'_> {
+        fn drop(&mut self) {
+            self.store.clear_pending_root_for_test(self.root);
+        }
+    }
+
     #[tokio::test]
     async fn wait_for_in_flight_payload_returns_at_once_when_the_head_is_not_executing() {
+        let store = empty_store();
         let in_flight = Arc::new(InFlightPayloads::default());
         let _other_block = start_execution(&in_flight, H256::repeat_byte(2));
 
         assert!(
-            wait_for_in_flight_payload(&in_flight, H256::repeat_byte(1), LONG_WAIT)
+            wait_for_in_flight_payload(&in_flight, &store, H256::repeat_byte(1), LONG_WAIT)
                 .now_or_never()
                 .is_some(),
             "an update must not wait for executions of other blocks"
@@ -1031,10 +1281,13 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_in_flight_payload_returns_once_the_execution_publishes() {
+        let store = empty_store();
         let in_flight = Arc::new(InFlightPayloads::default());
         let hash = H256::repeat_byte(1);
         let completion = start_execution(&in_flight, hash);
-        let mut wait = std::pin::pin!(wait_for_in_flight_payload(&in_flight, hash, LONG_WAIT));
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
         assert!(
             futures::poll!(wait.as_mut()).is_pending(),
             "an update must wait while its head executes"
@@ -1049,10 +1302,13 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_in_flight_payload_returns_once_the_execution_is_abandoned() {
+        let store = empty_store();
         let in_flight = Arc::new(InFlightPayloads::default());
         let hash = H256::repeat_byte(1);
         let completion = start_execution(&in_flight, hash);
-        let mut wait = std::pin::pin!(wait_for_in_flight_payload(&in_flight, hash, LONG_WAIT));
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
         assert!(
             futures::poll!(wait.as_mut()).is_pending(),
             "an update must wait while its head executes"
@@ -1066,25 +1322,443 @@ mod tests {
             .expect("an update must stop waiting once its head's execution is abandoned");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wait_for_in_flight_payload_gives_up_after_its_timeout() {
+        let store = empty_store();
         let in_flight = Arc::new(InFlightPayloads::default());
         let hash = H256::repeat_byte(1);
         let completion = start_execution(&in_flight, hash);
         let wait_timeout = Duration::from_millis(50);
         let started = Instant::now();
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight,
+            &store,
+            hash,
+            wait_timeout
+        ));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait while its head executes"
+        );
 
-        timeout(
-            PROMPTLY,
-            wait_for_in_flight_payload(&in_flight, hash, wait_timeout),
-        )
-        .await
-        .expect("an update must stop waiting after its timeout");
+        advance(wait_timeout - JUST_BEFORE).await;
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait until its timeout"
+        );
+        advance(JUST_BEFORE).await;
+        assert!(
+            futures::poll!(wait.as_mut()).is_ready(),
+            "an update must stop waiting at its timeout"
+        );
 
-        assert!(started.elapsed() >= wait_timeout);
+        assert_eq!(started.elapsed(), wait_timeout);
         // Still executing: the wait ended on its timeout, not on an outcome.
         assert!(in_flight.get(hash).is_some());
         drop(completion);
+    }
+
+    #[tokio::test]
+    async fn wait_for_in_flight_payload_waits_while_the_head_is_received_and_then_executes() {
+        let store = empty_store();
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(1);
+        let receiving = in_flight.begin_receiving(hash);
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait while its head's newPayload is received"
+        );
+        assert_eq!(in_flight.receiving_waiter_count(hash), 1);
+
+        let completion = start_execution_from_receiving(&in_flight, hash, receiving);
+        let receivers_before = completion.receiver_count();
+        assert!(
+            !poll_until(
+                wait.as_mut(),
+                "the update must now wait on the execution's outcome",
+                || completion.receiver_count() == receivers_before + 1
+            )
+            .await,
+            "an update must keep waiting while its head executes"
+        );
+
+        completion.publish(Ok(PayloadStatus::valid_with_hash(hash)));
+
+        timeout(PROMPTLY, wait)
+            .await
+            .expect("an update must stop waiting once its head's outcome is published");
+    }
+
+    #[tokio::test]
+    async fn wait_for_in_flight_payload_returns_once_its_head_stops_being_received() {
+        let store = empty_store();
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(1);
+        let receiving = in_flight.begin_receiving(hash);
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait while its head's newPayload is received"
+        );
+
+        // The request answered without executing: the block was invalid or already stored,
+        // or the request was cancelled.
+        drop(receiving);
+
+        timeout(PROMPTLY, wait)
+            .await
+            .expect("an update must stop waiting once no request receives its head");
+    }
+
+    #[tokio::test]
+    async fn wait_for_in_flight_payload_does_not_wait_for_a_slow_duplicate_once_the_head_executes()
+    {
+        let store = empty_store();
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(1);
+        let receiving = in_flight.begin_receiving(hash);
+        let slow_duplicate = in_flight.begin_receiving(hash);
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait while its head's newPayload is received"
+        );
+
+        let completion = start_execution_from_receiving(&in_flight, hash, receiving);
+        let receivers_before = completion.receiver_count();
+        assert!(
+            !poll_until(
+                wait.as_mut(),
+                "the update must wait on the execution, not on the duplicate",
+                || completion.receiver_count() == receivers_before + 1
+            )
+            .await,
+            "an update must keep waiting while its head executes"
+        );
+        completion.publish(Ok(PayloadStatus::valid_with_hash(hash)));
+
+        assert!(
+            wait.now_or_never().is_some(),
+            "an update must stop waiting once its head's outcome is published"
+        );
+        assert!(
+            in_flight.is_receiving(hash),
+            "the duplicate is still being received"
+        );
+        drop(slow_duplicate);
+    }
+
+    #[tokio::test]
+    async fn wait_for_in_flight_payload_does_not_wait_for_a_duplicate_of_an_execution_that_ended() {
+        let store = empty_store();
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(1);
+        let receiving = in_flight.begin_receiving(hash);
+        let slow_duplicate = in_flight.begin_receiving(hash);
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait while its head's newPayload is received"
+        );
+
+        // The execution starts and ends before the update looks again.
+        let completion = start_execution_from_receiving(&in_flight, hash, receiving);
+        completion.publish(Ok(PayloadStatus::valid_with_hash(hash)));
+
+        timeout(PROMPTLY, wait)
+            .await
+            .expect("an update must not wait for a duplicate of an execution that ended");
+        assert!(
+            in_flight.is_receiving(hash),
+            "the duplicate is still being received"
+        );
+        assert!(
+            wait_for_in_flight_payload(&in_flight, &store, hash, LONG_WAIT)
+                .now_or_never()
+                .is_some(),
+            "a later update must not wait for the duplicate either"
+        );
+
+        // A request that starts receiving the block afterwards is a new attempt.
+        let retry = in_flight.begin_receiving(hash);
+        let mut later = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
+        assert!(
+            futures::poll!(later.as_mut()).is_pending(),
+            "an update must wait for a new request receiving its head"
+        );
+        drop(retry);
+        drop(slow_duplicate);
+        timeout(PROMPTLY, later)
+            .await
+            .expect("an update must stop waiting once no request receives its head");
+    }
+
+    #[tokio::test]
+    async fn wait_for_in_flight_payload_does_not_wait_for_a_request_receiving_an_invalid_head() {
+        let store = empty_store();
+        let hash = H256::repeat_byte(1);
+        store
+            .set_latest_valid_ancestor(hash, H256::repeat_byte(2))
+            .await
+            .expect("record the head as invalid");
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let receiving = in_flight.begin_receiving(hash);
+
+        timeout(
+            PROMPTLY,
+            wait_for_in_flight_payload(&in_flight, &store, hash, LONG_WAIT),
+        )
+        .await
+        .expect("an update must not wait for a request receiving a head known to be invalid");
+
+        assert!(in_flight.is_receiving(hash));
+        drop(receiving);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_in_flight_payload_gives_up_while_its_head_is_still_received() {
+        let store = empty_store();
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(1);
+        let receiving = in_flight.begin_receiving(hash);
+        let wait_timeout = Duration::from_millis(50);
+        let started = Instant::now();
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight,
+            &store,
+            hash,
+            wait_timeout
+        ));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait while its head's newPayload is received"
+        );
+
+        advance(wait_timeout - JUST_BEFORE).await;
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait until its timeout"
+        );
+        advance(JUST_BEFORE).await;
+        assert!(
+            futures::poll!(wait.as_mut()).is_ready(),
+            "an update must stop waiting at its timeout"
+        );
+
+        assert_eq!(started.elapsed(), wait_timeout);
+        assert!(
+            in_flight.is_receiving(hash),
+            "the wait ended on its timeout, not because the head stopped being received"
+        );
+        drop(receiving);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_in_flight_payload_spends_one_timeout_across_receiving_and_execution() {
+        let store = empty_store();
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(1);
+        let receiving = in_flight.begin_receiving(hash);
+        let wait_timeout = Duration::from_secs(1);
+        let receiving_part = Duration::from_millis(300);
+        let started = Instant::now();
+        let mut wait = std::pin::pin!(wait_for_in_flight_payload(
+            &in_flight,
+            &store,
+            hash,
+            wait_timeout
+        ));
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait while its head's newPayload is received"
+        );
+
+        // Part of the budget goes by while the head's newPayload is received.
+        advance(receiving_part).await;
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait while its head's newPayload is received"
+        );
+        let completion = start_execution_from_receiving(&in_flight, hash, receiving);
+        let receivers_before = completion.receiver_count();
+        assert!(
+            !poll_until(
+                wait.as_mut(),
+                "the update must now wait on the execution's outcome",
+                || completion.receiver_count() == receivers_before + 1
+            )
+            .await,
+            "an update must keep waiting while its head executes"
+        );
+
+        // The execution wait gets what is left of the budget, not a new one.
+        advance(wait_timeout - receiving_part - JUST_BEFORE).await;
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "an update must wait until its budget is spent"
+        );
+        advance(JUST_BEFORE).await;
+        assert!(
+            futures::poll!(wait.as_mut()).is_ready(),
+            "an update must stop waiting once its budget is spent"
+        );
+
+        assert_eq!(started.elapsed(), wait_timeout);
+        assert!(
+            in_flight.get(hash).is_some(),
+            "the wait ended on its timeout, not on an outcome"
+        );
+        drop(completion);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_in_flight_payload_stops_once_a_receiving_request_records_its_head_invalid() {
+        let store = empty_store();
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(1);
+        let first = in_flight.begin_receiving(hash);
+        let slow_duplicate = in_flight.begin_receiving(hash);
+        let started = Instant::now();
+        let mut wait = pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
+        assert!(
+            timeout(A_WHILE, wait.as_mut()).await.is_err(),
+            "an update must wait while its head's newPayload is received"
+        );
+
+        // The first request finds the block's parent invalid: it records the block as
+        // invalid and answers without executing it.
+        store
+            .set_latest_valid_ancestor(hash, H256::repeat_byte(2))
+            .await
+            .expect("record the head as invalid");
+        drop(first);
+
+        timeout(A_WHILE, wait)
+            .await
+            .expect("an update must look again once a request receiving its head stops");
+        assert_eq!(
+            started.elapsed(),
+            A_WHILE,
+            "an update must not wait for the slow duplicate"
+        );
+        assert!(
+            in_flight.is_receiving(hash),
+            "the duplicate is still being received"
+        );
+        drop(slow_duplicate);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_in_flight_payload_keeps_waiting_for_a_slow_duplicate_after_a_request_stops() {
+        let store = empty_store();
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let hash = H256::repeat_byte(1);
+        let first = in_flight.begin_receiving(hash);
+        let slow_duplicate = in_flight.begin_receiving(hash);
+        let flag = Arc::new(WakeFlag::default());
+        let mut wait = pin!(wait_for_in_flight_payload(
+            &in_flight, &store, hash, LONG_WAIT
+        ));
+        assert!(
+            timeout(A_WHILE, wait.as_mut()).await.is_err(),
+            "an update must wait while its head's newPayload is received"
+        );
+        assert!(flag.poll(wait.as_mut()).is_pending());
+
+        // The first request stops without settling the block: it was cancelled.
+        drop(first);
+        assert!(
+            flag.take(),
+            "an update must look again when a request receiving its head stops"
+        );
+        assert!(
+            timeout(A_WHILE, wait.as_mut()).await.is_err(),
+            "an update must keep waiting while the slow duplicate is received"
+        );
+        assert_eq!(in_flight.receiving_waiter_count(hash), 1);
+
+        drop(slow_duplicate);
+        timeout(A_WHILE, wait)
+            .await
+            .expect("an update must stop waiting once no request receives its head");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_in_flight_payload_never_blocks_its_thread_on_a_head_state_being_built() {
+        let store = empty_store();
+        let header = BlockHeader {
+            number: 1,
+            state_root: H256::repeat_byte(0x5a),
+            ..Default::default()
+        };
+        let hash = header.hash();
+        store
+            .add_block_header(hash, header.clone())
+            .await
+            .expect("store the head's header");
+        let _pending_state = PendingStateRoot::register(&store, header.state_root);
+        let in_flight = Arc::new(InFlightPayloads::default());
+        let receiving = in_flight.begin_receiving(hash);
+        let wait_timeout = Duration::from_secs(1);
+        let started = Instant::now();
+        let flag = Arc::new(WakeFlag::default());
+        let mut wait = pin!(wait_for_in_flight_payload(
+            &in_flight,
+            &store,
+            hash,
+            wait_timeout
+        ));
+
+        // The update reads the head's header on the blocking pool. Woken once the read is
+        // done, it checks the head's state there too, and that check waits until the state
+        // is built. A read already done by the first poll started the state check at once.
+        assert!(
+            flag.poll(wait.as_mut()).is_pending(),
+            "an update must wait while its head's newPayload is received"
+        );
+        if flag.woken_within(PROMPTLY) {
+            assert!(
+                flag.poll(wait.as_mut()).is_pending(),
+                "an update must wait while its head's state is still being built"
+            );
+        }
+
+        let other_task = tokio::spawn(async { "ran" });
+        assert_eq!(
+            other_task.await.expect("the other task finishes"),
+            "ran",
+            "another task must run on the runtime thread meanwhile"
+        );
+
+        advance(wait_timeout - JUST_BEFORE).await;
+        assert!(
+            flag.poll(wait.as_mut()).is_pending(),
+            "an update must wait until its deadline"
+        );
+        advance(JUST_BEFORE).await;
+        assert!(
+            flag.poll(wait.as_mut()).is_ready(),
+            "an update must stop waiting at its deadline while its head's state is being built"
+        );
+        assert_eq!(started.elapsed(), wait_timeout);
+        assert!(
+            in_flight.is_receiving(hash),
+            "the wait ended on its deadline, not because the head stopped being received"
+        );
+        drop(receiving);
     }
 
     // NOTE: the custodyColumns / parse_v4 / apply_custody_update (eth/72,

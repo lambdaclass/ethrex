@@ -3020,13 +3020,30 @@ pub async fn map_engine_requests(
         // they live on the heap instead of inflating the stack frame that even a
         // lightweight `forkchoiceUpdated` poll must reserve — otherwise a single
         // poll overflows the 2 MB tokio worker stack in unoptimized debug builds.
+        //
+        // The V5 requests are registered as receiving their block before they are parsed,
+        // since parsing decodes the block access list.
         "engine_newPayloadWithWitnessV5" => {
-            Box::pin(NewPayloadWithWitnessV5Request::call(req, context)).await
+            let receiving =
+                crate::engine::payload::begin_receiving_claimed_block(&req.params, &context);
+            Box::pin(async move {
+                let parsed = NewPayloadWithWitnessV5Request::parse(&req.params)?;
+                parsed.handle_with_receiving(context, receiving).await
+            })
+            .await
         }
         "engine_newPayloadWithWitnessV4" => {
             Box::pin(NewPayloadWithWitnessV4Request::call(req, context)).await
         }
-        "engine_newPayloadV5" => Box::pin(NewPayloadV5Request::call(req, context)).await,
+        "engine_newPayloadV5" => {
+            let receiving =
+                crate::engine::payload::begin_receiving_claimed_block(&req.params, &context);
+            Box::pin(async move {
+                let parsed = NewPayloadV5Request::parse(&req.params)?;
+                parsed.handle_with_receiving(context, receiving).await
+            })
+            .await
+        }
         "engine_newPayloadV4" => Box::pin(NewPayloadV4Request::call(req, context)).await,
         "engine_newPayloadV3" => Box::pin(NewPayloadV3Request::call(req, context)).await,
         "engine_newPayloadV2" => NewPayloadV2Request::call(req, context).await,

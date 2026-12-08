@@ -764,7 +764,23 @@ pub fn is_payload_in_flight(context: &RpcApiContext, block_hash: H256) -> bool {
 /// abandons the execution, as a cancelled one is: requests waiting on it get an error and
 /// the block leaves the in-flight set.
 pub struct InFlightPayloadHold {
-    _completion: crate::engine::in_flight::Completion,
+    completion: crate::engine::in_flight::Completion,
+}
+
+impl InFlightPayloadHold {
+    /// Current number of watch receivers attached to this in-flight execution (for
+    /// deterministic follower synchronization in tests).
+    pub fn receiver_count(&self) -> usize {
+        self.completion.receiver_count()
+    }
+
+    /// Publishes a `VALID` outcome for `block_hash` to every waiting follower request.
+    pub fn publish_valid(self, block_hash: H256) {
+        self.completion
+            .publish(Ok(crate::types::payload::PayloadStatus::valid_with_hash(
+                block_hash,
+            )));
+    }
 }
 
 /// Registers `block_hash` as an `engine_newPayload` execution in progress, as the request
@@ -779,13 +795,76 @@ pub fn hold_payload_in_flight(context: &RpcApiContext, block_hash: H256) -> InFl
         .in_flight()
         .join_or_start(block_hash, || Ok(()));
     match role {
-        Ok(crate::engine::in_flight::Role::Leader { completion, .. }) => InFlightPayloadHold {
-            _completion: completion,
-        },
+        Ok(crate::engine::in_flight::Role::Leader { completion, .. }) => {
+            InFlightPayloadHold { completion }
+        }
         _ => panic!("an execution of {block_hash:#x} is already running"),
     }
 }
 
+/// Whether an `engine_newPayload` request is receiving `block_hash`: it has read the hash
+/// but not yet started or joined the block's execution (shim over the crate-private
+/// in-flight payload set).
+pub fn is_payload_receiving(context: &RpcApiContext, block_hash: H256) -> bool {
+    context
+        .block_worker_channel
+        .in_flight()
+        .is_receiving(block_hash)
+}
+
+/// An `engine_newPayload` request receiving its block, registered by
+/// [`hold_payload_receiving`]. Dropping it stops receiving, as a request that answers
+/// without executing does: forkchoice updates waiting on it look again.
+pub struct ReceivingPayloadHold {
+    in_flight: Arc<crate::engine::in_flight::InFlightPayloads>,
+    block_hash: H256,
+    guard: crate::engine::in_flight::ReceivingGuard,
+}
+
+impl ReceivingPayloadHold {
+    /// How many forkchoice updates wait on the requests receiving the block (for
+    /// deterministic synchronization in tests).
+    pub fn waiter_count(&self) -> usize {
+        self.in_flight.receiving_waiter_count(self.block_hash)
+    }
+
+    /// Starts the block's execution from this request, in the same step that stops it
+    /// receiving, as the request does once it has checked the block, without enqueuing
+    /// anything.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `context` is not the one the hold was registered in, or if an execution
+    /// of the block is already running.
+    pub fn promote_to_executing(self, context: &RpcApiContext) -> InFlightPayloadHold {
+        let in_flight = context.block_worker_channel.in_flight();
+        assert!(
+            Arc::ptr_eq(&self.in_flight, in_flight),
+            "the hold was registered in another context"
+        );
+        let role: Result<crate::engine::in_flight::Role<()>, RpcErr> =
+            in_flight.join_or_start_with_receiving(self.block_hash, Some(self.guard), || Ok(()));
+        match role {
+            Ok(crate::engine::in_flight::Role::Leader { completion, .. }) => {
+                InFlightPayloadHold { completion }
+            }
+            _ => panic!("an execution of {:#x} is already running", self.block_hash),
+        }
+    }
+}
+
+/// Registers an `engine_newPayload` request receiving `block_hash`, as a request does once
+/// it has read the hash and before it decodes and checks the payload. A zero hash
+/// registers nothing.
+pub fn hold_payload_receiving(context: &RpcApiContext, block_hash: H256) -> ReceivingPayloadHold {
+    let in_flight = Arc::clone(context.block_worker_channel.in_flight());
+    let guard = in_flight.begin_receiving(block_hash);
+    ReceivingPayloadHold {
+        in_flight,
+        block_hash,
+        guard,
+    }
+}
 /// Sends an `engine_forkchoiceUpdated` without payload attributes that waits at most
 /// `wait_timeout` before it applies, instead of the usual 7 s (shim over the crate-private
 /// forkchoice handler).
