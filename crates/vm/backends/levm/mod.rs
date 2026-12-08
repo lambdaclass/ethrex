@@ -178,22 +178,27 @@ fn warn_contained(msg: impl FnOnce()) {
 #[cfg(feature = "rayon")]
 fn bal_warm_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = bal_warm_pool_threads(ethrex_common::utils::effective_fast_cpus());
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("bal-warmer-{i}"))
-            .build()
-        {
-            Ok(pool) => Some(pool),
-            Err(err) => {
-                warn_contained(|| {
-                    ::tracing::warn!("Failed to create BAL warmer thread pool: {err}");
-                });
-                None
+    if let Some(pool) = POOL.get() {
+        return pool.as_ref();
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        POOL.get_or_init(|| {
+            let threads = bal_warm_pool_threads(ethrex_common::utils::effective_fast_cpus());
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("bal-warmer-{i}"))
+                .build()
+            {
+                Ok(pool) => Some(pool),
+                Err(err) => {
+                    warn_contained(|| {
+                        ::tracing::warn!("Failed to create BAL warmer thread pool: {err}");
+                    });
+                    None
+                }
             }
-        }
-    })
+        })
+    })?
     .as_ref()
 }
 
@@ -3731,17 +3736,22 @@ fn build_read_ahead_pool_with_hook(
 #[cfg(feature = "rayon")]
 fn read_ahead_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        match build_read_ahead_pool_with_hook(PERSISTENT_WORKER_START_HOOK.get().copied()) {
-            Ok(pool) => Some(pool),
-            Err(err) => {
-                warn_contained(|| {
-                    ::tracing::warn!("Failed to create the read-ahead thread pool: {err}");
-                });
-                None
+    if let Some(pool) = POOL.get() {
+        return pool.as_ref();
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        POOL.get_or_init(|| {
+            match build_read_ahead_pool_with_hook(PERSISTENT_WORKER_START_HOOK.get().copied()) {
+                Ok(pool) => Some(pool),
+                Err(err) => {
+                    warn_contained(|| {
+                        ::tracing::warn!("Failed to create the read-ahead thread pool: {err}");
+                    });
+                    None
+                }
             }
-        }
-    })
+        })
+    })?
     .as_ref()
 }
 
@@ -7689,21 +7699,26 @@ fn build_wave2_rewarm_pool_with_hook(
 #[cfg(feature = "rayon")]
 fn wave2_rewarm_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = wave2_pool_threads(ethrex_common::utils::effective_fast_cpus());
-        match build_wave2_rewarm_pool_with_hook(
-            threads,
-            PERSISTENT_WORKER_START_HOOK.get().copied(),
-        ) {
-            Ok(pool) => Some(pool),
-            Err(err) => {
-                warn_contained(|| {
-                    ::tracing::warn!("Failed to create Wave-2 re-warm thread pool: {err}");
-                });
-                None
+    if let Some(pool) = POOL.get() {
+        return pool.as_ref();
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        POOL.get_or_init(|| {
+            let threads = wave2_pool_threads(ethrex_common::utils::effective_fast_cpus());
+            match build_wave2_rewarm_pool_with_hook(
+                threads,
+                PERSISTENT_WORKER_START_HOOK.get().copied(),
+            ) {
+                Ok(pool) => Some(pool),
+                Err(err) => {
+                    warn_contained(|| {
+                        ::tracing::warn!("Failed to create Wave-2 re-warm thread pool: {err}");
+                    });
+                    None
+                }
             }
-        }
-    })
+        })
+    })?
     .as_ref()
 }
 
@@ -7727,8 +7742,11 @@ type ReceiptsHasherJob = Box<dyn FnOnce() + Send + 'static>;
 fn receipts_hasher_queue() -> Option<&'static std::sync::mpsc::SyncSender<ReceiptsHasherJob>> {
     static QUEUE: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<ReceiptsHasherJob>>> =
         std::sync::OnceLock::new();
-    QUEUE
-        .get_or_init(|| {
+    if let Some(queue) = QUEUE.get() {
+        return queue.as_ref();
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        QUEUE.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::sync_channel::<ReceiptsHasherJob>(1);
             match std::thread::Builder::new()
                 .name("receipts-hasher".to_string())
@@ -7750,7 +7768,8 @@ fn receipts_hasher_queue() -> Option<&'static std::sync::mpsc::SyncSender<Receip
                 }
             }
         })
-        .as_ref()
+    })?
+    .as_ref()
 }
 
 #[cfg(feature = "rayon")]
@@ -7800,6 +7819,7 @@ impl StreamingReceiptsHasher {
         let worker_aborted = aborted.clone();
         let job: ReceiptsHasherJob = Box::new(move || {
             let _lease = lease;
+            let _worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
             let mut receipts = Vec::with_capacity(capacity);
             let mut builder = ReceiptsTrieBuilder::new();
             while let Ok(batch) = batch_rx.recv() {
@@ -8260,8 +8280,11 @@ fn background_io_threads(fast_cpus: usize) -> usize {
 #[cfg(feature = "rayon")]
 fn background_io_queue() -> Option<&'static Arc<WarmIoChannel>> {
     static QUEUE: std::sync::OnceLock<Option<Arc<WarmIoChannel>>> = std::sync::OnceLock::new();
-    QUEUE
-        .get_or_init(|| {
+    if let Some(queue) = QUEUE.get() {
+        return queue.as_ref();
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        QUEUE.get_or_init(|| {
             let threads = background_io_threads(ethrex_common::utils::effective_fast_cpus());
             // Reserve at least one `warm-bg` worker for priority flat state cache jobs so
             // in-flight best-effort trie sweeps cannot occupy every worker on smaller hosts.
@@ -8276,7 +8299,8 @@ fn background_io_queue() -> Option<&'static Arc<WarmIoChannel>> {
                 best_effort_max_active,
             )
         })
-        .as_ref()
+    })?
+    .as_ref()
 }
 
 /// Runs `task` on the priority lane of the bounded background warming threads (always drained
@@ -9443,12 +9467,17 @@ fn fetch_misses(
             // Inside `read_ahead_pool` / `wave2_rewarm_pool`, sibling threads are dedicated to
             // parked loops and cannot steal `rayon::join` work; use a scoped OS thread so
             // accounts+codes and storage slots still fetch concurrently while containing panics.
+            // Propagate any active/pending baseline affinity snapshot to the scoped child so if
+            // it lazily initializes persistent storage pools (`shard-read` / `rocksdb-read`),
+            // `try_with_unpinned_thread_affinity` restores the true un-narrowed baseline first.
+            let inherited_baseline = ethrex_common::utils::pending_thread_baseline_affinity();
             let accts = Mutex::new(Some((accounts, codes, code_lengths)));
             let accts_ref = &accts;
             let fetch_accts_ref = &fetch_accounts_and_codes;
             let spawned = std::thread::scope(|s| {
                 let spawned = std::thread::Builder::new()
                     .spawn_scoped(s, move || {
+                        ethrex_common::utils::seed_inherited_baseline_affinity(inherited_baseline);
                         let pending = accts_ref
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -13412,6 +13441,8 @@ impl LEVM {
                     outer_scope.spawn(move |_| {
                         let _prelaunch_guard = DecrOnDrop(prelaunch_remaining_ref);
                         let run_head = std::panic::AssertUnwindSafe(|| {
+                            let _worker_pin =
+                                ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
                             let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
                             let mut memory_pool = Vec::with_capacity(1);
                             let mut initcode_pool = Vec::new();
@@ -13516,6 +13547,8 @@ impl LEVM {
                             outer_scope.spawn(move |_| {
                                 let _prelaunch_guard = DecrOnDrop(prelaunch_remaining_ref);
                                 let run_monster = std::panic::AssertUnwindSafe(|| {
+                                    let _worker_pin =
+                                        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
                                     let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
                                     let mut memory_pool = Vec::with_capacity(1);
                                     let mut initcode_pool = Vec::new();
@@ -15228,7 +15261,11 @@ impl LEVM {
                                 boundary_done: wave1_boundary_done,
                             };
                             if let Err(payload) =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(i)))
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let _worker_pin =
+                                        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+                                    worker(i)
+                                }))
                             {
                                 dispose_panic_payload(payload);
                             }
@@ -15297,6 +15334,7 @@ impl LEVM {
         let wave2_writes = writes.filter(|_| warm_store_trie_prefetch_enabled(fast_cpus));
         let wave2_trie_budget = AtomicUsize::new(WAVE2_MAX_TRIE_EXTRACTIONS);
         let run_wave2_lane = |results: &WarmedTxs, lane: usize, wave2_workers: usize| {
+            let mut worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
             let store = store.clone();
             let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
             let mut memory_pool = Vec::with_capacity(1);
@@ -15327,6 +15365,7 @@ impl LEVM {
                 emitted: false,
             };
             loop {
+                worker_pin.sync(true);
                 if stopped() {
                     return;
                 }
@@ -15535,12 +15574,14 @@ impl LEVM {
         // posts regardless of what Wave-1/Wave-2 are doing, and exits promptly once execution
         // finishes. Guarded by `ReadAheadPoolLease` so concurrent block imports never stall.
         let serve_read_aheads = |results: &WarmedTxs| {
+            let mut worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
             let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
             let mut memory_pool = Vec::with_capacity(1);
             let mut initcode_pool = Vec::new();
             let mut substate_pool: Option<Substate> = None;
             let read_ahead_state = &results.read_ahead;
             loop {
+                worker_pin.sync(true);
                 if stopped() {
                     return;
                 }
@@ -15868,6 +15909,7 @@ impl LEVM {
         // Storage slots are prefetched synchronously before the executor starts (see
         // `bal_storage_slots` at the call site), so only states and code are left here.
         let warm_chunk = |chunk: &[AccountChanges]| -> Result<(), EvmError> {
+            let _worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(());
             }

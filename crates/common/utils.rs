@@ -187,7 +187,7 @@ fn cpulist_contains(ranges: &[(usize, usize)], cpu: usize) -> bool {
 /// Returns `Some(narrowed)` only when the current mask contains BOTH at least one P-core AND at
 /// least one non-P-core; returns `None` when the thread is already restricted to P-cores or
 /// pinned exclusively to E-cores.
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 fn select_p_core_cpus(current: &[usize], p_ranges: &[(usize, usize)]) -> Option<Vec<usize>> {
     let mut narrowed = Vec::new();
     let mut has_non_p = false;
@@ -228,16 +228,780 @@ fn hybrid_p_core_ranges() -> Option<&'static [(usize, usize)]> {
         .as_deref()
 }
 
+/// Minimum allowed fast physical cores for single-CPU warmer isolation (`3` physical cores,
+/// e.g. 6-thread hosts): keeps warmer threads off Core 0's logical CPU while leaving all CPUs
+/// open for concurrent merkleization so 3-core hosts do not starve merkle overlap.
+#[cfg(any(target_os = "linux", test))]
+const MIN_PHYSICAL_CORES_FOR_WARMER_ISOLATION: usize = 3;
+
+/// Minimum allowed fast physical cores for full physical-core + SMT sibling isolation (`>= 4`
+/// physical cores, leaving `>= 75%` of physical cores for concurrent warming and merkleization).
+#[cfg(any(target_os = "linux", test))]
+const MIN_PHYSICAL_CORES_FOR_FULL_ISOLATION: usize = 4;
+
+/// Number of `u64` words needed to represent a Linux `libc::CPU_SETSIZE` (1024-bit) CPU mask.
+#[cfg(any(target_os = "linux", test))]
+const CPU_MASK_WORDS: usize = 1024usize.div_ceil(64);
+
+/// Parses `ETHREX_DISABLE_CPU_AFFINITY`: returns `true` for `"1"`, `"true"`, or `"yes"`
+/// (case-insensitive, trimmed), letting deployments under hard-deny (`KILL_PROCESS`/`KILL_THREAD`)
+/// seccomp profiles skip all `sched_setaffinity` syscalls cleanly.
+#[cfg(any(target_os = "linux", test))]
+fn parse_disable_cpu_affinity(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Cached process-wide check for `ETHREX_DISABLE_CPU_AFFINITY`.
+#[cfg(target_os = "linux")]
+fn cpu_affinity_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        parse_disable_cpu_affinity(std::env::var("ETHREX_DISABLE_CPU_AFFINITY").ok().as_deref())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn current_thread_affinity() -> Option<libc::cpu_set_t> {
+    // SAFETY: `cpu_set_t` is a plain bitmask POD struct; `sched_getaffinity(0, ...)`
+    // populates it for the calling thread and returns `0` on success.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+            Some(set)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_thread_affinity(set: &libc::cpu_set_t) -> bool {
+    // SAFETY: `set` is a valid non-empty `cpu_set_t` targeting the calling thread (`pid = 0`).
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set) == 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn affinity_cpus(set: &libc::cpu_set_t) -> Vec<usize> {
+    // SAFETY: `CPU_ISSET` reads `set` with `cpu < libc::CPU_SETSIZE as usize`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut cpus = Vec::new();
+        for cpu in 0..(libc::CPU_SETSIZE as usize) {
+            if libc::CPU_ISSET(cpu, set) {
+                cpus.push(cpu);
+            }
+        }
+        cpus
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_cpu_set(cpus: &[usize]) -> libc::cpu_set_t {
+    // SAFETY: `CPU_ZERO` and `CPU_SET` operate on a stack-local `cpu_set_t` with bounds-checked
+    // `cpu < libc::CPU_SETSIZE as usize`.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &cpu in cpus {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        set
+    }
+}
+
+/// Reads SMT sibling CPU IDs for a single Linux CPU from sysfs topology.
+#[cfg(target_os = "linux")]
+fn read_cpu_smt_siblings(cpu: usize) -> Option<Vec<usize>> {
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return None;
+    }
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let ranges = parse_linux_cpulist_ranges(&raw)?;
+    let mut sibs = Vec::new();
+    for (s, e) in ranges {
+        if e >= libc::CPU_SETSIZE as usize {
+            return None;
+        }
+        for id in s..=e {
+            sibs.push(id);
+        }
+    }
+    if sibs.is_empty() || !sibs.contains(&cpu) {
+        return None;
+    }
+    Some(sibs)
+}
+
+/// Lazily caches SMT sibling lists ONLY for queried CPUs (avoiding reading unrelated CPUs outside
+/// the caller's cpuset and never permanently poisoning the cache on a transient hotplug miss).
+#[cfg(target_os = "linux")]
+fn cached_smt_siblings_for_cpus(cpus: &[usize]) -> Option<Vec<Option<Vec<usize>>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<Option<Vec<usize>>>>> =
+        std::sync::OnceLock::new();
+    let max_cpu = cpus.iter().copied().max()?;
+    if max_cpu >= libc::CPU_SETSIZE as usize {
+        return None;
+    }
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() <= max_cpu {
+        guard.resize(max_cpu + 1, None);
+    }
+    let mut result = vec![None; max_cpu + 1];
+    for &cpu in cpus {
+        let sibs = match &guard[cpu] {
+            Some(existing) => existing.clone(),
+            None => {
+                let fresh = read_cpu_smt_siblings(cpu)?;
+                guard[cpu] = Some(fresh.clone());
+                fresh
+            }
+        };
+        result[cpu] = Some(sibs);
+    }
+    Some(result)
+}
+
+/// Core-0 isolation plan selected from the calling thread's allowed CPUs and Linux physical-core
+/// topology.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Core0IsolationPlan {
+    /// Dedicated logical CPU to pin `block_executor` onto during sequential execution.
+    core0_cpu: usize,
+    /// CPUs excluded from warming/rayon/read-ahead/receipts workers during sequential execution.
+    warmer_excluded: Vec<usize>,
+    /// CPUs excluded from pre-drain merkle workers during sequential execution (empty on 3-core
+    /// hosts so concurrent merkleization is not starved; full physical-core sibling group on
+    /// `>= 4`-physical-core hosts).
+    merkle_excluded: Vec<usize>,
+}
+
+/// Given the calling thread's allowed CPUs, optional hybrid P-core ranges, and host SMT sibling
+/// map, computes a [`Core0IsolationPlan`].
+///
+/// Selects the highest-numbered allowed fast physical core (avoiding Linux CPU 0 IRQ housekeeping):
+/// - `>= 4` allowed fast physical cores: reserves the full physical core (including SMT siblings)
+///   from both warming and pre-drain merkle workers.
+/// - `3` allowed fast physical cores: reserves only Core 0's single logical CPU from warming
+///   workers while leaving all CPUs available for merkle workers.
+/// - `< 3` allowed fast physical cores (or missing topology): returns `None`.
+#[cfg(any(target_os = "linux", test))]
+fn select_core0_isolation_plan(
+    allowed_cpus: &[usize],
+    p_ranges: Option<&[(usize, usize)]>,
+    siblings_map: &[Option<Vec<usize>>],
+) -> Option<Core0IsolationPlan> {
+    if allowed_cpus.is_empty() {
+        return None;
+    }
+    let mut sorted_allowed = allowed_cpus.to_vec();
+    sorted_allowed.sort_unstable();
+    sorted_allowed.dedup();
+    if *sorted_allowed.last()? >= CPU_MASK_WORDS * 64 {
+        return None;
+    }
+
+    let fast_cpus: Vec<usize> = match p_ranges.and_then(|r| select_p_core_cpus(&sorted_allowed, r))
+    {
+        Some(p_only) => p_only,
+        None => sorted_allowed.clone(),
+    };
+    if fast_cpus.is_empty() {
+        return None;
+    }
+
+    let mut visited = [0u64; CPU_MASK_WORDS];
+    let mut phys_core_count = 0usize;
+    let mut last_core_primary = None;
+    for &cpu in &fast_cpus {
+        let word = cpu / 64;
+        let bit = 1u64 << (cpu % 64);
+        if (visited[word] & bit) != 0 {
+            continue;
+        }
+        let sibs = siblings_map.get(cpu)?.as_ref()?;
+        let mut group_min = usize::MAX;
+        for &s in sibs {
+            if fast_cpus.binary_search(&s).is_ok() {
+                visited[s / 64] |= 1u64 << (s % 64);
+                group_min = group_min.min(s);
+            }
+        }
+        if group_min == usize::MAX {
+            return None;
+        }
+        phys_core_count += 1;
+        last_core_primary = Some(group_min);
+    }
+
+    if phys_core_count < MIN_PHYSICAL_CORES_FOR_WARMER_ISOLATION {
+        return None;
+    }
+
+    let core0_cpu = last_core_primary?;
+
+    if phys_core_count < MIN_PHYSICAL_CORES_FOR_FULL_ISOLATION {
+        if sorted_allowed.len() <= 1 {
+            return None;
+        }
+        return Some(Core0IsolationPlan {
+            core0_cpu,
+            warmer_excluded: vec![core0_cpu],
+            merkle_excluded: Vec::new(),
+        });
+    }
+
+    // Also exclude any SMT siblings of `core0_cpu` present in `sorted_allowed` (even if non-P).
+    let full_siblings = siblings_map.get(core0_cpu)?.as_ref()?;
+    let mut excluded: Vec<usize> = full_siblings
+        .iter()
+        .copied()
+        .filter(|s| sorted_allowed.binary_search(s).is_ok())
+        .collect();
+    excluded.sort_unstable();
+    excluded.dedup();
+    if excluded.is_empty() || excluded.len() >= sorted_allowed.len() {
+        return None;
+    }
+    Some(Core0IsolationPlan {
+        core0_cpu,
+        warmer_excluded: excluded.clone(),
+        merkle_excluded: excluded,
+    })
+}
+
+#[cfg(target_os = "linux")]
+struct Core0IsolationGlobal {
+    /// Exclusive single-owner lease so concurrent sequential pipelines (e.g. `ethrex l2 --dev`)
+    /// never pin two executors onto the same logical CPU or double-shrink worker pools.
+    active: bool,
+    /// Number of active [`HybridPCorePinGuard::enter`] fallback pins. While non-zero, new
+    /// [`Core0IsolationSession`] leases are deferred so a core reserved by a new session cannot
+    /// overlap a running hybrid P-core fallback executor.
+    hybrid_fallback_pins: usize,
+    warmer_bits: [u64; CPU_MASK_WORDS],
+    merkle_bits: [u64; CPU_MASK_WORDS],
+    next_gen: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Core0IsolationGlobal {
+    fn new() -> Self {
+        Self {
+            active: false,
+            hybrid_fallback_pins: 0,
+            warmer_bits: [0u64; CPU_MASK_WORDS],
+            merkle_bits: [0u64; CPU_MASK_WORDS],
+            next_gen: 1,
+        }
+    }
+
+    fn set_bits(dst: &mut [u64; CPU_MASK_WORDS], cpus: &[usize]) {
+        dst.fill(0);
+        for &cpu in cpus {
+            if cpu < CPU_MASK_WORDS * 64 {
+                dst[cpu / 64] |= 1u64 << (cpu % 64);
+            }
+        }
+    }
+}
+
+/// Fast-path atomic generation (`0` when no sequential Core-0 isolation is active).
+#[cfg(target_os = "linux")]
+static CORE0_ISOLATION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+fn core0_isolation_global() -> &'static std::sync::Mutex<Core0IsolationGlobal> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<Core0IsolationGlobal>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(Core0IsolationGlobal::new()))
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Original un-narrowed affinity mask of this OS thread while narrowed by
+    /// [`WorkerCore0YieldGuard`] or [`HybridPCorePinGuard`]. Preserved across failed restore
+    /// attempts so persistent worker threads never adopt a narrowed mask as their baseline,
+    /// propagated to scoped child threads via [`pending_thread_baseline_affinity`] /
+    /// [`seed_inherited_baseline_affinity`], and temporarily restored by
+    /// [`try_with_unpinned_thread_affinity`] before spawning lazy persistent thread pools.
+    static THREAD_BASELINE_AFFINITY: std::cell::Cell<Option<libc::cpu_set_t>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Opaque snapshot of an unrestored baseline CPU affinity mask carried from a parent thread to a
+/// newly spawned scoped child thread when the parent's pre-spawn restore failed.
+#[derive(Clone, Copy)]
+pub struct InheritedBaselineAffinity {
+    #[cfg(target_os = "linux")]
+    mask: Option<libc::cpu_set_t>,
+}
+
+/// Captures any unrestored baseline affinity mask on the calling thread so a scoped child thread
+/// spawned while restore is failing can record it via [`seed_inherited_baseline_affinity`] instead
+/// of starting with empty TLS and adopting the inherited narrowed mask as its baseline.
+pub fn pending_thread_baseline_affinity() -> InheritedBaselineAffinity {
+    InheritedBaselineAffinity {
+        #[cfg(target_os = "linux")]
+        mask: THREAD_BASELINE_AFFINITY.get(),
+    }
+}
+
+/// Seeds a newly spawned child thread's baseline affinity TLS from a snapshot captured on its
+/// parent via [`pending_thread_baseline_affinity`] (no-op when the parent was unpinned).
+pub fn seed_inherited_baseline_affinity(inherited: InheritedBaselineAffinity) {
+    #[cfg(target_os = "linux")]
+    if let Some(mask) = inherited.mask {
+        THREAD_BASELINE_AFFINITY.set(Some(mask));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = inherited;
+}
+
+/// If a previous guard restore failed on this thread, retries restoring its saved baseline
+/// affinity mask. Returns `true` when the thread is at its un-narrowed baseline (or no restore was
+/// pending), and `false` if restoration still failed.
+pub fn restore_pending_thread_affinity() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(baseline) = THREAD_BASELINE_AFFINITY.get() else {
+            return true;
+        };
+        if set_thread_affinity(&baseline) {
+            THREAD_BASELINE_AFFINITY.set(None);
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Runs `f` with the calling thread temporarily restored to its un-narrowed baseline affinity mask
+/// (if currently narrowed by [`WorkerCore0YieldGuard`], [`HybridPCorePinGuard`], or an inherited
+/// failed-restore baseline), re-applying the previous mask on exit or unwind.
+///
+/// Returns `None` without running `f` if the thread has a pending baseline mask and restoring it
+/// fails, guaranteeing newly spawned persistent thread pools (`warm-bg`, `shard-read`,
+/// `rocksdb-read`, `bal-warmer`, `read-ahead`, `warm-rewarm`, `receipts-hasher`) can never inherit
+/// a temporary narrowed mask or cache a transient refusal in a `OnceLock`.
+/// Costs a single TLS read when unpinned.
+pub fn try_with_unpinned_thread_affinity<R>(f: impl FnOnce() -> R) -> Option<R> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(baseline) = THREAD_BASELINE_AFFINITY.get() else {
+            return Some(f());
+        };
+        let previous = current_thread_affinity();
+        if !set_thread_affinity(&baseline) {
+            return None;
+        }
+        struct ReapplyOnDrop(Option<libc::cpu_set_t>);
+        impl Drop for ReapplyOnDrop {
+            fn drop(&mut self) {
+                if let Some(prev) = self.0 {
+                    let _ = set_thread_affinity(&prev);
+                }
+            }
+        }
+        let _reapply = ReapplyOnDrop(previous);
+        Some(f())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(f())
+    }
+}
+
+/// Process-wide sequential Core-0 physical-core reservation.
+///
+/// Created on `block_executor` **before** spawning `block_executor_warmer` and
+/// `block_executor_merkleizer` so workers see the excluded CPU(s) immediately while child threads
+/// still inherit the full parent affinity mask. Call [`Self::pin_executor`] after child threads
+/// are spawned to pin Core 0 to its reserved logical CPU, and drop the session immediately after
+/// sequential execution finishes so post-execution merkle drain uses 100% of host cores.
+///
+/// Only one session owns the reservation at a time so concurrent sequential pipelines (such as
+/// `ethrex l2 --dev`) never pin two executors onto the same logical CPU. Set
+/// `ETHREX_DISABLE_CPU_AFFINITY=1` to skip all `sched_setaffinity` syscalls cleanly.
+pub struct Core0IsolationSession {
+    #[cfg(target_os = "linux")]
+    core0_cpu: Option<usize>,
+    #[cfg(target_os = "linux")]
+    owns_lease: bool,
+    #[cfg(target_os = "linux")]
+    lease_contended: bool,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Core0IsolationSession {
+    /// Reserves Core 0's execution core on Linux when `>= 3` allowed fast physical cores exist,
+    /// `ETHREX_DISABLE_CPU_AFFINITY` is not set, and no other sequential session already holds
+    /// the lease. Does not modify the calling thread's affinity yet.
+    pub fn start() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if cpu_affinity_disabled() {
+                return Self {
+                    core0_cpu: None,
+                    owns_lease: false,
+                    lease_contended: false,
+                    _not_send: std::marker::PhantomData,
+                };
+            }
+            // If a prior block's final restore failed on this thread, restore the baseline mask
+            // NOW before `std::thread::scope` spawns child warmer/merkleizer threads (which would
+            // otherwise inherit the stale narrowed mask with empty TLS). If restoration still
+            // fails, do not start a new isolation session.
+            if !restore_pending_thread_affinity() {
+                return Self {
+                    core0_cpu: None,
+                    owns_lease: false,
+                    lease_contended: false,
+                    _not_send: std::marker::PhantomData,
+                };
+            }
+            if CORE0_ISOLATION_GEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                return Self {
+                    core0_cpu: None,
+                    owns_lease: false,
+                    lease_contended: true,
+                    _not_send: std::marker::PhantomData,
+                };
+            }
+            let plan = (|| {
+                let saved = current_thread_affinity()?;
+                let allowed = affinity_cpus(&saved);
+                let siblings = cached_smt_siblings_for_cpus(&allowed)?;
+                select_core0_isolation_plan(&allowed, hybrid_p_core_ranges(), &siblings)
+            })();
+            if let Some(plan) = plan {
+                let mut state = core0_isolation_global()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.active && state.hybrid_fallback_pins == 0 {
+                    state.active = true;
+                    Core0IsolationGlobal::set_bits(&mut state.warmer_bits, &plan.warmer_excluded);
+                    Core0IsolationGlobal::set_bits(&mut state.merkle_bits, &plan.merkle_excluded);
+                    let epoch = state.next_gen;
+                    state.next_gen = state.next_gen.wrapping_add(1).max(1);
+                    CORE0_ISOLATION_GEN.store(epoch, std::sync::atomic::Ordering::Release);
+                    return Self {
+                        core0_cpu: Some(plan.core0_cpu),
+                        owns_lease: true,
+                        lease_contended: false,
+                        _not_send: std::marker::PhantomData,
+                    };
+                }
+                return Self {
+                    core0_cpu: None,
+                    owns_lease: false,
+                    lease_contended: true,
+                    _not_send: std::marker::PhantomData,
+                };
+            }
+            Self {
+                core0_cpu: None,
+                owns_lease: false,
+                lease_contended: false,
+                _not_send: std::marker::PhantomData,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {
+                _not_send: std::marker::PhantomData,
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_lease(&mut self) {
+        if self.owns_lease {
+            self.owns_lease = false;
+            self.core0_cpu = None;
+            let mut state = core0_isolation_global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.active = false;
+            state.warmer_bits.fill(0);
+            state.merkle_bits.fill(0);
+            CORE0_ISOLATION_GEN.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Pins the calling thread (`block_executor`) to its reserved physical core's primary logical
+    /// CPU if that CPU is still in the thread's current affinity mask. If the thread's affinity
+    /// mask changed externally to exclude `core0_cpu` or `sched_setaffinity` fails, releases the
+    /// worker exclusions immediately and falls back to [`HybridPCorePinGuard::enter`]. When
+    /// another concurrent session already owns the isolation lease, returns a no-op guard so the
+    /// hybrid fallback cannot pin a second executor onto the owner's reserved P-core.
+    /// Call only AFTER spawning child worker threads.
+    pub fn pin_executor(&mut self) -> HybridPCorePinGuard {
+        #[cfg(target_os = "linux")]
+        {
+            if self.lease_contended {
+                return HybridPCorePinGuard {
+                    saved: None,
+                    hybrid_fallback: false,
+                    _not_send: std::marker::PhantomData,
+                };
+            }
+            if let Some(core0_cpu) = self.core0_cpu {
+                if let Some(current) = current_thread_affinity() {
+                    let baseline = THREAD_BASELINE_AFFINITY.get().unwrap_or(current);
+                    if affinity_cpus(&current).binary_search(&core0_cpu).is_ok() {
+                        let single = build_cpu_set(&[core0_cpu]);
+                        if set_thread_affinity(&single) {
+                            THREAD_BASELINE_AFFINITY.set(Some(baseline));
+                            return HybridPCorePinGuard {
+                                saved: Some(baseline),
+                                hybrid_fallback: false,
+                                _not_send: std::marker::PhantomData,
+                            };
+                        }
+                    }
+                }
+                // Executor pinning could not be applied (external affinity change or denied
+                // syscall): release worker exclusions so background pools are not narrowed
+                // without an isolated Core 0.
+                self.release_lease();
+            }
+        }
+        HybridPCorePinGuard::enter()
+    }
+}
+
+impl Drop for Core0IsolationSession {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.release_lease();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerIsolationRole {
+    Warmer,
+    Merkle,
+}
+
+/// Same-thread RAII guard used by background worker threads (warmer, Wave-2 rewarm, read-ahead,
+/// receipts hasher, and streaming merkle workers) to stay off Core 0's reserved CPU(s) while a
+/// [`Core0IsolationSession`] is active, restoring the thread's full affinity mask immediately on
+/// [`Self::sync(false)`], session completion, or [`Drop`].
+///
+/// Costs a single acquire atomic load on the steady-state path when the isolation generation has
+/// not changed.
+pub struct WorkerCore0YieldGuard {
+    #[cfg(target_os = "linux")]
+    role: WorkerIsolationRole,
+    #[cfg(target_os = "linux")]
+    saved: Option<libc::cpu_set_t>,
+    #[cfg(target_os = "linux")]
+    applied_gen: u64,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl WorkerCore0YieldGuard {
+    /// Creates an inactive guard for a merkle worker; call [`Self::sync`] on each scheduler step.
+    pub fn new_merkle() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            role: WorkerIsolationRole::Merkle,
+            #[cfg(target_os = "linux")]
+            saved: THREAD_BASELINE_AFFINITY.get(),
+            #[cfg(target_os = "linux")]
+            applied_gen: 0,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
+    /// Creates a guard for a warming/helper worker and immediately narrows it off Core 0's
+    /// reserved CPU(s) if a [`Core0IsolationSession`] is currently active.
+    pub fn enter_warmer() -> Self {
+        let mut guard = Self {
+            #[cfg(target_os = "linux")]
+            role: WorkerIsolationRole::Warmer,
+            #[cfg(target_os = "linux")]
+            saved: THREAD_BASELINE_AFFINITY.get(),
+            #[cfg(target_os = "linux")]
+            applied_gen: 0,
+            _not_send: std::marker::PhantomData,
+        };
+        guard.sync(true);
+        guard
+    }
+
+    /// Synchronizes this thread's affinity with the active [`Core0IsolationSession`].
+    /// When `want_yield` is `false` or no session is active, restores the saved full mask.
+    #[inline]
+    pub fn sync(&mut self, want_yield: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            if !want_yield {
+                self.restore();
+                return;
+            }
+            let epoch = CORE0_ISOLATION_GEN.load(std::sync::atomic::Ordering::Acquire);
+            if epoch == 0 {
+                self.restore();
+                return;
+            }
+            if epoch == self.applied_gen {
+                return;
+            }
+            if cpu_affinity_disabled() {
+                self.applied_gen = epoch;
+                return;
+            }
+            self.apply_current_mask();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = want_yield;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cold]
+    fn restore(&mut self) {
+        let pending = self.saved.or_else(|| THREAD_BASELINE_AFFINITY.get());
+        if let Some(saved) = pending {
+            if set_thread_affinity(&saved) {
+                self.saved = None;
+                THREAD_BASELINE_AFFINITY.set(None);
+                self.applied_gen = 0;
+            } else {
+                // Keep `saved` in both the guard and TLS so a subsequent `sync()`, `Drop`, or
+                // future guard on this persistent thread retries restoring the true baseline mask.
+                self.saved = Some(saved);
+                THREAD_BASELINE_AFFINITY.set(Some(saved));
+                self.applied_gen = u64::MAX;
+            }
+        } else {
+            self.applied_gen = 0;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cold]
+    fn apply_current_mask(&mut self) {
+        let (mask, observed_gen) = {
+            let state = core0_isolation_global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current_gen = CORE0_ISOLATION_GEN.load(std::sync::atomic::Ordering::Acquire);
+            if current_gen == 0 || !state.active {
+                drop(state);
+                self.restore();
+                return;
+            }
+            let bits = match self.role {
+                WorkerIsolationRole::Warmer => state.warmer_bits,
+                WorkerIsolationRole::Merkle => state.merkle_bits,
+            };
+            (bits, current_gen)
+        };
+
+        if mask.iter().all(|&w| w == 0) {
+            let pending = self.saved.or_else(|| THREAD_BASELINE_AFFINITY.get());
+            if let Some(saved) = pending {
+                if set_thread_affinity(&saved) {
+                    self.saved = None;
+                    THREAD_BASELINE_AFFINITY.set(None);
+                    self.applied_gen = observed_gen;
+                } else {
+                    self.saved = Some(saved);
+                    THREAD_BASELINE_AFFINITY.set(Some(saved));
+                    self.applied_gen = u64::MAX;
+                }
+            } else {
+                self.applied_gen = observed_gen;
+            }
+            return;
+        }
+
+        let base_set = match self.saved.or_else(|| THREAD_BASELINE_AFFINITY.get()) {
+            Some(saved) => saved,
+            None => {
+                let Some(current) = current_thread_affinity() else {
+                    self.applied_gen = observed_gen;
+                    return;
+                };
+                current
+            }
+        };
+        let allowed = affinity_cpus(&base_set);
+        let mut filtered = Vec::with_capacity(allowed.len());
+        let mut excluded_any = false;
+        for cpu in allowed {
+            if (mask[cpu / 64] & (1u64 << (cpu % 64))) != 0 {
+                excluded_any = true;
+            } else {
+                filtered.push(cpu);
+            }
+        }
+        if !excluded_any || filtered.is_empty() {
+            let pending = self.saved.or_else(|| THREAD_BASELINE_AFFINITY.get());
+            if let Some(saved) = pending {
+                if set_thread_affinity(&saved) {
+                    self.saved = None;
+                    THREAD_BASELINE_AFFINITY.set(None);
+                    self.applied_gen = observed_gen;
+                } else {
+                    self.saved = Some(saved);
+                    THREAD_BASELINE_AFFINITY.set(Some(saved));
+                    self.applied_gen = u64::MAX;
+                }
+            } else {
+                self.applied_gen = observed_gen;
+            }
+            return;
+        }
+        let narrowed = build_cpu_set(&filtered);
+        if set_thread_affinity(&narrowed) {
+            self.saved = Some(base_set);
+            THREAD_BASELINE_AFFINITY.set(Some(base_set));
+        }
+        // Record `observed_gen` even if `sched_setaffinity` was denied by seccomp so we never
+        // retry a failing syscall on every shard step until the isolation generation changes.
+        self.applied_gen = observed_gen;
+    }
+}
+
+impl Drop for WorkerCore0YieldGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.restore();
+    }
+}
+
 /// Same-thread RAII guard that temporarily restricts the calling thread's Linux scheduler
 /// affinity to the intersection of its current affinity mask and the host's Intel hybrid P-cores,
 /// restoring the previous mask on [`Drop`].
 ///
 /// No-op on non-Linux targets, non-hybrid CPUs (AMD Ryzen/EPYC, Xeon), threads already restricted
-/// to P-cores, threads pinned exclusively to E-cores, oversized kernel CPU masks, or containers
-/// denying `sched_setaffinity`. Marked `!Send` so drop always restores the same OS thread.
+/// to P-cores, threads pinned exclusively to E-cores, oversized kernel CPU masks,
+/// `ETHREX_DISABLE_CPU_AFFINITY=1`, or containers denying `sched_setaffinity`. Marked `!Send` so
+/// drop always restores the same OS thread.
 pub struct HybridPCorePinGuard {
     #[cfg(target_os = "linux")]
     saved: Option<libc::cpu_set_t>,
+    #[cfg(target_os = "linux")]
+    hybrid_fallback: bool,
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -248,59 +1012,63 @@ impl HybridPCorePinGuard {
     pub fn enter() -> Self {
         #[cfg(target_os = "linux")]
         {
-            let Some(p_ranges) = hybrid_p_core_ranges() else {
+            if cpu_affinity_disabled()
+                || CORE0_ISOLATION_GEN.load(std::sync::atomic::Ordering::Acquire) != 0
+            {
                 return Self {
                     saved: None,
-                    _not_send: std::marker::PhantomData,
-                };
-            };
-            // SAFETY: `cpu_set_t` is a plain bitmask POD struct; `sched_getaffinity(0, ...)`
-            // populates it for the calling thread and returns `0` on success.
-            #[allow(unsafe_code)]
-            let saved = unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0
-                {
-                    return Self {
-                        saved: None,
-                        _not_send: std::marker::PhantomData,
-                    };
-                }
-                set
-            };
-            // SAFETY: `CPU_ZERO`, `CPU_ISSET`, and `CPU_SET` operate on stack-local `cpu_set_t`
-            // with `cpu < libc::CPU_SETSIZE as usize`.
-            #[allow(unsafe_code)]
-            let (narrowed, p_count, non_p_count) = unsafe {
-                let mut narrowed: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_ZERO(&mut narrowed);
-                let mut p_count = 0usize;
-                let mut non_p_count = 0usize;
-                for cpu in 0..(libc::CPU_SETSIZE as usize) {
-                    if libc::CPU_ISSET(cpu, &saved) {
-                        if cpulist_contains(p_ranges, cpu) {
-                            libc::CPU_SET(cpu, &mut narrowed);
-                            p_count += 1;
-                        } else {
-                            non_p_count += 1;
-                        }
-                    }
-                }
-                (narrowed, p_count, non_p_count)
-            };
-            if p_count == 0 || non_p_count == 0 {
-                return Self {
-                    saved: None,
+                    hybrid_fallback: false,
                     _not_send: std::marker::PhantomData,
                 };
             }
-            // SAFETY: `narrowed` is a valid non-empty subset of `saved` for the calling thread.
-            #[allow(unsafe_code)]
-            let applied = unsafe {
-                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &narrowed) == 0
+            let Some(p_ranges) = hybrid_p_core_ranges() else {
+                return Self {
+                    saved: None,
+                    hybrid_fallback: false,
+                    _not_send: std::marker::PhantomData,
+                };
             };
+            let Some(saved) = THREAD_BASELINE_AFFINITY
+                .get()
+                .or_else(current_thread_affinity)
+            else {
+                return Self {
+                    saved: None,
+                    hybrid_fallback: false,
+                    _not_send: std::marker::PhantomData,
+                };
+            };
+            let allowed = affinity_cpus(&saved);
+            let Some(p_cpus) = select_p_core_cpus(&allowed, p_ranges) else {
+                return Self {
+                    saved: None,
+                    hybrid_fallback: false,
+                    _not_send: std::marker::PhantomData,
+                };
+            };
+            let narrowed = build_cpu_set(&p_cpus);
+            // Hold the isolation mutex while checking `!state.active`, applying the fallback pin,
+            // and registering `hybrid_fallback_pins` so a concurrent Core-0 session cannot reserve
+            // a P-core overlapping this active fallback pin.
+            let mut state = core0_isolation_global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.active {
+                return Self {
+                    saved: None,
+                    hybrid_fallback: false,
+                    _not_send: std::marker::PhantomData,
+                };
+            }
+            let applied = set_thread_affinity(&narrowed);
+            if applied {
+                state.hybrid_fallback_pins = state.hybrid_fallback_pins.saturating_add(1);
+                THREAD_BASELINE_AFFINITY.set(Some(saved));
+            }
+            drop(state);
             Self {
                 saved: applied.then_some(saved),
+                hybrid_fallback: applied,
                 _not_send: std::marker::PhantomData,
             }
         }
@@ -316,11 +1084,19 @@ impl HybridPCorePinGuard {
 impl Drop for HybridPCorePinGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(saved) = self.saved {
-            // SAFETY: `saved` is the original mask queried on this same thread (`!Send`).
-            #[allow(unsafe_code)]
-            unsafe {
-                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &saved);
+        {
+            if let Some(saved) = self.saved {
+                if set_thread_affinity(&saved) {
+                    THREAD_BASELINE_AFFINITY.set(None);
+                } else {
+                    THREAD_BASELINE_AFFINITY.set(Some(saved));
+                }
+            }
+            if self.hybrid_fallback {
+                let mut state = core0_isolation_global()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.hybrid_fallback_pins = state.hybrid_fallback_pins.saturating_sub(1);
             }
         }
     }
@@ -581,8 +1357,9 @@ pub mod backend_read_metrics {
 #[cfg(test)]
 mod tests {
     use super::{
-        HybridPCorePinGuard, parse_linux_cpulist, parse_proc_cpus_allowed_list,
-        resolve_hybrid_fast_cpus, select_p_core_cpus,
+        Core0IsolationPlan, Core0IsolationSession, HybridPCorePinGuard, WorkerCore0YieldGuard,
+        parse_linux_cpulist, parse_proc_cpus_allowed_list, resolve_hybrid_fast_cpus,
+        select_core0_isolation_plan, select_p_core_cpus,
     };
 
     #[test]
@@ -610,8 +1387,16 @@ mod tests {
         assert_eq!(parse_proc_cpus_allowed_list(status), Some("16-31"));
     }
 
+    /// Serializes unit tests that mutate process/thread Linux CPU affinity or acquire the
+    /// process-global Core-0 isolation lease so parallel test execution cannot race on hybrid
+    /// hosts.
+    static AFFINITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn select_p_core_cpus_handles_mixed_p_only_and_e_only() {
+        let _lock = AFFINITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let p_ranges = [(0, 11)];
         // Mixed P + E mask narrows to allowed P-cores only.
         assert_eq!(
@@ -624,5 +1409,329 @@ mod tests {
         assert_eq!(select_p_core_cpus(&[12, 13, 14, 15], &p_ranges), None);
         // Smoke-test entering and dropping the RAII guard on the host OS.
         let _guard = HybridPCorePinGuard::enter();
+    }
+
+    #[test]
+    fn select_core0_isolation_plan_tiers_by_physical_core_count() {
+        // 16-core / 32-thread symmetric SMT topology: core c has siblings [c, c+16].
+        let mut smt32: Vec<Option<Vec<usize>>> = vec![None; 32];
+        for c in 0..16 {
+            smt32[c] = Some(vec![c, c + 16]);
+            smt32[c + 16] = Some(vec![c, c + 16]);
+        }
+
+        // 2 physical cores (4 threads): too few cores -> no-op.
+        assert_eq!(
+            select_core0_isolation_plan(&[0, 1, 16, 17], None, &smt32),
+            None
+        );
+
+        // 3 physical cores (6 threads, e.g. nuc6t 0-2,16-18): picks highest core (2, away from
+        // CPU 0) and excludes only logical CPU 2 from warmer workers while leaving merkle open.
+        assert_eq!(
+            select_core0_isolation_plan(&[18, 0, 2, 16, 1, 17], None, &smt32),
+            Some(Core0IsolationPlan {
+                core0_cpu: 2,
+                warmer_excluded: vec![2],
+                merkle_excluded: vec![],
+            })
+        );
+
+        // 6 physical cores (12 threads, e.g. s6 0-5,16-21): full physical-core + SMT sibling
+        // exclusion for both warmer and pre-drain merkle workers.
+        assert_eq!(
+            select_core0_isolation_plan(&[0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 20, 21], None, &smt32),
+            Some(Core0IsolationPlan {
+                core0_cpu: 5,
+                warmer_excluded: vec![5, 21],
+                merkle_excluded: vec![5, 21],
+            })
+        );
+
+        // 8 physical cores (16 threads, e.g. ccd16 8-15,24-31): reserves (15, 31).
+        assert_eq!(
+            select_core0_isolation_plan(
+                &[8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31],
+                None,
+                &smt32
+            ),
+            Some(Core0IsolationPlan {
+                core0_cpu: 15,
+                warmer_excluded: vec![15, 31],
+                merkle_excluded: vec![15, 31],
+            })
+        );
+
+        // Intel hybrid 6P (0..11, 2-way SMT pairs) + 8E (12..19, no SMT): picks P-core pair (10,11).
+        let mut hybrid20: Vec<Option<Vec<usize>>> = vec![None; 20];
+        for p in 0..6 {
+            hybrid20[2 * p] = Some(vec![2 * p, 2 * p + 1]);
+            hybrid20[2 * p + 1] = Some(vec![2 * p, 2 * p + 1]);
+        }
+        for e in 12..20 {
+            hybrid20[e] = Some(vec![e]);
+        }
+        let all20: Vec<usize> = (0..20).collect();
+        assert_eq!(
+            select_core0_isolation_plan(&all20, Some(&[(0, 11)]), &hybrid20),
+            Some(Core0IsolationPlan {
+                core0_cpu: 10,
+                warmer_excluded: vec![10, 11],
+                merkle_excluded: vec![10, 11],
+            })
+        );
+
+        // Non-SMT 4-core host: reserves physical core 3.
+        let nosmt4: Vec<Option<Vec<usize>>> = (0..4).map(|c| Some(vec![c])).collect();
+        assert_eq!(
+            select_core0_isolation_plan(&[0, 1, 2, 3], None, &nosmt4),
+            Some(Core0IsolationPlan {
+                core0_cpu: 3,
+                warmer_excluded: vec![3],
+                merkle_excluded: vec![3],
+            })
+        );
+
+        // Missing sibling topology entry fails closed to None.
+        let mut incomplete = nosmt4;
+        incomplete[2] = None;
+        assert_eq!(
+            select_core0_isolation_plan(&[0, 1, 2, 3], None, &incomplete),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_disable_cpu_affinity_handles_truthy_and_falsy_values() {
+        assert!(!super::parse_disable_cpu_affinity(None));
+        assert!(!super::parse_disable_cpu_affinity(Some("")));
+        assert!(!super::parse_disable_cpu_affinity(Some("0")));
+        assert!(!super::parse_disable_cpu_affinity(Some("false")));
+        assert!(super::parse_disable_cpu_affinity(Some("1")));
+        assert!(super::parse_disable_cpu_affinity(Some("true")));
+        assert!(super::parse_disable_cpu_affinity(Some(" YES ")));
+    }
+
+    #[test]
+    fn core0_isolation_session_and_worker_guards_restore_affinity() {
+        let _lock = AFFINITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        let before_main = super::current_thread_affinity().map(|s| super::affinity_cpus(&s));
+
+        let mut s1 = Core0IsolationSession::start();
+        #[cfg(target_os = "linux")]
+        let reserved_cpu = s1.core0_cpu;
+        #[cfg(target_os = "linux")]
+        let merkle_excluded_active = {
+            let state = super::core0_isolation_global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.merkle_bits.iter().any(|&w| w != 0)
+        };
+
+        // Contending second session on a separate OS thread must NOT acquire the exclusive lease
+        // or modify its affinity via `pin_executor()`.
+        let contender = std::thread::spawn(|| {
+            #[cfg(target_os = "linux")]
+            let contender_before =
+                super::current_thread_affinity().map(|s| super::affinity_cpus(&s));
+            let mut s2 = Core0IsolationSession::start();
+            #[cfg(target_os = "linux")]
+            {
+                assert!(!s2.owns_lease);
+                if super::CORE0_ISOLATION_GEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    assert!(s2.lease_contended);
+                }
+            }
+            let _pin2 = s2.pin_executor();
+            #[cfg(target_os = "linux")]
+            if let Some(ref before) = contender_before {
+                let during = super::current_thread_affinity()
+                    .map(|s| super::affinity_cpus(&s))
+                    .expect("sched_getaffinity");
+                assert_eq!(
+                    &during, before,
+                    "contender pin_executor must not narrow affinity while lease is held"
+                );
+            }
+        });
+        contender.join().expect("contender thread completed");
+
+        {
+            let _exec_pin = s1.pin_executor();
+            #[cfg(target_os = "linux")]
+            if let Some(cpu) = reserved_cpu
+                && let Some(during) =
+                    super::current_thread_affinity().map(|s| super::affinity_cpus(&s))
+            {
+                assert_eq!(during, vec![cpu]);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref before) = before_main {
+            let after_exec = super::current_thread_affinity()
+                .map(|s| super::affinity_cpus(&s))
+                .expect("sched_getaffinity");
+            assert_eq!(&after_exec, before);
+        }
+
+        // Verify warmer narrowing, baseline-preserving child spawn + caller re-narrowing via
+        // `try_with_unpinned_thread_affinity`, restoration on unwind (without swallowing assertions
+        // inside `catch_unwind`), and merkle worker narrowing + restoration across phases.
+        let handle = std::thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            let worker_before = super::current_thread_affinity().map(|s| super::affinity_cpus(&s));
+
+            #[cfg(target_os = "linux")]
+            let observed_warmer_during = std::sync::Mutex::new(None::<Vec<usize>>);
+            #[cfg(target_os = "linux")]
+            let observed_child_mask = std::sync::Mutex::new(None::<Vec<usize>>);
+            #[cfg(target_os = "linux")]
+            let observed_warmer_after_spawn = std::sync::Mutex::new(None::<Vec<usize>>);
+
+            let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _w = WorkerCore0YieldGuard::enter_warmer();
+                #[cfg(target_os = "linux")]
+                {
+                    *observed_warmer_during.lock().unwrap() =
+                        super::current_thread_affinity().map(|s| super::affinity_cpus(&s));
+                    let child = super::try_with_unpinned_thread_affinity(|| {
+                        std::thread::spawn(|| {
+                            super::current_thread_affinity().map(|s| super::affinity_cpus(&s))
+                        })
+                    })
+                    .expect("baseline restore succeeded");
+                    *observed_child_mask.lock().unwrap() = child.join().unwrap();
+                    *observed_warmer_after_spawn.lock().unwrap() =
+                        super::current_thread_affinity().map(|s| super::affinity_cpus(&s));
+                }
+                panic!("verify affinity restore on unwind");
+            }));
+            assert!(unwind_res.is_err());
+
+            #[cfg(target_os = "linux")]
+            if let (Some(cpu), Some(before)) = (reserved_cpu, worker_before.as_ref()) {
+                let during = observed_warmer_during
+                    .into_inner()
+                    .unwrap()
+                    .expect("warmer mask recorded");
+                assert!(
+                    !during.contains(&cpu),
+                    "warmer mask {during:?} must exclude reserved cpu {cpu}"
+                );
+                let child_mask = observed_child_mask
+                    .into_inner()
+                    .unwrap()
+                    .expect("child mask recorded");
+                assert_eq!(
+                    &child_mask, before,
+                    "child spawned inside try_with_unpinned_thread_affinity must inherit baseline"
+                );
+                let after_spawn = observed_warmer_after_spawn
+                    .into_inner()
+                    .unwrap()
+                    .expect("post-spawn warmer mask recorded");
+                assert_eq!(
+                    after_spawn, during,
+                    "caller must be re-narrowed after try_with_unpinned_thread_affinity returns"
+                );
+                let after_unwind = super::current_thread_affinity()
+                    .map(|s| super::affinity_cpus(&s))
+                    .expect("sched_getaffinity");
+                assert_eq!(&after_unwind, before);
+            }
+
+            let mut m = WorkerCore0YieldGuard::new_merkle();
+            m.sync(true);
+            #[cfg(target_os = "linux")]
+            if let (Some(cpu), true) = (reserved_cpu, merkle_excluded_active) {
+                let merkle_during = super::current_thread_affinity()
+                    .map(|s| super::affinity_cpus(&s))
+                    .expect("sched_getaffinity");
+                assert!(
+                    !merkle_during.contains(&cpu),
+                    "merkle mask {merkle_during:?} must exclude reserved cpu {cpu} on >=4-core host"
+                );
+            }
+            m.sync(false);
+            #[cfg(target_os = "linux")]
+            if let Some(ref before) = worker_before {
+                let after_sync_false = super::current_thread_affinity()
+                    .map(|s| super::affinity_cpus(&s))
+                    .expect("sched_getaffinity");
+                assert_eq!(&after_sync_false, before);
+            }
+        });
+        handle.join().expect("worker thread completed");
+        drop(s1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            super::CORE0_ISOLATION_GEN.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        // Simulate a failed final restore leaving a stale narrowed mask on a persistent thread
+        // (with true baseline preserved in `THREAD_BASELINE_AFFINITY`) and verify a fresh
+        // `WorkerCore0YieldGuard` restores the original baseline mask cleanly.
+        #[cfg(target_os = "linux")]
+        {
+            let recover = std::thread::spawn(|| {
+                let Some(baseline_set) = super::current_thread_affinity() else {
+                    return;
+                };
+                let baseline_cpus = super::affinity_cpus(&baseline_set);
+                if baseline_cpus.len() < 2 {
+                    return;
+                }
+                let narrowed_set = super::build_cpu_set(&baseline_cpus[..1]);
+                if !super::set_thread_affinity(&narrowed_set) {
+                    return;
+                }
+                super::THREAD_BASELINE_AFFINITY.set(Some(baseline_set));
+                // Fresh guard observes `CORE0_ISOLATION_GEN == 0` and restores the preserved baseline.
+                let _fresh = WorkerCore0YieldGuard::enter_warmer();
+                let recovered = super::current_thread_affinity()
+                    .map(|s| super::affinity_cpus(&s))
+                    .expect("sched_getaffinity");
+                assert_eq!(recovered, baseline_cpus);
+                assert!(super::THREAD_BASELINE_AFFINITY.get().is_none());
+
+                // Verify propagating an unrestored baseline to a scoped child thread via
+                // `pending_thread_baseline_affinity` / `seed_inherited_baseline_affinity` keeps
+                // the child able to restore the true baseline inside
+                // `try_with_unpinned_thread_affinity` even AFTER the parent recovers.
+                assert!(super::set_thread_affinity(&narrowed_set));
+                super::THREAD_BASELINE_AFFINITY.set(Some(baseline_set));
+                let inherited = super::pending_thread_baseline_affinity();
+                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+                let (go_tx, go_rx) = std::sync::mpsc::channel();
+                let child = std::thread::spawn(move || {
+                    super::seed_inherited_baseline_affinity(inherited);
+                    let _ = ready_tx.send(());
+                    let _ = go_rx.recv();
+                    super::try_with_unpinned_thread_affinity(|| {
+                        super::current_thread_affinity().map(|s| super::affinity_cpus(&s))
+                    })
+                });
+                ready_rx.recv().unwrap();
+                // Parent recovers while child is still alive with the inherited narrowed mask.
+                assert!(super::restore_pending_thread_affinity());
+                let recovered_exec = super::current_thread_affinity()
+                    .map(|s| super::affinity_cpus(&s))
+                    .expect("sched_getaffinity");
+                assert_eq!(recovered_exec, baseline_cpus);
+                assert!(super::THREAD_BASELINE_AFFINITY.get().is_none());
+                go_tx.send(()).unwrap();
+                let child_pool_mask = child
+                    .join()
+                    .unwrap()
+                    .expect("child restored inherited baseline before spawning pool")
+                    .expect("sched_getaffinity");
+                assert_eq!(child_pool_mask, baseline_cpus);
+            });
+            recover.join().expect("recovery thread completed");
+        }
     }
 }

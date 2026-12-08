@@ -130,7 +130,6 @@ use payload::PayloadOrTask;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{
@@ -357,7 +356,7 @@ const MAX_PENDING_HEAVY_DROPS: usize = 4;
 /// blocks (~2-10 MiB).
 const MAX_PENDING_DROP_BYTES: usize = 64 * 1024 * 1024;
 
-/// Pure-memory pipeline cache bundle offloaded to [`DROP_QUEUE`] after all backing database,
+/// Pure-memory pipeline cache bundle offloaded to [`drop_queue`] after all backing database,
 /// snapshot, and flat-state handles have been dropped synchronously on the caller's thread.
 struct PipelineDropBundle {
     vm_caches: ethrex_vm::backends::DeferredDatabaseCaches,
@@ -365,7 +364,7 @@ struct PipelineDropBundle {
     warmed: Option<ethrex_vm::backends::levm::WarmedTxs>,
 }
 
-/// Closed set of pure-memory payloads accepted by [`DROP_QUEUE`].
+/// Closed set of pure-memory payloads accepted by [`drop_queue`].
 ///
 /// Using a concrete enum instead of a generic `Box<dyn Send>` in production restricts deferred
 /// drops to known pure-memory payloads whose extraction helpers (`into_caches_for_drop`,
@@ -585,7 +584,7 @@ impl DropQueue {
         });
         if spawn(Arc::clone(&inner)).is_err() {
             // Mark closed/shutdown without invoking any external tracing subscriber inside
-            // `DROP_QUEUE`'s `LazyLock` initialization (avoiding any reentrant init deadlock).
+            // `DROP_QUEUE`'s `OnceLock` initialization (avoiding any reentrant init deadlock).
             let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
             state.shutdown = true;
@@ -1092,34 +1091,48 @@ impl DropQueue {
 /// Accepts only the closed [`DeferredDropPayload`] variants and drops them on a dedicated thread,
 /// avoiding recursive deallocation costs (~500us for state trie roots and VM cache maps) on hot
 /// paths while guaranteeing no storage/snapshot handles can enter the queue.
-static DROP_QUEUE: LazyLock<DropQueue> = LazyLock::new(|| {
-    DropQueue::new(
-        DROP_QUEUE_CAP,
-        MAX_PENDING_HEAVY_DROPS,
-        MAX_PENDING_DROP_BYTES,
-    )
-});
+fn drop_queue() -> Option<&'static DropQueue> {
+    static DROP_QUEUE: OnceLock<DropQueue> = OnceLock::new();
+    if let Some(queue) = DROP_QUEUE.get() {
+        return Some(queue);
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        DROP_QUEUE.get_or_init(|| {
+            DropQueue::new(
+                DROP_QUEUE_CAP,
+                MAX_PENDING_HEAVY_DROPS,
+                MAX_PENDING_DROP_BYTES,
+            )
+        })
+    })
+}
 
-/// Offloads dropping synthesized BAL accounts to [`DROP_QUEUE`] subject to
+/// Offloads dropping synthesized BAL accounts to `drop_queue()` subject to
 /// [`MAX_PENDING_HEAVY_DROPS`], [`MAX_PENDING_DROP_BYTES`], and [`DROP_QUEUE_CAP`].
 #[inline]
 fn defer_drop_bal_synthesis_accounts(accounts: Vec<(Address, H256, BalSynthesisItem)>) {
-    DROP_QUEUE.defer_bal_synthesis_accounts(accounts);
+    if let Some(queue) = drop_queue() {
+        queue.defer_bal_synthesis_accounts(accounts);
+    }
 }
 
-/// Offloads dropping an owned in-memory trie [`NodeRef`] to [`DROP_QUEUE`] after bounding its
+/// Offloads dropping an owned in-memory trie [`NodeRef`] to `drop_queue()` after bounding its
 /// resident in-memory node bytes against the remaining queue budget.
 #[inline]
 fn defer_drop_root(root: NodeRef) {
-    DROP_QUEUE.defer_root(root);
+    if let Some(queue) = drop_queue() {
+        queue.defer_root(root);
+    }
 }
 
 /// Drops a [`Trie`]'s backing [`ethrex_trie::TrieDB`] synchronously on the calling thread and
-/// offloads only its owned in-memory nodes and path sets to [`DROP_QUEUE`] if within the byte
+/// offloads only its owned in-memory nodes and path sets to `drop_queue()` if within the byte
 /// budget.
 #[inline]
 fn defer_drop_trie(trie: Trie) {
-    DROP_QUEUE.defer_trie(trie);
+    if let Some(queue) = drop_queue() {
+        queue.defer_trie(trie);
+    }
 }
 
 /// Maximum number of sealed [`PrewarmedTrieHandoff`] containers allowed in flight (reserved,
@@ -1374,15 +1387,22 @@ impl HandoffDropQueue {
 }
 
 #[cfg(feature = "rayon")]
-static HANDOFF_DROP_QUEUE: std::sync::LazyLock<HandoffDropQueue> =
-    std::sync::LazyLock::new(|| HandoffDropQueue::new(MAX_PENDING_HANDOFF_DROPS));
+fn handoff_drop_queue() -> Option<&'static HandoffDropQueue> {
+    static HANDOFF_DROP_QUEUE: OnceLock<HandoffDropQueue> = OnceLock::new();
+    if let Some(queue) = HANDOFF_DROP_QUEUE.get() {
+        return Some(queue);
+    }
+    ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+        HANDOFF_DROP_QUEUE.get_or_init(|| HandoffDropQueue::new(MAX_PENDING_HANDOFF_DROPS))
+    })
+}
 
 #[cfg(feature = "rayon")]
 pub(crate) fn try_create_published_trie_handoff(
     parent_state_root: H256,
     constrained_memory: bool,
 ) -> Option<PublishedTrieHandoff> {
-    HANDOFF_DROP_QUEUE.try_create_published(parent_state_root, constrained_memory)
+    handoff_drop_queue()?.try_create_published(parent_state_root, constrained_memory)
 }
 
 /// Releases all backing database, snapshot, and flat-state handles held by the block pipeline
@@ -3268,9 +3288,16 @@ impl Blockchain {
         Self::build_merkle_pool_inner(num_threads, false)
     }
 
-    /// This `Blockchain`'s merkleization pool, building it on first use.
+    /// This `Blockchain`'s merkleization pool, building it on first use while unpinned so its
+    /// process-lifetime workers never inherit a temporary narrowed affinity mask.
     fn merkle_pool(&self) -> &rayon::ThreadPool {
-        self.merkle_pool.get_or_init(Self::build_merkle_pool)
+        if let Some(pool) = self.merkle_pool.get() {
+            return pool;
+        }
+        ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+            self.merkle_pool.get_or_init(Self::build_merkle_pool)
+        })
+        .expect("Failed to restore baseline thread affinity before creating merkle thread pool")
     }
 
     /// Builds the persistent merkleization pool now, unless it is already seeded,
@@ -3288,24 +3315,32 @@ impl Blockchain {
         const MAX_REGISTERED_MERKLE_POOLS: usize = 2;
         static REGISTERED_MERKLE_POOLS: AtomicUsize = AtomicUsize::new(0);
 
-        let _ = self.merkle_pool.get_or_init(|| {
-            let mut taken = REGISTERED_MERKLE_POOLS.load(Ordering::Acquire);
-            let register = loop {
-                if taken >= MAX_REGISTERED_MERKLE_POOLS {
-                    break false;
-                }
-                match REGISTERED_MERKLE_POOLS.compare_exchange_weak(
-                    taken,
-                    taken + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break true,
-                    Err(actual) => taken = actual,
-                }
-            };
-            Self::build_merkle_pool_inner(Self::host_merkle_pool_threads(), register)
-        });
+        if self.merkle_pool.get().is_some() {
+            return;
+        }
+        ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+            let _ = self.merkle_pool.get_or_init(|| {
+                let mut taken = REGISTERED_MERKLE_POOLS.load(Ordering::Acquire);
+                let register = loop {
+                    if taken >= MAX_REGISTERED_MERKLE_POOLS {
+                        break false;
+                    }
+                    match REGISTERED_MERKLE_POOLS.compare_exchange_weak(
+                        taken,
+                        taken + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break true,
+                        Err(actual) => taken = actual,
+                    }
+                };
+                Self::build_merkle_pool_inner(Self::host_merkle_pool_threads(), register)
+            });
+        })
+        .expect(
+            "Failed to restore baseline thread affinity before preinitializing merkle thread pool",
+        );
     }
 
     /// Whether the merkleization pool has been built yet.
@@ -4253,6 +4288,12 @@ impl Blockchain {
         let streaming_trie_handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>> = None;
 
         let block_cache_ref = block_cache.as_ref();
+        // Ensure any stale narrowed affinity from a prior failed restore is cleared before
+        // spawning child threads, regardless of whether this block runs sequentially or in parallel.
+        let baseline_ready = ethrex_common::utils::restore_pending_thread_affinity();
+        let inherited_baseline = ethrex_common::utils::pending_thread_baseline_affinity();
+        let mut core0_isolation = (runs_sequential && baseline_ready)
+            .then(ethrex_common::utils::Core0IsolationSession::start);
         let (execution_result, merkleization_result, warmer_timing) = std::thread::scope(
             |s| -> Result<_, ChainError> {
                 #[cfg(feature = "rayon")]
@@ -4269,6 +4310,9 @@ impl Blockchain {
                         std::thread::Builder::new()
                             .name("block_executor_warmer".to_string())
                             .spawn_scoped(s, move || {
+                                ethrex_common::utils::seed_inherited_baseline_affinity(
+                                    inherited_baseline,
+                                );
                                 // Ensure `warming_done` is always signaled and no warmer panic
                                 // can escape through `std::thread::scope`'s implicit join (for
                                 // example if spawning the merkleizer fails and exits the scope
@@ -4473,6 +4517,7 @@ impl Blockchain {
                 let merkleize_handle = std::thread::Builder::new()
                     .name("block_executor_merkleizer".to_string())
                     .spawn_scoped(s, move || -> MerkleResult {
+                        ethrex_common::utils::seed_inherited_baseline_affinity(inherited_baseline);
                         #[cfg(feature = "rayon")]
                         let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_done);
                         let merkle_trie_wait_before_us = self
@@ -4545,8 +4590,10 @@ impl Blockchain {
                 // Keeps L1/L2 CPU caches and jemalloc thread caches warm across blocks and
                 // eliminates one `clone(2)` + stack mmap + scheduler wakeup per block, while
                 // preserving the per-block panic boundary so a panic cannot kill the worker.
+                let core0_isolation = core0_isolation.take();
                 let execution_result: Result<_, ChainError> =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut core0_session = core0_isolation;
                         let _exec_cancel_guard = WarmCancelGuard {
                             cancelled: cancelled_ref,
                             warmed,
@@ -4555,18 +4602,24 @@ impl Blockchain {
                         // ownership, but the header-commitment check below still needs
                         // the input BAL on the parallel path (produced_bal == None).
                         let header_bal = bal.clone();
-                        // Pin sequential Core-0 block execution to allowed Intel hybrid P-cores
-                        // (after warmer & merkleizer threads are already spawned so they do not
-                        // inherit the narrower affinity mask). Restored on drop.
+                        // Pin sequential Core-0 block execution to its reserved physical core
+                        // (or allowed Intel hybrid P-cores when `< 3` fast physical cores exist),
+                        // after warmer & merkleizer threads are already spawned so they do not
+                        // inherit the narrower affinity mask. Restored on drop.
                         // Ensure the process-wide `receipts-hasher` thread is initialized with
-                        // the default affinity mask before narrowing this thread to P-cores,
-                        // only when sequential execution will actually use it (>= 16 txs).
+                        // the default affinity mask before narrowing this thread, only when
+                        // sequential execution will actually use it (>= 16 txs).
                         #[cfg(feature = "rayon")]
                         if runs_sequential && block.body.transactions.len() >= 16 {
                             ethrex_vm::backends::levm::init_receipts_hasher();
                         }
-                        let _pcore_pin =
-                            runs_sequential.then(ethrex_common::utils::HybridPCorePinGuard::enter);
+                        let _pcore_pin = core0_session.as_mut().map_or_else(
+                            || {
+                                runs_sequential
+                                    .then(ethrex_common::utils::HybridPCorePinGuard::enter)
+                            },
+                            |session| Some(session.pin_executor()),
+                        );
                         #[cfg(feature = "rayon")]
                         let bal_exec_scope = bal_cold_sampler_ref
                             .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
@@ -4589,6 +4642,7 @@ impl Blockchain {
                             sampler.record_execution_reads(disk, total);
                         }
                         drop(_pcore_pin);
+                        drop(core0_session);
                         drop(_exec_cancel_guard);
                         let (execution_result, produced_bal) = result?;
 
@@ -4701,7 +4755,14 @@ impl Blockchain {
         #[cfg(not(feature = "rayon"))]
         drop(caching_store);
         drop(flat_view);
-        teardown_pipeline_caches(vm, original_store, block_cache, warmed_owned, &DROP_QUEUE);
+        if let Some(queue) = drop_queue() {
+            teardown_pipeline_caches(vm, original_store, block_cache, warmed_owned, queue);
+        } else {
+            vm.db.store = original_store;
+            drop(vm);
+            drop(block_cache);
+            drop(warmed_owned);
+        }
         #[cfg(feature = "rayon")]
         drop(_handoff_guard);
 
@@ -5411,9 +5472,11 @@ impl Blockchain {
                             .root_self_in_memory_bytes()
                             .and_then(|self_b| self_b.checked_add(children_bytes))
                     {
-                        DROP_QUEUE.defer_root_with_bytes(root, root_bytes);
-                    } else {
-                        DROP_QUEUE.defer_root_with_partial_child_bytes(root, shard_subroot_bytes);
+                        if let Some(queue) = drop_queue() {
+                            queue.defer_root_with_bytes(root, root_bytes);
+                        }
+                    } else if let Some(queue) = drop_queue() {
+                        queue.defer_root_with_partial_child_bytes(root, shard_subroot_bytes);
                     }
                 } else {
                     defer_drop_root(root);
@@ -5455,7 +5518,9 @@ impl Blockchain {
         // offloading pure-memory shard bookkeeping + any spilled garbage to `DROP_QUEUE`.
         let teardown = scheduler.take_teardown_garbage();
         drop(scheduler);
-        DROP_QUEUE.defer_merkle_teardown(teardown);
+        if let Some(queue) = drop_queue() {
+            queue.defer_merkle_teardown(teardown);
+        }
         result
     }
 
@@ -9996,8 +10061,11 @@ impl DeferredMerkleShard {
 fn flush_deferred_garbage(
     deferred_garbage: &mut std::collections::LinkedList<PendingWorkerDrop>,
 ) -> Option<DropRejectReason> {
+    let Some(queue) = drop_queue() else {
+        return Some(DropRejectReason::QueueFullOrClosed);
+    };
     while let Some(front) = deferred_garbage.pop_front() {
-        if let Err((item, reason)) = DROP_QUEUE.try_defer_merkle_garbage(front) {
+        if let Err((item, reason)) = queue.try_defer_merkle_garbage(front) {
             deferred_garbage.push_front(item);
             return Some(reason);
         }
@@ -10021,7 +10089,9 @@ fn defer_large_drop_or_increment(
         return;
     }
     if item.is_trivial_inline_drop() {
-        if !deferred_garbage.is_empty() && DROP_QUEUE.available_budget_for_light().is_some() {
+        if !deferred_garbage.is_empty()
+            && drop_queue().is_some_and(|queue| queue.available_budget_for_light().is_some())
+        {
             flush_deferred_garbage(deferred_garbage);
         }
         return;
@@ -10034,8 +10104,12 @@ fn defer_large_drop_or_increment(
     if deferred_garbage.len() < SHARD_DROP_SPILL_CAP {
         if flush_stop == Some(DropRejectReason::QueueFullOrClosed) {
             deferred_garbage.push_back(item);
-        } else if let Err((rejected, _)) = DROP_QUEUE.try_defer_merkle_garbage(item) {
-            deferred_garbage.push_back(rejected);
+        } else if let Some(queue) = drop_queue() {
+            if let Err((rejected, _)) = queue.try_defer_merkle_garbage(item) {
+                deferred_garbage.push_back(rejected);
+            }
+        } else {
+            deferred_garbage.push_back(item);
         }
     } else {
         pending_worker_drops.push_back(item);
@@ -11324,8 +11398,12 @@ impl ShardState {
                 break;
             };
             if self.deferred_garbage.len() < SHARD_DROP_SPILL_CAP {
-                if let Err((rejected, _)) = DROP_QUEUE.try_defer_merkle_garbage(front) {
-                    self.deferred_garbage.push_back(rejected);
+                if let Some(queue) = drop_queue() {
+                    if let Err((rejected, _)) = queue.try_defer_merkle_garbage(front) {
+                        self.deferred_garbage.push_back(rejected);
+                    }
+                } else {
+                    self.deferred_garbage.push_back(front);
                 }
                 ops += 1;
                 continue;
@@ -11965,12 +12043,14 @@ impl ShardState {
             let subroot_bytes = if !matches!(choice, NodeRef::Node(..)) {
                 Some(0)
             } else if commit.committed_trie_nodes <= STATE_SUBROOT_PRESIZE_NODE_LIMIT {
-                DROP_QUEUE.available_budget_for_light().and_then(|budget| {
-                    choice.estimated_in_memory_bytes_bounded_nodes(
-                        budget,
-                        STATE_SUBROOT_PRESIZE_NODE_LIMIT,
-                    )
-                })
+                drop_queue()
+                    .and_then(|queue| queue.available_budget_for_light())
+                    .and_then(|budget| {
+                        choice.estimated_in_memory_bytes_bounded_nodes(
+                            budget,
+                            STATE_SUBROOT_PRESIZE_NODE_LIMIT,
+                        )
+                    })
             } else {
                 None
             };
@@ -13023,6 +13103,7 @@ fn run_merkle_worker_loop(
     #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
 ) {
     let active_shard = std::cell::Cell::new(None::<u8>);
+    let mut worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::new_merkle();
     let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut next = scheduler.claim_next_shard(
             preferred_shard,
@@ -13030,6 +13111,7 @@ fn run_merkle_worker_loop(
             test_counters,
         );
         while let Some((shard_idx, phase)) = next {
+            worker_pin.sync(phase != SchedulerPhase::Drain);
             active_shard.set(Some(shard_idx));
             let step_result = {
                 let mut shard = scheduler.shards[shard_idx as usize]
@@ -13376,6 +13458,7 @@ fn compute_sharded_storage_root_with_ctx(
     // All 16 shard threads spawn even for empty buckets (same rationale as
     // Stage C comment): each thread opens the storage trie and returns the
     // existing subtree at its nibble so root reassembly has no holes.
+    let inherited_baseline = ethrex_common::utils::pending_thread_baseline_affinity();
     std::thread::scope(|s| -> Result<(), StoreError> {
         let handles: Vec<_> = buckets
             .into_iter()
@@ -13386,6 +13469,9 @@ fn compute_sharded_storage_root_with_ctx(
                     .spawn_scoped(
                         s,
                         move || -> Result<(Box<BranchNode>, Vec<TrieNode>), StoreError> {
+                            ethrex_common::utils::seed_inherited_baseline_affinity(
+                                inherited_baseline,
+                            );
                             let mut trie =
                                 trie_ctx.open_storage_trie(hashed_address, storage_root)?;
 
