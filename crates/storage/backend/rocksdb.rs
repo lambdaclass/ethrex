@@ -2654,6 +2654,122 @@ fn parse_ribbon_filter(raw: Option<&str>) -> bool {
     }
 }
 
+/// Default `estimated_entry_charge` passed to RocksDB's `HyperClockCache` (10 KiB).
+///
+/// Passing a non-zero estimate selects RocksDB's `FixedHyperClockTable` (flat open-addressed
+/// probing without `AutoHyperClockTable`'s chained buckets, `SplitForGrow` resize locks, or
+/// ~1.92 GiB virtual mmap reservation). At 10 KiB, RocksDB's `CalcHashBits` allocates 32,768
+/// slots per shard (2,097,152 total slots, 128 MiB metadata = 1.0–1.25% of capacity) across
+/// both the 10 GiB constrained-host and 12 GiB default mainnet caches, providing 2.2–2.7×
+/// headroom for 16 KiB trie/flat-KV blocks and >= 68% capacity fill at 10 GiB (>= 57% at
+/// 12 GiB) even on pure 4 KiB blocks.
+const DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE: usize = 10 * 1024;
+
+/// Minimum non-zero `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` accepted for `FixedHyperClockTable`
+/// (4 KiB, matching the smallest block size configured across ethrex column families).
+///
+/// Smaller positive estimates cause RocksDB's `CalcHashBits` to allocate excessive empty slot
+/// metadata and push `hash_bits` toward RocksDB's 31-bit eviction shift limit on large caches.
+const MIN_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE: usize = 4 * 1024;
+
+/// Maximum `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` accepted for `FixedHyperClockTable`
+/// (64 KiB, 2× the largest 32 KiB block size configured across ethrex column families).
+///
+/// Prevents overly large overrides from under-allocating hash slots and starving cache fill.
+const MAX_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE: usize = 64 * 1024;
+
+/// Minimum `block_cache_size` for which `FixedHyperClockTable` is enabled.
+///
+/// Smaller positive caches fall back to `0` (`AutoHyperClockTable`) so tiny test/custom caches
+/// never degenerate to 1–2 slots per shard or risk `CalcHashBits` zero-slot underflow.
+const MIN_FIXED_HYPER_CLOCK_CACHE_SIZE: usize = 1024 * 1024;
+
+/// Upper bound on `block_cache_size` passed to RocksDB FFI (512 GiB on 64-bit).
+///
+/// Prevents overflow in RocksDB's `(capacity + num_shards - 1)` shard sizing, prevents fatal
+/// multi-tens-of-GiB eager metadata allocations or failed `mmap` reservations on misconfigured
+/// inputs, and keeps `FixedHyperClockTable::CalcHashBits` well below RocksDB's 31-bit shift
+/// ceiling (at 512 GiB and 4 KiB minimum entry charge, `hash_bits` is at most 22).
+#[cfg(target_pointer_width = "64")]
+const MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE: usize = 512 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE: usize = (isize::MAX as usize) / 2;
+
+/// Minimum number of estimated entries required per HyperClockCache shard before selecting
+/// `FixedHyperClockTable`.
+const MIN_HYPER_CLOCK_ENTRIES_PER_SHARD: usize = 64;
+
+/// RocksDB's `HyperClockCacheOptions::MakeSharedCache` minimum shard size (32 MiB) and
+/// maximum default shard bits (6 -> 64 shards).
+const HYPER_CLOCK_MIN_SHARD_SIZE: usize = 32 * 1024 * 1024;
+const HYPER_CLOCK_MAX_DEFAULT_SHARD_BITS: u32 = 6;
+
+/// Parses `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` (default 10 KiB; `0` selects
+/// `AutoHyperClockTable`; non-zero overrides must be within `4 KiB..=64 KiB`) and enforces
+/// per-shard safety bounds for `block_cache_size`.
+fn parse_hyper_clock_entry_charge(raw: Option<&str>, block_cache_size: usize) -> usize {
+    let requested = match raw {
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(0) => return 0,
+            Ok(v)
+                if (MIN_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE
+                    ..=MAX_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE)
+                    .contains(&v) =>
+            {
+                v
+            }
+            Ok(v) => {
+                warn!(
+                    value = v,
+                    min = MIN_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
+                    max = MAX_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
+                    default = DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
+                    "Ignoring out-of-range ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE; expected 0 or 4096..=65536"
+                );
+                DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE
+            }
+            Err(_) => {
+                warn!(
+                    value = raw,
+                    default = DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
+                    "Ignoring unparseable ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE; expected non-negative integer bytes (0 for auto)"
+                );
+                DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE
+            }
+        },
+        None => DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
+    };
+
+    if block_cache_size < MIN_FIXED_HYPER_CLOCK_CACHE_SIZE {
+        return 0;
+    }
+
+    // Mirror RocksDB's `GetDefaultCacheShardBits(capacity, 32 MiB)` and
+    // `ShardedCacheBase::ComputePerShardCapacity` (ceiling division) so we verify per-shard
+    // headroom before selecting `FixedHyperClockTable`.
+    let mut shard_bits = 0u32;
+    let mut q = block_cache_size / HYPER_CLOCK_MIN_SHARD_SIZE;
+    while q > 1 && shard_bits < HYPER_CLOCK_MAX_DEFAULT_SHARD_BITS {
+        q >>= 1;
+        shard_bits += 1;
+    }
+    let per_shard_capacity = block_cache_size.div_ceil(1usize << shard_bits);
+
+    if per_shard_capacity < requested.saturating_mul(MIN_HYPER_CLOCK_ENTRIES_PER_SHARD) {
+        if raw.is_some() {
+            warn!(
+                requested,
+                block_cache_size,
+                per_shard_capacity,
+                "ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE too large for per-shard cache capacity; falling back to AutoHyperClockTable (0)"
+            );
+        }
+        return 0;
+    }
+
+    requested
+}
+
 impl RocksDBBackend {
     pub fn open(path: impl AsRef<Path>, block_cache_size: usize) -> Result<Self, StoreError> {
         Self::open_inner(path, block_cache_size, false)
@@ -2672,6 +2788,16 @@ impl RocksDBBackend {
         block_cache_size: usize,
         force_statistics: bool,
     ) -> Result<Self, StoreError> {
+        if block_cache_size == 0 {
+            return Err(StoreError::Custom(
+                "RocksDB block_cache_size must be greater than 0".to_string(),
+            ));
+        }
+        if block_cache_size > MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE {
+            return Err(StoreError::Custom(format!(
+                "RocksDB block_cache_size ({block_cache_size}) exceeds maximum supported size ({MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE})"
+            )));
+        }
         // Rocksdb optimizations options
         let mut opts = Options::default();
         opts.create_if_missing(true);
@@ -2818,17 +2944,29 @@ impl RocksDBBackend {
 
         // Shared block cache for all column families. With
         // `cache_index_and_filter_blocks(true)` below, this cache holds both data blocks
-        // and the index/bloom-filter blocks needed to look them up, so its size is the
-        // effective ceiling on RocksDB's resident memory footprint. The caller chooses
-        // the size (see the `--rocksdb.block-cache-size` CLI flag); a value that is too
-        // small relative to the filter + working-set size will degrade block-import
-        // throughput (filter blocks displace data blocks, EVM reads spill to disk).
+        // and the index/filter blocks needed to look them up, bounding RocksDB's cached
+        // table memory (non-strict capacity: table metadata is charged to the cache, while
+        // pinned blocks, memtables, and other process memory can sit outside the limit).
+        // The caller chooses the size (see the `--rocksdb.block-cache-size` CLI flag); a
+        // value that is too small relative to the filter + working-set size will degrade
+        // block-import throughput (filter blocks displace data blocks, EVM reads spill to
+        // disk).
         //
         // A HyperClockCache rather than an LRU cache: a hit takes no shard mutex, so block
         // execution and the threads warming its reads ahead of it, which look up the same
-        // hot blocks at the same time, do not queue behind each other on a shard lock. An
-        // estimated entry charge of 0 lets RocksDB size its table as the cache fills.
-        let block_cache = Cache::new_hyper_clock_cache(block_cache_size, 0);
+        // hot blocks at the same time, do not queue behind each other on a shard lock.
+        // Passing a non-zero `estimated_entry_charge` (default 10 KiB for caches >= 1 MiB)
+        // selects RocksDB's `FixedHyperClockTable` (flat open-addressed probing without
+        // `AutoHyperClockTable`'s chained buckets, `SplitForGrow` resize locks, or ~1.92 GiB
+        // virtual mmap reservation). Opt out back to `AutoHyperClockTable` via
+        // `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE=0`.
+        let block_cache_entry_charge = parse_hyper_clock_entry_charge(
+            std::env::var("ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE")
+                .ok()
+                .as_deref(),
+            block_cache_size,
+        );
+        let block_cache = Cache::new_hyper_clock_cache(block_cache_size, block_cache_entry_charge);
 
         // Configures a CF's block-based table to keep its index and bloom-filter blocks
         // inside the shared (bounded) block cache rather than pinning them per open file.
@@ -4398,6 +4536,10 @@ pub(crate) mod tests {
     use ethrex_common::types::{BlockHash, BlockNumber, Index};
     use ethrex_rlp::decode::RLPDecode;
 
+    /// Modest block-cache size for unit tests where production 12 GiB sizing is incidental,
+    /// avoiding 128 MiB of eager `FixedHyperClockTable` metadata per parallel test DB.
+    const TEST_ROCKSDB_BLOCK_CACHE_SIZE: usize = 8 * 1024 * 1024;
+
     /// A column family that receives only range deletes SHALL be flushed once its
     /// memtable holds `MAX_RANGE_DELETES_BEFORE_FLUSH` of them. Without the limit
     /// nothing else would flush it: the deletes are far too small to fill the
@@ -4407,9 +4549,7 @@ pub(crate) mod tests {
         use crate::api::tables::STATE_HISTORY;
 
         let dir = tempfile::tempdir().unwrap();
-        let backend =
-            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap();
+        let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
         let cf = backend.db.raw_db().cf_handle(STATE_HISTORY).unwrap();
         let sst_bytes = || {
             backend
@@ -4444,9 +4584,7 @@ pub(crate) mod tests {
     #[test]
     fn headers_sst_files_carry_a_bloom_filter() {
         let dir = tempfile::tempdir().unwrap();
-        let backend =
-            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap();
+        let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
         let filtered_keys = |table: &'static str| {
             let cf = backend.db.raw_db().cf_handle(table).unwrap();
             let mut tx = backend.begin_write().unwrap();
@@ -4540,9 +4678,7 @@ pub(crate) mod tests {
             assert_eq!(filtered_keys(&db), 0);
         }
         {
-            let backend =
-                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                    .unwrap();
+            let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
             let read_all = |count: u64| {
                 let read = backend.begin_read().unwrap();
                 for n in 0..count {
@@ -4591,9 +4727,7 @@ pub(crate) mod tests {
     #[test]
     fn merge_operator_survives_flush_and_compaction() {
         let dir = tempfile::tempdir().unwrap();
-        let backend =
-            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap();
+        let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
         let cf = backend
             .db
             .raw_db()
@@ -4641,9 +4775,7 @@ pub(crate) mod tests {
     #[test]
     fn merge_operator_dedupes_across_compaction() {
         let dir = tempfile::tempdir().unwrap();
-        let backend =
-            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap();
+        let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
         let cf = backend
             .db
             .raw_db()
@@ -4686,10 +4818,7 @@ pub(crate) mod tests {
     #[test]
     fn sst_files_are_opened_for_random_reads() {
         let dir = tempfile::tempdir().unwrap();
-        drop(
-            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap(),
-        );
+        drop(RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap());
         // RocksDB writes an OPTIONS file on every open from the options it applied.
         let options_file = std::fs::read_dir(dir.path())
             .unwrap()
@@ -4741,8 +4870,7 @@ pub(crate) mod tests {
         readers: usize,
         keys_per_reader: usize,
     ) -> RocksDBBackend {
-        let backend =
-            RocksDBBackend::open(dir, crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES).unwrap();
+        let backend = RocksDBBackend::open(dir, TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
         let mut tx = backend.begin_write().unwrap();
         for reader in 0..readers {
             for index in 0..keys_per_reader {
@@ -5560,9 +5688,7 @@ pub(crate) mod tests {
         assert_eq!(cached_table_index("nonexistent_cf"), None);
 
         let dir = tempfile::tempdir().unwrap();
-        let backend =
-            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap();
+        let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
         for &table in &TABLES {
             assert!(
                 matches!(backend.db.cf_handle_fast(table), Some(CfHandle::Cached(_))),
@@ -5608,11 +5734,8 @@ pub(crate) mod tests {
             raw_db.put_cf(&cf_headers, b"hdr-key", b"hdr-val").unwrap();
         }
         {
-            let legacy_backend = RocksDBBackend::open(
-                legacy_dir.path(),
-                crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
-            )
-            .unwrap();
+            let legacy_backend =
+                RocksDBBackend::open(legacy_dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
             assert!(matches!(
                 legacy_backend.db.cf_handle_fast("receipts"),
                 Some(CfHandle::Dynamic(_))
@@ -5664,9 +5787,7 @@ pub(crate) mod tests {
         let v1_updated = b"updated-v1".to_vec();
 
         let (live, snapshot, locked) = {
-            let backend =
-                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                    .unwrap();
+            let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
             let mut tx = backend.begin_write().unwrap();
             tx.put(STORAGE_FLATKEYVALUE, &k1, &v1_orig).unwrap();
             tx.put(STORAGE_FLATKEYVALUE, &k2, &v2_orig).unwrap();
@@ -5720,9 +5841,7 @@ pub(crate) mod tests {
         // 2. Snapshot view as the sole final DB owner: drop backend while only `snapshot` lives,
         // read from it off-thread, drop it as the last DB owner, and confirm reopen succeeds.
         {
-            let backend =
-                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                    .unwrap();
+            let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
             let snapshot = backend.begin_snapshot_read().unwrap();
             drop(backend);
             let expected_k1 = v1_updated.clone();
@@ -5749,9 +5868,7 @@ pub(crate) mod tests {
         // 3. Locked view as the sole final DB owner: drop backend while only `locked` lives,
         // read from it off-thread, drop it as the last DB owner, and confirm reopen succeeds.
         {
-            let backend =
-                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                    .unwrap();
+            let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
             let locked = backend.begin_locked(STORAGE_FLATKEYVALUE).unwrap();
             drop(backend);
             let expected_k1 = v1_updated.clone();
@@ -5767,9 +5884,7 @@ pub(crate) mod tests {
 
         // DB lock and background threads were cleanly released after every final-owner drop;
         // reopen must succeed and see k1/k2.
-        let reopened =
-            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap();
+        let reopened = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
         let view = reopened.begin_read().unwrap();
         assert_eq!(
             view.get(STORAGE_FLATKEYVALUE, &k1).unwrap(),
@@ -6800,9 +6915,7 @@ pub(crate) mod tests {
         //    merge (`TRANSACTION_LOCATIONS`), then write a cross-CF StorageWriteBatch where
         //    only one CF is flushed before close.
         {
-            let backend =
-                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                    .unwrap();
+            let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
             let view = backend.begin_read().unwrap();
             assert_eq!(
                 view.get(ACCOUNT_FLATKEYVALUE, &key_acc_sst).unwrap(),
@@ -7538,9 +7651,7 @@ pub(crate) mod tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let backend =
-            RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap();
+        let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
 
         let key = [0x5au8; 64];
         let val = b"compaction-priority-check".to_vec();
@@ -7803,9 +7914,7 @@ pub(crate) mod tests {
         //    side-by-side.
         let new_compacted_sst: std::path::PathBuf;
         {
-            let backend =
-                RocksDBBackend::open(dir.path(), crate::store::MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                    .unwrap();
+            let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE).unwrap();
 
             // Mixed-mode read of untouched legacy Bloom SST.
             let view = backend.begin_read().unwrap();
@@ -8146,5 +8255,301 @@ pub(crate) mod tests {
                 "db_stats().num_files for {table} must match per-level string property sum"
             );
         }
+    }
+
+    #[test]
+    fn parse_hyper_clock_entry_charge_defaults_and_bounds() {
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * KIB;
+        const GIB: usize = 1024 * MIB;
+
+        // Default 10 KiB across test (8/16 MiB) and production (512 MiB, 10 GiB, 12 GiB) caches.
+        for cap in [8 * MIB, 16 * MIB, 512 * MIB, 10 * GIB, 12 * GIB] {
+            assert_eq!(
+                parse_hyper_clock_entry_charge(None, cap),
+                DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
+                "expected 10 KiB fixed table for capacity {cap}"
+            );
+            assert_eq!(
+                parse_hyper_clock_entry_charge(Some("0"), cap),
+                0,
+                "expected 0 opt-out to select AutoHyperClockTable for capacity {cap}"
+            );
+            assert_eq!(parse_hyper_clock_entry_charge(Some(" 0 "), cap), 0);
+        }
+
+        // Tiny positive caches fall back to AutoHyperClockTable (0).
+        for cap in [1, 64, 16 * KIB - 1, 16 * KIB, MIB - 1] {
+            assert_eq!(
+                parse_hyper_clock_entry_charge(None, cap),
+                0,
+                "tiny capacity {cap} must fall back to AutoHyperClockTable"
+            );
+            assert_eq!(
+                parse_hyper_clock_entry_charge(Some("8192"), cap),
+                0,
+                "tiny capacity {cap} must fall back to AutoHyperClockTable even with override"
+            );
+        }
+        assert_eq!(
+            parse_hyper_clock_entry_charge(None, MIB),
+            DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE
+        );
+
+        // Exact inclusive override bounds: 4 KiB..=64 KiB.
+        assert_eq!(
+            parse_hyper_clock_entry_charge(Some("4096"), 10 * GIB),
+            4 * KIB
+        );
+        assert_eq!(
+            parse_hyper_clock_entry_charge(Some("16384"), 10 * GIB),
+            16 * KIB
+        );
+        assert_eq!(
+            parse_hyper_clock_entry_charge(Some(" 8192 "), 512 * MIB),
+            8 * KIB
+        );
+        assert_eq!(
+            parse_hyper_clock_entry_charge(Some("65536"), 12 * GIB),
+            64 * KIB
+        );
+
+        // Unparseable or out-of-range (< 4 KiB or > 64 KiB) overrides fall back to default (10 KiB).
+        for bad in [
+            "abc",
+            "-1",
+            "",
+            "1",
+            "1024",
+            "4095",
+            "65537",
+            "1048576",
+            &usize::MAX.to_string(),
+        ] {
+            assert_eq!(
+                parse_hyper_clock_entry_charge(Some(bad), 10 * GIB),
+                DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
+                "invalid/out-of-range override {bad:?} should fall back to default"
+            );
+        }
+
+        // Exact per-shard 64-entry guard boundary: at 4 MiB - 1 (1 shard), 64 KiB * 64 = 4 MiB
+        // exceeds per_shard_capacity -> falls back to Auto (0); at 4 MiB exact -> accepted.
+        assert_eq!(
+            parse_hyper_clock_entry_charge(Some("65536"), 4 * MIB - 1),
+            0
+        );
+        assert_eq!(
+            parse_hyper_clock_entry_charge(Some("65536"), 4 * MIB),
+            64 * KIB
+        );
+
+        // Odd-capacity shard transitions: 64 MiB - 1 has 1 shard (64 MiB - 1/shard),
+        // 64 MiB has 2 shards (32 MiB/shard), 512 MiB + 1009 has 16 shards (ceil division).
+        for cap in [64 * MIB - 1, 64 * MIB, 512 * MIB + 1009] {
+            assert_eq!(
+                parse_hyper_clock_entry_charge(Some("65536"), cap),
+                64 * KIB,
+                "expected 64 KiB override accepted at shard transition capacity {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_rejects_zero_and_overflowing_block_cache_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err_zero = RocksDBBackend::open(dir.path(), 0)
+            .expect_err("block_cache_size == 0 must return Err instead of crashing C++");
+        assert!(
+            err_zero.to_string().contains("must be greater than 0"),
+            "unexpected error for zero block_cache_size: {err_zero}"
+        );
+
+        for invalid in [MAX_VALID_ROCKSDB_BLOCK_CACHE_SIZE + 1, usize::MAX] {
+            let err_huge = RocksDBBackend::open(dir.path(), invalid)
+                .expect_err("oversized block_cache_size must be rejected before FFI");
+            assert!(
+                err_huge
+                    .to_string()
+                    .contains("exceeds maximum supported size"),
+                "unexpected error for block_cache_size={invalid}: {err_huge}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_handles_tiny_test_and_production_block_cache_sizes() {
+        // Exercise tiny positive capacities (Auto fallback), test sizes (8/16 MiB Fixed),
+        // and the 512 MiB production floor (Fixed with 8 MiB upfront metadata across 16 shards).
+        for cap in [
+            1,
+            16 * 1024 - 1,
+            16 * 1024,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+            crate::store::MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let backend = RocksDBBackend::open(dir.path(), cap)
+                .unwrap_or_else(|e| panic!("open with block_cache_size={cap} failed: {e}"));
+
+            let initial_stats = backend.db_stats().expect("initial db_stats");
+            if cap == crate::store::MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES {
+                // 512 MiB = 16 shards × 8,192 slots × 64 B = exactly 8 MiB upfront Fixed metadata.
+                assert_eq!(
+                    initial_stats.block_cache_usage_bytes,
+                    8 * 1024 * 1024,
+                    "expected 8 MiB FixedHyperClockTable upfront metadata at 512 MiB"
+                );
+            }
+
+            // Write and flush across both 4 KiB (`ACCOUNT_CODES`) and 16 KiB (`ACCOUNT_TRIE_NODES`)
+            // CFs, then read back twice to exercise block cache admission and lookup.
+            let mut wb = backend.begin_write().expect("begin_write");
+            wb.put_batch(ACCOUNT_CODES, vec![(vec![0x11; 32], vec![0xaa; 512])])
+                .expect("put code");
+            wb.put_batch(ACCOUNT_TRIE_NODES, vec![(vec![0x22; 16], vec![0xbb; 1024])])
+                .expect("put trie");
+            wb.commit().expect("commit");
+
+            for table in [ACCOUNT_CODES, ACCOUNT_TRIE_NODES] {
+                let cf = backend.db.cf_handle_fast(table).expect("cf");
+                backend.db.flush_cf(cf.as_cf()).expect("flush_cf");
+            }
+
+            let view = backend.begin_read().expect("begin_read");
+            for _ in 0..2 {
+                assert_eq!(
+                    view.get(ACCOUNT_CODES, &[0x11; 32]).expect("get code"),
+                    Some(vec![0xaa; 512])
+                );
+                assert_eq!(
+                    view.get(ACCOUNT_TRIE_NODES, &[0x22; 16]).expect("get trie"),
+                    Some(vec![0xbb; 1024])
+                );
+            }
+
+            let stats = backend.db_stats().expect("db_stats");
+            if cap >= MIN_FIXED_HYPER_CLOCK_CACHE_SIZE {
+                assert!(
+                    stats.block_cache_usage_bytes > initial_stats.block_cache_usage_bytes
+                        && stats.block_cache_usage_bytes <= cap as u64,
+                    "expected cached block admission to grow usage above initial {} for cap={cap}, got {}",
+                    initial_stats.block_cache_usage_bytes,
+                    stats.block_cache_usage_bytes
+                );
+            }
+
+            // Reopen read-only and verify both CFs remain readable.
+            drop(view);
+            drop(backend);
+            let ro = RocksDBBackend::open_read_only(dir.path()).expect("open_read_only");
+            let ro_view = ro.begin_read().expect("ro begin_read");
+            assert_eq!(
+                ro_view
+                    .get(ACCOUNT_CODES, &[0x11; 32])
+                    .expect("ro get code"),
+                Some(vec![0xaa; 512])
+            );
+            assert_eq!(
+                ro_view
+                    .get(ACCOUNT_TRIE_NODES, &[0x22; 16])
+                    .expect("ro get trie"),
+                Some(vec![0xbb; 1024])
+            );
+        }
+    }
+
+    #[test]
+    fn hyper_clock_cache_fixed_default_and_auto_opt_out() {
+        const CHILD_MODE_ENV: &str = "ETHREX_TEST_ROCKSDB_HCC_CHILD";
+        const TEST_CACHE_SIZE: usize = 16 * 1024 * 1024;
+
+        let Some(mode) = std::env::var(CHILD_MODE_ENV).ok() else {
+            let exe = std::env::current_exe().unwrap();
+            for (mode, env_val) in [("fixed", None), ("auto", Some("0"))] {
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args([
+                    "--exact",
+                    "backend::rocksdb::tests::hyper_clock_cache_fixed_default_and_auto_opt_out",
+                    "--nocapture",
+                ])
+                .env(CHILD_MODE_ENV, mode)
+                .env("ETHREX_ROCKSDB_STATISTICS", "1");
+                match env_val {
+                    Some(v) => {
+                        cmd.env("ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE", v);
+                    }
+                    None => {
+                        cmd.env_remove("ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE");
+                    }
+                }
+                let output = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success(),
+                    "child process ({mode}) failed:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+                let marker = format!("ROCKSDB_HCC_CHILD_OK:{mode}");
+                assert!(
+                    stdout.contains(&marker),
+                    "child process ({mode}) missing {marker}:\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                );
+            }
+            return;
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = RocksDBBackend::open(dir.path(), TEST_CACHE_SIZE).expect("open rocksdb");
+        let stats = backend.db_stats().expect("db_stats");
+
+        match mode.as_str() {
+            "fixed" => {
+                // At 16 MiB (1 shard) and 10 KiB estimated entry charge, FixedHyperClockTable
+                // allocates 4,096 slots * 64 B = 256 KiB upfront metadata on an empty DB.
+                assert_eq!(
+                    stats.block_cache_usage_bytes,
+                    256 * 1024,
+                    "expected FixedHyperClockTable 256 KiB upfront metadata at 16 MiB, got {}",
+                    stats.block_cache_usage_bytes
+                );
+            }
+            "auto" => {
+                // AutoHyperClockTable starts with a single memory page (4 KiB on x86_64, up to
+                // 64 KiB on 64 KiB page systems), well below FixedHyperClockTable's 256 KiB.
+                assert!(
+                    stats.block_cache_usage_bytes > 0 && stats.block_cache_usage_bytes <= 64 * 1024,
+                    "expected AutoHyperClockTable single-page initial metadata (<= 64 KiB), got {}",
+                    stats.block_cache_usage_bytes
+                );
+            }
+            other => panic!("unexpected {CHILD_MODE_ENV}={other}"),
+        }
+
+        // Flush SST data and read twice to prove real block-cache hits under both modes.
+        let mut wb = backend.begin_write().expect("begin_write");
+        wb.put_batch(ACCOUNT_TRIE_NODES, vec![(vec![0x33; 16], vec![0xcc; 1024])])
+            .expect("put trie");
+        wb.commit().expect("commit");
+        let cf = backend.db.cf_handle_fast(ACCOUNT_TRIE_NODES).expect("cf");
+        backend.db.flush_cf(cf.as_cf()).expect("flush_cf");
+
+        let view = backend.begin_read().expect("begin_read");
+        for _ in 0..2 {
+            assert_eq!(
+                view.get(ACCOUNT_TRIE_NODES, &[0x33; 16]).expect("get trie"),
+                Some(vec![0xcc; 1024])
+            );
+        }
+        let after = backend.db_stats().expect("db_stats after reads");
+        assert!(
+            after.block_cache_hits > 0,
+            "expected block-cache hits > 0 in {mode} mode, got hits={} misses={}",
+            after.block_cache_hits,
+            after.block_cache_misses
+        );
+
+        println!("ROCKSDB_HCC_CHILD_OK:{mode}");
     }
 }
