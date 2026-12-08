@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-f1d369fa.js";
+            window.path_to_searchindex_js = "searchindex-ed641d7b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -11050,6 +11050,23 @@ See <a href="https://specs.ethereum.foundation/docs/execution-specs/running_test
 <p>then run the tests:</p>
 <pre><code class="language-sh">make test-levm
 </code></pre>
+<h4 id="flat-state-cache"><a class="header" href="#flat-state-cache">Flat state cache</a></h4>
+<p>A node keeps a flat state cache of accounts and storage slots across blocks (<code>FlatStateCache</code> in <code>crates/blockchain/flat_state_cache.rs</code>), sized to the host’s memory. The tests run on an in-memory store, whose default budget is zero, so <code>make test-levm</code> runs every block without it. <code>EF_TESTS_FLAT_STATE_CACHE</code> gives each fixture’s blockchain a cache:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Value</th><th>Cache</th></tr>
+</thead>
+<tbody>
+<tr><td>unset or empty</td><td>none (default)</td></tr>
+<tr><td><code>tiny</code></td><td>one storage slot and one account in each of the cache’s 256 shards, so a second key landing in a shard evicts the first and nearly every block evicts</td></tr>
+<tr><td><code>SLOT_BYTES,ACCOUNT_BYTES</code></td><td>that byte budget for each kind</td></tr>
+</tbody>
+</table>
+</div>
+<pre><code class="language-sh">make test-flat-state-cache   # EF_TESTS_FLAT_STATE_CACHE=tiny, after test-levm
+</code></pre>
+<p>With a cache, the runner also checks after each fixture’s blocks that the cache followed them (it is at a block the store has) and that every account and slot it holds equals the store’s at that block. A value the runner cannot parse, or one too small to hold an entry, panics rather than running without the cache. <code>blocktest</code> reads the variable too.</p>
 <h3 id="standalone-runners"><a class="header" href="#standalone-runners">Standalone runners</a></h3>
 <p><code>blocktest</code> and <code>enginetest</code> run fixtures from any directory and print one result per fixture, which is how EELS <code>consume direct</code> calls them. From <code>tooling/</code>:</p>
 <pre><code class="language-sh">cargo run --profile release-fast -p ef_tests-runners --bin blocktest -- &lt;path&gt;... [--workers N] [--run REGEX] [--json] [--bal-sequential] [--bal-withhold] [--no-precompile-cache] [--bal-report]
