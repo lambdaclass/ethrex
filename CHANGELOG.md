@@ -12,7 +12,13 @@
 
 ## Perf
 
+### 2026-12-07
+
+- Keep `STORAGE_FLATKEYVALUE` reads enabled on upgraded legacy unversioned databases (`last_written == [0xff]` without `fkv_wipe_clean_version` and with no active deep-reorg marker) instead of falling back permanently to storage trie walks, while preserving `storage_flat_reads_wipe_safe()` accuracy, deep-reorg invalidation/clean rebuilds, unrecognized-version guards, and opt-in strict mode via `ETHREX_STRICT_FKV_WIPE_CLEAN=1`.
+
 ### 2026-12-06
+
+- Allow the publishing first transaction of a split heavy-sender group and prelaunched heavy tail transactions to trigger Wave-1 Tier-3 read-ahead, and raise same-sender chain lookahead from 3 to 5 follow-up transactions.
 
 - Read ahead past guards and along a sender's chain of heavy transactions: a read-ahead now continues after its first round unless zero new keys were found or budgets fell short (partial grant), and after up to three low-yield rounds in which every rerun failed, as up-front discovery does, so a transaction that checks one or two owner or configuration slots against values a rerun cannot make up no longer ends its read-ahead at those slots. A warming run of a sender's whole group now posts each of its heavy transactions for a Wave-1 read-ahead, not only lone ones, and Wave 1's direct read-ahead posts get one block's gas and 16 permits per block (was half a block and 8). Each serviced post that finds a transaction cold then discovers, two rounds each and on the same lane's budgets (refunding unattempted batches on preemption and releasing claims if discovery cannot start), up to three of the same sender's next heavy transactions within 64 positions that are not yet warmed, executed, or claimed by another read-ahead, yielding at once when execution—or Wave 1 on its own lane—posts a transaction.
 

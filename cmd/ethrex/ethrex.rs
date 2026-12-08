@@ -296,6 +296,12 @@ fn main() -> eyre::Result<()> {
     // threads of process-wide inline batched-read slots.
     const MAX_REGISTERED_RAYON_WORKERS: usize = 16;
 
+    // Register LEVM's process-lifetime warming workers (`read-ahead` and `warm-rewarm`) for
+    // inline RocksDB batched reads (`io_uring`) before any pool can be lazily initialized.
+    ethrex_vm::set_persistent_worker_start_hook(|| {
+        ethrex_storage::read_batches_on_this_thread();
+    });
+
     rayon::ThreadPoolBuilder::new()
         .num_threads(rayon_threads)
         .thread_name(|i| format!("rayon-worker-{i}"))

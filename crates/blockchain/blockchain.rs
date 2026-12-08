@@ -402,6 +402,7 @@ struct DropQueueState {
     heavy_cap: usize,
     estimators_in_flight: usize,
     estimator_cap: usize,
+    reserved_bytes: usize,
     bytes_in_flight: usize,
     bytes_cap: usize,
 }
@@ -431,6 +432,7 @@ impl Drop for DropQueue {
 struct EstimatorReservationGuard<'a> {
     inner: &'a DropQueueInner,
     is_heavy: bool,
+    reserved_bytes: usize,
     armed: bool,
 }
 
@@ -445,6 +447,7 @@ impl Drop for EstimatorReservationGuard<'_> {
         if self.armed {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.estimators_in_flight = state.estimators_in_flight.saturating_sub(1);
+            state.reserved_bytes = state.reserved_bytes.saturating_sub(self.reserved_bytes);
             if self.is_heavy {
                 state.heavy_in_flight = state.heavy_in_flight.saturating_sub(1);
             }
@@ -574,6 +577,7 @@ impl DropQueue {
                 heavy_cap,
                 estimators_in_flight: 0,
                 estimator_cap: heavy_cap.max(1),
+                reserved_bytes: 0,
                 bytes_in_flight: 0,
                 bytes_cap,
             }),
@@ -642,6 +646,7 @@ impl DropQueue {
             bytes: charge,
             is_heavy: false,
         });
+        drop(state);
         self.inner.condvar.notify_one();
     }
 
@@ -694,6 +699,7 @@ impl DropQueue {
                 EstimatorReservationGuard {
                     inner: &self.inner,
                     is_heavy,
+                    reserved_bytes: 0,
                     armed: true,
                 },
             )
@@ -730,6 +736,7 @@ impl DropQueue {
                 bytes: charge,
                 is_heavy,
             });
+            drop(state);
             self.inner.condvar.notify_one();
         }
     }
@@ -824,35 +831,214 @@ impl DropQueue {
         );
     }
 
+    /// Offloads dropping an owned [`NodeRef`] whose exact in-memory heap byte size has already
+    /// been computed off-lock (for example, summed in parallel across committed shard subtrees).
+    /// Acquires `DROP_QUEUE` once in O(1) without re-walking the tree, falling back to inline
+    /// drop if the queue is closed, full, or out of byte budget.
     #[inline]
-    fn try_defer_merkle_garbage(&self, item: PendingWorkerDrop) -> Result<(), PendingWorkerDrop> {
+    fn defer_root_with_bytes(&self, root: NodeRef, charge: usize) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
         {
-            return Err(item);
+            drop(state);
+            drop(root);
+            return;
         }
-        let remaining = state.bytes_cap.saturating_sub(state.bytes_in_flight);
-        let box_overhead =
-            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<PendingWorkerDrop>());
-        if box_overhead > remaining {
-            return Err(item);
-        }
-        let Some(heap_bytes) = item.estimated_bytes_bounded(remaining - box_overhead) else {
-            return Err(item);
-        };
-        let charge = box_overhead.saturating_add(heap_bytes);
         let Some(next_bytes) = state.bytes_in_flight.checked_add(charge) else {
-            return Err(item);
+            drop(state);
+            drop(root);
+            return;
         };
         if next_bytes > state.bytes_cap {
-            return Err(item);
+            drop(state);
+            drop(root);
+            return;
         }
         state.bytes_in_flight = next_bytes;
+        state.queue.push_back(DropItem {
+            payload: DeferredDropPayload::TrieRoot(root),
+            bytes: charge,
+            is_heavy: false,
+        });
+        drop(state);
+        self.inner.condvar.notify_one();
+    }
+
+    /// Offloads dropping an owned [`NodeRef`] whose `Branch` children already have partial
+    /// precomputed byte sizes (`child_bytes[i] = Some(bytes)`), walking only the missing children
+    /// off-lock so completed shard work is never redone.
+    #[inline]
+    fn defer_root_with_partial_child_bytes(&self, root: NodeRef, child_bytes: [Option<usize>; 16]) {
+        self.defer_estimated_payload(
+            root,
+            0,
+            false,
+            move |root, budget| {
+                let NodeRef::Node(node, _) = root else {
+                    return Some(0);
+                };
+                let Node::Branch(branch) = node.as_ref() else {
+                    return root.estimated_in_memory_bytes_bounded(budget);
+                };
+                let mut total = root.root_self_in_memory_bytes()?;
+                if total > budget {
+                    return None;
+                }
+                for b in child_bytes.into_iter().flatten() {
+                    total = total.checked_add(b)?;
+                    if total > budget {
+                        return None;
+                    }
+                }
+                for (choice, known) in branch.choices.iter().zip(child_bytes) {
+                    if known.is_none() {
+                        let b = choice.estimated_in_memory_bytes_bounded(budget - total)?;
+                        total = total.checked_add(b)?;
+                    }
+                }
+                (total <= budget).then_some(total)
+            },
+            DeferredDropPayload::TrieRoot,
+        );
+    }
+
+    /// O(1) snapshot of the currently available byte budget if `DROP_QUEUE` is open and has a
+    /// free queue slot; returns `None` when closed or count-full so bounded-quantum workers can
+    /// skip pre-sizing when the queue cannot admit the item anyway.
+    #[inline]
+    fn available_budget_for_light(&self) -> Option<usize> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
+        {
+            return None;
+        }
+        Some(state.bytes_cap.saturating_sub(state.bytes_in_flight))
+    }
+
+    #[inline]
+    fn try_defer_merkle_garbage(
+        &self,
+        mut item: PendingWorkerDrop,
+    ) -> Result<(), (PendingWorkerDrop, DropRejectReason)> {
+        let box_overhead =
+            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<PendingWorkerDrop>());
+        // Fast O(1) path: `Buffer`, `PrefixSet`, single-leaf/hashed `TrieNodes`, and any item
+        // whose bounded size was already cached on a prior attempt never walk a trie or hold an
+        // estimator slot — compute `charge` before locking and acquire `DROP_QUEUE` once.
+        match item.fast_estimated_bytes() {
+            PendingDropFastBytes::Exact(heap_bytes) => {
+                let Some(charge) = box_overhead.checked_add(heap_bytes) else {
+                    return Err((item, DropRejectReason::OverBudget));
+                };
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed
+                    || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
+                {
+                    drop(state);
+                    return Err((item, DropRejectReason::QueueFullOrClosed));
+                }
+                let Some(next_bytes) = state.bytes_in_flight.checked_add(charge) else {
+                    drop(state);
+                    return Err((item, DropRejectReason::OverBudget));
+                };
+                if next_bytes > state.bytes_cap {
+                    drop(state);
+                    return Err((item, DropRejectReason::OverBudget));
+                }
+                state.bytes_in_flight = next_bytes;
+                state.queue.push_back(DropItem {
+                    payload: DeferredDropPayload::MerkleWorkerGarbage(Box::new(item)),
+                    bytes: charge,
+                    is_heavy: false,
+                });
+                drop(state);
+                self.inner.condvar.notify_one();
+                return Ok(());
+            }
+            PendingDropFastBytes::Overflow => return Err((item, DropRejectReason::OverBudget)),
+            PendingDropFastBytes::NeedsWalk => {}
+        }
+
+        // Off-lock bounded estimation path for uncached multi-node trie drops: reserve a pending
+        // queue slot and an exclusive byte slice (`reserved <= bytes_cap - bytes_in_flight -
+        // reserved_bytes`) under the lock so concurrent workers never collectively oversubscribe
+        // the remaining byte budget with speculative walks, then drop the lock, walk once and
+        // cache the result on `item`, and re-acquire solely to admit.
+        let min_rejected_budget = item.rejected_over_budget();
+        let (reserved, walk_budget, guard) = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed
+                || state.queue.len().saturating_add(state.estimators_in_flight) >= state.cap
+            {
+                drop(state);
+                return Err((item, DropRejectReason::QueueFullOrClosed));
+            }
+            let total_remaining = state.bytes_cap.saturating_sub(state.bytes_in_flight);
+            if box_overhead > total_remaining
+                || min_rejected_budget.is_some_and(|prev| total_remaining - box_overhead <= prev)
+            {
+                drop(state);
+                return Err((item, DropRejectReason::OverBudget));
+            }
+            if state.estimators_in_flight >= state.estimator_cap {
+                drop(state);
+                return Err((item, DropRejectReason::EstimatorsBusy));
+            }
+            let unreserved = total_remaining.saturating_sub(state.reserved_bytes);
+            let remaining_slots = state.estimator_cap - state.estimators_in_flight;
+            let reserved = unreserved / remaining_slots;
+            if box_overhead > reserved
+                || min_rejected_budget.is_some_and(|prev| reserved - box_overhead <= prev)
+            {
+                let reason = if state.reserved_bytes > 0 {
+                    DropRejectReason::EstimatorsBusy
+                } else {
+                    DropRejectReason::OverBudget
+                };
+                drop(state);
+                return Err((item, reason));
+            }
+            state.estimators_in_flight += 1;
+            state.reserved_bytes = state.reserved_bytes.saturating_add(reserved);
+            (
+                reserved,
+                reserved - box_overhead,
+                EstimatorReservationGuard {
+                    inner: &self.inner,
+                    is_heavy: false,
+                    reserved_bytes: reserved,
+                    armed: true,
+                },
+            )
+        };
+        let Some(heap_bytes) = item.estimate_and_cache_bytes_bounded(walk_budget) else {
+            drop(guard);
+            return Err((item, DropRejectReason::OverBudget));
+        };
+        let Some(charge) = box_overhead.checked_add(heap_bytes) else {
+            drop(guard);
+            return Err((item, DropRejectReason::OverBudget));
+        };
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.disarm();
+        state.estimators_in_flight = state.estimators_in_flight.saturating_sub(1);
+        state.reserved_bytes = state.reserved_bytes.saturating_sub(reserved);
+        let next_bytes = state.bytes_in_flight.checked_add(charge);
+        if state.closed || state.queue.len() >= state.cap {
+            drop(state);
+            return Err((item, DropRejectReason::QueueFullOrClosed));
+        }
+        if next_bytes.is_none_or(|n| n > state.bytes_cap) {
+            drop(state);
+            return Err((item, DropRejectReason::OverBudget));
+        }
+        state.bytes_in_flight = next_bytes.unwrap_or(state.bytes_cap);
         state.queue.push_back(DropItem {
             payload: DeferredDropPayload::MerkleWorkerGarbage(Box::new(item)),
             bytes: charge,
             is_heavy: false,
         });
+        drop(state);
         self.inner.condvar.notify_one();
         Ok(())
     }
@@ -2646,6 +2832,10 @@ impl<T> SegmentedList<T> {
 struct CollectedStateMsg {
     index: u8,
     subroot: Box<BranchNode>,
+    /// Precomputed exact in-memory heap byte size of `subroot.choices[index]`, calculated in
+    /// parallel on the shard worker so the coordinator can enqueue the assembled state-trie root
+    /// onto `DROP_QUEUE` in O(1) without serially re-walking all 16 subtrees.
+    subroot_bytes: Option<usize>,
     state_node_chunks: std::collections::LinkedList<Vec<TrieNode>>,
     storage_nodes: SegmentedList<(H256, StorageNodeChunks)>,
     /// `(hashed address, storage root)` of every account whose storage this worker resolved,
@@ -2789,7 +2979,14 @@ impl Blockchain {
         self.merkle_pool.get().is_some()
     }
 
+    fn ensure_vm_persistent_worker_hook() {
+        ethrex_vm::set_persistent_worker_start_hook(|| {
+            ethrex_storage::read_batches_on_this_thread();
+        });
+    }
+
     pub fn new(store: Store, blockchain_opts: BlockchainOptions) -> Self {
+        Self::ensure_vm_persistent_worker_hook();
         let mempool = if blockchain_opts.blob_eager_provider {
             Mempool::new_with_eager_provider(blockchain_opts.max_mempool_size)
         } else if blockchain_opts.blob_sampling_enabled {
@@ -2826,6 +3023,7 @@ impl Blockchain {
     /// Use [`Self::for_test_harness_with_pool`] instead in a harness where every
     /// instance *does* merkleize, so laziness saves nothing.
     pub fn for_test_harness(store: Store) -> Self {
+        Self::ensure_vm_persistent_worker_hook();
         let flat_state_budget = store.flat_state_cache_budget();
         let options = BlockchainOptions {
             // No test exercises prewarming, and its threads would outlive the
@@ -2881,6 +3079,7 @@ impl Blockchain {
     /// startup builds its `BlockchainOptions` from the CLI instead (see
     /// `cmd/ethrex/initializers.rs`). Every current caller is a test harness.
     pub fn default_with_store(store: Store) -> Self {
+        Self::ensure_vm_persistent_worker_hook();
         let options = BlockchainOptions {
             min_tip_wei: 0,
             // Every caller is a test harness, so match `for_test_harness`: the
@@ -4691,9 +4890,11 @@ impl Blockchain {
             let mut storage_roots = Vec::new();
             let mut hashed_prior_storage_roots = Vec::new();
             let mut prior_code_by_hashed: FxHashMap<H256, H256> = Default::default();
+            let mut shard_subroot_bytes: [Option<usize>; 16] = [None; 16];
             for CollectedStateMsg {
                 index,
-                subroot,
+                mut subroot,
+                subroot_bytes,
                 state_node_chunks,
                 storage_nodes,
                 storage_roots: worker_roots,
@@ -4710,7 +4911,8 @@ impl Blockchain {
                 storage_roots.extend(worker_roots.into_iter_flat());
                 hashed_prior_storage_roots.extend(worker_prior_roots.into_iter_flat());
                 prior_code_by_hashed.extend(worker_prior_codes);
-                root.choices[index as usize] = subroot.choices[index as usize].clone();
+                root.choices[index as usize] = std::mem::take(&mut subroot.choices[index as usize]);
+                shard_subroot_bytes[index as usize] = subroot_bytes;
             }
 
             let prior_storage_roots = if hashed_prior_storage_roots.is_empty() {
@@ -4728,12 +4930,28 @@ impl Blockchain {
                     .collect()
             };
 
+            let non_empty_choices = root.choices.iter().filter(|c| c.is_valid()).count();
             let collapsed = collapse_root_node(&trie_ctx, None, root)?;
             let state_trie_hash = if let Some(root) = collapsed {
                 let mut root = NodeRef::from(root);
                 let hash =
                     root.commit_sequential(Nibbles::default(), &mut state_updates, &NativeCrypto);
-                defer_drop_root(root);
+                if non_empty_choices >= 2 {
+                    let all_known = shard_subroot_bytes
+                        .into_iter()
+                        .try_fold(0usize, |acc, opt| opt.and_then(|b| acc.checked_add(b)));
+                    if let Some(children_bytes) = all_known
+                        && let Some(root_bytes) = root
+                            .root_self_in_memory_bytes()
+                            .and_then(|self_b| self_b.checked_add(children_bytes))
+                    {
+                        DROP_QUEUE.defer_root_with_bytes(root, root_bytes);
+                    } else {
+                        DROP_QUEUE.defer_root_with_partial_child_bytes(root, shard_subroot_bytes);
+                    }
+                } else {
+                    defer_drop_root(root);
+                }
                 hash.finalize(&NativeCrypto)
             } else {
                 state_updates.push((Nibbles::default(), vec![RLP_NULL]));
@@ -8569,6 +8787,7 @@ struct PendingLocalCommit {
 struct PendingStateCommit {
     root: Box<BranchNode>,
     node_chunks: std::collections::LinkedList<Vec<TrieNode>>,
+    committed_trie_nodes: usize,
     trie_committed: bool,
     tombstones: std::collections::btree_set::IntoIter<H256>,
 }
@@ -8596,6 +8815,7 @@ impl PendingStateCommit {
         Ok(Self {
             root,
             node_chunks: std::collections::LinkedList::new(),
+            committed_trie_nodes: 0,
             trie_committed: false,
             tombstones: tombstones.into_iter(),
         })
@@ -8611,6 +8831,7 @@ impl PendingStateCommit {
                 &NativeCrypto,
             );
             if !chunk.is_empty() {
+                self.committed_trie_nodes = self.committed_trie_nodes.saturating_add(chunk.len());
                 self.node_chunks.push_back(chunk);
             }
             return self.trie_committed && self.tombstones.len() == 0;
@@ -8755,6 +8976,28 @@ struct PendingShardedFinalize {
 /// shielding workers from transient `DROP_SENDER` saturation.
 const SHARD_DROP_SPILL_CAP: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropRejectReason {
+    QueueFullOrClosed,
+    EstimatorsBusy,
+    OverBudget,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CachedDropSize {
+    Unknown,
+    Exact(usize),
+    /// Largest budget at which a bounded walk already proved this trie exceeds `budget`;
+    /// prevents repeated futile walks while the queue's available budget has not grown.
+    RejectedOver(usize),
+}
+
+enum PendingDropFastBytes {
+    Exact(usize),
+    Overflow,
+    NeedsWalk,
+}
+
 /// Bounded incremental worker-side drop item used ONLY when BOTH `DROP_SENDER` (`64` slots) AND
 /// the shard's `deferred_garbage` spill (`SHARD_DROP_SPILL_CAP = 8`) are full. Drained at most
 /// `STREAM_ROUTING_SLOT_QUANTUM` ops per claim (retrying `DROP_SENDER` first on every claim and
@@ -8762,7 +9005,12 @@ const SHARD_DROP_SPILL_CAP: usize = 8;
 /// bounded retained memory AND bounded per-claim worker work under sustained wipe bursts.
 enum PendingWorkerDrop {
     Buffer(ShardedStorageBuffer),
-    TrieNodes(Vec<NodeRef>, std::collections::BTreeSet<H256>),
+    TrieNodes {
+        root: NodeRef,
+        stack: Vec<NodeRef>,
+        tombstones: std::collections::BTreeSet<H256>,
+        size_cache: CachedDropSize,
+    },
     PrefixSet(
         std::collections::BTreeMap<H256, u64>,
         std::collections::BTreeMap<u64, H256>,
@@ -8772,37 +9020,75 @@ enum PendingWorkerDrop {
 impl PendingWorkerDrop {
     fn from_trie(mut trie: Trie) -> Self {
         let root = std::mem::take(&mut trie.root);
-        let stack = if root.is_valid() {
-            vec![root]
-        } else {
-            Vec::new()
-        };
-        Self::TrieNodes(stack, std::collections::BTreeSet::new())
+        // `trie` (including its backing `TrieDB` / `TrieReadContext` handle) drops inline here.
+        Self::TrieNodes {
+            root,
+            stack: Vec::new(),
+            tombstones: std::collections::BTreeSet::new(),
+            size_cache: CachedDropSize::Unknown,
+        }
     }
 
     fn from_storage_trie(mut st: ShardStorageTrie) -> Self {
         let root = std::mem::take(&mut st.trie.root);
-        let stack = if root.is_valid() {
-            vec![root]
-        } else {
-            Vec::new()
-        };
-        Self::TrieNodes(stack, st.tombstones)
+        Self::TrieNodes {
+            root,
+            stack: Vec::new(),
+            tombstones: st.tombstones,
+            size_cache: CachedDropSize::Unknown,
+        }
     }
 
     fn from_node_ref(root: NodeRef) -> Self {
-        let stack = if root.is_valid() {
-            vec![root]
-        } else {
-            Vec::new()
-        };
-        Self::TrieNodes(stack, std::collections::BTreeSet::new())
+        Self::TrieNodes {
+            root,
+            stack: Vec::new(),
+            tombstones: std::collections::BTreeSet::new(),
+            size_cache: CachedDropSize::Unknown,
+        }
     }
 
+    #[inline]
     fn is_empty(&self) -> bool {
         match self {
             Self::Buffer(buf) => buf.final_slots.is_empty(),
-            Self::TrieNodes(stack, tombstones) => stack.is_empty() && tombstones.is_empty(),
+            Self::TrieNodes {
+                root,
+                stack,
+                tombstones,
+                ..
+            } => !root.is_valid() && stack.is_empty() && tombstones.is_empty(),
+            Self::PrefixSet(keys, seqs) => keys.is_empty() && seqs.is_empty(),
+        }
+    }
+
+    /// Returns `true` when dropping `self` inline is strictly O(1) (at most a single in-memory
+    /// trie node with zero in-memory children, and zero tombstones/entries), so offloading to
+    /// `DROP_QUEUE` would only add mutex, boxing, and wakeup overhead.
+    #[inline]
+    fn is_trivial_inline_drop(&self) -> bool {
+        match self {
+            Self::Buffer(buf) => buf.final_slots.is_empty(),
+            Self::TrieNodes {
+                root,
+                stack,
+                tombstones,
+                ..
+            } => {
+                stack.is_empty()
+                    && tombstones.is_empty()
+                    && match root {
+                        NodeRef::Hash(_) => true,
+                        NodeRef::Node(node, _) => match node.as_ref() {
+                            Node::Leaf(_) => true,
+                            Node::Extension(ext) => !matches!(ext.child, NodeRef::Node(_, _)),
+                            Node::Branch(branch) => branch
+                                .choices
+                                .iter()
+                                .all(|c| !matches!(c, NodeRef::Node(_, _))),
+                        },
+                    }
+            }
             Self::PrefixSet(keys, seqs) => keys.is_empty() && seqs.is_empty(),
         }
     }
@@ -8816,7 +9102,16 @@ impl PendingWorkerDrop {
                     ops += 1;
                 }
             }
-            Self::TrieNodes(stack, tombstones) => {
+            Self::TrieNodes {
+                root,
+                stack,
+                tombstones,
+                size_cache,
+            } => {
+                *size_cache = CachedDropSize::Unknown;
+                if ops < max_ops && root.is_valid() {
+                    stack.push(std::mem::take(root));
+                }
                 while ops < max_ops {
                     let Some(node_ref) = stack.pop() else {
                         break;
@@ -8860,24 +9155,110 @@ impl PendingWorkerDrop {
         self.is_empty()
     }
 
-    fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+    #[inline]
+    fn fast_estimated_bytes(&self) -> PendingDropFastBytes {
         match self {
             Self::Buffer(buf) => {
-                let btree_bytes = buf.final_slots.len().checked_mul(80)?;
-                let vec_bytes = buf
+                let Some(btree_bytes) = buf.final_slots.len().checked_mul(80) else {
+                    return PendingDropFastBytes::Overflow;
+                };
+                let Some(vec_bytes) = buf
                     .unprefetched_keys
                     .capacity()
-                    .checked_mul(core::mem::size_of::<H256>())?;
-                let total = btree_bytes.checked_add(vec_bytes)?;
-                (total <= budget).then_some(total)
+                    .checked_mul(core::mem::size_of::<H256>())
+                else {
+                    return PendingDropFastBytes::Overflow;
+                };
+                match btree_bytes.checked_add(vec_bytes) {
+                    Some(total) => PendingDropFastBytes::Exact(total),
+                    None => PendingDropFastBytes::Overflow,
+                }
             }
-            Self::TrieNodes(stack, tombstones) => {
+            Self::PrefixSet(keys, seqs) => {
+                let Some(k) = keys.len().checked_mul(56) else {
+                    return PendingDropFastBytes::Overflow;
+                };
+                let Some(s) = seqs.len().checked_mul(56) else {
+                    return PendingDropFastBytes::Overflow;
+                };
+                match k.checked_add(s) {
+                    Some(total) => PendingDropFastBytes::Exact(total),
+                    None => PendingDropFastBytes::Overflow,
+                }
+            }
+            Self::TrieNodes {
+                root,
+                stack,
+                tombstones,
+                size_cache,
+            } => {
+                if let CachedDropSize::Exact(cached) = *size_cache {
+                    return PendingDropFastBytes::Exact(cached);
+                }
+                if stack.is_empty() {
+                    let is_single_node = match root {
+                        NodeRef::Hash(_) => true,
+                        NodeRef::Node(node, _) => match node.as_ref() {
+                            Node::Leaf(_) => true,
+                            Node::Extension(ext) => !matches!(ext.child, NodeRef::Node(_, _)),
+                            Node::Branch(branch) => branch
+                                .choices
+                                .iter()
+                                .all(|c| !matches!(c, NodeRef::Node(_, _))),
+                        },
+                    };
+                    if is_single_node {
+                        let Some(stack_bytes) = stack
+                            .capacity()
+                            .checked_mul(core::mem::size_of::<NodeRef>())
+                        else {
+                            return PendingDropFastBytes::Overflow;
+                        };
+                        let Some(root_bytes) = root.root_self_in_memory_bytes() else {
+                            return PendingDropFastBytes::Overflow;
+                        };
+                        let Some(tomb_bytes) = tombstones.len().checked_mul(48) else {
+                            return PendingDropFastBytes::Overflow;
+                        };
+                        return match stack_bytes
+                            .checked_add(root_bytes)
+                            .and_then(|n| n.checked_add(tomb_bytes))
+                        {
+                            Some(total) => PendingDropFastBytes::Exact(total),
+                            None => PendingDropFastBytes::Overflow,
+                        };
+                    }
+                }
+                PendingDropFastBytes::NeedsWalk
+            }
+        }
+    }
+
+    fn estimated_bytes_bounded(&self, budget: usize) -> Option<usize> {
+        match self.fast_estimated_bytes() {
+            PendingDropFastBytes::Exact(total) => (total <= budget).then_some(total),
+            PendingDropFastBytes::Overflow => None,
+            PendingDropFastBytes::NeedsWalk => {
+                let Self::TrieNodes {
+                    root,
+                    stack,
+                    tombstones,
+                    ..
+                } = self
+                else {
+                    unreachable!("only TrieNodes can require a walk");
+                };
                 let mut used = stack
                     .capacity()
                     .checked_mul(core::mem::size_of::<NodeRef>())?
                     .checked_add(tombstones.len().checked_mul(48)?)?;
-                if used > budget {
+                let root_min = root.root_self_in_memory_bytes()?;
+                if used.checked_add(root_min).is_none_or(|n| n > budget) {
                     return None;
+                }
+                if root.is_valid() {
+                    let b = root.estimated_in_memory_bytes_bounded(budget - used)?;
+                    used = used.checked_add(b)?;
                 }
                 for node in stack {
                     let b = node.estimated_in_memory_bytes_bounded(budget - used)?;
@@ -8885,12 +9266,37 @@ impl PendingWorkerDrop {
                 }
                 (used <= budget).then_some(used)
             }
-            Self::PrefixSet(keys, seqs) => {
-                let total = keys
-                    .len()
-                    .checked_mul(56)?
-                    .checked_add(seqs.len().checked_mul(56)?)?;
-                (total <= budget).then_some(total)
+        }
+    }
+
+    #[inline]
+    fn rejected_over_budget(&self) -> Option<usize> {
+        match self {
+            Self::TrieNodes {
+                size_cache: CachedDropSize::RejectedOver(prev),
+                ..
+            } => Some(*prev),
+            Self::TrieNodes { .. } | Self::Buffer(_) | Self::PrefixSet(_, _) => None,
+        }
+    }
+
+    fn estimate_and_cache_bytes_bounded(&mut self, budget: usize) -> Option<usize> {
+        match self.estimated_bytes_bounded(budget) {
+            Some(bytes) => {
+                if let Self::TrieNodes { size_cache, .. } = self {
+                    *size_cache = CachedDropSize::Exact(bytes);
+                }
+                Some(bytes)
+            }
+            None => {
+                if let Self::TrieNodes { size_cache, .. } = self {
+                    let prev = match *size_cache {
+                        CachedDropSize::RejectedOver(p) => p,
+                        CachedDropSize::Unknown | CachedDropSize::Exact(_) => 0,
+                    };
+                    *size_cache = CachedDropSize::RejectedOver(prev.max(budget));
+                }
+                None
             }
         }
     }
@@ -8942,14 +9348,19 @@ impl DeferredMerkleShard {
 }
 
 /// Opportunistically flushes any prior spill in `deferred_garbage` back into `DROP_QUEUE`.
+/// Returns `Some(reason)` if draining stopped early on rejection, or `None` if all spilled items
+/// were accepted.
 #[inline]
-fn flush_deferred_garbage(deferred_garbage: &mut std::collections::LinkedList<PendingWorkerDrop>) {
+fn flush_deferred_garbage(
+    deferred_garbage: &mut std::collections::LinkedList<PendingWorkerDrop>,
+) -> Option<DropRejectReason> {
     while let Some(front) = deferred_garbage.pop_front() {
-        if let Err(item) = DROP_QUEUE.try_defer_merkle_garbage(front) {
+        if let Err((item, reason)) = DROP_QUEUE.try_defer_merkle_garbage(front) {
             deferred_garbage.push_front(item);
-            break;
+            return Some(reason);
         }
     }
+    None
 }
 
 /// Non-blocking worker drop helper for potentially-large pure-memory structures
@@ -8967,9 +9378,21 @@ fn defer_large_drop_or_increment(
     if item.is_empty() {
         return;
     }
-    flush_deferred_garbage(deferred_garbage);
+    if item.is_trivial_inline_drop() {
+        if !deferred_garbage.is_empty() && DROP_QUEUE.available_budget_for_light().is_some() {
+            flush_deferred_garbage(deferred_garbage);
+        }
+        return;
+    }
+    let flush_stop = if deferred_garbage.is_empty() {
+        None
+    } else {
+        flush_deferred_garbage(deferred_garbage)
+    };
     if deferred_garbage.len() < SHARD_DROP_SPILL_CAP {
-        if let Err(rejected) = DROP_QUEUE.try_defer_merkle_garbage(item) {
+        if flush_stop == Some(DropRejectReason::QueueFullOrClosed) {
+            deferred_garbage.push_back(item);
+        } else if let Err((rejected, _)) = DROP_QUEUE.try_defer_merkle_garbage(item) {
             deferred_garbage.push_back(rejected);
         }
     } else {
@@ -9298,8 +9721,23 @@ struct SchedulerState {
     /// storage prefetch on idle peer shards.
     urgent_streak: u8,
     phase: SchedulerPhase,
+    /// Number of worker threads currently blocked inside `worker_cv.wait(...)`.
+    sleeping_workers: usize,
+    /// Number of `worker_cv` wakeups issued that have not yet been observed by a waking worker.
+    /// Inductive invariant: `pending_wakes <= sleeping_workers` and never exceeds the number of
+    /// sleepers already woken or guaranteed to wake from in-flight notifications.
+    pending_wakes: usize,
+    /// Number of coordinator threads currently blocked inside `completion_cv.wait(...)`.
+    completion_waiters: usize,
     error: Option<StoreError>,
     shutdown: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerWakePlan {
+    None,
+    One(usize),
+    All,
 }
 
 /// Fixed chunk capacity per segment inside [`SegmentedInbox`] so pushing onto a growing
@@ -9388,7 +9826,18 @@ struct MerkleScheduler {
     unrouted_shards: AtomicUsize,
     shutdown_flag: AtomicBool,
     state: std::sync::Mutex<SchedulerState>,
-    cvar: std::sync::Condvar,
+    /// Condition variable waited on exclusively by Merkle pool workers in `claim_next_shard`.
+    worker_cv: std::sync::Condvar,
+    /// Condition variable waited on exclusively by the coordinator in `wait_until_done`.
+    /// Kept separate from `worker_cv` so worker `notify_one()` calls can never wake the
+    /// coordinator instead of a worker.
+    completion_cv: std::sync::Condvar,
+    #[cfg(test)]
+    test_worker_notify_one_calls: AtomicUsize,
+    #[cfg(test)]
+    test_worker_notify_all_calls: AtomicUsize,
+    #[cfg(test)]
+    test_completion_notify_all_calls: AtomicUsize,
 }
 
 impl MerkleScheduler {
@@ -9426,10 +9875,20 @@ impl MerkleScheduler {
                 flush_rr_cursor: 0,
                 urgent_streak: 0,
                 phase: initial_phase,
+                sleeping_workers: 0,
+                pending_wakes: 0,
+                completion_waiters: 0,
                 error: None,
                 shutdown: false,
             }),
-            cvar: std::sync::Condvar::new(),
+            worker_cv: std::sync::Condvar::new(),
+            completion_cv: std::sync::Condvar::new(),
+            #[cfg(test)]
+            test_worker_notify_one_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_worker_notify_all_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_completion_notify_all_calls: AtomicUsize::new(0),
         }
     }
 
@@ -9464,55 +9923,141 @@ impl MerkleScheduler {
             .drain_into(dst, limit)
     }
 
+    /// Plans the minimal `worker_cv` notifications needed to saturate the current phase budget
+    /// across runnable shards, accounting for active workers, parked sleepers, and wakeups
+    /// already in flight (`st.pending_wakes`).
+    ///
+    /// Must be called while holding `self.state`. Execute the returned [`WorkerWakePlan`] via
+    /// [`Self::execute_worker_wake_plan`] AFTER releasing `self.state`.
+    #[inline]
+    fn plan_worker_wakes(&self, st: &mut SchedulerState) -> WorkerWakePlan {
+        debug_assert!(st.pending_wakes <= st.sleeping_workers);
+        if st.shutdown || st.completed_mask == 0xFFFF {
+            return WorkerWakePlan::None;
+        }
+        let unnotified_sleepers = st.sleeping_workers.saturating_sub(st.pending_wakes);
+        if unnotified_sleepers == 0 {
+            return WorkerWakePlan::None;
+        }
+        let active = st.running_mask.count_ones() as usize;
+        let budget = self.budgets.for_phase(st.phase);
+        let spare_budget = budget.saturating_sub(active);
+        if spare_budget == 0 {
+            return WorkerWakePlan::None;
+        }
+        let runnable = ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask)
+            .count_ones() as usize;
+        let desired_additional = spare_budget.min(runnable);
+        let to_wake = desired_additional
+            .saturating_sub(st.pending_wakes)
+            .min(unnotified_sleepers);
+        if to_wake == 0 {
+            return WorkerWakePlan::None;
+        }
+        st.pending_wakes += to_wake;
+        debug_assert!(st.pending_wakes <= st.sleeping_workers);
+        if to_wake > 1 && to_wake == unnotified_sleepers {
+            WorkerWakePlan::All
+        } else {
+            WorkerWakePlan::One(to_wake)
+        }
+    }
+
+    #[inline]
+    fn execute_worker_wake_plan(&self, plan: WorkerWakePlan) {
+        match plan {
+            WorkerWakePlan::None => {}
+            WorkerWakePlan::One(n) => {
+                #[cfg(test)]
+                self.test_worker_notify_one_calls
+                    .fetch_add(n, Ordering::Relaxed);
+                for _ in 0..n {
+                    self.worker_cv.notify_one();
+                }
+            }
+            WorkerWakePlan::All => {
+                #[cfg(test)]
+                self.test_worker_notify_all_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                self.worker_cv.notify_all();
+            }
+        }
+    }
+
+    #[inline]
+    fn notify_terminal(&self, wake_workers: bool, wake_completion: bool) {
+        if wake_workers {
+            #[cfg(test)]
+            self.test_worker_notify_all_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.worker_cv.notify_all();
+        }
+        if wake_completion {
+            #[cfg(test)]
+            self.test_completion_notify_all_calls
+                .fetch_add(1, Ordering::Relaxed);
+            self.completion_cv.notify_all();
+        }
+    }
+
     fn notify_urgent_mask(&self, mask: u16) {
         if mask == 0 {
             return;
         }
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let newly_runnable = mask & !st.running_mask & !st.completed_mask;
-        st.urgent_mask |= mask & !st.completed_mask;
-        if newly_runnable.count_ones() > 1 {
-            self.cvar.notify_all();
-        } else if newly_runnable != 0 {
-            self.cvar.notify_one();
-        }
-    }
-
-    fn notify_warming_done(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if st.phase == SchedulerPhase::ExecWarming {
-            st.phase = SchedulerPhase::ExecPostWarm;
-            st.flush_mask |= st.deferred_flush_mask;
-            st.deferred_flush_mask = 0;
-            self.cvar.notify_all();
-        }
-    }
-
-    fn enter_drain(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.phase = SchedulerPhase::Drain;
-        st.flush_mask |= st.deferred_flush_mask;
-        st.deferred_flush_mask = 0;
-        self.cvar.notify_all();
-    }
-
-    fn finish_shard_routing(&self) {
-        if self.unrouted_shards.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let wake_plan = {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.urgent_mask |= !st.completed_mask;
-            self.cvar.notify_all();
+            st.urgent_mask |= mask & !st.completed_mask;
+            self.plan_worker_wakes(&mut st)
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn notify_warming_done(&self) {
+        let wake_plan = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.phase == SchedulerPhase::ExecWarming {
+                st.phase = SchedulerPhase::ExecPostWarm;
+                st.flush_mask |= st.deferred_flush_mask;
+                st.deferred_flush_mask = 0;
+                self.plan_worker_wakes(&mut st)
+            } else {
+                WorkerWakePlan::None
+            }
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn enter_drain(&self) {
+        let wake_plan = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.phase = SchedulerPhase::Drain;
+            st.flush_mask |= st.deferred_flush_mask;
+            st.deferred_flush_mask = 0;
+            self.plan_worker_wakes(&mut st)
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    fn finish_shard_routing(&self) {
+        if self.unrouted_shards.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let wake_plan = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.urgent_mask |= !st.completed_mask;
+                self.plan_worker_wakes(&mut st)
+            };
+            self.execute_worker_wake_plan(wake_plan);
         }
     }
 
@@ -9527,10 +10072,83 @@ impl MerkleScheduler {
         preferred: u8,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Option<(u8, SchedulerPhase)> {
+        let st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.claim_next_shard_locked(
+            st,
+            preferred,
+            #[cfg(test)]
+            test_counters,
+        )
+    }
+
+    /// Releases `shard` with `outcome` and immediately claims the next runnable shard under a
+    /// single `self.state` lock acquisition, eliminating the intermediate `active = budget - 1`
+    /// window that would otherwise ping-pong wake a sleeping worker on every worker step.
+    fn release_and_claim_next_shard(
+        &self,
+        shard: u8,
+        outcome: StepOutcome,
+        preferred: u8,
+        #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
+    ) -> Option<(u8, SchedulerPhase)> {
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Self::apply_release_locked(&mut st, shard, outcome) {
+            let wake_workers = !st.shutdown && st.sleeping_workers > 0;
+            let wake_completion = !st.shutdown && st.completion_waiters > 0;
+            drop(st);
+            self.notify_terminal(wake_workers, wake_completion);
+            return None;
+        }
+        self.claim_next_shard_locked(
+            st,
+            preferred,
+            #[cfg(test)]
+            test_counters,
+        )
+    }
+
+    /// Applies a shard release to `st`, returning `true` iff this release transitioned
+    /// `st.completed_mask` to `0xFFFF`.
+    #[inline]
+    fn apply_release_locked(st: &mut SchedulerState, shard: u8, outcome: StepOutcome) -> bool {
+        let bit = 1u16 << shard;
+        st.running_mask &= !bit;
+        if outcome.completed {
+            let was_all_completed = st.completed_mask == 0xFFFF;
+            st.completed_mask |= bit;
+            st.urgent_mask &= !bit;
+            st.flush_mask &= !bit;
+            st.deferred_flush_mask &= !bit;
+            return !was_all_completed && st.completed_mask == 0xFFFF;
+        }
+        if outcome.still_urgent {
+            st.urgent_mask |= bit;
+        }
+        if outcome.still_flush {
+            st.flush_mask |= bit;
+        }
+        if outcome.deferred_flush {
+            if st.phase == SchedulerPhase::ExecWarming {
+                st.deferred_flush_mask |= bit;
+            } else {
+                st.flush_mask |= bit;
+            }
+        }
+        false
+    }
+
+    fn claim_next_shard_locked(
+        &self,
+        mut st: std::sync::MutexGuard<'_, SchedulerState>,
+        preferred: u8,
+        #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
+    ) -> Option<(u8, SchedulerPhase)> {
         loop {
             if st.shutdown || st.completed_mask == 0xFFFF {
                 return None;
@@ -9570,13 +10188,14 @@ impl MerkleScheduler {
                 st.urgent_mask &= !bit;
                 st.flush_mask &= !bit;
                 st.deferred_flush_mask &= !bit;
+                let phase = st.phase;
                 #[cfg(test)]
                 if let Some(counters) = test_counters {
                     let now_active = st.running_mask.count_ones() as usize;
                     counters
                         .max_concurrent_workers
                         .fetch_max(now_active, Ordering::AcqRel);
-                    match st.phase {
+                    match phase {
                         SchedulerPhase::ExecWarming => {
                             counters
                                 .max_warming_concurrent_workers
@@ -9592,84 +10211,69 @@ impl MerkleScheduler {
                         SchedulerPhase::Drain => {}
                     }
                 }
-                return Some((shard, st.phase));
+                // Top up any remaining runnable work allowed by the current phase budget (for
+                // example after `release_and_claim_next_shard` re-queued a peer shard while
+                // `active < budget`).
+                let wake_plan = self.plan_worker_wakes(&mut st);
+                drop(st);
+                self.execute_worker_wake_plan(wake_plan);
+                return Some((shard, phase));
             }
 
             // Purely event-driven wait (zero timed polling): woken directly by
-            // `notify_urgent_mask`, `notify_warming_done`, `enter_drain`, `release_shard`,
-            // `finish_shard_routing`, `fail`, or `abort`.
+            // `notify_urgent_mask`, `notify_warming_done`, `enter_drain`,
+            // `release_and_claim_next_shard`, `finish_shard_routing`, `fail`, or `abort`.
+            st.sleeping_workers += 1;
             st = self
-                .cvar
+                .worker_cv
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    fn release_shard(&self, shard: u8, outcome: StepOutcome) {
-        let bit = 1u16 << shard;
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.running_mask &= !bit;
-        if outcome.completed {
-            st.completed_mask |= bit;
-            st.urgent_mask &= !bit;
-            st.flush_mask &= !bit;
-            st.deferred_flush_mask &= !bit;
-            if st.completed_mask == 0xFFFF {
-                self.cvar.notify_all();
-            } else if ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask)
-                != 0
-            {
-                self.cvar.notify_one();
-            }
-            return;
-        }
-        if outcome.still_urgent {
-            st.urgent_mask |= bit;
-        }
-        if outcome.still_flush {
-            st.flush_mask |= bit;
-        }
-        if outcome.deferred_flush {
-            if st.phase == SchedulerPhase::ExecWarming {
-                st.deferred_flush_mask |= bit;
-            } else {
-                st.flush_mask |= bit;
-            }
-        }
-        if ((st.urgent_mask | st.flush_mask) & !st.running_mask & !st.completed_mask) != 0 {
-            self.cvar.notify_one();
+            st.sleeping_workers -= 1;
+            st.pending_wakes = st.pending_wakes.saturating_sub(1);
+            debug_assert!(st.pending_wakes <= st.sleeping_workers);
         }
     }
 
     fn fail(&self, shard: Option<u8>, err: StoreError) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(shard) = shard {
-            st.running_mask &= !(1u16 << shard);
-        }
-        if st.error.is_none() {
-            st.error = Some(err);
-        }
-        st.shutdown = true;
-        // Publish `shutdown_flag` AFTER storing `st.error` under `self.state` so any caller
-        // observing `is_shutdown() == true` is guaranteed to see `Some(err)` in `take_error()`.
-        self.shutdown_flag.store(true, Ordering::Release);
-        self.cvar.notify_all();
+        let (wake_workers, wake_completion) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_terminal = st.shutdown || st.completed_mask == 0xFFFF;
+            if let Some(shard) = shard {
+                st.running_mask &= !(1u16 << shard);
+            }
+            if st.error.is_none() {
+                st.error = Some(err);
+            }
+            st.shutdown = true;
+            // Publish `shutdown_flag` AFTER storing `st.error` under `self.state` so any caller
+            // observing `is_shutdown() == true` is guaranteed to see `Some(err)` in `take_error()`.
+            self.shutdown_flag.store(true, Ordering::Release);
+            (
+                !was_terminal && st.sleeping_workers > 0,
+                !was_terminal && st.completion_waiters > 0,
+            )
+        };
+        self.notify_terminal(wake_workers, wake_completion);
     }
 
     fn abort(&self) {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.shutdown = true;
-        self.shutdown_flag.store(true, Ordering::Release);
-        self.cvar.notify_all();
+        let (wake_workers, wake_completion) = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_terminal = st.shutdown || st.completed_mask == 0xFFFF;
+            st.shutdown = true;
+            self.shutdown_flag.store(true, Ordering::Release);
+            (
+                !was_terminal && st.sleeping_workers > 0,
+                !was_terminal && st.completion_waiters > 0,
+            )
+        };
+        self.notify_terminal(wake_workers, wake_completion);
     }
 
     fn wait_until_done(&self) {
@@ -9678,10 +10282,12 @@ impl MerkleScheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !st.shutdown && st.completed_mask != 0xFFFF {
+            st.completion_waiters += 1;
             st = self
-                .cvar
+                .completion_cv
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.completion_waiters -= 1;
         }
     }
 
@@ -10033,7 +10639,7 @@ impl ShardState {
                 break;
             };
             if self.deferred_garbage.len() < SHARD_DROP_SPILL_CAP {
-                if let Err(rejected) = DROP_QUEUE.try_defer_merkle_garbage(front) {
+                if let Err((rejected, _)) = DROP_QUEUE.try_defer_merkle_garbage(front) {
                     self.deferred_garbage.push_back(rejected);
                 }
                 ops += 1;
@@ -10624,11 +11230,30 @@ impl ShardState {
             }
         };
         if commit.advance(self.index) {
+            // Pre-size this shard's committed state subtree within a bounded node quantum only
+            // when `DROP_QUEUE` is open with a free slot AND the shard's committed dirty node
+            // count does not already exceed the quantum (so oversized shards skip speculative
+            // worker walks in O(1) and are sized once on the coordinator's off-lock path).
+            const STATE_SUBROOT_PRESIZE_NODE_LIMIT: usize = STREAM_COMMIT_NODE_QUANTUM * 4;
+            let choice = &commit.root.choices[self.index as usize];
+            let subroot_bytes = if !matches!(choice, NodeRef::Node(..)) {
+                Some(0)
+            } else if commit.committed_trie_nodes <= STATE_SUBROOT_PRESIZE_NODE_LIMIT {
+                DROP_QUEUE.available_budget_for_light().and_then(|budget| {
+                    choice.estimated_in_memory_bytes_bounded_nodes(
+                        budget,
+                        STATE_SUBROOT_PRESIZE_NODE_LIMIT,
+                    )
+                })
+            } else {
+                None
+            };
             scheduler.store_collected(
                 self.index,
                 CollectedStateMsg {
                     index: self.index,
                     subroot: commit.root,
+                    subroot_bytes,
                     state_node_chunks: commit.node_chunks,
                     storage_nodes: std::mem::take(&mut self.storage_nodes),
                     storage_roots: std::mem::take(&mut self.storage_roots),
@@ -11620,11 +12245,12 @@ fn run_merkle_worker_loop(
 ) {
     let active_shard = std::cell::Cell::new(None::<u8>);
     let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        while let Some((shard_idx, phase)) = scheduler.claim_next_shard(
+        let mut next = scheduler.claim_next_shard(
             preferred_shard,
             #[cfg(test)]
             test_counters,
-        ) {
+        );
+        while let Some((shard_idx, phase)) = next {
             active_shard.set(Some(shard_idx));
             let step_result = {
                 let mut shard = scheduler.shards[shard_idx as usize]
@@ -11639,8 +12265,14 @@ fn run_merkle_worker_loop(
             };
             match step_result {
                 Ok(outcome) => {
-                    scheduler.release_shard(shard_idx, outcome);
                     active_shard.set(None);
+                    next = scheduler.release_and_claim_next_shard(
+                        shard_idx,
+                        outcome,
+                        preferred_shard,
+                        #[cfg(test)]
+                        test_counters,
+                    );
                 }
                 Err(err) => {
                     scheduler.fail(Some(shard_idx), err);
@@ -12662,6 +13294,93 @@ mod tests {
             .collect();
         assert!(!streamed.is_empty());
         assert_eq!(recorded, streamed);
+    }
+
+    /// Pre-Amsterdam `add_block_pipeline` accepts a valid block and still classifies a corrupted
+    /// `header.gas_used` as `InvalidBlockError::GasUsedMismatch` when detailed per-tx gas
+    /// breakdown collection is disabled by default.
+    #[tokio::test]
+    async fn pre_amsterdam_pipeline_preserves_valid_block_and_gas_mismatch_classification() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let valid_block = build_child(&blockchain, &store, &genesis_header, 1);
+
+        let mut bad_block = valid_block.clone();
+        bad_block.header.gas_used = valid_block.header.gas_used.saturating_add(1);
+        let err = blockchain
+            .add_block_pipeline(bad_block, None)
+            .expect_err("corrupted header.gas_used must be rejected");
+        assert!(
+            matches!(
+                err,
+                ChainError::InvalidBlock(InvalidBlockError::GasUsedMismatch(actual, expected))
+                    if actual == valid_block.header.gas_used
+                        && expected == valid_block.header.gas_used.saturating_add(1)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        blockchain
+            .add_block_pipeline(valid_block, None)
+            .expect("valid pre-Amsterdam block must succeed through add_block_pipeline");
+    }
+
+    /// Fresh-process check that constructing a production `Blockchain::new` installs the
+    /// persistent VM worker `io_uring` registration hook before lazy warming pools can be built.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn blockchain_constructor_installs_persistent_vm_worker_hook() {
+        const CHILD_ENV: &str = "ETHREX_TEST_BLOCKCHAIN_VM_HOOK_CHILD";
+        const OK_MARKER: &str = "BLOCKCHAIN_VM_HOOK_CHILD_OK";
+
+        if std::env::var(CHILD_ENV).is_err() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::blockchain_constructor_installs_persistent_vm_worker_hook",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains(OK_MARKER),
+                "missing marker {OK_MARKER}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        let store = Store::new("store.db", EngineType::InMemory).expect("in-memory store");
+        let _blockchain = Blockchain::new(
+            store,
+            BlockchainOptions {
+                mempool_prewarm_enabled: false,
+                ..BlockchainOptions::default()
+            },
+        );
+        assert!(
+            !ethrex_vm::set_persistent_worker_start_hook(|| {}),
+            "Blockchain::new must already have installed the persistent VM worker hook"
+        );
+        println!("{OK_MARKER}");
     }
 
     /// The streaming merkleizer reports the exact parent storage root of every removed or
@@ -18521,6 +19240,145 @@ mod fcu_pool_maintenance_tests {
     }
 
     #[test]
+    fn try_defer_merkle_garbage_caches_bytes_off_lock_and_defer_root_with_bytes_enforces_caps() {
+        // Single-leaf trie is recognized as a strictly-O(1) trivial inline drop.
+        let mut leaf_trie = Trie::new_temp();
+        leaf_trie
+            .insert_untracked(vec![0x01; 32], vec![0xAA; 16])
+            .expect("leaf insert");
+        let leaf_drop = PendingWorkerDrop::from_trie(leaf_trie);
+        assert!(leaf_drop.is_trivial_inline_drop());
+
+        // Multi-node trie is non-trivial, requires a walk once, and caches its byte charge.
+        let mut multi_trie = Trie::new_temp();
+        for i in 0u8..16 {
+            multi_trie
+                .insert_untracked(vec![i; 32], vec![i; 24])
+                .expect("insert");
+        }
+        let expected_bytes = multi_trie
+            .root
+            .estimated_in_memory_bytes_bounded(usize::MAX)
+            .expect("multi trie bytes");
+        let mut drop_item = PendingWorkerDrop::from_trie(multi_trie);
+        assert!(!drop_item.is_trivial_inline_drop());
+        assert!(matches!(
+            drop_item.fast_estimated_bytes(),
+            PendingDropFastBytes::NeedsWalk
+        ));
+        assert_eq!(
+            drop_item.estimate_and_cache_bytes_bounded(usize::MAX),
+            Some(expected_bytes)
+        );
+        assert!(matches!(
+            drop_item.fast_estimated_bytes(),
+            PendingDropFastBytes::Exact(b) if b == expected_bytes
+        ));
+
+        // When admitted to a paused queue, `try_defer_merkle_garbage` charges exact bytes and
+        // rejects without leaking `estimators_in_flight` when full or over-budget.
+        let box_overhead =
+            ethrex_vm::backends::alloc_size_bound(core::mem::size_of::<PendingWorkerDrop>());
+        let paused = DropQueue::new_with_spawner(1, 2, box_overhead + expected_bytes, |_| Ok(()));
+        assert!(paused.try_defer_merkle_garbage(drop_item).is_ok());
+        assert_eq!(paused.bytes_in_flight(), box_overhead + expected_bytes);
+
+        let mut second_trie = Trie::new_temp();
+        for i in 0u8..4 {
+            second_trie
+                .insert_untracked(vec![i + 32; 32], vec![i; 16])
+                .expect("insert");
+        }
+        let second_item = PendingWorkerDrop::from_trie(second_trie);
+        let (rejected, reason) = paused
+            .try_defer_merkle_garbage(second_item)
+            .expect_err("full queue must reject");
+        assert_eq!(reason, DropRejectReason::QueueFullOrClosed);
+        assert_eq!(paused.bytes_in_flight(), box_overhead + expected_bytes);
+        drop(rejected);
+
+        // Exercise the off-lock estimator reservation + release path: submit an uncached
+        // multi-node item to a queue with a free slot (`cap = 2`, `estimator_cap = 1`) whose
+        // byte budget is 1 byte too small, verify rejection releases `estimators_in_flight`, and
+        // confirm a subsequent uncached item that fits can still reserve the estimator and admit.
+        let mut oversized_trie = Trie::new_temp();
+        for i in 0u8..12 {
+            oversized_trie
+                .insert_untracked(vec![i; 32], vec![i; 24])
+                .expect("insert");
+        }
+        let oversized_bytes = oversized_trie
+            .root
+            .estimated_in_memory_bytes_bounded(usize::MAX)
+            .expect("oversized bytes");
+        let tight_queue =
+            DropQueue::new_with_spawner(2, 1, box_overhead + oversized_bytes - 1, |_| Ok(()));
+        let (over_rejected, over_reason) = tight_queue
+            .try_defer_merkle_garbage(PendingWorkerDrop::from_trie(oversized_trie))
+            .expect_err("over-budget uncached trie must reject after off-lock estimation");
+        assert_eq!(over_reason, DropRejectReason::OverBudget);
+        assert_eq!(tight_queue.bytes_in_flight(), 0);
+        drop(over_rejected);
+
+        let mut small_multi = Trie::new_temp();
+        for i in 0u8..3 {
+            small_multi
+                .insert_untracked(vec![i + 64; 32], vec![i; 16])
+                .expect("insert");
+        }
+        let small_bytes = small_multi
+            .root
+            .estimated_in_memory_bytes_bounded(usize::MAX)
+            .expect("small multi bytes");
+        assert!(
+            tight_queue
+                .try_defer_merkle_garbage(PendingWorkerDrop::from_trie(small_multi))
+                .is_ok(),
+            "released estimator reservation must allow a subsequent uncached trie to admit"
+        );
+        assert_eq!(tight_queue.bytes_in_flight(), box_overhead + small_bytes);
+
+        // Verify retained capacity of an emptied `stack` (after `advance()` pops the last node
+        // while tombstones remain) is charged on the fast path.
+        let mut stack_item = PendingWorkerDrop::TrieNodes {
+            root: NodeRef::default(),
+            stack: Vec::with_capacity(8),
+            tombstones: std::iter::once(H256::from_low_u64_be(1)).collect(),
+            size_cache: CachedDropSize::Unknown,
+        };
+        let expected_stack_cap_bytes = 8 * core::mem::size_of::<NodeRef>() + 48;
+        assert!(matches!(
+            stack_item.fast_estimated_bytes(),
+            PendingDropFastBytes::Exact(b) if b == expected_stack_cap_bytes
+        ));
+        assert!(stack_item.advance(1));
+
+        // `defer_root_with_bytes` charges exact precomputed bytes and falls back inline when
+        // over cap without altering queue accounting.
+        let mut root_trie = Trie::new_temp();
+        for i in 0u8..8 {
+            root_trie
+                .insert_untracked(vec![i; 32], vec![i; 16])
+                .expect("insert");
+        }
+        let root_ref = std::mem::take(&mut root_trie.root);
+        let root_bytes = root_ref
+            .estimated_in_memory_bytes_bounded(usize::MAX)
+            .expect("root bytes");
+        let root_queue = DropQueue::new_with_spawner(2, 2, root_bytes, |_| Ok(()));
+        root_queue.defer_root_with_bytes(root_ref, root_bytes);
+        assert_eq!(root_queue.bytes_in_flight(), root_bytes);
+        // Second root exceeds remaining byte budget and drops inline cleanly.
+        let mut extra_trie = Trie::new_temp();
+        extra_trie
+            .insert_untracked(vec![0xFF; 32], vec![1; 16])
+            .expect("insert");
+        let extra_root = std::mem::take(&mut extra_trie.root);
+        root_queue.defer_root_with_bytes(extra_root, 1);
+        assert_eq!(root_queue.bytes_in_flight(), root_bytes);
+    }
+
+    #[test]
     fn correlation_sampling_prioritizes_tails_backlog_queue_heavy_and_periodic() {
         assert_eq!(
             correlation_sample_reason(1, 10_000_000, 12.0, Some(0.2), Some(0), 0.0),
@@ -19439,5 +20297,598 @@ mod fcu_pool_maintenance_tests {
             "drop emitter count must equal 1"
         );
         drop(race_drop_worker);
+    }
+
+    /// Verifies Firedancer-style budget-gated `MerkleScheduler` signaling invariants:
+    /// - Zero `worker_cv` wakeups when `sleeping_workers == 0` or `active >= phase_budget`.
+    /// - Zero redundant wakeups while `pending_wakes` already saturates spare budget/demand.
+    /// - Exact `notify_one` counts on partial budget promotion (`ExecWarming -> ExecPostWarm`)
+    ///   and single `notify_all` when waking all remaining sleepers (`ExecPostWarm -> Drain`).
+    /// - Separate `completion_cv` so worker notifications never wake the coordinator, and
+    ///   post-completion `abort()` emits zero redundant broadcasts.
+    #[test]
+    fn merkle_scheduler_budget_gated_wakeup_counts() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("open trie_ctx");
+        let budgets = MerkleWorkerBudgets::for_host(6, 6);
+        assert_eq!(
+            budgets,
+            MerkleWorkerBudgets {
+                exec_warming: 1,
+                exec_post_warm: 3,
+                drain: 6,
+            }
+        );
+
+        // 1. Zero wakeups when no workers are parked (`sleeping_workers == 0`).
+        {
+            let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+            sched.notify_urgent_mask(0xFFFF);
+            sched.notify_warming_done();
+            sched.enter_drain();
+            for _ in 0..16 {
+                sched.finish_shard_routing();
+            }
+            assert_eq!(
+                sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                sched
+                    .test_completion_notify_all_calls
+                    .load(Ordering::Acquire),
+                0
+            );
+        }
+
+        // 2. Unit-check `plan_worker_wakes` + `pending_wakes` deduplication under lock.
+        {
+            let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+            let mut st = sched.state.lock().unwrap();
+            st.sleeping_workers = 5;
+            st.urgent_mask = 0xFFFF;
+            // ExecWarming budget = 1: wakes exactly 1, second call deduplicated by `pending_wakes`.
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(1));
+            assert_eq!(st.pending_wakes, 1);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+            // Promote to ExecPostWarm (budget = 3): wakes exactly 2 more (not `All`).
+            st.phase = SchedulerPhase::ExecPostWarm;
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(2));
+            assert_eq!(st.pending_wakes, 3);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+            // Promote to Drain (budget = 6) with 2 unnotified sleepers left: wakes all 2 in 1 `All`.
+            st.phase = SchedulerPhase::Drain;
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::All);
+            assert_eq!(st.pending_wakes, 5);
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
+        }
+
+        // 3. Live 6-worker + coordinator test verifying exact wake counts across every phase
+        //    transition and strict `worker_cv` / `completion_cv` separation.
+        let sched = Arc::new(MerkleScheduler::new(trie_ctx, budgets, false, false));
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let active_at_gate = Arc::new(AtomicUsize::new(0));
+
+        let wait_for = |pred: &dyn Fn() -> bool, msg: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !pred() {
+                assert!(Instant::now() < deadline, "timed out waiting for: {msg}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let mut workers = Vec::new();
+        for worker_idx in 0..6u8 {
+            let sched_w = Arc::clone(&sched);
+            let gate_w = Arc::clone(&release_gate);
+            let active_w = Arc::clone(&active_at_gate);
+            workers.push(std::thread::spawn(move || {
+                let mut next = sched_w.claim_next_shard(worker_idx, None);
+                while let Some((shard_idx, _phase)) = next {
+                    active_w.fetch_add(1, Ordering::AcqRel);
+                    {
+                        let mut open = gate_w.0.lock().unwrap();
+                        while !*open {
+                            open = gate_w.1.wait(open).unwrap();
+                        }
+                    }
+                    active_w.fetch_sub(1, Ordering::AcqRel);
+                    next = sched_w.release_and_claim_next_shard(
+                        shard_idx,
+                        StepOutcome::completed(),
+                        worker_idx,
+                        None,
+                    );
+                }
+            }));
+        }
+
+        // Park coordinator on `completion_cv` before any worker notifications.
+        let coord_done = Arc::new(AtomicBool::new(false));
+        let coord_handle = {
+            let sched_c = Arc::clone(&sched);
+            let done_c = Arc::clone(&coord_done);
+            std::thread::spawn(move || {
+                sched_c.wait_until_done();
+                done_c.store(true, Ordering::Release);
+            })
+        };
+
+        wait_for(
+            &|| {
+                let st = sched.state.lock().unwrap();
+                st.sleeping_workers == 6 && st.completion_waiters == 1
+            },
+            "all 6 workers and coordinator parked",
+        );
+
+        // ExecWarming (budget = 1): notify 8 urgent shards -> wakes EXACTLY 1 worker.
+        sched.notify_urgent_mask(0x00FF);
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 1,
+            "1 worker active in ExecWarming",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // At budget (1/1): 50 urgent bursts MUST emit ZERO additional wakeups!
+        for _ in 0..50 {
+            sched.notify_urgent_mask(0xFFFF);
+        }
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+
+        // Promote ExecWarming (1) -> ExecPostWarm (3): wakes EXACTLY 2 more workers via `notify_one`.
+        sched.notify_warming_done();
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 3,
+            "3 workers active in ExecPostWarm",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+
+        // At ExecPostWarm budget (3/3): 50 urgent bursts MUST emit ZERO additional wakeups!
+        for _ in 0..50 {
+            sched.notify_urgent_mask(0xFFFF);
+        }
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            0
+        );
+        assert!(!coord_done.load(Ordering::Acquire));
+
+        // Promote ExecPostWarm (3) -> Drain (6): wakes all 3 remaining sleepers via 1 `notify_all`.
+        sched.enter_drain();
+        wait_for(
+            &|| active_at_gate.load(Ordering::Acquire) == 6,
+            "all 6 workers active in Drain",
+        );
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            3
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // Open gate so all 16 shards complete via `release_and_claim_next_shard`.
+        {
+            let mut open = release_gate.0.lock().unwrap();
+            *open = true;
+            release_gate.1.notify_all();
+        }
+        wait_for(
+            &|| coord_done.load(Ordering::Acquire),
+            "coordinator woken after all 16 shards complete",
+        );
+        for w in workers {
+            w.join().expect("worker join");
+        }
+        coord_handle.join().expect("coordinator join");
+        assert!(coord_done.load(Ordering::Acquire));
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            1,
+            "completion_cv must fire exactly once when all 16 shards finish"
+        );
+
+        // Post-completion `abort()` (as run by `SchedulerAbortGuard::drop`) must emit ZERO broadcasts.
+        let one_before = sched.test_worker_notify_one_calls.load(Ordering::Acquire);
+        let all_before = sched.test_worker_notify_all_calls.load(Ordering::Acquire);
+        let comp_before = sched
+            .test_completion_notify_all_calls
+            .load(Ordering::Acquire);
+        sched.abort();
+        assert_eq!(
+            sched.test_worker_notify_one_calls.load(Ordering::Acquire),
+            one_before
+        );
+        assert_eq!(
+            sched.test_worker_notify_all_calls.load(Ordering::Acquire),
+            all_before
+        );
+        assert_eq!(
+            sched
+                .test_completion_notify_all_calls
+                .load(Ordering::Acquire),
+            comp_before
+        );
+
+        // 4. Deterministic parked-waiter verification for BOTH `abort()` and `fail()`:
+        //    ensure every worker AND the coordinator are genuinely blocked on `worker_cv` /
+        //    `completion_cv` BEFORE triggering terminal shutdown.
+        for trigger_fail in [false, true] {
+            let term_sched = Arc::new(MerkleScheduler::new(
+                store
+                    .open_trie_read_context(*EMPTY_TRIE_HASH)
+                    .expect("open trie_ctx"),
+                budgets,
+                false,
+                false,
+            ));
+            let mut term_workers = Vec::new();
+            let exited_workers = Arc::new(AtomicUsize::new(0));
+            for worker_idx in 0..6u8 {
+                let s = Arc::clone(&term_sched);
+                let ex = Arc::clone(&exited_workers);
+                term_workers.push(std::thread::spawn(move || {
+                    assert!(s.claim_next_shard(worker_idx, None).is_none());
+                    ex.fetch_add(1, Ordering::AcqRel);
+                }));
+            }
+            let term_coord_done = Arc::new(AtomicBool::new(false));
+            let term_coord = {
+                let s = Arc::clone(&term_sched);
+                let done = Arc::clone(&term_coord_done);
+                std::thread::spawn(move || {
+                    s.wait_until_done();
+                    done.store(true, Ordering::Release);
+                })
+            };
+            wait_for(
+                &|| {
+                    let st = term_sched.state.lock().unwrap();
+                    st.sleeping_workers == 6 && st.completion_waiters == 1
+                },
+                "parked workers and coordinator before terminal signal",
+            );
+            if trigger_fail {
+                term_sched.fail(None, StoreError::Custom("injected test error".to_string()));
+            } else {
+                term_sched.abort();
+            }
+            wait_for(
+                &|| {
+                    term_coord_done.load(Ordering::Acquire)
+                        && exited_workers.load(Ordering::Acquire) == 6
+                },
+                "all parked workers and coordinator woken by terminal signal",
+            );
+            for w in term_workers {
+                w.join().expect("term worker join");
+            }
+            term_coord.join().expect("term coord join");
+            assert_eq!(
+                term_sched
+                    .test_worker_notify_all_calls
+                    .load(Ordering::Acquire),
+                1
+            );
+            assert_eq!(
+                term_sched
+                    .test_completion_notify_all_calls
+                    .load(Ordering::Acquire),
+                1
+            );
+            if trigger_fail {
+                assert!(matches!(
+                    term_sched.take_error(),
+                    Some(StoreError::Custom(ref m)) if m == "injected test error"
+                ));
+            }
+        }
+    }
+
+    /// Exhaustive multi-thread stress test for budget-gated `MerkleScheduler` signaling across
+    /// 1-, 2-, 6-, and 16-thread pools: heavy urgent bursts, rapid concurrent phase promotions,
+    /// deferred flush transitions, zero-work blocks, mid-flight aborts, and mid-flight worker
+    /// panics — verifying zero lost wakeups and zero deadlocks.
+    #[test]
+    fn merkle_scheduler_stress_zero_lost_wakeups_and_deadlocks() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("open trie_ctx");
+
+        for num_threads in [1usize, 2, 6, 16] {
+            let budgets = MerkleWorkerBudgets::for_host(num_threads, num_threads);
+            let pool = Blockchain::build_merkle_pool_with_threads(num_threads);
+
+            // A. Heavy urgent bursts + rapid phase promotions + deferred flush handoff.
+            for round in 0..40usize {
+                let sched = Arc::new(MerkleScheduler::new(
+                    trie_ctx.clone(),
+                    budgets,
+                    false,
+                    false,
+                ));
+                let counters = Arc::new(SubtrieTestCounters::default());
+                let remaining_steps: Arc<[AtomicUsize; 16]> = Arc::new(std::array::from_fn(|i| {
+                    AtomicUsize::new(2 + ((round + i) % 5))
+                }));
+                let routing_done_by_shard: Arc<[AtomicBool; 16]> =
+                    Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
+
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_w = Arc::clone(&sched);
+                        let counters_w = Arc::clone(&counters);
+                        let steps_w = Arc::clone(&remaining_steps);
+                        let routed_w = Arc::clone(&routing_done_by_shard);
+                        s.spawn(move |_| {
+                            let mut next =
+                                sched_w.claim_next_shard(worker_idx as u8, Some(&counters_w));
+                            while let Some((shard_idx, phase)) = next {
+                                let idx = shard_idx as usize;
+                                let outcome = if phase == SchedulerPhase::Drain
+                                    && sched_w.all_routing_finished()
+                                    && steps_w[idx].load(Ordering::Acquire) == 0
+                                {
+                                    StepOutcome::completed()
+                                } else {
+                                    let prev = {
+                                        let mut cur = steps_w[idx].load(Ordering::Acquire);
+                                        loop {
+                                            let Some(next_val) = cur.checked_sub(1) else {
+                                                break 0;
+                                            };
+                                            match steps_w[idx].compare_exchange_weak(
+                                                cur,
+                                                next_val,
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                            ) {
+                                                Ok(v) => break v,
+                                                Err(actual) => cur = actual,
+                                            }
+                                        }
+                                    };
+                                    if phase == SchedulerPhase::Drain
+                                        && prev <= 1
+                                        && !routed_w[idx].swap(true, Ordering::AcqRel)
+                                    {
+                                        sched_w.finish_shard_routing();
+                                    }
+                                    match (round + idx + prev) % 4 {
+                                        0 => StepOutcome {
+                                            still_urgent: prev > 1,
+                                            still_flush: false,
+                                            deferred_flush: phase == SchedulerPhase::ExecWarming,
+                                            completed: false,
+                                        },
+                                        1 => StepOutcome {
+                                            still_urgent: false,
+                                            still_flush: prev > 1,
+                                            deferred_flush: false,
+                                            completed: false,
+                                        },
+                                        2 => StepOutcome {
+                                            still_urgent: prev > 1,
+                                            still_flush: prev > 1,
+                                            deferred_flush: false,
+                                            completed: false,
+                                        },
+                                        _ => StepOutcome {
+                                            still_urgent: phase == SchedulerPhase::Drain
+                                                && prev <= 1,
+                                            still_flush: false,
+                                            deferred_flush: prev > 1,
+                                            completed: false,
+                                        },
+                                    }
+                                };
+                                next = sched_w.release_and_claim_next_shard(
+                                    shard_idx,
+                                    outcome,
+                                    worker_idx as u8,
+                                    Some(&counters_w),
+                                );
+                            }
+                        });
+                    }
+
+                    // Concurrent warmer thread firing `notify_warming_done` while coordinator
+                    // hammers urgent masks and transitions into drain.
+                    let sched_warm = Arc::clone(&sched);
+                    let warm_thread = std::thread::spawn(move || {
+                        if round % 3 == 0 {
+                            std::thread::yield_now();
+                        }
+                        sched_warm.notify_warming_done();
+                    });
+
+                    for burst in 0..24u16 {
+                        let mask = 1u16 << ((burst as usize + round) & 15)
+                            | (1u16 << (((burst as usize) * 3 + round) & 15));
+                        sched.notify_urgent_mask(mask);
+                        if burst == 10 {
+                            sched.enter_drain();
+                        }
+                    }
+                    sched.enter_drain();
+                    sched.notify_urgent_mask(0xFFFF);
+                    let watchdog_done =
+                        Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                    let timed_out = Arc::new(AtomicBool::new(false));
+                    let watchdog = {
+                        let sched_wd = Arc::clone(&sched);
+                        let done_wd = Arc::clone(&watchdog_done);
+                        let to_wd = Arc::clone(&timed_out);
+                        std::thread::spawn(move || {
+                            let guard = done_wd.0.lock().unwrap();
+                            let (guard, wait_res) = done_wd
+                                .1
+                                .wait_timeout_while(guard, Duration::from_secs(10), |done| !*done)
+                                .unwrap();
+                            if !*guard && wait_res.timed_out() {
+                                to_wd.store(true, Ordering::Release);
+                                sched_wd.abort();
+                            }
+                        })
+                    };
+                    sched.wait_until_done();
+                    {
+                        let mut done = watchdog_done.0.lock().unwrap();
+                        *done = true;
+                        watchdog_done.1.notify_all();
+                    }
+                    watchdog.join().expect("watchdog join");
+                    warm_thread.join().expect("warm thread");
+                    assert!(
+                        !timed_out.load(Ordering::Acquire),
+                        "scheduler deadlocked/lost wakeup (threads={num_threads}, round={round})"
+                    );
+                });
+
+                let st = sched.state.lock().unwrap();
+                assert_eq!(
+                    st.completed_mask, 0xFFFF,
+                    "all 16 shards must complete (threads={num_threads}, round={round})"
+                );
+                assert_eq!(st.sleeping_workers, 0);
+                assert_eq!(st.completion_waiters, 0);
+                assert!(
+                    counters
+                        .max_warming_concurrent_workers
+                        .load(Ordering::Acquire)
+                        <= budgets.exec_warming
+                );
+                assert!(
+                    counters
+                        .max_post_warm_concurrent_workers
+                        .load(Ordering::Acquire)
+                        <= budgets.exec_post_warm
+                );
+                assert!(counters.max_concurrent_workers.load(Ordering::Acquire) <= budgets.drain);
+            }
+
+            // B. Zero-work blocks on real `run_merkle_worker_loop`.
+            for _ in 0..10 {
+                let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_ref = &sched;
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(sched_ref, worker_idx as u8, None);
+                        });
+                    }
+                    sched.enter_drain();
+                    for i in 0..16u8 {
+                        sched.push_request_unnotified(i, WorkerRequest::FinishRouting);
+                        sched.push_request_unnotified(i, WorkerRequest::CollectState);
+                    }
+                    sched.notify_urgent_mask(0xFFFF);
+                    sched.wait_until_done();
+                });
+                assert!(sched.take_error().is_none());
+                assert_eq!(sched.take_collected().expect("collected").len(), 16);
+            }
+
+            // C. Mid-flight abort while coordinator is waiting on `completion_cv`.
+            for round in 0..10usize {
+                let sched = Arc::new(MerkleScheduler::new(
+                    trie_ctx.clone(),
+                    budgets,
+                    false,
+                    false,
+                ));
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_w = Arc::clone(&sched);
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(&sched_w, worker_idx as u8, None);
+                        });
+                    }
+                    let sched_abort = Arc::clone(&sched);
+                    let aborter = std::thread::spawn(move || {
+                        if round % 2 == 0 {
+                            std::thread::yield_now();
+                        }
+                        sched_abort.abort();
+                    });
+                    sched.notify_urgent_mask(0x000F);
+                    sched.wait_until_done();
+                    aborter.join().expect("aborter");
+                });
+                assert!(sched.is_shutdown());
+            }
+
+            // D. Mid-flight worker panic with panicking payload Drop while coordinator waits.
+            for round in 0..10usize {
+                let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+                pool.in_place_scope(|s| {
+                    for worker_idx in 0..budgets.drain {
+                        let sched_ref = &sched;
+                        s.spawn(move |_| {
+                            run_merkle_worker_loop(sched_ref, worker_idx as u8, None);
+                        });
+                    }
+                    let panic_shard = (round % 16) as u8;
+                    sched.push_request_unnotified(
+                        panic_shard,
+                        WorkerRequest::TestPanicWithDroppingPayload,
+                    );
+                    sched.notify_urgent_mask(1u16 << panic_shard);
+                    sched.wait_until_done();
+                });
+                assert!(matches!(
+                    sched.take_error(),
+                    Some(StoreError::Custom(ref m)) if m.contains("panicked")
+                ));
+            }
+        }
     }
 }

@@ -42,6 +42,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     mem,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// Storage mapping from slot key to value.
@@ -643,6 +644,166 @@ pub struct PrefixSimResult {
     pub total_gas_used: u64,
 }
 
+/// Number of taken jumps between periodic progress-heartbeat updates on the atomic cancellation
+/// fast path (all stop flags and cutoffs are polled inline on every taken jump).
+pub(crate) const ATOMIC_CANCEL_STRIDE: u32 = 64;
+
+/// Generation-tagged microsecond progress heartbeat updated periodically from the atomic
+/// cancellation fast path (`(generation << 32) | ts_us_u32`) without invoking arbitrary callbacks
+/// or invalidating `Memory::cached_base` / `TcoSlotCache`.
+#[derive(Clone, Copy)]
+pub struct AtomicProgressHeartbeat<'a> {
+    pub slot: &'a AtomicU64,
+    pub generation: u32,
+    pub epoch: std::time::Instant,
+}
+
+impl AtomicProgressHeartbeat<'_> {
+    /// Records a monotonic generation-guarded microsecond progress sample via relaxed CAS.
+    #[inline]
+    pub fn record(&self) {
+        let ts_us = self.epoch.elapsed().as_micros();
+        let ts_u32 = u32::try_from(ts_us).unwrap_or(u32::MAX).max(1);
+        let new_packed = (u64::from(self.generation) << 32) | u64::from(ts_u32);
+        let new_ts = new_packed & 0xffff_ffff;
+        let expected_gen = u64::from(self.generation);
+        let mut cur = self.slot.load(Ordering::Relaxed);
+        while (cur >> 32) == expected_gen && (cur & 0xffff_ffff) < new_ts {
+            match self.slot.compare_exchange_weak(
+                cur,
+                new_packed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// Optional pure-atomic position cutoff (`armed == position || executed > position`), used by
+/// upfront-discovered heavy warmer runs so they abort as soon as canonical execution reaches
+/// `position`.
+#[derive(Clone, Copy)]
+pub struct AtomicPositionCutoff<'a> {
+    pub armed: &'a AtomicUsize,
+    pub executed: &'a AtomicUsize,
+    pub position: usize,
+}
+
+impl AtomicPositionCutoff<'_> {
+    #[inline]
+    pub fn is_reached(&self) -> bool {
+        self.armed.load(Ordering::Acquire) == self.position
+            || self.executed.load(Ordering::Acquire) > self.position
+    }
+}
+
+/// Pure-atomic cooperative cancellation descriptor for speculative warmers.
+///
+/// Unlike [`VM::cancel_check`] (which accepts an arbitrary `dyn Fn() -> bool` that may inspect
+/// VM state, touch retained `Memory` clones, or panic/unwind and therefore disables jump
+/// superinstructions so every taken jump polls at the exact `JUMP`/`JUMPI` boundary),
+/// `AtomicCancel` only performs pure atomic flag loads and an optional relaxed atomic progress
+/// heartbeat. Because it can never mutate `Memory`, rehash `GeneralizedDatabase` maps, or unwind,
+/// the TCO interpreter keeps all jump superinstructions active and polls all stop conditions
+/// inline on every taken jump without spilling registers, refreshing `Memory::cached_base`, or
+/// clearing `TcoSlotCache` unless cancelled. On cancellation inside a fused jump superinstruction
+/// (`PUSH1/2+JUMP/JUMPI`, `ISZERO+PUSH1/2+JUMPI`, `EQ+PUSH1/2+JUMPI`), TCO spills a consistent,
+/// resumable fusion-entry checkpoint (`pc`, `gas_remaining`, `stack.offset` immediately before
+/// the pure fused prefix).
+#[derive(Clone, Copy)]
+pub struct AtomicCancel<'a> {
+    /// Primary flag checked inline on every taken jump (e.g. `overlay.done` or `cancelled`).
+    pub primary: &'a AtomicBool,
+    /// Optional secondary flags checked inline on every taken jump alongside `primary`.
+    pub extra: [Option<&'a AtomicBool>; 3],
+    /// Optional position cutoff checked inline on every taken jump for upfront-discovered heavy
+    /// warmer runs.
+    pub cutoff: Option<AtomicPositionCutoff<'a>>,
+    /// Optional generation-tagged progress heartbeat updated every [`ATOMIC_CANCEL_STRIDE`]
+    /// taken jumps.
+    pub progress: Option<AtomicProgressHeartbeat<'a>>,
+}
+
+impl<'a> AtomicCancel<'a> {
+    /// Creates a single-flag atomic cancellation check with no extras or progress heartbeat.
+    #[inline]
+    pub const fn from_flag(primary: &'a AtomicBool) -> Self {
+        Self {
+            primary,
+            extra: [None, None, None],
+            cutoff: None,
+            progress: None,
+        }
+    }
+
+    /// Returns `true` if `primary`, any secondary flag, or the optional position cutoff holds.
+    #[inline(always)]
+    pub fn is_cancelled(&self) -> bool {
+        if self.primary.load(Ordering::Relaxed) {
+            return true;
+        }
+        for flag in self.extra {
+            if let Some(f) = flag
+                && f.load(Ordering::Relaxed)
+            {
+                return true;
+            }
+        }
+        self.cutoff.is_some_and(|c| c.is_reached())
+    }
+
+    /// Returns `true` if an optional progress heartbeat is configured.
+    #[inline]
+    pub const fn has_progress(&self) -> bool {
+        self.progress.is_some()
+    }
+
+    /// Records the optional progress heartbeat and reloads `countdown`. Called out-of-line every
+    /// [`ATOMIC_CANCEL_STRIDE`] taken jumps when `progress` is installed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_progress_and_reset(&self, countdown: &mut u32) {
+        if let Some(hb) = self.progress {
+            *countdown = ATOMIC_CANCEL_STRIDE;
+            hb.record();
+        } else {
+            *countdown = u32::MAX;
+        }
+    }
+
+    /// Polls all cancellation flags and periodically updates the optional progress heartbeat
+    /// (recording on the first call and every [`ATOMIC_CANCEL_STRIDE`] calls thereafter). Used on
+    /// non-TCO / slow paths (canonical `OpJumpHandler`/`OpJumpIHandler` and EIP-7702
+    /// authorization processing) so active warmers never appear stalled there.
+    #[inline]
+    pub(crate) fn poll_with_progress(&self) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        if let Some(hb) = self.progress {
+            thread_local! {
+                static SLOW_PROGRESS_CTR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            }
+            let tick = SLOW_PROGRESS_CTR.with(|c| {
+                let cur = c.get();
+                c.set(cur.wrapping_add(1));
+                cur
+            });
+            // Always record on a fresh claim (`ts == 0`) so consecutive claims on the same
+            // worker never wait up to `ATOMIC_CANCEL_STRIDE - 1` polls for their first sample.
+            if (hb.slot.load(Ordering::Relaxed) & 0xffff_ffff) == 0
+                || (tick & (ATOMIC_CANCEL_STRIDE - 1)) == 0
+            {
+                hb.record();
+            }
+        }
+        false
+    }
+}
+
 /// Per-TCO-chain hot caches invalidated immediately upon exiting TCO in `run_dispatch_tco`.
 ///
 /// # Safety & Aliasing Invariants
@@ -674,6 +835,7 @@ pub(crate) struct TcoSlotCache {
     pub(crate) cached_to_account: *mut crate::account::LevmAccount,
     pub(crate) last_slot_ptr: *mut U256,
     pub(crate) last_access_ptr: *mut SlotAccess,
+    pub(crate) progress_countdown: u32,
     pub(crate) is_native_keccak: bool,
     pub(crate) has_tx_reads: bool,
 }
@@ -692,6 +854,7 @@ impl Default for TcoSlotCache {
             cached_to_account: core::ptr::null_mut(),
             last_slot_ptr: core::ptr::null_mut(),
             last_access_ptr: core::ptr::null_mut(),
+            progress_countdown: 0,
             is_native_keccak: false,
             has_tx_reads: false,
         }
@@ -799,9 +962,13 @@ pub struct VM<'a> {
     /// Frame transaction context (EIP-8141). Set when executing a frame tx.
     pub frame_tx_context: Option<FrameTxContext>,
     /// Optional cooperative cancellation callback checked on control-flow jumps (`JUMP`/`JUMPI`).
-    /// Always `None` during canonical execution (zero overhead); set by speculative warmers so
-    /// CPU-heavy transactions abort immediately once canonical execution finishes.
+    /// Always `None` during canonical execution (zero overhead); general callback contract that
+    /// supports arbitrary closures (including memory inspection or unwind).
     pub cancel_check: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Optional pure-atomic cooperative cancellation descriptor for speculative warmers.
+    /// Always `None` during canonical execution (zero overhead); keeps TCO jump superinstructions
+    /// active and avoids per-jump register spills, memory base refreshes, and slot-cache clears.
+    pub cancel_atomic: Option<AtomicCancel<'a>>,
     /// Whether this VM invocation is a speculative warming/prewarming run rather than canonical
     /// demand execution (keeps EIP-7702 authority cache insertions in the bounded probationary
     /// tier so speculative runs cannot evict demand-verified authorities).
@@ -1317,6 +1484,7 @@ impl<'a> VM<'a> {
             initcode_pool: Vec::new(),
             vm_type,
             cancel_check: None,
+            cancel_atomic: None,
             speculative: false,
             preserve_top_level_backup,
             state_gas_used: 0,
@@ -3531,14 +3699,19 @@ impl<'a> VM<'a> {
             self.ensure_current_frame_basic_blocks();
         }
         let cancel_check = self.cancel_check;
+        let cancel_atomic = self.cancel_atomic;
+        let mut progress_countdown: u32 = if cancel_atomic.is_some_and(|a| a.has_progress()) {
+            1
+        } else {
+            u32::MAX
+        };
         #[cfg(feature = "debug")]
         let debug_enabled = self.debug_mode.enabled;
         #[cfg(not(feature = "debug"))]
         let debug_enabled = false;
-        // Disable jump superinstruction fusion when `cancel_check` is installed so every taken
-        // `JUMP`/`JUMPI` polls cancellation at the exact `JUMP`/`JUMPI` opcode boundary (matching
-        // canonical `run_dispatch` and `run_dispatch_tco` identically even under quickening).
-        let allow_jump_fusion = !debug_enabled && cancel_check.is_none();
+        // Disable jump superinstruction fusion when cancellation is installed so every taken
+        // `JUMP`/`JUMPI` polls cancellation cleanly in `run_dispatch_fast`.
+        let allow_jump_fusion = !debug_enabled && cancel_check.is_none() && cancel_atomic.is_none();
 
         loop {
             // Repair backing memory at loop entry (matches `run_dispatch` and `run_dispatch_tco`)
@@ -4125,6 +4298,9 @@ impl<'a> VM<'a> {
                                 let dest = dest_u256.0[0] as usize;
                                 if bytecode.is_valid_jumpdest(dest) {
                                     if let Some(check) = cancel_check {
+                                        if cancel_atomic.is_some_and(|a| a.poll_with_progress()) {
+                                            break InnerExit::Cancelled;
+                                        }
                                         match poll_cancel_fast(
                                             check,
                                             &mut frame.pc,
@@ -4138,6 +4314,16 @@ impl<'a> VM<'a> {
                                             Ok(true) => break InnerExit::Cancelled,
                                             Ok(false) => {}
                                             Err(err) => break InnerExit::Error(err),
+                                        }
+                                    } else if let Some(atomic) = cancel_atomic {
+                                        if atomic.is_cancelled() {
+                                            break InnerExit::Cancelled;
+                                        }
+                                        let rem = progress_countdown.wrapping_sub(1);
+                                        progress_countdown = rem;
+                                        if rem == 0 {
+                                            atomic
+                                                .record_progress_and_reset(&mut progress_countdown);
                                         }
                                     }
                                     gas -= 8;
@@ -4167,6 +4353,9 @@ impl<'a> VM<'a> {
                                 let dest = dest_u256.0[0] as usize;
                                 if bytecode.is_valid_jumpdest(dest) {
                                     if let Some(check) = cancel_check {
+                                        if cancel_atomic.is_some_and(|a| a.poll_with_progress()) {
+                                            break InnerExit::Cancelled;
+                                        }
                                         match poll_cancel_fast(
                                             check,
                                             &mut frame.pc,
@@ -4180,6 +4369,16 @@ impl<'a> VM<'a> {
                                             Ok(true) => break InnerExit::Cancelled,
                                             Ok(false) => {}
                                             Err(err) => break InnerExit::Error(err),
+                                        }
+                                    } else if let Some(atomic) = cancel_atomic {
+                                        if atomic.is_cancelled() {
+                                            break InnerExit::Cancelled;
+                                        }
+                                        let rem = progress_countdown.wrapping_sub(1);
+                                        progress_countdown = rem;
+                                        if rem == 0 {
+                                            atomic
+                                                .record_progress_and_reset(&mut progress_countdown);
                                         }
                                     }
                                     gas -= 10;
@@ -5564,6 +5763,7 @@ impl<'a> VM<'a> {
             validation_observer: ValidationObserver::disabled(),
             frame_tx_context: None,
             cancel_check: None,
+            cancel_atomic: None,
             speculative: false,
             #[cfg(all(
                 feature = "nightly-tco",
@@ -5575,10 +5775,13 @@ impl<'a> VM<'a> {
         }
     }
 
-    /// Returns true if an optional cooperative cancellation callback has fired.
+    /// Returns true if an optional cooperative cancellation callback or atomic flag has fired.
+    /// On the atomic path, also updates the optional progress heartbeat periodically so long
+    /// non-bytecode work (such as EIP-7702 authorization loops) never looks stalled.
     #[inline(always)]
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel_check.is_some_and(|check| check())
+        self.cancel_atomic.is_some_and(|a| a.poll_with_progress())
+            || self.cancel_check.is_some_and(|check| check())
     }
 
     pub fn state_gas_reservoir(&self) -> u64 {

@@ -78,7 +78,9 @@ use ethrex_levm::tracing::LevmCallTracer;
 use ethrex_levm::utils::get_base_fee_per_blob_gas;
 use ethrex_levm::utils::intrinsic_gas_floor;
 use ethrex_levm::validation_observer::FrameSimViolation;
-use ethrex_levm::vm::{Substate, VMType};
+#[cfg(feature = "rayon")]
+use ethrex_levm::vm::AtomicPositionCutoff;
+use ethrex_levm::vm::{AtomicCancel, Substate, VMType};
 use ethrex_levm::{
     Environment,
     errors::{ExecutionReport, TxResult, VMError},
@@ -92,11 +94,13 @@ use rayon::slice::ParallelSlice;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::min;
 use std::sync::Arc;
+#[cfg(any(feature = "rayon", test))]
+use std::sync::Condvar;
 #[cfg(feature = "rayon")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Tracing target of the per-block event that names the executor chosen for a block
 /// (`path`: `parallel` or `sequential`) and, for the sequential one, the first
@@ -1027,45 +1031,6 @@ const OVERLAY_MAX_DEFERRED_PUBLISHES: usize = 8;
 #[cfg(feature = "rayon")]
 const OVERLAY_MAX_DEFERRED_SLOTS: usize = 128;
 
-/// Maximum time canonical execution will wait for a single already-in-flight warmer worker on a
-/// standard (`1.5M..3M` gas) or freshly-started transaction before falling back to executing it
-/// directly.
-const IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
-
-/// Cumulative cap across a single block on time Core 0 may spend waiting for standard
-/// (`< 3 Mgas` or freshly-started) in-flight warmer workers so multiple conflicting or slow
-/// speculative runs cannot stack stalls on warm blocks.
-const BLOCK_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
-
-/// Minimum transaction gas limit worth parking Core 0 on a condvar for an in-flight warmer run;
-/// cheaper transactions execute faster directly than waiting on a cross-thread wake.
-const IN_FLIGHT_WAIT_MIN_GAS: u64 = 1_500_000;
-
-/// Minimum worker head-start before Core 0 parks waiting; if a worker just started executing this
-/// slot, running directly on Core 0 avoids conflict risk and wastes less time.
-const IN_FLIGHT_MIN_ELAPSED: std::time::Duration = std::time::Duration::from_micros(300);
-
-/// Minimum transaction gas limit (`>= 3 Mgas`) eligible for progress-aware extended waiting when
-/// an in-flight worker already has a substantial head-start (`>= HEAVY_IN_FLIGHT_MIN_ELAPSED`).
-const HEAVY_IN_FLIGHT_WAIT_MIN_GAS: u64 = 3_000_000;
-
-/// Minimum worker head-start (`>= 3 ms`) before Core 0 grants an extended progress-aware wait on
-/// a heavy (`>= 3 Mgas`) transaction.
-const HEAVY_IN_FLIGHT_MIN_ELAPSED: std::time::Duration = std::time::Duration::from_millis(3);
-
-/// Maximum staleness of a worker's latest EVM jump progress sample for Core 0 to treat the
-/// worker as actively executing rather than stalled on a cold store read.
-const IN_FLIGHT_PROGRESS_FRESHNESS: std::time::Duration = std::time::Duration::from_millis(2);
-
-/// Hard per-transaction ceiling on progress-aware waiting for a single heavy (`>= 3 Mgas`) tx.
-/// Calibrated to TCO Core-0 speeds (~1.5–2.5 Ggas/s on warm CPU-bound txs) so Core 0 catches
-/// nearly-finished heavy workers without sitting idle longer than executing the tx directly.
-const HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
-
-/// Cumulative cap across a single block on time Core 0 may spend waiting for heavy (`>= 3 Mgas`)
-/// in-flight workers that already have a substantial head-start.
-const BLOCK_HEAVY_IN_FLIGHT_WAIT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
-
 /// Block header environment under which a pre-slot mempool transaction was speculatively warmed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrewarmHeaderEnv {
@@ -1794,6 +1759,23 @@ impl PrewarmedTxMap {
     }
 }
 
+#[cfg(test)]
+struct TestDropHook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl Drop for TestDropHook {
+    fn drop(&mut self) {
+        if let Some(hook) = self
+            .0
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            hook();
+        }
+    }
+}
+
 /// A transaction the block warmer ran after its sender's earlier transactions of the block,
 /// kept so execution can take its result instead of running it again: what it read, what it
 /// changed, and its outcome.
@@ -1831,6 +1813,8 @@ pub struct WarmedTx {
     /// Precomputed receipt `logs_bloom` calculated in parallel on warmer threads.
     logs_bloom: Option<Bloom>,
     report: ExecutionReport,
+    #[cfg(test)]
+    test_drop_hook: Option<TestDropHook>,
 }
 
 impl AccountReadCheck {
@@ -2134,6 +2118,8 @@ impl WarmedTx {
             base_is_parent_store,
             logs_bloom,
             report,
+            #[cfg(test)]
+            test_drop_hook: None,
         })
     }
 
@@ -2934,17 +2920,10 @@ struct OverlayLog {
     /// Commit IDs at which each address's storage was cleared by destruction, kept in
     /// ascending order so point-in-time snapshots always see the latest clear `<= snap_id`.
     cleared_storage: SeededHashMap<Address, Vec<usize>>,
-    /// Latest commit ID at which any storage slot of `Address` was modified in `slots`, used for
-    /// O(1) target-contract conflict checks before granting extended in-flight waits.
-    contract_last_slot_cid: SeededHashMap<Address, usize>,
 }
 
 #[cfg(feature = "rayon")]
 impl OverlayLog {
-    #[inline]
-    fn latest_contract_slot_cid(&self, address: Address) -> Option<usize> {
-        self.contract_last_slot_cid.get(&address).copied()
-    }
     #[inline]
     fn latest_account(&self, address: Address, max_cid: usize) -> Option<OverlayAccount> {
         let history = self.accounts.get(&address)?;
@@ -3074,7 +3053,6 @@ impl CommittedOverlay {
             }
         }
         for (key, val) in slots {
-            log.contract_last_slot_cid.insert(key.0, cid);
             let entry = log.slots.entry(key).or_default();
             if let Some(last) = entry.last_mut()
                 && last.0 == cid
@@ -3515,7 +3493,7 @@ const FAILED_LOW_YIELD_ROUNDS: usize = 3;
 /// Most later heavy transactions of the same sender a read-ahead discovers after finding a
 /// transaction cold (see [`chain_lookahead_candidates`]).
 #[cfg(feature = "rayon")]
-const MAX_CHAIN_LOOKAHEAD: usize = 3;
+const MAX_CHAIN_LOOKAHEAD: usize = 5;
 
 /// How many positions past a cold transaction a read-ahead looks for its sender's next heavy
 /// transactions.
@@ -3579,16 +3557,90 @@ impl Drop for ReadAheadPoolLease {
     }
 }
 
+const GAS_DIAGNOSTICS_ENV: &str = "ETHREX_GAS_DIAGNOSTICS";
+
+fn parse_gas_diagnostics_env(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => {
+            ::tracing::warn!(
+                value = raw,
+                "Ignoring unparseable {GAS_DIAGNOSTICS_ENV}; expected 1/0, true/false, yes/no, or on/off"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GAS_DIAGNOSTICS_OVERRIDE_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn detailed_pre_amsterdam_gas_diagnostics_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = GAS_DIAGNOSTICS_OVERRIDE_FOR_TEST.get() {
+        return forced;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_gas_diagnostics_env(std::env::var(GAS_DIAGNOSTICS_ENV).ok().as_deref())
+    })
+}
+
+/// Whether the sequential `execute_block_pipeline` path should allocate and populate
+/// `BlockExecutionResult::tx_gas_breakdowns`.
+///
+/// Always `true` on Amsterdam+ (preserves EIP-8037 2D gas-dimension diagnostics); `false` by
+/// default on pre-Amsterdam unless opted in via `ETHREX_GAS_DIAGNOSTICS=1` (on a gas mismatch,
+/// `log_gas_used_mismatch` still emits its one-line error summary).
+fn should_collect_pipeline_gas_breakdowns(is_amsterdam: bool) -> bool {
+    is_amsterdam || detailed_pre_amsterdam_gas_diagnostics_enabled()
+}
+
+/// Registers a process-wide callback invoked on each persistent worker thread spawned by LEVM's
+/// process-lifetime warming pools (`read-ahead` and `warm-rewarm`), allowing storage backends
+/// (such as RocksDB with `io_uring`) to register those threads for inline batched reads.
+///
+/// Only the first hook installed takes effect. Install before either pool is lazily built
+/// (for example at process startup or during `Blockchain` construction).
+#[cfg(feature = "rayon")]
+static PERSISTENT_WORKER_START_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+#[cfg(feature = "rayon")]
+pub fn set_persistent_worker_start_hook(hook: fn()) -> bool {
+    PERSISTENT_WORKER_START_HOOK.set(hook).is_ok()
+}
+
+#[cfg(not(feature = "rayon"))]
+pub fn set_persistent_worker_start_hook(_hook: fn()) -> bool {
+    false
+}
+
+#[cfg(feature = "rayon")]
+fn build_read_ahead_pool_with_hook(
+    hook: Option<fn()>,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let mut builder = rayon::ThreadPoolBuilder::new()
+        .num_threads(READ_AHEAD_THREADS)
+        .thread_name(|i| format!("read-ahead-{i}"));
+    if let Some(hook) = hook {
+        builder = builder.start_handler(move |_| hook());
+    }
+    builder.build()
+}
+
 /// The read-ahead threads, kept for the life of the process so a block starts none.
 #[cfg(feature = "rayon")]
 fn read_ahead_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(READ_AHEAD_THREADS)
-            .thread_name(|i| format!("read-ahead-{i}"))
-            .build()
-        {
+        match build_read_ahead_pool_with_hook(PERSISTENT_WORKER_START_HOOK.get().copied()) {
             Ok(pool) => Some(pool),
             Err(err) => {
                 warn_contained(|| {
@@ -3932,18 +3984,17 @@ fn chain_lookahead_candidates<'a>(
 /// The position a Wave-1 warming run of the transaction at `position` posts for a read-ahead
 /// once [`READ_AHEAD_AFTER_COLD_READS`] of its reads wait on the disk, or `None` when it posts
 /// none. Only a run that `arms` read-ahead, of a heavy transaction (at least [`HEAVY_UNIT_GAS`])
-/// whose result it publishes (`in_flight`), posts; a split-out transaction does not. A sender's
-/// whole group posts for each of its heavy transactions, as the one it is running is the one
-/// execution will wait on.
+/// whose result it publishes (`in_flight`), posts. Both whole sender groups and the publishing
+/// first transaction of a split monster sender group satisfy `in_flight`, while non-publishing
+/// split tail units do not.
 #[cfg(feature = "rayon")]
 fn wave1_read_ahead_trigger(
     arms: bool,
-    split: bool,
     gas_limit: u64,
     in_flight: bool,
     position: usize,
 ) -> Option<usize> {
-    (arms && !split && gas_limit >= HEAVY_UNIT_GAS && in_flight).then_some(position)
+    (arms && gas_limit >= HEAVY_UNIT_GAS && in_flight).then_some(position)
 }
 
 /// Fetches `misses` through `store` in batches of at most [`UPFRONT_FETCH_CHUNK_KEYS`] keys,
@@ -4151,6 +4202,14 @@ impl ReadAhead {
     /// `armed`, so once Core 0 has armed `position` this never answers `false`.
     fn is_core0_active_or_past(&self, position: usize) -> bool {
         self.armed.load(Ordering::Acquire) == position || self.executed_past(position)
+    }
+
+    fn atomic_position_cutoff(&self, position: usize) -> AtomicPositionCutoff<'_> {
+        AtomicPositionCutoff {
+            armed: &self.armed,
+            executed: &self.executed,
+            position,
+        }
     }
 
     fn arm(&self, position: usize) {
@@ -5184,18 +5243,9 @@ fn coinbase_balance(
 #[derive(Default)]
 struct WarmedSlot {
     tx: Option<WarmedTx>,
+    #[cfg(feature = "rayon")]
     in_flight: bool,
-    in_flight_started: Option<std::time::Instant>,
-    /// Overlay commit ID against which the current in-flight worker started (`0` = parent store,
-    /// `usize::MAX` = multi-tx same-sender chain running on a local `GeneralizedDatabase`).
     #[cfg(feature = "rayon")]
-    in_flight_base_cid: usize,
-    /// Sender nonce observed by the in-flight worker before executing this tx, when known in O(1).
-    #[cfg(feature = "rayon")]
-    in_flight_sender_nonce: Option<u64>,
-    /// Set when the in-flight run has been invalidated or revoked so Core 0 wakes immediately
-    /// instead of waiting out its timeout.
-    in_flight_invalidated: bool,
     generation: u32,
     #[cfg(feature = "rayon")]
     checked_cid: usize,
@@ -5211,6 +5261,7 @@ struct WarmedSlot {
 #[derive(Default)]
 struct WarmedSlotEntry {
     slot: Mutex<WarmedSlot>,
+    #[cfg(test)]
     cvar: Condvar,
     #[cfg(feature = "rayon")]
     checked_cid: AtomicUsize,
@@ -5222,37 +5273,11 @@ struct WarmedSlotEntry {
     /// its sender (see [`WarmedTxs::read_ahead_chain`]), so no other read-ahead does so again.
     #[cfg(feature = "rayon")]
     chain_claimed: AtomicBool,
-    /// Generation-tagged microsecond timestamp packed as `(generation << 32) | ts_us_u32`
-    /// (`0` = no progress reported yet). Tagging with `slot.generation` prevents a revoked worker
-    /// from ever reporting progress for a replacement claim on the same slot.
-    in_flight_last_progress_us: AtomicU64,
-    #[cfg(test)]
-    waiters: AtomicUsize,
-}
-
-#[cfg(feature = "rayon")]
-#[inline]
-fn pack_progress_sample(generation: u32, ts_us: u64) -> u64 {
-    let ts_u32 = u32::try_from(ts_us).unwrap_or(u32::MAX).max(1);
-    (u64::from(generation) << 32) | u64::from(ts_u32)
-}
-
-#[inline]
-fn unpack_progress_sample(packed: u64, expected_generation: u32) -> u64 {
-    if packed == 0 {
-        return 0;
-    }
-    let gen_u32 = u32::try_from(packed >> 32).unwrap_or(0);
-    if gen_u32 != expected_generation {
-        return 0;
-    }
-    packed & u64::from(u32::MAX)
 }
 
 /// Panic-safe generation-guarded lease that marks a transaction slot `in_flight` while a warmer
-/// worker executes it, waking execution once the result is published or aborted. Comparing
-/// `generation` prevents Wave 1 and Wave 2 from clearing each other's ownership or overwriting
-/// newer results.
+/// worker executes it. Comparing `generation` prevents Wave 1 and Wave 2 from clearing each
+/// other's ownership or overwriting newer results.
 #[cfg(feature = "rayon")]
 struct InFlightGuard<'a> {
     results: &'a WarmedTxs,
@@ -5263,44 +5288,6 @@ struct InFlightGuard<'a> {
 
 #[cfg(feature = "rayon")]
 impl<'a> InFlightGuard<'a> {
-    /// Records active EVM execution progress for the slot owned by this guard (sampled every 64
-    /// jump checks so hot-path overhead stays negligible, and tagged with `self.generation` so a
-    /// revoked worker can never report progress for a replacement claim).
-    #[inline]
-    fn sample_progress(&self) {
-        thread_local! {
-            static SAMPLE_CTR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        }
-        let n = SAMPLE_CTR.with(|c| {
-            let next = c.get().wrapping_add(1);
-            c.set(next);
-            next
-        });
-        if (n & 63) == 0
-            && let Some(entry) = self.results.slots.get(self.position)
-        {
-            let new_packed =
-                pack_progress_sample(self.generation, self.results.progress_timestamp_us());
-            let new_ts = new_packed & 0xffff_ffff;
-            let expected_gen = u64::from(self.generation);
-            let mut cur = entry.in_flight_last_progress_us.load(Ordering::Relaxed);
-            // CAS-guarded by both `self.generation` and monotonic timestamp advance so neither a
-            // revoked worker nor a delayed parallel EIP-7702 recovery worker can move progress
-            // backward or overwrite a replacement claim's timestamp.
-            while (cur >> 32) == expected_gen && (cur & 0xffff_ffff) < new_ts {
-                match entry.in_flight_last_progress_us.compare_exchange_weak(
-                    cur,
-                    new_packed,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-    }
-
     fn finish(self, warmed: Option<WarmedTx>) {
         self.finish_if_not_aborted(warmed, None);
     }
@@ -5320,11 +5307,6 @@ impl<'a> InFlightGuard<'a> {
                 return;
             }
             slot.in_flight = false;
-            slot.in_flight_started = None;
-            slot.in_flight_base_cid = 0;
-            slot.in_flight_sender_nonce = None;
-            slot.in_flight_invalidated = false;
-            entry.in_flight_last_progress_us.store(0, Ordering::Relaxed);
             entry.in_flight.store(false, Ordering::Release);
             let aborted = abort.is_some_and(|flag| flag.load(Ordering::Acquire));
             if !aborted && let Some(warmed) = warmed {
@@ -5334,6 +5316,7 @@ impl<'a> InFlightGuard<'a> {
             let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
                 && slot.rewarm_count < MAX_CONFLICT_REWARMS;
             entry.ready_for_wave2.store(ready, Ordering::Release);
+            #[cfg(test)]
             entry.cvar.notify_all();
         }
     }
@@ -5348,15 +5331,11 @@ impl Drop for InFlightGuard<'_> {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.generation == self.generation {
                 slot.in_flight = false;
-                slot.in_flight_started = None;
-                slot.in_flight_base_cid = 0;
-                slot.in_flight_sender_nonce = None;
-                slot.in_flight_invalidated = false;
-                entry.in_flight_last_progress_us.store(0, Ordering::Relaxed);
                 entry.in_flight.store(false, Ordering::Release);
                 let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
                     && slot.rewarm_count < MAX_CONFLICT_REWARMS;
                 entry.ready_for_wave2.store(ready, Ordering::Release);
+                #[cfg(test)]
                 entry.cvar.notify_all();
             } else {
                 #[cfg(test)]
@@ -5374,8 +5353,6 @@ type UnhintedSeededView = (Arc<[AccountWrite]>, Arc<[SlotWrite]>, U256);
 /// One slot per transaction of a block, filled by the warmer and taken by execution.
 pub struct WarmedTxs {
     slots: Box<[WarmedSlotEntry]>,
-    /// Monotonic epoch used to encode lock-free microsecond progress timestamps on each slot.
-    created_at: std::time::Instant,
     /// How many of the block's transactions execution has finished.
     executed: AtomicUsize,
     /// Live committed intra-block state published by execution so idle warmer cores can
@@ -5403,17 +5380,6 @@ pub struct WarmedTxs {
     unhinted_seeded_views: std::sync::Mutex<Vec<UnhintedSeededView>>,
     #[cfg(feature = "rayon")]
     has_unhinted_seeded: AtomicBool,
-    /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend in [`Self::take_or_wait`]
-    /// on standard (`< 3 Mgas` or freshly-started) transactions.
-    wait_budget_ns_left: AtomicU64,
-    /// Remaining block-wide wait budget (in nanoseconds) Core 0 may spend waiting for heavy
-    /// (`>= 3 Mgas`) in-flight workers that already have a `>= 3 ms` head-start.
-    heavy_wait_budget_ns_left: AtomicU64,
-    /// Test-only override for `HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET` (ms; `0` uses the production cap)
-    /// so condvar wakeup and mid-wait stall tests can use generous deadlines immune to scheduler
-    /// jitter.
-    #[cfg(test)]
-    test_heavy_wait_cap_ms: AtomicU64,
     #[cfg(test)]
     test_prelaunch_limit_override: AtomicUsize,
     #[cfg(test)]
@@ -5436,7 +5402,6 @@ impl WarmedTxs {
             slots: (0..transactions)
                 .map(|_| WarmedSlotEntry::default())
                 .collect(),
-            created_at: std::time::Instant::now(),
             executed: AtomicUsize::new(0),
             #[cfg(feature = "rayon")]
             read_ahead: Arc::new(ReadAhead::new(overlay.clone())),
@@ -5450,14 +5415,6 @@ impl WarmedTxs {
             overlay,
             #[cfg(feature = "rayon")]
             parent_store: std::sync::OnceLock::new(),
-            wait_budget_ns_left: AtomicU64::new(
-                u64::try_from(BLOCK_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
-            ),
-            heavy_wait_budget_ns_left: AtomicU64::new(
-                u64::try_from(BLOCK_HEAVY_IN_FLIGHT_WAIT_BUDGET.as_nanos()).unwrap_or(u64::MAX),
-            ),
-            #[cfg(test)]
-            test_heavy_wait_cap_ms: AtomicU64::new(0),
             #[cfg(test)]
             test_prelaunch_limit_override: AtomicUsize::new(0),
             #[cfg(test)]
@@ -6178,15 +6135,13 @@ impl WarmedTxs {
 
     #[cfg(all(test, feature = "rayon"))]
     fn try_begin_in_flight(&self, position: usize) -> Option<InFlightGuard<'_>> {
-        self.try_begin_in_flight_with_meta(position, 0, None, None)
+        self.try_begin_in_flight_checked(position, None)
     }
 
     #[cfg(feature = "rayon")]
-    fn try_begin_in_flight_with_meta(
+    fn try_begin_in_flight_checked(
         &self,
         position: usize,
-        base_cid: usize,
-        sender_nonce: Option<u64>,
         abort_flag: Option<&AtomicBool>,
     ) -> Option<InFlightGuard<'_>> {
         let entry = self.slots.get(position)?;
@@ -6199,13 +6154,6 @@ impl WarmedTxs {
         }
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
-        slot.in_flight_started = Some(std::time::Instant::now());
-        slot.in_flight_base_cid = base_cid;
-        slot.in_flight_sender_nonce = sender_nonce;
-        slot.in_flight_invalidated = false;
-        entry
-            .in_flight_last_progress_us
-            .store(u64::from(slot.generation) << 32, Ordering::Release);
         entry.in_flight.store(true, Ordering::Release);
         entry.ready_for_wave2.store(false, Ordering::Release);
         #[cfg(test)]
@@ -6220,18 +6168,10 @@ impl WarmedTxs {
         })
     }
 
-    #[inline]
-    fn progress_timestamp_us(&self) -> u64 {
-        u64::try_from(self.created_at.elapsed().as_micros())
-            .unwrap_or(u64::MAX)
-            .max(1)
-    }
-
     /// Revokes any current in-flight worker on `position`, releasing slot ownership immediately
     /// via a generation bump so Wave 1 can claim the slot and publish the correct nonce chain
-    /// while the revoked worker's stale-generation `InFlightGuard` becomes a no-op, and wakes
-    /// Core 0 immediately if it is parked waiting on that slot. Returns `true` iff an active
-    /// in-flight claim was revoked.
+    /// while the revoked worker's stale-generation `InFlightGuard` becomes a no-op. Returns
+    /// `true` iff an active in-flight claim was revoked.
     #[cfg(feature = "rayon")]
     fn invalidate_in_flight(&self, position: usize) -> bool {
         if let Some(entry) = self.slots.get(position) {
@@ -6239,17 +6179,11 @@ impl WarmedTxs {
             if slot.in_flight {
                 slot.generation = slot.generation.wrapping_add(1);
                 slot.in_flight = false;
-                slot.in_flight_started = None;
-                slot.in_flight_base_cid = 0;
-                slot.in_flight_sender_nonce = None;
-                slot.in_flight_invalidated = true;
-                entry
-                    .in_flight_last_progress_us
-                    .store(u64::from(slot.generation) << 32, Ordering::Release);
                 entry.in_flight.store(false, Ordering::Release);
                 let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
                     && slot.rewarm_count < MAX_CONFLICT_REWARMS;
                 entry.ready_for_wave2.store(ready, Ordering::Release);
+                #[cfg(test)]
                 entry.cvar.notify_all();
                 return true;
             }
@@ -6260,8 +6194,10 @@ impl WarmedTxs {
     /// Atomically checks whether `slots[position]` holds a `WarmedTx` that is stale relative to
     /// `overlay` at `cid` — or is a split heavy-sender transaction waiting for its sender's
     /// committed nonce — and, if so, claims it for Wave-2 re-warming. Performs a lock-free
-    /// pre-check on `ready_for_wave2` and `checked_cid` before touching `overlay.log`, and
-    /// acquires `overlay.log` once before `slots[position]` to keep a strict lock order.
+    /// pre-check on `ready_for_wave2` and `checked_cid` before touching `overlay.log`, acquires
+    /// `overlay.log` once before `slots[position]` to keep a strict lock order, releases
+    /// `overlay.log` immediately after the final log lookup, and drops any retired `WarmedTx`
+    /// only after both locks have been released.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments)]
     fn try_claim_stale(
@@ -6289,17 +6225,20 @@ impl WarmedTxs {
         let sender_nonce_ok = known_nonce.is_none_or(|n| n == tx_nonce);
         let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.in_flight || slot.rewarm_count >= max_rewarms || slot.checked_cid >= cid {
+            drop(log);
             if slot.rewarm_count >= max_rewarms {
                 entry.ready_for_wave2.store(false, Ordering::Release);
             }
             return None;
         }
         if !sender_nonce_ok {
+            drop(log);
             slot.checked_cid = cid;
             entry.checked_cid.store(cid, Ordering::Release);
             return None;
         }
         if slot.tx.is_none() {
+            drop(log);
             if !slot.needs_overlay_warm || !exact_sender_nonce_committed {
                 if known_nonce.is_some() {
                     slot.checked_cid = cid;
@@ -6311,13 +6250,6 @@ impl WarmedTxs {
             entry.checked_cid.store(cid, Ordering::Release);
             slot.generation = slot.generation.wrapping_add(1);
             slot.in_flight = true;
-            slot.in_flight_started = Some(std::time::Instant::now());
-            slot.in_flight_base_cid = cid;
-            slot.in_flight_sender_nonce = known_nonce.or(Some(tx_nonce));
-            slot.in_flight_invalidated = false;
-            entry
-                .in_flight_last_progress_us
-                .store(u64::from(slot.generation) << 32, Ordering::Release);
             entry.in_flight.store(true, Ordering::Release);
             slot.rewarm_count = slot.rewarm_count.saturating_add(1);
             entry.ready_for_wave2.store(false, Ordering::Release);
@@ -6332,30 +6264,27 @@ impl WarmedTxs {
             .tx
             .as_ref()
             .is_some_and(|w| w.is_stale_with_log(&log, cid, coinbase));
+        drop(log);
         slot.checked_cid = cid;
         entry.checked_cid.store(cid, Ordering::Release);
         if !is_stale {
             return None;
         }
-        slot.tx = None;
+        let old_tx = slot.tx.take();
         slot.generation = slot.generation.wrapping_add(1);
         slot.in_flight = true;
-        slot.in_flight_started = Some(std::time::Instant::now());
-        slot.in_flight_base_cid = cid;
-        slot.in_flight_sender_nonce = known_nonce.or(Some(tx_nonce));
-        slot.in_flight_invalidated = false;
-        entry
-            .in_flight_last_progress_us
-            .store(u64::from(slot.generation) << 32, Ordering::Release);
         entry.in_flight.store(true, Ordering::Release);
         slot.rewarm_count = slot.rewarm_count.saturating_add(1);
         entry.ready_for_wave2.store(false, Ordering::Release);
-        Some(InFlightGuard {
+        let guard = InFlightGuard {
             results: self,
             position,
             generation: slot.generation,
             completed: false,
-        })
+        };
+        drop(slot);
+        drop(old_tx);
+        Some(guard)
     }
 
     #[cfg(feature = "rayon")]
@@ -6371,11 +6300,12 @@ impl WarmedTxs {
             entry
                 .ready_for_wave2
                 .store(slot.rewarm_count < MAX_CONFLICT_REWARMS, Ordering::Release);
+            #[cfg(test)]
             entry.cvar.notify_all();
         }
     }
 
-    #[cfg(feature = "rayon")]
+    #[cfg(all(test, feature = "rayon"))]
     fn take(&self, position: usize) -> Option<WarmedTx> {
         let entry = self.slots.get(position)?;
         let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6394,7 +6324,8 @@ impl WarmedTxs {
     }
 
     /// Takes the warmed transaction at `position` without waiting or parking on a contended slot
-    /// lock (e.g. if a Wave-2 worker currently holds it in `try_claim_stale`).
+    /// lock (e.g. if a Wave-2 worker currently holds it in `try_claim_stale`) or on an in-flight
+    /// warmer worker.
     fn take_now(&self, position: usize) -> Option<WarmedTx> {
         let entry = self.slots.get(position)?;
         let mut slot = match entry.slot.try_lock() {
@@ -6406,358 +6337,6 @@ impl WarmedTxs {
         #[cfg(feature = "rayon")]
         entry.ready_for_wave2.store(false, Ordering::Release);
         taken
-    }
-
-    /// Computes the progress-aware wait timeout `(timeout, uses_heavy_budget)` for an in-flight
-    /// worker that has already been executing for `elapsed`.
-    ///
-    /// - Heavy transactions (`>= 3 Mgas`) whose worker already has a substantial head-start
-    ///   (`>= 3 ms`), has reported active EVM execution progress (`has_progress`), and has no
-    ///   post-snapshot storage write on its target contract (`!target_slot_conflict`) scale
-    ///   conservatively with worker progress (`elapsed / 2`, capped by `min(gas/4000 µs, 2 ms)`)
-    ///   under the dedicated heavy block budget (`3 ms`) so Core 0 catches nearly-finished heavy
-    ///   workers without idling longer than executing the tx directly on TCO Core 0.
-    /// - Standard (`1.5M..3M` gas), freshly-started (`< 3 ms`), stalled (`!has_progress`), or
-    ///   target-conflicted transactions remain capped at the 1 ms per-tx / 1 ms per-block budget
-    ///   so normal or conflicting blocks never stall.
-    fn wait_budget_for_elapsed(
-        &self,
-        tx_gas_limit: u64,
-        elapsed: std::time::Duration,
-        has_progress: bool,
-        target_slot_conflict: bool,
-    ) -> Option<(std::time::Duration, bool)> {
-        if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS || elapsed < IN_FLIGHT_MIN_ELAPSED {
-            return None;
-        }
-        if tx_gas_limit >= HEAVY_IN_FLIGHT_WAIT_MIN_GAS
-            && elapsed >= HEAVY_IN_FLIGHT_MIN_ELAPSED
-            && has_progress
-            && !target_slot_conflict
-        {
-            let heavy_ns = self.heavy_wait_budget_ns_left.load(Ordering::Relaxed);
-            if heavy_ns > 0 {
-                #[cfg(test)]
-                let max_heavy_cap = {
-                    let override_ms = self.test_heavy_wait_cap_ms.load(Ordering::Relaxed);
-                    if override_ms > 0 {
-                        std::time::Duration::from_millis(override_ms)
-                    } else {
-                        HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET
-                    }
-                };
-                #[cfg(not(test))]
-                let max_heavy_cap = HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET;
-                let gas_cap =
-                    std::time::Duration::from_micros(tx_gas_limit / 4_000).min(max_heavy_cap);
-                let heavy_progress_cap = elapsed / 2;
-                let timeout = gas_cap
-                    .min(heavy_progress_cap)
-                    .min(std::time::Duration::from_nanos(heavy_ns));
-                if !timeout.is_zero() {
-                    return Some((timeout, true));
-                }
-            }
-        }
-        let budget_ns = self.wait_budget_ns_left.load(Ordering::Relaxed);
-        if budget_ns == 0 {
-            return None;
-        }
-        let progress_cap = elapsed
-            .saturating_mul(2)
-            .saturating_add(std::time::Duration::from_micros(500));
-        let gas_cap =
-            std::time::Duration::from_micros(tx_gas_limit / 2_000).min(IN_FLIGHT_WAIT_MAX_BUDGET);
-        let timeout = gas_cap
-            .min(progress_cap)
-            .min(std::time::Duration::from_nanos(budget_ns));
-        (!timeout.is_zero()).then_some((timeout, false))
-    }
-
-    /// Cheap O(1) conflict heuristic: returns `true` if the worker's overlay revision is unknown
-    /// (`usize::MAX`, e.g. continuation tx) while earlier transactions have committed, or if an
-    /// earlier transaction committed after `in_flight_base_cid` wrote any storage slot on `tx_to`,
-    /// keeping Core 0 on the short 1 ms budget instead of risking a wasted extended wait.
-    #[cfg(feature = "rayon")]
-    fn has_overlay_target_slot_conflict(&self, slot: &WarmedSlot, tx_to: Option<Address>) -> bool {
-        let cur_cid = self.overlay.commit_id.load(Ordering::Acquire);
-        if slot.in_flight_base_cid == usize::MAX {
-            return cur_cid > 0;
-        }
-        let Some(target) = tx_to else {
-            return false;
-        };
-        if cur_cid <= slot.in_flight_base_cid {
-            return false;
-        }
-        let Ok(log) = self.overlay.log.try_read() else {
-            return true;
-        };
-        log.latest_contract_slot_cid(target)
-            .is_some_and(|slot_cid| slot_cid > slot.in_flight_base_cid)
-    }
-
-    #[cfg(not(feature = "rayon"))]
-    fn has_overlay_target_slot_conflict(
-        &self,
-        _slot: &WarmedSlot,
-        _tx_to: Option<Address>,
-    ) -> bool {
-        false
-    }
-
-    /// Checks in O(1) (without blocking on overlay writes or hitting disk) whether an in-flight
-    /// worker on `slot` is already known to be invalidated by earlier canonical transactions in
-    /// `db` or `overlay`.
-    fn is_in_flight_stale_for(
-        &self,
-        slot: &WarmedSlot,
-        tx_sender: Address,
-        tx_nonce: u64,
-        tx_to: Option<Address>,
-        db: &GeneralizedDatabase,
-    ) -> bool {
-        if slot.in_flight_invalidated {
-            return true;
-        }
-        let is_destroyed = |status: &AccountStatus| {
-            matches!(
-                status,
-                AccountStatus::Destroyed | AccountStatus::DestroyedModified
-            )
-        };
-        if let Some(acct) = db
-            .current_accounts_state
-            .get(&tx_sender)
-            .or_else(|| db.initial_accounts_state.get(&tx_sender))
-            && (acct.info.nonce != tx_nonce || is_destroyed(&acct.status))
-        {
-            return true;
-        }
-        if let Some(target) = tx_to
-            && let Some(acct) = db
-                .current_accounts_state
-                .get(&target)
-                .or_else(|| db.initial_accounts_state.get(&target))
-            && is_destroyed(&acct.status)
-        {
-            return true;
-        }
-        #[cfg(feature = "rayon")]
-        {
-            if let Some(worker_nonce) = slot.in_flight_sender_nonce
-                && worker_nonce != tx_nonce
-            {
-                return true;
-            }
-            if slot.in_flight_base_cid != usize::MAX {
-                let cur_cid = self.overlay.commit_id.load(Ordering::Acquire);
-                if cur_cid > slot.in_flight_base_cid
-                    && let Ok(log) = self.overlay.log.try_read()
-                {
-                    if let Some(sender_acct) = log.latest_account(tx_sender, cur_cid)
-                        && (sender_acct.nonce != tx_nonce || sender_acct.destroyed)
-                    {
-                        return true;
-                    }
-                    if let Some(target) = tx_to
-                        && let Some(target_acct) = log.latest_account(target, cur_cid)
-                        && target_acct.destroyed
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    /// Takes the warmed transaction at `position`, waiting up to the progress-aware budget when a
-    /// warmer worker is already well into executing a heavy transaction and has not been
-    /// invalidated by earlier transactions in `db` or `overlay`.
-    ///
-    /// `deferred_target_slot_conflict` is evaluated lazily only when an in-flight heavy worker
-    /// actually qualifies for the extended budget, avoiding scanning Core 0's deferred overlay
-    /// buffer on ordinary transactions.
-    #[allow(clippy::too_many_arguments)]
-    fn take_or_wait_for(
-        &self,
-        position: usize,
-        tx_gas_limit: u64,
-        tx_sender: Address,
-        tx_nonce: u64,
-        tx_to: Option<Address>,
-        db: &GeneralizedDatabase,
-        deferred_target_slot_conflict: &dyn Fn() -> bool,
-    ) -> Option<WarmedTx> {
-        if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS {
-            return self.take_now(position);
-        }
-        self.take_or_wait_inner(
-            position,
-            Some(tx_gas_limit),
-            None,
-            Some((
-                tx_sender,
-                tx_nonce,
-                tx_to,
-                db,
-                deferred_target_slot_conflict,
-            )),
-        )
-    }
-
-    /// Convenience wrapper for tests without canonical `db` context.
-    #[cfg(test)]
-    fn take_or_wait(&self, position: usize, tx_gas_limit: u64) -> Option<WarmedTx> {
-        if tx_gas_limit < IN_FLIGHT_WAIT_MIN_GAS {
-            return self.take_now(position);
-        }
-        self.take_or_wait_inner(position, Some(tx_gas_limit), None, None)
-    }
-
-    #[cfg(test)]
-    fn take_or_wait_timeout(
-        &self,
-        position: usize,
-        timeout: std::time::Duration,
-    ) -> Option<WarmedTx> {
-        self.take_or_wait_inner(position, None, Some(timeout), None)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn take_or_wait_inner(
-        &self,
-        position: usize,
-        tx_gas_limit: Option<u64>,
-        fixed_timeout: Option<std::time::Duration>,
-        validity_ctx: Option<(
-            Address,
-            u64,
-            Option<Address>,
-            &GeneralizedDatabase,
-            &dyn Fn() -> bool,
-        )>,
-    ) -> Option<WarmedTx> {
-        #[cfg(feature = "rayon")]
-        if rayon::current_thread_index().is_some() {
-            return self.take(position);
-        }
-        let entry = self.slots.get(position)?;
-        let mut slot = match entry.slot.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        let freshness_us =
-            u64::try_from(IN_FLIGHT_PROGRESS_FRESHNESS.as_micros()).unwrap_or(u64::MAX);
-        let mut wait_start: Option<std::time::Instant> = None;
-        let mut deadline: Option<std::time::Instant> = None;
-        let mut wait_generation: Option<u32> = None;
-        let mut used_heavy_budget = false;
-        while slot.tx.is_none() && slot.in_flight {
-            if slot.in_flight_invalidated
-                || wait_generation.is_some_and(|gen_id| gen_id != slot.generation)
-            {
-                break;
-            }
-            if let Some((tx_sender, tx_nonce, tx_to, db, _)) = validity_ctx
-                && self.is_in_flight_stale_for(&slot, tx_sender, tx_nonce, tx_to, db)
-            {
-                break;
-            }
-            let now = std::time::Instant::now();
-            let last_prog_us = unpack_progress_sample(
-                entry.in_flight_last_progress_us.load(Ordering::Relaxed),
-                slot.generation,
-            );
-            let prog_age_us = self.progress_timestamp_us().saturating_sub(last_prog_us);
-            let has_progress = last_prog_us > 0 && prog_age_us <= freshness_us;
-            let dl = match deadline {
-                Some(dl) => {
-                    // Re-check progress freshness on every wake so a heavy worker that stalls on a
-                    // cold read mid-wait releases Core 0 promptly instead of holding the full
-                    // 25 ms heavy deadline.
-                    if used_heavy_budget && !has_progress {
-                        break;
-                    }
-                    dl
-                }
-                None => {
-                    let (effective_timeout, is_heavy) = if let Some(timeout) = fixed_timeout {
-                        (timeout, false)
-                    } else {
-                        let gas = tx_gas_limit.unwrap_or(0);
-                        let Some(started) = slot.in_flight_started else {
-                            break;
-                        };
-                        let elapsed = now.saturating_duration_since(started);
-                        let target_slot_conflict = gas >= HEAVY_IN_FLIGHT_WAIT_MIN_GAS
-                            && elapsed >= HEAVY_IN_FLIGHT_MIN_ELAPSED
-                            && has_progress
-                            && validity_ctx.is_some_and(|(_, _, tx_to, _, deferred_conflict)| {
-                                self.has_overlay_target_slot_conflict(&slot, tx_to)
-                                    || deferred_conflict()
-                            });
-                        let Some((timeout, is_heavy)) = self.wait_budget_for_elapsed(
-                            gas,
-                            elapsed,
-                            has_progress,
-                            target_slot_conflict,
-                        ) else {
-                            break;
-                        };
-                        (timeout, is_heavy)
-                    };
-                    used_heavy_budget = is_heavy;
-                    wait_start = Some(now);
-                    wait_generation = Some(slot.generation);
-                    let dl = now + effective_timeout;
-                    deadline = Some(dl);
-                    dl
-                }
-            };
-            let Some(remaining) = dl.checked_duration_since(now) else {
-                break;
-            };
-            if remaining.is_zero() {
-                break;
-            }
-            let wait_step = if used_heavy_budget {
-                let until_stale =
-                    std::time::Duration::from_micros(freshness_us.saturating_sub(prog_age_us) + 1);
-                remaining.min(until_stale)
-            } else {
-                remaining
-            };
-            #[cfg(test)]
-            entry.waiters.fetch_add(1, Ordering::Release);
-            let (next, wait_res) = entry
-                .cvar
-                .wait_timeout(slot, wait_step)
-                .unwrap_or_else(PoisonError::into_inner);
-            slot = next;
-            if wait_res.timed_out() && !used_heavy_budget {
-                break;
-            }
-        }
-        if let Some(started) = wait_start {
-            let waited_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            // Deduct actual waited time from the corresponding block-wide wait budget (saturating
-            // at 0). `AtomicU64::try_update` is not yet stabilized in `rust-toolchain.toml` (1.93.0).
-            let budget = if used_heavy_budget {
-                &self.heavy_wait_budget_ns_left
-            } else {
-                &self.wait_budget_ns_left
-            };
-            #[allow(deprecated)]
-            let _ = budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                Some(left.saturating_sub(waited_ns))
-            });
-        }
-        #[cfg(feature = "rayon")]
-        entry.ready_for_wave2.store(false, Ordering::Release);
-        slot.tx.take()
     }
 
     /// Whether execution has finished every transaction of `unit`, so warming it would only
@@ -7798,13 +7377,18 @@ fn select_tail_monster_prelaunch<'a>(
     .next()
 }
 
+/// Upper bound on persistent `warm-rewarm` worker threads, budgeted in RocksDB's
+/// `REGISTERED_THREADS` process-lifetime `io_uring` slot cap.
+#[cfg(feature = "rayon")]
+const MAX_WAVE2_REWARM_THREADS: usize = 3;
+
 /// Shared sizing helper for the Wave-2 conflict re-warm pool and Wave-1's core reservation.
 #[cfg(feature = "rayon")]
 fn wave2_pool_threads(fast_cpus: usize) -> usize {
     match fast_cpus {
         0..=7 => 1,
         8..=12 => 2,
-        _ => 3,
+        _ => MAX_WAVE2_REWARM_THREADS,
     }
 }
 
@@ -7911,6 +7495,21 @@ fn try_acquire_pool_lease(
     try_acquire_wave2_lease(lease_flag).map(|lease| (pool, lease))
 }
 
+#[cfg(feature = "rayon")]
+fn build_wave2_rewarm_pool_with_hook(
+    threads: usize,
+    hook: Option<fn()>,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let threads = threads.clamp(1, MAX_WAVE2_REWARM_THREADS);
+    let mut builder = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("warm-rewarm-{i}"));
+    if let Some(hook) = hook {
+        builder = builder.start_handler(move |_| hook());
+    }
+    builder.build()
+}
+
 /// Dedicated small thread pool for Wave-2 conflict re-warming so waiting/scanning never
 /// occupies global Rayon workers needed by the concurrent merkleizer.
 #[cfg(feature = "rayon")]
@@ -7918,11 +7517,10 @@ fn wave2_rewarm_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads = wave2_pool_threads(ethrex_common::utils::effective_fast_cpus());
-        match rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("warm-rewarm-{i}"))
-            .build()
-        {
+        match build_wave2_rewarm_pool_with_hook(
+            threads,
+            PERSISTENT_WORKER_START_HOOK.get().copied(),
+        ) {
             Ok(pool) => Some(pool),
             Err(err) => {
                 warn_contained(|| {
@@ -10366,7 +9964,12 @@ impl LEVM {
 
         let n_txs = block.body.transactions.len();
         let mut receipts = Vec::with_capacity(n_txs);
-        let mut tx_gas_breakdowns: Vec<TxGasBreakdown> = Vec::with_capacity(n_txs);
+        let collect_gas_breakdowns = should_collect_pipeline_gas_breakdowns(is_amsterdam);
+        let mut tx_gas_breakdowns: Vec<TxGasBreakdown> = if collect_gas_breakdowns {
+            Vec::with_capacity(n_txs)
+        } else {
+            Vec::new()
+        };
         // Cumulative gas for receipts (POST-REFUND per EIP-7778)
         let mut cumulative_gas_used = 0_u64;
         // Block gas accounting (PRE-REFUND for Amsterdam+ per EIP-7778)
@@ -10457,31 +10060,7 @@ impl LEVM {
                     && crypto.is_native_crypto()
                     && !matches!(tx, Transaction::FrameTransaction(_))
             });
-            let tx_to = match tx.to() {
-                ethrex_common::types::TxKind::Call(addr) => Some(addr),
-                ethrex_common::types::TxKind::Create => None,
-            };
-            #[cfg(feature = "rayon")]
-            let deferred_target_slot_conflict = || {
-                tx_to.is_some_and(|target| {
-                    overlay_slots_buf
-                        .iter()
-                        .any(|((addr, _), _)| *addr == target)
-                })
-            };
-            #[cfg(not(feature = "rayon"))]
-            let deferred_target_slot_conflict = || false;
-            let warmed_tx = reusable.and_then(|warmed| {
-                warmed.take_or_wait_for(
-                    tx_idx,
-                    tx.gas_limit(),
-                    tx_sender,
-                    tx.nonce(),
-                    tx_to,
-                    db,
-                    &deferred_target_slot_conflict,
-                )
-            });
+            let warmed_tx = reusable.and_then(|warmed| warmed.take_now(tx_idx));
             let (report, precomputed_bloom) = match warmed_tx {
                 Some(warmed_tx)
                     if warmed_tx.holds(
@@ -10695,13 +10274,15 @@ impl LEVM {
                     .store(next_executed, Ordering::Release);
             }
 
-            tx_gas_breakdowns.push(TxGasBreakdown::from_report(
-                tx_idx,
-                tx.hash(crypto),
-                &report,
-            ));
+            if collect_gas_breakdowns {
+                tx_gas_breakdowns.push(TxGasBreakdown::from_report(
+                    tx_idx,
+                    tx.hash(crypto),
+                    &report,
+                ));
+            }
 
-            let remaining_txs = block.body.transactions.len().saturating_sub(tx_idx + 1);
+            let remaining_txs = n_txs.saturating_sub(tx_idx + 1);
             let flush_threshold = if remaining_txs <= 16 { 4 } else { 8 };
             if (queue_length.load(Ordering::Relaxed) == 0 && tx_since_last_flush >= flush_threshold)
                 || tx_since_last_flush >= 24
@@ -10768,6 +10349,13 @@ impl LEVM {
                 receipts.push(receipt);
             }
         }
+
+        // All block transactions have executed: signal `WarmedTxs::finish()` (`overlay.done` +
+        // Wave-2/Tier-3 wakeups) immediately so speculative transaction warming stops before
+        // closing the streaming receipts hasher, post-tx withdrawals, system calls, and merkle
+        // drain.
+        #[cfg(feature = "rayon")]
+        drop(_overlay_finish);
 
         // EIP-7778 (Amsterdam+): block-level gas overflow check.
         // Per-tx checks are skipped for Amsterdam because block gas is computed
@@ -13041,8 +12629,11 @@ impl LEVM {
     ) -> Result<(), EvmError> {
         const HEAD_PRE_RECOVER_TXS: usize = 32;
         const HEAD_HEAVY_GAS: u64 = 1_000_000;
-        let should_stop = || cancelled.load(Ordering::Relaxed);
         let results = results.filter(|_| crypto.is_native_crypto());
+        let should_stop = || {
+            cancelled.load(Ordering::Relaxed)
+                || results.is_some_and(|r| r.overlay.done.load(Ordering::Acquire))
+        };
         // Recorded before any unit starts, since a head unit may run an up-front discovery.
         if let Some(results) = results {
             results.read_ahead.set_coinbase(block.header.coinbase);
@@ -13186,24 +12777,25 @@ impl LEVM {
                     // After an up-front discovery, the warming run stops as soon as
                     // execution reaches the transaction, even inside a loop over state it
                     // already holds.
-                    let unit_stopped = || {
-                        aborted()
-                            || (upfront
-                                && results
-                                    .read_ahead
-                                    .is_core0_active_or_past(unit.first_position()))
+                    let unit_atomic_cancel = AtomicCancel {
+                        primary: &results.overlay.done,
+                        extra: [Some(cancelled), Some(&head_abort), extra_abort_ref],
+                        cutoff: upfront.then(|| {
+                            results
+                                .read_ahead
+                                .atomic_position_cutoff(unit.first_position())
+                        }),
+                        progress: None,
                     };
-                    let (mut db, mut tx_in_unit_idx, used_overlay, base_cid): (
+                    let (mut db, mut tx_in_unit_idx, used_overlay): (
                         GeneralizedDatabase,
                         usize,
                         bool,
-                        usize,
                     ) = if let Some((warm_db, start_idx)) = initial_db {
-                        (*warm_db, start_idx, false, usize::MAX)
+                        (*warm_db, start_idx, false)
                     } else {
-                        let (run_store, used_overlay, base_cid): (Arc<dyn Database>, bool, usize) =
-                            if upfront {
-                                let outcome = Self::discover_heavy_tx_up_front(
+                        let (run_store, used_overlay): (Arc<dyn Database>, bool) = if upfront {
+                            let outcome = Self::discover_heavy_tx_up_front(
                                     results,
                                     unit,
                                     rounds,
@@ -13237,46 +12829,40 @@ impl LEVM {
                                         )
                                     },
                                 );
-                                let run_store = (outcome == UpfrontOutcome::Done)
-                                    .then(|| {
-                                        WarmingStore::until_reached(
-                                            store_ref.clone(),
-                                            results,
-                                            unit.first_position(),
-                                        )
-                                    })
-                                    .flatten();
-                                let Some(run_store) = run_store else {
-                                    return;
-                                };
-                                (run_store, false, 0)
-                            } else if !allow_upfront && unit.txs.len() == 1 && !unit.split {
-                                // Mirror Wave-1's singleton overlay path so tail monsters launched
-                                // after earlier transactions have committed read the latest overlay
-                                // snapshot.
-                                let cid = results.overlay.commit_id.load(Ordering::Acquire);
-                                if cid > 1 {
-                                    (
-                                        Arc::new(OverlayDb::new(
-                                            store_ref.clone(),
-                                            results.overlay.clone(),
-                                            cid,
-                                        )),
-                                        true,
-                                        cid,
+                            let run_store = (outcome == UpfrontOutcome::Done)
+                                .then(|| {
+                                    WarmingStore::until_reached(
+                                        store_ref.clone(),
+                                        results,
+                                        unit.first_position(),
                                     )
-                                } else {
-                                    (store_ref.clone(), false, 0)
-                                }
-                            } else {
-                                (store_ref.clone(), false, 0)
+                                })
+                                .flatten();
+                            let Some(run_store) = run_store else {
+                                return;
                             };
-                        (
-                            GeneralizedDatabase::new(run_store),
-                            0usize,
-                            used_overlay,
-                            base_cid,
-                        )
+                            (run_store, false)
+                        } else if !allow_upfront && unit.txs.len() == 1 && !unit.split {
+                            // Mirror Wave-1's singleton overlay path so tail monsters launched
+                            // after earlier transactions have committed read the latest overlay
+                            // snapshot.
+                            let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                            if cid > 1 {
+                                (
+                                    Arc::new(OverlayDb::new(
+                                        store_ref.clone(),
+                                        results.overlay.clone(),
+                                        cid,
+                                    )),
+                                    true,
+                                )
+                            } else {
+                                (store_ref.clone(), false)
+                            }
+                        } else {
+                            (store_ref.clone(), false)
+                        };
+                        (GeneralizedDatabase::new(run_store), 0usize, used_overlay)
                     };
                     let mut chain_valid = true;
                     let mut rebase_through_tx = 0usize;
@@ -13345,7 +12931,7 @@ impl LEVM {
                                     batch_guard.next_idx = batch_idx + 1;
                                     let _wave1_unchecked_watch =
                                         ReadAheadWatch::start_wave1(results, None);
-                                    let _ = Self::run_tx_in_block_with_cancel(
+                                    let _ = Self::run_tx_in_block_with_atomic_cancel(
                                         tx,
                                         unit.sender,
                                         &block.header,
@@ -13362,31 +12948,12 @@ impl LEVM {
                                         evm_config,
                                         chain_id,
                                         None,
-                                        Some(&unit_stopped),
+                                        unit_atomic_cancel,
                                     );
                                     continue;
                                 }
-                                let worker_sender_nonce = db
-                                    .current_accounts_state
-                                    .get(&unit.sender)
-                                    .map(|a| a.info.nonce)
-                                    .or_else(|| {
-                                        if cur_idx == 0 && !used_overlay {
-                                            store_ref
-                                                .cached_account_state(unit.sender)
-                                                .map(|a| a.nonce)
-                                        } else {
-                                            None
-                                        }
-                                    });
-                                let slot_base_cid =
-                                    if cur_idx == 0 { base_cid } else { usize::MAX };
-                                let in_flight = results.try_begin_in_flight_with_meta(
-                                    position,
-                                    slot_base_cid,
-                                    worker_sender_nonce,
-                                    extra_abort_ref,
-                                );
+                                let in_flight =
+                                    results.try_begin_in_flight_checked(position, extra_abort_ref);
                                 #[cfg(test)]
                                 if let Some(ref guard) = in_flight
                                     && extra_abort.is_some()
@@ -13420,8 +12987,7 @@ impl LEVM {
                                     break;
                                 }
                                 let trigger_position = wave1_read_ahead_trigger(
-                                    allow_upfront,
-                                    unit.split,
+                                    true,
                                     tx.gas_limit(),
                                     in_flight.is_some(),
                                     position,
@@ -13431,16 +12997,7 @@ impl LEVM {
                                 let coinbase_before =
                                     coinbase_balance(db, block.header.coinbase).ok();
                                 db.tx_reads = Some(TxReads::default());
-                                let tx_stopped = || {
-                                    if unit_stopped() {
-                                        return true;
-                                    }
-                                    if let Some(ref guard) = in_flight {
-                                        guard.sample_progress();
-                                    }
-                                    false
-                                };
-                                let result = Self::run_tx_in_block_with_cancel(
+                                let result = Self::run_tx_in_block_with_atomic_cancel(
                                     tx,
                                     unit.sender,
                                     &block.header,
@@ -13457,8 +13014,9 @@ impl LEVM {
                                     evm_config,
                                     chain_id,
                                     None,
-                                    Some(&tx_stopped),
+                                    unit_atomic_cancel,
                                 );
+                                drop(_wave1_ra_watch);
                                 match result {
                                     Ok(Ok(report)) => {
                                         if extra_abort
@@ -13506,7 +13064,7 @@ impl LEVM {
                                         // transactions whose sender was both funded and nonce-bumped
                                         // by an earlier tx (e.g. EIP-7702) still warm contract
                                         // storage.
-                                        let _ = Self::run_tx_in_block_with_cancel(
+                                        let _ = Self::run_tx_in_block_with_atomic_cancel(
                                             tx,
                                             unit.sender,
                                             &block.header,
@@ -13523,7 +13081,7 @@ impl LEVM {
                                             evm_config,
                                             chain_id,
                                             None,
-                                            Some(&unit_stopped),
+                                            unit_atomic_cancel,
                                         );
                                     }
                                     _ => {
@@ -13988,7 +13546,7 @@ impl LEVM {
                             store.clone(),
                             vm_type,
                             crypto,
-                            &should_stop,
+                            cancelled,
                             writes,
                             Some(results),
                             discovery,
@@ -14303,7 +13861,7 @@ impl LEVM {
                                 store.clone(),
                                 vm_type,
                                 crypto,
-                                &should_stop,
+                                cancelled,
                                 writes,
                                 results,
                                 discovery,
@@ -14338,7 +13896,7 @@ impl LEVM {
                     store.clone(),
                     vm_type,
                     crypto,
-                    &should_stop,
+                    cancelled,
                     writes,
                     results,
                     discovery,
@@ -14657,7 +14215,7 @@ impl LEVM {
         store: Arc<dyn Database>,
         vm_type: VMType,
         crypto: &dyn Crypto,
-        should_stop: &(dyn Fn() -> bool + Sync),
+        cancelled: &AtomicBool,
         writes: Option<&dyn WarmWritesSink>,
         results: Option<&WarmedTxs>,
         discovery: bool,
@@ -14675,6 +14233,7 @@ impl LEVM {
         // immediately rather than delaying `warm_handle.join()`.
         let store = WarmingStore::wrap(store, results);
         let local_abort = AtomicBool::new(false);
+        let should_stop = || cancelled.load(Ordering::Relaxed);
         let stopped = || {
             local_abort.load(Ordering::Acquire)
                 || should_stop()
@@ -14771,20 +14330,24 @@ impl LEVM {
             // parent state.
             // After an up-front discovery, the warming run stops as soon as execution reaches the
             // transaction, even inside a loop over state it already holds.
-            let run_stopped = || {
-                stopped()
-                    || (upfront
-                        && block_results.is_some_and(|block| {
+            let run_atomic_cancel = AtomicCancel {
+                primary: block_results.map_or(cancelled, |r| &r.overlay.done),
+                extra: [block_results.map(|_| cancelled), Some(&local_abort), None],
+                cutoff: upfront
+                    .then(|| {
+                        block_results.map(|block| {
                             block
                                 .read_ahead
-                                .is_core0_active_or_past(unit.first_position())
-                        }))
+                                .atomic_position_cutoff(unit.first_position())
+                        })
+                    })
+                    .flatten(),
+                progress: None,
             };
             let mut run = |db: &mut GeneralizedDatabase,
                            disable_nonce_check: bool,
                            publish: bool,
-                           using_parent_store: bool,
-                           run_base_cid: usize| {
+                           using_parent_store: bool| {
                 let mut warmed = Vec::new();
                 let mut gas_used = 0_u64;
                 let mut completed = true;
@@ -14804,29 +14367,8 @@ impl LEVM {
                         // The balance check stays on: turning it off also skips charging the
                         // sender, which would leave its balance wrong.
                         let in_flight = if publish {
-                            let worker_sender_nonce = db
-                                .current_accounts_state
-                                .get(&unit.sender)
-                                .map(|a| a.info.nonce)
-                                .or_else(|| {
-                                    if tx_in_unit_idx == 0 && run_base_cid == 0 {
-                                        store.cached_account_state(unit.sender).map(|a| a.nonce)
-                                    } else {
-                                        None
-                                    }
-                                });
-                            let slot_base_cid = if tx_in_unit_idx == 0 {
-                                run_base_cid
-                            } else {
-                                usize::MAX
-                            };
                             results.and_then(|results| {
-                                results.try_begin_in_flight_with_meta(
-                                    position,
-                                    slot_base_cid,
-                                    worker_sender_nonce,
-                                    None,
-                                )
+                                results.try_begin_in_flight_checked(position, None)
                             })
                         } else {
                             None
@@ -14835,11 +14377,11 @@ impl LEVM {
                         // warm-store ordinary Wave-1 and discovery fallbacks), sample Wave-1
                         // backing-store reads for the cold-store classifier (even when `results`
                         // is `None`, e.g. Amsterdam `--no-bal-prefetch --no-bal-parallel-exec`),
-                        // and trigger Wave-1 read-ahead on heavy transactions of unsplit units when
-                        // `passes == 0`.
+                        // and trigger Wave-1 read-ahead on publishing heavy transactions (including
+                        // whole sender groups and the publishing first transaction of split heavy
+                        // sender groups) when `passes == 0 || upfront`.
                         let trigger_position = wave1_read_ahead_trigger(
                             (passes == 0 || upfront) && publish,
-                            unit.split,
                             tx.gas_limit(),
                             in_flight.is_some(),
                             position,
@@ -14867,13 +14409,7 @@ impl LEVM {
                         });
                         let coinbase_before = coinbase_balance(db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
-                        let wave1_stopped = || {
-                            if let Some(ref guard) = in_flight {
-                                guard.sample_progress();
-                            }
-                            run_stopped()
-                        };
-                        let result = Self::run_tx_in_block_with_cancel(
+                        let result = Self::run_tx_in_block_with_atomic_cancel(
                             tx,
                             unit.sender,
                             header,
@@ -14890,7 +14426,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
-                            Some(&wave1_stopped),
+                            run_atomic_cancel,
                         );
                         match result {
                             Ok(Ok(report)) => {
@@ -14963,7 +14499,7 @@ impl LEVM {
                                 sampler,
                             }
                         });
-                    let report = Self::run_tx_in_block_with_cancel(
+                    let report = Self::run_tx_in_block_with_atomic_cancel(
                         tx,
                         unit.sender,
                         header,
@@ -14980,7 +14516,7 @@ impl LEVM {
                         evm_config,
                         chain_id,
                         None,
-                        Some(&run_stopped),
+                        run_atomic_cancel,
                     );
                     gas_used = gas_used.saturating_add(match report {
                         Ok(Ok(r)) => r.gas_used,
@@ -15047,7 +14583,7 @@ impl LEVM {
                 let view = Arc::new(DiscoveryDb::new(store.clone()));
                 let mut db = GeneralizedDatabase::new(WarmingStore::wrap(view.clone(), results));
                 // Absent answers can leave the sender's nonce wrong.
-                let (warmed, pass_gas, completed) = run(&mut db, true, false, true, 0);
+                let (warmed, pass_gas, completed) = run(&mut db, true, false, true);
                 let (probe_disk_reads, probe_total_reads) = probe_backend_scope.take();
                 drop(probe_backend_scope);
                 if probe_total_reads > 0 {
@@ -15126,32 +14662,30 @@ impl LEVM {
             // Only read through `OverlayDb` once user transactions have committed (`cid > 1`),
             // avoiding `overlay.log.read()` contention on Core 0 when only `prepare_block`
             // system contracts (`cid == 1`) have published.
-            let (base_store, using_parent_store, run_base_cid): (Arc<dyn Database>, bool, usize) =
-                if let Some(cid) = prior_overlay_cid
-                    && let Some(results) = results
-                {
+            let (base_store, using_parent_store): (Arc<dyn Database>, bool) = if let Some(cid) =
+                prior_overlay_cid
+                && let Some(results) = results
+            {
+                (
+                    Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
+                    false,
+                )
+            } else if let Some(results) = results
+                && unit.txs.len() == 1
+                && !unit.split
+            {
+                let cid = results.overlay.commit_id.load(Ordering::Acquire);
+                if cid > 1 {
                     (
                         Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
-                        false,
-                        cid,
+                        true,
                     )
-                } else if let Some(results) = results
-                    && unit.txs.len() == 1
-                    && !unit.split
-                {
-                    let cid = results.overlay.commit_id.load(Ordering::Acquire);
-                    if cid > 1 {
-                        (
-                            Arc::new(OverlayDb::new(store.clone(), results.overlay.clone(), cid)),
-                            true,
-                            cid,
-                        )
-                    } else {
-                        (store.clone(), true, 0)
-                    }
                 } else {
-                    (store.clone(), true, 0)
-                };
+                    (store.clone(), true)
+                }
+            } else {
+                (store.clone(), true)
+            };
             // After an up-front discovery the run neither starts nor keeps reading once execution
             // has reached the transaction, which it may have done since the discovery ended:
             // execution would be running it beside the run. The guard sits outside the overlay,
@@ -15168,13 +14702,7 @@ impl LEVM {
             let mut db = GeneralizedDatabase::new(run_store);
             let disable_nonce_check =
                 prior_overlay_cid.is_none() && (unit.split || unit.prior_head_sender);
-            let _ = run(
-                &mut db,
-                disable_nonce_check,
-                true,
-                using_parent_store,
-                run_base_cid,
-            );
+            let _ = run(&mut db, disable_nonce_check, true, using_parent_store);
             if let Some(writes) = writes
                 && !stopped()
             {
@@ -15558,8 +15086,8 @@ impl LEVM {
                     continue;
                 }
                 let mut did_work = false;
-                // Start 2 positions ahead of Core 0 so Wave-2 never races Core 0
-                // on `exec_pos + 1` and induces `take_or_wait` stalls.
+                // Start 2 positions ahead of Core 0 so Wave-2 focuses on transactions Core 0 will
+                // not immediately overtake or invalidate.
                 let start_pos = (exec_pos + 2).min(n_txs);
                 let end_pos = (start_pos + WAVE2_LOOKAHEAD_WINDOW).min(n_txs);
                 let span = end_pos.saturating_sub(start_pos);
@@ -15593,11 +15121,13 @@ impl LEVM {
                         let mut db = GeneralizedDatabase::new(overlay_db);
                         let coinbase_before = coinbase_balance(&mut db, header.coinbase).ok();
                         db.tx_reads = Some(TxReads::default());
-                        let wave2_stopped = || {
-                            guard.sample_progress();
-                            stopped()
+                        let wave2_atomic_cancel = AtomicCancel {
+                            primary: &results.overlay.done,
+                            extra: [Some(cancelled), Some(&local_abort), None],
+                            cutoff: None,
+                            progress: None,
                         };
-                        let result = Self::run_tx_in_block_with_cancel(
+                        let result = Self::run_tx_in_block_with_atomic_cancel(
                             tx,
                             tx_sender,
                             header,
@@ -15614,7 +15144,7 @@ impl LEVM {
                             evm_config,
                             chain_id,
                             None,
-                            Some(&wave2_stopped),
+                            wave2_atomic_cancel,
                         );
                         let captured = match result {
                             Ok(Ok(report)) => coinbase_before.and_then(|cb| {
@@ -16127,6 +15657,9 @@ impl LEVM {
         queue_length: &AtomicUsize,
     ) -> Result<(), EvmError> {
         let transitions = LEVM::get_state_transitions_tx(db)?;
+        if transitions.is_empty() {
+            return Ok(());
+        }
         db.store.record_block_writes(&transitions);
         // Increment before sending so the merkleizer consumer can never observe the message
         // and `fetch_sub(1)` before the producer increments `queue_length`.
@@ -16437,6 +15970,92 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
+        Self::run_tx_in_block_inner(
+            tx,
+            tx_sender,
+            block_header,
+            db,
+            vm_type,
+            base_blob_fee_per_gas,
+            stack_pool,
+            memory_pool,
+            initcode_pool,
+            substate_pool,
+            disable_balance_check,
+            disable_nonce_check,
+            crypto,
+            config,
+            chain_id,
+            stateless_validator,
+            cancel_check,
+            None,
+        )
+    }
+
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_tx_in_block_with_atomic_cancel(
+        tx: &Transaction,
+        tx_sender: Address,
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        base_blob_fee_per_gas: U256,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: &mut Option<Substate>,
+        disable_balance_check: bool,
+        disable_nonce_check: bool,
+        crypto: &dyn Crypto,
+        config: EVMConfig,
+        chain_id: u64,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        cancel_atomic: AtomicCancel<'_>,
+    ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
+        Self::run_tx_in_block_inner(
+            tx,
+            tx_sender,
+            block_header,
+            db,
+            vm_type,
+            base_blob_fee_per_gas,
+            stack_pool,
+            memory_pool,
+            initcode_pool,
+            substate_pool,
+            disable_balance_check,
+            disable_nonce_check,
+            crypto,
+            config,
+            chain_id,
+            stateless_validator,
+            None,
+            Some(cancel_atomic),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_tx_in_block_inner(
+        tx: &Transaction,
+        tx_sender: Address,
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        base_blob_fee_per_gas: U256,
+        stack_pool: &mut Vec<Stack>,
+        memory_pool: &mut Vec<Memory>,
+        initcode_pool: &mut Vec<InitcodeBuffer>,
+        substate_pool: &mut Option<Substate>,
+        disable_balance_check: bool,
+        disable_nonce_check: bool,
+        crypto: &dyn Crypto,
+        config: EVMConfig,
+        chain_id: u64,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+        cancel_atomic: Option<AtomicCancel<'_>>,
+    ) -> Result<Result<ExecutionReport, VMError>, EvmError> {
         let mut env = Self::setup_env_with_config(
             tx,
             tx_sender,
@@ -16465,7 +16084,8 @@ impl LEVM {
             Some(substate_pool),
         )?;
         vm.cancel_check = cancel_check;
-        vm.speculative = cancel_check.is_some();
+        vm.cancel_atomic = cancel_atomic;
+        vm.speculative = cancel_check.is_some() || cancel_atomic.is_some();
         let result = vm.execute();
         // Runs on both success and error paths (execute borrowed `vm` mutably but left it intact).
         vm.reclaim_into_with_substate(stack_pool, memory_pool, initcode_pool, Some(substate_pool));
@@ -18495,6 +18115,237 @@ mod burned_fees_tests {
             "pre-LStar: burned_fees must be None"
         );
     }
+
+    struct GasDiagnosticsOverrideGuard {
+        prev: Option<bool>,
+    }
+
+    impl GasDiagnosticsOverrideGuard {
+        fn enter(enabled: bool) -> Self {
+            Self {
+                prev: GAS_DIAGNOSTICS_OVERRIDE_FOR_TEST.replace(Some(enabled)),
+            }
+        }
+    }
+
+    impl Drop for GasDiagnosticsOverrideGuard {
+        fn drop(&mut self) {
+            GAS_DIAGNOSTICS_OVERRIDE_FOR_TEST.set(self.prev);
+        }
+    }
+
+    fn prague_chain_config() -> ChainConfig {
+        ChainConfig {
+            amsterdam_time: None,
+            ..amsterdam_chain_config()
+        }
+    }
+
+    #[test]
+    fn gas_diagnostics_env_parser_and_pipeline_gate() {
+        assert!(!parse_gas_diagnostics_env(None));
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(parse_gas_diagnostics_env(Some(truthy)), "{truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(!parse_gas_diagnostics_env(Some(falsy)), "{falsy}");
+        }
+        assert!(!parse_gas_diagnostics_env(Some("maybe")));
+
+        {
+            let _off = GasDiagnosticsOverrideGuard::enter(false);
+            assert!(!should_collect_pipeline_gas_breakdowns(false));
+            assert!(should_collect_pipeline_gas_breakdowns(true));
+        }
+        {
+            let _on = GasDiagnosticsOverrideGuard::enter(true);
+            assert!(should_collect_pipeline_gas_breakdowns(false));
+            assert!(should_collect_pipeline_gas_breakdowns(true));
+        }
+    }
+
+    /// Pre-Amsterdam sequential `execute_block_pipeline` SHALL omit `tx_gas_breakdowns`
+    /// allocation/population by default on valid blocks, populate exact breakdowns when
+    /// `ETHREX_GAS_DIAGNOSTICS` is enabled, preserve identical gas/receipt/state results across
+    /// both modes, keep Amsterdam sequential breakdowns unconditionally populated, and retain
+    /// exact gas-mismatch classification and logging (one-line summary when disabled, full
+    /// per-tx breakdown when enabled).
+    #[test]
+    fn pre_amsterdam_pipeline_gas_breakdowns_disabled_and_enabled_valid_and_mismatch() {
+        use ethrex_common::{InvalidBlockError, validate_gas_used};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex, mpsc};
+
+        const BASE_FEE: u64 = 10;
+        let recipient_a = Address::from_low_u64_be(0xBEEF);
+        let recipient_b = Address::from_low_u64_be(0xCAFE);
+        let tx0 = signed_eth_transfer(recipient_a, 0, BASE_FEE);
+        let tx1 = signed_eth_transfer(recipient_b, 1, BASE_FEE);
+        let crypto = NativeCrypto;
+        let expected_hashes = [tx0.hash(&crypto), tx1.hash(&crypto)];
+
+        let mut valid_block = make_block_with_tx(tx0, BASE_FEE);
+        valid_block.body.transactions.push(tx1);
+        valid_block.header.gas_used = 42_000;
+
+        let run_seq = |cfg: ChainConfig, block: &Block, detailed: bool| {
+            let _guard = GasDiagnosticsOverrideGuard::enter(detailed);
+            let mut db = make_gen_db(cfg);
+            let (tx_sender, rx) = mpsc::channel();
+            let queue_len = AtomicUsize::new(0);
+            let (res, _bal) = LEVM::execute_block_pipeline(
+                block,
+                &mut db,
+                VMType::L1,
+                Some(tx_sender),
+                &queue_len,
+                &crypto,
+                None,
+                false,
+                None,
+                None,
+            )
+            .expect("sequential execute_block_pipeline succeeded");
+            let updates: Vec<_> = rx.into_iter().flatten().collect();
+            (res, updates)
+        };
+
+        // 1. Valid pre-Amsterdam block: disabled (default) vs enabled.
+        let (res_disabled, updates_disabled) = run_seq(prague_chain_config(), &valid_block, false);
+        let (res_enabled, updates_enabled) = run_seq(prague_chain_config(), &valid_block, true);
+
+        assert!(res_disabled.tx_gas_breakdowns.is_empty());
+        assert_eq!(
+            res_disabled.tx_gas_breakdowns.capacity(),
+            0,
+            "disabled pre-Amsterdam pipeline must not heap-allocate tx_gas_breakdowns"
+        );
+        assert_eq!(res_enabled.tx_gas_breakdowns.len(), 2);
+        for (idx, breakdown) in res_enabled.tx_gas_breakdowns.iter().enumerate() {
+            assert_eq!(breakdown.tx_index, idx);
+            assert_eq!(breakdown.tx_hash, expected_hashes[idx]);
+            assert_eq!(breakdown.status, crate::TxStatus::Success);
+            assert_eq!(breakdown.gas_used, 21_000);
+            assert_eq!(breakdown.gas_spent, 21_000);
+            assert_eq!(breakdown.regular_gas_used, 21_000);
+            assert_eq!(breakdown.state_gas_used, 0);
+        }
+
+        // Exact gas accounting, receipts, and state transitions must be identical.
+        assert_eq!(res_disabled.block_gas_used, 42_000);
+        assert_eq!(res_disabled.block_gas_used, res_enabled.block_gas_used);
+        assert_eq!(res_disabled.receipts, res_enabled.receipts);
+        assert_eq!(updates_disabled, updates_enabled);
+        assert!(validate_gas_used(res_disabled.block_gas_used, &valid_block.header).is_ok());
+        assert!(validate_gas_used(res_enabled.block_gas_used, &valid_block.header).is_ok());
+
+        // 2. Amsterdam sequential path MUST stay populated even when pre-Amsterdam diag is off.
+        let (res_amsterdam, _) = run_seq(amsterdam_chain_config(), &valid_block, false);
+        assert_eq!(
+            res_amsterdam.tx_gas_breakdowns.len(),
+            2,
+            "Amsterdam sequential pipeline must preserve tx_gas_breakdowns"
+        );
+
+        // 3. Gas mismatch: both modes classify InvalidBlockError::GasUsedMismatch identically
+        //    and emit the expected diagnostic log (one-liner when disabled, per-tx when enabled).
+        struct CaptureSubscriber {
+            messages: Arc<Mutex<Vec<String>>>,
+        }
+        struct MsgVisitor(String);
+        impl ::tracing::field::Visit for MsgVisitor {
+            fn record_debug(
+                &mut self,
+                field: &::tracing::field::Field,
+                value: &dyn std::fmt::Debug,
+            ) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+            fn record_str(&mut self, field: &::tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = value.to_string();
+                }
+            }
+        }
+        impl ::tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, _metadata: &::tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &::tracing::span::Attributes<'_>) -> ::tracing::span::Id {
+                ::tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &::tracing::span::Id, _values: &::tracing::span::Record<'_>) {}
+            fn record_follows_from(
+                &self,
+                _span: &::tracing::span::Id,
+                _follows: &::tracing::span::Id,
+            ) {
+            }
+            fn event(&self, event: &::tracing::Event<'_>) {
+                let mut v = MsgVisitor(String::new());
+                event.record(&mut v);
+                self.messages
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(v.0);
+            }
+            fn enter(&self, _span: &::tracing::span::Id) {}
+            fn exit(&self, _span: &::tracing::span::Id) {}
+        }
+
+        let mut bad_block = valid_block;
+        bad_block.header.gas_used = 41_999;
+
+        for detailed in [false, true] {
+            let (res, _) = run_seq(prague_chain_config(), &bad_block, detailed);
+            let err = validate_gas_used(res.block_gas_used, &bad_block.header)
+                .expect_err("corrupted header.gas_used must fail validation");
+            assert!(
+                matches!(err, InvalidBlockError::GasUsedMismatch(42_000, 41_999)),
+                "unexpected error: {err:?}"
+            );
+
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = CaptureSubscriber {
+                messages: Arc::clone(&messages),
+            };
+            ::tracing::subscriber::with_default(subscriber, || {
+                crate::log_gas_used_mismatch(
+                    &res.tx_gas_breakdowns,
+                    bad_block.header.number,
+                    res.block_gas_used,
+                    bad_block.header.gas_used,
+                );
+            });
+            let logged = messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if detailed {
+                assert_eq!(
+                    logged.len(),
+                    3,
+                    "expected summary + 2 per-tx lines: {logged:?}"
+                );
+                assert_eq!(logged[0], "block gas_used mismatch");
+                assert_eq!(logged[1], "  tx breakdown");
+                assert_eq!(logged[2], "  tx breakdown");
+            } else {
+                assert_eq!(
+                    logged.len(),
+                    1,
+                    "expected one-line mismatch log: {logged:?}"
+                );
+                assert!(
+                    logged[0].contains("block gas_used mismatch"),
+                    "unexpected mismatch log: {:?}",
+                    logged[0]
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -18879,6 +18730,7 @@ mod reuse_tests {
                 payer_address: None,
                 frame_results: None,
             },
+            test_drop_hook: None,
         }
     }
 
@@ -19549,605 +19401,276 @@ mod reuse_tests {
 
     #[cfg(feature = "rayon")]
     #[test]
-    fn take_or_wait_waits_for_in_flight_publish_drop_and_timeout() {
+    fn take_now_is_nonblocking_and_in_flight_generation_guards_revocation() {
         let slots = Arc::new(WarmedTxs::new(3));
 
-        // Case 1: worker publishes after reader enters the condvar wait; take_or_wait wakes on
-        // notification well before the timeout.
-        let guard0 = slots.try_begin_in_flight(0).unwrap();
-        let slots_reader = slots.clone();
-        let reader = std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            let got = slots_reader
-                .take_or_wait_timeout(0, std::time::Duration::from_secs(5))
-                .is_some();
-            (got, start.elapsed())
-        });
-        let wait_started = std::time::Instant::now();
-        while slots.slots[0].waiters.load(Ordering::Acquire) == 0 {
-            assert!(
-                !reader.is_finished(),
-                "reader exited before parking on condvar"
-            );
-            assert!(
-                wait_started.elapsed() < std::time::Duration::from_secs(5),
-                "timed out waiting for reader to park"
-            );
-            std::thread::yield_now();
-        }
+        // 1. An active in-flight slot returns `None` immediately from `take_now` without parking
+        // Core 0, then becomes takeable once published and clears `ready_for_wave2` on take.
+        let guard0 = slots.try_begin_in_flight(0).expect("claim slot 0");
+        assert!(slots.is_in_flight(0));
+        assert!(slots.take_now(0).is_none());
+        assert!(slots.try_begin_in_flight(0).is_none());
         guard0.finish(Some(warmed()));
-        let (got, elapsed) = reader.join().unwrap();
-        assert!(got);
-        assert!(elapsed < std::time::Duration::from_secs(1));
+        assert!(!slots.is_in_flight(0));
+        assert!(slots.slots[0].ready_for_wave2.load(Ordering::Acquire));
+        assert!(slots.take_now(0).is_some());
+        assert!(!slots.slots[0].ready_for_wave2.load(Ordering::Acquire));
+        assert!(slots.take_now(0).is_none());
 
-        // Case 2: worker drops guard without publishing after reader enters wait; take_or_wait
-        // wakes on notification well before the timeout and returns None.
-        let guard1 = slots.try_begin_in_flight(1).unwrap();
-        let slots_reader = slots.clone();
-        let reader = std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            let got = slots_reader
-                .take_or_wait_timeout(1, std::time::Duration::from_secs(5))
-                .is_some();
-            (got, start.elapsed())
-        });
-        let wait_started = std::time::Instant::now();
-        while slots.slots[1].waiters.load(Ordering::Acquire) == 0 {
-            assert!(
-                !reader.is_finished(),
-                "reader exited before parking on condvar"
-            );
-            assert!(
-                wait_started.elapsed() < std::time::Duration::from_secs(5),
-                "timed out waiting for reader to park"
-            );
-            std::thread::yield_now();
-        }
+        // 2. Dropping an unfinished guard clears `in_flight` cleanly.
+        let guard1 = slots.try_begin_in_flight(1).expect("claim slot 1");
+        assert!(slots.is_in_flight(1));
         drop(guard1);
-        let (got, elapsed) = reader.join().unwrap();
-        assert!(!got);
-        assert!(elapsed < std::time::Duration::from_secs(1));
+        assert!(!slots.is_in_flight(1));
+        assert!(slots.take_now(1).is_none());
 
-        // Case 3: slow/unreplayable in-flight run exceeds budget; take_or_wait returns None
-        // promptly instead of blocking indefinitely.
-        let _guard2 = slots.try_begin_in_flight(2).unwrap();
-        let res = slots.take_or_wait_timeout(2, std::time::Duration::from_millis(5));
-        assert!(res.is_none());
-
-        // Case 4: contended slot mutex never blocks Core 0 on either take_now or take_or_wait.
+        // 3. A contended slot mutex never blocks Core 0 on `take_now`.
+        slots.put(2, warmed());
         {
             let _held = slots.slots[2].slot.lock().unwrap();
             assert!(slots.take_now(2).is_none());
-            assert!(
-                slots
-                    .take_or_wait_timeout(2, std::time::Duration::from_secs(5))
-                    .is_none()
-            );
         }
+        assert!(slots.take_now(2).is_some());
 
-        // Case 5: lightweight txs (< IN_FLIGHT_WAIT_MIN_GAS) never park waiting even with a
-        // fresh positive block wait budget, while heavy txs scale linearly with gas and respect
-        // both per-tx and block caps.
-        let fresh = WarmedTxs::new(2);
-        let std_elapsed = std::time::Duration::from_millis(2);
-        assert_eq!(
-            fresh.wait_budget_ns_left.load(Ordering::Relaxed),
-            1_000_000,
-            "fresh block wait budget should start at 1 ms"
-        );
-        assert_eq!(
-            fresh.wait_budget_for_elapsed(21_000, std_elapsed, false, false),
-            None
-        );
-        assert_eq!(
-            fresh.wait_budget_for_elapsed(IN_FLIGHT_WAIT_MIN_GAS - 1, std_elapsed, false, false),
-            None
-        );
-        assert_eq!(
-            fresh.wait_budget_for_elapsed(IN_FLIGHT_WAIT_MIN_GAS, std_elapsed, false, false),
-            Some((std::time::Duration::from_micros(750), false))
-        );
-        assert_eq!(
-            fresh.wait_budget_for_elapsed(2_000_000, std_elapsed, false, false),
-            Some((std::time::Duration::from_millis(1), false))
-        );
-        assert_eq!(
-            fresh.wait_budget_for_elapsed(30_000_000, std_elapsed, false, false),
-            Some((IN_FLIGHT_WAIT_MAX_BUDGET, false))
-        );
-        fresh.wait_budget_ns_left.store(250_000, Ordering::Relaxed);
-        assert_eq!(
-            fresh.wait_budget_for_elapsed(8_000_000, std_elapsed, false, false),
-            Some((std::time::Duration::from_micros(250), false))
-        );
-        fresh.wait_budget_ns_left.store(0, Ordering::Relaxed);
-        assert_eq!(
-            fresh.wait_budget_for_elapsed(8_000_000, std_elapsed, false, false),
-            None
-        );
-
-        // Case 5b: a full 1 ms timeout on one standard (< 3 Mgas) slot exhausts the shared 1 ms
-        // standard block budget so a second standard slot in the same block never parks.
-        let shared = WarmedTxs::new(2);
-        let _guard_s0 = shared.try_begin_in_flight(0).unwrap();
-        let _guard_s1 = shared.try_begin_in_flight(1).unwrap();
-        {
-            let past = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(10))
-                .unwrap_or_else(std::time::Instant::now);
-            shared.slots[0].slot.lock().unwrap().in_flight_started = Some(past);
-            shared.slots[1].slot.lock().unwrap().in_flight_started = Some(past);
-        }
-        assert!(shared.take_or_wait(0, 2_000_000).is_none());
-        assert!(shared.slots[0].waiters.load(Ordering::Acquire) >= 1);
-        assert_eq!(shared.wait_budget_ns_left.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            shared.wait_budget_for_elapsed(2_000_000, std_elapsed, false, false),
-            None
-        );
-        assert!(shared.take_or_wait(1, 2_000_000).is_none());
-        assert_eq!(shared.slots[1].waiters.load(Ordering::Acquire), 0);
-
-        // Case 5c: heavy (>= 3 Mgas) progress-aware wait budget scales with worker head-start
-        // once elapsed >= 3 ms AND the worker has reported active EVM progress AND no earlier tx
-        // modified the target contract's storage after `base_cid`. Freshly-started (< 3 ms),
-        // stalled (zero progress), or target-conflicted runs stay on the 1 ms short cap.
-        let heavy_slots = WarmedTxs::new(2);
-        assert_eq!(
-            heavy_slots.wait_budget_for_elapsed(
-                8_000_000,
-                std::time::Duration::from_millis(1),
-                true,
-                false,
-            ),
-            Some((std::time::Duration::from_millis(1), false))
-        );
-        assert_eq!(
-            heavy_slots.wait_budget_for_elapsed(
-                8_000_000,
-                std::time::Duration::from_millis(10),
-                false, // stalled on disk read, zero EVM progress
-                false,
-            ),
-            Some((std::time::Duration::from_millis(1), false))
-        );
-        assert_eq!(
-            heavy_slots.wait_budget_for_elapsed(
-                8_000_000,
-                std::time::Duration::from_millis(10),
-                true,
-                true, // earlier tx wrote storage on target contract
-            ),
-            Some((std::time::Duration::from_millis(1), false))
-        );
-        assert_eq!(
-            heavy_slots.wait_budget_for_elapsed(
-                6_000_000,
-                std::time::Duration::from_millis(4),
-                true,
-                false,
-            ),
-            Some((std::time::Duration::from_micros(1_500), true))
-        );
-        assert_eq!(
-            heavy_slots.wait_budget_for_elapsed(
-                8_000_000,
-                std::time::Duration::from_millis(3),
-                true,
-                false,
-            ),
-            Some((std::time::Duration::from_micros(1_500), true))
-        );
-        assert_eq!(
-            heavy_slots.wait_budget_for_elapsed(
-                30_000_000,
-                std::time::Duration::from_millis(10),
-                true,
-                false,
-            ),
-            Some((HEAVY_IN_FLIGHT_WAIT_MAX_BUDGET, true))
-        );
-        // A heavy worker with active progress finishing in ~3 ms (past the old 1 ms cap) is caught
-        // and reused via progress-aware waiting. Use a 5 s test-only heavy wait cap and pinned
-        // progress timestamp so scheduler pauses cannot spuriously expire the deadline or 2 ms
-        // freshness window, while still exercising `sample_progress()` directly beforehand and
-        // testing real 2 ms freshness expiration in the mid-wait stall case below.
-        let heavy_guard = heavy_slots.try_begin_in_flight(0).unwrap();
-        for _ in 0..64 {
-            heavy_guard.sample_progress();
-        }
+        // 4. `invalidate_in_flight` bumps `generation` so a replacement claim succeeds immediately
+        // and the revoked guard cannot clobber or clear the replacement.
+        let revoked_guard = slots.try_begin_in_flight(1).expect("claim slot 1");
+        assert!(slots.invalidate_in_flight(1));
+        assert!(!slots.is_in_flight(1));
+        let replacement_guard = slots
+            .try_begin_in_flight(1)
+            .expect("replacement claim must succeed after invalidation");
+        revoked_guard.finish(Some(warmed()));
         assert!(
-            unpack_progress_sample(
-                heavy_slots.slots[0]
-                    .in_flight_last_progress_us
-                    .load(Ordering::Relaxed),
-                heavy_guard.generation,
-            ) > 0,
-            "sample_progress should record a generation-tagged non-zero microsecond timestamp"
+            slots.is_in_flight(1),
+            "revoked guard finish must be a no-op against newer generation"
         );
-        // Verify a stale-generation sample is completely ignored for a newer generation.
-        assert_eq!(
-            unpack_progress_sample(
-                pack_progress_sample(heavy_guard.generation.wrapping_sub(1), 123_456),
-                heavy_guard.generation,
-            ),
-            0,
-            "stale-generation progress sample must be ignored"
-        );
-        heavy_slots
-            .test_heavy_wait_cap_ms
-            .store(5_000, Ordering::Relaxed);
-        heavy_slots
-            .heavy_wait_budget_ns_left
-            .store(10_000_000_000, Ordering::Relaxed);
-        {
-            let past = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(12))
-                .unwrap_or_else(std::time::Instant::now);
-            let mut slot = heavy_slots.slots[0].slot.lock().unwrap();
-            slot.in_flight_started = Some(past);
-            heavy_slots.slots[0].in_flight_last_progress_us.store(
-                pack_progress_sample(
-                    slot.generation,
-                    heavy_slots
-                        .progress_timestamp_us()
-                        .saturating_add(30_000_000),
-                ),
-                Ordering::Relaxed,
-            );
-        }
-        let heavy_catch_budget_before = heavy_slots
-            .heavy_wait_budget_ns_left
-            .load(Ordering::Relaxed);
-        let heavy_reader_done = AtomicBool::new(false);
-        std::thread::scope(|s| {
-            let reader = s.spawn(|| {
-                let res = heavy_slots.take_or_wait(0, 5_000_000_000);
-                heavy_reader_done.store(true, Ordering::Release);
-                res
-            });
-            let wait_started = std::time::Instant::now();
-            while heavy_slots.slots[0].waiters.load(Ordering::Acquire) == 0
-                && !heavy_reader_done.load(Ordering::Acquire)
-                && !reader.is_finished()
-                && wait_started.elapsed() < std::time::Duration::from_secs(5)
-            {
-                std::thread::yield_now();
-            }
-            if reader.is_finished() {
-                drop(heavy_guard);
-                let _ = reader.join().unwrap();
-                panic!("heavy reader exited before parking on condvar");
-            }
-            assert!(
-                heavy_slots.slots[0].waiters.load(Ordering::Acquire) > 0
-                    && !heavy_reader_done.load(Ordering::Acquire),
-                "heavy reader must park in condvar wait before publication"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(3));
-            heavy_guard.finish(Some(warmed()));
-            assert!(reader.join().unwrap().is_some());
-        });
-        assert!(
-            heavy_slots
-                .heavy_wait_budget_ns_left
-                .load(Ordering::Relaxed)
-                < heavy_catch_budget_before,
-            "heavy progress-aware catch should charge the heavy wait budget"
-        );
-        // A heavy worker that reports progress initially but then stalls mid-wait without further
-        // progress refreshes releases Core 0 once `IN_FLIGHT_PROGRESS_FRESHNESS` (2 ms) elapses,
-        // instead of holding Core 0 for the full 5 s heavy deadline. Pin progress ahead until the
-        // reader enters the heavy condvar wait (`waiters > 0`), then flip progress stale so this
-        // test deterministically enters the heavy budget path and proves heavy budget was charged
-        // while the standard 1 ms budget stayed untouched.
-        let mid_stall_slots = WarmedTxs::new(1);
-        mid_stall_slots
-            .test_heavy_wait_cap_ms
-            .store(5_000, Ordering::Relaxed);
-        mid_stall_slots
-            .heavy_wait_budget_ns_left
-            .store(10_000_000_000, Ordering::Relaxed);
-        let _mid_stall_guard = mid_stall_slots.try_begin_in_flight(0).unwrap();
-        let mid_stall_gen = {
-            let past = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(12))
-                .unwrap_or_else(std::time::Instant::now);
-            let mut slot = mid_stall_slots.slots[0].slot.lock().unwrap();
-            slot.in_flight_started = Some(past);
-            mid_stall_slots.slots[0].in_flight_last_progress_us.store(
-                pack_progress_sample(
-                    slot.generation,
-                    mid_stall_slots
-                        .progress_timestamp_us()
-                        .saturating_add(30_000_000),
-                ),
-                Ordering::Relaxed,
-            );
-            slot.generation
+        assert!(slots.take_now(1).is_none());
+        replacement_guard.finish(Some(warmed()));
+        assert!(!slots.is_in_flight(1));
+        assert!(slots.take_now(1).is_some());
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn execute_block_pipeline_finishes_warmer_before_post_tx_withdrawals_and_matches_canonical_on_in_flight_miss()
+     {
+        use ethrex_common::types::{
+            BlockBody, BlockHeader, EIP1559Transaction, TxKind, Withdrawal,
         };
-        let mid_heavy_before = mid_stall_slots
-            .heavy_wait_budget_ns_left
-            .load(Ordering::Relaxed);
-        let mid_std_before = mid_stall_slots.wait_budget_ns_left.load(Ordering::Relaxed);
-        let mid_reader_done = AtomicBool::new(false);
-        let mid_stall_elapsed = std::thread::scope(|s| {
-            let reader = s.spawn(|| {
-                let res = mid_stall_slots.take_or_wait(0, 5_000_000_000);
-                mid_reader_done.store(true, Ordering::Release);
-                res
-            });
-            let wait_started = std::time::Instant::now();
-            while mid_stall_slots.slots[0].waiters.load(Ordering::Acquire) == 0
-                && !mid_reader_done.load(Ordering::Acquire)
-                && !reader.is_finished()
-                && wait_started.elapsed() < std::time::Duration::from_secs(5)
-            {
-                std::thread::yield_now();
-            }
-            if reader.is_finished() {
-                drop(_mid_stall_guard);
-                let _ = reader.join().unwrap();
-                panic!("mid-wait stall reader exited before parking on condvar");
-            }
-            assert!(
-                mid_stall_slots.slots[0].waiters.load(Ordering::Acquire) > 0
-                    && !mid_reader_done.load(Ordering::Acquire),
-                "mid-wait stall reader must park in condvar wait before progress expires"
-            );
-            let stall_start = std::time::Instant::now();
-            mid_stall_slots.slots[0]
-                .in_flight_last_progress_us
-                .store(pack_progress_sample(mid_stall_gen, 1), Ordering::Relaxed);
-            assert!(reader.join().unwrap().is_none());
-            stall_start.elapsed()
-        });
-        assert!(
-            mid_stall_elapsed < std::time::Duration::from_secs(1),
-            "mid-wait stall should bail out near 2 ms instead of waiting out the 5 s heavy cap"
-        );
-        assert!(
-            mid_stall_slots
-                .heavy_wait_budget_ns_left
-                .load(Ordering::Relaxed)
-                < mid_heavy_before,
-            "mid-wait stall test must have entered and charged the heavy wait budget"
-        );
-        assert_eq!(
-            mid_stall_slots.wait_budget_ns_left.load(Ordering::Relaxed),
-            mid_std_before,
-            "mid-wait stall test must not have fallen back to the standard 1 ms budget"
-        );
-        // A stale progress sample older than `IN_FLIGHT_PROGRESS_FRESHNESS` (worker sampled once
-        // then blocked on a cold store read) falls back to the short 1 ms budget instead of
-        // consuming the extended heavy budget.
-        let stalled_slots = WarmedTxs::new(1);
-        let _stalled_guard = stalled_slots.try_begin_in_flight(0).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(4));
-        {
-            let past = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(10))
-                .unwrap_or_else(std::time::Instant::now);
-            let mut slot = stalled_slots.slots[0].slot.lock().unwrap();
-            slot.in_flight_started = Some(past);
-            stalled_slots.slots[0]
-                .in_flight_last_progress_us
-                .store(pack_progress_sample(slot.generation, 1), Ordering::Relaxed);
-        }
-        let heavy_budget_before = stalled_slots
-            .heavy_wait_budget_ns_left
-            .load(Ordering::Relaxed);
-        assert!(stalled_slots.take_or_wait(0, 15_000_000).is_none());
-        assert_eq!(
-            stalled_slots
-                .heavy_wait_budget_ns_left
-                .load(Ordering::Relaxed),
-            heavy_budget_before,
-            "stalled worker with stale progress timestamp must not consume heavy wait budget"
-        );
-        assert_eq!(stalled_slots.wait_budget_ns_left.load(Ordering::Relaxed), 0);
-        // Verify overlay target-contract slot conflict detection downgrades extended waits, and
-        // unknown overlay revision (`usize::MAX`) conservatively reports conflict once overlay
-        // commits exist.
-        let conflict_slots = WarmedTxs::new(2);
-        let _c_guard = conflict_slots
-            .try_begin_in_flight_with_meta(0, 0, Some(4), None)
-            .unwrap();
-        let _c_guard_unknown = conflict_slots
-            .try_begin_in_flight_with_meta(1, usize::MAX, Some(4), None)
-            .unwrap();
-        conflict_slots
-            .overlay
-            .publish(&[], &[((pool(), key()), U256::from(99))], &[]);
-        {
-            let slot = conflict_slots.slots[0].slot.lock().unwrap();
-            assert!(conflict_slots.has_overlay_target_slot_conflict(&slot, Some(pool())));
-            assert!(
-                !conflict_slots.has_overlay_target_slot_conflict(
-                    &slot,
-                    Some(Address::from_low_u64_be(0xbeef))
-                )
-            );
-            let slot_unknown = conflict_slots.slots[1].slot.lock().unwrap();
-            assert!(conflict_slots.has_overlay_target_slot_conflict(
-                &slot_unknown,
-                Some(Address::from_low_u64_be(0xbeef))
-            ));
-        }
+        use std::sync::mpsc;
 
-        // Case 5d: invalidated in-flight workers (mismatched sender nonce in db/meta, or explicit
-        // `invalidate_in_flight`) bail out / wake Core 0 immediately instead of stalling.
-        let inv_slots = WarmedTxs::new(2);
-        let _inv_guard0 = inv_slots
-            .try_begin_in_flight_with_meta(0, 0, Some(3), None)
-            .unwrap();
-        {
-            let past = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(10))
-                .unwrap_or_else(std::time::Instant::now);
-            inv_slots.slots[0].slot.lock().unwrap().in_flight_started = Some(past);
-        }
-        let d_check = db();
-        let deferred_evals = AtomicUsize::new(0);
-        let no_deferred_conflict = || {
-            deferred_evals.fetch_add(1, Ordering::Relaxed);
-            false
+        // Deterministic funded sender (private key = 1).
+        let secret = k256::ecdsa::SigningKey::from_bytes(&H256::from_low_u64_be(1).0.into())
+            .expect("valid key");
+        let pubkey = secret.verifying_key().to_encoded_point(false);
+        let from_addr =
+            Address::from_slice(&ethrex_crypto::keccak::keccak_hash(&pubkey.as_bytes()[1..])[12..]);
+        let to_addr = Address::repeat_byte(0x88);
+        let withdrawal_addr = Address::repeat_byte(0x99);
+
+        use ethrex_rlp::encode::PayloadRLPEncode;
+        // Use a gas limit >= 5M (above the former 1.5M/3M wait thresholds) so any regression back
+        // to condvar waiting would stall against the held `in_flight` slot below.
+        let unsigned = EIP1559Transaction {
+            chain_id: 1,
+            nonce: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 10,
+            gas_limit: 5_000_000,
+            to: TxKind::Call(to_addr),
+            value: U256::from(1_000),
+            ..Default::default()
         };
-        assert!(
-            inv_slots
-                .take_or_wait_for(
-                    0,
-                    15_000_000,
-                    sender(),
-                    4,
-                    Some(pool()),
-                    &d_check,
-                    &no_deferred_conflict,
-                )
-                .is_none()
-        );
-        assert_eq!(inv_slots.slots[0].waiters.load(Ordering::Acquire), 0);
-        assert_eq!(
-            deferred_evals.load(Ordering::Relaxed),
-            0,
-            "deferred slot conflict scan must not run when waiter bails before heavy-budget check"
-        );
-        // A deferred (not-yet-flushed) overlay slot write on `tx_to` also downgrades a heavy
-        // waiter to the short 1 ms budget without spending the heavy block wait budget. Pin
-        // progress ahead so freshness cannot expire and assert the waiter parked and spent the
-        // standard 1 ms budget while leaving the heavy budget untouched.
-        let def_conflict_slots = WarmedTxs::new(1);
-        let _def_guard = def_conflict_slots
-            .try_begin_in_flight_with_meta(0, 0, Some(0), None)
-            .unwrap();
-        {
-            let past = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_millis(20))
-                .unwrap_or_else(std::time::Instant::now);
-            let mut slot = def_conflict_slots.slots[0].slot.lock().unwrap();
-            slot.in_flight_started = Some(past);
-            def_conflict_slots.slots[0]
-                .in_flight_last_progress_us
-                .store(
-                    pack_progress_sample(
-                        slot.generation,
-                        def_conflict_slots
-                            .progress_timestamp_us()
-                            .saturating_add(30_000_000),
-                    ),
-                    Ordering::Relaxed,
-                );
-        }
-        let def_heavy_before = def_conflict_slots
-            .heavy_wait_budget_ns_left
-            .load(Ordering::Relaxed);
-        let def_std_before = def_conflict_slots
-            .wait_budget_ns_left
-            .load(Ordering::Relaxed);
-        assert!(
-            def_conflict_slots
-                .take_or_wait_for(0, 25_000_000, sender(), 0, Some(pool()), &d_check, &|| true,)
-                .is_none()
-        );
-        assert!(
-            def_conflict_slots.slots[0].waiters.load(Ordering::Acquire) > 0,
-            "deferred target slot conflict waiter should park under the 1 ms standard budget"
-        );
-        assert_eq!(
-            def_conflict_slots
-                .heavy_wait_budget_ns_left
-                .load(Ordering::Relaxed),
-            def_heavy_before,
-            "deferred target slot conflict must fall back to the 1 ms budget"
-        );
-        assert!(
-            def_conflict_slots
-                .wait_budget_ns_left
-                .load(Ordering::Relaxed)
-                < def_std_before,
-            "deferred target slot conflict must charge the standard 1 ms wait budget"
-        );
-        // Active waiter wakes immediately upon `invalidate_in_flight`'s condvar notification:
-        // test against a single 5 s `take_or_wait_timeout` (no 2 ms freshness polling) so this
-        // fails if `notify_all()` is removed, and guard the wait-for-park loop with `reader_done`
-        // so an unexpected early exit can never spin forever.
-        let _inv_guard1 = inv_slots
-            .try_begin_in_flight_with_meta(1, 0, Some(4), None)
-            .unwrap();
-        let reader_done = AtomicBool::new(false);
-        let wake_elapsed = std::thread::scope(|s| {
-            let reader = s.spawn(|| {
-                let res = inv_slots.take_or_wait_timeout(1, std::time::Duration::from_secs(5));
-                reader_done.store(true, Ordering::Release);
-                res
-            });
-            let wait_started = std::time::Instant::now();
-            while inv_slots.slots[1].waiters.load(Ordering::Acquire) == 0
-                && !reader_done.load(Ordering::Acquire)
-                && !reader.is_finished()
-                && wait_started.elapsed() < std::time::Duration::from_secs(5)
-            {
-                std::thread::yield_now();
-            }
-            if reader.is_finished() {
-                inv_slots.invalidate_in_flight(1);
-                let _ = reader.join().unwrap();
-                panic!("reader exited before parking on condvar");
-            }
-            assert!(
-                inv_slots.slots[1].waiters.load(Ordering::Acquire) > 0
-                    && !reader_done.load(Ordering::Acquire),
-                "reader must be parked in condvar wait before invalidate_in_flight"
-            );
-            let wake_start = std::time::Instant::now();
-            inv_slots.invalidate_in_flight(1);
-            assert!(reader.join().unwrap().is_none());
-            wake_start.elapsed()
+        let mut payload = vec![0x02u8];
+        unsigned.encode_payload(&mut payload);
+        let (sig, rec) = secret
+            .sign_prehash_recoverable(&ethrex_common::utils::keccak(&payload).0)
+            .expect("sign");
+        let sig_bytes = sig.to_bytes();
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            signature_y_parity: rec.to_byte().into(),
+            signature_r: U256::from_big_endian(&sig_bytes[..32]),
+            signature_s: U256::from_big_endian(&sig_bytes[32..]),
+            ..unsigned
         });
-        assert!(
-            wake_elapsed < std::time::Duration::from_secs(1),
-            "invalidate_in_flight must wake parked Core 0 via condvar notification well before 5 s"
-        );
-        // Verify CAS-guarded `sample_progress`: a revoked guard cannot overwrite a replacement
-        // guard's progress sample on the same slot.
-        let _replacement_guard = inv_slots
-            .try_begin_in_flight_with_meta(1, 0, Some(4), None)
-            .expect("slot 1 immediately re-claimable after invalidate_in_flight");
-        for _ in 0..64 {
-            _replacement_guard.sample_progress();
+
+        struct ObserveStore {
+            warmed: Option<Arc<WarmedTxs>>,
+            from_addr: Address,
+            withdrawal_addr: Address,
+            saw_withdrawal_read: AtomicBool,
+            done_during_withdrawal: AtomicBool,
         }
-        let replacement_sample = inv_slots.slots[1]
-            .in_flight_last_progress_us
-            .load(Ordering::Relaxed);
-        assert!(unpack_progress_sample(replacement_sample, _replacement_guard.generation) > 0);
-        for _ in 0..64 {
-            _inv_guard1.sample_progress();
+        impl Database for ObserveStore {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                if addr == self.from_addr {
+                    return Ok(AccountState {
+                        nonce: 0,
+                        balance: U256::from(10_000_000_000u64),
+                        ..Default::default()
+                    });
+                }
+                if addr == self.withdrawal_addr {
+                    self.saw_withdrawal_read.store(true, Ordering::Release);
+                    if let Some(ref w) = self.warmed {
+                        self.done_during_withdrawal
+                            .store(w.overlay.done.load(Ordering::Acquire), Ordering::Release);
+                    }
+                }
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(&self, addr: Address, k: H256) -> Result<U256, DatabaseError> {
+                Store.get_storage_value(addr, k)
+            }
+            fn get_block_hash(&self, n: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(n)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig {
+                    chain_id: 1,
+                    shanghai_time: Some(0),
+                    ..Default::default()
+                })
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                Store.get_account_code(code_hash)
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Store.get_code_metadata(code_hash)
+            }
         }
-        assert_eq!(
-            inv_slots.slots[1]
-                .in_flight_last_progress_us
-                .load(Ordering::Relaxed),
-            replacement_sample,
-            "revoked guard must never overwrite replacement guard's progress sample"
+
+        let block = Block::new(
+            BlockHeader {
+                timestamp: 1_700_000_000,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(1),
+                ..Default::default()
+            },
+            BlockBody {
+                transactions: vec![tx.clone()],
+                ommers: Vec::new(),
+                withdrawals: Some(vec![Withdrawal {
+                    index: 0,
+                    validator_index: 0,
+                    address: withdrawal_addr,
+                    amount: 1,
+                }]),
+            },
         );
 
-        // Case 6: freshly-started in-flight slot (< IN_FLIGHT_MIN_ELAPSED) bails out immediately
-        // without blocking Core 0 or consuming block wait budget. Pin `in_flight_started` ahead
-        // of `Instant::now()` so `saturating_duration_since` is deterministically zero even under
-        // scheduler jitter.
-        let fresh_slots = WarmedTxs::new(1);
-        let _guard_new = fresh_slots.try_begin_in_flight(0).unwrap();
-        {
-            let mut slot = fresh_slots.slots[0].slot.lock().unwrap();
-            slot.in_flight_started =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-        }
-        let before_budget = fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed);
-        assert!(fresh_slots.take_or_wait(0, 8_000_000).is_none());
-        assert_eq!(fresh_slots.slots[0].waiters.load(Ordering::Acquire), 0);
+        // 1. Canonical run without warmer.
+        let canon_store = Arc::new(ObserveStore {
+            warmed: None,
+            from_addr,
+            withdrawal_addr,
+            saw_withdrawal_read: AtomicBool::new(false),
+            done_during_withdrawal: AtomicBool::new(false),
+        });
+        let mut canon_db = GeneralizedDatabase::new(canon_store);
+        let (canon_tx, canon_rx) = mpsc::channel();
+        let canon_q = AtomicUsize::new(0);
+        let (canon_res, _) = LEVM::execute_block_pipeline(
+            &block,
+            &mut canon_db,
+            VMType::L1,
+            Some(canon_tx),
+            &canon_q,
+            &NativeCrypto,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("canonical execution succeeds");
+        let canon_updates: Vec<_> = canon_rx.into_iter().collect();
+
+        // 2. Warmed run with tx 0 held `in_flight` to force an immediate non-blocking miss and
+        // canonical fallback, plus check `overlay.done` during post-tx withdrawals.
+        let warmed = Arc::new(WarmedTxs::new(1));
+        let _held_in_flight = warmed.try_begin_in_flight(0).expect("claim slot 0");
+        let observe = Arc::new(ObserveStore {
+            warmed: Some(warmed.clone()),
+            from_addr,
+            withdrawal_addr,
+            saw_withdrawal_read: AtomicBool::new(false),
+            done_during_withdrawal: AtomicBool::new(false),
+        });
+        let mut warmed_db = GeneralizedDatabase::new(observe.clone());
+        let (warmed_tx, warmed_rx) = mpsc::channel();
+        let warmed_q = AtomicUsize::new(0);
+        let (warmed_res, _) = LEVM::execute_block_pipeline(
+            &block,
+            &mut warmed_db,
+            VMType::L1,
+            Some(warmed_tx),
+            &warmed_q,
+            &NativeCrypto,
+            None,
+            false,
+            None,
+            Some(&warmed),
+        )
+        .expect("in-flight miss fallback execution succeeds");
+        let warmed_updates: Vec<_> = warmed_rx.into_iter().collect();
+
+        let normalize_batches = |batches: Vec<Vec<ethrex_common::types::AccountUpdate>>| {
+            batches
+                .into_iter()
+                .map(|mut batch| {
+                    batch.sort_by_key(|u| u.address);
+                    batch
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(warmed_res.receipts, canon_res.receipts);
+        assert_eq!(warmed_res.block_gas_used, canon_res.block_gas_used);
         assert_eq!(
-            fresh_slots.wait_budget_ns_left.load(Ordering::Relaxed),
-            before_budget
+            normalize_batches(warmed_updates),
+            normalize_batches(canon_updates),
+            "streamed AccountUpdate batches must match canonical execution"
+        );
+        assert!(
+            observe.saw_withdrawal_read.load(Ordering::Acquire),
+            "test must exercise withdrawal account read"
+        );
+        assert!(
+            observe.done_during_withdrawal.load(Ordering::Acquire),
+            "warmer overlay.done must already be signaled before post-tx withdrawals run"
+        );
+
+        // 3. Transaction-loop error path must still signal `overlay.done` via `_overlay_finish`.
+        let err_warmed = Arc::new(WarmedTxs::new(1));
+        let mut bad_block = block;
+        bad_block.header.gas_limit = 10_000; // < tx.gas_limit (21_000)
+        let err_store = Arc::new(ObserveStore {
+            warmed: Some(err_warmed.clone()),
+            from_addr,
+            withdrawal_addr,
+            saw_withdrawal_read: AtomicBool::new(false),
+            done_during_withdrawal: AtomicBool::new(false),
+        });
+        let mut err_db = GeneralizedDatabase::new(err_store);
+        let (err_tx, _err_rx) = mpsc::channel();
+        let err_q = AtomicUsize::new(0);
+        let err = LEVM::execute_block_pipeline(
+            &bad_block,
+            &mut err_db,
+            VMType::L1,
+            Some(err_tx),
+            &err_q,
+            &NativeCrypto,
+            None,
+            false,
+            None,
+            Some(&err_warmed),
+        );
+        assert!(err.is_err(), "gas-limit overflow must return an error");
+        assert!(
+            err_warmed.overlay.done.load(Ordering::Acquire),
+            "tx-loop error path must signal overlay.done on guard drop"
         );
     }
 
@@ -21263,6 +20786,430 @@ mod reuse_tests {
 
     #[cfg(feature = "rayon")]
     #[test]
+    fn try_claim_stale_releases_both_locks_before_dropping_retired_tx() {
+        let slots = Arc::new(WarmedTxs::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let mut tx = warmed();
+        tx.test_drop_hook = Some(TestDropHook(Mutex::new(Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        })))));
+        slots.put(1, tx);
+        slots
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(42))], &[]);
+
+        let slots_worker = slots.clone();
+        let worker = std::thread::spawn(move || {
+            let base: Arc<dyn Database> = Arc::new(Store);
+            let guard = slots_worker
+                .try_claim_stale(
+                    1,
+                    1,
+                    sender(),
+                    4,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS,
+                )
+                .expect("stale slot should be claimed");
+            assert!(slots_worker.is_in_flight(1));
+            guard.finish(Some(warmed()));
+        });
+
+        // Wait boundedly until the worker is paused inside the retired `WarmedTx` destructor.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker must enter retired WarmedTx drop hook");
+
+        // Both `overlay.log` (writer) and `slots[1].slot` MUST be uncontended while the
+        // retired capture is being dropped.
+        assert!(
+            slots.overlay.try_publish_iter(
+                &[],
+                std::iter::once(((pool(), key()), U256::from(99))),
+                &[],
+                false,
+            ),
+            "overlay writer should succeed without blocking during retired-tx drop"
+        );
+        {
+            let entry = &slots.slots[1];
+            let slot = entry
+                .slot
+                .try_lock()
+                .expect("slot mutex must be released before dropping retired WarmedTx");
+            assert!(slot.tx.is_none());
+            assert!(slot.in_flight);
+            assert_eq!(slot.generation, 1);
+            assert_eq!(slot.checked_cid, 1);
+            assert_eq!(slot.rewarm_count, 1);
+            assert!(!entry.ready_for_wave2.load(Ordering::Acquire));
+            assert!(entry.in_flight.load(Ordering::Acquire));
+        }
+        assert!(
+            slots.take_now(1).is_none(),
+            "Core 0 take_now must not block and should observe retired tx as None"
+        );
+
+        let _ = release_tx.send(());
+        worker.join().expect("worker should finish cleanly");
+        assert!(!slots.is_in_flight(1));
+        assert!(slots.has_capture(1));
+        assert!(slots.slots[1].ready_for_wave2.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn try_claim_stale_unwind_during_retired_tx_drop_clears_in_flight_without_deadlock() {
+        let slots = Arc::new(WarmedTxs::new(2));
+        let mut tx = warmed();
+        tx.test_drop_hook = Some(TestDropHook(Mutex::new(Some(Box::new(|| {
+            panic!("simulated retired WarmedTx drop unwind");
+        })))));
+        slots.put(1, tx);
+        slots
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(42))], &[]);
+
+        // Run the unwind case on a worker thread with a bounded completion timeout so a
+        // lock-order/reentrancy deadlock regression fails fast instead of hanging the test runner.
+        let slots_unwind = slots.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let unwind_worker = std::thread::spawn(move || {
+            let base: Arc<dyn Database> = Arc::new(Store);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = slots_unwind.try_claim_stale(
+                    1,
+                    1,
+                    sender(),
+                    4,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS,
+                );
+            }));
+            let _ = done_tx.send(res.is_err());
+        });
+        let panicked = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("drop unwind must complete without deadlocking");
+        unwind_worker.join().expect("unwind worker thread exits");
+        assert!(panicked, "drop hook panic should unwind out of claim");
+
+        // Neither lock may be poisoned or held, and `InFlightGuard::drop` must have cleared
+        // slot ownership cleanly.
+        assert!(
+            slots.overlay.log.try_write().is_ok(),
+            "overlay.log must remain unlocked and unpoisoned after drop unwind"
+        );
+        let entry = &slots.slots[1];
+        assert!(!entry.in_flight.load(Ordering::Acquire));
+        assert!(!entry.ready_for_wave2.load(Ordering::Acquire));
+        assert_eq!(entry.checked_cid.load(Ordering::Acquire), 1);
+        {
+            let slot = entry
+                .slot
+                .try_lock()
+                .expect("slot mutex must remain unlocked and unpoisoned after drop unwind");
+            assert!(slot.tx.is_none());
+            assert!(!slot.in_flight);
+            assert_eq!(slot.generation, 1);
+            assert_eq!(slot.rewarm_count, 1);
+            assert_eq!(slot.checked_cid, 1);
+        }
+
+        // Subsequent claims on the slot remain functional.
+        let next_guard = slots
+            .try_begin_in_flight(1)
+            .expect("slot should be reclaimable after unwind cleanup");
+        next_guard.finish(Some(warmed()));
+        assert!(slots.has_capture(1));
+
+        // Revocation + replacement during paused retired-tx drop: unwinding the revoked guard
+        // must preserve the replacement claim's ownership and generation.
+        let slots2 = Arc::new(WarmedTxs::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut tx2 = warmed();
+        tx2.test_drop_hook = Some(TestDropHook(Mutex::new(Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            panic!("simulated revoked retired WarmedTx drop unwind");
+        })))));
+        slots2.put(1, tx2);
+        slots2
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(42))], &[]);
+        let slots2_worker = slots2.clone();
+        let worker = std::thread::spawn(move || {
+            let base: Arc<dyn Database> = Arc::new(Store);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = slots2_worker.try_claim_stale(
+                    1,
+                    1,
+                    sender(),
+                    4,
+                    base.as_ref(),
+                    coinbase(),
+                    MAX_CONFLICT_REWARMS,
+                );
+            }))
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker must reach paused retired-tx destructor");
+        assert!(slots2.invalidate_in_flight(1));
+        let replacement = slots2
+            .try_begin_in_flight(1)
+            .expect("replacement claim succeeds after revocation during retired-tx drop");
+        let _ = release_tx.send(());
+        let worker_res = worker.join().expect("worker thread returns catch_unwind");
+        assert!(worker_res.is_err(), "revoked drop hook panicked");
+        assert!(
+            slots2.is_in_flight(1),
+            "revoked guard unwind must preserve replacement claim ownership"
+        );
+        replacement.finish(Some(warmed()));
+        assert!(!slots2.is_in_flight(1));
+        assert!(slots2.has_capture(1));
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn try_claim_stale_covers_fresh_rewarm_limit_and_split_successor_branches() {
+        let slots = WarmedTxs::new(4);
+        let uncached: Arc<dyn Database> = Arc::new(Store);
+        let unrelated_key = H256::from_low_u64_be(999);
+
+        // 1. Fresh capture: unrelated slot write does NOT retire the capture, advances checked_cid,
+        // and leaves generation / rewarm_count untouched.
+        slots.put(0, warmed());
+        slots
+            .overlay
+            .publish(&[], &[((pool(), unrelated_key), U256::from(7))], &[]);
+        assert!(
+            slots
+                .try_claim_stale(0, 1, sender(), 4, uncached.as_ref(), coinbase(), 2)
+                .is_none()
+        );
+        assert!(slots.has_capture(0));
+        assert_eq!(slots.slots[0].checked_cid.load(Ordering::Acquire), 1);
+        assert!(slots.slots[0].ready_for_wave2.load(Ordering::Acquire));
+        {
+            let slot = slots.slots[0].slot.lock().unwrap();
+            assert_eq!(slot.generation, 0);
+            assert_eq!(slot.rewarm_count, 0);
+        }
+
+        // 2. Stale capture up to `max_rewarms = 2`, then limit exhaustion clears `ready_for_wave2`.
+        for step in 1..=2usize {
+            let cid = step + 1;
+            slots
+                .overlay
+                .publish(&[], &[((pool(), key()), U256::from(10 + step))], &[]);
+            let guard = slots
+                .try_claim_stale(0, cid, sender(), 4, uncached.as_ref(), coinbase(), 2)
+                .expect("stale capture within max_rewarms should be claimed");
+            guard.finish(Some(warmed()));
+        }
+        slots
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(99))], &[]);
+        assert!(
+            slots
+                .try_claim_stale(0, 4, sender(), 4, uncached.as_ref(), coinbase(), 2)
+                .is_none(),
+            "slot at max_rewarms must not be claimed again"
+        );
+        assert!(
+            !slots.slots[0].ready_for_wave2.load(Ordering::Acquire),
+            "exhausting max_rewarms must clear ready_for_wave2"
+        );
+
+        // 3. Split successor (`slot.tx == None`) with unknown nonce leaves `checked_cid` unbumped
+        // so retrying at the SAME `cid` succeeds once the exact nonce becomes known.
+        let split_sender = Address::repeat_byte(0x42);
+        slots.mark_needs_overlay_warm(1);
+        assert!(
+            slots
+                .try_claim_stale(1, 4, split_sender, 7, uncached.as_ref(), coinbase(), 2)
+                .is_none(),
+            "split successor must wait when sender nonce is unknown"
+        );
+        assert_eq!(
+            slots.slots[1].checked_cid.load(Ordering::Acquire),
+            0,
+            "unknown nonce must keep split successor retryable at the same cid"
+        );
+
+        // Retry at the SAME cid=4 once the parent cache learns `split_sender`'s exact nonce (7).
+        struct CachedNonceStore(Address, u64);
+        impl Database for CachedNonceStore {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                Store.get_account_state(addr)
+            }
+            fn get_storage_value(&self, addr: Address, k: H256) -> Result<U256, DatabaseError> {
+                Store.get_storage_value(addr, k)
+            }
+            fn get_block_hash(&self, n: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(n)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Store.get_chain_config()
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                Store.get_account_code(code_hash)
+            }
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Store.get_code_metadata(code_hash)
+            }
+            fn cached_account_state(&self, addr: Address) -> Option<AccountState> {
+                (addr == self.0).then_some(AccountState {
+                    nonce: self.1,
+                    ..Default::default()
+                })
+            }
+        }
+        let cached_store = CachedNonceStore(split_sender, 7);
+        let same_cid_guard = slots
+            .try_claim_stale(1, 4, split_sender, 7, &cached_store, coinbase(), 2)
+            .expect("retry at same cid must succeed once exact sender nonce is known");
+        assert_eq!(slots.slots[1].checked_cid.load(Ordering::Acquire), 4);
+        same_cid_guard.finish(None);
+        assert!(
+            slots.slots[1].ready_for_wave2.load(Ordering::Acquire),
+            "unfinished split successor keeps needs_overlay_warm and stays eligible"
+        );
+
+        // Mismatched committed nonce advances `checked_cid` and skips claim.
+        let acct_with_nonce = |nonce: u64| OverlayAccount {
+            nonce,
+            balance: U256::from(100),
+            code_hash: *EMPTY_KECCAK_HASH,
+            has_storage: false,
+            exists: true,
+            destroyed: false,
+        };
+        slots
+            .overlay
+            .publish(&[(split_sender, acct_with_nonce(6))], &[], &[]);
+        assert!(
+            slots
+                .try_claim_stale(1, 5, split_sender, 7, uncached.as_ref(), coinbase(), 2)
+                .is_none()
+        );
+        assert_eq!(slots.slots[1].checked_cid.load(Ordering::Acquire), 5);
+
+        // Exact committed nonce in overlay claims the split successor cleanly.
+        slots
+            .overlay
+            .publish(&[(split_sender, acct_with_nonce(7))], &[], &[]);
+        let split_guard = slots
+            .try_claim_stale(1, 6, split_sender, 7, uncached.as_ref(), coinbase(), 2)
+            .expect("split successor should claim once exact sender nonce commits");
+        assert!(slots.is_in_flight(1));
+        assert!(!slots.slots[1].ready_for_wave2.load(Ordering::Acquire));
+        split_guard.finish(Some(warmed()));
+        assert!(slots.has_capture(1));
+        assert!(!slots.slots[1].slot.lock().unwrap().needs_overlay_warm);
+
+        // 4. Empty slot WITHOUT `needs_overlay_warm` is never claimed even if `ready_for_wave2`
+        // were set.
+        slots.slots[2]
+            .ready_for_wave2
+            .store(true, Ordering::Release);
+        assert!(
+            slots
+                .try_claim_stale(2, 6, split_sender, 7, uncached.as_ref(), coinbase(), 2)
+                .is_none()
+        );
+        assert!(!slots.is_in_flight(2));
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn try_claim_stale_concurrent_core0_take_and_overlay_publish_stress() {
+        const SLOTS: usize = 32;
+        const ROUNDS: usize = 64;
+        let slots = Arc::new(WarmedTxs::new(SLOTS));
+        for pos in 0..SLOTS {
+            slots.put(pos, warmed());
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let claims = Arc::new(AtomicUsize::new(0));
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let slots_w2 = slots.clone();
+        let stop_w2 = stop.clone();
+        let claims_w2 = claims.clone();
+        let wave2 = std::thread::spawn(move || {
+            let base: Arc<dyn Database> = Arc::new(Store);
+            let mut signaled_overlap = false;
+            while !stop_w2.load(Ordering::Acquire) {
+                let cid = slots_w2.overlay.commit_id.load(Ordering::Acquire);
+                if cid == 0 {
+                    std::thread::yield_now();
+                    continue;
+                }
+                for pos in 0..SLOTS {
+                    if let Some(guard) = slots_w2.try_claim_stale(
+                        pos,
+                        cid,
+                        sender(),
+                        4,
+                        base.as_ref(),
+                        coinbase(),
+                        MAX_CONFLICT_REWARMS,
+                    ) {
+                        claims_w2.fetch_add(1, Ordering::AcqRel);
+                        if !signaled_overlap {
+                            signaled_overlap = true;
+                            let _ = claimed_tx.send(());
+                            let _ = resume_rx.recv_timeout(std::time::Duration::from_secs(5));
+                        }
+                        guard.finish(Some(warmed()));
+                    }
+                }
+            }
+        });
+
+        // Publish round 1 and wait until Wave-2 actively holds a stale claim before running
+        // concurrent Core-0 publish + `take_now` rounds across the live claim.
+        slots
+            .overlay
+            .publish(&[], &[((pool(), key()), U256::from(101))], &[]);
+        claimed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("Wave-2 worker must claim a stale slot before Core-0 stress rounds");
+
+        for round in 2..=ROUNDS {
+            slots
+                .overlay
+                .publish(&[], &[((pool(), key()), U256::from(100 + round))], &[]);
+            let _ = slots.take_now(round % SLOTS);
+            if round == 4 {
+                let _ = resume_tx.send(());
+            }
+            if round % 2 == 0 {
+                slots.put(round % SLOTS, warmed());
+            }
+        }
+        stop.store(true, Ordering::Release);
+        wave2.join().expect("wave2 stress worker must not panic");
+        assert!(
+            claims.load(Ordering::Acquire) > 0,
+            "Wave-2 worker must have claimed at least one stale slot during concurrent stress"
+        );
+        for pos in 0..SLOTS {
+            assert!(!slots.is_in_flight(pos));
+        }
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
     fn read_ahead_prioritizes_core0_and_enforces_wave1_reserves() {
         let slots = WarmedTxs::new(32);
         let ra = &slots.read_ahead;
@@ -21323,13 +21270,137 @@ mod reuse_tests {
         assert_eq!(bal_warm_pool_threads(12), 12);
         assert_eq!(bal_warm_pool_threads(32), 16);
 
+        assert_eq!(wave2_pool_threads(1), 1);
         assert_eq!(wave2_pool_threads(4), 1);
+        assert_eq!(wave2_pool_threads(6), 1);
+        assert_eq!(wave2_pool_threads(7), 1);
+        assert_eq!(wave2_pool_threads(8), 2);
         assert_eq!(wave2_pool_threads(12), 2);
+        assert_eq!(wave2_pool_threads(13), 3);
+        assert_eq!(wave2_pool_threads(16), 3);
         assert_eq!(wave2_pool_threads(32), 3);
+        assert!(wave2_pool_threads(256) <= MAX_WAVE2_REWARM_THREADS);
 
         assert_eq!(background_io_threads(4), 2);
         assert_eq!(background_io_threads(12), 3);
         assert_eq!(background_io_threads(32), 4);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn persistent_warming_pools_invoke_start_hook_on_every_worker() {
+        static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count_hook() {
+            HOOK_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        HOOK_CALLS.store(0, Ordering::Release);
+        let ra_pool =
+            build_read_ahead_pool_with_hook(Some(count_hook)).expect("read-ahead pool builds");
+        let ra_names: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        ra_pool.broadcast(|_| {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string();
+            ra_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(name);
+        });
+        assert_eq!(ra_pool.current_num_threads(), READ_AHEAD_THREADS);
+        assert_eq!(HOOK_CALLS.load(Ordering::Acquire), READ_AHEAD_THREADS);
+        assert!(
+            ra_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .all(|n| n.starts_with("read-ahead-"))
+        );
+
+        HOOK_CALLS.store(0, Ordering::Release);
+        let rw_pool = build_wave2_rewarm_pool_with_hook(99, Some(count_hook))
+            .expect("warm-rewarm pool builds");
+        let rw_names: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        rw_pool.broadcast(|_| {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string();
+            rw_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(name);
+        });
+        assert_eq!(rw_pool.current_num_threads(), MAX_WAVE2_REWARM_THREADS);
+        assert_eq!(HOOK_CALLS.load(Ordering::Acquire), MAX_WAVE2_REWARM_THREADS);
+        assert!(
+            rw_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .all(|n| n.starts_with("warm-rewarm-"))
+        );
+    }
+
+    /// End-to-end fresh-process check that installing the global hook via
+    /// [`set_persistent_worker_start_hook`] before lazy pool initialization invokes the hook on
+    /// every worker of the real `read_ahead_pool()` and `wave2_rewarm_pool()` singletons.
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn persistent_warming_pools_wire_global_start_hook_end_to_end() {
+        const CHILD_ENV: &str = "ETHREX_TEST_VM_PERSISTENT_HOOK_CHILD";
+        const OK_MARKER: &str = "VM_PERSISTENT_HOOK_CHILD_OK";
+
+        if std::env::var(CHILD_ENV).is_err() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "backends::levm::reuse_tests::persistent_warming_pools_wire_global_start_hook_end_to_end",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains(OK_MARKER),
+                "missing marker {OK_MARKER}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        static GLOBAL_HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn global_hook() {
+            GLOBAL_HOOK_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+        fn noop_hook() {}
+
+        assert!(
+            set_persistent_worker_start_hook(global_hook),
+            "fresh process must accept first hook installation"
+        );
+        assert!(
+            !set_persistent_worker_start_hook(noop_hook),
+            "subsequent hook installation must be a no-op"
+        );
+
+        let ra = read_ahead_pool().expect("real read_ahead_pool builds");
+        let rw = wave2_rewarm_pool().expect("real wave2_rewarm_pool builds");
+        ra.broadcast(|_| {});
+        rw.broadcast(|_| {});
+
+        let expected = READ_AHEAD_THREADS
+            + wave2_pool_threads(ethrex_common::utils::effective_fast_cpus())
+                .clamp(1, MAX_WAVE2_REWARM_THREADS);
+        assert_eq!(GLOBAL_HOOK_CALLS.load(Ordering::Acquire), expected);
+        println!("{OK_MARKER}");
     }
 
     #[cfg(feature = "rayon")]
@@ -23591,34 +23662,26 @@ mod read_ahead_retry_tests {
     }
 
     /// A Wave-1 warming run SHALL post for a read-ahead each heavy transaction whose result it
-    /// publishes, in a sender's whole group as for a lone transaction, and SHALL NOT post a light
-    /// one, a split-out one, one it does not publish or one it does not arm read-ahead for.
+    /// publishes (`in_flight`), including whole sender groups and the publishing first transaction
+    /// of a split monster sender group, and SHALL NOT post a light one, a non-publishing split
+    /// tail (`in_flight = false`), or one it does not arm read-ahead for.
     #[test]
     fn wave1_read_ahead_arms_on_the_heavy_transactions_of_whole_sender_groups() {
         assert_eq!(
-            wave1_read_ahead_trigger(true, false, HEAVY_UNIT_GAS, true, 7),
+            wave1_read_ahead_trigger(true, HEAVY_UNIT_GAS, true, 7),
             Some(7)
         );
+        assert_eq!(wave1_read_ahead_trigger(true, 3_850_000, true, 9), Some(9));
         assert_eq!(
-            wave1_read_ahead_trigger(true, false, 3_850_000, true, 9),
-            Some(9)
+            wave1_read_ahead_trigger(true, WARM_SPLIT_MONSTER_TX_GAS + 1_000_000, true, 11),
+            Some(11)
         );
         assert_eq!(
-            wave1_read_ahead_trigger(true, false, HEAVY_UNIT_GAS - 1, true, 7),
+            wave1_read_ahead_trigger(true, HEAVY_UNIT_GAS - 1, true, 7),
             None
         );
-        assert_eq!(
-            wave1_read_ahead_trigger(true, true, 3_850_000, true, 7),
-            None
-        );
-        assert_eq!(
-            wave1_read_ahead_trigger(true, false, 3_850_000, false, 7),
-            None
-        );
-        assert_eq!(
-            wave1_read_ahead_trigger(false, false, 3_850_000, true, 7),
-            None
-        );
+        assert_eq!(wave1_read_ahead_trigger(true, 3_850_000, false, 7), None);
+        assert_eq!(wave1_read_ahead_trigger(false, 3_850_000, true, 7), None);
     }
 
     /// After a cold transaction, a read-ahead SHALL pick its sender's next heavy transactions in
@@ -23640,8 +23703,10 @@ mod read_ahead_retry_tests {
         txs[9] = (&heavy, sender);
         txs[12] = (&heavy, sender);
         txs[13] = (&heavy, sender);
+        txs[15] = (&heavy, sender);
+        txs[17] = (&heavy, sender);
         let picked: Vec<usize> = chain_lookahead_candidates(&txs, 2, sender, |p| p == 5).collect();
-        assert_eq!(picked, vec![6, 9, 12]);
+        assert_eq!(picked, vec![6, 9, 12, 13, 15]);
         assert_eq!(
             chain_lookahead_candidates(&txs, 19, sender, |_| false).count(),
             0
@@ -23670,7 +23735,7 @@ mod read_ahead_retry_tests {
     fn a_read_ahead_chain_discovers_each_later_transaction_once() {
         let heavy = call(PACKED_LOOP, 3_850_000);
         let other = Address::repeat_byte(0xb1);
-        let txs: Vec<(&Transaction, Address)> = (0..10)
+        let txs: Vec<(&Transaction, Address)> = (0..14)
             .map(|position| (&heavy, if position == 4 { other } else { SENDER }))
             .collect();
         let results = WarmedTxs::new(txs.len());
@@ -23686,18 +23751,18 @@ mod read_ahead_retry_tests {
             discovered.push(next);
             true
         });
-        assert_eq!(discovered, vec![1, 3, 5]);
-        assert_eq!(count, 3);
+        assert_eq!(discovered, vec![1, 3, 5, 6, 7]);
+        assert_eq!(count, 5);
         let mut again = Vec::new();
         results.read_ahead_chain(&txs, 1, false, &|| false, &mut |next, _| {
             again.push(next);
             true
         });
-        assert_eq!(again, vec![6, 7, 8], "claimed ones skipped");
-        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 6);
+        assert_eq!(again, vec![8, 9, 10, 11, 12], "claimed ones skipped");
+        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 10);
 
         let mut stopped = Vec::new();
-        results.read_ahead_chain(&txs, 7, false, &|| true, &mut |next, _| {
+        results.read_ahead_chain(&txs, 10, false, &|| true, &mut |next, _| {
             stopped.push(next);
             true
         });
@@ -23709,13 +23774,13 @@ mod read_ahead_retry_tests {
     #[test]
     fn a_read_ahead_chain_releases_claims_when_discovery_cannot_start() {
         let heavy = call(PACKED_LOOP, 3_850_000);
-        let txs: Vec<(&Transaction, Address)> = (0..6).map(|_| (&heavy, SENDER)).collect();
+        let txs: Vec<(&Transaction, Address)> = (0..8).map(|_| (&heavy, SENDER)).collect();
         let results = WarmedTxs::new(txs.len());
 
         let count = results.read_ahead_chain(&txs, 0, true, &|| false, &mut |_, _| false);
         assert_eq!(count, 0);
         assert_eq!(stat(&results.read_ahead.stats.chain_txs), 0);
-        for pos in 1..=3 {
+        for pos in 1..=5 {
             assert!(!results.chain_claimed(pos), "claim released for {pos}");
         }
 
@@ -23734,9 +23799,9 @@ mod read_ahead_retry_tests {
             core0_discovered.push(next);
             true
         });
-        assert_eq!(core0_discovered, vec![1, 2, 3]);
-        assert_eq!(count, 3);
-        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 3);
+        assert_eq!(core0_discovered, vec![1, 2, 3, 4, 5]);
+        assert_eq!(count, 5);
+        assert_eq!(stat(&results.read_ahead.stats.chain_txs), 5);
     }
 
     /// When a read-ahead round is preempted before issuing its fetch batches, any unattempted
@@ -23883,7 +23948,7 @@ mod read_ahead_retry_tests {
             discovered.push(next);
             true
         });
-        assert_eq!(discovered, vec![1, 2, 3]);
+        assert_eq!(discovered, vec![1, 2, 3, 4, 5]);
 
         let results = WarmedTxs::new(txs.len());
         let read_ahead = &results.read_ahead;
@@ -23895,7 +23960,10 @@ mod read_ahead_retry_tests {
             stops.push((next, stop()));
             true
         });
-        assert_eq!(stops, vec![(1, true), (2, false), (3, false)]);
+        assert_eq!(
+            stops,
+            vec![(1, true), (2, false), (3, false), (4, false), (5, false)]
+        );
     }
 
     /// Runs `tx` once over a discovery view answering missing slots with 1 and missing accounts
@@ -24697,8 +24765,10 @@ mod read_ahead_retry_tests {
     struct HeldColdSlots {
         read_ahead: Arc<ReadAhead>,
         reads: Mutex<FxHashMap<(Address, bool), usize>>,
+        batched_reads: Mutex<FxHashMap<Address, usize>>,
         held: AtomicBool,
         wait_for_chain: bool,
+        hold_suffix_until_batched: bool,
     }
 
     impl HeldColdSlots {
@@ -24710,25 +24780,71 @@ mod read_ahead_retry_tests {
                 .copied()
                 .unwrap_or(0)
         }
+
+        fn batched_reads(&self, contract: Address) -> usize {
+            self.batched_reads
+                .lock()
+                .unwrap()
+                .get(&contract)
+                .copied()
+                .unwrap_or(0)
+        }
     }
 
     impl Database for HeldColdSlots {
         fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
             Store.get_account_state(address)
         }
+        fn get_storage_values_batch(
+            &self,
+            keys: &[(Address, H256)],
+        ) -> Result<Vec<U256>, DatabaseError> {
+            let mut values = Vec::with_capacity(keys.len());
+            for &(address, key) in keys {
+                if address == REQUIRES_LOOP {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !self.held.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                values.push(Store.get_storage_value(address, key)?);
+                *self
+                    .reads
+                    .lock()
+                    .unwrap()
+                    .entry((address, false))
+                    .or_default() += 1;
+                *self
+                    .batched_reads
+                    .lock()
+                    .unwrap()
+                    .entry(address)
+                    .or_default() += 1;
+            }
+            Ok(values)
+        }
         fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
             let watched = EXECUTION_READ_AHEAD.with_borrow(Option::is_some);
-            let reads = {
-                let mut reads = self.reads.lock().unwrap();
-                let count = reads.entry((address, watched)).or_default();
-                *count += 1;
-                *count
-            };
             let wait_until = |done: &dyn Fn() -> bool| {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !done() && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+            };
+            if self.hold_suffix_until_batched
+                && [EARLY_RETURN, CLAIM_ONCE, PACKED_LOOP].contains(&address)
+            {
+                wait_until(&|| {
+                    self.read_ahead.overlay.done.load(Ordering::Acquire)
+                        || self.batched_reads(PACKED_LOOP) >= LOOP_SLOTS as usize
+                });
+            }
+            let reads = {
+                let mut reads = self.reads.lock().unwrap();
+                let count = reads.entry((address, watched)).or_default();
+                *count += 1;
+                *count
             };
             if !watched {
                 if address == REQUIRES_LOOP {
@@ -24790,8 +24906,10 @@ mod read_ahead_retry_tests {
         let store = Arc::new(HeldColdSlots {
             read_ahead: results.read_ahead.clone(),
             reads: Mutex::default(),
+            batched_reads: Mutex::default(),
             held: AtomicBool::new(false),
             wait_for_chain: true,
+            hold_suffix_until_batched: false,
         });
         let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -24884,8 +25002,10 @@ mod read_ahead_retry_tests {
         let store = Arc::new(HeldColdSlots {
             read_ahead: results.read_ahead.clone(),
             reads: Mutex::default(),
+            batched_reads: Mutex::default(),
             held: AtomicBool::new(false),
             wait_for_chain: false,
+            hold_suffix_until_batched: false,
         });
         let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -24936,6 +25056,127 @@ mod read_ahead_retry_tests {
             "Wave-1 read-ahead ran for the cold second transaction"
         );
         assert!(results.take_now(2).is_some(), "second transaction captured");
+    }
+
+    /// On a warm store, a prelaunched split monster sender group leader in the tail (`>= 8 Mgas`)
+    /// SHALL arm Wave-1 read-ahead without running up-front discovery, chain into the sender's
+    /// remaining split heavy transactions, and capture its own warmed result.
+    #[test]
+    fn a_prelaunched_split_monster_leader_posts_and_chains_read_ahead() {
+        let chain = [REQUIRES_LOOP, EARLY_RETURN, CLAIM_ONCE, PACKED_LOOP];
+        let mut block_transactions: Vec<Transaction> = (1..=44)
+            .map(|key| signed_call(key, Address::repeat_byte(0x77), 21_000))
+            .collect();
+        for (nonce, contract) in (0u64..).zip(chain) {
+            block_transactions[TAIL + nonce as usize] =
+                signed_call_with_nonce(0xa0, contract, WARM_SPLIT_MONSTER_TX_GAS, nonce);
+        }
+        let block = Block::new(
+            header(),
+            ethrex_common::types::BlockBody {
+                transactions: block_transactions,
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        );
+        let results = WarmedTxs::new(block.body.transactions.len());
+        let store = Arc::new(HeldColdSlots {
+            read_ahead: results.read_ahead.clone(),
+            reads: Mutex::default(),
+            batched_reads: Mutex::default(),
+            held: AtomicBool::new(false),
+            wait_for_chain: true,
+            hold_suffix_until_batched: true,
+        });
+        let cache: Arc<dyn Database> = Arc::new(CachingDatabase::new(store.clone(), false));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        on_a_warm_store(|| {
+            std::thread::scope(|scope| {
+                let warming = scope.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            cache.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&results),
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !(results.has_warmed(TAIL)
+                    && !results.is_in_flight(TAIL)
+                    && stat(&results.read_ahead.stats.chain_txs) >= 3
+                    && store.batched_reads(PACKED_LOOP) >= LOOP_SLOTS as usize)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                let warmed_in_time = results.has_warmed(TAIL)
+                    && !results.is_in_flight(TAIL)
+                    && stat(&results.read_ahead.stats.chain_txs) >= 3
+                    && store.batched_reads(PACKED_LOOP) >= LOOP_SLOTS as usize;
+                results.finish();
+                warming.join().unwrap().unwrap();
+                assert!(
+                    warmed_in_time,
+                    "prelaunched split monster leader warmed and chained before deadline: \
+                     has_warmed={} in_flight={} wave1_posted={} rounds={} chain_txs={} \
+                     batched=({},{},{},{}) reads_unwatched=({},{},{},{})",
+                    results.has_warmed(TAIL),
+                    results.is_in_flight(TAIL),
+                    stat(&results.read_ahead.stats.wave1_posted),
+                    stat(&results.read_ahead.stats.rounds),
+                    stat(&results.read_ahead.stats.chain_txs),
+                    store.batched_reads(REQUIRES_LOOP),
+                    store.batched_reads(EARLY_RETURN),
+                    store.batched_reads(CLAIM_ONCE),
+                    store.batched_reads(PACKED_LOOP),
+                    store.reads(REQUIRES_LOOP, false),
+                    store.reads(EARLY_RETURN, false),
+                    store.reads(CLAIM_ONCE, false),
+                    store.reads(PACKED_LOOP, false),
+                );
+            })
+        });
+        let stats = &results.read_ahead.stats;
+        assert_eq!(
+            stat(&stats.upfront_rounds),
+            0,
+            "prelaunched tail monster runs without up-front discovery"
+        );
+        assert!(
+            stat(&stats.wave1_posted) >= 1,
+            "prelaunched split monster leader posted Wave-1 read-ahead"
+        );
+        assert_eq!(
+            stat(&stats.chain_txs),
+            3,
+            "read-ahead chained into the split follow-up transactions"
+        );
+        assert!(
+            results.take_now(TAIL).is_some(),
+            "prelaunched split monster leader captured"
+        );
+        for (contract, slots) in [
+            (EARLY_RETURN, ITEMS + 1),
+            (CLAIM_ONCE, ITEMS),
+            (PACKED_LOOP, LOOP_SLOTS),
+        ] {
+            assert!(
+                store.batched_reads(contract) >= slots as usize,
+                "{contract:?} fetched via read-ahead batch prefetch"
+            );
+        }
     }
 
     /// Where [`warm_a_tail_transaction`] puts its transaction: past the head, in the tail a
@@ -25654,6 +25895,7 @@ mod read_ahead_retry_tests {
                 payer_address: None,
                 frame_results: None,
             },
+            test_drop_hook: None,
         };
 
         // Ordering 1: revocation + overlay-rewarm marking before finish_if_not_aborted.
@@ -25695,7 +25937,7 @@ mod read_ahead_retry_tests {
             assert!(warmed.slots[2].ready_for_wave2.load(Ordering::Acquire));
         }
 
-        // Ordering 3: revocation before try_begin_in_flight_with_meta prevents a revoked tail
+        // Ordering 3: revocation before try_begin_in_flight_checked prevents a revoked tail
         // worker from claiming the slot under the mutex, AND `invalidate_in_flight` releases an
         // active revoked claim via generation bump so Wave 1 can immediately claim and publish
         // without the revoked guard clobbering it on exit.
@@ -25703,18 +25945,18 @@ mod read_ahead_retry_tests {
         warmed.invalidate_in_flight(3);
         assert!(
             warmed
-                .try_begin_in_flight_with_meta(3, 0, None, Some(&abort3))
+                .try_begin_in_flight_checked(3, Some(&abort3))
                 .is_none(),
             "revoked worker must not acquire in-flight ownership"
         );
         assert!(!warmed.is_in_flight(3));
         let stale_guard = warmed
-            .try_begin_in_flight_with_meta(3, 0, Some(0), None)
+            .try_begin_in_flight_checked(3, None)
             .expect("slot 3 initially claimable");
         warmed.invalidate_in_flight(3);
         assert!(!warmed.is_in_flight(3));
         let wave1_guard = warmed
-            .try_begin_in_flight_with_meta(3, 0, Some(1), None)
+            .try_begin_in_flight_checked(3, None)
             .expect("Wave 1 must immediately re-claim slot after invalidate_in_flight");
         wave1_guard.finish(Some(make_dummy_tx()));
         // Late drop/finish of the stale revoked guard must be a no-op and preserve Wave 1's tx.
@@ -25734,7 +25976,7 @@ mod read_ahead_retry_tests {
         std::thread::scope(|s| {
             let revoked_worker = s.spawn(move || {
                 let guard = live_warmed_ref
-                    .try_begin_in_flight_with_meta(0, 0, Some(0), Some(live_abort_ref))
+                    .try_begin_in_flight_checked(0, Some(live_abort_ref))
                     .expect("prelaunch worker claims slot 0");
                 let _ = claimed_tx.send(());
                 let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -25748,7 +25990,7 @@ mod read_ahead_retry_tests {
             live_abort.store(true, Ordering::Release);
             live_warmed.invalidate_in_flight(0);
             live_warmed.mark_needs_overlay_warm(0);
-            let w1_guard = live_warmed.try_begin_in_flight_with_meta(0, 0, Some(1), None);
+            let w1_guard = live_warmed.try_begin_in_flight_checked(0, None);
             let claimed_ok = if let Some(guard) = w1_guard {
                 let mut w1_tx = make_dummy_tx();
                 w1_tx.report.gas_used = 21_000;
