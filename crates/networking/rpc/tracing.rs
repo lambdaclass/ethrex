@@ -48,6 +48,10 @@ const DEFAULT_REEXEC: u32 = 128;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The error a trace that runs out of time answers with.
 const TRACING_TIMEOUT: &str = "Tracing Timeout";
+/// Longest timeout a trace request may ask for; a longer one is cut to it.
+const MAX_TRACE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Most ancestors a trace request may ask to re-execute to rebuild its parent's state.
+const MAX_TRACE_REEXEC: u32 = 1024;
 
 pub struct TraceTransactionRequest {
     tx_hash: H256,
@@ -103,10 +107,33 @@ struct TraceConfig {
     // This differs for each different tracer so we will parse it afterwards when we know the type
     #[serde(default)]
     tracer_config: Option<Value>,
-    #[serde(default, with = "serde_utils::duration::opt")]
+    #[serde(default, deserialize_with = "deserialize_trace_timeout")]
     timeout: Option<Duration>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_trace_reexec")]
     reexec: Option<u32>,
+}
+
+/// A trace's timeout, cut to [`MAX_TRACE_TIMEOUT`].
+fn deserialize_trace_timeout<'de, D>(deserializer: D) -> Result<Option<Duration>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let timeout = serde_utils::duration::opt::deserialize(deserializer)?;
+    Ok(timeout.map(|timeout| timeout.min(MAX_TRACE_TIMEOUT)))
+}
+
+/// A trace's re-execution depth, refused over [`MAX_TRACE_REEXEC`].
+fn deserialize_trace_reexec<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let reexec = Option::<u32>::deserialize(deserializer)?;
+    match reexec {
+        Some(reexec) if reexec > MAX_TRACE_REEXEC => Err(serde::de::Error::custom(format!(
+            "reexec {reexec} exceeds the maximum of {MAX_TRACE_REEXEC}"
+        ))),
+        _ => Ok(reexec),
+    }
 }
 
 /// The tracer variant to use for a debug trace request.
@@ -1427,6 +1454,44 @@ mod tests {
     const REVERTER: Address = Address::repeat_byte(0xc3);
     /// `JUMPDEST; PUSH1 0; JUMP`, forever.
     const LOOP: Address = Address::repeat_byte(0xc5);
+
+    /// A trace request's timeout SHALL be cut to [`MAX_TRACE_TIMEOUT`], and a re-execution
+    /// depth over [`MAX_TRACE_REEXEC`] SHALL be refused, by every method that takes a trace
+    /// config.
+    #[test]
+    fn trace_timeout_and_reexec_are_bounded() {
+        let config = |value: Value| serde_json::from_value::<TraceConfig>(value);
+        let timeout = |value: Value| config(value).unwrap().timeout;
+        assert_eq!(timeout(json!({"timeout": "10m"})), Some(MAX_TRACE_TIMEOUT));
+        assert_eq!(
+            timeout(json!({"timeout": "30s"})),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(timeout(json!({})), None);
+        assert_eq!(
+            config(json!({"reexec": MAX_TRACE_REEXEC})).unwrap().reexec,
+            Some(MAX_TRACE_REEXEC)
+        );
+        assert!(config(json!({"reexec": MAX_TRACE_REEXEC + 1})).is_err());
+
+        let hash = json!(format!("{:#x}", H256::zero()));
+        for config in [
+            json!({"reexec": 4096}),
+            json!({"tracer": "callTracer", "reexec": 4096}),
+        ] {
+            let params = Some(vec![hash.clone(), config]);
+            match TraceTransactionRequest::parse(&crate::test_utils::raw_params(&params)) {
+                Err(RpcErr::BadParams(message)) => {
+                    assert!(message.contains("reexec 4096 exceeds"), "{message}")
+                }
+                Err(other) => panic!("expected the reexec bound, got {other:?}"),
+                Ok(_) => panic!("expected the reexec bound"),
+            }
+        }
+        let call = json!({"to": format!("{:#x}", Address::zero())});
+        let params = Some(vec![call, json!("latest"), json!({"reexec": 4096})]);
+        assert!(TraceCallRequest::parse(&crate::test_utils::raw_params(&params)).is_err());
+    }
 
     fn secret() -> SecretKey {
         SecretKey::from_byte_array(&[0x11; 32]).unwrap()

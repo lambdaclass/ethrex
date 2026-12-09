@@ -309,6 +309,16 @@ fn invalid_params(message: String) -> RpcErr {
     }
 }
 
+/// The timestamp of a simulated block without one, 12 seconds after its parent's. A parent
+/// too close to the last representable timestamp has no such successor.
+fn next_simulated_timestamp(prev_timestamp: u64) -> Result<u64, RpcErr> {
+    prev_timestamp.checked_add(12).ok_or_else(|| {
+        simulation_error_to_rpc(SimulationError::InvalidParams(format!(
+            "block timestamp overflows after {prev_timestamp}"
+        )))
+    })
+}
+
 fn block_state_calls_to_specs(
     entries: Vec<BlockStateCall>,
     base_header: &ethrex_common::types::BlockHeader,
@@ -336,7 +346,7 @@ fn block_state_calls_to_specs(
             return Err(simulation_error_to_rpc(SimulationError::TooManyBlocks));
         }
         for _ in (prev_number + 1)..number {
-            prev_timestamp += 12;
+            prev_timestamp = next_simulated_timestamp(prev_timestamp)?;
         }
         let time_override = entry
             .block_overrides
@@ -354,7 +364,7 @@ fn block_state_calls_to_specs(
                 }
                 time
             }
-            None => prev_timestamp + 12,
+            None => next_simulated_timestamp(prev_timestamp)?,
         };
         prev_number = number;
         prev_timestamp = timestamp;
@@ -685,6 +695,29 @@ mod tests {
         ]})])
         .unwrap_err();
         assert_eq!(error_code(err), -38026);
+    }
+
+    /// A block without a timestamp after one at the last representable timestamp SHALL get
+    /// an invalid-params error rather than wrap.
+    #[test]
+    fn simulate_refuses_timestamps_past_the_last_representable_one() {
+        let entries = vec![
+            BlockStateCall {
+                block_overrides: Some(BlockOverrideSet {
+                    time: Some(u64::MAX),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            BlockStateCall::default(),
+        ];
+        let base = BlockHeader {
+            timestamp: 976,
+            ..Default::default()
+        };
+        let err = block_state_calls_to_specs(entries, &base, &ChainConfig::default(), VMType::L1)
+            .unwrap_err();
+        assert_eq!(error_code(err), -32602);
     }
 
     #[test]

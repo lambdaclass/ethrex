@@ -4754,10 +4754,13 @@ impl Store {
         {
             return Ok(true);
         }
+        // Taken before the check, so a check that a head change or a swap of the trie layers
+        // overtook is not remembered.
+        let epoch = self.latest_block_header.state_availability_epoch();
         let on_disk = self.has_state_root(state_root)?;
         if on_disk {
             self.latest_block_header
-                .remember_state_root_on_disk(state_root);
+                .remember_state_root_on_disk(epoch, state_root);
         }
         Ok(on_disk)
     }
@@ -4824,7 +4827,8 @@ impl Store {
             .await
     }
 
-    /// [`Self::forkchoice_update_inner_with`] without a deep-reorg marker.
+    /// [`Self::forkchoice_update_inner_with`] without a deep-reorg marker, holding the
+    /// forkchoice lock.
     #[cfg(test)]
     async fn forkchoice_update_inner(
         &self,
@@ -4835,6 +4839,7 @@ impl Store {
         finalized: Option<BlockNumber>,
     ) -> Result<(), StoreError> {
         self.forkchoice_update_inner_with(
+            self.lock_fcu().await,
             new_canonical_blocks,
             head_number,
             head_hash,
@@ -4848,7 +4853,10 @@ impl Store {
 
     /// DB mutation step of `forkchoice_update`.
     ///
-    /// Callers MUST hold `fcu_lock` (only `forkchoice_update` should invoke this).
+    /// Callers MUST hold `fcu_lock` (only `forkchoice_update` should invoke this), and hand
+    /// over a share of its guard: the blocking write keeps it until the write and the
+    /// canonical cache's record of it end, so a caller dropped meanwhile cannot let another
+    /// update in before then.
     /// The read of `LatestBlockNumber` below happens outside the write
     /// transaction and would be a TOCTOU window without that serialization.
     /// Returns the epoch the write advanced the canonical cache to.
@@ -4864,8 +4872,10 @@ impl Store {
     ///
     /// Also writes `reorg_marker` (see [`crate::reorg_marker`]) in the same batch when
     /// it is given.
+    #[allow(clippy::too_many_arguments)]
     async fn forkchoice_update_inner_with(
         &self,
+        fcu_guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -4885,6 +4895,7 @@ impl Store {
         let known_latest = self.canonical.committed_head_number();
         let known_finalized = self.canonical.finalized();
         tokio::task::spawn_blocking(move || {
+            let _fcu_guard = fcu_guard;
             // Read in the same hop as the write: the caller holds `fcu_lock`, so no other
             // forkchoice update moves it in between.
             let latest = match known_latest {
@@ -5036,6 +5047,8 @@ impl Store {
                 .iter()
                 .copied()
                 .chain(std::iter::once((head_number, head_hash)));
+            #[cfg(test)]
+            fcu_write_gate::wait(head_hash);
             // Stage `DEEP_REORG_MARKER_KEY` after all other fallible FCU work, serialized under
             // `deep_reorg_marker_lock` with `commit_to_disk_with_fkv_trust`'s deletion so the
             // durable marker and `deep_reorg_marker_active` stay totally ordered. If `txn.put` or
@@ -7639,8 +7652,12 @@ impl Store {
     /// `ethrex_blockchain::fork_choice`) can run ancestry validation, head
     /// invalidation, and `forkchoice_update_locked` atomically with respect to
     /// concurrent forkchoice updates.
-    pub async fn lock_fcu(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.fcu_lock.lock().await
+    ///
+    /// The guard is owned and shared: a forkchoice update's blocking write keeps a share
+    /// until the write and the canonical cache's record of it end, so a caller dropped
+    /// meanwhile cannot let another update in before then.
+    pub async fn lock_fcu(&self) -> Arc<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::new(Arc::clone(&self.fcu_lock).lock_owned().await)
     }
 
     /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`].
@@ -7649,7 +7666,7 @@ impl Store {
     /// All operations are performed in a single database transaction.
     pub async fn forkchoice_update_locked(
         &self,
-        guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -7674,7 +7691,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub async fn forkchoice_update_locked_with_marker(
         &self,
-        guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -7731,7 +7748,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub async fn forkchoice_update_locked_with_head(
         &self,
-        _guard: &tokio::sync::MutexGuard<'_, ()>,
+        guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
         head_number: BlockNumber,
         head_hash: BlockHash,
@@ -7760,6 +7777,7 @@ impl Store {
         self.latest_block_header.update(new_head.clone());
         let epoch = match self
             .forkchoice_update_inner_with(
+                Arc::clone(guard),
                 new_canonical_blocks,
                 head_number,
                 head_hash,
@@ -7839,7 +7857,7 @@ impl Store {
         // other's DB writes, leaving the cache inconsistent with the DB or
         // letting a later caller's write reorder relative to the cache update
         // order (see the TOCTOU discussion around canonical/latest drift).
-        let guard = self.fcu_lock.lock().await;
+        let guard = self.lock_fcu().await;
         self.forkchoice_update_locked(
             &guard,
             new_canonical_blocks,
@@ -11242,6 +11260,8 @@ impl Store {
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         *guard = Arc::new(fresh);
         self.trie_commits.bump_epoch();
+        drop(guard);
+        self.latest_block_header.clear_state_root_on_disk();
         Ok(())
     }
 
@@ -11332,6 +11352,8 @@ impl Store {
         updated.clear_overlay();
         *guard = Arc::new(updated);
         self.trie_commits.bump_epoch();
+        drop(guard);
+        self.latest_block_header.clear_state_root_on_disk();
         Ok(())
     }
 
@@ -11356,6 +11378,8 @@ impl Store {
             self.safe_commit_root.clone(),
         ));
         self.trie_commits.bump_epoch();
+        drop(guard);
+        self.latest_block_header.clear_state_root_on_disk();
         Ok(())
     }
 
@@ -16363,10 +16387,16 @@ struct LatestBlockHeader {
     committed_version: AtomicU64,
     committed_versioned: ArcSwap<(u64, Arc<BlockHeader>)>,
     number: AtomicU64,
-    /// A state root found on disk since the head last changed. Cleared on every update, so
-    /// it never outlives the head it was checked for: a head's state is not pruned while
-    /// it is the head.
-    state_root_on_disk: ArcSwapOption<H256>,
+    /// A state root found on disk since the head last changed, with the
+    /// `state_availability_epoch` it was found in. Cleared on every update and every swap of
+    /// the trie layers, so it never outlives the head or the layers it was checked with: a
+    /// head's state is not pruned while it is the head, but a deep reorg replaces the layers
+    /// it may have been read through.
+    state_root_on_disk: ArcSwapOption<(u64, H256)>,
+    /// Advanced on every change that can make the head's state root no longer held: a new
+    /// head, and every swap of the trie layers. A check of the disk that began before an
+    /// advance is not remembered after it.
+    state_availability_epoch: AtomicU64,
     /// Whether `eth_syncing` found the node synced with nothing it depends on changed
     /// since, read with one atomic load: bit 0 is set once a computed answer was synced,
     /// and the bits above it count the changes to what that answer depends on. A change
@@ -16435,11 +16465,31 @@ impl LatestBlockHeaderCache {
         let state_root = header.state_root;
         self.current.header.store(Arc::new(header));
         self.current.number.store(number, Ordering::Release);
+        self.current
+            .state_availability_epoch
+            .fetch_add(1, Ordering::SeqCst);
         self.current.state_root_on_disk.store(None);
         // After the head and its state's check changed, so an answer that read them before
         // cannot be remembered.
         self.forget_synced();
         self.head_state_changed(state_root);
+    }
+
+    /// Forgets the head's state root found on disk and the synced answer, after the trie
+    /// layers states are read through were swapped: the head's state may no longer be held.
+    /// A check that began before this is not remembered after it.
+    fn clear_state_root_on_disk(&self) {
+        self.current
+            .state_availability_epoch
+            .fetch_add(1, Ordering::SeqCst);
+        self.current.state_root_on_disk.store(None);
+        self.forget_synced();
+    }
+
+    /// The count of changes that can make the head's state root no longer held, to take
+    /// before checking the disk and hand to [`Self::remember_state_root_on_disk`].
+    fn state_availability_epoch(&self) -> u64 {
+        self.current.state_availability_epoch.load(Ordering::SeqCst)
     }
 
     /// Whether the last computed `eth_syncing` answer was synced and nothing it depends on
@@ -16650,23 +16700,30 @@ impl LatestBlockHeaderCache {
         }
     }
 
+    /// Whether `state_root` is the head's and was found on disk with nothing that can make
+    /// it no longer held changed since.
     fn state_root_known_on_disk(&self, state_root: H256) -> bool {
-        self.current
-            .state_root_on_disk
-            .load()
-            .as_deref()
-            .is_some_and(|known| *known == state_root)
+        let known = self.current.state_root_on_disk.load();
+        known.as_deref().is_some_and(|(epoch, known)| {
+            *known == state_root
+                && *epoch == self.state_availability_epoch()
+                && self.current.header.load().state_root == state_root
+        })
     }
 
-    /// Remembers `state_root` only while it is still the head's: a root checked for a head
-    /// that has since been replaced may be pruned, so it must not be remembered as on disk.
-    fn remember_state_root_on_disk(&self, state_root: H256) {
-        if self.current.header.load().state_root != state_root {
+    /// Remembers `state_root`, found on disk by a check that began at `epoch`, only while it
+    /// is still the head's and nothing that can make it no longer held changed since: a root
+    /// checked for a head that has since been replaced may be pruned, and one checked
+    /// through trie layers since swapped may no longer be held.
+    fn remember_state_root_on_disk(&self, epoch: u64, state_root: H256) {
+        if self.current.header.load().state_root != state_root
+            || self.state_availability_epoch() != epoch
+        {
             return;
         }
         self.current
             .state_root_on_disk
-            .store(Some(Arc::new(state_root)));
+            .store(Some(Arc::new((epoch, state_root))));
     }
 }
 
@@ -17147,6 +17204,49 @@ fn decode_body_transactions_at(
     }
     selected.resize(indices.len(), None);
     Ok((count, selected))
+}
+
+/// Holds a forkchoice update's write right before it commits, for tests that drop the
+/// update while its write runs.
+#[cfg(test)]
+mod fcu_write_gate {
+    use std::sync::{Mutex, mpsc};
+
+    use ethrex_common::H256;
+
+    type Gate = (H256, mpsc::SyncSender<()>, mpsc::Receiver<()>);
+
+    static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+    /// Makes the next write of a forkchoice update to `head` wait before it commits. The
+    /// first receiver gets a message once the write waits; the write commits once the
+    /// sender is sent to or dropped.
+    pub(super) fn hold(head: H256) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        GATES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((head, entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    /// Waits at the gate [`hold`] set for `head`, if any.
+    pub(super) fn wait(head: H256) {
+        let gate = {
+            let mut gates = GATES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gates
+                .iter()
+                .position(|(gated, _, _)| *gated == head)
+                .map(|index| gates.remove(index))
+        };
+        if let Some((_, entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -18739,6 +18839,77 @@ mod state_history_tests {
         // Calling again is still a no-op.
         store.clear_reorg_overlay().unwrap();
         assert!(store.trie_cache.read().unwrap().overlay().is_none());
+    }
+
+    /// Puts a state whose root node is all it holds in a trie layer on top of the empty disk,
+    /// and returns its root: a state held only while that layer is.
+    fn state_held_in_a_layer(store: &Store) -> H256 {
+        let root = Node::from(ethrex_trie::node::LeafNode::new(
+            Nibbles::from_bytes(&[0x11; 32]),
+            vec![0x01; 40],
+        ));
+        let state_root = root.compute_hash(&NativeCrypto).finalize(&NativeCrypto);
+        let mut guard = store.trie_cache.write().unwrap();
+        let mut updated = (**guard).clone();
+        updated.put_batch(
+            EMPTY_TRIE_HASH,
+            state_root,
+            1,
+            H256::repeat_byte(0x01),
+            vec![(Nibbles::default(), root.encode_to_vec())],
+        );
+        *guard = Arc::new(updated);
+        state_root
+    }
+
+    /// Swapping the trie layers (aborting a deep reorg, installing its overlay, or clearing
+    /// it) SHALL forget the head's state root found on disk and the synced answer: once the
+    /// swap drops the layer the head's state was held in, the memoized check reads it as not
+    /// held.
+    #[tokio::test]
+    async fn trie_layer_swaps_forget_the_heads_state_root_and_synced_answer() {
+        for swap in ["abort", "overlay", "clear"] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::from_backend(
+                backend.clone(),
+                dir.path().to_path_buf(),
+                4,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            if swap == "clear" {
+                seed_journal_entries(&backend, &[3, 4]);
+                store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+            }
+            let root = state_held_in_a_layer(&store);
+            store.latest_block_header.update(BlockHeader {
+                number: 1,
+                state_root: root,
+                ..Default::default()
+            });
+            assert!(store.has_state_root_memoized(root).unwrap(), "{swap}");
+            assert!(store.latest_state_root_known_on_disk(root), "{swap}");
+            store.remember_synced(store.sync_inputs_epoch());
+            assert!(store.is_known_synced(), "{swap}");
+
+            match swap {
+                "abort" => store.abort_reorg().unwrap(),
+                "overlay" => {
+                    seed_journal_entries(&backend, &[3, 4]);
+                    store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+                }
+                _ => store.clear_reorg_overlay().unwrap(),
+            }
+
+            assert!(!store.is_known_synced(), "{swap}");
+            assert!(!store.latest_state_root_known_on_disk(root), "{swap}");
+            if swap != "clear" {
+                // Clearing the overlay keeps the layers, so only the other swaps drop the
+                // state.
+                assert!(!store.has_state_root_memoized(root).unwrap(), "{swap}");
+            }
+        }
     }
 
     /// Regression test: journal entries written while the FKV generator
@@ -22668,17 +22839,46 @@ mod latest_block_header_cache_tests {
         let cache = LatestBlockHeaderCache::default();
         let (old_root, new_root) = (H256::from_low_u64_be(1), H256::from_low_u64_be(2));
         cache.update(header_with_state_root(1, old_root));
-        cache.remember_state_root_on_disk(old_root);
+        let old_epoch = cache.state_availability_epoch();
+        cache.remember_state_root_on_disk(old_epoch, old_root);
         assert!(cache.state_root_known_on_disk(old_root));
 
         cache.update(header_with_state_root(2, new_root));
         assert!(!cache.state_root_known_on_disk(old_root));
         // A check that started at the old head and finished after the update.
-        cache.remember_state_root_on_disk(old_root);
+        cache.remember_state_root_on_disk(old_epoch, old_root);
         assert!(!cache.state_root_known_on_disk(old_root));
 
-        cache.remember_state_root_on_disk(new_root);
+        cache.remember_state_root_on_disk(cache.state_availability_epoch(), new_root);
         assert!(cache.state_root_known_on_disk(new_root));
+    }
+
+    /// A check that began before a newer head update, or before the trie layers were
+    /// swapped, SHALL NOT be remembered after it, even for a head with the same state root;
+    /// and a swap forgets both the remembered root and the synced answer.
+    #[test]
+    fn a_check_overtaken_by_an_update_or_a_swap_is_not_remembered() {
+        let cache = LatestBlockHeaderCache::default();
+        let root = H256::from_low_u64_be(1);
+        cache.update(header_with_state_root(1, root));
+        let before_update = cache.state_availability_epoch();
+        // A new head with the same state root, as an L2 empty block leaves it.
+        cache.update(header_with_state_root(2, root));
+        cache.remember_state_root_on_disk(before_update, root);
+        assert!(!cache.state_root_known_on_disk(root));
+
+        let epoch = cache.state_availability_epoch();
+        cache.remember_state_root_on_disk(epoch, root);
+        cache.remember_synced(cache.sync_inputs_epoch());
+        assert!(cache.state_root_known_on_disk(root));
+        assert!(cache.is_known_synced());
+
+        cache.clear_state_root_on_disk();
+        assert!(!cache.state_root_known_on_disk(root));
+        assert!(!cache.is_known_synced());
+        // A check that began before the swap and finished after it.
+        cache.remember_state_root_on_disk(epoch, root);
+        assert!(!cache.state_root_known_on_disk(root));
     }
 }
 
@@ -27377,7 +27577,15 @@ mod canonical_cache_tests {
         .unwrap();
         assert!(runtime_marker_store.storage_flat_reads_enabled());
         runtime_marker_store
-            .forkchoice_update_inner_with(vec![], 0, genesis_hash, None, None, Some(marker))
+            .forkchoice_update_inner_with(
+                runtime_marker_store.lock_fcu().await,
+                vec![],
+                0,
+                genesis_hash,
+                None,
+                None,
+                Some(marker),
+            )
             .await
             .unwrap();
         assert!(
@@ -27501,7 +27709,15 @@ mod canonical_cache_tests {
             pivot_hash: h0.hash(),
         };
         rebuild_store
-            .forkchoice_update_inner_with(vec![], 0, h0.hash(), None, None, Some(reorg_marker_b1))
+            .forkchoice_update_inner_with(
+                rebuild_store.lock_fcu().await,
+                vec![],
+                0,
+                h0.hash(),
+                None,
+                None,
+                Some(reorg_marker_b1),
+            )
             .await
             .unwrap();
         assert!(!rebuild_store.storage_flat_reads_enabled());
@@ -27968,7 +28184,15 @@ mod canonical_cache_tests {
                 pivot_hash: h0.hash(),
             };
             store
-                .forkchoice_update_inner_with(vec![], 0, h0.hash(), None, None, Some(reorg_marker))
+                .forkchoice_update_inner_with(
+                    store.lock_fcu().await,
+                    vec![],
+                    0,
+                    h0.hash(),
+                    None,
+                    None,
+                    Some(reorg_marker),
+                )
                 .await
                 .unwrap();
             assert!(!store.storage_flat_reads_enabled());
@@ -29143,6 +29367,52 @@ mod canonical_cache_tests {
             }
             other => panic!("expected Completed with oversized error, got {other:?}"),
         }
+    }
+
+    /// A forkchoice update dropped while its write runs SHALL keep the forkchoice lock until
+    /// that write ends, and the write SHALL still commit: another update cannot start before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_forkchoice_update_holds_the_lock_until_its_write_ends() {
+        let genesis = chain(H256::zero(), 0, 0, 0);
+        let store = store_with_chain(&genesis).await;
+        let head = chain(genesis[0].hash(), 1, 1, 1).remove(0);
+        let head_hash = head.hash();
+        store.add_block_headers(vec![head]).await.unwrap();
+
+        let (entered, release) = fcu_write_gate::hold(head_hash);
+        let update = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .forkchoice_update(vec![], 1, head_hash, None, None)
+                    .await
+            }
+        });
+        tokio::task::spawn_blocking(move || entered.recv())
+            .await
+            .unwrap()
+            .expect("the write reaches its commit");
+        update.abort();
+        assert!(update.await.unwrap_err().is_cancelled());
+        assert!(
+            store.fcu_lock.try_lock().is_err(),
+            "the write still holds the lock"
+        );
+
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while store.fcu_lock.try_lock().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the write ends and frees the lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            table_hash(&store, 1),
+            Some(head_hash),
+            "the write committed"
+        );
     }
 }
 

@@ -50,7 +50,7 @@ use ethrex_common::{
 use lru::LruCache;
 use rayon::prelude::*;
 use serde::Serialize;
-use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::utils::RpcErr;
 
@@ -126,15 +126,17 @@ pub struct RpcResultCache {
     trace_builds: SingleFlight<TraceCacheKey, Bytes>,
     tx_trace_builds: SingleFlight<TxTraceCacheKey, Bytes>,
     /// Bounds the single-block builds running at once (a block, its receipts, a
-    /// transaction), so they cannot take more threads than the node has cores.
-    build_permits: Semaphore,
+    /// transaction), so they cannot take more threads than the node has cores. Permits are
+    /// owned, so a build's blocking work keeps its permit until it ends, even once the
+    /// request that started it is gone.
+    build_permits: Arc<Semaphore>,
     /// Bounds the scans over many blocks running at once (`eth_getLogs`, `eth_feeHistory`),
     /// with permits apart from the single-block builds', so scans never wait for a permit
     /// behind block reads nor block reads behind scans. A block read without full
     /// transactions is built off the build pool and never waits behind a scan at all; one
     /// with them still shares the build pool's threads with scans, which bound the cores
-    /// all RPC reads and builds take.
-    scan_permits: Semaphore,
+    /// all RPC reads and builds take. Owned like the build permits.
+    scan_permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for RpcResultCache {
@@ -167,8 +169,8 @@ impl RpcResultCache {
             receipt_builds: SingleFlight::default(),
             trace_builds: SingleFlight::default(),
             tx_trace_builds: SingleFlight::default(),
-            build_permits: Semaphore::new(cores),
-            scan_permits: Semaphore::new(cores),
+            build_permits: Arc::new(Semaphore::new(cores)),
+            scan_permits: Arc::new(Semaphore::new(cores)),
         }
     }
 
@@ -369,24 +371,36 @@ impl RpcResultCache {
     }
 
     /// Waits for a turn to build a single-block result.
-    pub(crate) async fn build_permit(&self) -> Result<SemaphorePermit<'_>, RpcErr> {
-        self.build_permits
-            .acquire()
+    pub(crate) async fn build_permit(&self) -> Result<OwnedSemaphorePermit, RpcErr> {
+        Arc::clone(&self.build_permits)
+            .acquire_owned()
             .await
             .map_err(|error| RpcErr::Internal(error.to_string()))
     }
 
     /// Waits for a turn to scan many blocks.
-    pub(crate) async fn scan_permit(&self) -> Result<SemaphorePermit<'_>, RpcErr> {
-        self.scan_permits
-            .acquire()
+    pub(crate) async fn scan_permit(&self) -> Result<OwnedSemaphorePermit, RpcErr> {
+        Arc::clone(&self.scan_permits)
+            .acquire_owned()
             .await
             .map_err(|error| RpcErr::Internal(error.to_string()))
     }
 
+    /// Build permits free now.
+    #[cfg(test)]
+    pub(crate) fn available_build_permits(&self) -> usize {
+        self.build_permits.available_permits()
+    }
+
+    /// Scan permits free now.
+    #[cfg(test)]
+    pub(crate) fn available_scan_permits(&self) -> usize {
+        self.scan_permits.available_permits()
+    }
+
     /// Takes every scan permit, as scans that never end would.
     #[cfg(test)]
-    pub(crate) fn take_all_scan_permits(&self) -> SemaphorePermit<'_> {
+    pub(crate) fn take_all_scan_permits(&self) -> tokio::sync::SemaphorePermit<'_> {
         let all = u32::try_from(self.scan_permits.available_permits()).unwrap_or(u32::MAX);
         self.scan_permits
             .try_acquire_many(all)

@@ -168,6 +168,18 @@ struct SanitizedBlock {
     timestamp: u64,
 }
 
+/// The timestamp of a simulated block without one, [`SIMULATED_BLOCK_TIME`] after its
+/// parent's. A parent too close to the last representable timestamp has no such successor.
+fn next_simulated_timestamp(prev_timestamp: u64) -> Result<u64, SimulationError> {
+    prev_timestamp
+        .checked_add(SIMULATED_BLOCK_TIME)
+        .ok_or_else(|| {
+            SimulationError::InvalidParams(format!(
+                "block timestamp overflows after {prev_timestamp}"
+            ))
+        })
+}
+
 /// Resolve block numbers/timestamps, validate ordering and fill gaps with
 /// empty blocks (which are part of the response), mirroring geth's
 /// `sanitizeChain`.
@@ -191,7 +203,7 @@ fn sanitize_blocks(
         }
         // Fill the gap with empty blocks.
         for gap_number in (prev_number + 1)..number {
-            let timestamp = prev_timestamp + SIMULATED_BLOCK_TIME;
+            let timestamp = next_simulated_timestamp(prev_timestamp)?;
             out.push(SanitizedBlock {
                 spec: SimulationBlockSpec::default(),
                 number: gap_number,
@@ -209,7 +221,7 @@ fn sanitize_blocks(
                 }
                 time
             }
-            None => prev_timestamp + SIMULATED_BLOCK_TIME,
+            None => next_simulated_timestamp(prev_timestamp)?,
         };
         prev_number = number;
         prev_timestamp = timestamp;
@@ -1070,6 +1082,26 @@ mod tests {
             vec![(101, 1012), (102, 1024), (103, 1036), (104, 1048)]
         );
         assert!(blocks[0].spec.calls.is_empty());
+    }
+
+    /// A block without a timestamp after one at the last representable timestamp SHALL be
+    /// refused rather than wrap, whether it follows that block or fills a gap after it.
+    #[test]
+    fn sanitize_refuses_timestamps_past_the_last_representable_one() {
+        let base = base_header(100, 1000);
+        for specs in [
+            vec![spec_with(None, Some(u64::MAX)), spec_with(None, None)],
+            vec![
+                spec_with(None, Some(u64::MAX)),
+                spec_with(Some(105), Some(u64::MAX)),
+            ],
+        ] {
+            let err = sanitize_blocks(&base, specs).unwrap_err();
+            assert!(
+                matches!(&err, SimulationError::InvalidParams(message) if message.contains("overflows")),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 
     #[test]
