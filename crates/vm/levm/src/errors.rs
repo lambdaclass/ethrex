@@ -7,6 +7,8 @@ use ethrex_common::{
 use serde::{Deserialize, Serialize};
 use thiserror;
 
+use crate::memory::ReturnData;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize, Display)]
 pub enum VMError {
     /// Errors that break execution, they shouldn't ever happen. Contains subcategory `DatabaseError`.
@@ -318,7 +320,7 @@ pub struct ContextResult {
     pub gas_used: u64,
     /// Gas spent after refunds (what the user actually pays).
     pub gas_spent: u64,
-    pub output: Bytes,
+    pub output: ReturnData,
 }
 
 impl ContextResult {

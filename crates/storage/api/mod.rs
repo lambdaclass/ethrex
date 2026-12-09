@@ -134,11 +134,71 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Flushes every column family to SST files and compacts them to the bottommost level.
+    /// Used by offline tooling (such as PGO training DB seeding) to materialize real L6 SST
+    /// files, Ribbon/Bloom filters, and BlobDB files before reopening the store.
+    fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Returns per-column-family and DB-wide RocksDB observability stats, or
     /// `None` for backends that don't expose them (e.g. in-memory).
     fn db_stats(&self) -> Option<RocksDbStats> {
         None
     }
+
+    /// Lock-free sample of the shared block cache `(usage_bytes, capacity_bytes)` without
+    /// acquiring the backend's global DB mutex, or `None` for backends without a bounded
+    /// block cache.
+    fn block_cache_usage_and_capacity(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Best-effort enumeration of live L1..L6 SST probe keys for the requested prioritized
+    /// column families (capped at `max_keys`), ordered upper levels first (`L1..L5`) and
+    /// then bottommost level (`L6`). Returns an empty list on backends without SST files.
+    fn hot_sst_filter_probe_keys(
+        &self,
+        _tables: &[&'static str],
+        _max_keys: usize,
+        _should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<SstFilterProbe>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Best-effort non-blocking, cancellable SST filter warmup batch on a live (non-snapshot)
+    /// view. Returns `(hits, attempted, completed)`.
+    fn warm_sst_probe_batch_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(usize, usize, bool), StoreError> {
+        if should_stop() || keys.is_empty() {
+            return Ok((0, 0, !should_stop()));
+        }
+        let read_view = self.begin_read()?;
+        Ok(read_view.warm_multi_get_until(table, keys, should_stop, None))
+    }
+}
+
+/// Best-effort SST filter/index warmup probe key for one live L1..L6 table file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SstFilterProbe {
+    pub table: &'static str,
+    pub level: i32,
+    pub key: Vec<u8>,
+}
+
+/// Outcome of a speculative, non-blocking, cancellable batched read.
+#[derive(Debug)]
+pub enum SpeculativeBatchResult {
+    /// Every input key produced a result in input order.
+    Completed(Vec<Result<Option<Vec<u8>>, StoreError>>),
+    /// Stopped early due to foreground cancellation or deadline.
+    Cancelled,
+    /// Speculative read pool was busy/full; caller should yield without blocking foreground work.
+    Deferred,
 }
 
 /// Result slice delivered to [`StorageReadView::multi_get_pinned_with`] callbacks.
@@ -256,6 +316,65 @@ pub trait StorageReadView: Send + Sync {
     /// without copying every value into a `Vec<u8>`.
     fn warm_multi_get(&self, table: &'static str, keys: &[&[u8]]) -> usize {
         self.warm_multi_get_checked(table, keys).0
+    }
+
+    /// Speculative, non-blocking, cancellable batched read on the background lane (never enters
+    /// foreground read queues). Optionally fills backend block caches when `fill_cache == true`
+    /// and rejects values larger than `max_value_bytes` before copying into heap memory.
+    fn speculative_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        fill_cache: bool,
+        max_value_bytes: Option<usize>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> SpeculativeBatchResult {
+        if should_stop() {
+            return SpeculativeBatchResult::Cancelled;
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for &key in keys {
+            if should_stop() {
+                return SpeculativeBatchResult::Cancelled;
+            }
+            let mut val: Option<Result<Vec<u8>, StoreError>> = None;
+            let res = if fill_cache {
+                self.get_pinned_with(table, key, &mut |bytes| {
+                    if max_value_bytes.is_some_and(|max| bytes.len() > max) {
+                        val = Some(Err(StoreError::Custom(format!(
+                            "speculative read value exceeds max size ({} bytes)",
+                            bytes.len()
+                        ))));
+                    } else {
+                        val = Some(Ok(bytes.to_vec()));
+                    }
+                })
+            } else {
+                self.get_pinned_no_cache_with(table, key, &mut |bytes| {
+                    if max_value_bytes.is_some_and(|max| bytes.len() > max) {
+                        val = Some(Err(StoreError::Custom(format!(
+                            "speculative read value exceeds max size ({} bytes)",
+                            bytes.len()
+                        ))));
+                    } else {
+                        val = Some(Ok(bytes.to_vec()));
+                    }
+                })
+            };
+            match res {
+                Ok(true) => match val {
+                    Some(Ok(v)) => out.push(Ok(Some(v))),
+                    Some(Err(e)) => out.push(Err(e)),
+                    None => out.push(Ok(None)),
+                },
+                Ok(false) => out.push(Ok(None)),
+                Err(e) => out.push(Err(e)),
+            }
+        }
+        if should_stop() {
+            return SpeculativeBatchResult::Cancelled;
+        }
+        SpeculativeBatchResult::Completed(out)
     }
 
     /// Retrieves multiple values by key from the specified table.

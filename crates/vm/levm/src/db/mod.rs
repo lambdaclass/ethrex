@@ -903,11 +903,133 @@ impl DeferredCachingDatabaseCaches {
         self.estimated_bytes_bounded(usize::MAX)
             .unwrap_or(usize::MAX)
     }
+
+    /// Clears all entries off the critical path and parks the empty, capacity-capped backing
+    /// tables in the bounded global recycler for reuse by the next block's [`CachingDatabase`].
+    ///
+    /// Any container whose capacity exceeds its hard ceiling is dropped immediately so outlier
+    /// blocks never pin large buffers. If the recycler is already full (or its lock is poisoned),
+    /// `self` is simply dropped.
+    pub fn recycle_or_drop(self) {
+        let recycler = caching_db_recycler();
+        let is_full = match recycler.lock() {
+            Ok(guard) => guard.len() >= MAX_RECYCLED_CACHING_DBS,
+            Err(_) => true,
+        };
+        if is_full {
+            drop(self);
+            return;
+        }
+        let Self {
+            accounts,
+            storage,
+            mut code,
+            mut code_metadata,
+            precompile_cache,
+            mut block_writes,
+        } = self;
+
+        let accounts = accounts.map(|mut shard| {
+            if shard.capacity() > MAX_RECYCLED_ACCOUNT_SHARD_CAP {
+                drop(shard);
+                AccountCache::default()
+            } else {
+                shard.clear();
+                shard
+            }
+        });
+        let storage = storage.map(|mut shard| {
+            if shard.capacity() > MAX_RECYCLED_STORAGE_SHARD_CAP {
+                drop(shard);
+                StorageCache::default()
+            } else {
+                shard.clear();
+                shard
+            }
+        });
+        if code.capacity() > MAX_RECYCLED_CODE_CAP {
+            drop(code);
+            code = CodeCache::default();
+        } else {
+            code.clear();
+        }
+        if code_metadata.capacity() > MAX_RECYCLED_CODE_CAP {
+            drop(code_metadata);
+            code_metadata = SeededHashMap::default();
+        } else {
+            code_metadata.clear();
+        }
+        let block_writes = if block_writes.capacity() > MAX_RECYCLED_BLOCK_WRITES_CAP {
+            drop(block_writes);
+            Vec::new()
+        } else {
+            block_writes.clear();
+            block_writes
+        };
+        let precompile_cache = precompile_cache.map(PrecompileCache::clear_for_recycle);
+
+        let recycled = RecycledCachingDatabaseCaches {
+            accounts,
+            storage,
+            code,
+            code_metadata,
+            precompile_cache,
+            block_writes,
+        };
+        debug_assert!(recycled.is_empty());
+
+        if let Ok(mut guard) = recycler.lock()
+            && guard.len() < MAX_RECYCLED_CACHING_DBS
+        {
+            guard.push(recycled);
+        }
+    }
+}
+
+/// Maximum cleared [`CachingDatabase`] table shells retained in the global recycler.
+const MAX_RECYCLED_CACHING_DBS: usize = 2;
+/// Hard per-shard account map capacity ceiling for recycled [`CachingDatabase`] shells.
+const MAX_RECYCLED_ACCOUNT_SHARD_CAP: usize = 512;
+/// Hard per-shard storage map capacity ceiling for recycled [`CachingDatabase`] shells.
+const MAX_RECYCLED_STORAGE_SHARD_CAP: usize = 1_024;
+/// Hard capacity ceiling for recycled `code` and `code_metadata` maps.
+const MAX_RECYCLED_CODE_CAP: usize = 2_048;
+/// Hard capacity ceiling for recycled `block_writes` vectors.
+const MAX_RECYCLED_BLOCK_WRITES_CAP: usize = 2_048;
+
+struct RecycledCachingDatabaseCaches {
+    accounts: [AccountCache; CACHE_SHARDS],
+    storage: [StorageCache; CACHE_SHARDS],
+    code: CodeCache,
+    code_metadata: SeededHashMap<H256, CodeMetadata>,
+    precompile_cache: Option<PrecompileCache>,
+    block_writes: Vec<AccountUpdate>,
+}
+
+impl RecycledCachingDatabaseCaches {
+    fn is_empty(&self) -> bool {
+        self.accounts.iter().all(SeededHashMap::is_empty)
+            && self.storage.iter().all(SeededHashMap::is_empty)
+            && self.code.is_empty()
+            && self.code_metadata.is_empty()
+            && self.block_writes.is_empty()
+            && self
+                .precompile_cache
+                .as_ref()
+                .is_none_or(|pc| pc.min_entries_bytes() == 0)
+    }
+}
+
+fn caching_db_recycler() -> &'static std::sync::Mutex<Vec<RecycledCachingDatabaseCaches>> {
+    static RECYCLER: std::sync::Mutex<Vec<RecycledCachingDatabaseCaches>> =
+        std::sync::Mutex::new(Vec::new());
+    &RECYCLER
 }
 
 const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
     assert_send_static::<DeferredCachingDatabaseCaches>();
+    assert_send_static::<RecycledCachingDatabaseCaches>();
 };
 
 impl CachingDatabase {
@@ -927,6 +1049,52 @@ impl CachingDatabase {
             precompile_cache: precompile_cache_enabled.then(PrecompileCache::new),
             chain_config: OnceLock::new(),
             block_writes: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Creates a [`CachingDatabase`] reusing pre-cleared, capacity-capped backing tables from
+    /// the bounded recycler when available, falling back to [`Self::new`] when the pool is empty.
+    ///
+    /// All state, metadata, filters, and handles (`inner`, `flat`, `chain_config`, `cold_*`,
+    /// `record_writes`, `code_bytes`) are freshly initialized with zero entries from prior blocks.
+    pub fn new_pooled(inner: Arc<dyn Database>, precompile_cache_enabled: bool) -> Self {
+        let recycled = caching_db_recycler()
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.pop());
+        let Some(recycled) = recycled else {
+            return Self::new(inner, precompile_cache_enabled);
+        };
+        debug_assert!(recycled.is_empty());
+        let RecycledCachingDatabaseCaches {
+            accounts,
+            storage,
+            code,
+            code_metadata,
+            precompile_cache,
+            block_writes,
+        } = recycled;
+        let precompile_cache = if precompile_cache_enabled {
+            Some(precompile_cache.unwrap_or_else(PrecompileCache::new))
+        } else {
+            drop(precompile_cache);
+            None
+        };
+        Self {
+            inner,
+            flat: OnceLock::new(),
+            record_writes: AtomicBool::new(false),
+            accounts: accounts.map(RwLock::new),
+            storage: storage.map(RwLock::new),
+            cold_accounts: ColdKeyFilter::new(),
+            cold_storage: ColdKeyFilter::new(),
+            has_unverified_roots: AtomicBool::new(false),
+            code: RwLock::new(code),
+            code_metadata: RwLock::new(code_metadata),
+            code_bytes: AtomicU64::new(0),
+            precompile_cache,
+            chain_config: OnceLock::new(),
+            block_writes: std::sync::Mutex::new(block_writes),
         }
     }
 
@@ -3905,5 +4073,155 @@ mod rooted_read_tests {
             "deferred cache byte charge must size account shards with AccountCacheEntry"
         );
         drop(deferred);
+    }
+
+    static TEST_CACHING_DB_RECYCLER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn recycled_caching_db_zero_state_leakage_sync_drop_and_bounds() {
+        struct DropFlagDb {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropFlagDb {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Database for DropFlagDb {
+            fn get_account_state(&self, _address: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        struct DropFlagFlat {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropFlagFlat {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl FlatStateLayer for DropFlagFlat {
+            fn account(&self, _address: Address) -> Option<FlatAccount> {
+                None
+            }
+            fn storage(&self, _address: Address, _key: H256) -> Option<U256> {
+                None
+            }
+            fn fill_account(&self, _address: Address, _state: AccountState) {}
+            fn fill_storage(&self, _address: Address, _key: H256, _value: U256) {}
+        }
+
+        let _guard = TEST_CACHING_DB_RECYCLER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut pool) = caching_db_recycler().lock() {
+            pool.clear();
+        }
+
+        let db_dropped = Arc::new(AtomicBool::new(false));
+        let flat_dropped = Arc::new(AtomicBool::new(false));
+        let store1 = Arc::new(DropFlagDb {
+            dropped: Arc::clone(&db_dropped),
+        });
+        let cache1 = CachingDatabase::new_pooled(store1, true);
+        cache1.attach_flat_state(Arc::new(DropFlagFlat {
+            dropped: Arc::clone(&flat_dropped),
+        }));
+        let _ = cache1.get_account_state(address(1)).unwrap();
+        let _ = cache1.get_storage_value(address(1), key(2)).unwrap();
+        let precompile_addr = Address::from_low_u64_be(4);
+        cache1.precompile_cache().unwrap().insert(
+            precompile_addr,
+            ethrex_common::types::Fork::Prague,
+            &[0xAA],
+            &[0xBB],
+            15,
+        );
+
+        let deferred = cache1.into_caches_for_drop();
+        assert!(
+            db_dropped.load(Ordering::SeqCst),
+            "inner Database must drop synchronously before recycle_or_drop"
+        );
+        assert!(
+            flat_dropped.load(Ordering::SeqCst),
+            "FlatStateLayer must drop synchronously before recycle_or_drop"
+        );
+        deferred.recycle_or_drop();
+
+        // Pop recycled shell for a fresh store: zero stale state/precompiles/filters.
+        let store2: Arc<dyn Database> = Arc::new(CountingStore::default());
+        let cache2 = CachingDatabase::new_pooled(Arc::clone(&store2), true);
+        assert!(cache2.accounts.iter().all(|s| s.read().unwrap().is_empty()));
+        assert!(cache2.storage.iter().all(|s| s.read().unwrap().is_empty()));
+        assert!(
+            cache2
+                .accounts
+                .iter()
+                .any(|s| s.read().unwrap().capacity() > 0),
+            "recycled account shard capacity must be preserved"
+        );
+        let pc2 = cache2.precompile_cache().unwrap();
+        assert_eq!(pc2.min_entries_bytes(), 0);
+        assert!(
+            pc2.get(
+                &precompile_addr,
+                ethrex_common::types::Fork::Prague,
+                &[0xAA]
+            )
+            .is_none(),
+            "cleared precompile cache must not leak entries across blocks"
+        );
+        assert!(cache2.flat.get().is_none());
+
+        // Oversized shards must be dropped rather than pinned, and global slot cap enforced.
+        let outlier = CachingDatabase::new(Arc::new(CountingStore::default()), false);
+        outlier.accounts[0]
+            .write()
+            .unwrap()
+            .reserve(MAX_RECYCLED_ACCOUNT_SHARD_CAP + 256);
+        outlier.code.write().unwrap().reserve(64);
+        outlier.into_caches_for_drop().recycle_or_drop();
+
+        let reused = CachingDatabase::new_pooled(Arc::new(CountingStore::default()), false);
+        assert_eq!(
+            reused.accounts[0].read().unwrap().capacity(),
+            0,
+            "oversized account shard must be dropped"
+        );
+        assert!(
+            reused.code.read().unwrap().capacity() >= 64,
+            "in-bound code map still recycles"
+        );
+
+        for _ in 0..(MAX_RECYCLED_CACHING_DBS + 4) {
+            CachingDatabase::new(Arc::new(CountingStore::default()), false)
+                .into_caches_for_drop()
+                .recycle_or_drop();
+        }
+        assert_eq!(
+            caching_db_recycler().lock().unwrap().len(),
+            MAX_RECYCLED_CACHING_DBS
+        );
     }
 }

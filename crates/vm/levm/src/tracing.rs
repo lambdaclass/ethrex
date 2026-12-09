@@ -168,7 +168,7 @@ impl LevmCallTracer {
         // geth's `processOutput`: a successful frame carries the return data; a REVERT
         // with data exposes the data and decodes any `Error(string)` revert reason; any
         // other failure (exceptional halt / empty revert) carries neither.
-        let output = ctx_result.output.clone();
+        let output = ctx_result.output.clone().into_bytes();
         let (output, error, revert_reason) = match ctx_result.result {
             TxResult::Revert(ref err) => {
                 let error = Some(geth_error_string(err));

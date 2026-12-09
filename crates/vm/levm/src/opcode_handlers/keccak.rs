@@ -285,6 +285,7 @@ mod tests {
         Environment,
         db::{Database, gen_db::GeneralizedDatabase},
         errors::DatabaseError,
+        memory::ReturnData,
         vm::{VM, VMType},
     };
     use bytes::Bytes;
@@ -1733,7 +1734,7 @@ mod tests {
                 *cap_crypto.last_ecrecover.lock().unwrap(),
                 Some((ec_sig, 0, ec_msg))
             );
-            assert_eq!(ec_res.output, expected_ec);
+            assert_eq!(ec_res.output, ReturnData::from_bytes(expected_ec));
             assert_eq!(g_ec, ref_ec_gas);
             assert_eq!(ec_res.gas_used, crate::gas_cost::ECRECOVER_COST);
             assert_eq!(cap_vm.substate.keccak_scratch.lock().unwrap().capacity(), 0);
@@ -2474,7 +2475,7 @@ mod tests {
                 *cell.borrow_mut() = None;
             });
             assert!(vm_res.is_success());
-            assert_eq!(vm_res.output, direct_out);
+            assert_eq!(vm_res.output, ReturnData::from_bytes(direct_out));
             assert_eq!(vm_res.gas_used, direct_used);
             assert_eq!(vm_gas, direct_gas);
             assert_eq!(vm.substate.keccak_scratch.lock().unwrap().capacity(), 0);
@@ -2513,7 +2514,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(excl_res.is_success());
-            assert_eq!(excl_res.output, direct_out);
+            assert_eq!(excl_res.output, ReturnData::from_bytes(direct_out));
             assert_eq!(excl_res.gas_used, direct_used);
             assert_eq!(excl_gas, direct_gas);
             assert_eq!(vm.substate.keccak_scratch.lock().unwrap().capacity(), 0);

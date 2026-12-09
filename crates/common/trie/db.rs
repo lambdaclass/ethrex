@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 // by design rather than necessity: the guest never builds a trie from a node dump.
 #[cfg(feature = "std")]
 use crate::Trie;
-#[cfg(feature = "std")]
 use ethereum_types::H256;
 #[cfg(not(feature = "std"))]
 use spin::Mutex;
@@ -57,6 +56,34 @@ pub trait TrieDB: Send + Sync {
                     .transpose()
             })
             .collect()
+    }
+    /// Returns `true` when this DB inspects the parent's expected `NodeHash::Hashed` on
+    /// decoded reads (for example a prewarmed decoded-node handoff). Defaults to `false` so
+    /// ordinary backends keep the zero-overhead `multi_get_decoded(&[Nibbles])` path.
+    #[inline]
+    fn wants_expected_hashes(&self) -> bool {
+        false
+    }
+    /// Like [`get_decoded`](Self::get_decoded), also supplying the parent reference's expected
+    /// Keccak hash so an authenticated decoded-node handoff can verify identity before handing
+    /// off an owned [`Node`].
+    #[inline]
+    fn get_decoded_expected(
+        &self,
+        key: &[u8],
+        _expected_hash: H256,
+    ) -> Result<Option<Node>, TrieError> {
+        self.get_decoded(key)
+    }
+    /// Batched counterpart to [`get_decoded_expected`](Self::get_decoded_expected) used by
+    /// [`Trie::prefetch_sorted`](crate::Trie::prefetch_sorted) when
+    /// [`wants_expected_hashes`](Self::wants_expected_hashes) returns `true`.
+    fn multi_get_decoded_expected(
+        &self,
+        keys: &[(Nibbles, H256)],
+    ) -> Vec<Result<Option<Node>, TrieError>> {
+        let raw_keys: Vec<Nibbles> = keys.iter().map(|(k, _)| k.clone()).collect();
+        self.multi_get_decoded(&raw_keys)
     }
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError>;
     // TODO: replace putbatch with this function.

@@ -46,7 +46,7 @@ use crate::{
     db::gen_db::{AccountSnapshot, GeneralizedDatabase},
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
-    memory::{CallData, calculate_memory_size},
+    memory::{CallData, ReturnData, calculate_memory_size},
     opcode_handlers::{
         arithmetic::{sign_extend, wrapping_mul},
         bitwise_comparison::{shift_left, shift_right},
@@ -54,7 +54,6 @@ use crate::{
     utils::{size_offset_to_usize, u256_to_usize},
     vm::{SubstateJournalEntry, VM},
 };
-use bytes::Bytes;
 use ethrex_common::{
     U256,
     types::{BYTECODE_PADDING, Fork},
@@ -557,6 +556,7 @@ macro_rules! def_binop_u256 {
         $gas:expr,
         |$vm:ident, $code_ptr:ident, $ip:ident, $gas_rem:ident, $sp_bytes:ident, $stack_end:ident, $table:ident, $lhs:ident, $rhs:ident| $body:block
     ) => {
+        #[cfg_attr(target_arch = "x86_64", rustc_align(64))]
         extern "rust-preserve-none" fn $name<$($generics)*>(
             $vm: *mut VM<'_>,
             $code_ptr: *const u8,
@@ -1740,18 +1740,32 @@ extern "rust-preserve-none" fn op_calldatacopy(
                 }
                 bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
             }
-            // Fast-path only owned calldata (strictly separate allocation); delegate CallerMemory
-            // to canonical Memory::store_calldata which copies within the shared buffer safely.
-            if let CallData::Owned(src) = &*addr_of!((*vm).current_call_frame.calldata)
-                && let Ok((len, dst)) = size_offset_to_usize(len_u256, dst_u256)
-            {
+            if let Ok((len, dst)) = size_offset_to_usize(len_u256, dst_u256) {
                 let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
                 if dst.checked_add(len).is_some_and(|e| e <= mem.len()) {
                     let words = len.div_ceil(32) as i64;
                     let new_gas = gas_rem - (3 + 3 * words);
                     if new_gas >= 0 {
                         let src_offset = u256_to_usize(src_u256).unwrap_or(usize::MAX);
-                        mem.store_slice_zero_padded_cached(dst, src, src_offset, len);
+                        match &*addr_of!((*vm).current_call_frame.calldata) {
+                            CallData::Owned(src) => {
+                                mem.store_slice_zero_padded_cached(dst, src, src_offset, len);
+                            }
+                            CallData::CallerMemory(range)
+                                if std::rc::Rc::ptr_eq(&range.buffer, &mem.buffer) =>
+                            {
+                                if !mem
+                                    .try_copy_caller_calldata_in_bounds(dst, range, src_offset, len)
+                                {
+                                    bail_cold!(
+                                        vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table
+                                    )
+                                }
+                            }
+                            _ => {
+                                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                            }
+                        }
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -1922,6 +1936,7 @@ extern "rust-preserve-none" fn op_jump<const CANCEL_MODE: u8>(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_jumpi<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2073,6 +2088,7 @@ extern "rust-preserve-none" fn op_push0(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2196,6 +2212,7 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_push2<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2327,6 +2344,7 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2381,6 +2399,7 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_swap1(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2428,6 +2447,7 @@ extern "rust-preserve-none" fn op_swap1(
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
 extern "rust-preserve-none" fn op_swap<const DEPTH: usize>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2990,7 +3010,7 @@ extern "rust-preserve-none" fn op_exit_mem<const IS_REVERT: bool>(
                         mem.cached_base.add(off as usize),
                         len as usize,
                     );
-                    *addr_of_mut!((*vm).current_call_frame.output) = Bytes::copy_from_slice(slice);
+                    *addr_of_mut!((*vm).current_call_frame.output) = ReturnData::from_slice(slice);
                     spill_regs(vm, code_ptr, ip, gas_rem, sp_bytes + 2 * WORD_BYTES);
                     return if IS_REVERT {
                         TcoExit::Revert

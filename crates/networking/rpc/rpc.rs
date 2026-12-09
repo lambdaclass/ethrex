@@ -436,6 +436,13 @@ pub struct BlockWorkerChannel {
     /// payload build it starts, so updates are applied one at a time, in the order they
     /// arrive.
     fcu_lock: Arc<TokioMutex<()>>,
+    /// Coordinates admitted payload enqueue with `block_executor`'s idle prewarm trigger so
+    /// ingress cancellation and trigger admission share one synchronization boundary (eliminating
+    /// enqueue-vs-trigger races without delaying `block_executor`).
+    prewarm_gate: Arc<std::sync::Mutex<usize>>,
+    /// Lightweight cancellation handle for the background inter-slot mempool prewarmer,
+    /// fired under `prewarm_gate` on admitted payload enqueue.
+    prewarm_cancel: Option<ethrex_blockchain::prewarm::PrewarmCancelHandle>,
 }
 
 impl BlockWorkerChannel {
@@ -449,6 +456,8 @@ impl BlockWorkerChannel {
             classifier_gate: AuthRpcClassifierGate::new(),
             log_drain: ethrex_blockchain::DeferredLogDrainHandle::noop(),
             fcu_lock: Arc::default(),
+            prewarm_gate: Arc::new(std::sync::Mutex::new(0)),
+            prewarm_cancel: None,
         }
     }
 
@@ -458,7 +467,21 @@ impl BlockWorkerChannel {
 
     /// Fails only once the block executor has stopped. The unsent message is dropped.
     pub(crate) fn send(&self, message: BlockWorkerMessage) -> Result<(), SendError<()>> {
-        self.sender.send(message).map_err(|_| SendError(()))
+        // Coordinate enqueue, pending count, and ingress prewarm cancellation under `prewarm_gate`
+        // so `block_executor` can never observe an empty queue and trigger a new prewarm pass
+        // between cancellation and enqueue, nor can this cancel a pass triggered after `message`
+        // finishes executing.
+        let mut pending = self.prewarm_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cancel) = &self.prewarm_cancel {
+            cancel.cancel_current();
+        }
+        match self.sender.send(message) {
+            Ok(()) => {
+                *pending = pending.saturating_add(1);
+                Ok(())
+            }
+            Err(_) => Err(SendError(())),
+        }
     }
 
     pub(crate) fn in_flight(&self) -> &Arc<InFlightPayloads> {
@@ -913,6 +936,9 @@ fn start_block_executor_inner(
     }
     let (block_worker_channel, mut block_receiver) = unbounded_channel::<BlockWorkerMessage>();
     let prewarmer = ethrex_blockchain::prewarm::MempoolPrewarmer::spawn(blockchain.clone());
+    let prewarm_cancel = prewarmer.as_ref().map(|h| h.cancel_handle());
+    let prewarm_gate = Arc::new(std::sync::Mutex::new(0usize));
+    let prewarm_gate_exec = Arc::clone(&prewarm_gate);
     // Spawn the bounded off-executor log worker *before* spawning `block_executor` so
     // thread-spawn failure surfaces at startup and both performance/correlation logs and
     // the one-time Amsterdam activation banner always route off-executor.
@@ -1016,11 +1042,18 @@ fn start_block_executor_inner(
                     .inspect_err(|_| tracing::error!("failed to notify caller"));
                 // One pass per cleanly imported block, only when synced and
                 // idle (no queued blocks): warm the child of the new head.
-                if let (Some(handle), Some(header), true) = (&prewarmer, imported_header, is_ok)
-                    && blockchain.is_synced()
-                    && block_receiver.is_empty()
+                // Coordinated under `prewarm_gate_exec` with `BlockWorkerChannel::send` so
+                // an incoming payload can never race past the idle check.
                 {
-                    handle.trigger(header);
+                    let mut pending = prewarm_gate_exec.lock().unwrap_or_else(|e| e.into_inner());
+                    *pending = pending.saturating_sub(1);
+                    if let (Some(handle), Some(header), true) = (&prewarmer, imported_header, is_ok)
+                        && *pending == 0
+                        && blockchain.is_synced()
+                        && block_receiver.is_empty()
+                    {
+                        handle.trigger(header);
+                    }
                 }
                 #[cfg(any(test, feature = "test-utils"))]
                 if let Some(gate) = &dequeue_gate {
@@ -1039,6 +1072,8 @@ fn start_block_executor_inner(
         classifier_gate: AuthRpcClassifierGate::new(),
         log_drain,
         fcu_lock: Arc::default(),
+        prewarm_gate,
+        prewarm_cancel,
     };
     (block_worker_channel, executor)
 }

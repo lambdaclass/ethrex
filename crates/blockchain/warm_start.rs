@@ -39,16 +39,18 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
-use ethrex_common::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
+use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::BlockHeader;
-use ethrex_common::utils::keccak;
 use ethrex_common::{Address, H256, U256};
-use ethrex_storage::api::tables::{ACCOUNT_TRIE_NODES, STORAGE_TRIE_NODES};
-use ethrex_storage::{
-    SpeculativeCodeWarm, StateView, Store, TryStateViewOutcome, VerifiedAccountLookup,
-    VerifiedSlotLookup, apply_prefix,
+use ethrex_storage::api::tables::{
+    ACCOUNT_CODE_METADATA, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, HEADERS, STORAGE_FLATKEYVALUE,
+    STORAGE_TRIE_NODES,
 };
-use ethrex_trie::Nibbles;
+use ethrex_storage::{
+    SpeculativeCodeWarm, SstFilterProbe, StateView, Store, TryStateViewOutcome,
+    VerifiedAccountBatchItem, VerifiedBatchOutcome, VerifiedNodeCache, VerifiedSlotBatchItem,
+    VerifiedStorageOwner,
+};
 use tracing::{debug, info, warn};
 
 use crate::Blockchain;
@@ -76,50 +78,91 @@ pub const MAX_PERSIST_ACCOUNTS: usize = 32_768;
 pub const MAX_PERSIST_SLOTS: usize = 65_536;
 
 /// Constrained host (SIGMA: <= 36 GiB RAM or <= 6 logical CPUs) refill caps.
-pub const SIGMA_MAX_REFILL_ACCOUNTS: usize = 16_384;
-pub const SIGMA_MAX_REFILL_SLOTS: usize = 32_768;
-pub const SIGMA_MAX_CODE_BYTES: u64 = 32 * 1024 * 1024;
-pub const SIGMA_MAX_CODE_DISK_ATTEMPTS: usize = 2_048;
-/// Raw HyperClock trie warming is disabled on SIGMA to guarantee zero block-cache eviction.
+pub const SIGMA_MAX_REFILL_ACCOUNTS: usize = 32_768;
+pub const SIGMA_MAX_REFILL_SLOTS: usize = 65_536;
+pub const SIGMA_MAX_CODE_BYTES: u64 = 128 * 1024 * 1024;
+pub const SIGMA_MAX_CODE_DISK_ATTEMPTS: usize = 8_192;
+/// Legacy raw-trie shard-queue probe cap (replaced by headroom-gated batched verified walks).
 pub const SIGMA_MAX_TRIE_PROBES: usize = 0;
 
 /// Fast host (UTILITY: > 36 GiB RAM and > 6 logical CPUs) refill caps.
 pub const FAST_MAX_REFILL_ACCOUNTS: usize = 32_768;
 pub const FAST_MAX_REFILL_SLOTS: usize = 65_536;
-pub const FAST_MAX_CODE_BYTES: u64 = 64 * 1024 * 1024;
-pub const FAST_MAX_CODE_DISK_ATTEMPTS: usize = 4_096;
-/// Strict cap on unique deduplicated shallow trie probes on large hosts (<= 32 MiB HyperClock).
+pub const FAST_MAX_CODE_BYTES: u64 = 256 * 1024 * 1024;
+pub const FAST_MAX_CODE_DISK_ATTEMPTS: usize = 16_384;
+/// Legacy raw-trie shard-queue probe cap (kept for compatibility; batched verified walks now warm
+/// full-depth trie nodes directly under strict HyperClock headroom gates).
 pub const FAST_MAX_TRIE_PROBES: usize = 2_048;
+
+/// Prioritized hot column families whose L1..L6 SST filter and index blocks are pre-warmed on
+/// cold restart. `ACCOUNT_CODES` is intentionally omitted because it uses blob files and
+/// `optimize_filters_for_hits`, where positive probes would decompress blobs unnecessarily.
+pub const SST_PROBE_TABLES: [&str; 6] = [
+    HEADERS,
+    ACCOUNT_CODE_METADATA,
+    ACCOUNT_FLATKEYVALUE,
+    ACCOUNT_TRIE_NODES,
+    STORAGE_TRIE_NODES,
+    STORAGE_FLATKEYVALUE,
+];
+
+/// Bounded L1..L6 SST filter/index warmup limits and HyperClock headroom ceilings.
+pub const SIGMA_MAX_SST_PROBES: usize = 4_096;
+pub const FAST_MAX_SST_PROBES: usize = 4_096;
+pub const SIGMA_SST_BATCH_KEYS: usize = 8;
+pub const FAST_SST_BATCH_KEYS: usize = 16;
+pub const SIGMA_SST_CACHE_CEILING_PCT: u64 = 50;
+pub const FAST_SST_CACHE_CEILING_PCT: u64 = 65;
+pub const SIGMA_MAX_SST_CACHE_GROWTH_BYTES: u64 = 4_500 * 1024 * 1024;
+pub const FAST_MAX_SST_CACHE_GROWTH_BYTES: u64 = 6_500 * 1024 * 1024;
+
+/// Dynamic `fill_cache` headroom ceilings for batched verified trie walks.
+pub const SIGMA_TRIE_FILL_CEILING_PCT: u64 = 60;
+pub const FAST_TRIE_FILL_CEILING_PCT: u64 = 75;
+pub const SIGMA_MAX_TRIE_FILL_GROWTH_BYTES: u64 = 1_536 * 1024 * 1024;
+pub const FAST_MAX_TRIE_FILL_GROWTH_BYTES: u64 = 2_560 * 1024 * 1024;
+
+/// Byte- and entry-bounded verified interior-node memoization caps.
+pub const SIGMA_VERIFIED_NODE_CACHE_ENTRIES: usize = 4_096;
+pub const SIGMA_VERIFIED_NODE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+pub const FAST_VERIFIED_NODE_CACHE_ENTRIES: usize = 8_192;
+pub const FAST_VERIFIED_NODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 const CONSTRAINED_MEM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
 const CONSTRAINED_THREADS: usize = 6;
 
-/// Accounts processed per interleaved micro-batch before draining codes and trie probes.
-const INTERLEAVE_ACCOUNT_BATCH: usize = 16;
+/// Accounts verified per batched level-by-level MPT walk before draining slots, codes, and SSTs.
+const ACCOUNT_BATCH_SIZE: usize = 32;
+/// Maximum hot accounts scanned before interleaving an overflow hot-slot round-robin turn.
+const MICROBATCH_ACCOUNTS_BEFORE_OVERFLOW: usize = 16;
+/// Maximum storage slots verified per batched level-by-level MPT walk.
+const SLOT_BATCH_SIZE: usize = 64;
+/// Maximum owners grouped into one batched storage-slot turn.
+const MAX_OWNERS_PER_SLOT_BATCH: usize = 8;
 /// Maximum storage slots warmed for one owner before yielding round-robin to other owners
-/// and code/trie drains so a slot-heavy contract never starves neighbors in a short window.
+/// so a slot-heavy contract never starves neighbors in a short window.
 const MAX_SLOTS_PER_OWNER_TURN: usize = 8;
 /// Maximum unique code hashes warmed per interleaved micro-batch.
-const CODES_PER_MICROBATCH: usize = 4;
-/// Maximum raw trie keys submitted per speculative batch (small single-shard chunk so
-/// cancellation never replays completed reads or exceeds raw-probe caps).
-const TRIE_KEYS_PER_BATCH: usize = 16;
-/// Shallow nibble depth bounds for large-host raw trie warming.
-const TRIE_ACCOUNT_MAX_DEPTH: usize = 3;
-const TRIE_STORAGE_MAX_DEPTH: usize = 2;
+const CODES_PER_MICROBATCH: usize = 16;
+/// Small SST filter probe batches interleaved per flat-state micro-batch so both SST filter
+/// warming and hot flat-state refill make immediate progress from the first idle window.
+const SST_BATCHES_PER_INTERLEAVE: usize = 2;
 
 /// Ethereum L1 slot cadence (12 seconds) for slot-phase cutoff calculation.
 const SLOT_DURATION_MS: u64 = 12_000;
 const SIGMA_SLOT_GUARD_MS: u64 = 2_000;
 const FAST_SLOT_GUARD_MS: u64 = 1_000;
 const MIN_SAFE_WINDOW_MS: u64 = 200;
-const SIGMA_MAX_SLOT_WALL_MS: u64 = 2_500;
-const FAST_MAX_SLOT_WALL_MS: u64 = 4_500;
-const SIGMA_MAX_SLOT_OPS: usize = 8_192;
-const FAST_MAX_SLOT_OPS: usize = 24_576;
+const SIGMA_MAX_SLOT_WALL_MS: u64 = 6_000;
+const FAST_MAX_SLOT_WALL_MS: u64 = 8_000;
+const SIGMA_MAX_SLOT_OPS: usize = 65_536;
+const FAST_MAX_SLOT_OPS: usize = 131_072;
+/// Maximum duration a single pinned RocksDB snapshot / `PinnedTrieRoot` is held before releasing
+/// and re-checking foreground / slot state.
+const MAX_SNAPSHOT_QUANTUM: Duration = Duration::from_millis(500);
 
 /// Startup refill expires after this monotonic duration so stale keys are always disposed.
-pub const STARTUP_REFILL_TTL: Duration = Duration::from_secs(90);
+pub const STARTUP_REFILL_TTL: Duration = Duration::from_secs(300);
 
 /// Periodic checkpoint cadence and relative block threshold.
 const INITIAL_CHECKPOINT_DELAY: Duration = Duration::from_secs(120);
@@ -219,6 +262,14 @@ pub struct WarmStartLimits {
     pub max_code_bytes: u64,
     pub max_code_disk_attempts: usize,
     pub max_trie_probes: usize,
+    pub max_sst_probes: usize,
+    pub sst_batch_keys: usize,
+    pub sst_cache_ceiling_pct: u64,
+    pub max_sst_cache_growth_bytes: u64,
+    pub trie_fill_ceiling_pct: u64,
+    pub max_trie_fill_growth_bytes: u64,
+    pub verified_node_cache_entries: usize,
+    pub verified_node_cache_bytes: usize,
     pub max_slot_wall_ms: u64,
     pub max_slot_ops: usize,
     pub slot_guard_ms: u64,
@@ -264,6 +315,46 @@ impl WarmStartLimits {
             max_code_bytes,
             max_code_disk_attempts,
             max_trie_probes,
+            max_sst_probes: if is_constrained {
+                SIGMA_MAX_SST_PROBES
+            } else {
+                FAST_MAX_SST_PROBES
+            },
+            sst_batch_keys: if is_constrained {
+                SIGMA_SST_BATCH_KEYS
+            } else {
+                FAST_SST_BATCH_KEYS
+            },
+            sst_cache_ceiling_pct: if is_constrained {
+                SIGMA_SST_CACHE_CEILING_PCT
+            } else {
+                FAST_SST_CACHE_CEILING_PCT
+            },
+            max_sst_cache_growth_bytes: if is_constrained {
+                SIGMA_MAX_SST_CACHE_GROWTH_BYTES
+            } else {
+                FAST_MAX_SST_CACHE_GROWTH_BYTES
+            },
+            trie_fill_ceiling_pct: if is_constrained {
+                SIGMA_TRIE_FILL_CEILING_PCT
+            } else {
+                FAST_TRIE_FILL_CEILING_PCT
+            },
+            max_trie_fill_growth_bytes: if is_constrained {
+                SIGMA_MAX_TRIE_FILL_GROWTH_BYTES
+            } else {
+                FAST_MAX_TRIE_FILL_GROWTH_BYTES
+            },
+            verified_node_cache_entries: if is_constrained {
+                SIGMA_VERIFIED_NODE_CACHE_ENTRIES
+            } else {
+                FAST_VERIFIED_NODE_CACHE_ENTRIES
+            },
+            verified_node_cache_bytes: if is_constrained {
+                SIGMA_VERIFIED_NODE_CACHE_BYTES
+            } else {
+                FAST_VERIFIED_NODE_CACHE_BYTES
+            },
             max_slot_wall_ms: if is_constrained {
                 SIGMA_MAX_SLOT_WALL_MS
             } else {
@@ -1152,6 +1243,11 @@ pub struct WarmWindowStats {
     pub codes_bytes_admitted: u64,
     pub trie_probes_sent: usize,
     pub trie_hits: usize,
+    pub sst_probes_sent: usize,
+    pub sst_probes_hits: usize,
+    pub verified_disk_nodes: usize,
+    pub verified_memo_hits: usize,
+    pub verified_layer_hits: usize,
     pub ops_charged: usize,
     pub errors: usize,
 }
@@ -1179,8 +1275,392 @@ impl WarmWindowStats {
             .saturating_add(other.codes_bytes_admitted);
         self.trie_probes_sent += other.trie_probes_sent;
         self.trie_hits += other.trie_hits;
+        self.sst_probes_sent += other.sst_probes_sent;
+        self.sst_probes_hits += other.sst_probes_hits;
+        self.verified_disk_nodes += other.verified_disk_nodes;
+        self.verified_memo_hits += other.verified_memo_hits;
+        self.verified_layer_hits += other.verified_layer_hits;
         self.ops_charged += other.ops_charged;
         self.errors += other.errors;
+    }
+}
+
+/// Outcome of stepping [`SstWarmState::step_batches`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SstStepOutcome {
+    Progressed {
+        probes_sent: usize,
+        probes_hits: usize,
+    },
+    Done {
+        probes_sent: usize,
+        probes_hits: usize,
+    },
+    Cancelled {
+        probes_sent: usize,
+        probes_hits: usize,
+    },
+    Deferred {
+        probes_sent: usize,
+        probes_hits: usize,
+    },
+    Backoff {
+        probes_sent: usize,
+        probes_hits: usize,
+        delay: Duration,
+    },
+}
+
+/// Independent one-shot state for bounded L1..L6 SST filter/index pre-warming into RocksDB's
+/// shared `HyperClockCache`.
+///
+/// Runs independently of `warm_start_keys.bin` and `FlatStateCache` availability/resets, uses
+/// short-lived non-snapshot reads on `ReadLane::Speculative`, and enforces BOTH a live
+/// lock-free cache-usage ceiling (`Cache::get_usage()`) and an incremental byte-growth cap.
+pub struct SstWarmState {
+    limits: WarmStartLimits,
+    enumerated: bool,
+    done: bool,
+    probes: Vec<SstFilterProbe>,
+    cursor: usize,
+    bytes_added: u64,
+    total_probes_sent: usize,
+    total_probes_hits: usize,
+    errors: usize,
+    consecutive_errors: usize,
+    current_batch_retries: u8,
+    backoff_shift: u32,
+    backoff_until: Option<Instant>,
+}
+
+impl SstWarmState {
+    pub fn new(limits: WarmStartLimits) -> Self {
+        Self {
+            limits,
+            enumerated: false,
+            done: limits.max_sst_probes == 0 || limits.sst_batch_keys == 0,
+            probes: Vec::new(),
+            cursor: 0,
+            bytes_added: 0,
+            total_probes_sent: 0,
+            total_probes_hits: 0,
+            errors: 0,
+            consecutive_errors: 0,
+            current_batch_retries: 0,
+            backoff_shift: 0,
+            backoff_until: None,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn totals(&self) -> (usize, usize, u64) {
+        (
+            self.total_probes_sent,
+            self.total_probes_hits,
+            self.bytes_added,
+        )
+    }
+
+    fn has_cache_headroom(&self, store: &Store) -> Option<u64> {
+        if self.bytes_added >= self.limits.max_sst_cache_growth_bytes {
+            return None;
+        }
+        let (usage, capacity) = store.block_cache_usage_and_capacity()?;
+        if capacity == 0 {
+            return None;
+        }
+        let ceiling = capacity.saturating_mul(self.limits.sst_cache_ceiling_pct) / 100;
+        (usage < ceiling).then_some(usage)
+    }
+
+    /// Executes up to `max_batches` small per-CF SST filter/index probe batches (strictly capped
+    /// at `max_probes` total probes), stopping immediately on foreground cancellation, cache
+    /// headroom ceiling, or pool saturation.
+    pub fn step_batches(
+        &mut self,
+        store: &Store,
+        should_stop: &(dyn Fn() -> bool + Sync),
+        max_batches: usize,
+        max_probes: usize,
+    ) -> SstStepOutcome {
+        if self.done {
+            return SstStepOutcome::Done {
+                probes_sent: 0,
+                probes_hits: 0,
+            };
+        }
+        if should_stop() {
+            return SstStepOutcome::Cancelled {
+                probes_sent: 0,
+                probes_hits: 0,
+            };
+        }
+        if max_batches == 0 || max_probes == 0 {
+            return SstStepOutcome::Progressed {
+                probes_sent: 0,
+                probes_hits: 0,
+            };
+        }
+        if self
+            .backoff_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return SstStepOutcome::Progressed {
+                probes_sent: 0,
+                probes_hits: 0,
+            };
+        }
+        self.backoff_until = None;
+        if !store.has_read_cache() {
+            self.done = true;
+            return SstStepOutcome::Done {
+                probes_sent: 0,
+                probes_hits: 0,
+            };
+        }
+        if self.has_cache_headroom(store).is_none() {
+            self.done = true;
+            self.probes.clear();
+            self.probes.shrink_to_fit();
+            return SstStepOutcome::Done {
+                probes_sent: 0,
+                probes_hits: 0,
+            };
+        }
+
+        if !self.enumerated {
+            let t0 = Instant::now();
+            match store.hot_sst_filter_probe_keys(
+                &SST_PROBE_TABLES,
+                self.limits.max_sst_probes,
+                should_stop,
+            ) {
+                Ok(probes) => {
+                    if should_stop() {
+                        return SstStepOutcome::Cancelled {
+                            probes_sent: 0,
+                            probes_hits: 0,
+                        };
+                    }
+                    self.enumerated = true;
+                    debug!(
+                        candidates = probes.len(),
+                        elapsed_ms = t0.elapsed().as_millis(),
+                        "Enumerated hot L1..L6 SST filter/index warmup probes"
+                    );
+                    if probes.is_empty() {
+                        self.done = true;
+                        return SstStepOutcome::Done {
+                            probes_sent: 0,
+                            probes_hits: 0,
+                        };
+                    }
+                    self.probes = probes;
+                }
+                Err(err) => {
+                    debug!("SST filter probe enumeration failed: {err}");
+                    self.errors += 1;
+                    self.consecutive_errors += 1;
+                    if self.errors >= MAX_TOTAL_SESSION_ERRORS {
+                        self.done = true;
+                        return SstStepOutcome::Done {
+                            probes_sent: 0,
+                            probes_hits: 0,
+                        };
+                    }
+                    let delay = ERROR_BACKOFF_BASE
+                        .saturating_mul(1u32 << self.backoff_shift.min(4))
+                        .min(ERROR_BACKOFF_MAX);
+                    self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
+                    return SstStepOutcome::Backoff {
+                        probes_sent: 0,
+                        probes_hits: 0,
+                        delay,
+                    };
+                }
+            }
+        }
+
+        let mut sent = 0usize;
+        let mut hits = 0usize;
+        for _ in 0..max_batches {
+            if should_stop() {
+                return SstStepOutcome::Cancelled {
+                    probes_sent: sent,
+                    probes_hits: hits,
+                };
+            }
+            let remaining_probes = max_probes.saturating_sub(sent);
+            if remaining_probes == 0 {
+                break;
+            }
+            if self.cursor >= self.probes.len() {
+                self.done = true;
+                self.probes.clear();
+                self.probes.shrink_to_fit();
+                return SstStepOutcome::Done {
+                    probes_sent: sent,
+                    probes_hits: hits,
+                };
+            }
+            let Some(usage_before) = self.has_cache_headroom(store) else {
+                self.done = true;
+                self.probes.clear();
+                self.probes.shrink_to_fit();
+                return SstStepOutcome::Done {
+                    probes_sent: sent,
+                    probes_hits: hits,
+                };
+            };
+
+            let table = self.probes[self.cursor].table;
+            let mut end = self.cursor + 1;
+            let max_end = (self.cursor + self.limits.sst_batch_keys.min(remaining_probes))
+                .min(self.probes.len());
+            // Group only consecutive same-CF probes that are ALREADY strictly sorted by key so
+            // RocksDB receives sorted keys without reordering, making partial-cancellation
+            // `cursor += attempted` exact 1-to-1.
+            while end < max_end
+                && self.probes[end].table == table
+                && self.probes[end - 1].key < self.probes[end].key
+            {
+                end += 1;
+            }
+            let key_refs: Vec<&[u8]> = self.probes[self.cursor..end]
+                .iter()
+                .map(|p| p.key.as_slice())
+                .collect();
+            let batch_len = end - self.cursor;
+            match store.warm_sst_probe_batch_until(table, &key_refs, should_stop) {
+                Ok((batch_hits, attempted, completed)) => {
+                    let net_delta = store
+                        .block_cache_usage_and_capacity()
+                        .map_or(0, |(usage_after, _)| {
+                            usage_after.saturating_sub(usage_before)
+                        });
+                    // Conservative lower-bound charge per attempted probe so replacement-neutral
+                    // fills still count against the incremental growth ceiling.
+                    let floor_bytes = (attempted as u64).saturating_mul(4096);
+                    self.bytes_added = self.bytes_added.saturating_add(net_delta.max(floor_bytes));
+                    if completed {
+                        self.cursor = end;
+                        self.consecutive_errors = 0;
+                        self.current_batch_retries = 0;
+                        self.backoff_shift = 0;
+                        sent += batch_len;
+                        hits += batch_hits;
+                        self.total_probes_sent += batch_len;
+                        self.total_probes_hits += batch_hits;
+                    } else if should_stop() {
+                        let advance = attempted.min(batch_len);
+                        self.cursor += advance;
+                        self.current_batch_retries = 0;
+                        sent += advance;
+                        hits += batch_hits;
+                        self.total_probes_sent += advance;
+                        self.total_probes_hits += batch_hits;
+                        return SstStepOutcome::Cancelled {
+                            probes_sent: sent,
+                            probes_hits: hits,
+                        };
+                    } else if attempted == 0 {
+                        // Speculative pool deferred while busy with foreground work.
+                        return SstStepOutcome::Deferred {
+                            probes_sent: sent,
+                            probes_hits: hits,
+                        };
+                    } else {
+                        // Incomplete batch without cancellation: debit attempted probes against
+                        // the slot op budget, apply per-batch retry cap so one poison SST cannot
+                        // stall warmup indefinitely, and back off SST probing independently of
+                        // flat-state refill.
+                        let attempted_clamped = attempted.min(batch_len);
+                        sent += attempted_clamped;
+                        hits += batch_hits;
+                        self.total_probes_sent += attempted_clamped;
+                        self.total_probes_hits += batch_hits;
+                        self.errors += 1;
+                        self.consecutive_errors += 1;
+                        self.current_batch_retries = self.current_batch_retries.saturating_add(1);
+                        if self.current_batch_retries > MAX_RETRIES_PER_KEY {
+                            self.cursor = end;
+                            self.current_batch_retries = 0;
+                        }
+                        if self.errors >= MAX_TOTAL_SESSION_ERRORS {
+                            self.done = true;
+                            self.probes.clear();
+                            self.probes.shrink_to_fit();
+                            return SstStepOutcome::Done {
+                                probes_sent: sent,
+                                probes_hits: hits,
+                            };
+                        }
+                        if self.consecutive_errors >= CONSECUTIVE_ERRORS_BACKOFF {
+                            let delay = ERROR_BACKOFF_BASE
+                                .saturating_mul(1u32 << self.backoff_shift.min(4))
+                                .min(ERROR_BACKOFF_MAX);
+                            self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
+                            self.backoff_until = Some(Instant::now() + delay);
+                            return SstStepOutcome::Backoff {
+                                probes_sent: sent,
+                                probes_hits: hits,
+                                delay,
+                            };
+                        }
+                        break;
+                    }
+                }
+                Err(err) => {
+                    debug!("SST filter probe batch({table}) failed: {err}");
+                    self.errors += 1;
+                    self.consecutive_errors += 1;
+                    self.current_batch_retries = self.current_batch_retries.saturating_add(1);
+                    if self.current_batch_retries > MAX_RETRIES_PER_KEY {
+                        self.cursor = end;
+                        self.current_batch_retries = 0;
+                    }
+                    if self.errors >= MAX_TOTAL_SESSION_ERRORS {
+                        self.done = true;
+                        self.probes.clear();
+                        self.probes.shrink_to_fit();
+                        return SstStepOutcome::Done {
+                            probes_sent: sent,
+                            probes_hits: hits,
+                        };
+                    }
+                    if self.consecutive_errors >= CONSECUTIVE_ERRORS_BACKOFF {
+                        let delay = ERROR_BACKOFF_BASE
+                            .saturating_mul(1u32 << self.backoff_shift.min(4))
+                            .min(ERROR_BACKOFF_MAX);
+                        self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
+                        self.backoff_until = Some(Instant::now() + delay);
+                        return SstStepOutcome::Backoff {
+                            probes_sent: sent,
+                            probes_hits: hits,
+                            delay,
+                        };
+                    }
+                }
+            }
+        }
+
+        if self.cursor >= self.probes.len() {
+            self.done = true;
+            self.probes.clear();
+            self.probes.shrink_to_fit();
+            SstStepOutcome::Done {
+                probes_sent: sent,
+                probes_hits: hits,
+            }
+        } else {
+            SstStepOutcome::Progressed {
+                probes_sent: sent,
+                probes_hits: hits,
+            }
+        }
     }
 }
 
@@ -1281,15 +1761,13 @@ impl SlotCsr {
     }
 }
 
-/// Result of processing one bounded turn of slots for an owner.
-enum OwnerSlotsStep {
-    /// Owner has no remaining slots in the current phase.
-    Done,
-    /// Processed `MAX_SLOTS_PER_OWNER_TURN` slots; owner has more slots remaining.
-    Yielded,
-    /// Stopped early due to op/time budget, cancel, or shard contention.
+/// Result of processing one bounded batch of accounts or storage slots.
+enum BatchStepOutcome {
+    /// Batch processed cleanly (more work may remain).
+    Continue,
+    /// Stopped early due to op/time budget, pool deferral, or shard contention.
     Stopped { contended: bool },
-    /// Terminal or backoff window outcome.
+    /// Terminal, cancelled, unavailable, or backoff window outcome.
     Early(WarmWindowOutcome),
 }
 
@@ -1297,8 +1775,10 @@ enum OwnerSlotsStep {
 ///
 /// Selects a unified bounded working set `(accounts, slots)` at creation so slot owners can
 /// never exceed `limits.max_accounts`, interleaves hot-slot owners with standalone hot accounts
-/// and caps per-owner slot turns round-robin, tracks both full `FlatStateCache::generation()`
-/// and slot-only `slot_generation()` resets, and isolates per-key/per-phase retries.
+/// and caps per-owner slot turns round-robin, verifies accounts and storage slots in level-by-level
+/// cryptographic batches with bounded interior-node memoization and headroom-gated `fill_cache`,
+/// tracks both full `FlatStateCache::generation()` and slot-only `slot_generation()` resets, and
+/// isolates per-key/per-phase retries.
 pub struct WarmStartSession {
     limits: WarmStartLimits,
     expires_at: Instant,
@@ -1308,41 +1788,32 @@ pub struct WarmStartSession {
     warm_slots: SlotCsr,
     phase: RefillPhase,
     acct_cursor: usize,
-    slot_sub_cursor: usize,
-    /// Owners with remaining slots beyond `MAX_SLOTS_PER_OWNER_TURN`, drained round-robin
-    /// at the end of the current phase before transitioning.
-    overflow_slot_owners: VecDeque<(usize, usize)>,
+    /// Standalone hot accounts processed since the last overflow hot-slot interleave turn.
+    accounts_in_microbatch: usize,
+    /// Owners queued for round-robin batched slot warming in the current phase: `(owner_idx, sub_cursor)`.
+    pending_slot_owners: VecDeque<(usize, usize)>,
     last_flat_generation: Option<u64>,
     last_slot_generation: Option<u64>,
     owner_cache_root: Option<H256>,
-    /// Cached `(hashed_address, storage_root)` for accounts already resolved at `owner_cache_root`.
-    /// `None` entry means the account is absent at this root.
-    owner_roots: HashMap<u32, Option<(H256, H256)>>,
+    /// Cryptographically authenticated [`VerifiedStorageOwner`] tokens resolved at
+    /// `owner_cache_root`. `None` entry means the account is absent at this root.
+    owner_roots: HashMap<u32, Option<VerifiedStorageOwner>>,
+    /// Byte- and entry-bounded memoization cache of verified interior MPT nodes.
+    verified_nodes: VerifiedNodeCache,
+    /// Approximate HyperClockCache bytes added by headroom-gated trie fills during this session.
+    trie_cache_bytes_added: u64,
     pending_codes: VecDeque<(H256, u8)>,
     seen_codes: HashSet<H256>,
     code_bytes_admitted: u64,
     code_disk_attempts: usize,
-    /// Deduplicated shallow trie prefixes across the session, reset on disk root change.
-    last_disk_trie_root: Option<H256>,
-    seen_trie_acct: HashSet<Vec<u8>>,
-    seen_trie_slot: HashSet<Vec<u8>>,
-    pending_trie_acct: VecDeque<(Vec<u8>, u8)>,
-    pending_trie_slot: VecDeque<(Vec<u8>, u8)>,
-    trie_probes_sent: usize,
-    /// Error accounting & per-key retry isolation (keyed per account or per `(acct, tier, slot)`
-    /// so interleaving owners or stages never clobbers another key's retry count).
+    /// Error accounting & per-key retry isolation.
     total_errors: usize,
     leaf_consecutive_errors: usize,
     code_consecutive_errors: usize,
-    trie_consecutive_errors: usize,
     acct_retries: HashMap<u32, u8>,
     slot_retries: HashMap<(u32, bool, usize), u8>,
-    /// Interleaving counters persisted across short slices so repeated short windows cannot
-    /// starve hot-slot overflow turns or code/trie drains.
-    accounts_in_microbatch: usize,
-    overflow_turns_in_microbatch: usize,
     backoff_shift: u32,
-    /// Cumulative ops across the entire session (bounds re-runs after generation resets).
+    /// Cumulative logical ops across the entire session (bounds re-runs after generation resets).
     total_ops_executed: usize,
     max_session_ops: usize,
 }
@@ -1564,7 +2035,7 @@ impl WarmStartSession {
             .saturating_add(total_slots)
             .saturating_mul(2)
             .saturating_add(limits.max_code_disk_attempts)
-            .saturating_add(limits.max_trie_probes)
+            .saturating_add(limits.max_sst_probes)
             .max(1);
 
         Some(Self {
@@ -1576,30 +2047,26 @@ impl WarmStartSession {
             warm_slots,
             phase,
             acct_cursor: 0,
-            slot_sub_cursor: 0,
-            overflow_slot_owners: VecDeque::new(),
+            accounts_in_microbatch: 0,
+            pending_slot_owners: VecDeque::new(),
             last_flat_generation: None,
             last_slot_generation: None,
             owner_cache_root: None,
             owner_roots: HashMap::new(),
+            verified_nodes: VerifiedNodeCache::new(
+                limits.verified_node_cache_entries,
+                limits.verified_node_cache_bytes,
+            ),
+            trie_cache_bytes_added: 0,
             pending_codes: VecDeque::new(),
             seen_codes: HashSet::new(),
             code_bytes_admitted: 0,
             code_disk_attempts: 0,
-            last_disk_trie_root: None,
-            seen_trie_acct: HashSet::new(),
-            seen_trie_slot: HashSet::new(),
-            pending_trie_acct: VecDeque::new(),
-            pending_trie_slot: VecDeque::new(),
-            trie_probes_sent: 0,
             total_errors: 0,
             leaf_consecutive_errors: 0,
             code_consecutive_errors: 0,
-            trie_consecutive_errors: 0,
             acct_retries: HashMap::new(),
             slot_retries: HashMap::new(),
-            accounts_in_microbatch: 0,
-            overflow_turns_in_microbatch: 0,
             backoff_shift: 0,
             total_ops_executed: 0,
             max_session_ops,
@@ -1633,6 +2100,56 @@ impl WarmStartSession {
         self.total_ops_executed = self.total_ops_executed.saturating_add(n);
     }
 
+    /// Returns `Some(current_usage)` iff `HyperClockCache` has headroom below the trie-fill
+    /// ceiling AND this session's incremental trie-fill byte budget has not been reached.
+    /// Fails closed (`None` -> `fill_cache = false`) when capacity is unknown or zero.
+    fn has_trie_fill_headroom(
+        store: &Store,
+        bytes_added: u64,
+        max_growth_bytes: u64,
+        ceiling_pct: u64,
+    ) -> Option<u64> {
+        if bytes_added >= max_growth_bytes {
+            return None;
+        }
+        let (usage, capacity) = store.block_cache_usage_and_capacity()?;
+        if capacity == 0 {
+            return None;
+        }
+        let ceiling = capacity.saturating_mul(ceiling_pct) / 100;
+        (usage < ceiling).then_some(usage)
+    }
+
+    fn trie_cache_fill_headroom(&self, store: &Store) -> Option<u64> {
+        Self::has_trie_fill_headroom(
+            store,
+            self.trie_cache_bytes_added,
+            self.limits.max_trie_fill_growth_bytes,
+            self.limits.trie_fill_ceiling_pct,
+        )
+    }
+
+    fn charge_trie_fill_bytes(
+        &mut self,
+        store: &Store,
+        usage_before: Option<u64>,
+        filled_disk_nodes: usize,
+    ) {
+        if filled_disk_nodes == 0 {
+            return;
+        }
+        let net_delta = match (usage_before, store.block_cache_usage_and_capacity()) {
+            (Some(ub), Some((ua, _))) => ua.saturating_sub(ub),
+            _ => 0,
+        };
+        // Conservative lower-bound charge per filled disk node so replacement-neutral fills
+        // still consume the incremental growth budget and cannot churn the block cache.
+        let floor_bytes = (filled_disk_nodes as u64).saturating_mul(4096);
+        self.trie_cache_bytes_added = self
+            .trie_cache_bytes_added
+            .saturating_add(net_delta.max(floor_bytes));
+    }
+
     /// Runs a single bounded, immediately cancellable refill window against `head_header`.
     #[allow(clippy::too_many_arguments)]
     pub fn run_window(
@@ -1641,9 +2158,35 @@ impl WarmStartSession {
         flat_state: &Arc<FlatStateCache>,
         head_header: &BlockHeader,
         cancel: &Arc<AtomicBool>,
-        is_foreground_busy: &dyn Fn() -> bool,
+        is_foreground_busy: &(dyn Fn() -> bool + Sync),
         deadline: Instant,
         max_window_ops: usize,
+    ) -> WarmWindowOutcome {
+        self.run_window_with_sst(
+            store,
+            flat_state,
+            head_header,
+            cancel,
+            is_foreground_busy,
+            deadline,
+            max_window_ops,
+            None,
+        )
+    }
+
+    /// Like [`Self::run_window`], additionally interleaving small bounded L1..L6 SST filter/index
+    /// probe batches from `sst_warm` alongside hot account, slot, and code refill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_window_with_sst(
+        &mut self,
+        store: &Store,
+        flat_state: &Arc<FlatStateCache>,
+        head_header: &BlockHeader,
+        cancel: &Arc<AtomicBool>,
+        is_foreground_busy: &(dyn Fn() -> bool + Sync),
+        deadline: Instant,
+        max_window_ops: usize,
+        mut sst_warm: Option<&mut SstWarmState>,
     ) -> WarmWindowOutcome {
         let now = Instant::now();
         if self.phase == RefillPhase::Done {
@@ -1679,7 +2222,7 @@ impl WarmStartSession {
         // If `FlatStateCache` was fully cleared by a reorg/fork change OR had its slots
         // reset (`reset_slots_locked`) since our last window, restart eligible flat-key cursors
         // from the hot prefix within our original session ops/time budget while preserving
-        // content-addressed code deduplication.
+        // content-addressed code deduplication and verified interior-node memoization.
         if self.last_flat_generation != Some(flat_gen) {
             if self.last_flat_generation.is_some() {
                 self.reset_flat_cursors_for_new_generation();
@@ -1715,7 +2258,7 @@ impl WarmStartSession {
         let state_root = head_header.state_root;
         // Charge setup snapshot binding against window/session budgets before issuing backend I/O.
         self.charge_ops(&mut stats, &mut window_ops, 1);
-        let state_view = match store.try_state_view_no_cache(state_root, &should_stop_io) {
+        let state_view = match store.try_state_view_speculative(state_root, &should_stop_io) {
             Ok(TryStateViewOutcome::Ready(view)) => view,
             Ok(TryStateViewOutcome::Pending | TryStateViewOutcome::Contended) => {
                 return WarmWindowOutcome::Contended(stats);
@@ -1727,7 +2270,7 @@ impl WarmStartSession {
                 return WarmWindowOutcome::Unavailable(stats);
             }
             Err(err) => {
-                debug!("Warm-start try_state_view_no_cache({state_root:#x}) failed: {err}");
+                debug!("Warm-start try_state_view_speculative({state_root:#x}) failed: {err}");
                 return self.record_window_error(stats);
             }
         };
@@ -1737,36 +2280,9 @@ impl WarmStartSession {
             self.owner_roots.clear();
         }
 
-        // Check exact disk compatibility for large-host raw trie warming once per window, only
-        // when remaining `op_budget` allows the probe without overrunning `op_budget`.
-        let disk_trie_compatible = if window_ops < op_budget
-            && self.limits.max_trie_probes > 0
-            && store.has_read_cache()
-            && !should_stop_io()
-        {
-            self.charge_ops(&mut stats, &mut window_ops, 1);
-            match state_view.disk_trie_root_if_compatible() {
-                Ok(Some(disk_root)) => {
-                    if self.last_disk_trie_root != Some(disk_root) {
-                        self.last_disk_trie_root = Some(disk_root);
-                        self.seen_trie_acct.clear();
-                        self.seen_trie_slot.clear();
-                        self.pending_trie_acct.clear();
-                        self.pending_trie_slot.clear();
-                    }
-                    true
-                }
-                Ok(None) | Err(_) => false,
-            }
-        } else {
-            false
-        };
-
-        // Reset setup-only op count for small caller windows only if the caller explicitly asked
-        // for a tiny window budget in unit tests? No: keep setup charged in `stats.ops_charged`
-        // while allowing `window_ops` to execute up to `op_budget` leaf ops cleanly.
         let mut progress_made = false;
         let mut saw_contention = false;
+        let mut sst_deferred_this_window = false;
 
         let should_stop = |ops: usize| -> bool {
             ops >= op_budget || should_stop_io() || !flat_state.is_current(&flat_view)
@@ -1776,72 +2292,128 @@ impl WarmStartSession {
             if should_stop(window_ops) {
                 break;
             }
+
             match self.phase {
                 RefillPhase::Hot => {
-                    if self.acct_cursor >= self.hot_accounts_len {
-                        if let Some((owner_idx, mut sub_cursor)) =
-                            self.overflow_slot_owners.pop_front()
-                        {
-                            match self.step_slots_for_owner(
-                                owner_idx,
-                                &mut sub_cursor,
-                                &state_view,
-                                &flat_view,
-                                true,
-                                disk_trie_compatible,
-                                &mut stats,
-                                &mut window_ops,
-                                &mut progress_made,
-                                &should_stop_io,
-                                &should_stop,
-                            ) {
-                                OwnerSlotsStep::Done => {}
-                                OwnerSlotsStep::Yielded => {
-                                    self.overflow_slot_owners.push_back((owner_idx, sub_cursor));
-                                }
-                                OwnerSlotsStep::Stopped { contended } => {
-                                    self.overflow_slot_owners
-                                        .push_front((owner_idx, sub_cursor));
-                                    if contended {
-                                        saw_contention = true;
-                                        break;
-                                    }
-                                }
-                                OwnerSlotsStep::Early(early) => {
-                                    self.overflow_slot_owners
-                                        .push_front((owner_idx, sub_cursor));
-                                    return early;
+                    // Drain newly-discovered (`cur == 0`), mid-turn (`cur % turn != 0`), or
+                    // overdue overflow (`accounts_in_microbatch >= 16`) hot-slot owners BEFORE
+                    // scanning more standalone hot accounts so hot slots are never starved.
+                    let run_slots_first = !self.pending_slot_owners.is_empty()
+                        && (self.acct_cursor >= self.hot_accounts_len
+                            || self.accounts_in_microbatch >= MICROBATCH_ACCOUNTS_BEFORE_OVERFLOW
+                            || self.pending_slot_owners.front().is_some_and(|&(_, cur)| {
+                                cur == 0 || !cur.is_multiple_of(MAX_SLOTS_PER_OWNER_TURN)
+                            }));
+                    if run_slots_first {
+                        let is_overflow_turn =
+                            self.accounts_in_microbatch >= MICROBATCH_ACCOUNTS_BEFORE_OVERFLOW;
+                        match self.step_slots_batch(
+                            store,
+                            &state_view,
+                            &flat_view,
+                            true,
+                            op_budget,
+                            &mut stats,
+                            &mut window_ops,
+                            &mut progress_made,
+                            &should_stop_io,
+                        ) {
+                            BatchStepOutcome::Continue => {
+                                if is_overflow_turn {
+                                    self.accounts_in_microbatch = 0;
                                 }
                             }
-                            self.overflow_turns_in_microbatch += 1;
-                            if self.overflow_turns_in_microbatch >= 2 && !should_stop(window_ops) {
-                                self.overflow_turns_in_microbatch = 0;
-                                if let Some(early) = self.drain_codes_and_trie(
-                                    store,
-                                    &state_view,
-                                    cancel,
-                                    &should_stop_io,
-                                    effective_deadline,
-                                    op_budget,
-                                    disk_trie_compatible,
-                                    CODES_PER_MICROBATCH,
-                                    TRIE_KEYS_PER_BATCH,
-                                    &mut stats,
-                                    &mut window_ops,
-                                    &mut progress_made,
-                                    &mut saw_contention,
-                                    &should_stop,
-                                ) {
-                                    return early;
+                            BatchStepOutcome::Stopped { contended } => {
+                                if contended {
+                                    saw_contention = true;
                                 }
-                                if saw_contention {
-                                    break;
-                                }
+                                break;
                             }
-                            continue;
+                            BatchStepOutcome::Early(early) => return early,
                         }
-                        self.overflow_slot_owners.clear();
-                        self.slot_sub_cursor = 0;
+                    }
+
+                    if self.acct_cursor < self.hot_accounts_len && !should_stop(window_ops) {
+                        match self.step_accounts_batch(
+                            store,
+                            &state_view,
+                            &flat_view,
+                            true,
+                            self.hot_accounts_len,
+                            op_budget,
+                            &mut stats,
+                            &mut window_ops,
+                            &mut progress_made,
+                            &should_stop_io,
+                        ) {
+                            BatchStepOutcome::Continue => {}
+                            BatchStepOutcome::Stopped { contended } => {
+                                if contended {
+                                    saw_contention = true;
+                                }
+                                break;
+                            }
+                            BatchStepOutcome::Early(early) => return early,
+                        }
+                    }
+
+                    let run_slots_after = !self.pending_slot_owners.is_empty()
+                        && (self.acct_cursor >= self.hot_accounts_len
+                            || self.accounts_in_microbatch >= MICROBATCH_ACCOUNTS_BEFORE_OVERFLOW
+                            || self.pending_slot_owners.iter().any(|&(_, cur)| {
+                                cur == 0 || !cur.is_multiple_of(MAX_SLOTS_PER_OWNER_TURN)
+                            }));
+                    if run_slots_after && !should_stop(window_ops) {
+                        let is_overflow_turn =
+                            self.accounts_in_microbatch >= MICROBATCH_ACCOUNTS_BEFORE_OVERFLOW;
+                        match self.step_slots_batch(
+                            store,
+                            &state_view,
+                            &flat_view,
+                            true,
+                            op_budget,
+                            &mut stats,
+                            &mut window_ops,
+                            &mut progress_made,
+                            &should_stop_io,
+                        ) {
+                            BatchStepOutcome::Continue => {
+                                if is_overflow_turn {
+                                    self.accounts_in_microbatch = 0;
+                                }
+                            }
+                            BatchStepOutcome::Stopped { contended } => {
+                                if contended {
+                                    saw_contention = true;
+                                }
+                                break;
+                            }
+                            BatchStepOutcome::Early(early) => return early,
+                        }
+                    }
+
+                    if !self.pending_codes.is_empty() && !should_stop(window_ops) {
+                        if let Some(early) = self.drain_codes(
+                            store,
+                            &should_stop_io,
+                            CODES_PER_MICROBATCH,
+                            &mut stats,
+                            &mut window_ops,
+                            &mut progress_made,
+                            &mut saw_contention,
+                            &should_stop,
+                        ) {
+                            return early;
+                        }
+                        if saw_contention {
+                            break;
+                        }
+                    }
+
+                    if self.acct_cursor >= self.hot_accounts_len
+                        && self.pending_slot_owners.is_empty()
+                    {
+                        self.accounts_in_microbatch = 0;
                         if self.hot_accounts_len < self.accounts.len() {
                             self.acct_cursor = self.hot_accounts_len;
                             self.phase = RefillPhase::WarmAccounts;
@@ -1849,180 +2421,61 @@ impl WarmStartSession {
                             self.acct_cursor = 0;
                             self.phase = RefillPhase::WarmSlotsOfHotAccounts;
                         }
-                        continue;
-                    }
-                    // If a previous short slice reached the micro-batch threshold right as its
-                    // budget ran out, execute the deferred overflow/code/trie drain FIRST so
-                    // scheduled interleaving is never dropped across slice boundaries.
-                    if self.accounts_in_microbatch < INTERLEAVE_ACCOUNT_BATCH {
-                        let (early, contended) = self.step_account_and_slots(
-                            &state_view,
-                            &flat_view,
-                            true,
-                            disk_trie_compatible,
-                            &mut stats,
-                            &mut window_ops,
-                            &mut progress_made,
-                            &should_stop_io,
-                            &should_stop,
-                        );
-                        if let Some(early) = early {
-                            return early;
-                        }
-                        if contended {
-                            saw_contention = true;
-                            break;
-                        }
-                        self.accounts_in_microbatch += 1;
-                    }
-                    if self.accounts_in_microbatch >= INTERLEAVE_ACCOUNT_BATCH
-                        && !should_stop(window_ops)
-                    {
-                        self.accounts_in_microbatch = 0;
-                        // Interleave up to 2 round-robin overflow hot-slot turns every micro-batch
-                        // (persisted across slices!) so hot contracts with >8 slots never starve.
-                        for _ in 0..2 {
-                            if should_stop(window_ops) {
-                                break;
-                            }
-                            let Some((owner_idx, mut sub_cursor)) =
-                                self.overflow_slot_owners.pop_front()
-                            else {
-                                break;
-                            };
-                            match self.step_slots_for_owner(
-                                owner_idx,
-                                &mut sub_cursor,
-                                &state_view,
-                                &flat_view,
-                                true,
-                                disk_trie_compatible,
-                                &mut stats,
-                                &mut window_ops,
-                                &mut progress_made,
-                                &should_stop_io,
-                                &should_stop,
-                            ) {
-                                OwnerSlotsStep::Done => {}
-                                OwnerSlotsStep::Yielded => {
-                                    self.overflow_slot_owners.push_back((owner_idx, sub_cursor));
-                                }
-                                OwnerSlotsStep::Stopped { contended } => {
-                                    self.overflow_slot_owners
-                                        .push_front((owner_idx, sub_cursor));
-                                    if contended {
-                                        saw_contention = true;
-                                    }
-                                    break;
-                                }
-                                OwnerSlotsStep::Early(early) => {
-                                    self.overflow_slot_owners
-                                        .push_front((owner_idx, sub_cursor));
-                                    return early;
-                                }
-                            }
-                        }
-                        if saw_contention {
-                            break;
-                        }
-                        if let Some(early) = self.drain_codes_and_trie(
-                            store,
-                            &state_view,
-                            cancel,
-                            &should_stop_io,
-                            effective_deadline,
-                            op_budget,
-                            disk_trie_compatible,
-                            CODES_PER_MICROBATCH,
-                            TRIE_KEYS_PER_BATCH,
-                            &mut stats,
-                            &mut window_ops,
-                            &mut progress_made,
-                            &mut saw_contention,
-                            &should_stop,
-                        ) {
-                            return early;
-                        }
-                        if saw_contention {
-                            break;
-                        }
                     }
                 }
                 RefillPhase::WarmAccounts => {
-                    if self.acct_cursor >= self.accounts.len() {
-                        if let Some((owner_idx, mut sub_cursor)) =
-                            self.overflow_slot_owners.pop_front()
-                        {
-                            match self.step_slots_for_owner(
-                                owner_idx,
-                                &mut sub_cursor,
-                                &state_view,
-                                &flat_view,
-                                false,
-                                disk_trie_compatible,
-                                &mut stats,
-                                &mut window_ops,
-                                &mut progress_made,
-                                &should_stop_io,
-                                &should_stop,
-                            ) {
-                                OwnerSlotsStep::Done => {}
-                                OwnerSlotsStep::Yielded => {
-                                    self.overflow_slot_owners.push_back((owner_idx, sub_cursor));
-                                }
-                                OwnerSlotsStep::Stopped { contended } => {
-                                    self.overflow_slot_owners
-                                        .push_front((owner_idx, sub_cursor));
-                                    if contended {
-                                        saw_contention = true;
-                                        break;
-                                    }
-                                }
-                                OwnerSlotsStep::Early(early) => {
-                                    self.overflow_slot_owners
-                                        .push_front((owner_idx, sub_cursor));
-                                    return early;
-                                }
-                            }
-                            continue;
-                        }
-                        self.overflow_slot_owners.clear();
-                        self.acct_cursor = 0;
-                        self.slot_sub_cursor = 0;
-                        self.phase = RefillPhase::WarmSlotsOfHotAccounts;
-                        continue;
-                    }
-                    let (early, contended) = self.step_account_and_slots(
-                        &state_view,
-                        &flat_view,
-                        false,
-                        disk_trie_compatible,
-                        &mut stats,
-                        &mut window_ops,
-                        &mut progress_made,
-                        &should_stop_io,
-                        &should_stop,
-                    );
-                    if let Some(early) = early {
-                        return early;
-                    }
-                    if contended {
-                        saw_contention = true;
-                        break;
-                    }
-                    self.accounts_in_microbatch += 1;
-                    if self.accounts_in_microbatch >= INTERLEAVE_ACCOUNT_BATCH {
-                        self.accounts_in_microbatch = 0;
-                        if let Some(early) = self.drain_codes_and_trie(
+                    if self.acct_cursor < self.accounts.len() {
+                        match self.step_accounts_batch(
                             store,
                             &state_view,
-                            cancel,
-                            &should_stop_io,
-                            effective_deadline,
+                            &flat_view,
+                            false,
+                            self.accounts.len(),
                             op_budget,
-                            disk_trie_compatible,
+                            &mut stats,
+                            &mut window_ops,
+                            &mut progress_made,
+                            &should_stop_io,
+                        ) {
+                            BatchStepOutcome::Continue => {}
+                            BatchStepOutcome::Stopped { contended } => {
+                                if contended {
+                                    saw_contention = true;
+                                }
+                                break;
+                            }
+                            BatchStepOutcome::Early(early) => return early,
+                        }
+                    }
+
+                    if !self.pending_slot_owners.is_empty() && !should_stop(window_ops) {
+                        match self.step_slots_batch(
+                            store,
+                            &state_view,
+                            &flat_view,
+                            false,
+                            op_budget,
+                            &mut stats,
+                            &mut window_ops,
+                            &mut progress_made,
+                            &should_stop_io,
+                        ) {
+                            BatchStepOutcome::Continue => {}
+                            BatchStepOutcome::Stopped { contended } => {
+                                if contended {
+                                    saw_contention = true;
+                                }
+                                break;
+                            }
+                            BatchStepOutcome::Early(early) => return early,
+                        }
+                    }
+
+                    if !self.pending_codes.is_empty() && !should_stop(window_ops) {
+                        if let Some(early) = self.drain_codes(
+                            store,
+                            &should_stop_io,
                             CODES_PER_MICROBATCH,
-                            TRIE_KEYS_PER_BATCH,
                             &mut stats,
                             &mut window_ops,
                             &mut progress_made,
@@ -2035,117 +2488,66 @@ impl WarmStartSession {
                             break;
                         }
                     }
+
+                    if self.acct_cursor >= self.accounts.len()
+                        && self.pending_slot_owners.is_empty()
+                    {
+                        self.acct_cursor = 0;
+                        self.phase = RefillPhase::WarmSlotsOfHotAccounts;
+                    }
                 }
                 RefillPhase::WarmSlotsOfHotAccounts => {
-                    if self.acct_cursor >= self.hot_accounts_len {
-                        if let Some((owner_idx, mut sub_cursor)) =
-                            self.overflow_slot_owners.pop_front()
-                        {
-                            match self.step_slots_for_owner(
-                                owner_idx,
-                                &mut sub_cursor,
-                                &state_view,
-                                &flat_view,
-                                false,
-                                disk_trie_compatible,
-                                &mut stats,
-                                &mut window_ops,
-                                &mut progress_made,
-                                &should_stop_io,
-                                &should_stop,
-                            ) {
-                                OwnerSlotsStep::Done => {}
-                                OwnerSlotsStep::Yielded => {
-                                    self.overflow_slot_owners.push_back((owner_idx, sub_cursor));
-                                }
-                                OwnerSlotsStep::Stopped { contended } => {
-                                    self.overflow_slot_owners
-                                        .push_front((owner_idx, sub_cursor));
-                                    if contended {
-                                        saw_contention = true;
-                                        break;
-                                    }
-                                }
-                                OwnerSlotsStep::Early(early) => {
-                                    self.overflow_slot_owners
-                                        .push_front((owner_idx, sub_cursor));
-                                    return early;
-                                }
-                            }
-                            continue;
-                        }
-                        self.acct_cursor = 0;
-                        self.slot_sub_cursor = 0;
-                        self.phase = RefillPhase::DrainTail;
-                        continue;
-                    }
-                    let owner_idx = self.acct_cursor;
-                    let slots_len = self.warm_slots.slots_for(owner_idx).len();
-                    if self.slot_sub_cursor >= slots_len {
+                    while self.acct_cursor < self.hot_accounts_len
+                        && self.pending_slot_owners.len() < MAX_OWNERS_PER_SLOT_BATCH * 2
+                    {
+                        let owner_idx = self.acct_cursor;
                         self.acct_cursor += 1;
-                        self.slot_sub_cursor = 0;
-                        continue;
+                        if !self.warm_slots.slots_for(owner_idx).is_empty() {
+                            self.pending_slot_owners.push_back((owner_idx, 0));
+                        }
                     }
-                    let mut sub_cursor = self.slot_sub_cursor;
-                    match self.step_slots_for_owner(
-                        owner_idx,
-                        &mut sub_cursor,
-                        &state_view,
-                        &flat_view,
-                        false,
-                        disk_trie_compatible,
-                        &mut stats,
-                        &mut window_ops,
-                        &mut progress_made,
-                        &should_stop_io,
-                        &should_stop,
-                    ) {
-                        OwnerSlotsStep::Done => {
-                            self.acct_cursor += 1;
-                            self.slot_sub_cursor = 0;
-                        }
-                        OwnerSlotsStep::Yielded => {
-                            self.overflow_slot_owners.push_back((owner_idx, sub_cursor));
-                            self.acct_cursor += 1;
-                            self.slot_sub_cursor = 0;
-                        }
-                        OwnerSlotsStep::Stopped { contended } => {
-                            self.slot_sub_cursor = sub_cursor;
-                            if contended {
-                                saw_contention = true;
+                    if !self.pending_slot_owners.is_empty() {
+                        match self.step_slots_batch(
+                            store,
+                            &state_view,
+                            &flat_view,
+                            false,
+                            op_budget,
+                            &mut stats,
+                            &mut window_ops,
+                            &mut progress_made,
+                            &should_stop_io,
+                        ) {
+                            BatchStepOutcome::Continue => {}
+                            BatchStepOutcome::Stopped { contended } => {
+                                if contended {
+                                    saw_contention = true;
+                                }
                                 break;
                             }
+                            BatchStepOutcome::Early(early) => return early,
                         }
-                        OwnerSlotsStep::Early(early) => {
-                            self.slot_sub_cursor = sub_cursor;
-                            return early;
-                        }
+                    }
+                    if self.acct_cursor >= self.hot_accounts_len
+                        && self.pending_slot_owners.is_empty()
+                    {
+                        self.acct_cursor = 0;
+                        self.phase = RefillPhase::DrainTail;
                     }
                 }
                 RefillPhase::DrainTail => {
                     let has_codes = !self.pending_codes.is_empty()
                         && self.code_bytes_admitted < self.limits.max_code_bytes
                         && self.code_disk_attempts < self.limits.max_code_disk_attempts;
-                    let has_trie = disk_trie_compatible
-                        && self.trie_probes_sent < self.limits.max_trie_probes
-                        && (!self.pending_trie_acct.is_empty()
-                            || !self.pending_trie_slot.is_empty());
-                    if !has_codes && !has_trie {
+                    if !has_codes {
                         self.phase = RefillPhase::Done;
                         break;
                     }
                     let codes_before = self.pending_codes.len();
-                    let trie_before = self.pending_trie_acct.len() + self.pending_trie_slot.len();
-                    if let Some(early) = self.drain_codes_and_trie(
+                    if let Some(early) = self.drain_codes(
                         store,
-                        &state_view,
-                        cancel,
                         &should_stop_io,
-                        effective_deadline,
-                        op_budget,
-                        disk_trie_compatible,
                         CODES_PER_MICROBATCH * 4,
-                        TRIE_KEYS_PER_BATCH,
                         &mut stats,
                         &mut window_ops,
                         &mut progress_made,
@@ -2154,42 +2556,84 @@ impl WarmStartSession {
                     ) {
                         return early;
                     }
-                    if saw_contention
-                        || (self.pending_codes.len() == codes_before
-                            && self.pending_trie_acct.len() + self.pending_trie_slot.len()
-                                == trie_before)
-                    {
+                    if saw_contention || self.pending_codes.len() == codes_before {
                         saw_contention = true;
                         break;
                     }
                 }
                 RefillPhase::Done => break,
             }
-        }
 
-        // Flush any pending codes/trie from a partial micro-batch if budget remains and we did
-        // not exit due to contention.
-        if self.phase != RefillPhase::Done
-            && !saw_contention
-            && !should_stop(window_ops)
-            && let Some(early) = self.drain_codes_and_trie(
-                store,
-                &state_view,
-                cancel,
-                &should_stop_io,
-                effective_deadline,
-                op_budget,
-                disk_trie_compatible,
-                CODES_PER_MICROBATCH,
-                TRIE_KEYS_PER_BATCH,
-                &mut stats,
-                &mut window_ops,
-                &mut progress_made,
-                &mut saw_contention,
-                &should_stop,
-            )
-        {
-            return early;
+            // Interleave a small bounded L1..L6 SST filter probe step AFTER each flat-state
+            // micro-batch so short windows always prioritize hot accounts/slots first, and SST
+            // pool deferral pauses only SST probing for this window without halting in-memory or
+            // flat-state refill progress.
+            if !sst_deferred_this_window
+                && let Some(sst) = sst_warm.as_deref_mut()
+                && !sst.is_done()
+                && !should_stop(window_ops)
+            {
+                let rem_sst_probes = op_budget.saturating_sub(window_ops);
+                match sst.step_batches(
+                    store,
+                    &should_stop_io,
+                    SST_BATCHES_PER_INTERLEAVE,
+                    rem_sst_probes,
+                ) {
+                    SstStepOutcome::Progressed {
+                        probes_sent,
+                        probes_hits,
+                    }
+                    | SstStepOutcome::Done {
+                        probes_sent,
+                        probes_hits,
+                    } => {
+                        if probes_sent > 0 {
+                            stats.sst_probes_sent += probes_sent;
+                            stats.sst_probes_hits += probes_hits;
+                            self.charge_ops(&mut stats, &mut window_ops, probes_sent);
+                            progress_made = true;
+                        }
+                    }
+                    SstStepOutcome::Cancelled {
+                        probes_sent,
+                        probes_hits,
+                    } => {
+                        if probes_sent > 0 {
+                            stats.sst_probes_sent += probes_sent;
+                            stats.sst_probes_hits += probes_hits;
+                            self.charge_ops(&mut stats, &mut window_ops, probes_sent);
+                        }
+                        return WarmWindowOutcome::Cancelled(stats);
+                    }
+                    SstStepOutcome::Deferred {
+                        probes_sent,
+                        probes_hits,
+                    } => {
+                        if probes_sent > 0 {
+                            stats.sst_probes_sent += probes_sent;
+                            stats.sst_probes_hits += probes_hits;
+                            self.charge_ops(&mut stats, &mut window_ops, probes_sent);
+                            progress_made = true;
+                        }
+                        sst_deferred_this_window = true;
+                    }
+                    SstStepOutcome::Backoff {
+                        probes_sent,
+                        probes_hits,
+                        ..
+                    } => {
+                        // `SstWarmState` tracks its own `backoff_until` so SST errors pause only
+                        // SST probing and never stall healthy flat-state account/slot refill.
+                        if probes_sent > 0 {
+                            stats.sst_probes_sent += probes_sent;
+                            stats.sst_probes_hits += probes_hits;
+                            self.charge_ops(&mut stats, &mut window_ops, probes_sent);
+                            progress_made = true;
+                        }
+                    }
+                }
+            }
         }
 
         if self.phase == RefillPhase::Done {
@@ -2210,12 +2654,10 @@ impl WarmStartSession {
 
     fn reset_flat_cursors_for_new_generation(&mut self) {
         self.acct_cursor = 0;
-        self.slot_sub_cursor = 0;
-        self.overflow_slot_owners.clear();
+        self.accounts_in_microbatch = 0;
+        self.pending_slot_owners.clear();
         self.acct_retries.clear();
         self.slot_retries.clear();
-        self.accounts_in_microbatch = 0;
-        self.overflow_turns_in_microbatch = 0;
         self.owner_cache_root = None;
         self.owner_roots.clear();
         self.phase = if self.accounts.is_empty() {
@@ -2231,12 +2673,10 @@ impl WarmStartSession {
         // Accounts remain resident and fast-path via `try_peek_account`; restarting from the
         // hot prefix re-warms every discarded hot and warm slot while preserving `seen_codes`.
         self.acct_cursor = 0;
-        self.slot_sub_cursor = 0;
-        self.overflow_slot_owners.clear();
+        self.accounts_in_microbatch = 0;
+        self.pending_slot_owners.clear();
         self.acct_retries.clear();
         self.slot_retries.clear();
-        self.accounts_in_microbatch = 0;
-        self.overflow_turns_in_microbatch = 0;
         self.phase = if self.accounts.is_empty() {
             RefillPhase::Done
         } else if self.hot_accounts_len > 0 {
@@ -2278,73 +2718,242 @@ impl WarmStartSession {
         self.backoff_shift = 0;
     }
 
-    fn record_trie_success(&mut self) {
-        self.trie_consecutive_errors = 0;
-        self.backoff_shift = 0;
+    fn record_batch_backend_errors(
+        &mut self,
+        backend_errors: usize,
+        stats: &mut WarmWindowStats,
+    ) -> Option<WarmWindowOutcome> {
+        if backend_errors == 0 {
+            return None;
+        }
+        stats.errors = stats.errors.saturating_add(backend_errors);
+        self.total_errors = self.total_errors.saturating_add(backend_errors);
+        self.leaf_consecutive_errors = self.leaf_consecutive_errors.saturating_add(backend_errors);
+        if self.total_errors >= MAX_TOTAL_SESSION_ERRORS {
+            self.phase = RefillPhase::Done;
+            return Some(WarmWindowOutcome::Failed(*stats));
+        }
+        if self.leaf_consecutive_errors >= CONSECUTIVE_ERRORS_BACKOFF {
+            let delay = ERROR_BACKOFF_BASE
+                .saturating_mul(1u32 << self.backoff_shift.min(4))
+                .min(ERROR_BACKOFF_MAX);
+            self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
+            return Some(WarmWindowOutcome::Backoff {
+                stats: *stats,
+                delay,
+            });
+        }
+        None
     }
 
-    /// Processes the account at `self.acct_cursor` (when `slot_sub_cursor == 0`) and then one
-    /// bounded turn of its dependent slots (`hot_slots` when `is_hot`, `warm_slots` otherwise),
-    /// using strictly non-blocking peeks and non-evicting fills.
+    /// Processes a bounded micro-batch of accounts starting at `self.acct_cursor`, verifying
+    /// misses via [`StateView::verified_accounts_batch`] and committing results strictly in
+    /// order so partial cancellation/contention always preserves exact cursor progress.
     #[allow(clippy::too_many_arguments)]
-    fn step_account_and_slots(
+    fn step_accounts_batch(
         &mut self,
+        store: &Store,
         state_view: &StateView,
         flat_view: &FlatStateView,
         is_hot: bool,
-        disk_trie_compatible: bool,
+        end_cursor: usize,
+        op_budget: usize,
         stats: &mut WarmWindowStats,
         window_ops: &mut usize,
         progress_made: &mut bool,
-        should_stop_io: &dyn Fn() -> bool,
-        should_stop: &dyn Fn(usize) -> bool,
-    ) -> (Option<WarmWindowOutcome>, bool) {
-        let acct_idx = self.acct_cursor;
-        let Ok(acct_idx_u32) = u32::try_from(acct_idx) else {
-            self.phase = RefillPhase::Done;
-            return (None, false);
-        };
-        let addr = self.accounts[acct_idx];
-
-        // Step 1: Resolve and fill the account itself (only when starting this account).
-        if self.slot_sub_cursor == 0 && !self.owner_roots.contains_key(&acct_idx_u32) {
-            if should_stop(*window_ops) {
-                return (None, false);
+        should_stop_io: &(dyn Fn() -> bool + Sync),
+    ) -> BatchStepOutcome {
+        let rem_ops = op_budget.saturating_sub(*window_ops);
+        let batch_cap = if is_hot {
+            if !self.pending_slot_owners.is_empty() {
+                MICROBATCH_ACCOUNTS_BEFORE_OVERFLOW
+                    .saturating_sub(self.accounts_in_microbatch)
+                    .max(1)
+            } else {
+                MICROBATCH_ACCOUNTS_BEFORE_OVERFLOW
             }
+        } else {
+            ACCOUNT_BATCH_SIZE
+        };
+        let take = end_cursor
+            .saturating_sub(self.acct_cursor)
+            .min(batch_cap)
+            .min(rem_ops);
+        if take == 0 {
+            return BatchStepOutcome::Stopped { contended: false };
+        }
+
+        enum AcctCandidate {
+            AlreadyPresent {
+                acct_idx: usize,
+                acct_idx_u32: u32,
+                code_hash: H256,
+            },
+            NeedsVerify {
+                acct_idx: usize,
+                acct_idx_u32: u32,
+                addr: Address,
+                verify_pos: usize,
+            },
+        }
+
+        let mut candidates = Vec::with_capacity(take);
+        let mut verify_addrs = Vec::with_capacity(take);
+        let mut peek_contended = false;
+        let mut reserved_ops = 0usize;
+
+        for offset in 0..take {
+            if !candidates.is_empty() && reserved_ops >= rem_ops {
+                break;
+            }
+            if should_stop_io() {
+                return BatchStepOutcome::Early(WarmWindowOutcome::Cancelled(*stats));
+            }
+            let acct_idx = self.acct_cursor + offset;
+            let Ok(acct_idx_u32) = u32::try_from(acct_idx) else {
+                self.phase = RefillPhase::Done;
+                return BatchStepOutcome::Continue;
+            };
+            let addr = self.accounts[acct_idx];
+            let owner_slots = if is_hot {
+                self.hot_slots.slots_for(acct_idx).len()
+            } else {
+                self.warm_slots.slots_for(acct_idx).len()
+            };
             match flat_view.try_peek_account(addr) {
                 None => {
                     stats.accounts_contended += 1;
-                    return (None, true);
+                    peek_contended = true;
+                    break;
                 }
                 Some(Some(existing)) => {
+                    candidates.push(AcctCandidate::AlreadyPresent {
+                        acct_idx,
+                        acct_idx_u32,
+                        code_hash: existing.state.code_hash,
+                    });
+                    reserved_ops = reserved_ops
+                        .saturating_add(1)
+                        .saturating_add(owner_slots.min(MAX_SLOTS_PER_OWNER_TURN));
+                }
+                Some(None) => {
+                    let verify_pos = verify_addrs.len();
+                    verify_addrs.push(addr);
+                    candidates.push(AcctCandidate::NeedsVerify {
+                        acct_idx,
+                        acct_idx_u32,
+                        addr,
+                        verify_pos,
+                    });
+                    reserved_ops = reserved_ops
+                        .saturating_add(1)
+                        .saturating_add(owner_slots.min(MAX_SLOTS_PER_OWNER_TURN));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return BatchStepOutcome::Stopped {
+                contended: peek_contended,
+            };
+        }
+
+        let mut verified_items: Vec<VerifiedAccountBatchItem> = Vec::new();
+        let mut batch_backend_errors = 0usize;
+        if !verify_addrs.is_empty() {
+            let usage_before = self.trie_cache_fill_headroom(store);
+            let max_growth = self.limits.max_trie_fill_growth_bytes;
+            let ceiling_pct = self.limits.trie_fill_ceiling_pct;
+            let prior_added = self.trie_cache_bytes_added;
+            let allow_fill = |filled_so_far: usize| {
+                let est_added =
+                    prior_added.saturating_add((filled_so_far as u64).saturating_mul(4096));
+                Self::has_trie_fill_headroom(store, est_added, max_growth, ceiling_pct).is_some()
+            };
+            match state_view.verified_accounts_batch(
+                &verify_addrs,
+                &mut self.verified_nodes,
+                &allow_fill,
+                should_stop_io,
+            ) {
+                VerifiedBatchOutcome::Completed {
+                    items,
+                    disk_nodes_read,
+                    filled_disk_nodes,
+                    memo_hits,
+                    layer_hits,
+                    backend_errors,
+                } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    stats.accounts_read += verify_addrs.len();
+                    stats.verified_disk_nodes += disk_nodes_read;
+                    stats.verified_memo_hits += memo_hits;
+                    stats.verified_layer_hits += layer_hits;
+                    verified_items = items;
+                    batch_backend_errors = backend_errors;
+                }
+                VerifiedBatchOutcome::Cancelled { filled_disk_nodes } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    return BatchStepOutcome::Early(WarmWindowOutcome::Cancelled(*stats));
+                }
+                VerifiedBatchOutcome::Deferred { filled_disk_nodes } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    return BatchStepOutcome::Stopped { contended: true };
+                }
+            }
+        }
+
+        let mut stopped_on_error = false;
+        let mut new_slot_owners: Vec<usize> = Vec::new();
+        for cand in candidates {
+            if *window_ops >= op_budget {
+                break;
+            }
+            if should_stop_io() {
+                for owner_idx in new_slot_owners.into_iter().rev() {
+                    self.pending_slot_owners.push_front((owner_idx, 0));
+                }
+                return BatchStepOutcome::Early(WarmWindowOutcome::Cancelled(*stats));
+            }
+            match cand {
+                AcctCandidate::AlreadyPresent {
+                    acct_idx,
+                    acct_idx_u32,
+                    code_hash,
+                } => {
                     self.charge_ops(stats, window_ops, 1);
                     stats.accounts_already_present += 1;
                     *progress_made = true;
                     self.record_acct_success(acct_idx_u32);
-                    if existing.state.code_hash != *EMPTY_KECCAK_HASH
-                        && self.seen_codes.insert(existing.state.code_hash)
-                    {
-                        self.pending_codes.push_back((existing.state.code_hash, 0));
+                    if code_hash != *EMPTY_KECCAK_HASH && self.seen_codes.insert(code_hash) {
+                        self.pending_codes.push_back((code_hash, 0));
                     }
-                    // Do NOT trust an unverified cached `existing.state.storage_root` to authorize
-                    // slot admission: `step_slots_for_owner` resolves & caches the cryptographically
-                    // state-root-verified `storage_root` via `verified_account_state_no_cache`
-                    // whenever this account has pending slots.
+                    let has_slots = if is_hot {
+                        !self.hot_slots.slots_for(acct_idx).is_empty()
+                    } else {
+                        !self.warm_slots.slots_for(acct_idx).is_empty()
+                    };
+                    if has_slots {
+                        new_slot_owners.push(acct_idx);
+                    } else if is_hot {
+                        self.accounts_in_microbatch = self.accounts_in_microbatch.saturating_add(1);
+                    }
+                    self.acct_cursor = acct_idx + 1;
                 }
-                Some(None) => {
-                    stats.accounts_read += 1;
-                    self.charge_ops(stats, window_ops, 1);
-                    match state_view.verified_account_state_no_cache(addr, should_stop_io) {
-                        Ok(VerifiedAccountLookup::Cancelled) => {
-                            return (Some(WarmWindowOutcome::Cancelled(*stats)), false);
-                        }
-                        Ok(VerifiedAccountLookup::Present(state)) => {
-                            let code_hash = state.code_hash;
-                            let storage_root = state.storage_root;
-                            // Attempt cache admission BEFORE memoizing `owner_roots` so a
-                            // cancelled, expired, or contended fill is retried cleanly in the
-                            // next slice instead of being silently skipped.
-                            match flat_view.try_fill_account(addr, state, should_stop_io) {
+                AcctCandidate::NeedsVerify {
+                    acct_idx,
+                    acct_idx_u32,
+                    addr,
+                    verify_pos,
+                } => {
+                    let Some(item) = verified_items.get(verify_pos) else {
+                        stopped_on_error = true;
+                        break;
+                    };
+                    match item {
+                        VerifiedAccountBatchItem::Present { state, owner } => {
+                            self.charge_ops(stats, window_ops, 1);
+                            match flat_view.try_fill_account(addr, *state, should_stop_io) {
                                 WarmFillOutcome::Inserted => stats.accounts_filled += 1,
                                 WarmFillOutcome::AlreadyPresent => {
                                     stats.accounts_already_present += 1;
@@ -2352,419 +2961,666 @@ impl WarmStartSession {
                                 WarmFillOutcome::ShardFull => stats.accounts_shard_full += 1,
                                 WarmFillOutcome::Contended => {
                                     stats.accounts_contended += 1;
-                                    return (None, true);
+                                    for owner_idx in new_slot_owners.into_iter().rev() {
+                                        self.pending_slot_owners.push_front((owner_idx, 0));
+                                    }
+                                    return BatchStepOutcome::Stopped { contended: true };
                                 }
                                 WarmFillOutcome::Cancelled => {
-                                    return (Some(WarmWindowOutcome::Cancelled(*stats)), false);
+                                    for owner_idx in new_slot_owners.into_iter().rev() {
+                                        self.pending_slot_owners.push_front((owner_idx, 0));
+                                    }
+                                    return BatchStepOutcome::Early(WarmWindowOutcome::Cancelled(
+                                        *stats,
+                                    ));
                                 }
                                 WarmFillOutcome::Stale => {
-                                    return (Some(WarmWindowOutcome::Unavailable(*stats)), false);
+                                    for owner_idx in new_slot_owners.into_iter().rev() {
+                                        self.pending_slot_owners.push_front((owner_idx, 0));
+                                    }
+                                    return BatchStepOutcome::Early(
+                                        WarmWindowOutcome::Unavailable(*stats),
+                                    );
                                 }
                             }
                             self.record_acct_success(acct_idx_u32);
                             *progress_made = true;
+                            let code_hash = state.code_hash;
                             if code_hash != *EMPTY_KECCAK_HASH && self.seen_codes.insert(code_hash)
                             {
                                 self.pending_codes.push_back((code_hash, 0));
                             }
-                            let hashed = keccak(addr);
-                            self.owner_roots
-                                .insert(acct_idx_u32, Some((hashed, storage_root)));
-                            if disk_trie_compatible {
-                                self.enqueue_account_trie_prefixes(hashed);
+                            let owner = *owner;
+                            self.owner_roots.insert(acct_idx_u32, Some(owner));
+                            if !owner.has_empty_storage() {
+                                let has_slots = if is_hot {
+                                    !self.hot_slots.slots_for(acct_idx).is_empty()
+                                } else {
+                                    !self.warm_slots.slots_for(acct_idx).is_empty()
+                                };
+                                if has_slots {
+                                    new_slot_owners.push(acct_idx);
+                                } else if is_hot {
+                                    self.accounts_in_microbatch =
+                                        self.accounts_in_microbatch.saturating_add(1);
+                                }
+                            } else if is_hot {
+                                self.accounts_in_microbatch =
+                                    self.accounts_in_microbatch.saturating_add(1);
                             }
+                            self.acct_cursor = acct_idx + 1;
                         }
-                        Ok(VerifiedAccountLookup::Absent) => {
+                        VerifiedAccountBatchItem::Absent => {
+                            self.charge_ops(stats, window_ops, 1);
                             self.record_acct_success(acct_idx_u32);
                             *progress_made = true;
                             self.owner_roots.insert(acct_idx_u32, None);
+                            if is_hot {
+                                self.accounts_in_microbatch =
+                                    self.accounts_in_microbatch.saturating_add(1);
+                            }
+                            self.acct_cursor = acct_idx + 1;
                         }
-                        Err(err) => {
-                            debug!(
-                                "Warm-start verified_account_state_no_cache({addr:#x}) failed: {err}"
-                            );
-                            stats.errors += 1;
-                            self.total_errors += 1;
-                            self.leaf_consecutive_errors += 1;
+                        VerifiedAccountBatchItem::Error(err) => {
+                            debug!("Warm-start verified_accounts_batch({addr:#x}) failed: {err}");
+                            self.charge_ops(stats, window_ops, 1);
                             let retries = {
                                 let entry = self.acct_retries.entry(acct_idx_u32).or_insert(0);
                                 *entry = entry.saturating_add(1);
                                 *entry
                             };
-                            if self.total_errors >= MAX_TOTAL_SESSION_ERRORS {
-                                self.phase = RefillPhase::Done;
-                                return (Some(WarmWindowOutcome::Failed(*stats)), false);
-                            }
                             if retries > MAX_RETRIES_PER_KEY {
                                 self.acct_retries.remove(&acct_idx_u32);
                                 self.owner_roots.insert(acct_idx_u32, None);
-                                self.acct_cursor += 1;
-                                self.slot_sub_cursor = 0;
+                                self.acct_cursor = acct_idx + 1;
                                 *progress_made = true;
+                            } else {
+                                stopped_on_error = true;
+                                break;
                             }
-                            if self.leaf_consecutive_errors >= CONSECUTIVE_ERRORS_BACKOFF {
-                                let delay = ERROR_BACKOFF_BASE
-                                    .saturating_mul(1u32 << self.backoff_shift.min(4))
-                                    .min(ERROR_BACKOFF_MAX);
-                                self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
-                                return (
-                                    Some(WarmWindowOutcome::Backoff {
-                                        stats: *stats,
-                                        delay,
-                                    }),
-                                    false,
-                                );
-                            }
-                            return (None, false);
                         }
                     }
                 }
             }
         }
-
-        // Step 2: Immediately warm one bounded turn of dependent slots of this account.
-        let mut sub_cursor = self.slot_sub_cursor;
-        match self.step_slots_for_owner(
-            acct_idx,
-            &mut sub_cursor,
-            state_view,
-            flat_view,
-            is_hot,
-            disk_trie_compatible,
-            stats,
-            window_ops,
-            progress_made,
-            should_stop_io,
-            should_stop,
-        ) {
-            OwnerSlotsStep::Done => {
-                self.acct_cursor += 1;
-                self.slot_sub_cursor = 0;
-                *progress_made = true;
-                (None, false)
-            }
-            OwnerSlotsStep::Yielded => {
-                self.overflow_slot_owners.push_back((acct_idx, sub_cursor));
-                self.acct_cursor += 1;
-                self.slot_sub_cursor = 0;
-                *progress_made = true;
-                (None, false)
-            }
-            OwnerSlotsStep::Stopped { contended } => {
-                self.slot_sub_cursor = sub_cursor;
-                (None, contended)
-            }
-            OwnerSlotsStep::Early(early) => {
-                self.slot_sub_cursor = sub_cursor;
-                (Some(early), false)
-            }
+        // Place newly discovered `cur == 0` owners at the front of `pending_slot_owners` (in
+        // discovery order) ahead of overflow `cur >= MAX_SLOTS_PER_OWNER_TURN` owners so tiny
+        // windows never starve a new owner's first slot turn behind older overflow owners.
+        for owner_idx in new_slot_owners.into_iter().rev() {
+            self.pending_slot_owners.push_front((owner_idx, 0));
         }
+
+        if let Some(early) = self.record_batch_backend_errors(batch_backend_errors, stats) {
+            return BatchStepOutcome::Early(early);
+        }
+        if peek_contended {
+            return BatchStepOutcome::Stopped { contended: true };
+        }
+        if stopped_on_error {
+            return BatchStepOutcome::Stopped { contended: false };
+        }
+        BatchStepOutcome::Continue
     }
 
-    /// Warms up to `MAX_SLOTS_PER_OWNER_TURN` slots of `acct_idx` starting at `*sub_cursor`,
-    /// verifying every slot cryptographically against `storage_root` via
-    /// [`StateView::verified_storage_slot_no_cache`] (hash-checked root + child nodes,
-    /// per-node cancellation/deadline check, flat-KV leaf shortcuts disabled, `fill_cache = false`).
+    /// Processes a bounded round-robin batch of storage slots across up to
+    /// `MAX_OWNERS_PER_SLOT_BATCH` queued owners, always authenticating every owner's
+    /// [`VerifiedStorageOwner`] token against `state_view`'s pinned `state_root` before
+    /// verifying or admitting any slot.
     #[allow(clippy::too_many_arguments)]
-    fn step_slots_for_owner(
-        &mut self,
-        acct_idx: usize,
-        sub_cursor: &mut usize,
-        state_view: &StateView,
-        flat_view: &FlatStateView,
-        is_hot: bool,
-        disk_trie_compatible: bool,
-        stats: &mut WarmWindowStats,
-        window_ops: &mut usize,
-        progress_made: &mut bool,
-        should_stop_io: &dyn Fn() -> bool,
-        should_stop: &dyn Fn(usize) -> bool,
-    ) -> OwnerSlotsStep {
-        let Ok(acct_idx_u32) = u32::try_from(acct_idx) else {
-            return OwnerSlotsStep::Done;
-        };
-        let addr = self.accounts[acct_idx];
-        let slots_len = if is_hot {
-            self.hot_slots.slots_for(acct_idx).len()
-        } else {
-            self.warm_slots.slots_for(acct_idx).len()
-        };
-        if *sub_cursor >= slots_len {
-            return OwnerSlotsStep::Done;
-        }
-
-        // Resolve owner `(hashed_address, storage_root)` if not cached for this state root.
-        let owner_info = if let Some(&cached) = self.owner_roots.get(&acct_idx_u32) {
-            cached
-        } else {
-            // Always cryptographically authenticate `storage_root` against `state_view`'s
-            // state root (never trusting an unverified resident `FlatStateCache` entry) before
-            // verifying or admitting any storage slots for this owner.
-            if should_stop(*window_ops) {
-                return OwnerSlotsStep::Stopped { contended: false };
-            }
-            stats.accounts_read += 1;
-            self.charge_ops(stats, window_ops, 1);
-            match state_view.verified_account_state_no_cache(addr, should_stop_io) {
-                Ok(VerifiedAccountLookup::Cancelled) => {
-                    return OwnerSlotsStep::Early(WarmWindowOutcome::Cancelled(*stats));
-                }
-                Ok(VerifiedAccountLookup::Present(state)) => {
-                    let info = Some((keccak(addr), state.storage_root));
-                    match flat_view.try_fill_account(addr, state, should_stop_io) {
-                        WarmFillOutcome::Inserted => stats.accounts_filled += 1,
-                        WarmFillOutcome::AlreadyPresent => {
-                            stats.accounts_already_present += 1;
-                        }
-                        WarmFillOutcome::ShardFull => stats.accounts_shard_full += 1,
-                        WarmFillOutcome::Contended => {
-                            stats.accounts_contended += 1;
-                            return OwnerSlotsStep::Stopped { contended: true };
-                        }
-                        WarmFillOutcome::Cancelled => {
-                            return OwnerSlotsStep::Early(WarmWindowOutcome::Cancelled(*stats));
-                        }
-                        WarmFillOutcome::Stale => {
-                            return OwnerSlotsStep::Early(WarmWindowOutcome::Unavailable(*stats));
-                        }
-                    }
-                    self.record_acct_success(acct_idx_u32);
-                    *progress_made = true;
-                    self.owner_roots.insert(acct_idx_u32, info);
-                    info
-                }
-                Ok(VerifiedAccountLookup::Absent) => {
-                    self.record_acct_success(acct_idx_u32);
-                    *progress_made = true;
-                    self.owner_roots.insert(acct_idx_u32, None);
-                    None
-                }
-                Err(err) => {
-                    debug!("Warm-start owner lookup({addr:#x}) failed: {err}");
-                    stats.errors += 1;
-                    self.total_errors += 1;
-                    self.leaf_consecutive_errors += 1;
-                    let retries = {
-                        let entry = self.acct_retries.entry(acct_idx_u32).or_insert(0);
-                        *entry = entry.saturating_add(1);
-                        *entry
-                    };
-                    if self.total_errors >= MAX_TOTAL_SESSION_ERRORS {
-                        self.phase = RefillPhase::Done;
-                        return OwnerSlotsStep::Early(WarmWindowOutcome::Failed(*stats));
-                    }
-                    if retries > MAX_RETRIES_PER_KEY {
-                        self.acct_retries.remove(&acct_idx_u32);
-                        self.owner_roots.insert(acct_idx_u32, None);
-                        *progress_made = true;
-                        return OwnerSlotsStep::Done;
-                    }
-                    if self.leaf_consecutive_errors >= CONSECUTIVE_ERRORS_BACKOFF {
-                        let delay = ERROR_BACKOFF_BASE
-                            .saturating_mul(1u32 << self.backoff_shift.min(4))
-                            .min(ERROR_BACKOFF_MAX);
-                        self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
-                        return OwnerSlotsStep::Early(WarmWindowOutcome::Backoff {
-                            stats: *stats,
-                            delay,
-                        });
-                    }
-                    return OwnerSlotsStep::Stopped { contended: false };
-                }
-            }
-        };
-
-        let Some((hashed_addr, storage_root)) = owner_info else {
-            return OwnerSlotsStep::Done;
-        };
-        if storage_root == *EMPTY_TRIE_HASH {
-            return OwnerSlotsStep::Done;
-        }
-
-        let mut slots_in_turn = 0usize;
-        while *sub_cursor < slots_len && slots_in_turn < MAX_SLOTS_PER_OWNER_TURN {
-            if should_stop(*window_ops) {
-                return OwnerSlotsStep::Stopped { contended: false };
-            }
-            let slot_pos = *sub_cursor;
-            let slot = if is_hot {
-                self.hot_slots.slots_for(acct_idx)[slot_pos]
-            } else {
-                self.warm_slots.slots_for(acct_idx)[slot_pos]
-            };
-
-            match flat_view.try_peek_storage(addr, slot) {
-                None => {
-                    stats.slots_contended += 1;
-                    return OwnerSlotsStep::Stopped { contended: true };
-                }
-                Some(Some(_)) => {
-                    self.charge_ops(stats, window_ops, 1);
-                    stats.slots_already_present += 1;
-                    *sub_cursor += 1;
-                    slots_in_turn += 1;
-                    *progress_made = true;
-                    self.record_slot_success(acct_idx_u32, is_hot, slot_pos);
-                    continue;
-                }
-                Some(None) => {}
-            }
-
-            stats.slots_read += 1;
-            self.charge_ops(stats, window_ops, 1);
-
-            match state_view.verified_storage_slot_no_cache(
-                hashed_addr,
-                storage_root,
-                slot,
-                should_stop_io,
-            ) {
-                Ok(VerifiedSlotLookup::Cancelled) => {
-                    return OwnerSlotsStep::Early(WarmWindowOutcome::Cancelled(*stats));
-                }
-                Ok(VerifiedSlotLookup::Present(val)) => {
-                    match flat_view.try_fill_storage(addr, slot, val, should_stop_io) {
-                        WarmFillOutcome::Inserted => stats.slots_filled += 1,
-                        WarmFillOutcome::AlreadyPresent => stats.slots_already_present += 1,
-                        WarmFillOutcome::ShardFull => stats.slots_shard_full += 1,
-                        WarmFillOutcome::Contended => {
-                            stats.slots_contended += 1;
-                            // Leave `*sub_cursor` intact so this slot is retried on the next window.
-                            return OwnerSlotsStep::Stopped { contended: true };
-                        }
-                        WarmFillOutcome::Cancelled => {
-                            return OwnerSlotsStep::Early(WarmWindowOutcome::Cancelled(*stats));
-                        }
-                        WarmFillOutcome::Stale => {
-                            return OwnerSlotsStep::Early(WarmWindowOutcome::Unavailable(*stats));
-                        }
-                    }
-                    self.record_slot_success(acct_idx_u32, is_hot, slot_pos);
-                    *progress_made = true;
-                    if disk_trie_compatible {
-                        self.enqueue_storage_trie_prefixes(hashed_addr, slot);
-                    }
-                    *sub_cursor += 1;
-                    slots_in_turn += 1;
-                }
-                Ok(VerifiedSlotLookup::Absent) => {
-                    match flat_view.try_fill_storage(addr, slot, U256::zero(), should_stop_io) {
-                        WarmFillOutcome::Inserted => stats.slots_filled += 1,
-                        WarmFillOutcome::AlreadyPresent => stats.slots_already_present += 1,
-                        WarmFillOutcome::ShardFull => stats.slots_shard_full += 1,
-                        WarmFillOutcome::Contended => {
-                            stats.slots_contended += 1;
-                            return OwnerSlotsStep::Stopped { contended: true };
-                        }
-                        WarmFillOutcome::Cancelled => {
-                            return OwnerSlotsStep::Early(WarmWindowOutcome::Cancelled(*stats));
-                        }
-                        WarmFillOutcome::Stale => {
-                            return OwnerSlotsStep::Early(WarmWindowOutcome::Unavailable(*stats));
-                        }
-                    }
-                    self.record_slot_success(acct_idx_u32, is_hot, slot_pos);
-                    *progress_made = true;
-                    if disk_trie_compatible {
-                        self.enqueue_storage_trie_prefixes(hashed_addr, slot);
-                    }
-                    *sub_cursor += 1;
-                    slots_in_turn += 1;
-                }
-                Err(err) => {
-                    debug!("Warm-start verified slot({addr:#x}, {slot:#x}) failed: {err}");
-                    stats.errors += 1;
-                    self.total_errors += 1;
-                    self.leaf_consecutive_errors += 1;
-                    let slot_retry_key = (acct_idx_u32, is_hot, slot_pos);
-                    let retries = {
-                        let entry = self.slot_retries.entry(slot_retry_key).or_insert(0);
-                        *entry = entry.saturating_add(1);
-                        *entry
-                    };
-                    if self.total_errors >= MAX_TOTAL_SESSION_ERRORS {
-                        self.phase = RefillPhase::Done;
-                        return OwnerSlotsStep::Early(WarmWindowOutcome::Failed(*stats));
-                    }
-                    if retries > MAX_RETRIES_PER_KEY {
-                        // Skip only this poison slot; keep processing healthy siblings.
-                        self.slot_retries.remove(&slot_retry_key);
-                        *sub_cursor += 1;
-                        *progress_made = true;
-                    }
-                    if self.leaf_consecutive_errors >= CONSECUTIVE_ERRORS_BACKOFF {
-                        let delay = ERROR_BACKOFF_BASE
-                            .saturating_mul(1u32 << self.backoff_shift.min(4))
-                            .min(ERROR_BACKOFF_MAX);
-                        self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
-                        return OwnerSlotsStep::Early(WarmWindowOutcome::Backoff {
-                            stats: *stats,
-                            delay,
-                        });
-                    }
-                    return OwnerSlotsStep::Stopped { contended: false };
-                }
-            }
-        }
-
-        if *sub_cursor >= slots_len {
-            OwnerSlotsStep::Done
-        } else {
-            OwnerSlotsStep::Yielded
-        }
-    }
-
-    fn enqueue_account_trie_prefixes(&mut self, hashed_address: H256) {
-        if self.seen_trie_acct.len() + self.seen_trie_slot.len() >= self.limits.max_trie_probes {
-            return;
-        }
-        let nibbles = Nibbles::from_bytes(hashed_address.as_bytes());
-        let max_d = TRIE_ACCOUNT_MAX_DEPTH.min(nibbles.len());
-        for d in 0..=max_d {
-            if self.seen_trie_acct.len() + self.seen_trie_slot.len() >= self.limits.max_trie_probes
-            {
-                break;
-            }
-            let key = nibbles.slice(0, d).into_vec();
-            if self.seen_trie_acct.insert(key.clone()) {
-                self.pending_trie_acct.push_back((key, 0));
-            }
-        }
-    }
-
-    fn enqueue_storage_trie_prefixes(&mut self, hashed_address: H256, slot: H256) {
-        if self.seen_trie_acct.len() + self.seen_trie_slot.len() >= self.limits.max_trie_probes {
-            return;
-        }
-        let hashed_slot = keccak(slot);
-        let slot_nibbles = Nibbles::from_bytes(hashed_slot.as_bytes());
-        let max_d = TRIE_STORAGE_MAX_DEPTH.min(slot_nibbles.len());
-        for d in 0..=max_d {
-            if self.seen_trie_acct.len() + self.seen_trie_slot.len() >= self.limits.max_trie_probes
-            {
-                break;
-            }
-            let key = apply_prefix(Some(hashed_address), slot_nibbles.slice(0, d)).into_vec();
-            if self.seen_trie_slot.insert(key.clone()) {
-                self.pending_trie_slot.push_back((key, 0));
-            }
-        }
-    }
-
-    /// Drains bounded sub-budgets of queued bytecodes (`fill_cache = false`, zero eviction)
-    /// and (on large hosts) exact-disk-root-compatible shallow trie probes.
-    #[allow(clippy::too_many_arguments)]
-    fn drain_codes_and_trie(
+    fn step_slots_batch(
         &mut self,
         store: &Store,
         state_view: &StateView,
-        cancel: &Arc<AtomicBool>,
-        should_stop_io: &dyn Fn() -> bool,
-        deadline: Instant,
+        flat_view: &FlatStateView,
+        is_hot: bool,
         op_budget: usize,
-        disk_trie_compatible: bool,
+        stats: &mut WarmWindowStats,
+        window_ops: &mut usize,
+        progress_made: &mut bool,
+        should_stop_io: &(dyn Fn() -> bool + Sync),
+    ) -> BatchStepOutcome {
+        if self.pending_slot_owners.is_empty() {
+            return BatchStepOutcome::Continue;
+        }
+        let rem_ops = op_budget.saturating_sub(*window_ops);
+        if rem_ops == 0 {
+            return BatchStepOutcome::Stopped { contended: false };
+        }
+
+        // Pop up to `MAX_OWNERS_PER_SLOT_BATCH` owners for this round-robin turn.
+        let mut popped: Vec<(usize, usize)> = Vec::with_capacity(MAX_OWNERS_PER_SLOT_BATCH);
+        while popped.len() < MAX_OWNERS_PER_SLOT_BATCH {
+            let Some(item) = self.pending_slot_owners.pop_front() else {
+                break;
+            };
+            popped.push(item);
+        }
+
+        let restore_all_front = |queue: &mut VecDeque<(usize, usize)>, items: &[(usize, usize)]| {
+            for &entry in items.iter().rev() {
+                queue.push_front(entry);
+            }
+        };
+
+        // Step 1: Cryptographically authenticate any popped owner whose `VerifiedStorageOwner`
+        // is not yet cached at `self.owner_cache_root` (NEVER trusting an unverified resident
+        // `FlatStateCache` storage_root!).
+        let mut unverified_owners: Vec<(usize, u32, Address)> = Vec::new();
+        let mut seen_unverified: HashSet<u32> = HashSet::new();
+        for &(owner_idx, _) in &popped {
+            let Ok(owner_u32) = u32::try_from(owner_idx) else {
+                continue;
+            };
+            if !self.owner_roots.contains_key(&owner_u32) && seen_unverified.insert(owner_u32) {
+                unverified_owners.push((owner_idx, owner_u32, self.accounts[owner_idx]));
+            }
+        }
+
+        if !unverified_owners.is_empty() {
+            if unverified_owners.len() > op_budget.saturating_sub(*window_ops) {
+                let allowed = op_budget.saturating_sub(*window_ops);
+                if allowed == 0 {
+                    restore_all_front(&mut self.pending_slot_owners, &popped);
+                    return BatchStepOutcome::Stopped { contended: false };
+                }
+                unverified_owners.truncate(allowed);
+            }
+            let verify_addrs: Vec<Address> =
+                unverified_owners.iter().map(|(_, _, addr)| *addr).collect();
+            let usage_before = self.trie_cache_fill_headroom(store);
+            let max_growth = self.limits.max_trie_fill_growth_bytes;
+            let ceiling_pct = self.limits.trie_fill_ceiling_pct;
+            let prior_added = self.trie_cache_bytes_added;
+            let allow_fill = |filled_so_far: usize| {
+                let est_added =
+                    prior_added.saturating_add((filled_so_far as u64).saturating_mul(4096));
+                Self::has_trie_fill_headroom(store, est_added, max_growth, ceiling_pct).is_some()
+            };
+            match state_view.verified_accounts_batch(
+                &verify_addrs,
+                &mut self.verified_nodes,
+                &allow_fill,
+                should_stop_io,
+            ) {
+                VerifiedBatchOutcome::Completed {
+                    items,
+                    disk_nodes_read,
+                    filled_disk_nodes,
+                    memo_hits,
+                    layer_hits,
+                    backend_errors,
+                } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    stats.accounts_read += verify_addrs.len();
+                    stats.verified_disk_nodes += disk_nodes_read;
+                    stats.verified_memo_hits += memo_hits;
+                    stats.verified_layer_hits += layer_hits;
+
+                    for ((_, owner_u32, addr), item) in unverified_owners.into_iter().zip(items) {
+                        self.charge_ops(stats, window_ops, 1);
+                        match item {
+                            VerifiedAccountBatchItem::Present { state, owner } => {
+                                match flat_view.try_fill_account(addr, state, should_stop_io) {
+                                    WarmFillOutcome::Inserted => stats.accounts_filled += 1,
+                                    WarmFillOutcome::AlreadyPresent => {
+                                        stats.accounts_already_present += 1;
+                                    }
+                                    WarmFillOutcome::ShardFull => stats.accounts_shard_full += 1,
+                                    WarmFillOutcome::Contended => {
+                                        stats.accounts_contended += 1;
+                                        restore_all_front(&mut self.pending_slot_owners, &popped);
+                                        return BatchStepOutcome::Stopped { contended: true };
+                                    }
+                                    WarmFillOutcome::Cancelled => {
+                                        restore_all_front(&mut self.pending_slot_owners, &popped);
+                                        return BatchStepOutcome::Early(
+                                            WarmWindowOutcome::Cancelled(*stats),
+                                        );
+                                    }
+                                    WarmFillOutcome::Stale => {
+                                        restore_all_front(&mut self.pending_slot_owners, &popped);
+                                        return BatchStepOutcome::Early(
+                                            WarmWindowOutcome::Unavailable(*stats),
+                                        );
+                                    }
+                                }
+                                self.record_acct_success(owner_u32);
+                                *progress_made = true;
+                                self.owner_roots.insert(owner_u32, Some(owner));
+                            }
+                            VerifiedAccountBatchItem::Absent => {
+                                self.record_acct_success(owner_u32);
+                                *progress_made = true;
+                                self.owner_roots.insert(owner_u32, None);
+                            }
+                            VerifiedAccountBatchItem::Error(err) => {
+                                debug!("Warm-start owner verify({addr:#x}) failed: {err}");
+                                let retries = {
+                                    let entry = self.acct_retries.entry(owner_u32).or_insert(0);
+                                    *entry = entry.saturating_add(1);
+                                    *entry
+                                };
+                                if retries > MAX_RETRIES_PER_KEY {
+                                    self.acct_retries.remove(&owner_u32);
+                                    self.owner_roots.insert(owner_u32, None);
+                                    *progress_made = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(early) = self.record_batch_backend_errors(backend_errors, stats) {
+                        restore_all_front(&mut self.pending_slot_owners, &popped);
+                        return BatchStepOutcome::Early(early);
+                    }
+                }
+                VerifiedBatchOutcome::Cancelled { filled_disk_nodes } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    restore_all_front(&mut self.pending_slot_owners, &popped);
+                    return BatchStepOutcome::Early(WarmWindowOutcome::Cancelled(*stats));
+                }
+                VerifiedBatchOutcome::Deferred { filled_disk_nodes } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    restore_all_front(&mut self.pending_slot_owners, &popped);
+                    return BatchStepOutcome::Stopped { contended: true };
+                }
+            }
+        }
+
+        // Step 2: Gather up to `SLOT_BATCH_SIZE` candidate slots across the popped owners.
+        enum SlotPlanEntry {
+            AlreadyPresent {
+                slot_pos: usize,
+            },
+            NeedsVerify {
+                slot_pos: usize,
+                slot: H256,
+                verify_pos: usize,
+            },
+        }
+
+        struct OwnerPlan {
+            owner_idx: usize,
+            owner_u32: u32,
+            addr: Address,
+            sub_cursor: usize,
+            slots_len: usize,
+            entries: Vec<SlotPlanEntry>,
+            skip_done: bool,
+            deferred_unverified: bool,
+        }
+
+        let rem_slot_budget = op_budget.saturating_sub(*window_ops).min(SLOT_BATCH_SIZE);
+        let mut total_planned = 0usize;
+        let mut plans: Vec<OwnerPlan> = Vec::with_capacity(popped.len());
+        let mut slot_queries: Vec<(VerifiedStorageOwner, H256)> =
+            Vec::with_capacity(rem_slot_budget);
+        let mut peek_contended = false;
+
+        let mut popped_iter = popped.into_iter();
+        while let Some((owner_idx, sub_cursor)) = popped_iter.next() {
+            let Ok(owner_u32) = u32::try_from(owner_idx) else {
+                continue;
+            };
+            let addr = self.accounts[owner_idx];
+            let slots_slice = if is_hot {
+                self.hot_slots.slots_for(owner_idx)
+            } else {
+                self.warm_slots.slots_for(owner_idx)
+            };
+            let slots_len = slots_slice.len();
+            if sub_cursor >= slots_len {
+                continue;
+            }
+            let Some(&owner_opt) = self.owner_roots.get(&owner_u32) else {
+                plans.push(OwnerPlan {
+                    owner_idx,
+                    owner_u32,
+                    addr,
+                    sub_cursor,
+                    slots_len,
+                    entries: Vec::new(),
+                    skip_done: false,
+                    deferred_unverified: true,
+                });
+                continue;
+            };
+            let Some(owner) = owner_opt else {
+                plans.push(OwnerPlan {
+                    owner_idx,
+                    owner_u32,
+                    addr,
+                    sub_cursor,
+                    slots_len,
+                    entries: Vec::new(),
+                    skip_done: true,
+                    deferred_unverified: false,
+                });
+                continue;
+            };
+            if owner.has_empty_storage() {
+                plans.push(OwnerPlan {
+                    owner_idx,
+                    owner_u32,
+                    addr,
+                    sub_cursor,
+                    slots_len,
+                    entries: Vec::new(),
+                    skip_done: true,
+                    deferred_unverified: false,
+                });
+                continue;
+            }
+
+            let mut entries = Vec::new();
+            let mut pos = sub_cursor;
+            while pos < slots_len
+                && entries.len() < MAX_SLOTS_PER_OWNER_TURN
+                && total_planned < rem_slot_budget
+            {
+                if should_stop_io() {
+                    // Restore unvisited popped tail, current owner, and earlier plans in exact order.
+                    for rem in popped_iter.rev() {
+                        self.pending_slot_owners.push_front(rem);
+                    }
+                    self.pending_slot_owners.push_front((owner_idx, sub_cursor));
+                    for prev in plans.into_iter().rev() {
+                        if !prev.skip_done {
+                            self.pending_slot_owners
+                                .push_front((prev.owner_idx, prev.sub_cursor));
+                        }
+                    }
+                    return BatchStepOutcome::Early(WarmWindowOutcome::Cancelled(*stats));
+                }
+                let slot = slots_slice[pos];
+                match flat_view.try_peek_storage(addr, slot) {
+                    None => {
+                        stats.slots_contended += 1;
+                        peek_contended = true;
+                        break;
+                    }
+                    Some(Some(_)) => {
+                        entries.push(SlotPlanEntry::AlreadyPresent { slot_pos: pos });
+                        total_planned += 1;
+                        pos += 1;
+                    }
+                    Some(None) => {
+                        let verify_pos = slot_queries.len();
+                        slot_queries.push((owner, slot));
+                        entries.push(SlotPlanEntry::NeedsVerify {
+                            slot_pos: pos,
+                            slot,
+                            verify_pos,
+                        });
+                        total_planned += 1;
+                        pos += 1;
+                    }
+                }
+            }
+            plans.push(OwnerPlan {
+                owner_idx,
+                owner_u32,
+                addr,
+                sub_cursor,
+                slots_len,
+                entries,
+                skip_done: false,
+                deferred_unverified: false,
+            });
+            if peek_contended {
+                // Preserve any unvisited owners from `popped` at the front of the queue so they
+                // are never dropped when slot peeking encounters shard contention.
+                for rem in popped_iter.rev() {
+                    self.pending_slot_owners.push_front(rem);
+                }
+                break;
+            }
+        }
+
+        // Step 3: Batch-verify all collected missing slots in one level-by-level MPT walk.
+        let mut verified_slots: Vec<VerifiedSlotBatchItem> = Vec::new();
+        let mut batch_backend_errors = 0usize;
+        if !slot_queries.is_empty() {
+            let usage_before = self.trie_cache_fill_headroom(store);
+            let max_growth = self.limits.max_trie_fill_growth_bytes;
+            let ceiling_pct = self.limits.trie_fill_ceiling_pct;
+            let prior_added = self.trie_cache_bytes_added;
+            let allow_fill = |filled_so_far: usize| {
+                let est_added =
+                    prior_added.saturating_add((filled_so_far as u64).saturating_mul(4096));
+                Self::has_trie_fill_headroom(store, est_added, max_growth, ceiling_pct).is_some()
+            };
+            match state_view.verified_storage_slots_batch(
+                &slot_queries,
+                &mut self.verified_nodes,
+                &allow_fill,
+                should_stop_io,
+            ) {
+                VerifiedBatchOutcome::Completed {
+                    items,
+                    disk_nodes_read,
+                    filled_disk_nodes,
+                    memo_hits,
+                    layer_hits,
+                    backend_errors,
+                } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    stats.slots_read += slot_queries.len();
+                    stats.verified_disk_nodes += disk_nodes_read;
+                    stats.verified_memo_hits += memo_hits;
+                    stats.verified_layer_hits += layer_hits;
+                    verified_slots = items;
+                    batch_backend_errors = backend_errors;
+                }
+                VerifiedBatchOutcome::Cancelled { filled_disk_nodes } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    for p in plans.into_iter().rev() {
+                        if !p.skip_done {
+                            self.pending_slot_owners
+                                .push_front((p.owner_idx, p.sub_cursor));
+                        }
+                    }
+                    return BatchStepOutcome::Early(WarmWindowOutcome::Cancelled(*stats));
+                }
+                VerifiedBatchOutcome::Deferred { filled_disk_nodes } => {
+                    self.charge_trie_fill_bytes(store, usage_before, filled_disk_nodes);
+                    for p in plans.into_iter().rev() {
+                        if !p.skip_done {
+                            self.pending_slot_owners
+                                .push_front((p.owner_idx, p.sub_cursor));
+                        }
+                    }
+                    return BatchStepOutcome::Stopped { contended: true };
+                }
+            }
+        }
+
+        // Step 4: Commit verified slots in order, preserving exact per-owner `sub_cursor` on
+        // partial cancellation, contention, or stale view.
+        let mut early_outcome: Option<BatchStepOutcome> = None;
+        let mut requeue_front: Vec<(usize, usize)> = Vec::new();
+        let mut requeue_back: Vec<(usize, usize)> = Vec::new();
+
+        for mut plan in plans {
+            if plan.skip_done {
+                continue;
+            }
+            if plan.deferred_unverified || early_outcome.is_some() {
+                requeue_front.push((plan.owner_idx, plan.sub_cursor));
+                continue;
+            }
+            let mut owner_blocked = false;
+            let untouched = plan.entries.is_empty();
+            for entry in plan.entries {
+                if *window_ops >= op_budget {
+                    owner_blocked = true;
+                    break;
+                }
+                if should_stop_io() {
+                    early_outcome = Some(BatchStepOutcome::Early(WarmWindowOutcome::Cancelled(
+                        *stats,
+                    )));
+                    owner_blocked = true;
+                    break;
+                }
+                match entry {
+                    SlotPlanEntry::AlreadyPresent { slot_pos } => {
+                        self.charge_ops(stats, window_ops, 1);
+                        stats.slots_already_present += 1;
+                        plan.sub_cursor = slot_pos + 1;
+                        *progress_made = true;
+                        self.record_slot_success(plan.owner_u32, is_hot, slot_pos);
+                    }
+                    SlotPlanEntry::NeedsVerify {
+                        slot_pos,
+                        slot,
+                        verify_pos,
+                    } => {
+                        let Some(item) = verified_slots.get(verify_pos) else {
+                            owner_blocked = true;
+                            break;
+                        };
+                        match item {
+                            VerifiedSlotBatchItem::Present(val) => {
+                                self.charge_ops(stats, window_ops, 1);
+                                match flat_view.try_fill_storage(
+                                    plan.addr,
+                                    slot,
+                                    *val,
+                                    should_stop_io,
+                                ) {
+                                    WarmFillOutcome::Inserted => stats.slots_filled += 1,
+                                    WarmFillOutcome::AlreadyPresent => {
+                                        stats.slots_already_present += 1;
+                                    }
+                                    WarmFillOutcome::ShardFull => stats.slots_shard_full += 1,
+                                    WarmFillOutcome::Contended => {
+                                        stats.slots_contended += 1;
+                                        early_outcome =
+                                            Some(BatchStepOutcome::Stopped { contended: true });
+                                        owner_blocked = true;
+                                        break;
+                                    }
+                                    WarmFillOutcome::Cancelled => {
+                                        early_outcome = Some(BatchStepOutcome::Early(
+                                            WarmWindowOutcome::Cancelled(*stats),
+                                        ));
+                                        owner_blocked = true;
+                                        break;
+                                    }
+                                    WarmFillOutcome::Stale => {
+                                        early_outcome = Some(BatchStepOutcome::Early(
+                                            WarmWindowOutcome::Unavailable(*stats),
+                                        ));
+                                        owner_blocked = true;
+                                        break;
+                                    }
+                                }
+                                self.record_slot_success(plan.owner_u32, is_hot, slot_pos);
+                                *progress_made = true;
+                                plan.sub_cursor = slot_pos + 1;
+                            }
+                            VerifiedSlotBatchItem::Absent => {
+                                self.charge_ops(stats, window_ops, 1);
+                                match flat_view.try_fill_storage(
+                                    plan.addr,
+                                    slot,
+                                    U256::zero(),
+                                    should_stop_io,
+                                ) {
+                                    WarmFillOutcome::Inserted => stats.slots_filled += 1,
+                                    WarmFillOutcome::AlreadyPresent => {
+                                        stats.slots_already_present += 1;
+                                    }
+                                    WarmFillOutcome::ShardFull => stats.slots_shard_full += 1,
+                                    WarmFillOutcome::Contended => {
+                                        stats.slots_contended += 1;
+                                        early_outcome =
+                                            Some(BatchStepOutcome::Stopped { contended: true });
+                                        owner_blocked = true;
+                                        break;
+                                    }
+                                    WarmFillOutcome::Cancelled => {
+                                        early_outcome = Some(BatchStepOutcome::Early(
+                                            WarmWindowOutcome::Cancelled(*stats),
+                                        ));
+                                        owner_blocked = true;
+                                        break;
+                                    }
+                                    WarmFillOutcome::Stale => {
+                                        early_outcome = Some(BatchStepOutcome::Early(
+                                            WarmWindowOutcome::Unavailable(*stats),
+                                        ));
+                                        owner_blocked = true;
+                                        break;
+                                    }
+                                }
+                                self.record_slot_success(plan.owner_u32, is_hot, slot_pos);
+                                *progress_made = true;
+                                plan.sub_cursor = slot_pos + 1;
+                            }
+                            VerifiedSlotBatchItem::Error(err) => {
+                                debug!(
+                                    "Warm-start verified slot({:#x}, {slot:#x}) failed: {err}",
+                                    plan.addr
+                                );
+                                self.charge_ops(stats, window_ops, 1);
+                                let slot_retry_key = (plan.owner_u32, is_hot, slot_pos);
+                                let retries = {
+                                    let entry =
+                                        self.slot_retries.entry(slot_retry_key).or_insert(0);
+                                    *entry = entry.saturating_add(1);
+                                    *entry
+                                };
+                                if retries > MAX_RETRIES_PER_KEY {
+                                    self.slot_retries.remove(&slot_retry_key);
+                                    plan.sub_cursor = slot_pos + 1;
+                                    *progress_made = true;
+                                } else {
+                                    owner_blocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if plan.sub_cursor < plan.slots_len {
+                if owner_blocked || untouched {
+                    requeue_front.push((plan.owner_idx, plan.sub_cursor));
+                } else {
+                    requeue_back.push((plan.owner_idx, plan.sub_cursor));
+                }
+            }
+        }
+
+        for entry in requeue_front.into_iter().rev() {
+            self.pending_slot_owners.push_front(entry);
+        }
+        for entry in requeue_back {
+            self.pending_slot_owners.push_back(entry);
+        }
+
+        if let Some(early) = early_outcome {
+            return early;
+        }
+        if let Some(early) = self.record_batch_backend_errors(batch_backend_errors, stats) {
+            return BatchStepOutcome::Early(early);
+        }
+        if peek_contended {
+            return BatchStepOutcome::Stopped { contended: true };
+        }
+        BatchStepOutcome::Continue
+    }
+
+    /// Drains a bounded sub-budget of queued bytecodes (`fill_cache = false`, hash-verified,
+    /// zero eviction of resident contracts).
+    #[allow(clippy::too_many_arguments)]
+    fn drain_codes(
+        &mut self,
+        store: &Store,
+        should_stop_io: &dyn Fn() -> bool,
         max_codes: usize,
-        max_trie_keys: usize,
         stats: &mut WarmWindowStats,
         window_ops: &mut usize,
         progress_made: &mut bool,
@@ -2822,8 +3678,6 @@ impl WarmStartSession {
                             codes_processed += 1;
                         }
                         SpeculativeCodeWarm::SkippedContended => {
-                            // Foreground holds code-cache or buffer lock; stop the slice with
-                            // backoff instead of repeatedly re-reading the same contended hash.
                             if out.disk_read {
                                 self.charge_ops(stats, window_ops, 1);
                             }
@@ -2872,164 +3726,6 @@ impl WarmStartSession {
                 }
             }
         }
-
-        // Large-host bounded raw trie prefetch (disabled on SIGMA where max_trie_probes == 0).
-        if disk_trie_compatible && self.trie_probes_sent < self.limits.max_trie_probes {
-            for is_account_trie in [true, false] {
-                if should_stop(*window_ops) {
-                    break;
-                }
-                let rem_window_ops = op_budget.saturating_sub(*window_ops);
-                let rem_probes = self
-                    .limits
-                    .max_trie_probes
-                    .saturating_sub(self.trie_probes_sent)
-                    .min(max_trie_keys)
-                    .min(rem_window_ops);
-                if rem_probes == 0 {
-                    break;
-                }
-                let queue = if is_account_trie {
-                    &mut self.pending_trie_acct
-                } else {
-                    &mut self.pending_trie_slot
-                };
-                let mut batch_entries: Vec<(Vec<u8>, u8)> = Vec::new();
-                while batch_entries.len() < rem_probes {
-                    let Some(entry) = queue.pop_front() else {
-                        break;
-                    };
-                    batch_entries.push(entry);
-                }
-                if batch_entries.is_empty() {
-                    continue;
-                }
-                // Sort before submission so `out.attempted` maps 1:1 to the prefix actually
-                // probed in `warm_trie_node_keys_speculative`, preventing completed-read replay.
-                batch_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                let batch_len = batch_entries.len();
-                let raw_keys: Vec<Vec<u8>> = batch_entries.iter().map(|(k, _)| k.clone()).collect();
-                // Charge work at submission so `window_ops` never exceeds `op_budget`.
-                self.charge_ops(stats, window_ops, batch_len);
-                let table = if is_account_trie {
-                    ACCOUNT_TRIE_NODES
-                } else {
-                    STORAGE_TRIE_NODES
-                };
-                match state_view.warm_trie_node_keys_speculative(
-                    table,
-                    raw_keys,
-                    Some(cancel),
-                    Some(deadline),
-                ) {
-                    Ok(out) if out.completed => {
-                        self.record_trie_success();
-                        let attempted = out.attempted.min(batch_len);
-                        self.trie_probes_sent = self.trie_probes_sent.saturating_add(attempted);
-                        stats.trie_probes_sent += attempted;
-                        stats.trie_hits += out.hits;
-                        *progress_made = true;
-                    }
-                    Ok(out) => {
-                        // Charge every actually started/attempted raw probe against the session
-                        // cap; if a shard is still in-flight on a worker, NEVER re-enqueue it!
-                        let attempted = out.attempted.min(batch_len);
-                        self.trie_probes_sent = self.trie_probes_sent.saturating_add(attempted);
-                        stats.trie_probes_sent += attempted;
-                        stats.trie_hits += out.hits;
-                        if attempted > 0 {
-                            *progress_made = true;
-                        }
-                        let unattempted = if out.in_flight {
-                            Vec::new()
-                        } else {
-                            batch_entries.split_off(attempted)
-                        };
-                        let queue = if is_account_trie {
-                            &mut self.pending_trie_acct
-                        } else {
-                            &mut self.pending_trie_slot
-                        };
-                        if should_stop_io() {
-                            for entry in unattempted.into_iter().rev() {
-                                queue.push_front(entry);
-                            }
-                            return None;
-                        }
-                        // Non-cancel incomplete: retry unattempted keys up to `MAX_RETRIES_PER_KEY`.
-                        let mut dropped_any = false;
-                        for (key, retries) in unattempted.into_iter().rev() {
-                            let next = retries.saturating_add(1);
-                            if next <= MAX_RETRIES_PER_KEY {
-                                queue.push_front((key, next));
-                            } else {
-                                dropped_any = true;
-                            }
-                        }
-                        if dropped_any {
-                            *progress_made = true;
-                        }
-                        stats.errors += 1;
-                        self.total_errors += 1;
-                        self.trie_consecutive_errors += 1;
-                        if self.total_errors >= MAX_TOTAL_SESSION_ERRORS {
-                            self.phase = RefillPhase::Done;
-                            return Some(WarmWindowOutcome::Failed(*stats));
-                        }
-                        if self.trie_consecutive_errors >= CONSECUTIVE_ERRORS_BACKOFF {
-                            let delay = ERROR_BACKOFF_BASE
-                                .saturating_mul(1u32 << self.backoff_shift.min(4))
-                                .min(ERROR_BACKOFF_MAX);
-                            self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
-                            return Some(WarmWindowOutcome::Backoff {
-                                stats: *stats,
-                                delay,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        debug!("Warm-start trie prefetch failed: {err}");
-                        self.trie_probes_sent = self.trie_probes_sent.saturating_add(batch_len);
-                        stats.trie_probes_sent += batch_len;
-                        let queue = if is_account_trie {
-                            &mut self.pending_trie_acct
-                        } else {
-                            &mut self.pending_trie_slot
-                        };
-                        let mut dropped_any = false;
-                        for (key, retries) in batch_entries.into_iter().rev() {
-                            let next = retries.saturating_add(1);
-                            if next <= MAX_RETRIES_PER_KEY {
-                                queue.push_front((key, next));
-                            } else {
-                                dropped_any = true;
-                            }
-                        }
-                        if dropped_any {
-                            *progress_made = true;
-                        }
-                        stats.errors += 1;
-                        self.total_errors += 1;
-                        self.trie_consecutive_errors += 1;
-                        if self.total_errors >= MAX_TOTAL_SESSION_ERRORS {
-                            self.phase = RefillPhase::Done;
-                            return Some(WarmWindowOutcome::Failed(*stats));
-                        }
-                        if self.trie_consecutive_errors >= CONSECUTIVE_ERRORS_BACKOFF {
-                            let delay = ERROR_BACKOFF_BASE
-                                .saturating_mul(1u32 << self.backoff_shift.min(4))
-                                .min(ERROR_BACKOFF_MAX);
-                            self.backoff_shift = self.backoff_shift.saturating_add(1).min(4);
-                            return Some(WarmWindowOutcome::Backoff {
-                                stats: *stats,
-                                delay,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
         None
     }
 }
@@ -3114,14 +3810,24 @@ impl ForegroundCoordinator {
     /// Installs and returns a fresh per-slice cancellation token if neither foreground activity,
     /// shutdown, nor `extra_busy` is active.
     pub fn try_arm_warm_slice(&self, extra_busy: bool) -> Option<Arc<AtomicBool>> {
-        if extra_busy || self.is_active() {
+        self.try_arm_warm_slice_with(|| extra_busy)
+    }
+
+    /// Closure variant of [`Self::try_arm_warm_slice`] that re-checks `extra_busy()` AFTER
+    /// publishing the slice cancel token, closing TOCTOU races with `enter_reorg()` and
+    /// `set_state_sync_needs_trie_nodes()`.
+    pub fn try_arm_warm_slice_with(
+        &self,
+        extra_busy: impl Fn() -> bool,
+    ) -> Option<Arc<AtomicBool>> {
+        if extra_busy() || self.is_active() {
             return None;
         }
         let token = Arc::new(AtomicBool::new(false));
         if let Some(prev) = self.active_slice_cancel.swap(Some(Arc::clone(&token))) {
             prev.store(true, Ordering::SeqCst);
         }
-        if self.is_active() {
+        if self.is_active() || extra_busy() {
             token.store(true, Ordering::SeqCst);
             self.disarm_slice(&token);
             return None;
@@ -3292,17 +3998,19 @@ impl WarmStartHandle {
     }
 
     /// Waits up to `timeout` for any in-flight warm-start DB read to release its [`Store`] handle.
-    pub async fn wait_for_db_reads_idle(&self, timeout: Duration) {
+    /// Returns `true` iff no warm-start DB read remains active (or the worker has already exited).
+    pub async fn wait_for_db_reads_idle(&self, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.db_reads_idle.notified();
             if self.active_db_reads.load(Ordering::SeqCst) == 0
                 || self.terminal.load(Ordering::Acquire)
             {
-                return;
+                return true;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return;
+                return self.active_db_reads.load(Ordering::SeqCst) == 0
+                    || self.terminal.load(Ordering::Acquire);
             }
         }
     }
@@ -3717,21 +4425,28 @@ fn run_warm_start_worker(
     // Extract config + `Store` + Store's anchored `datadir_fd`, dropping `Arc<Blockchain>`
     // strictly BEFORE RocksDB or directory I/O, and tracking the short genesis lookup via
     // `DbReadGuard` so shutdown drains cleanly before `store.shutdown()`.
-    let (chain_id, genesis_hash, host_limits, dir_fd) = {
-        let (chain_id, host_limits, store, store_dir_fd) = {
+    let (chain_id, genesis_hash, host_limits, flat_state_enabled, dir_fd) = {
+        let (chain_id, host_limits, flat_state_enabled, store, store_dir_fd) = {
             let Some(blockchain) = blockchain_weak.upgrade() else {
                 terminal.store(true, Ordering::Release);
                 return;
             };
             let chain_id = blockchain.storage.get_chain_config().chain_id;
             let host_limits = WarmStartLimits::detect(&blockchain.flat_state);
+            let flat_state_enabled = blockchain.flat_state.is_enabled();
             let store_dir_fd = if blockchain.storage.db_path() == datadir.as_path() {
                 blockchain.storage.datadir_fd()
             } else {
                 None
             };
             let store = blockchain.storage.clone();
-            (chain_id, host_limits, store, store_dir_fd)
+            (
+                chain_id,
+                host_limits,
+                flat_state_enabled,
+                store,
+                store_dir_fd,
+            )
         };
         // Reuse the EXACT directory descriptor captured by `Store` at DB open when operating on
         // the Store's own datadir; fall back to opening `datadir` once only for in-memory/test
@@ -3755,28 +4470,42 @@ fn run_warm_start_worker(
                 }
             },
         };
+        // Enter `DbReadGuard` BEFORE checking `is_shutting_down()` (`SeqCst`) so shutdown
+        // cannot observe `active_db_reads == 0` while a startup lookup slips past the gate.
+        let _db_guard = DbReadGuard::enter(&active_db_reads, &db_reads_idle);
         if fg_coord.is_shutting_down() {
+            drop(store);
+            drop(_db_guard);
             terminal.store(true, Ordering::Release);
             return;
         }
-        let _db_guard = DbReadGuard::enter(&active_db_reads, &db_reads_idle);
         // Use the no-cache lookup so even startup metadata reads never populate HyperClock.
         let genesis_hash = match store.get_canonical_block_hash_no_cache(0) {
             Ok(Some(hash)) => hash,
             _ => {
+                drop(store);
+                drop(_db_guard);
                 terminal.store(true, Ordering::Release);
                 return;
             }
         };
         drop(store);
         drop(_db_guard);
-        (chain_id, genesis_hash, host_limits, dir_fd)
+        (
+            chain_id,
+            genesis_hash,
+            host_limits,
+            flat_state_enabled,
+            dir_fd,
+        )
     };
 
     let startup_expires_at = configured_at + STARTUP_REFILL_TTL;
-    let mut loaded_checkpoint = false;
+    let mut loaded_checkpoint = !flat_state_enabled;
     let mut session: Option<WarmStartSession> = None;
-    let mut session_disposed = false;
+    let mut session_disposed = !flat_state_enabled;
+    let mut sst_warm = SstWarmState::new(host_limits);
+    let mut sst_logged_done = false;
     let mut last_unavailable: Option<(u64, u64, u64)> = None;
     let mut last_phased_slot_idx: Option<u64> = None;
     let mut slot_ops_used: usize = 0;
@@ -3792,10 +4521,18 @@ fn run_warm_start_worker(
 
     loop {
         let now = Instant::now();
-        // Dispose expired startup session strictly OUTSIDE `inbox` mutex.
-        if !session_disposed && now >= startup_expires_at {
-            drop(session.take());
-            session_disposed = true;
+        // Dispose expired startup session and SST warmup state strictly OUTSIDE `inbox` mutex.
+        if now >= startup_expires_at {
+            if !session_disposed {
+                drop(session.take());
+                session_disposed = true;
+            }
+            if !sst_warm.is_done() {
+                sst_warm = SstWarmState::new(WarmStartLimits {
+                    max_sst_probes: 0,
+                    ..host_limits
+                });
+            }
         }
 
         // Read `(flat_gen, tip_seq)` strictly OUTSIDE `inbox` mutex (never upgrading or dropping
@@ -3838,14 +4575,17 @@ fn run_warm_start_worker(
                     && !fg_busy
                     && !unavailable_unchanged
                     && !in_backoff;
-                let periodic_due = guard.rpc_ready
+                let has_sst_work =
+                    guard.rpc_ready && !sst_warm.is_done() && !fg_busy && !in_backoff;
+                let periodic_due = flat_state_enabled
+                    && guard.rpc_ready
                     && !fg_busy
                     && !in_backoff
                     && guard
                         .canonical_head_number
                         .is_some_and(|n| publisher.is_periodic_due(now, n));
 
-                if need_load || has_session_work || periodic_due {
+                if need_load || has_session_work || has_sst_work || periodic_due {
                     WorkerWake::Work {
                         rpc_ready: guard.rpc_ready,
                         head_seq: guard.head_seq,
@@ -3856,7 +4596,7 @@ fn run_warm_start_worker(
                     // Compute next wakeup deadline (earliest of startup TTL, backoff, or periodic
                     // checkpoint due time so checkpoints trigger on schedule without unrelated traffic).
                     let mut wait_until: Option<Instant> = None;
-                    if !session_disposed {
+                    if !session_disposed || !sst_warm.is_done() {
                         wait_until = Some(startup_expires_at);
                     }
                     if let Some(until) = backoff_until
@@ -4074,14 +4814,24 @@ fn run_warm_start_worker(
         }
 
         // Phase B: Idle-slot startup refill slice (per-slot budget keyed to head-phased slot).
-        // `Arc<Blockchain>` is dropped strictly BEFORE `run_window` begins.
-        if let Some(active_session) = session.as_mut() {
+        // Runs interleaved `WarmStartSession` + `SstWarmState` when a checkpoint is loaded, AND
+        // standalone `SstWarmState` even when `warm_start_keys.bin` is missing/invalid or
+        // `FlatStateCache` is disabled/unavailable.
+        // `DbReadGuard` is entered BEFORE arming so shutdown cannot race with DB admission, and
+        // each snapshot quantum is capped to `MAX_SNAPSHOT_QUANTUM` so RocksDB snapshots and
+        // `PinnedTrieRoot` are released promptly.
+        if (session.is_some() || !sst_warm.is_done())
+            && let Some(head_header) = latest_head.as_ref()
+        {
             let now = Instant::now();
-            if active_session.is_expired(now) {
+            if let Some(active_session) = session.as_ref()
+                && active_session.is_expired(now)
+            {
                 info!("Warm-start startup window expired; disposing remaining keys");
                 session = None;
                 session_disposed = true;
-            } else if let Some(head_header) = latest_head.as_ref() {
+            }
+            if session.is_some() || !sst_warm.is_done() {
                 let now_ms = now_unix_ms();
                 let phased_slot = phased_slot_index(now_ms, head_header.timestamp);
                 if last_phased_slot_idx != Some(phased_slot) {
@@ -4089,7 +4839,7 @@ fn run_warm_start_worker(
                     slot_ops_used = 0;
                     slot_wall_used = Duration::ZERO;
                 }
-                let limits = active_session.limits;
+                let limits = session.as_ref().map_or(host_limits, |s| s.limits);
                 let slot_wall_cap = Duration::from_millis(limits.max_slot_wall_ms);
                 if slot_ops_used >= limits.max_slot_ops || slot_wall_used >= slot_wall_cap {
                     // Cumulative per-slot work/time cap reached: park until next head-phased slot.
@@ -4098,13 +4848,20 @@ fn run_warm_start_worker(
                     compute_slot_phase_window(now_ms, head_header.timestamp, limits)
                 {
                     let rem_wall = slot_wall_cap.saturating_sub(slot_wall_used);
-                    let slice_dur = safe_window.min(rem_wall);
-                    if slice_dur < Duration::from_millis(MIN_SAFE_WINDOW_MS) {
+                    let slice_dur = safe_window.min(rem_wall).min(MAX_SNAPSHOT_QUANTUM);
+                    if slice_dur < Duration::from_millis(MIN_SAFE_WINDOW_MS.min(50)) {
                         backoff_until =
                             Some(now + wait_until_safe_slot(now_ms, head_header.timestamp));
                     } else {
-                        let armed = {
+                        // Enter `DbReadGuard` BEFORE checking `is_shutting_down()` / arming so
+                        // `drain_warm_start_db_reads` can NEVER observe 0 concurrently with a
+                        // newly admitted DB read.
+                        let _db_guard = DbReadGuard::enter(&active_db_reads, &db_reads_idle);
+                        let armed = if fg_coord.is_shutting_down() {
+                            None
+                        } else {
                             let Some(blockchain) = blockchain_weak.upgrade() else {
+                                drop(_db_guard);
                                 break;
                             };
                             if blockchain.is_foreground_busy() {
@@ -4121,15 +4878,16 @@ fn run_warm_start_worker(
                         };
                         // `Arc<Blockchain>` is dropped before any storage/cache work.
                         let Some((cancel, store, flat_state)) = armed else {
+                            drop(_db_guard);
                             backoff_until = Some(Instant::now() + Duration::from_millis(100));
                             continue;
                         };
                         // Anchor `slice_deadline` to the SAME `now` instant used for
-                        // `compute_slot_phase_window` (never extending into the guard zone),
-                        // capture `(pre_flat_gen, pre_tip_seq)` BEFORE the attempt, and guard
-                        // the `Store` lifetime with `DbReadGuard` for clean shutdown drain.
+                        // `compute_slot_phase_window` (never extending into the guard zone).
                         let slice_deadline = (now + slice_dur).min(startup_expires_at);
                         if Instant::now() >= slice_deadline {
+                            drop(store);
+                            drop(_db_guard);
                             fg_coord.disarm_slice(&cancel);
                             backoff_until =
                                 Some(now + wait_until_safe_slot(now_ms, head_header.timestamp));
@@ -4139,81 +4897,166 @@ fn run_warm_start_worker(
                         let pre_tip_seq = flat_state.tip_seq();
                         let rem_ops = limits.max_slot_ops.saturating_sub(slot_ops_used);
                         let slice_start = Instant::now();
-                        let _db_guard = DbReadGuard::enter(&active_db_reads, &db_reads_idle);
-                        let run_res =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                active_session.run_window(
-                                    &store,
-                                    &flat_state,
-                                    head_header,
-                                    &cancel,
-                                    &|| cancel.load(Ordering::Acquire) || fg_coord.is_active(),
-                                    slice_deadline,
-                                    rem_ops,
-                                )
-                            }));
-                        drop(store);
-                        drop(_db_guard);
-                        fg_coord.disarm_slice(&cancel);
-                        slot_wall_used = slot_wall_used.saturating_add(slice_start.elapsed());
-                        match run_res {
-                            Ok(WarmWindowOutcome::Completed(stats)) => {
-                                info!(
-                                    accounts_filled = stats.accounts_filled,
-                                    slots_filled = stats.slots_filled,
-                                    codes_admitted = stats.codes_admitted,
-                                    trie_hits = stats.trie_hits,
-                                    "Completed keys-only warm-start refill"
-                                );
-                                session = None;
-                                session_disposed = true;
+
+                        let session_available = session.is_some()
+                            && last_unavailable.is_none_or(|(u_seq, u_gen, u_tip_seq)| {
+                                head_seq != u_seq
+                                    || pre_flat_gen != u_gen
+                                    || pre_tip_seq != u_tip_seq
+                            });
+
+                        if session_available && let Some(active_session) = session.as_mut() {
+                            let run_res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    active_session.run_window_with_sst(
+                                        &store,
+                                        &flat_state,
+                                        head_header,
+                                        &cancel,
+                                        &|| cancel.load(Ordering::Acquire) || fg_coord.is_active(),
+                                        slice_deadline,
+                                        rem_ops,
+                                        (!sst_warm.is_done()).then_some(&mut sst_warm),
+                                    )
+                                }));
+                            drop(store);
+                            drop(_db_guard);
+                            fg_coord.disarm_slice(&cancel);
+                            slot_wall_used = slot_wall_used.saturating_add(slice_start.elapsed());
+                            match run_res {
+                                Ok(WarmWindowOutcome::Completed(stats)) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
+                                    info!(
+                                        accounts_filled = stats.accounts_filled,
+                                        slots_filled = stats.slots_filled,
+                                        codes_admitted = stats.codes_admitted,
+                                        sst_probes_sent = stats.sst_probes_sent,
+                                        verified_disk_nodes = stats.verified_disk_nodes,
+                                        verified_memo_hits = stats.verified_memo_hits,
+                                        "Completed keys-only warm-start refill"
+                                    );
+                                    session = None;
+                                    session_disposed = true;
+                                }
+                                Ok(WarmWindowOutcome::Expired(stats)) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
+                                    info!(
+                                        accounts_filled = stats.accounts_filled,
+                                        slots_filled = stats.slots_filled,
+                                        "Warm-start session expired; disposed remaining keys"
+                                    );
+                                    session = None;
+                                    session_disposed = true;
+                                }
+                                Ok(WarmWindowOutcome::Failed(stats)) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
+                                    warn!(
+                                        errors = stats.errors,
+                                        "Warm-start session hit error budget; disposing session"
+                                    );
+                                    session = None;
+                                    session_disposed = true;
+                                }
+                                Ok(WarmWindowOutcome::Progressed(stats)) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
+                                    last_unavailable = None;
+                                    backoff_until = None;
+                                }
+                                Ok(WarmWindowOutcome::Contended(stats)) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
+                                    last_unavailable = None;
+                                    backoff_until =
+                                        Some(Instant::now() + Duration::from_millis(100));
+                                }
+                                Ok(WarmWindowOutcome::Unavailable(stats)) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
+                                    last_unavailable = Some((head_seq, pre_flat_gen, pre_tip_seq));
+                                }
+                                Ok(WarmWindowOutcome::Cancelled(stats)) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
+                                    backoff_until =
+                                        Some(Instant::now() + Duration::from_millis(250));
+                                }
+                                Ok(WarmWindowOutcome::Backoff { stats, delay }) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
+                                    backoff_until = Some(Instant::now() + delay);
+                                }
+                                Err(_) => {
+                                    warn!(
+                                        "Warm-start refill panicked; discarding session permanently"
+                                    );
+                                    session = None;
+                                    session_disposed = true;
+                                }
                             }
-                            Ok(WarmWindowOutcome::Expired(stats)) => {
-                                info!(
-                                    accounts_filled = stats.accounts_filled,
-                                    slots_filled = stats.slots_filled,
-                                    "Warm-start session expired; disposed remaining keys"
-                                );
-                                session = None;
-                                session_disposed = true;
+                        } else if !sst_warm.is_done() && rem_ops > 0 {
+                            // Standalone SST filter/index warmup (runs even without checkpoint or
+                            // when FlatStateCache is disabled/unavailable).
+                            let max_batches = (rem_ops / limits.sst_batch_keys.max(1)).clamp(1, 16);
+                            let sst_res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    sst_warm.step_batches(
+                                        &store,
+                                        &|| {
+                                            cancel.load(Ordering::Acquire)
+                                                || fg_coord.is_active()
+                                                || Instant::now() >= slice_deadline
+                                        },
+                                        max_batches,
+                                        rem_ops,
+                                    )
+                                }));
+                            drop(store);
+                            drop(_db_guard);
+                            fg_coord.disarm_slice(&cancel);
+                            slot_wall_used = slot_wall_used.saturating_add(slice_start.elapsed());
+                            match sst_res {
+                                Ok(SstStepOutcome::Progressed { probes_sent, .. }) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(probes_sent);
+                                    backoff_until = None;
+                                }
+                                Ok(SstStepOutcome::Done { probes_sent, .. }) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(probes_sent);
+                                    if !sst_logged_done {
+                                        sst_logged_done = true;
+                                        let (total_sent, total_hits, bytes_added) =
+                                            sst_warm.totals();
+                                        info!(
+                                            sst_probes_sent = total_sent,
+                                            sst_probes_hits = total_hits,
+                                            sst_cache_bytes_added = bytes_added,
+                                            "Completed background L1..L6 SST filter/index warmup"
+                                        );
+                                    }
+                                }
+                                Ok(SstStepOutcome::Cancelled { probes_sent, .. }) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(probes_sent);
+                                    backoff_until =
+                                        Some(Instant::now() + Duration::from_millis(250));
+                                }
+                                Ok(SstStepOutcome::Deferred { probes_sent, .. }) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(probes_sent);
+                                    backoff_until =
+                                        Some(Instant::now() + Duration::from_millis(100));
+                                }
+                                Ok(SstStepOutcome::Backoff {
+                                    probes_sent, delay, ..
+                                }) => {
+                                    slot_ops_used = slot_ops_used.saturating_add(probes_sent);
+                                    backoff_until = Some(Instant::now() + delay);
+                                }
+                                Err(_) => {
+                                    warn!("SST filter warmup panicked; disabling SST warmup");
+                                    sst_warm = SstWarmState::new(WarmStartLimits {
+                                        max_sst_probes: 0,
+                                        ..host_limits
+                                    });
+                                }
                             }
-                            Ok(WarmWindowOutcome::Failed(stats)) => {
-                                warn!(
-                                    errors = stats.errors,
-                                    "Warm-start session hit error budget; disposing session"
-                                );
-                                session = None;
-                                session_disposed = true;
-                            }
-                            Ok(WarmWindowOutcome::Progressed(stats)) => {
-                                slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
-                                last_unavailable = None;
-                                backoff_until = None;
-                            }
-                            Ok(WarmWindowOutcome::Contended(stats)) => {
-                                slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
-                                last_unavailable = None;
-                                // Park briefly so foreground/queue drain finishes without spinning.
-                                backoff_until = Some(Instant::now() + Duration::from_millis(100));
-                            }
-                            Ok(WarmWindowOutcome::Unavailable(stats)) => {
-                                slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
-                                last_unavailable = Some((head_seq, pre_flat_gen, pre_tip_seq));
-                            }
-                            Ok(WarmWindowOutcome::Cancelled(stats)) => {
-                                slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
-                                // Park briefly; `ForegroundGuard::drop` wakes us when idle.
-                                backoff_until = Some(Instant::now() + Duration::from_millis(250));
-                            }
-                            Ok(WarmWindowOutcome::Backoff { stats, delay }) => {
-                                slot_ops_used = slot_ops_used.saturating_add(stats.total_ops());
-                                backoff_until = Some(Instant::now() + delay);
-                            }
-                            Err(_) => {
-                                warn!("Warm-start refill panicked; discarding session permanently");
-                                session = None;
-                                session_disposed = true;
-                            }
+                        } else {
+                            drop(store);
+                            drop(_db_guard);
+                            fg_coord.disarm_slice(&cancel);
                         }
                     }
                 } else {
@@ -4228,7 +5071,8 @@ fn run_warm_start_worker(
         // periodic checkpoints with >= 2000 ms buffer before the pre-slot guard zone, armed with
         // a latched per-slice cancel token, and holding ZERO `Arc<Blockchain>` / `Arc<FlatStateCache>`
         // across filesystem I/O).
-        if let Some(head_num) = canonical_head_number
+        if flat_state_enabled
+            && let Some(head_num) = canonical_head_number
             && !fg_coord.is_active()
             && backoff_until.is_none_or(|until| Instant::now() >= until)
             && publisher.is_periodic_due(Instant::now(), head_num)
@@ -4306,10 +5150,12 @@ fn run_warm_start_worker(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use ethrex_common::constants::EMPTY_TRIE_HASH;
     use ethrex_common::types::{
         AccountInfo, AccountUpdate, Block, BlockBody, Code, Fork, Genesis, GenesisAccount,
     };
-    use ethrex_storage::{EngineType, FlatStateCacheBudget, Store};
+    use ethrex_common::utils::keccak;
+    use ethrex_storage::{EngineType, FlatStateCacheBudget, Store, VerifiedSlotLookup};
     use ethrex_vm::backends::FlatStateLayer;
     use std::collections::BTreeMap;
 
@@ -4484,7 +5330,6 @@ mod tests {
             hot_slot_count: 25,
         };
         let limits = WarmStartLimits {
-            is_constrained: true,
             max_accounts: 20,
             max_slots: 50,
             max_code_bytes: 1024 * 1024,
@@ -4493,6 +5338,7 @@ mod tests {
             max_slot_wall_ms: 2_500,
             max_slot_ops: 1_000,
             slot_guard_ms: 2_000,
+            ..WarmStartLimits::for_host(Some(32 * 1024 * 1024 * 1024), 6, 40, 100)
         };
         let session = WarmStartSession::new(keys, limits, Instant::now());
         let (sel_accts, sel_hot_slots, sel_warm_slots) = session.selected_counts();
@@ -5145,37 +5991,74 @@ mod tests {
         );
     }
 
-    /// Regression test for Round-2 P2 #8: storage trie prefix keys constructed by warm-start
-    /// must match `ethrex_storage::apply_prefix(Some(hashed_addr), prefix)` byte-for-byte.
-    #[test]
-    fn storage_trie_prefix_matches_storage_apply_prefix() {
-        let addr = Address::from_low_u64_be(0x555);
-        let slot = H256::from_low_u64_be(0x777);
-        let hashed_addr = keccak(addr);
-        let hashed_slot = keccak(slot);
-        let slot_nibbles = Nibbles::from_bytes(hashed_slot.as_bytes());
+    /// Batched verified storage-slot refill authenticates owners against the pinned state root
+    /// and memoizes interior trie nodes in `VerifiedNodeCache` across batches.
+    #[tokio::test]
+    async fn batched_verified_refill_populates_accounts_and_slots_and_memoizes_nodes() {
+        let a1 = Address::from_low_u64_be(0x555);
+        let a2 = Address::from_low_u64_be(0x556);
+        let s1 = H256::from_low_u64_be(0x777);
+        let s2 = H256::from_low_u64_be(0x778);
+        let mut alloc = BTreeMap::new();
+        alloc.insert(
+            a1,
+            genesis_account(
+                100,
+                1,
+                BTreeMap::from([(U256::from(0x777), U256::from(1234))]),
+                bytes::Bytes::new(),
+            ),
+        );
+        alloc.insert(
+            a2,
+            genesis_account(
+                200,
+                2,
+                BTreeMap::from([(U256::from(0x778), U256::from(5678))]),
+                bytes::Bytes::new(),
+            ),
+        );
+        let store = test_store(test_genesis(alloc)).await;
+        let h0 = store.get_block_header(0).unwrap().unwrap();
+        let fork = store.get_chain_config().fork(h0.timestamp);
+        let cache = Arc::new(FlatStateCache::new(
+            FlatStateCacheBudget {
+                slot_bytes: 16 * 1024 * 1024,
+                account_bytes: 16 * 1024 * 1024,
+            },
+            false,
+        ));
+        assert!(cache.init_tip_if_empty(h0.hash(), fork));
+
         let limits = WarmStartLimits::for_host(None, 8, 10_000, 10_000);
         let keys = WarmStartKeys {
             chain_id: 1,
-            genesis_hash: H256::zero(),
-            accounts: vec![addr],
-            hot_account_count: 1,
-            slots: vec![(0, slot)],
-            hot_slot_count: 1,
+            genesis_hash: h0.hash(),
+            accounts: vec![a1, a2],
+            hot_account_count: 2,
+            slots: vec![(0, s1), (1, s2)],
+            hot_slot_count: 2,
         };
         let mut session = WarmStartSession::new(keys, limits, Instant::now());
-        session.enqueue_storage_trie_prefixes(hashed_addr, slot);
-        assert_eq!(session.pending_trie_slot.len(), TRIE_STORAGE_MAX_DEPTH + 1);
-        for d in 0..=TRIE_STORAGE_MAX_DEPTH {
-            let (actual, retries) = session.pending_trie_slot.pop_front().unwrap();
-            assert_eq!(retries, 0);
-            let expected = apply_prefix(Some(hashed_addr), slot_nibbles.slice(0, d)).into_vec();
-            assert_eq!(actual, expected);
-            // Must contain exactly one `16` leaf terminator followed by `17` separator (len 66 + d).
-            assert_eq!(actual.len(), 66 + d);
-            assert_eq!(actual[64], 16);
-            assert_eq!(actual[65], 17);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = session.run_window(
+            &store,
+            &cache,
+            &h0,
+            &cancel,
+            &|| false,
+            Instant::now() + Duration::from_secs(5),
+            10_000,
+        );
+        match outcome {
+            WarmWindowOutcome::Completed(stats) => {
+                assert_eq!(stats.accounts_filled, 2);
+                assert_eq!(stats.slots_filled, 2);
+                assert!(stats.verified_disk_nodes > 0);
+            }
+            other => panic!("expected Completed, got {other:?}"),
         }
+        assert!(session.is_done());
     }
 
     /// Regression test for Round-2 P2 #4: a slot-only cache reset (`reset_slots_locked`)
@@ -5729,7 +6612,7 @@ mod tests {
     #[test]
     fn sigma_phase_c_remaining_window_allows_publish_and_try_new_cancels() {
         let sigma = WarmStartLimits::for_host(Some(32 * 1024 * 1024 * 1024), 6, 100_000, 100_000);
-        assert!(sigma.max_slot_wall_ms < 3_000);
+        assert!(sigma.max_slot_wall_ms <= SLOT_DURATION_MS - sigma.slot_guard_ms);
         let head_ts = 1_700_000_000u64;
         // 3s into a 12s slot: 9s left, 2s SIGMA guard => 7s remaining before guard (>= 3s).
         let rem = compute_slot_phase_remaining_before_guard(head_ts * 1000 + 3_000, head_ts, sigma);
@@ -5751,5 +6634,85 @@ mod tests {
             hot_slot_count: 256,
         };
         assert!(WarmStartSession::try_new(keys, sigma, Instant::now(), &|| true).is_none());
+    }
+
+    #[tokio::test]
+    async fn sst_warm_state_and_reorg_sync_cancellation_contracts() {
+        let mut alloc = BTreeMap::new();
+        let addr1 = Address::from_low_u64_be(0x7001);
+        let addr2 = Address::from_low_u64_be(0x7002);
+        alloc.insert(
+            addr1,
+            genesis_account(
+                100,
+                1,
+                BTreeMap::from([(U256::from(1), U256::from(42))]),
+                bytes::Bytes::new(),
+            ),
+        );
+        alloc.insert(
+            addr2,
+            genesis_account(
+                200,
+                2,
+                BTreeMap::from([(U256::from(2), U256::from(84))]),
+                bytes::Bytes::new(),
+            ),
+        );
+        let store = test_store(test_genesis(alloc)).await;
+        let bc = Arc::new(Blockchain::default_with_store(store.clone()));
+
+        // `SstWarmState` finishes immediately on backends without a read cache (InMemory) and
+        // honors immediate cancellation before probing.
+        let limits = WarmStartLimits::for_host(Some(32 * 1024 * 1024 * 1024), 6, 100_000, 100_000);
+        let mut sst = SstWarmState::new(limits);
+        assert!(!sst.is_done());
+        assert_eq!(
+            sst.step_batches(&store, &|| true, 2, 16),
+            SstStepOutcome::Cancelled {
+                probes_sent: 0,
+                probes_hits: 0,
+            }
+        );
+        assert!(!sst.is_done());
+        assert_eq!(
+            sst.step_batches(&store, &|| false, 2, 16),
+            SstStepOutcome::Done {
+                probes_sent: 0,
+                probes_hits: 0,
+            }
+        );
+        assert!(sst.is_done());
+
+        // `enter_reorg()` and `set_state_sync_needs_trie_nodes(true)` must immediately cancel an
+        // armed warm-start slice AND prevent re-arming while active.
+        let tok1 = bc.try_arm_warm_slice().expect("slice must arm when idle");
+        assert!(!tok1.load(Ordering::Acquire));
+        let reorg_guard = bc.enter_reorg().expect("enter_reorg");
+        assert!(
+            tok1.load(Ordering::Acquire),
+            "enter_reorg must cancel active warm-start slice"
+        );
+        assert!(
+            bc.try_arm_warm_slice().is_none(),
+            "cannot arm warm-start slice while reorg is active"
+        );
+        drop(reorg_guard);
+
+        let tok2 = bc.try_arm_warm_slice().expect("slice arms after reorg");
+        bc.set_state_sync_needs_trie_nodes(true);
+        assert!(
+            tok2.load(Ordering::Acquire),
+            "state sync flag must cancel active warm-start slice"
+        );
+        assert!(bc.try_arm_warm_slice().is_none());
+        bc.set_state_sync_needs_trie_nodes(false);
+        assert!(bc.try_arm_warm_slice().is_some());
+
+        // `drain_warm_start_db_reads` must report true when idle.
+        assert!(
+            bc.drain_warm_start_db_reads(Duration::from_millis(50))
+                .await
+        );
     }
 }

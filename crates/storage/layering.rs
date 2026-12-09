@@ -872,6 +872,16 @@ impl PinnedTrieRoot {
         overlay.lookup(cf, key)
     }
 
+    pub fn lookup_overlay_with<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Option<R> {
+        let overlay = self.overlay.as_ref()?;
+        let cf = OverlayCf::classify_by_key_length(key.len());
+        overlay.lookup_with(cf, key, f)
+    }
+
     #[inline]
     fn find(&self, key: &[u8]) -> Option<&Vec<u8>> {
         let chain = self.chain.as_ref()?;
@@ -2148,6 +2158,26 @@ impl Overlay {
             OverlayCf::StorageFlat => &self.storage_flat,
         };
         map.get(key).cloned()
+    }
+
+    /// Borrow-based equivalent of [`Self::lookup`] that lets callers inspect length or decode
+    /// without cloning an oversized value first.
+    pub fn lookup_with<R>(
+        &self,
+        cf: OverlayCf,
+        key: &[u8],
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Option<R> {
+        if !self.bloom.contains(key) {
+            return None;
+        }
+        let map = match cf {
+            OverlayCf::AccountTrie => &self.account_trie,
+            OverlayCf::StorageTrie => &self.storage_trie,
+            OverlayCf::AccountFlat => &self.account_flat,
+            OverlayCf::StorageFlat => &self.storage_flat,
+        };
+        map.get(key).map(|entry| f(entry.as_deref()))
     }
 
     /// Total number of overlay entries across all four CFs.

@@ -154,7 +154,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
             self.payload_attributes.is_some(),
         )
         .await?;
-        if let (Some((head_block, _fcu_guard)), Some(attributes)) =
+        if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
             let chain_config = context.storage.get_chain_config();
@@ -164,7 +164,22 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
                 ));
             }
             validate_attributes_v1(attributes, &head_block)?;
-            let payload_id = build_payload(attributes, context, &self.fork_choice_state, 1).await?;
+            // Keep `fcu_guard` across fast baseline reservation (preserving FCU arrival
+            // order and deduplication), then drop `fcu_guard` inside `build_payload` BEFORE
+            // awaiting blocking baseline finalization so a stalled baseline never queues
+            // subsequent FCUs past `FORKCHOICE_WAIT_TIMEOUT`.
+            let baseline_deadline = (Instant::now()
+                + ethrex_blockchain::payload::INITIAL_BASELINE_BUILD_TIMEOUT)
+                .min(wait_deadline);
+            let payload_id = build_payload(
+                attributes,
+                context,
+                &self.fork_choice_state,
+                1,
+                fcu_guard,
+                baseline_deadline,
+            )
+            .await?;
             response.set_id(payload_id);
         }
         Ok(ForkChoiceResponseSortedKeys(response))
@@ -205,7 +220,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             self.payload_attributes.is_some(),
         )
         .await?;
-        if let (Some((head_block, _fcu_guard)), Some(attributes)) =
+        if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
             let chain_config = context.storage.get_chain_config();
@@ -218,7 +233,18 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             } else {
                 validate_attributes_v2_pre_shanghai(attributes, &head_block)?;
             }
-            let payload_id = build_payload(attributes, context, &self.fork_choice_state, 2).await?;
+            let baseline_deadline = (Instant::now()
+                + ethrex_blockchain::payload::INITIAL_BASELINE_BUILD_TIMEOUT)
+                .min(wait_deadline);
+            let payload_id = build_payload(
+                attributes,
+                context,
+                &self.fork_choice_state,
+                2,
+                fcu_guard,
+                baseline_deadline,
+            )
+            .await?;
             response.set_id(payload_id);
         }
         Ok(ForkChoiceResponseSortedKeys(response))
@@ -271,11 +297,22 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
             self.payload_attributes.is_some(),
         )
         .await?;
-        if let (Some((head_block, _fcu_guard)), Some(attributes)) =
+        if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
             validate_attributes_v3(attributes, &head_block, &context)?;
-            let payload_id = build_payload(attributes, context, &self.fork_choice_state, 3).await?;
+            let baseline_deadline = (Instant::now()
+                + ethrex_blockchain::payload::INITIAL_BASELINE_BUILD_TIMEOUT)
+                .min(wait_deadline);
+            let payload_id = build_payload(
+                attributes,
+                context,
+                &self.fork_choice_state,
+                3,
+                fcu_guard,
+                baseline_deadline,
+            )
+            .await?;
             response.set_id(payload_id);
         }
         Ok(ForkChoiceResponseSortedKeys(response))
@@ -343,11 +380,21 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
             self.payload_attributes.is_some(),
         )
         .await?;
-        if let (Some((head_block, _fcu_guard)), Some(attributes)) =
+        if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
             validate_attributes_v4(attributes, &head_block, &context)?;
-            let payload_id = build_payload_v4(attributes, context, &self.fork_choice_state).await?;
+            let baseline_deadline = (Instant::now()
+                + ethrex_blockchain::payload::INITIAL_BASELINE_BUILD_TIMEOUT)
+                .min(wait_deadline);
+            let payload_id = build_payload_v4(
+                attributes,
+                context,
+                &self.fork_choice_state,
+                fcu_guard,
+                baseline_deadline,
+            )
+            .await?;
             response.set_id(payload_id);
         }
         Ok(ForkChoiceResponseSortedKeys(response))
@@ -406,10 +453,11 @@ fn parse(
 /// client's timeout. The wait deadline does not cancel forkchoice application once it begins.
 const FORKCHOICE_WAIT_TIMEOUT: Duration = Duration::from_secs(7);
 
-/// The head a forkchoice update made canonical, with the forkchoice lock the update still
-/// holds. The update keeps the lock until it has registered the payload build it starts, so
-/// the next update runs only after that.
-type NewHead = (BlockHeader, OwnedMutexGuard<()>);
+/// The head a forkchoice update made canonical, with the forkchoice lock guard and
+/// the request's `wait_deadline` so attribute validation completes under the guard and
+/// baseline preparation is released from `fcu_lock` while staying bounded by the
+/// request's remaining budget.
+type NewHead = (BlockHeader, OwnedMutexGuard<()>, Instant);
 
 /// Waits, for at most `wait_timeout` in all, for an `engine_newPayload` of `head_hash`,
 /// if one is being received or executing.
@@ -748,7 +796,8 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                 .blockchain
                 .notify_canonical_head_advanced(head_version, canonical_head);
             // Notify all eth_subscribe("newHeads") subscribers as soon as a new head is
-            // canonical, before the mempool housekeeping below reads the block back.
+            // canonical, before any subsequent `.await` so dropping a cancelled FCU cannot
+            // suppress `newHeads` or background pool maintenance.
             if head.hash() != previous_head_hash
                 && let Some(ws) = &context.ws
             {
@@ -764,13 +813,19 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                 context
                     .blockchain
                     .enqueue_fcu_pool_maintenance_by_hash(fcu_generation, head.hash());
+                // Reconcile active speculative payload-building loops against the committed
+                // canonical snapshot inside the `payloads` registry mutex (covering extensions,
+                // equal-height reorgs, and repeated FCUs after a sync-driven head advance).
+                // Lock order remains `fcu_lock` → `payloads` registry.
+                context.blockchain.cancel_superseded_payload_builds().await;
                 return Ok((
-                    Some((head, fcu_guard)),
+                    Some((head, fcu_guard, wait_deadline)),
                     ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
                         fork_choice_state.head_block_hash,
                     )),
                 ));
             }
+            context.blockchain.cancel_superseded_payload_builds().await;
             // Remove included transactions from the mempool after we accept the fork choice
             // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
             match context.storage.get_block_by_hash(head.hash()).await {
@@ -801,7 +856,7 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
             };
 
             Ok((
-                Some((head, fcu_guard)),
+                Some((head, fcu_guard, wait_deadline)),
                 ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
                     fork_choice_state.head_block_hash,
                 )),
@@ -965,7 +1020,14 @@ async fn build_payload(
     context: RpcApiContext,
     fork_choice_state: &ForkChoiceState,
     version: u8,
+    fcu_guard: OwnedMutexGuard<()>,
+    baseline_deadline: Instant,
 ) -> Result<u64, RpcErr> {
+    if Instant::now() >= baseline_deadline {
+        return Err(RpcErr::Internal(
+            "Initial empty baseline payload build deadline already expired".to_string(),
+        ));
+    }
     let args = BuildPayloadArgs {
         parent: fork_choice_state.head_block_hash,
         timestamp: attributes.timestamp,
@@ -993,11 +1055,23 @@ async fn build_payload(
         // so the only errors that may be returned are internal storage errors
         Err(error) => return Err(RpcErr::Internal(error.to_string())),
     };
-    context
+    let pending = match context
         .blockchain
-        .initiate_payload_build(payload, payload_id)
-        .await;
-    Ok(payload_id)
+        .reserve_payload_build_with_deadline(payload, payload_id, baseline_deadline)
+        .await
+    {
+        Ok(pending) => pending,
+        Err(ChainError::EvmError(error)) => return Err(error.into()),
+        Err(error) => return Err(RpcErr::Internal(error.to_string())),
+    };
+    // Release `fcu_guard` right after reservation (arrival sequence assigned) BEFORE
+    // awaiting blocking baseline completion so a stalled baseline never delays later FCUs.
+    drop(fcu_guard);
+    match pending.wait().await {
+        Ok(()) => Ok(payload_id),
+        Err(ChainError::EvmError(error)) => Err(error.into()),
+        Err(error) => Err(RpcErr::Internal(error.to_string())),
+    }
 }
 
 pub(crate) fn parse_v4(
@@ -1076,7 +1150,14 @@ async fn build_payload_v4(
     attributes: &PayloadAttributesV4,
     context: RpcApiContext,
     fork_choice_state: &ForkChoiceState,
+    fcu_guard: OwnedMutexGuard<()>,
+    baseline_deadline: Instant,
 ) -> Result<u64, RpcErr> {
+    if Instant::now() >= baseline_deadline {
+        return Err(RpcErr::Internal(
+            "Initial empty baseline payload build deadline already expired".to_string(),
+        ));
+    }
     // execution-apis#796: use the CL-supplied target gas limit (required on V4).
     let gas_ceil = attributes.target_gas_limit;
     let args = BuildPayloadArgs {
@@ -1106,11 +1187,21 @@ async fn build_payload_v4(
         Err(ChainError::EvmError(error)) => return Err(error.into()),
         Err(error) => return Err(RpcErr::Internal(error.to_string())),
     };
-    context
+    let pending = match context
         .blockchain
-        .initiate_payload_build(payload, payload_id)
-        .await;
-    Ok(payload_id)
+        .reserve_payload_build_with_deadline(payload, payload_id, baseline_deadline)
+        .await
+    {
+        Ok(pending) => pending,
+        Err(ChainError::EvmError(error)) => return Err(error.into()),
+        Err(error) => return Err(RpcErr::Internal(error.to_string())),
+    };
+    drop(fcu_guard);
+    match pending.wait().await {
+        Ok(()) => Ok(payload_id),
+        Err(ChainError::EvmError(error)) => Err(error.into()),
+        Err(error) => Err(RpcErr::Internal(error.to_string())),
+    }
 }
 
 #[cfg(test)]

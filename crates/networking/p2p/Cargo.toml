@@ -70,6 +70,7 @@ path = "./p2p.rs"
 [features]
 default = ["c-kzg"]
 c-kzg = ["ethrex-blockchain/c-kzg", "ethrex-common/c-kzg"]
+rocksdb = ["dep:rocksdb", "ethrex-storage/rocksdb"]
 sync-test = []
 l2 = ["dep:ethrex-storage-rollup", "dep:ethrex-l2-common"]
 test-utils = []

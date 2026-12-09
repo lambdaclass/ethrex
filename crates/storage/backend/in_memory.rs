@@ -104,6 +104,20 @@ impl StorageReadView for InMemoryReadTx {
             .cloned())
     }
 
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        if let Some(value) = self.snapshot.get(table).and_then(|t| t.get(key)) {
+            f(value.as_slice());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn prefix_iterator(
         &self,
         table: &str,

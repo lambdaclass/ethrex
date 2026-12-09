@@ -55,7 +55,10 @@ impl Hook for DefaultHook {
         }
 
         let sender_address = vm.env.origin;
-        let sender_info = vm.db.get_account(sender_address)?.info.clone();
+        let (sender_balance, sender_nonce, sender_code_hash) = {
+            let info = &vm.db.get_account(sender_address)?.info;
+            (info.balance, info.nonce, info.code_hash)
+        };
 
         // Compute intrinsic gas once and reuse it for both the min-gas-limit
         // validation and `add_intrinsic_gas` below (nothing in between mutates the
@@ -89,7 +92,7 @@ impl Hook for DefaultHook {
         let gaslimit_price_product = checked_mul_small(vm.env.gas_price, vm.env.gas_limit.into())
             .ok_or(TxValidationError::GasLimitPriceProductOverflow)?;
 
-        validate_sender_balance(vm, sender_info.balance)?;
+        validate_sender_balance(vm, sender_balance)?;
 
         // (2) INSUFFICIENT_MAX_FEE_PER_BLOB_GAS
         if let Some(tx_max_fee_per_blob_gas) = vm.env.tx_max_fee_per_blob_gas {
@@ -115,9 +118,9 @@ impl Hook for DefaultHook {
             .map_err(|_| TxValidationError::NonceIsMax)?;
 
         // check for nonce mismatch
-        if !vm.env.disable_nonce_check && sender_info.nonce != vm.env.tx_nonce {
+        if !vm.env.disable_nonce_check && sender_nonce != vm.env.tx_nonce {
             return Err(TxValidationError::NonceMismatch {
-                expected: sender_info.nonce,
+                expected: sender_nonce,
                 actual: vm.env.tx_nonce,
             }
             .into());
@@ -137,8 +140,8 @@ impl Hook for DefaultHook {
         }
 
         // (9) SENDER_NOT_EOA
-        if !vm.env.disable_sender_eoa_check && sender_info.code_hash != *EMPTY_KECCAK_HASH {
-            let code = vm.db.get_code(sender_info.code_hash)?;
+        if !vm.env.disable_sender_eoa_check && sender_code_hash != *EMPTY_KECCAK_HASH {
+            let code = vm.db.get_code(sender_code_hash)?;
             validate_sender(sender_address, code.code())?;
         }
 

@@ -1,6 +1,9 @@
 use crate::{
     TransientStorage,
-    call_frame::{CallFrame, Stack, StateJournal, StateJournalCheckpoint},
+    call_frame::{
+        CallFrame, Stack, StateJournal, StateJournalCheckpoint, return_call_frames_to_pool,
+        take_pooled_call_frames,
+    },
     db::gen_db::GeneralizedDatabase,
     debug::DebugMode,
     environment::Environment,
@@ -16,7 +19,7 @@ use crate::{
         default_hook::DefaultHook,
         hook::{Hook, VmHooks},
     },
-    memory::{CallData, Memory},
+    memory::{CallData, Memory, ReturnData},
     opcode_tracer::{LevmOpcodeTracer, OpcodeTracerCheckpoint},
     opcodes::OpCodeFn,
     precompiles::{
@@ -42,6 +45,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     mem,
+    mem::size_of,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -99,17 +103,16 @@ pub(crate) enum SubstateJournalEntry {
     AccessedSlot(Address, H256),
     SlotOriginal(Address, H256),
     CreatedAccount(Address),
-    TransientStorage {
-        key: (Address, U256),
-        prev: Option<U256>,
-    },
 }
+
+const _: () = assert!(size_of::<SubstateJournalEntry>() <= 64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SubstateCheckpoint {
     journal_len: usize,
     logs_len: usize,
     refunded_gas: u64,
+    transient_journal_len: usize,
 }
 
 #[derive(Debug, Default)]
@@ -124,8 +127,16 @@ pub struct Substate {
     fork: Fork,
     /// Accounts marked for self-destruction (deleted at end of transaction).
     selfdestruct_set: FxHashSet<Address>,
+    /// Addresses warm for the whole transaction from its start: the sender and the recipient
+    /// (or the created contract) per EIP-2929, and the coinbase from Shanghai on per EIP-3651,
+    /// in that order: `[sender, coinbase, recipient]`. A slot the transaction does not use
+    /// repeats the sender, so the check is three compares with no length. They are set before
+    /// any checkpoint exists, so no revert can make them cold, and `add_accessed_address`
+    /// never journals them. `None` on a `Substate` not built for a transaction.
+    warm_tx_addresses: Option<[Address; 3]>,
     /// Addresses accessed during execution (for EIP-2929 warm/cold gas costs).
     /// Precompiles are NOT stored here; they are warm by construction (see `is_warm_precompile`).
+    /// Neither are the transaction-entry addresses in `warm_tx_addresses`.
     accessed_addresses: AccessedAddresses,
     /// Storage slots accessed per address (for EIP-2929 warm/cold gas costs).
     pub(crate) accessed_storage_slots: AccessedStorageSlots,
@@ -138,6 +149,9 @@ pub struct Substate {
     pub refunded_gas: u64,
     /// Transient storage (EIP-1153), cleared at end of transaction.
     pub(crate) transient_storage: TransientStorage,
+    /// Separate undo journal for transient storage mutations, split out of `SubstateJournalEntry`
+    /// so that the main journal entries fit in <= 64 bytes (down from ~96B with inline transient).
+    pub(crate) transient_journal: Vec<((Address, U256), Option<U256>)>,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
     /// Reusable scratch buffer for large custom-`Crypto` `KECCAK256` (>128B) and precompile
@@ -172,12 +186,14 @@ impl Substate {
             checkpoints: Vec::new(),
             fork,
             selfdestruct_set: FxHashSet::default(),
+            warm_tx_addresses: None,
             accessed_addresses,
             accessed_storage_slots,
             initial_access_list_addresses,
             created_accounts: FxHashSet::default(),
             refunded_gas: 0,
             transient_storage: TransientStorage::default(),
+            transient_journal: Vec::new(),
             logs: Vec::new(),
             keccak_scratch: std::sync::Mutex::new(Vec::new()),
         }
@@ -199,6 +215,44 @@ impl Substate {
         (n >= 1 && u64::from(n) <= max_contiguous) || (n == 0x100 && self.fork >= Fork::Osaka)
     }
 
+    /// Whether `address` is one of the transaction-entry addresses in `warm_tx_addresses`.
+    #[inline]
+    fn is_inline_warm_address(&self, address: &Address) -> bool {
+        match &self.warm_tx_addresses {
+            // Non-short-circuit `|`: three compares and no branch between them.
+            Some([sender, coinbase, recipient]) => {
+                (sender == address) | (coinbase == address) | (recipient == address)
+            }
+            None => false,
+        }
+    }
+
+    /// Sets the sender and, from Shanghai on, the coinbase (EIP-3651) as warm for the whole
+    /// transaction. The recipient slot repeats the sender until [`Self::warm_tx_recipient`]
+    /// sets it.
+    fn warm_tx_sender_and_coinbase(&mut self, origin: Address, coinbase: Address) {
+        let coinbase = if self.fork >= Fork::Shanghai {
+            coinbase
+        } else {
+            origin
+        };
+        self.warm_tx_addresses = Some([origin, coinbase, origin]);
+    }
+
+    /// Marks the transaction's recipient, or the contract a creation transaction deploys, as
+    /// warm for the whole transaction (EIP-2929). Runs at transaction entry, before any
+    /// checkpoint. On a `Substate` not built for a transaction, or once a checkpoint is open
+    /// (where a revert must be able to undo the access), it uses the accessed set instead.
+    pub(crate) fn warm_tx_recipient(&mut self, address: Address) {
+        if self.checkpoints.is_empty()
+            && let Some([_, _, recipient]) = &mut self.warm_tx_addresses
+        {
+            *recipient = address;
+        } else {
+            self.add_accessed_address(address);
+        }
+    }
+
     /// Number of active substate backup checkpoints.
     #[inline]
     pub(crate) fn backup_depth(&self) -> usize {
@@ -213,6 +267,7 @@ impl Substate {
             journal_len: self.journal.len(),
             logs_len: self.logs.len(),
             refunded_gas: self.refunded_gas,
+            transient_journal_len: self.transient_journal.len(),
         });
     }
 
@@ -223,6 +278,7 @@ impl Substate {
     pub fn commit_backup(&mut self) {
         if self.checkpoints.pop().is_some() && self.checkpoints.is_empty() {
             self.journal.clear();
+            self.transient_journal.clear();
         }
     }
 
@@ -233,6 +289,18 @@ impl Substate {
         if let Some(cp) = self.checkpoints.pop() {
             self.refunded_gas = cp.refunded_gas;
             self.logs.truncate(cp.logs_len);
+            while self.transient_journal.len() > cp.transient_journal_len {
+                if let Some((key, prev)) = self.transient_journal.pop() {
+                    match prev {
+                        Some(val) => {
+                            self.transient_storage.insert(key, val);
+                        }
+                        None => {
+                            self.transient_storage.remove(&key);
+                        }
+                    }
+                }
+            }
             while self.journal.len() > cp.journal_len {
                 if let Some(entry) = self.journal.pop() {
                     match entry {
@@ -255,14 +323,6 @@ impl Substate {
                         SubstateJournalEntry::CreatedAccount(addr) => {
                             self.created_accounts.remove(&addr);
                         }
-                        SubstateJournalEntry::TransientStorage { key, prev } => match prev {
-                            Some(val) => {
-                                self.transient_storage.insert(key, val);
-                            }
-                            None => {
-                                self.transient_storage.remove(&key);
-                            }
-                        },
                     }
                 }
             }
@@ -390,7 +450,7 @@ impl Substate {
     /// Mark an address as accessed and return whether the address was cold.
     #[inline]
     pub fn add_accessed_address(&mut self, address: Address) -> bool {
-        if self.is_warm_precompile(&address) {
+        if self.is_warm_precompile(&address) || self.is_inline_warm_address(&address) {
             return false;
         }
         let inserted = self.accessed_addresses.insert(address);
@@ -404,7 +464,9 @@ impl Substate {
     /// Return whether an address has already been accessed.
     #[inline]
     pub fn is_address_accessed(&self, address: &Address) -> bool {
-        self.is_warm_precompile(address) || self.accessed_addresses.contains(address)
+        self.is_warm_precompile(address)
+            || self.is_inline_warm_address(address)
+            || self.accessed_addresses.contains(address)
     }
 
     /// Mark an address as a new account and return whether is was already marked.
@@ -438,10 +500,7 @@ impl Substate {
     pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
         let prev = self.transient_storage.insert((*to, *key), value);
         if !self.checkpoints.is_empty() {
-            self.journal.push(SubstateJournalEntry::TransientStorage {
-                key: (*to, *key),
-                prev,
-            });
+            self.transient_journal.push(((*to, *key), prev));
         }
     }
 
@@ -451,10 +510,7 @@ impl Substate {
             self.transient_storage.clear();
         } else {
             for (key, val) in self.transient_storage.drain() {
-                self.journal.push(SubstateJournalEntry::TransientStorage {
-                    key,
-                    prev: Some(val),
-                });
+                self.transient_journal.push((key, Some(val)));
             }
         }
     }
@@ -1412,6 +1468,9 @@ impl<'a> VM<'a> {
         // `reset_for_reuse` detaches cleanly instead of corrupting the retained view.
         root_memory.reset_for_reuse();
         memory_pool.push(root_memory);
+        // The emptied frame buffer goes to the thread's pool, so the next VM's first sub-call
+        // does not allocate it again.
+        return_call_frames_to_pool(self.call_frames);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1469,7 +1528,7 @@ impl<'a> VM<'a> {
         let preserve_top_level_backup = hooks.reads_top_level_backup();
 
         let mut vm = Self {
-            call_frames: Vec::new(),
+            call_frames: take_pooled_call_frames(),
             substate,
             state_journal: StateJournal::take_pooled(),
             db,
@@ -1880,7 +1939,9 @@ impl<'a> VM<'a> {
             root_frame_pc: usize,
             root_frame_gas_remaining: i64,
             root_frame_code_address: Address,
-            root_frame_bytecode: Option<Code>,
+            /// `Some(None)` = originally empty canonical default code; `Some(Some(code))` =
+            /// saved non-empty code; `None` = already restored (idempotent if `Drop` retries).
+            root_frame_bytecode: Option<Option<Code>>,
             root_frame_stack: Option<Vec<U256>>,
             root_frame_memory: Option<Vec<u8>>,
             root_frame_sub_return_data: Vec<u8>,
@@ -1931,8 +1992,8 @@ impl<'a> VM<'a> {
                 self.vm.current_call_frame.pc = self.root_frame_pc;
                 self.vm.current_call_frame.gas_remaining = self.root_frame_gas_remaining;
                 self.vm.current_call_frame.code_address = self.root_frame_code_address;
-                if let Some(code) = self.root_frame_bytecode.take() {
-                    self.vm.current_call_frame.bytecode = code;
+                if let Some(saved_code) = self.root_frame_bytecode.take() {
+                    self.vm.current_call_frame.bytecode = saved_code.unwrap_or_default();
                 }
                 self.vm.current_call_frame.stack.clear();
                 if let Some(saved_stack) = self.root_frame_stack.take() {
@@ -1965,20 +2026,26 @@ impl<'a> VM<'a> {
                 self.vm
                     .opcode_tracer
                     .rollback(self.saved_opcode_tracer_checkpoint.clone());
-                // Only replace `sub_return_data` if it changed during execution (avoiding
-                // dropping an untouched pre-existing `Bytes` buffer during unwind), and run
-                // after all state/DB/gas/tracer restoration has completed.
                 if (
-                    self.vm.current_call_frame.sub_return_data.as_ptr().addr(),
+                    self.vm
+                        .current_call_frame
+                        .sub_return_data
+                        .as_slice()
+                        .as_ptr()
+                        .addr(),
                     self.vm.current_call_frame.sub_return_data.len(),
                 ) != (
                     self.root_frame_sub_return_data_ptr,
                     self.root_frame_sub_return_data_len,
-                ) || self.vm.current_call_frame.sub_return_data.as_ref()
+                ) || self.vm.current_call_frame.sub_return_data.as_slice()
                     != self.root_frame_sub_return_data.as_slice()
                 {
-                    self.vm.current_call_frame.sub_return_data =
-                        Bytes::from(mem::take(&mut self.root_frame_sub_return_data));
+                    let saved = mem::take(&mut self.root_frame_sub_return_data);
+                    self.vm.current_call_frame.sub_return_data = if saved.len() <= 64 {
+                        ReturnData::from_slice(&saved)
+                    } else {
+                        ReturnData::from_bytes(Bytes::from(saved))
+                    };
                 }
                 rollback_res
             }
@@ -2019,7 +2086,16 @@ impl<'a> VM<'a> {
         let root_frame_pc = self.current_call_frame.pc;
         let root_frame_gas_remaining = self.current_call_frame.gas_remaining;
         let root_frame_code_address = self.current_call_frame.code_address;
-        let root_frame_bytecode = self.current_call_frame.bytecode.clone();
+        let root_frame_bytecode = Some(
+            if self.current_call_frame.bytecode.is_empty()
+                && self.current_call_frame.bytecode.hash
+                    == *ethrex_common::constants::EMPTY_KECCAK_HASH
+            {
+                None
+            } else {
+                Some(self.current_call_frame.bytecode.clone())
+            },
+        );
         let root_frame_stack = if self.current_call_frame.stack.is_empty() {
             None
         } else {
@@ -2029,16 +2105,17 @@ impl<'a> VM<'a> {
                 .get(self.current_call_frame.stack.offset..)
                 .map(<[U256]>::to_vec)
         };
-        // Copy non-empty return data into a plain `Vec<u8>` (empty `Vec::new()` in the common
-        // case) and record its `(ptr, len)` identity so dropping `exec_guard` on commit never
-        // invokes a custom `Bytes` destructor and rollback skips overwriting an unchanged buffer.
-        let root_frame_sub_return_data_ptr =
-            self.current_call_frame.sub_return_data.as_ptr().addr();
+        let root_frame_sub_return_data_ptr = self
+            .current_call_frame
+            .sub_return_data
+            .as_slice()
+            .as_ptr()
+            .addr();
         let root_frame_sub_return_data_len = self.current_call_frame.sub_return_data.len();
         let root_frame_sub_return_data = if self.current_call_frame.sub_return_data.is_empty() {
             Vec::new()
         } else {
-            self.current_call_frame.sub_return_data.to_vec()
+            self.current_call_frame.sub_return_data.as_slice().to_vec()
         };
         let saved_root_journal_checkpoint = self.current_call_frame.journal_checkpoint.clone();
         let saved_prep_region_backup_marker = self.prep_region_backup_marker.clone();
@@ -2070,7 +2147,7 @@ impl<'a> VM<'a> {
             root_frame_pc,
             root_frame_gas_remaining,
             root_frame_code_address,
-            root_frame_bytecode: Some(root_frame_bytecode),
+            root_frame_bytecode,
             root_frame_stack,
             root_frame_memory,
             root_frame_sub_return_data,
@@ -2108,7 +2185,7 @@ impl<'a> VM<'a> {
                     result: TxResult::Success,
                     gas_used,
                     gas_spent: gas_used,
-                    output: Bytes::new(),
+                    output: ReturnData::default(),
                 };
                 return exec_guard.vm.finalize_execution(context_result);
             }
@@ -3522,7 +3599,7 @@ impl<'a> VM<'a> {
                 result: TxResult::Revert(ExceptionalHalt::OutOfGas.into()),
                 gas_used: self.current_call_frame.gas_limit,
                 gas_spent: self.current_call_frame.gas_limit,
-                output: Bytes::new(),
+                output: ReturnData::default(),
             });
         }
 
@@ -3537,7 +3614,7 @@ impl<'a> VM<'a> {
                 result: TxResult::Revert(ExceptionalHalt::OutOfGas.into()),
                 gas_used: self.current_call_frame.gas_limit,
                 gas_spent: self.current_call_frame.gas_limit,
-                output: Bytes::new(),
+                output: ReturnData::default(),
             });
         }
 
@@ -4745,7 +4822,7 @@ impl<'a> VM<'a> {
         let mem_size_for_trace = self.current_call_frame.memory.len() as u64;
         let storage_kv = self.read_storage_for_trace(opcode);
         let return_data = if self.opcode_tracer.cfg.enable_return_data {
-            self.current_call_frame.sub_return_data.clone()
+            self.current_call_frame.sub_return_data.clone().into_bytes()
         } else {
             Bytes::new()
         };
@@ -4862,6 +4939,12 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
+        if precompile_address == precompiles::IDENTITY.address
+            && let CallData::Owned(bytes) = calldata
+        {
+            let output = precompiles::identity_with_output(bytes.len(), gas_remaining, || bytes);
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
         let is_execute = self.env.config.fork >= Fork::LStar
             && precompile_address == precompiles::EXECUTE.address;
 
@@ -4928,6 +5011,13 @@ impl<'a> VM<'a> {
         gas_remaining: &mut u64,
     ) -> Result<ContextResult, VMError> {
         let precompile_address = self.effective_precompile_address(code_address);
+        if precompile_address == precompiles::IDENTITY.address
+            && let CallData::Owned(bytes) = calldata
+        {
+            let output =
+                precompiles::identity_with_output(bytes.len(), gas_remaining, || bytes.clone());
+            return Self::handle_precompile_result(output, gas_limit, *gas_remaining);
+        }
         let is_execute = self.env.config.fork >= Fork::LStar
             && precompile_address == precompiles::EXECUTE.address;
 
@@ -5401,7 +5491,7 @@ impl<'a> VM<'a> {
         // `opcode_tracer.output` still sees intact call-tracer and state-journal rollback state.
         // gas matches geth's `executionResult.Gas` which is post-refund (`receipt.GasUsed`).
         if self.opcode_tracer.active {
-            self.opcode_tracer.output = ctx_result.output.clone();
+            self.opcode_tracer.output = ctx_result.output.clone().into_bytes();
             self.opcode_tracer.gas_used = ctx_result.gas_spent;
             self.opcode_tracer.error = match ctx_result.result {
                 TxResult::Revert(ref err) => Some(err.to_string()),
@@ -5434,7 +5524,7 @@ impl<'a> VM<'a> {
             gas_spent: ctx_result.gas_spent,
             gas_refunded: self.substate.refunded_gas,
             state_gas_used: net_state_gas_used,
-            output: std::mem::take(&mut ctx_result.output),
+            output: std::mem::take(&mut ctx_result.output).into_bytes(),
             logs,
             payer_address: None,
             frame_results: None,
@@ -5549,24 +5639,16 @@ impl Substate {
     pub fn initialize(env: &Environment, tx: &Transaction) -> Result<Substate, VMError> {
         let fork = env.config.fork;
 
-        // Add sender and recipient to accessed accounts [https://www.evm.codes/about#access_list]
-        // Precompiles are NO LONGER inserted here — they are warm by construction (see
-        // `is_warm_precompile`), removing the ~20-entry floor that used to dominate this set. The
-        // remaining working set is small (sender + coinbase + recipient + access-list/touched
-        // addresses; real p99 ~7), so a capacity of 8 covers most txs with little waste.
+        // Sender, recipient and (EIP-3651) coinbase are warm from the start of the tx
+        // [https://www.evm.codes/about#access_list]; they live in `warm_tx_addresses`, not in
+        // this set, and neither do precompiles, which are warm by construction (see
+        // `is_warm_precompile`). The set keeps access-list and touched addresses (real p99 ~7
+        // with the three entry addresses), so a capacity of 8 covers most txs with little waste.
         let mut initial_accessed_addresses =
             AccessedAddresses::with_capacity_and_hasher(8, Default::default());
         // Storage slots are ~98% empty (p95 0, p99 4), so `default()` (alloc-free until first
         // insert) beats pre-sizing, which would tax the common empty case.
         let mut initial_accessed_storage_slots = AccessedStorageSlots::default();
-
-        // Add Tx sender to accessed accounts
-        initial_accessed_addresses.insert(env.origin);
-
-        // [EIP-3651] - Add coinbase to accessed accounts after Shanghai
-        if fork >= Fork::Shanghai {
-            initial_accessed_addresses.insert(env.coinbase);
-        }
 
         // Add access lists contents to accessed accounts and accessed storage slots.
         // Iterate by reference (`Address`/`H256` are `Copy`); the old `.clone()` deep-copied
@@ -5588,12 +5670,13 @@ impl Substate {
             }
         }
 
-        let substate = Substate::from_accesses_with_list(
+        let mut substate = Substate::from_accesses_with_list(
             fork,
             initial_accessed_addresses,
             initial_accessed_storage_slots,
             initial_access_list_addresses,
         );
+        substate.warm_tx_sender_and_coinbase(env.origin, env.coinbase);
 
         Ok(substate)
     }
@@ -5610,30 +5693,45 @@ impl Substate {
         if self.checkpoints.capacity() > 64 {
             self.checkpoints.shrink_to(16);
         }
-        self.selfdestruct_set.clear();
+        if !self.selfdestruct_set.is_empty() {
+            self.selfdestruct_set.clear();
+        }
         if self.selfdestruct_set.capacity() > 64 {
             self.selfdestruct_set.shrink_to(0);
         }
-        self.accessed_addresses.clear();
+        self.warm_tx_addresses = None;
+        if !self.accessed_addresses.is_empty() {
+            self.accessed_addresses.clear();
+        }
         if self.accessed_addresses.capacity() > 256 {
             self.accessed_addresses.shrink_to(64);
         }
-        self.accessed_storage_slots.clear();
-        if self.accessed_storage_slots.capacity() > 512 {
+        if !self.accessed_storage_slots.is_empty() {
+            self.accessed_storage_slots.clear();
+        }
+        if self.accessed_storage_slots.capacity() > 256 {
             self.accessed_storage_slots.shrink_to(64);
         }
         self.initial_access_list_addresses.clear();
         if self.initial_access_list_addresses.capacity() > 64 {
             self.initial_access_list_addresses.shrink_to(0);
         }
-        self.created_accounts.clear();
+        if !self.created_accounts.is_empty() {
+            self.created_accounts.clear();
+        }
         if self.created_accounts.capacity() > 64 {
             self.created_accounts.shrink_to(0);
         }
         self.refunded_gas = 0;
-        self.transient_storage.clear();
+        if !self.transient_storage.is_empty() {
+            self.transient_storage.clear();
+        }
         if self.transient_storage.capacity() > 64 {
             self.transient_storage.shrink_to(0);
+        }
+        self.transient_journal.clear();
+        if self.transient_journal.capacity() > 64 {
+            self.transient_journal.shrink_to(0);
         }
         self.logs.clear();
         if self.logs.capacity() > 64 {
@@ -5648,16 +5746,40 @@ impl Substate {
             .clear();
     }
 
+    /// Normalizes hash-table tombstones and bounds all `Substate` buffers before parking a pooled
+    /// `Substate` across blocks so one large or reverted transaction cannot pin multi-MiB tables
+    /// or scratch buffers in thread-local storage.
+    ///
+    /// Uses `shrink_to(...)` (which inspects the underlying bucket allocation rather than
+    /// tombstone-reduced `capacity()`) so delete-to-empty rollback tables can never bypass the cap.
+    pub fn trim_scratch_for_block_pool(&mut self, max_keccak_scratch_bytes: usize) {
+        self.selfdestruct_set.clear();
+        self.selfdestruct_set.shrink_to(0);
+        self.created_accounts.clear();
+        self.created_accounts.shrink_to(0);
+        self.transient_storage.clear();
+        self.transient_storage.shrink_to(0);
+        self.accessed_addresses.clear();
+        self.accessed_addresses.shrink_to(256);
+        self.accessed_storage_slots.clear();
+        self.accessed_storage_slots.shrink_to(256);
+        self.keccak_scratch.clear_poison();
+        let buf = self
+            .keccak_scratch
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        buf.clear();
+        if buf.capacity() > max_keccak_scratch_bytes {
+            let _ = core::mem::take(buf);
+        }
+    }
+
     /// Resets a pooled `Substate` to the exact initial state produced by [`Substate::initialize`].
     pub(crate) fn reset_for_reuse(&mut self, env: &Environment, tx: &Transaction) {
         self.clear_for_pool();
-        let fork = env.config.fork;
-        self.fork = fork;
+        self.fork = env.config.fork;
 
-        self.accessed_addresses.insert(env.origin);
-        if fork >= Fork::Shanghai {
-            self.accessed_addresses.insert(env.coinbase);
-        }
+        self.warm_tx_sender_and_coinbase(env.origin, env.coinbase);
         for (address, keys) in tx.access_list() {
             self.accessed_addresses.insert(*address);
             if keys.is_empty() {
@@ -5876,6 +5998,7 @@ mod substate_pool_tests {
         pooled.reset_for_reuse(&env, &tx);
 
         assert_eq!(pooled.fork, fresh.fork);
+        assert_eq!(pooled.warm_tx_addresses, fresh.warm_tx_addresses);
         assert_eq!(pooled.refunded_gas, 0);
         assert!(pooled.journal.is_empty());
         assert!(pooled.checkpoints.is_empty());
@@ -5906,6 +6029,1018 @@ mod substate_pool_tests {
                     .map(|pv| (pv.warm, pv.original)),
                 Some((v.warm, v.original))
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn identity_owned_calldata_is_zero_copy_and_preserves_oog() -> Result<(), VMError> {
+        use crate::db::gen_db::GeneralizedDatabase;
+        use crate::errors::{DatabaseError, PrecompileError};
+        use crate::memory::CallData;
+        use ethrex_common::types::{ChainConfig, CodeMetadata, Transaction};
+        use std::sync::Arc;
+
+        struct EmptyDb;
+        impl crate::db::Database for EmptyDb {
+            fn get_account_state(
+                &self,
+                _address: Address,
+            ) -> Result<ethrex_common::types::AccountState, DatabaseError> {
+                Ok(Default::default())
+            }
+            fn get_storage_value(
+                &self,
+                _address: Address,
+                _key: H256,
+            ) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(
+                &self,
+                _code_hash: H256,
+            ) -> Result<ethrex_common::types::Code, DatabaseError> {
+                Ok(Default::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        let mut db = GeneralizedDatabase::new(Arc::new(EmptyDb));
+        let env = Environment {
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction::default());
+        let mut vm = VM::new(
+            env,
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )?;
+
+        let payload = Bytes::from(vec![0x42u8; 128]);
+        let expected_ptr = payload.as_ptr();
+        let expected_gas = crate::gas_cost::identity(payload.len())?;
+
+        // Borrowed dispatcher (`execute_precompile`): clones Bytes without copying buffer.
+        let mut gas_rem = 10_000u64;
+        let borrowed_cd = CallData::Owned(payload.clone());
+        let res = vm.execute_precompile(
+            precompiles::IDENTITY.address,
+            &borrowed_cd,
+            10_000,
+            &mut gas_rem,
+        )?;
+        assert!(res.is_success());
+        assert_eq!(res.gas_used, expected_gas);
+        assert_eq!(gas_rem, 10_000 - expected_gas);
+        assert_eq!(res.output.as_slice(), payload.as_ref());
+        assert_eq!(res.output.as_slice().as_ptr(), expected_ptr);
+
+        // Exclusive dispatcher (`execute_precompile_exclusive`): moves Bytes directly.
+        let mut gas_rem = 10_000u64;
+        let owned_cd = CallData::Owned(payload.clone());
+        let res = vm.execute_precompile_exclusive(
+            precompiles::IDENTITY.address,
+            owned_cd,
+            10_000,
+            &mut gas_rem,
+        )?;
+        assert!(res.is_success());
+        assert_eq!(res.gas_used, expected_gas);
+        assert_eq!(gas_rem, 10_000 - expected_gas);
+        assert_eq!(res.output.as_slice(), payload.as_ref());
+        assert_eq!(res.output.as_slice().as_ptr(), expected_ptr);
+
+        // OOG preserves gas_remaining and returns NotEnoughGas revert with empty output.
+        let insufficient = expected_gas - 1;
+        let mut gas_rem = insufficient;
+        let res = vm.execute_precompile(
+            precompiles::IDENTITY.address,
+            &borrowed_cd,
+            insufficient,
+            &mut gas_rem,
+        )?;
+        assert!(matches!(
+            res.result,
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::NotEnoughGas
+            )))
+        ));
+        assert_eq!(res.gas_used, insufficient);
+        assert_eq!(gas_rem, insufficient);
+        assert!(res.output.is_empty());
+
+        let mut gas_rem = insufficient;
+        let res = vm.execute_precompile_exclusive(
+            precompiles::IDENTITY.address,
+            CallData::Owned(payload),
+            insufficient,
+            &mut gas_rem,
+        )?;
+        assert!(matches!(
+            res.result,
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::Precompile(
+                PrecompileError::NotEnoughGas
+            )))
+        ));
+        assert_eq!(res.gas_used, insufficient);
+        assert_eq!(gas_rem, insufficient);
+        assert!(res.output.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn transient_journal_rollback_across_nested_checkpoints() {
+        let addr = Address::from_low_u64_be(0x1234);
+        let key1 = U256::from(1u64);
+        let key2 = U256::from(2u64);
+
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+
+        sub.push_backup();
+        sub.set_transient(&addr, &key1, U256::from(100u64));
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+
+        sub.push_backup();
+        sub.set_transient(&addr, &key1, U256::from(200u64));
+        sub.set_transient(&addr, &key2, U256::from(300u64));
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(200u64));
+        assert_eq!(sub.get_transient(&addr, &key2), U256::from(300u64));
+
+        sub.revert_backup();
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+        assert_eq!(sub.get_transient(&addr, &key2), U256::zero());
+
+        sub.commit_backup();
+        assert!(sub.transient_journal.is_empty());
+        assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+    }
+
+    #[test]
+    fn transient_journal_clear_transient_storage_reverts() {
+        let addr = Address::from_low_u64_be(0xABCD);
+        let key = U256::from(42u64);
+
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        sub.set_transient(&addr, &key, U256::from(999u64));
+
+        sub.push_backup();
+        sub.clear_transient_storage();
+        assert_eq!(sub.get_transient(&addr, &key), U256::zero());
+
+        sub.revert_backup();
+        assert_eq!(sub.get_transient(&addr, &key), U256::from(999u64));
+    }
+
+    #[test]
+    fn clear_for_pool_shrinks_oversized_accessed_storage_slots() {
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        for i in 0..300u64 {
+            sub.accessed_storage_slots.insert(
+                (Address::from_low_u64_be(i), H256::from_low_u64_be(i)),
+                SlotAccess {
+                    warm: true,
+                    original: None,
+                },
+            );
+        }
+        assert!(sub.accessed_storage_slots.capacity() > 256);
+
+        sub.clear_for_pool();
+        assert!(sub.accessed_storage_slots.is_empty());
+        assert!(sub.accessed_storage_slots.capacity() < 300);
+    }
+
+    #[test]
+    fn trim_scratch_for_block_pool_drops_oversized_keccak_scratch() {
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        sub.keccak_scratch
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(256 * 1024);
+        assert!(
+            sub.keccak_scratch
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .capacity()
+                >= 256 * 1024
+        );
+
+        sub.trim_scratch_for_block_pool(64 * 1024);
+        assert_eq!(
+            sub.keccak_scratch
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .capacity(),
+            0
+        );
+
+        // Delete-to-empty rollback tables with tombstones must also be shrunk cleanly.
+        for i in 0..512u64 {
+            sub.transient_storage
+                .insert((Address::from_low_u64_be(i), U256::from(i)), U256::one());
+            sub.accessed_addresses.insert(Address::from_low_u64_be(i));
+        }
+        for i in 0..512u64 {
+            sub.transient_storage
+                .remove(&(Address::from_low_u64_be(i), U256::from(i)));
+            sub.accessed_addresses.remove(&Address::from_low_u64_be(i));
+        }
+        assert!(sub.transient_storage.is_empty());
+        assert!(sub.accessed_addresses.is_empty());
+        sub.trim_scratch_for_block_pool(64 * 1024);
+        assert_eq!(sub.transient_storage.capacity(), 0);
+        assert!(sub.accessed_addresses.capacity() < 512);
+    }
+
+    #[test]
+    fn clear_for_pool_always_clears_subsequent_mutations() {
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        sub.refunded_gas = 42;
+        sub.clear_for_pool();
+        assert_eq!(sub.refunded_gas, 0);
+
+        sub.refunded_gas = 99;
+        sub.clear_for_pool();
+        assert_eq!(sub.refunded_gas, 0);
+    }
+
+    #[test]
+    fn reset_for_reuse_clears_transient_journal() -> Result<(), VMError> {
+        let env = Environment {
+            origin: Address::from_low_u64_be(0x1111),
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+            to: TxKind::Call(Address::from_low_u64_be(0x5555)),
+            ..Default::default()
+        });
+
+        let mut sub = Substate::initialize(&env, &tx)?;
+        sub.transient_journal.push((
+            (Address::from_low_u64_be(1), U256::from(1u64)),
+            Some(U256::from(2u64)),
+        ));
+        sub.refunded_gas = 42;
+        sub.clear_for_pool();
+        assert!(sub.transient_journal.is_empty());
+
+        sub.reset_for_reuse(&env, &tx);
+        assert!(sub.transient_journal.is_empty());
+        assert_eq!(sub.refunded_gas, 0);
+        Ok(())
+    }
+}
+
+/// Transaction-entry warmth kept out of the accessed set, the pooled `call_frames` buffer, and
+/// the warm/cold accounting of the CALL family.
+#[cfg(test)]
+mod tx_entry_warmth_and_call_frame_pool_tests {
+    use super::*;
+    use crate::call_frame::{MAX_POOLED_CALL_FRAMES, take_pooled_call_frames};
+    use crate::constants::SET_CODE_DELEGATION_BYTES;
+    use crate::errors::DatabaseError;
+    use crate::gas_cost::{
+        CALL_POSITIVE_VALUE_STIPEND, CALLCODE_POSITIVE_VALUE_STIPEND, WARM_ADDRESS_ACCESS_COST,
+        call_positive_value_cost, cold_account_access_cost,
+    };
+    use crate::opcode_handlers::{
+        OpcodeHandler,
+        system::{OpCallCodeHandler, OpCallHandler, OpDelegateCallHandler, OpStaticCallHandler},
+    };
+    use crate::utils::address_to_word;
+    use ethrex_common::evm::calculate_create_address;
+    use ethrex_common::types::{Account, ChainConfig, CodeMetadata, EIP2930Transaction, TxKind};
+    use std::sync::Arc;
+
+    const ORIGIN: u64 = 0x1100;
+    const RECIPIENT: u64 = 0x2200;
+    const COINBASE: u64 = 0x3300;
+    const OTHER: u64 = 0x4400;
+    const LISTED: u64 = 0x5500;
+    /// An account whose code is an EIP-7702 delegation to `DELEGATE`.
+    const DELEGATED: u64 = 0x6600;
+    const DELEGATE: u64 = 0x7700;
+    const NEXT_ORIGIN: u64 = 0x8800;
+    const NEXT_COINBASE: u64 = 0x9900;
+    const GAS: i64 = 1_000_000;
+
+    fn addr(n: u64) -> Address {
+        Address::from_low_u64_be(n)
+    }
+
+    struct EmptyDb;
+    impl crate::db::Database for EmptyDb {
+        fn get_account_state(
+            &self,
+            _address: Address,
+        ) -> Result<ethrex_common::types::AccountState, DatabaseError> {
+            Ok(Default::default())
+        }
+        fn get_storage_value(&self, _address: Address, _key: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+            Ok(Default::default())
+        }
+        fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    fn environment(fork: Fork) -> Environment {
+        Environment {
+            origin: addr(ORIGIN),
+            coinbase: addr(COINBASE),
+            gas_limit: 1_000_000,
+            config: crate::environment::EVMConfig::new(
+                fork,
+                crate::environment::EVMConfig::canonical_values(fork),
+            ),
+            ..Default::default()
+        }
+    }
+
+    /// The sender and the recipient hold a balance; `DELEGATED` holds a delegation to
+    /// `DELEGATE`, which does not exist. Every other address does not exist either.
+    fn database() -> GeneralizedDatabase {
+        let one_ether = U256::from(10u64).pow(U256::from(18));
+        let delegation: Vec<u8> = SET_CODE_DELEGATION_BYTES
+            .into_iter()
+            .chain(addr(DELEGATE).0)
+            .collect();
+        let delegated_code =
+            Code::from_bytecode(Bytes::from(delegation), ethrex_crypto::native_crypto());
+        let accounts: FxHashMap<Address, Account> = [
+            (
+                addr(ORIGIN),
+                Account::new(one_ether, Code::default(), 0, FxHashMap::default()),
+            ),
+            (
+                addr(RECIPIENT),
+                Account::new(one_ether, Code::default(), 0, FxHashMap::default()),
+            ),
+            (
+                addr(DELEGATED),
+                Account::new(U256::zero(), delegated_code, 0, FxHashMap::default()),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), accounts)
+    }
+
+    fn transaction(to: TxKind, access_list: Vec<(Address, Vec<H256>)>) -> Transaction {
+        Transaction::EIP2930Transaction(EIP2930Transaction {
+            to,
+            access_list,
+            gas_limit: 1_000_000,
+            ..Default::default()
+        })
+    }
+
+    fn call_to_recipient() -> Transaction {
+        transaction(TxKind::Call(addr(RECIPIENT)), Vec::new())
+    }
+
+    fn new_vm<'a>(
+        fork: Fork,
+        db: &'a mut GeneralizedDatabase,
+        tx: &'a Transaction,
+    ) -> Result<VM<'a>, VMError> {
+        VM::new(
+            environment(fork),
+            db,
+            tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+    }
+
+    /// The buffers a block executor carries from one transaction to the next.
+    #[derive(Default)]
+    struct Pools {
+        stacks: Vec<Stack>,
+        memories: Vec<Memory>,
+        initcode: Vec<InitcodeBuffer>,
+        substate: Option<Substate>,
+    }
+
+    impl Pools {
+        fn new_vm<'a>(
+            &mut self,
+            db: &'a mut GeneralizedDatabase,
+            tx: &'a Transaction,
+        ) -> Result<VM<'a>, VMError> {
+            VM::new_pooled_with_substate(
+                environment(Fork::Osaka),
+                db,
+                tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+                &mut self.stacks,
+                &mut self.memories,
+                &mut self.initcode,
+                Some(&mut self.substate),
+            )
+        }
+
+        fn reclaim(&mut self, vm: VM<'_>) {
+            vm.reclaim_into_with_substate(
+                &mut self.stacks,
+                &mut self.memories,
+                &mut self.initcode,
+                Some(&mut self.substate),
+            );
+        }
+    }
+
+    /// A sub-call frame of the current frame, sharing its memory buffer and taking its
+    /// arguments as a view of that buffer, as `generic_call` builds them.
+    fn sub_call_frame(vm: &mut VM<'_>) -> Result<CallFrame, VMError> {
+        let calldata = vm.current_call_frame.memory.calldata_view(0, 32)?;
+        let memory = vm.current_call_frame.memory.next_memory();
+        let depth = vm.call_frames.len().saturating_add(1);
+        Ok(CallFrame::new(
+            addr(RECIPIENT),
+            addr(OTHER),
+            addr(OTHER),
+            Code::default(),
+            U256::zero(),
+            calldata,
+            false,
+            0,
+            depth,
+            false,
+            false,
+            0,
+            0,
+            Stack::default(),
+            memory,
+        ))
+    }
+
+    /// Empties this thread's `call_frames` pool so a test starts from a known state.
+    fn drain_call_frames_pool() {
+        drop(take_pooled_call_frames());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CallKind {
+        Call,
+        CallCode,
+        DelegateCall,
+        StaticCall,
+    }
+
+    const CALL_KINDS: [CallKind; 4] = [
+        CallKind::Call,
+        CallKind::CallCode,
+        CallKind::DelegateCall,
+        CallKind::StaticCall,
+    ];
+
+    /// Runs one CALL-family opcode from the current frame with no arguments, no return area
+    /// and no requested gas, starting from `gas`. Returns the opcode's result and the gas it
+    /// took from the calling frame (the parent of the new frame when the call entered one).
+    fn run_call(
+        vm: &mut VM<'_>,
+        kind: CallKind,
+        target: Address,
+        value: U256,
+        gas: i64,
+    ) -> Result<(Result<OpcodeResult, VMError>, u64), VMError> {
+        let stack = &mut vm.current_call_frame.stack;
+        stack.clear();
+        // From the top: gas, target, value (CALL and CALLCODE only), arguments offset and
+        // size, return offset and size.
+        for _ in 0..4 {
+            stack.push(U256::zero())?;
+        }
+        if matches!(kind, CallKind::Call | CallKind::CallCode) {
+            stack.push(value)?;
+        }
+        stack.push(address_to_word(target))?;
+        stack.push(U256::zero())?;
+        vm.current_call_frame.gas_remaining = gas;
+        let depth = vm.call_frames.len();
+        let result = match kind {
+            CallKind::Call => OpCallHandler::eval(vm),
+            CallKind::CallCode => OpCallCodeHandler::eval(vm),
+            CallKind::DelegateCall => OpDelegateCallHandler::eval(vm),
+            CallKind::StaticCall => OpStaticCallHandler::eval(vm),
+        };
+        let caller = if vm.call_frames.len() > depth {
+            vm.call_frames.last().ok_or(InternalError::CallFrame)?
+        } else {
+            &vm.current_call_frame
+        };
+        let used = gas
+            .checked_sub(caller.gas_remaining)
+            .ok_or(InternalError::Underflow)?;
+        let used = u64::try_from(used).map_err(|_| InternalError::TypeConversion)?;
+        Ok((result, used))
+    }
+
+    fn is_out_of_gas(result: &Result<OpcodeResult, VMError>) -> bool {
+        matches!(
+            result,
+            Err(VMError::ExceptionalHalt(ExceptionalHalt::OutOfGas))
+        )
+    }
+
+    fn gas(cost: u64) -> Result<i64, VMError> {
+        i64::try_from(cost).map_err(|_| InternalError::TypeConversion.into())
+    }
+
+    /// The sender, the recipient and (from Shanghai on, EIP-3651) the coinbase are warm from
+    /// the start of the transaction without taking a slot in the accessed set.
+    #[test]
+    fn tx_entry_addresses_are_warm_without_entering_the_accessed_set() -> Result<(), VMError> {
+        for fork in [Fork::Paris, Fork::Shanghai, Fork::Osaka] {
+            let mut db = database();
+            let tx = call_to_recipient();
+            let vm = new_vm(fork, &mut db, &tx)?;
+            let substate = &vm.substate;
+            assert!(substate.accessed_addresses.is_empty(), "{fork:?}");
+            assert!(substate.is_address_accessed(&addr(ORIGIN)), "{fork:?}");
+            assert!(substate.is_address_accessed(&addr(RECIPIENT)), "{fork:?}");
+            assert_eq!(
+                substate.is_address_accessed(&addr(COINBASE)),
+                fork >= Fork::Shanghai,
+                "{fork:?}"
+            );
+            assert!(!substate.is_address_accessed(&addr(OTHER)), "{fork:?}");
+        }
+        Ok(())
+    }
+
+    /// A creation transaction warms the address it deploys to, outside the accessed set,
+    /// and still records it as created.
+    #[test]
+    fn a_creation_tx_warms_the_created_address_outside_the_accessed_set() -> Result<(), VMError> {
+        let mut db = database();
+        let tx = transaction(TxKind::Create, Vec::new());
+        let vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+        let created = calculate_create_address(addr(ORIGIN), 0);
+        assert!(vm.substate.accessed_addresses.is_empty());
+        assert!(vm.substate.is_address_accessed(&created));
+        assert!(vm.substate.is_account_created(&created));
+        assert!(!vm.substate.is_address_accessed(&addr(RECIPIENT)));
+        Ok(())
+    }
+
+    /// Inside a checkpoint, accessing a transaction-entry address reports it warm and leaves
+    /// both the accessed set and the journal untouched, so reverting the checkpoint cannot
+    /// make it cold. A cold address accessed in the same checkpoint is reverted as before.
+    #[test]
+    fn accessing_a_tx_entry_address_in_a_checkpoint_neither_inserts_nor_journals()
+    -> Result<(), VMError> {
+        let mut db = database();
+        let tx = call_to_recipient();
+        let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+        let substate = &mut vm.substate;
+        substate.push_backup();
+        for address in [ORIGIN, RECIPIENT, COINBASE] {
+            assert!(!substate.add_accessed_address(addr(address)));
+        }
+        assert!(substate.accessed_addresses.is_empty());
+        assert!(substate.journal.is_empty());
+
+        assert!(substate.add_accessed_address(addr(OTHER)));
+        assert_eq!(
+            substate.journal,
+            vec![SubstateJournalEntry::AccessedAddress(addr(OTHER))]
+        );
+        substate.revert_backup();
+        assert!(!substate.is_address_accessed(&addr(OTHER)));
+        for address in [ORIGIN, RECIPIENT, COINBASE] {
+            assert!(substate.is_address_accessed(&addr(address)));
+        }
+        Ok(())
+    }
+
+    /// Before Shanghai the coinbase is an ordinary address: cold at the start, journaled when
+    /// accessed in a checkpoint, and cold again once the checkpoint reverts.
+    #[test]
+    fn before_shanghai_the_coinbase_is_cold_and_its_access_reverts() -> Result<(), VMError> {
+        let mut db = database();
+        let tx = call_to_recipient();
+        let mut vm = new_vm(Fork::Paris, &mut db, &tx)?;
+        let substate = &mut vm.substate;
+        substate.push_backup();
+        assert!(substate.add_accessed_address(addr(COINBASE)));
+        assert_eq!(
+            substate.journal,
+            vec![SubstateJournalEntry::AccessedAddress(addr(COINBASE))]
+        );
+        substate.revert_backup();
+        assert!(!substate.is_address_accessed(&addr(COINBASE)));
+        Ok(())
+    }
+
+    /// No unset slot may match the zero address: not on a default `Substate`, not on one
+    /// built from an accessed set, not before Shanghai (where the coinbase slot is unused),
+    /// and not after `clear_for_pool`.
+    #[test]
+    fn the_zero_address_stays_cold_without_tx_entry_addresses() -> Result<(), VMError> {
+        let zero = Address::zero();
+        let tx = call_to_recipient();
+
+        let mut defaulted = Substate::default();
+        assert!(!defaulted.is_address_accessed(&zero));
+        let from_accesses = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        assert!(!from_accesses.is_address_accessed(&zero));
+        let pre_shanghai = Substate::initialize(&environment(Fork::Paris), &tx)?;
+        assert!(!pre_shanghai.is_address_accessed(&zero));
+        let mut cleared = Substate::initialize(&environment(Fork::Osaka), &tx)?;
+        cleared.clear_for_pool();
+        assert!(!cleared.is_address_accessed(&zero));
+        assert!(!cleared.is_address_accessed(&addr(ORIGIN)));
+
+        // Without transaction-entry slots, the recipient goes to the accessed set.
+        defaulted.warm_tx_recipient(addr(RECIPIENT));
+        assert!(defaulted.accessed_addresses.contains(&addr(RECIPIENT)));
+        assert!(defaulted.add_accessed_address(zero));
+        Ok(())
+    }
+
+    /// A recipient set while a checkpoint is open goes to the accessed set with a journal
+    /// entry, so reverting the checkpoint undoes it.
+    #[test]
+    fn a_recipient_warmed_inside_a_checkpoint_can_be_reverted() -> Result<(), VMError> {
+        let tx = call_to_recipient();
+        let mut substate = Substate::initialize(&environment(Fork::Osaka), &tx)?;
+        substate.push_backup();
+        substate.warm_tx_recipient(addr(RECIPIENT));
+        assert_eq!(
+            substate.journal,
+            vec![SubstateJournalEntry::AccessedAddress(addr(RECIPIENT))]
+        );
+        substate.revert_backup();
+        assert!(!substate.is_address_accessed(&addr(RECIPIENT)));
+        Ok(())
+    }
+
+    /// A pooled `Substate` reused for the next transaction warms that transaction's sender
+    /// and coinbase only, never the previous transaction's entry addresses.
+    #[test]
+    fn a_reused_substate_forgets_the_previous_tx_entry_addresses() -> Result<(), VMError> {
+        let tx = call_to_recipient();
+        let mut substate = Substate::initialize(&environment(Fork::Osaka), &tx)?;
+        substate.warm_tx_recipient(addr(RECIPIENT));
+        let next_env = Environment {
+            origin: addr(NEXT_ORIGIN),
+            coinbase: addr(NEXT_COINBASE),
+            ..environment(Fork::Osaka)
+        };
+
+        substate.clear_for_pool();
+        substate.reset_for_reuse(&next_env, &tx);
+        for address in [ORIGIN, COINBASE, RECIPIENT] {
+            assert!(!substate.is_address_accessed(&addr(address)));
+        }
+        for address in [NEXT_ORIGIN, NEXT_COINBASE] {
+            assert!(substate.is_address_accessed(&addr(address)));
+        }
+        let fresh = Substate::initialize(&next_env, &tx)?;
+        assert_eq!(substate.warm_tx_addresses, fresh.warm_tx_addresses);
+        Ok(())
+    }
+
+    /// `make_access_list` lists the transaction's access-list addresses and the addresses of
+    /// warm slots, as before: touching the coinbase adds nothing, and the sender appears only
+    /// because the access list names it.
+    #[test]
+    fn make_access_list_lists_only_access_list_addresses_and_warm_slots() -> Result<(), VMError> {
+        let slot = H256::from_low_u64_be(7);
+        let mut db = database();
+        let tx = transaction(
+            TxKind::Call(addr(RECIPIENT)),
+            vec![
+                (addr(OTHER), Vec::new()),
+                (addr(ORIGIN), Vec::new()),
+                (addr(LISTED), vec![slot]),
+            ],
+        );
+        let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+        assert!(!vm.substate.add_accessed_address(addr(COINBASE)));
+        assert!(vm.substate.add_accessed_slot(addr(RECIPIENT), slot));
+
+        let entry = |address: u64, storage_keys: Vec<H256>| AccessListEntry {
+            address: addr(address),
+            storage_keys,
+        };
+        assert_eq!(
+            vm.substate.make_access_list(),
+            vec![
+                entry(ORIGIN, Vec::new()),
+                entry(RECIPIENT, vec![slot]),
+                entry(OTHER, Vec::new()),
+                entry(LISTED, vec![slot]),
+            ]
+        );
+        Ok(())
+    }
+
+    /// The `call_frames` buffer a transaction grew on its first sub-call goes to the next
+    /// transaction on the thread, empty and with the same allocation.
+    #[test]
+    fn the_call_frames_buffer_is_reused_by_the_next_transaction() -> Result<(), VMError> {
+        drain_call_frames_pool();
+        let mut pools = Pools::default();
+        let mut db = database();
+        let tx = call_to_recipient();
+
+        let mut vm = pools.new_vm(&mut db, &tx)?;
+        assert_eq!(vm.call_frames.capacity(), 0);
+        let frame = sub_call_frame(&mut vm)?;
+        vm.add_callframe(frame);
+        vm.pop_call_frame()?;
+        let (buffer, capacity) = (vm.call_frames.as_ptr(), vm.call_frames.capacity());
+        assert!(capacity >= 8);
+        pools.reclaim(vm);
+
+        let vm = pools.new_vm(&mut db, &tx)?;
+        assert!(vm.call_frames.is_empty());
+        assert_eq!(vm.call_frames.capacity(), capacity);
+        assert_eq!(vm.call_frames.as_ptr(), buffer);
+        pools.reclaim(vm);
+        Ok(())
+    }
+
+    /// A transaction deeper than `MAX_POOLED_CALL_FRAMES` grows the buffer past it; the pool
+    /// keeps the buffer shrunk back to that size.
+    #[test]
+    fn a_deep_transaction_does_not_pin_a_large_call_frames_buffer() -> Result<(), VMError> {
+        drain_call_frames_pool();
+        let mut pools = Pools::default();
+        let mut db = database();
+        let tx = call_to_recipient();
+
+        let mut vm = pools.new_vm(&mut db, &tx)?;
+        for _ in 0..=MAX_POOLED_CALL_FRAMES {
+            let frame = sub_call_frame(&mut vm)?;
+            vm.add_callframe(frame);
+        }
+        assert!(vm.call_frames.capacity() > MAX_POOLED_CALL_FRAMES);
+        while !vm.call_frames.is_empty() {
+            vm.pop_call_frame()?;
+        }
+        pools.reclaim(vm);
+
+        let pooled = take_pooled_call_frames();
+        assert!(pooled.is_empty());
+        assert!(pooled.capacity() <= MAX_POOLED_CALL_FRAMES);
+        Ok(())
+    }
+
+    /// When execution ends in an error, the frames left in `call_frames` and the current
+    /// frame's arguments all share the root memory buffer. Reclaiming drops them before it
+    /// clears the buffer, so the buffer is cleared in place rather than replaced, and the
+    /// emptied frame buffer still reaches the pool.
+    #[test]
+    fn reclaiming_after_an_error_reuses_the_memory_buffer_and_pools_the_frames()
+    -> Result<(), VMError> {
+        drain_call_frames_pool();
+        let mut pools = Pools::default();
+        let mut db = database();
+        let tx = call_to_recipient();
+
+        let mut vm = pools.new_vm(&mut db, &tx)?;
+        vm.current_call_frame.memory.resize(1024)?;
+        for _ in 0..2 {
+            let frame = sub_call_frame(&mut vm)?;
+            vm.add_callframe(frame);
+        }
+        assert_eq!(vm.call_frames.len(), 2);
+        let buffer = vm.current_call_frame.memory.buffer_addr();
+        pools.reclaim(vm);
+
+        let [memory] = pools.memories.as_slice() else {
+            return Err(InternalError::Custom("one pooled memory expected".to_string()).into());
+        };
+        assert_eq!(memory.len(), 0);
+        assert_eq!(memory.buffer_addr(), buffer);
+        let frames = take_pooled_call_frames();
+        assert!(frames.is_empty());
+        assert!(frames.capacity() >= 2);
+        Ok(())
+    }
+
+    /// Each CALL-family opcode charges the cold cost for a cold target and marks it, with one
+    /// journal entry; a second call charges the warm cost and changes neither the set nor the
+    /// journal. The transaction-entry addresses cost the warm price from the first call and
+    /// never reach the set.
+    #[test]
+    fn call_family_charges_cold_once_then_warm() -> Result<(), VMError> {
+        let cold = cold_account_access_cost(Fork::Osaka);
+        for kind in CALL_KINDS {
+            let mut db = database();
+            let tx = call_to_recipient();
+            let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+            vm.substate.push_backup();
+
+            let (result, used) = run_call(&mut vm, kind, addr(OTHER), U256::zero(), GAS)?;
+            assert!(result.is_ok(), "{kind:?}: {result:?}");
+            assert_eq!(used, cold, "{kind:?}");
+            assert_eq!(
+                vm.substate.journal,
+                vec![SubstateJournalEntry::AccessedAddress(addr(OTHER))],
+                "{kind:?}"
+            );
+
+            let (result, used) = run_call(&mut vm, kind, addr(OTHER), U256::zero(), GAS)?;
+            assert!(result.is_ok(), "{kind:?}: {result:?}");
+            assert_eq!(used, WARM_ADDRESS_ACCESS_COST, "{kind:?}");
+            for address in [ORIGIN, RECIPIENT, COINBASE] {
+                let (result, used) = run_call(&mut vm, kind, addr(address), U256::zero(), GAS)?;
+                assert!(result.is_ok(), "{kind:?}: {result:?}");
+                assert_eq!(used, WARM_ADDRESS_ACCESS_COST, "{kind:?} {address:#x}");
+            }
+            assert_eq!(vm.substate.accessed_addresses.len(), 1, "{kind:?}");
+            assert_eq!(vm.substate.journal.len(), 1, "{kind:?}");
+        }
+        Ok(())
+    }
+
+    /// EIP-3651: a call to the coinbase costs the warm price from Shanghai on and the cold
+    /// price before it.
+    #[test]
+    fn calling_the_coinbase_is_warm_from_shanghai_on() -> Result<(), VMError> {
+        for (fork, expected) in [
+            (Fork::Paris, cold_account_access_cost(Fork::Paris)),
+            (Fork::Shanghai, WARM_ADDRESS_ACCESS_COST),
+        ] {
+            for kind in CALL_KINDS {
+                let mut db = database();
+                let tx = call_to_recipient();
+                let mut vm = new_vm(fork, &mut db, &tx)?;
+                let (result, used) = run_call(&mut vm, kind, addr(COINBASE), U256::zero(), GAS)?;
+                assert!(result.is_ok(), "{fork:?} {kind:?}: {result:?}");
+                assert_eq!(used, expected, "{fork:?} {kind:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A CALL-family opcode that runs out of gas on its static cost leaves a cold target cold,
+    /// with the accessed set and the journal unchanged, and a warm target warm. With exactly
+    /// the cold cost the call goes through and marks the target.
+    #[test]
+    fn call_family_out_of_gas_leaves_the_target_as_it_was() -> Result<(), VMError> {
+        let cold = cold_account_access_cost(Fork::Osaka);
+        for kind in CALL_KINDS {
+            let mut db = database();
+            let tx = call_to_recipient();
+            let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+            vm.substate.push_backup();
+
+            let (result, _) = run_call(&mut vm, kind, addr(OTHER), U256::zero(), gas(cold - 1)?)?;
+            assert!(is_out_of_gas(&result), "{kind:?}: {result:?}");
+            assert!(!vm.substate.is_address_accessed(&addr(OTHER)), "{kind:?}");
+            assert!(vm.substate.accessed_addresses.is_empty(), "{kind:?}");
+            assert!(vm.substate.journal.is_empty(), "{kind:?}");
+
+            let warm_minus_one = gas(WARM_ADDRESS_ACCESS_COST - 1)?;
+            let (result, _) = run_call(&mut vm, kind, addr(ORIGIN), U256::zero(), warm_minus_one)?;
+            assert!(is_out_of_gas(&result), "{kind:?}: {result:?}");
+            assert!(vm.substate.is_address_accessed(&addr(ORIGIN)), "{kind:?}");
+
+            let (result, used) = run_call(&mut vm, kind, addr(OTHER), U256::zero(), gas(cold)?)?;
+            assert!(result.is_ok(), "{kind:?}: {result:?}");
+            assert_eq!(used, cold, "{kind:?}");
+            assert!(vm.substate.is_address_accessed(&addr(OTHER)), "{kind:?}");
+        }
+        Ok(())
+    }
+
+    /// EIP-7702: a call to a delegated account charges the delegate's access on top of the
+    /// target's and marks the delegate, and the next call pays the warm price for both.
+    /// Running out of gas on the delegate's access leaves the delegate cold.
+    #[test]
+    fn a_zero_value_call_to_a_delegated_account_resolves_the_delegate() -> Result<(), VMError> {
+        let cold = cold_account_access_cost(Fork::Osaka);
+        for kind in CALL_KINDS {
+            let mut db = database();
+            let tx = call_to_recipient();
+            let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+            let (result, used) = run_call(&mut vm, kind, addr(DELEGATED), U256::zero(), GAS)?;
+            assert!(result.is_ok(), "{kind:?}: {result:?}");
+            assert_eq!(used, 2 * cold, "{kind:?}");
+            assert!(vm.substate.is_address_accessed(&addr(DELEGATE)), "{kind:?}");
+            let (result, used) = run_call(&mut vm, kind, addr(DELEGATED), U256::zero(), GAS)?;
+            assert!(result.is_ok(), "{kind:?}: {result:?}");
+            assert_eq!(used, 2 * WARM_ADDRESS_ACCESS_COST, "{kind:?}");
+
+            let mut db = database();
+            let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+            vm.substate.push_backup();
+            let short = gas(2 * cold - 1)?;
+            let (result, _) = run_call(&mut vm, kind, addr(DELEGATED), U256::zero(), short)?;
+            assert!(is_out_of_gas(&result), "{kind:?}: {result:?}");
+            assert!(
+                !vm.substate.is_address_accessed(&addr(DELEGATE)),
+                "{kind:?}"
+            );
+            assert!(
+                !vm.substate
+                    .journal
+                    .contains(&SubstateJournalEntry::AccessedAddress(addr(DELEGATE))),
+                "{kind:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// EIP-7702 with value: CALL and CALLCODE to a delegated account charge the value cost
+    /// and both accesses, then enter a frame that runs the delegate's code, in the target's
+    /// context for CALL and in the caller's for CALLCODE.
+    #[test]
+    fn a_value_call_to_a_delegated_account_runs_the_delegate_code() -> Result<(), VMError> {
+        let fork = Fork::Osaka;
+        let cold = cold_account_access_cost(fork);
+        for (kind, context) in [(CallKind::Call, DELEGATED), (CallKind::CallCode, RECIPIENT)] {
+            let mut db = database();
+            let tx = call_to_recipient();
+            let mut vm = new_vm(fork, &mut db, &tx)?;
+            let (result, used) = run_call(&mut vm, kind, addr(DELEGATED), U256::one(), GAS)?;
+            assert!(result.is_ok(), "{kind:?}: {result:?}");
+            assert_eq!(used, 2 * cold + call_positive_value_cost(fork), "{kind:?}");
+            assert_eq!(vm.call_frames.len(), 1, "{kind:?}");
+            assert_eq!(
+                vm.current_call_frame.code_address,
+                addr(DELEGATE),
+                "{kind:?}"
+            );
+            assert_eq!(vm.current_call_frame.to, addr(context), "{kind:?}");
+            assert_eq!(vm.current_call_frame.msg_value, U256::one(), "{kind:?}");
+            // The value stipend goes to the new frame without being charged to the caller.
+            let stipend = match kind {
+                CallKind::Call => CALL_POSITIVE_VALUE_STIPEND,
+                _ => CALLCODE_POSITIVE_VALUE_STIPEND,
+            };
+            assert_eq!(
+                vm.current_call_frame.gas_remaining,
+                gas(stipend)?,
+                "{kind:?}"
+            );
+            assert!(vm.substate.is_address_accessed(&addr(DELEGATE)), "{kind:?}");
         }
         Ok(())
     }
