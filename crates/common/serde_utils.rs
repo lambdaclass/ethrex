@@ -601,6 +601,34 @@ pub mod bool {
     }
 }
 
+/// Appends `"0x"` followed by lowercase SIMD-encoded hex for `bytes` into `out`.
+pub fn push_hex_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(b"0x");
+    let start = out.len();
+    out.resize(start + bytes.len() * 2, 0);
+    let _ = hex_simd::encode(
+        bytes,
+        hex_simd::Out::from_slice(&mut out[start..]),
+        hex_simd::AsciiCase::Lower,
+    );
+}
+
+/// Writes `bytes` as `0x`-prefixed lowercase hex into `out`, which takes exactly
+/// `2 + 2 * bytes.len()` bytes, using SIMD.
+///
+/// # Panics
+///
+/// If `out` is shorter than that.
+pub fn write_hex_prefixed(out: &mut [u8], bytes: &[u8]) {
+    let (prefix, hex) = out.split_at_mut(2);
+    prefix.copy_from_slice(b"0x");
+    let _ = hex_simd::encode(
+        bytes,
+        hex_simd::Out::from_slice(hex),
+        hex_simd::AsciiCase::Lower,
+    );
+}
+
 pub mod bytes48 {
     use super::*;
 

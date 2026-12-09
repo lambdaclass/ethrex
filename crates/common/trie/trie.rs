@@ -140,6 +140,12 @@ impl Trie {
         self.db.as_ref()
     }
 
+    /// The database the trie reads its nodes from, giving up the trie and anything it holds in
+    /// memory.
+    pub fn into_db(self) -> Box<dyn TrieDB> {
+        self.db
+    }
+
     /// Retrieve an RLP-encoded value from the trie given its RLP-encoded path.
     pub fn get(&self, pathrlp: &[u8]) -> Result<Option<ValueRLP>, TrieError> {
         let path = Nibbles::from_bytes(pathrlp);

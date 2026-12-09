@@ -77,6 +77,7 @@ pub mod rlp;
 pub mod store;
 pub mod trie;
 pub mod utils;
+pub mod witness_cache;
 
 pub use api::{CfStats, RocksDbStats};
 pub use layering::apply_prefix;
@@ -87,6 +88,7 @@ pub use store::{
     default_rocksdb_block_cache_size, encode_code, has_valid_db, hash_address, hash_key,
     read_chain_id_from_db, rocksdb_block_cache_size_for,
 };
+pub use witness_cache::{WitnessCache, WitnessPublisher, WitnessSlot, WitnessWaiter};
 
 /// Store Schema Version, must be updated on any breaking change.
 ///
