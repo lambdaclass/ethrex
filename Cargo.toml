@@ -180,3 +180,30 @@ libssz-derive = "0.3.0"
 
 [workspace.lints.clippy]
 redundant_clone = "warn"
+
+# TEMPORARY FORK (remove once upstreamed or replaced by ethrexdb):
+# Pins `librocksdb-sys 0.17.3+10.4.2` to `lambdaclass/rust-rocksdb`
+# (`ethrex/io-uring-coroutines-v1`) solely to carry the minimal upstream RocksDB 10.4.2
+# C++20 `io_uring` coroutine hardening patches and minimal header-only `<coroutine>` shim:
+#   - Scoped C++20 `USE_COROUTINES=1` build under `io-uring` on Linux in
+#     `librocksdb-sys/build.rs` (zero global `CXXFLAGS` leak into SP1/L2, liburing >= 2.1
+#     probe forwarding `include_paths`, `cargo:rerun-if-changed` tracking).
+#   - Seccomp `EPERM` / per-thread ring failure fallback (`SupportedOps::kAsyncIO` gated on
+#     `thread_local_io_urings_ != nullptr` + synchronous `Read()` fallback in `ReadAsync`).
+#   - Refcounted, mutex-guarded `PosixIOUring` for safe cross-thread `Poll` / `AbortIO` and
+#     `inflight_async` ring isolation from `MultiRead`.
+#   - `-EINTR` / `-EAGAIN` retry in `PosixFileSystem::Poll` / `AbortIO` / `MultiRead`
+#     (instead of `abort()` on signals), zero-alloc `AbortIO` with shared two-completion
+#     state and deferred callbacks, and `MultiRead` short-submit neutralization + drain.
+#   - `sqe == nullptr` guard, pre-SQE handle allocation, post-submit `*io_handle` publication
+#     in `ReadAsync`, and shared-ring NOP flushing/skipping.
+#   - Short-read completion loop with genuine EOF detection in `PosixFileSystem::Poll`.
+#   - Pre-allocated `AsyncFileReader::io_handles_`, `extern "C"` termination barrier and
+#     `strdup` OOM check in `rocksdb_batched_multi_get_cf`, and `FilePickerMultiGet::fp_ctx_array_{}`.
+#
+# Any future engineer or agent upgrading `rocksdb` / `librocksdb-sys` should check whether
+# these fixes have landed upstream in `facebook/rocksdb` + `rust-rocksdb/rust-rocksdb` and
+# drop this `[patch.crates-io]` block (and the matching `deny.toml` `allow-git` entry) as
+# soon as they have, or once `ethrexdb` owns live state.
+[patch.crates-io]
+librocksdb-sys = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "2091be6bbae86c9ca0e5c49ce5ce4d61c04097f2" }
