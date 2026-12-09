@@ -199,6 +199,8 @@ summary=$(
     echo "Release notes: https://github.com/eth-act/ere/compare/$old_tag...$new_tag"
     echo
     echo "**Before merging:** PR CI does not build the guest ELFs. This workflow dispatches \`tag_release.yaml\` on the branch, which builds all three guests and dry-runs the release assets without publishing; check that run. Also review any openvm \`[patch]\` tables and toolchain overrides, which past bumps have broken and this script does not touch."
+    echo
+    echo "Even when the ZisK SDK version does not change, this bump moves the ZisK compiler and server images. Review what \`ere-compiler-zisk\` now passes to cargo against the flags \`tag_release.yaml\` forwards in \`ERE_RUSTFLAGS\`, and check the dry run's ZisK build, fixture run and proving-emulator build alongside SP1 and OpenVM, and the ZisK guest's emulator cost (\`ziskemu -X\`, see \`crates/guest-program-v2/bin/zisk/README.md\`)."
 )
 echo "$summary"
 if [[ -n ${BUMP_ERE_SUMMARY:-} ]]; then

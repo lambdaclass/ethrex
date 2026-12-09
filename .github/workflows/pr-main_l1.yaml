@@ -314,7 +314,13 @@ jobs:
       - name: Read the workspace's toolchain
         id: toolchain
         run: |
-          echo "channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+          if [ -z "$channel" ] || [[ $channel == *$'\n'* ]]; then
+            echo "::error::crates/guest-program-v2/rust-toolchain.toml does not name exactly one channel"
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
@@ -328,7 +334,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run the host tests
-        run: cargo test --release --workspace --exclude fuzz-diff
+        run: cargo test --locked --release --workspace --exclude fuzz-diff
 
   # The Test job runs the blockchain EF tests on an in-memory store, whose flat state
   # cache budget is zero, so blocks never go through the cache a node keeps across
@@ -681,7 +687,7 @@ jobs:
     # "Test" is a required check, don't change the name
     name: Test
     runs-on: ubuntu-26.04
-    needs: [detect-changes, test]
+    needs: [detect-changes, test, guest-program-v2-tests]
     # Make sure this job runs even if the previous jobs failed or were skipped
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && always() }}
     steps:
@@ -691,6 +697,17 @@ jobs:
             echo "Job Test failed"
             exit 1
           fi
+
+          # This job runs only once detect-changes has succeeded, so a skipped
+          # guest-program-v2-tests can only come from its own gate: a merge queue
+          # run, or a pull request that does not touch crates/guest-program-v2.
+          case "${{ needs.guest-program-v2-tests.result }}" in
+            success|skipped) ;;
+            *)
+              echo "guest-program-v2 host tests did not succeed"
+              exit 1
+              ;;
+          esac
 
   check-cargo-locks:
     name: Check Cargo.lock
