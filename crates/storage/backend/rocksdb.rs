@@ -5985,18 +5985,26 @@ pub(crate) mod tests {
         let opened_barrier = std::sync::Barrier::new(POSITIVE_CONTROL + 1);
         let release_barrier = std::sync::Barrier::new(POSITIVE_CONTROL + 1);
         let opened_while_alive = std::thread::scope(|scope| {
-            for range in take_ranges(POSITIVE_CONTROL) {
-                let (opened_barrier, release_barrier, raw_read) =
-                    (&opened_barrier, &release_barrier, &raw_read);
-                scope.spawn(move || {
-                    raw_read(range);
-                    opened_barrier.wait();
-                    release_barrier.wait();
-                });
-            }
+            let handles: Vec<_> = take_ranges(POSITIVE_CONTROL)
+                .map(|range| {
+                    let (opened_barrier, release_barrier, raw_read) =
+                        (&opened_barrier, &release_barrier, &raw_read);
+                    scope.spawn(move || {
+                        raw_read(range);
+                        opened_barrier.wait();
+                        release_barrier.wait();
+                    })
+                })
+                .collect();
             opened_barrier.wait();
             let active = io_uring_rings().saturating_sub(before);
             release_barrier.wait();
+            // Explicitly join every ScopedJoinHandle so pthread_join waits for RocksDB's
+            // pthread_key TLS destructors (DeletePosixIOUring -> io_uring_queue_exit) to finish
+            // closing the ring fds before checking io_uring_rings() below.
+            for handle in handles {
+                handle.join().unwrap();
+            }
             active
         });
         assert!(
