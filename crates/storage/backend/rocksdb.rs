@@ -166,10 +166,12 @@ pub(crate) enum ReadLane {
 ///
 /// With `io_uring` enabled, RocksDB serves the file reads of a batched read through an
 /// `io_uring` instance it creates for the calling thread, on that thread's first batched read
-/// that misses the block cache. When the thread exits, the bundled RocksDB frees the instance's
-/// memory but never tears the ring down, so the ring's file descriptor and its locked kernel
-/// memory stay allocated until the process exits: every short-lived thread that issues a
-/// batched read leaks one ring. Point reads and iterators read with `pread` and create none.
+/// that misses the block cache. Unpatched upstream RocksDB frees the instance's memory on thread
+/// exit without calling `io_uring_queue_exit`, leaking the ring's file descriptor and locked
+/// kernel memory until process exit. Our pinned `librocksdb-sys` fork tears down per-thread rings
+/// cleanly on thread exit, while routing batched reads onto a bounded pool of persistent threads
+/// still bounds concurrent live rings and avoids per-thread `io_uring_setup` / teardown churn.
+/// Point reads and iterators read with `pread` and create none.
 ///
 /// So `batched` runs on the calling thread only when that thread is a batched-read thread or
 /// one of the bounded set of registered threads that live as long as the process (see
@@ -5979,26 +5981,40 @@ pub(crate) mod tests {
             "{pool_rings} rings for {pool_threads} threads"
         );
 
+        struct CancelOnDrop<'a>(&'a Rendezvous, &'a Rendezvous);
+        impl Drop for CancelOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.cancel();
+                self.1.cancel();
+            }
+        }
+
         // Positive control: batched reads run straight on threads open per-thread io_uring rings
         // while those threads are alive, and patched RocksDB tears them down cleanly on exit.
         let before = io_uring_rings();
-        let opened_barrier = std::sync::Barrier::new(POSITIVE_CONTROL + 1);
-        let release_barrier = std::sync::Barrier::new(POSITIVE_CONTROL + 1);
+        let opened_rv = Rendezvous::new(POSITIVE_CONTROL + 1);
+        let release_rv = Rendezvous::new(POSITIVE_CONTROL + 1);
         let opened_while_alive = std::thread::scope(|scope| {
-            let handles: Vec<_> = take_ranges(POSITIVE_CONTROL)
-                .map(|range| {
-                    let (opened_barrier, release_barrier, raw_read) =
-                        (&opened_barrier, &release_barrier, &raw_read);
-                    scope.spawn(move || {
-                        raw_read(range);
-                        opened_barrier.wait();
-                        release_barrier.wait();
-                    })
-                })
-                .collect();
-            opened_barrier.wait();
+            let mut handles = Vec::with_capacity(POSITIVE_CONTROL);
+            for range in take_ranges(POSITIVE_CONTROL) {
+                let (opened_rv, release_rv, raw_read) = (&opened_rv, &release_rv, &raw_read);
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let guard = CancelOnDrop(opened_rv, release_rv);
+                    raw_read(range);
+                    opened_rv.wait();
+                    release_rv.wait();
+                    std::mem::forget(guard);
+                }) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => {
+                        opened_rv.cancel();
+                        release_rv.cancel();
+                    }
+                }
+            }
+            opened_rv.wait();
             let active = io_uring_rings().saturating_sub(before);
-            release_barrier.wait();
+            release_rv.wait();
             // Explicitly join every ScopedJoinHandle so pthread_join waits for RocksDB's
             // pthread_key TLS destructors (DeletePosixIOUring -> io_uring_queue_exit) to finish
             // closing the ring fds before checking io_uring_rings() below.
@@ -6007,6 +6023,10 @@ pub(crate) mod tests {
             }
             active
         });
+        assert!(
+            !opened_rv.cancelled() && !release_rv.cancelled(),
+            "positive-control readers did not all reach the live-ring rendezvous"
+        );
         assert!(
             opened_while_alive >= POSITIVE_CONTROL / 2,
             "{opened_while_alive} rings opened by {POSITIVE_CONTROL} live readers: io_uring is \
@@ -6020,8 +6040,49 @@ pub(crate) mod tests {
 
         let rings = io_uring_rings();
         for (name, read) in entry_points {
-            for range in take_ranges(READERS_PER_ENTRY_POINT) {
-                read_on_new_thread(read, range);
+            let all_ranges: Vec<usize> = take_ranges(READERS_PER_ENTRY_POINT).collect();
+            for wave in all_ranges.chunks(POSITIVE_CONTROL) {
+                let wave_opened = Rendezvous::new(wave.len() + 1);
+                let wave_release = Rendezvous::new(wave.len() + 1);
+                let live_rings = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(wave.len());
+                    for &range in wave {
+                        let (wave_opened, wave_release, backend) =
+                            (&wave_opened, &wave_release, &backend);
+                        let keys = range_keys(range);
+                        match std::thread::Builder::new().spawn_scoped(scope, move || {
+                            let guard = CancelOnDrop(wave_opened, wave_release);
+                            let key_slices: Vec<&[u8]> =
+                                keys.iter().map(|key| key.as_slice()).collect();
+                            let found = read(backend, &key_slices);
+                            assert_eq!(found, KEYS);
+                            wave_opened.wait();
+                            wave_release.wait();
+                            std::mem::forget(guard);
+                        }) {
+                            Ok(handle) => handles.push(handle),
+                            Err(_) => {
+                                wave_opened.cancel();
+                                wave_release.cancel();
+                            }
+                        }
+                    }
+                    wave_opened.wait();
+                    let during = io_uring_rings();
+                    wave_release.wait();
+                    for handle in handles {
+                        handle.join().unwrap();
+                    }
+                    during
+                });
+                assert!(
+                    !wave_opened.cancelled() && !wave_release.cancelled(),
+                    "{name}: short-lived readers did not reach the live-ring rendezvous"
+                );
+                assert_eq!(
+                    live_rings, rings,
+                    "{name}: live short-lived readers opened rings on caller threads"
+                );
             }
             assert_eq!(
                 io_uring_rings(),
