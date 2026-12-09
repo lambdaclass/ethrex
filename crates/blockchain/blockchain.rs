@@ -185,14 +185,14 @@ const STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM: usize = 8;
 const STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM: usize = 2;
 // Bounded FIFO message batch popped per shard claim while routing is still open, so a large
 // burst on one shard cannot monopolize SIGMA's 1-worker warming budget or starve peer shards.
-/// Minimum initial per-shard `state_trie` write/lookup duration that counts as cold-store
-/// `ACCOUNT_TRIE` latency for enabling batched shard-inbox `prefetch_sorted`.
+/// Minimum initial per-shard `state_trie` lookup/write duration (excluding trie open) that
+/// counts as cold-store `ACCOUNT_TRIE` latency for enabling batched shard-inbox `prefetch_sorted`.
 const ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD: std::time::Duration =
-    std::time::Duration::from_micros(200);
+    std::time::Duration::from_micros(600);
 /// Distinct shards that must observe a cold `ACCOUNT_TRIE` sample in a block before enabling
-/// batched shard-inbox `ACCOUNT_TRIE` prefetch (prevents a single OS preemption on a warm host
-/// from tripping batching).
-const ACCOUNT_TRIE_COLD_MIN_SHARDS: u32 = 2;
+/// batched shard-inbox `ACCOUNT_TRIE` prefetch (prevents transient OS preemptions on warm
+/// 16-core hosts from tripping batching).
+const ACCOUNT_TRIE_COLD_MIN_SHARDS: u32 = 4;
 /// Minimum number of distinct unseen `ProcessAccount` prefixes in a shard's inbox quantum
 /// required to issue a batched `state_trie.prefetch_sorted` call.
 const ACCOUNT_TRIE_INBOX_PREFETCH_MIN_BATCH: usize = 2;
@@ -12734,10 +12734,9 @@ impl ShardState {
             } => {
                 let mut dirty_buckets = 0u16;
 
-                let sample_start = (!self.sampled_account_trie_latency
-                    && !scheduler.account_trie_is_cold())
-                .then(std::time::Instant::now);
-                let mut touched_state_trie = false;
+                let should_sample =
+                    !self.sampled_account_trie_latency && !scheduler.account_trie_is_cold();
+                let mut sampled_elapsed: Option<std::time::Duration> = None;
 
                 // Load parent account state once per account. Prefer the authoritative state
                 // already cached in `CachingDatabase` / `FlatStateCache`, falling back to
@@ -12746,9 +12745,12 @@ impl ShardState {
                 if !self.accounts.contains_key(&prefix) {
                     let state_trie = self.state_trie_mut()?;
                     if !already_prefetched && info.is_none() && !account_storage.is_empty() {
-                        touched_state_trie = true;
+                        let t0 = should_sample.then(std::time::Instant::now);
                         let _ =
                             state_trie.prefetch_sorted(&[Nibbles::from_bytes(prefix.as_bytes())]);
+                        if let Some(t0) = t0 {
+                            sampled_elapsed = Some(t0.elapsed());
+                        }
                     }
                     let account_state = match parent_state {
                         Some(cached) => {
@@ -12758,10 +12760,17 @@ impl ShardState {
                             }
                             #[cfg(debug_assertions)]
                             {
+                                let t0 = (should_sample && sampled_elapsed.is_none())
+                                    .then(std::time::Instant::now);
                                 let from_trie = match state_trie.get(prefix.as_bytes())? {
                                     Some(rlp) => AccountState::decode(&rlp)?,
                                     None => AccountState::default(),
                                 };
+                                if let Some(t0) = t0
+                                    && t0.elapsed() >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD
+                                {
+                                    sampled_elapsed = Some(t0.elapsed());
+                                }
                                 debug_assert_eq!(
                                     cached, from_trie,
                                     "cached parent AccountState diverged from state_trie for {prefix:?}"
@@ -12770,14 +12779,26 @@ impl ShardState {
                             cached
                         }
                         None => {
-                            touched_state_trie = true;
                             #[cfg(test)]
                             if let Some(counters) = test_counters {
                                 counters
                                     .state_trie_fallbacks
                                     .fetch_add(1, Ordering::Release);
                             }
-                            match state_trie.get(prefix.as_bytes())? {
+                            let t0 = (should_sample && sampled_elapsed.is_none())
+                                .then(std::time::Instant::now);
+                            let rlp_res = state_trie.get(prefix.as_bytes());
+                            if let Some(t0) = t0 {
+                                let elapsed = t0.elapsed();
+                                // `state_trie.get` can hit `ACCOUNT_FLATKEYVALUE` directly without
+                                // traversing trie nodes; only consume the shard sample here if it
+                                // already proved cold latency, otherwise leave the sample for the
+                                // subsequent `write_account_to_state_trie`.
+                                if elapsed >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD {
+                                    sampled_elapsed = Some(elapsed);
+                                }
+                            }
+                            match rlp_res? {
                                 Some(rlp) => AccountState::decode(&rlp)?,
                                 None => AccountState::default(),
                             }
@@ -12800,17 +12821,26 @@ impl ShardState {
                     acct.balance = info.balance;
                     acct.code_hash = info.code_hash;
                     let acct_snapshot = *acct;
-                    let write_res = self.write_account_to_state_trie(prefix, acct_snapshot);
-                    if let Some(t0) = sample_start {
+                    if should_sample && sampled_elapsed.is_none() {
+                        let _ = self.state_trie_mut()?;
+                        let t0 = std::time::Instant::now();
+                        let write_res = self.write_account_to_state_trie(prefix, acct_snapshot);
+                        sampled_elapsed = Some(t0.elapsed());
                         self.sampled_account_trie_latency = true;
-                        if t0.elapsed() >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD {
+                        if sampled_elapsed.is_some_and(|d| d >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD)
+                        {
                             scheduler.note_cold_account_trie_shard(self.index);
                         }
+                        write_res?;
+                    } else {
+                        self.write_account_to_state_trie(prefix, acct_snapshot)?;
                     }
-                    write_res?;
-                } else if touched_state_trie && let Some(t0) = sample_start {
+                }
+                if let Some(elapsed) = sampled_elapsed
+                    && !self.sampled_account_trie_latency
+                {
                     self.sampled_account_trie_latency = true;
-                    if t0.elapsed() >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD {
+                    if elapsed >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD {
                         scheduler.note_cold_account_trie_shard(self.index);
                     }
                 }
@@ -22908,22 +22938,20 @@ mod fcu_pool_maintenance_tests {
             .expect("trie_ctx");
         let scheduler = MerkleScheduler::new(trie_ctx.clone(), budgets, false, true);
 
-        // 1. Cold gate requires `ACCOUNT_TRIE_COLD_MIN_SHARDS` (2) distinct shards.
+        // 1. Cold gate requires `ACCOUNT_TRIE_COLD_MIN_SHARDS` (4) distinct shards.
         assert!(!scheduler.account_trie_is_cold());
         scheduler.note_cold_account_trie_shard(0);
-        assert!(
-            !scheduler.account_trie_is_cold(),
-            "a single cold shard sample must not trip block-wide batching"
-        );
         scheduler.note_cold_account_trie_shard(0);
+        scheduler.note_cold_account_trie_shard(3);
+        scheduler.note_cold_account_trie_shard(7);
         assert!(
             !scheduler.account_trie_is_cold(),
-            "duplicate samples on the same shard must not count as two distinct shards"
+            "fewer than ACCOUNT_TRIE_COLD_MIN_SHARDS distinct cold shards must not arm batching"
         );
-        scheduler.note_cold_account_trie_shard(3);
+        scheduler.note_cold_account_trie_shard(12);
         assert!(
             scheduler.account_trie_is_cold(),
-            "two distinct cold shards must arm batched ACCOUNT_TRIE inbox prefetch"
+            "four distinct cold shards must arm batched ACCOUNT_TRIE inbox prefetch"
         );
 
         // 2. Duplicate/single unseen prefixes below `ACCOUNT_TRIE_INBOX_PREFETCH_MIN_BATCH`
@@ -23135,8 +23163,9 @@ mod fcu_pool_maintenance_tests {
         let run_populated = |cold_enabled: bool| -> (H256, Vec<TrieNode>) {
             let sched = MerkleScheduler::new(populated_ctx.clone(), budgets, false, true);
             if cold_enabled {
-                sched.note_cold_account_trie_shard(0);
-                sched.note_cold_account_trie_shard(1);
+                for s in 0..4u8 {
+                    sched.note_cold_account_trie_shard(s);
+                }
             }
             let mut sh = ShardState::new(0, populated_ctx.clone(), false);
             for &idx in &[4usize, 1, 5, 0, 3] {
@@ -23162,13 +23191,19 @@ mod fcu_pool_maintenance_tests {
                 .expect("populated step");
             assert!(sh.inbox_carryover.is_empty());
             let st = sh.take_or_open_state_trie().expect("populated state trie");
-            let root_hash = st.hash_no_commit(&NativeCrypto);
-            let (_, nodes) = collect_trie(0, st).expect("collect populated trie");
+            let (subroot, nodes) = collect_trie(0, st).expect("collect populated trie");
+            let root_hash = Node::Branch(subroot)
+                .compute_hash(&NativeCrypto)
+                .finalize(&NativeCrypto);
             (root_hash, nodes)
         };
 
         let (unbatched_root, unbatched_nodes) = run_populated(false);
         let (batched_root, batched_nodes) = run_populated(true);
+        assert!(
+            !unbatched_nodes.is_empty(),
+            "populated parent trie updates must emit changed nodes during collect_trie"
+        );
         assert_eq!(batched_root, unbatched_root);
         assert_eq!(batched_nodes, unbatched_nodes);
     }
