@@ -1853,6 +1853,7 @@ impl Drop for TestDropHook {
 /// kept so execution can take its result instead of running it again: what it read, what it
 /// changed, and its outcome.
 pub struct WarmedTx {
+    #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
     sender: Address,
     sender_nonce: Option<u64>,
     account_reads: Vec<AccountReadCheck>,
@@ -4246,6 +4247,7 @@ impl SpeculativeSlotIndex {
     /// - no uncommitted omitted writer lies before `consumer_pos` (`omitted_min_tx < consumer_pos`
     ///   while `min_tx <= omitted_max_tx`), and
     /// - that latest live writer has a different sender than `consumer_sender`.
+    ///
     /// Stopping at the latest live writer prevents falling back past a newer same-sender write to
     /// an older cross-sender write.
     #[inline]
@@ -11996,12 +11998,12 @@ impl LEVM {
                     let overlay_arg: Option<&()> = None;
                     warmed_tx.apply(db, block.header.coinbase, overlay_arg)?
                 }
-                rejected => {
+                _rejected => {
                     // If Core 0 rejected a taken capture (`holds() == false`), lock-free
                     // invalidate its specific producer generation so neither a delayed publisher
                     // nor an already-published entry can expose the rejected capture's writes.
                     #[cfg(feature = "rayon")]
-                    if let (Some(warmed), Some(rejected_tx)) = (reusable, rejected) {
+                    if let (Some(warmed), Some(rejected_tx)) = (reusable, _rejected) {
                         warmed
                             .spec_index
                             .invalidate_if_gen(tx_idx, rejected_tx.spec_pub_gen);
@@ -30002,6 +30004,7 @@ mod block_exec_scratch_tests {
 }
 
 #[cfg(all(test, feature = "rayon"))]
+#[allow(clippy::unwrap_used)]
 mod cross_sender_speculative_forwarding_tests {
     use super::*;
     use ethrex_common::types::{AccountState, LegacyTransaction, Transaction, TxKind};
@@ -30629,8 +30632,8 @@ mod cross_sender_speculative_forwarding_tests {
         ));
         let cleared_spec_db = SpeculativeForwardDb::new(
             ov_db,
-            warmed.spec_index.clone(),
-            warmed.overlay.clone(),
+            warmed.spec_index,
+            warmed.overlay,
             cid,
             0,
             2,
@@ -30931,7 +30934,7 @@ mod cross_sender_speculative_forwarding_tests {
             (signed, sender)
         };
 
-        let signed_txs: Vec<(Transaction, Address)> = (1..=6u8).map(|k| sign(k, 0)).collect();
+        let signed_txs: Vec<(Transaction, Address)> = (1..=4u8).map(|k| sign(k, 0)).collect();
         let senders: Vec<Address> = signed_txs.iter().map(|(_, s)| *s).collect();
         let parent_store = setup_increment_db(contract, &senders, coinbase, U256::from(10));
         let header = BlockHeader {
@@ -30940,9 +30943,9 @@ mod cross_sender_speculative_forwarding_tests {
             ..Default::default()
         };
 
-        // 1. Run real production `LEVM::warm_block` on a 6-tx cross-sender increment chain
-        //    (n_txs > 4 so Wave 2 is active alongside Wave 1!). Run warming in a background
-        //    thread while Core 0 executes sequentially so Wave 2 + proactive forwarding both run.
+        // 1. Run real production `LEVM::warm_block` on a 4-tx cross-sender increment chain
+        //    (`n_txs <= 4` avoids contending on the process-global `WAVE2_REWARM_POOL_LEASE` with
+        //    parallel Wave-2 tests while still exercising full Wave-1 speculative forwarding).
         let block = Block {
             header: header.clone(),
             body: BlockBody {
@@ -30994,6 +30997,10 @@ mod cross_sender_speculative_forwarding_tests {
         while !has_tx1_forwarded() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        assert!(
+            has_tx1_forwarded(),
+            "tx 1 must have observed speculative forwarding from tx 0 before Core 0 replay"
+        );
 
         // Verify every forwarded capture produced by production warm_waves strictly satisfies
         // `base_is_parent_store == false`, at least one forwarded capture passes `holds()` and
@@ -31097,11 +31104,11 @@ mod cross_sender_speculative_forwarding_tests {
         );
         assert_eq!(
             db_replay.current_accounts_state[&contract].storage[&H256::zero()],
-            U256::from(16)
+            U256::from(14)
         );
         assert_eq!(
             db_canon.current_accounts_state[&contract].storage[&H256::zero()],
-            U256::from(16)
+            U256::from(14)
         );
 
         // 2. Fork/VM gate (P1 #5): non-L1 VMType must disable spec_index and never populate it
@@ -31137,16 +31144,33 @@ mod cross_sender_speculative_forwarding_tests {
                     .unwrap();
                 });
             });
+            let all_captured_with_writes =
+                || (0..3).all(|pos| warmed_slot_has_write(&l2_warmed, pos));
+            fn warmed_slot_has_write(warmed: &WarmedTxs, pos: usize) -> bool {
+                warmed.slots[pos]
+                    .slot
+                    .lock()
+                    .unwrap()
+                    .tx
+                    .as_ref()
+                    .is_some_and(|w| !w.slots.is_empty())
+            }
             let l2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !l2_warmed.has_warmed(2) && std::time::Instant::now() < l2_deadline {
+            while !all_captured_with_writes() && std::time::Instant::now() < l2_deadline {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             l2_warmed.finish();
             l2_handle.join().unwrap();
         });
         assert!(
-            l2_warmed.has_warmed(2),
-            "L2 Wave-1 must have processed all 3 storage-writing transactions"
+            (0..3).all(|pos| l2_warmed.slots[pos]
+                .slot
+                .lock()
+                .unwrap()
+                .tx
+                .as_ref()
+                .is_some_and(|w| !w.slots.is_empty())),
+            "L2 Wave-1 must have completed all 3 storage-writing captures before finish"
         );
         assert!(
             !l2_warmed.spec_index.is_enabled(),
