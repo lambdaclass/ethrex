@@ -1744,7 +1744,7 @@ dependencies = [
  "bitflags 2.11.1",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -1764,7 +1764,7 @@ dependencies = [
  "bitflags 2.11.1",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -6304,8 +6304,7 @@ dependencies = [
 [[package]]
 name = "librocksdb-sys"
 version = "0.17.3+10.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cef2a00ee60fe526157c9023edab23943fae1ce2ab6f4abb2a807c1746835de9"
+source = "git+https://github.com/lambdaclass/rust-rocksdb.git?rev=8b578001a8751fe3ff3a6807ef4397e930b84bd5#8b578001a8751fe3ff3a6807ef4397e930b84bd5"
 dependencies = [
  "bindgen 0.72.1",
  "bzip2-sys",
@@ -9985,8 +9984,7 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddb7af00d2b17dbd07d82c0063e25411959748ff03e8d4f96134c2ff41fce34f"
+source = "git+https://github.com/lambdaclass/rust-rocksdb.git?rev=8b578001a8751fe3ff3a6807ef4397e930b84bd5#8b578001a8751fe3ff3a6807ef4397e930b84bd5"
 dependencies = [
  "libc",
  "librocksdb-sys",

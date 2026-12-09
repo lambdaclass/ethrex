@@ -38,7 +38,7 @@ rustix = { version = "1.1", features = ["fs"] }
 [features]
 default = []
 rocksdb = ["dep:rocksdb"]
-rocksdb-io-uring = ["rocksdb", "rocksdb/io-uring"]
+rocksdb-io-uring = ["rocksdb", "rocksdb/io-uring", "rocksdb/coroutines"]
 testing = []
 
 [dev-dependencies]

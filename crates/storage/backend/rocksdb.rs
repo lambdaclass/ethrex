@@ -1222,27 +1222,62 @@ pub(crate) mod batched_reads {
     }
 }
 
-/// Process-wide default `ReadOptions` reused across all non-snapshot point and batched reads,
-/// avoiding a C++ `rocksdb_readoptions_t` heap allocation + free on every RocksDB read.
+/// Process-wide default `ReadOptions` reused across all non-snapshot point reads
+/// (`async_io = false`), avoiding a C++ `rocksdb_readoptions_t` heap allocation + free per read.
 static DEFAULT_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(ReadOptions::default);
 
-/// Process-wide non-caching `ReadOptions` (`fill_cache = false`) for speculative point reads
-/// that populate application-level caches without polluting the shared RocksDB block cache.
+/// Process-wide non-caching `ReadOptions` (`fill_cache = false`, `async_io = false`) for
+/// speculative point reads that populate application-level caches without polluting the shared
+/// RocksDB block cache.
 static DEFAULT_READ_OPTS_NO_CACHE: LazyLock<ReadOptions> = LazyLock::new(|| {
     let mut read_opts = ReadOptions::default();
     read_opts.fill_cache(false);
     read_opts
 });
 
-/// Process-wide `ReadOptions` for `warm_multi_get`, enabling `async_io` under `rocksdb-io-uring`.
-static WARM_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
-    #[cfg_attr(not(feature = "rocksdb-io-uring"), expect(unused_mut))]
+/// Process-wide `ReadOptions` for batched `MultiGet` reads (`async_io = true` under
+/// `rocksdb-io-uring` so RocksDB's C++20 coroutine `MultiGetAsync` submits cross-SST reads
+/// concurrently over `io_uring`).
+#[cfg(feature = "rocksdb-io-uring")]
+static BATCHED_READ_OPTS: LazyLock<ReadOptions> = LazyLock::new(|| {
     let mut read_opts = ReadOptions::default();
-    // The warm path is the only batched read that asks for async I/O.
-    #[cfg(feature = "rocksdb-io-uring")]
     read_opts.set_async_io(true);
     read_opts
 });
+
+/// Process-wide non-caching `ReadOptions` (`fill_cache = false`, `async_io = true` under
+/// `rocksdb-io-uring`) for speculative batched `MultiGet` reads.
+#[cfg(feature = "rocksdb-io-uring")]
+static BATCHED_READ_OPTS_NO_CACHE: LazyLock<ReadOptions> = LazyLock::new(|| {
+    let mut read_opts = ReadOptions::default();
+    read_opts.fill_cache(false);
+    read_opts.set_async_io(true);
+    read_opts
+});
+
+#[inline]
+fn batched_read_opts() -> &'static ReadOptions {
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        &BATCHED_READ_OPTS
+    }
+    #[cfg(not(feature = "rocksdb-io-uring"))]
+    {
+        &DEFAULT_READ_OPTS
+    }
+}
+
+#[inline]
+fn batched_read_opts_no_cache() -> &'static ReadOptions {
+    #[cfg(feature = "rocksdb-io-uring")]
+    {
+        &BATCHED_READ_OPTS_NO_CACHE
+    }
+    #[cfg(not(feature = "rocksdb-io-uring"))]
+    {
+        &DEFAULT_READ_OPTS_NO_CACHE
+    }
+}
 
 /// Process-wide default `WriteOptions` reused across commits, avoiding per-commit C++
 /// `rocksdb_writeoptions_t` allocation + free.
@@ -2107,7 +2142,7 @@ fn warm_sst_probe_batch_impl(
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for res in
-                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, &WARM_READ_OPTS)
+                    db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts())
                 {
                     match res {
                         Ok(Some(_)) => hits += 1,
@@ -2155,7 +2190,12 @@ fn warm_sst_probe_batch_impl(
                 let mut hits = 0usize;
                 let mut all_ok = true;
                 for (u_idx, res) in db
-                    .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, &WARM_READ_OPTS)
+                    .batched_multi_get_cf_opt(
+                        cf,
+                        sorted.unique_keys_iter(),
+                        true,
+                        batched_read_opts(),
+                    )
                     .into_iter()
                     .enumerate()
                 {
@@ -2234,7 +2274,8 @@ fn speculative_multi_get_impl(
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    point_read_opts: &ReadOptions,
     fill_cache: bool,
     max_value_bytes: Option<usize>,
     snapshot_for_point_reads: bool,
@@ -2250,7 +2291,7 @@ fn speculative_multi_get_impl(
         KeyOrder::SingleDistinct => {
             let single = copy_pinned_bounded(
                 table,
-                db.get_pinned_cf_opt(cf, keys[0], read_opts),
+                db.get_pinned_cf_opt(cf, keys[0], point_read_opts),
                 max_value_bytes,
             );
             if should_stop() {
@@ -2285,7 +2326,7 @@ fn speculative_multi_get_impl(
                     return None;
                 }
                 let out: Vec<Result<Option<Vec<u8>>, StoreError>> = db
-                    .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+                    .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                     .into_iter()
                     .map(|res| copy_pinned_bounded(table, res, max_value_bytes))
                     .collect();
@@ -2297,7 +2338,7 @@ fn speculative_multi_get_impl(
                     db,
                     cf,
                     keys.iter().copied(),
-                    read_opts,
+                    point_read_opts,
                     fill_cache,
                     snapshot_for_point_reads,
                     should_stop,
@@ -2327,9 +2368,14 @@ fn speculative_multi_get_impl(
                 }
                 let sorted = SortedBatchKeys::from_keys(keys);
                 let out = sorted.scatter_owned_iter(
-                    db.batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
-                        .into_iter()
-                        .map(|res| copy_pinned_bounded(table, res, max_value_bytes)),
+                    db.batched_multi_get_cf_opt(
+                        cf,
+                        sorted.unique_keys_iter(),
+                        true,
+                        batched_read_opts,
+                    )
+                    .into_iter()
+                    .map(|res| copy_pinned_bounded(table, res, max_value_bytes)),
                 );
                 Some(out)
             },
@@ -2340,7 +2386,7 @@ fn speculative_multi_get_impl(
                     db,
                     cf,
                     sorted.unique_keys_iter(),
-                    read_opts,
+                    point_read_opts,
                     fill_cache,
                     snapshot_for_point_reads,
                     should_stop,
@@ -2376,7 +2422,8 @@ fn multi_get_sorted_unique(
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
 ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
@@ -2384,7 +2431,7 @@ fn multi_get_sorted_unique(
         keys.len(),
         ReadLane::Foreground,
         || {
-            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                 .into_iter()
                 .map(|res| {
                     res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -2398,7 +2445,7 @@ fn multi_get_sorted_unique(
                 db,
                 cf,
                 keys.iter().copied(),
-                read_opts,
+                point_read_opts,
                 snapshot_for_point_reads,
                 |_, res| {
                     out.push(
@@ -2420,7 +2467,8 @@ fn multi_get_unsorted_or_dup(
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
 ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
     let error = |e: rocksdb::Error| StoreError::Custom(format!("multi_get {table}: {e}"));
@@ -2430,7 +2478,7 @@ fn multi_get_unsorted_or_dup(
         || {
             let sorted = SortedBatchKeys::from_keys(keys);
             let iter = db
-                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, batched_read_opts)
                 .into_iter()
                 .map(|res| {
                     res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -2445,7 +2493,7 @@ fn multi_get_unsorted_or_dup(
                 db,
                 cf,
                 sorted.unique_keys_iter(),
-                read_opts,
+                point_read_opts,
                 snapshot_for_point_reads,
                 |u_idx, res| {
                     sorted.scatter_one(
@@ -2462,12 +2510,14 @@ fn multi_get_unsorted_or_dup(
 }
 
 /// Runs a foreground pinned `multi_get` over `keys` (assumed strictly sorted and unique).
+#[allow(clippy::too_many_arguments)]
 fn multi_get_pinned_sorted_unique(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
 ) {
@@ -2477,7 +2527,7 @@ fn multi_get_pinned_sorted_unique(
         f,
         |f| {
             for (idx, res) in db
-                .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+                .batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                 .into_iter()
                 .enumerate()
             {
@@ -2488,7 +2538,7 @@ fn multi_get_pinned_sorted_unique(
             }
         },
         || {
-            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, read_opts)
+            db.batched_multi_get_cf_opt(cf, keys.iter().copied(), true, batched_read_opts)
                 .into_iter()
                 .map(|res| {
                     res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -2501,7 +2551,7 @@ fn multi_get_pinned_sorted_unique(
                 db,
                 cf,
                 keys.iter().copied(),
-                read_opts,
+                point_read_opts,
                 snapshot_for_point_reads,
                 |idx, res| match res {
                     Ok(value) => f(idx, Ok(value.as_deref())),
@@ -2515,12 +2565,14 @@ fn multi_get_pinned_sorted_unique(
 /// Runs a foreground pinned `multi_get` over unsorted or duplicate-containing `keys`.
 /// Sorting and deduplication run inside the admitted read worker so callers waiting on the
 /// read pool hold no scratch buffers.
+#[allow(clippy::too_many_arguments)]
 fn multi_get_pinned_unsorted_or_dup(
     db: &RocksDBHandle,
     cf: &Arc<BoundColumnFamily<'_>>,
     table: &'static str,
     keys: &[&[u8]],
-    read_opts: &ReadOptions,
+    batched_read_opts: &ReadOptions,
+    point_read_opts: &ReadOptions,
     snapshot_for_point_reads: bool,
     f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
 ) {
@@ -2531,7 +2583,7 @@ fn multi_get_pinned_unsorted_or_dup(
         |f| {
             let sorted = SortedBatchKeys::from_keys(keys);
             for (u_idx, res) in db
-                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, batched_read_opts)
                 .into_iter()
                 .enumerate()
             {
@@ -2552,7 +2604,7 @@ fn multi_get_pinned_unsorted_or_dup(
         || {
             let sorted = SortedBatchKeys::from_keys(keys);
             let iter = db
-                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, read_opts)
+                .batched_multi_get_cf_opt(cf, sorted.unique_keys_iter(), true, batched_read_opts)
                 .into_iter()
                 .map(|res| {
                     res.map(|opt| opt.map(|slice| slice.to_vec()))
@@ -2566,7 +2618,7 @@ fn multi_get_pinned_unsorted_or_dup(
                 db,
                 cf,
                 sorted.unique_keys_iter(),
-                read_opts,
+                point_read_opts,
                 snapshot_for_point_reads,
                 |u_idx, res| match res {
                     Ok(value) => {
@@ -3712,19 +3764,38 @@ impl StorageBackend for RocksDBBackend {
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         let db = Box::into_raw(Box::new(self.db.clone()));
         // SAFETY: `db` stays alive at this stable heap address until `RocksDBSnapshotReadTx::drop`
-        // drops `read_opts_no_cache`, `read_opts`, and `snapshot` first and then reclaims `db`
-        // via `Box::from_raw`.
+        // drops all `ReadOptions` fields and `snapshot` first and then reclaims `db` via
+        // `Box::from_raw`.
         let snapshot = ManuallyDrop::new(unsafe { &*db }.snapshot());
         let mut read_opts = ReadOptions::default();
         read_opts.set_snapshot(&snapshot);
         let mut read_opts_no_cache = ReadOptions::default();
         read_opts_no_cache.set_snapshot(&snapshot);
         read_opts_no_cache.fill_cache(false);
+        #[cfg(feature = "rocksdb-io-uring")]
+        let read_opts_batched = {
+            let mut opts = ReadOptions::default();
+            opts.set_snapshot(&snapshot);
+            opts.set_async_io(true);
+            Some(opts)
+        };
+        #[cfg(feature = "rocksdb-io-uring")]
+        let read_opts_batched_no_cache = {
+            let mut opts = ReadOptions::default();
+            opts.set_snapshot(&snapshot);
+            opts.fill_cache(false);
+            opts.set_async_io(true);
+            Some(opts)
+        };
         Ok(Arc::new(RocksDBSnapshotReadTx {
             db,
             snapshot,
             read_opts: ManuallyDrop::new(read_opts),
             read_opts_no_cache: Some(read_opts_no_cache),
+            #[cfg(feature = "rocksdb-io-uring")]
+            read_opts_batched,
+            #[cfg(feature = "rocksdb-io-uring")]
+            read_opts_batched_no_cache,
         }))
     }
 
@@ -3933,7 +4004,7 @@ impl StorageReadView for RocksDBReadTx {
             &self.db,
             cf.as_cf(),
             keys,
-            &WARM_READ_OPTS,
+            batched_read_opts(),
             (&DEFAULT_READ_OPTS, true),
             should_stop,
             attempted_counter,
@@ -3971,17 +4042,18 @@ impl StorageReadView for RocksDBReadTx {
                     .collect(),
             );
         };
-        let opts = if fill_cache {
-            &DEFAULT_READ_OPTS
+        let (batched_opts, point_opts) = if fill_cache {
+            (batched_read_opts(), &*DEFAULT_READ_OPTS)
         } else {
-            &DEFAULT_READ_OPTS_NO_CACHE
+            (batched_read_opts_no_cache(), &*DEFAULT_READ_OPTS_NO_CACHE)
         };
         speculative_multi_get_impl(
             &self.db,
             cf.as_cf(),
             table,
             keys,
-            opts,
+            batched_opts,
+            point_opts,
             fill_cache,
             max_value_bytes,
             true,
@@ -4013,12 +4085,24 @@ impl StorageReadView for RocksDBReadTx {
                 keys.len(),
                 &DEFAULT_READ_OPTS,
             ),
-            KeyOrder::SortedUnique => {
-                multi_get_sorted_unique(&self.db, cf, table, keys, &DEFAULT_READ_OPTS, true)
-            }
-            KeyOrder::NeedsSortOrDedup => {
-                multi_get_unsorted_or_dup(&self.db, cf, table, keys, &DEFAULT_READ_OPTS, true)
-            }
+            KeyOrder::SortedUnique => multi_get_sorted_unique(
+                &self.db,
+                cf,
+                table,
+                keys,
+                batched_read_opts(),
+                &DEFAULT_READ_OPTS,
+                true,
+            ),
+            KeyOrder::NeedsSortOrDedup => multi_get_unsorted_or_dup(
+                &self.db,
+                cf,
+                table,
+                keys,
+                batched_read_opts(),
+                &DEFAULT_READ_OPTS,
+                true,
+            ),
         }
     }
 
@@ -4061,6 +4145,7 @@ impl StorageReadView for RocksDBReadTx {
                     cf,
                     table,
                     keys,
+                    batched_read_opts(),
                     &DEFAULT_READ_OPTS,
                     true,
                     f,
@@ -4072,6 +4157,7 @@ impl StorageReadView for RocksDBReadTx {
                     cf,
                     table,
                     keys,
+                    batched_read_opts(),
                     &DEFAULT_READ_OPTS,
                     true,
                     f,
@@ -4259,13 +4345,22 @@ pub struct RocksDBSnapshotReadTx {
     /// Released in `Drop` before `db` is reclaimed.
     snapshot: ManuallyDrop<SnapshotWithThreadMode<'static, DBWithThreadMode<MultiThreaded>>>,
     /// Pre-configured `ReadOptions` bound to `snapshot`, avoiding per-read C++ heap allocations.
-    /// Reused across point, batched, and warming reads (per-file `io_uring` `MultiRead` already
-    /// runs via `RocksDbIOUringEnable()`, while cross-SST `async_io` coroutines are not enabled
-    /// in the bundled C++17 `librocksdb-sys` build). Dropped before `snapshot` in `Drop`.
+    /// Reused across point reads (`async_io = false`). Dropped before `snapshot` in `Drop`.
     read_opts: ManuallyDrop<ReadOptions>,
-    /// Pre-configured `ReadOptions` bound to `snapshot` with `fill_cache = false` for
-    /// speculative warm-start point reads. Taken and dropped safely before `snapshot` in `Drop`.
+    /// Pre-configured `ReadOptions` bound to `snapshot` with `fill_cache = false` (`async_io =
+    /// false`) for speculative warm-start point reads. Taken and dropped safely before `snapshot`
+    /// in `Drop`.
     read_opts_no_cache: Option<ReadOptions>,
+    /// Pre-configured `ReadOptions` bound to `snapshot` with `async_io = true` for batched
+    /// `MultiGet` reads (foreground and warming). Taken and dropped safely before `snapshot` in
+    /// `Drop`.
+    #[cfg(feature = "rocksdb-io-uring")]
+    read_opts_batched: Option<ReadOptions>,
+    /// Pre-configured `ReadOptions` bound to `snapshot` with `fill_cache = false` and
+    /// `async_io = true` for speculative batched `MultiGet` reads. Taken and dropped safely
+    /// before `snapshot` in `Drop`.
+    #[cfg(feature = "rocksdb-io-uring")]
+    read_opts_batched_no_cache: Option<ReadOptions>,
 }
 
 // SAFETY: `db` uniquely owns a heap-allocated `Arc<RocksDBHandle>` (which is `Send + Sync`)
@@ -4278,6 +4373,24 @@ impl RocksDBSnapshotReadTx {
     fn db_ref(&self) -> &Arc<RocksDBHandle> {
         // SAFETY: `self.db` remains valid until `Drop`.
         unsafe { &*self.db }
+    }
+
+    #[inline]
+    fn batched_read_opts(&self) -> &ReadOptions {
+        #[cfg(feature = "rocksdb-io-uring")]
+        if let Some(opts) = self.read_opts_batched.as_ref() {
+            return opts;
+        }
+        &self.read_opts
+    }
+
+    #[inline]
+    fn batched_read_opts_no_cache(&self) -> Option<&ReadOptions> {
+        #[cfg(feature = "rocksdb-io-uring")]
+        if let Some(opts) = self.read_opts_batched_no_cache.as_ref() {
+            return Some(opts);
+        }
+        self.read_opts_no_cache.as_ref()
     }
 
     #[inline]
@@ -4370,7 +4483,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             self.db_ref(),
             cf.as_cf(),
             keys,
-            &self.read_opts,
+            self.batched_read_opts(),
             (&self.read_opts, false),
             should_stop,
             attempted_counter,
@@ -4411,10 +4524,13 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                 );
             }
         };
-        let opts = if fill_cache {
-            &self.read_opts
-        } else if let Some(no_cache) = self.read_opts_no_cache.as_ref() {
-            no_cache
+        let (batched_opts, point_opts) = if fill_cache {
+            (self.batched_read_opts(), &*self.read_opts)
+        } else if let (Some(batched_no_cache), Some(point_no_cache)) = (
+            self.batched_read_opts_no_cache(),
+            self.read_opts_no_cache.as_ref(),
+        ) {
+            (batched_no_cache, point_no_cache)
         } else {
             return SpeculativeBatchResult::Completed(
                 (0..keys.len())
@@ -4431,7 +4547,8 @@ impl StorageReadView for RocksDBSnapshotReadTx {
             cf.as_cf(),
             table,
             keys,
-            opts,
+            batched_opts,
+            point_opts,
             fill_cache,
             max_value_bytes,
             false,
@@ -4466,12 +4583,24 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                 keys.len(),
                 &self.read_opts,
             ),
-            KeyOrder::SortedUnique => {
-                multi_get_sorted_unique(self.db_ref(), cf, table, keys, &self.read_opts, false)
-            }
-            KeyOrder::NeedsSortOrDedup => {
-                multi_get_unsorted_or_dup(self.db_ref(), cf, table, keys, &self.read_opts, false)
-            }
+            KeyOrder::SortedUnique => multi_get_sorted_unique(
+                self.db_ref(),
+                cf,
+                table,
+                keys,
+                self.batched_read_opts(),
+                &self.read_opts,
+                false,
+            ),
+            KeyOrder::NeedsSortOrDedup => multi_get_unsorted_or_dup(
+                self.db_ref(),
+                cf,
+                table,
+                keys,
+                self.batched_read_opts(),
+                &self.read_opts,
+                false,
+            ),
         }
     }
 
@@ -4517,6 +4646,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                     cf,
                     table,
                     keys,
+                    self.batched_read_opts(),
                     &self.read_opts,
                     false,
                     f,
@@ -4528,6 +4658,7 @@ impl StorageReadView for RocksDBSnapshotReadTx {
                     cf,
                     table,
                     keys,
+                    self.batched_read_opts(),
                     &self.read_opts,
                     false,
                     f,
@@ -4566,7 +4697,12 @@ impl StorageReadView for RocksDBSnapshotReadTx {
 
 impl Drop for RocksDBSnapshotReadTx {
     fn drop(&mut self) {
-        // Release `read_opts_no_cache` safely before dropping `snapshot` and `db`.
+        // Release optional snapshot `ReadOptions` safely before dropping `snapshot` and `db`.
+        #[cfg(feature = "rocksdb-io-uring")]
+        {
+            drop(self.read_opts_batched_no_cache.take());
+            drop(self.read_opts_batched.take());
+        }
         drop(self.read_opts_no_cache.take());
         // SAFETY: `read_opts` references `snapshot`, and `snapshot` borrows `db`, so they are
         // released in reverse order before `db` (from `Box::into_raw`) is reclaimed.
