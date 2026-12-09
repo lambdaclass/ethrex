@@ -185,14 +185,22 @@ const STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM: usize = 8;
 const STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM: usize = 2;
 // Bounded FIFO message batch popped per shard claim while routing is still open, so a large
 // burst on one shard cannot monopolize SIGMA's 1-worker warming budget or starve peer shards.
-/// Minimum initial per-shard `state_trie` lookup/write duration (excluding trie open) that
-/// counts as cold-store `ACCOUNT_TRIE` latency for enabling batched shard-inbox `prefetch_sorted`.
-const ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD: std::time::Duration =
-    std::time::Duration::from_micros(600);
+/// Minimum initial per-shard pure `ACCOUNT_TRIE` write/prefetch duration (excluding trie open
+/// and `ACCOUNT_FLATKEYVALUE` lookups) that counts as cold-store `ACCOUNT_TRIE` latency.
+const ACCOUNT_TRIE_COLD_SINGLE_THRESHOLD: std::time::Duration =
+    std::time::Duration::from_micros(250);
+/// Per-key duration floor (combined with [`ACCOUNT_TRIE_COLD_SINGLE_THRESHOLD`] total) when
+/// sampling a batched `prefetch_sorted` call while cold batching is already active.
+const ACCOUNT_TRIE_COLD_BATCH_PER_KEY: std::time::Duration = std::time::Duration::from_micros(20);
+/// Maximum unseen-account `ACCOUNT_TRIE` latency samples taken per shard per block so a single
+/// warm/hot account (e.g., WETH/router) does not hide cold-store latency on that shard.
+const ACCOUNT_TRIE_COLD_MAX_SAMPLES_PER_SHARD: u8 = 4;
 /// Distinct shards that must observe a cold `ACCOUNT_TRIE` sample in a block before enabling
-/// batched shard-inbox `ACCOUNT_TRIE` prefetch (prevents transient OS preemptions on warm
-/// 16-core hosts from tripping batching).
+/// cross-block batched shard-inbox `ACCOUNT_TRIE` prefetch.
 const ACCOUNT_TRIE_COLD_MIN_SHARDS: u32 = 4;
+/// Hysteresis window (in blocks) keeping batched shard-inbox `ACCOUNT_TRIE` prefetch armed across
+/// isolated warm/small blocks while decaying back to zero overhead once the store stays warm.
+const ACCOUNT_TRIE_COLD_STREAK_MAX: u8 = 2;
 /// Minimum number of distinct unseen `ProcessAccount` prefixes in a shard's inbox quantum
 /// required to issue a batched `state_trie.prefetch_sorted` call.
 const ACCOUNT_TRIE_INBOX_PREFETCH_MIN_BATCH: usize = 2;
@@ -1593,6 +1601,11 @@ pub struct Blockchain {
     /// merkleizes seed a shared one via [`Self::for_test_harness_with_pool`].
     /// Use [`Self::merkle_pool`] to read it.
     merkle_pool: OnceLock<Arc<rayon::ThreadPool>>,
+    /// Cross-block hysteresis counter (`0..=ACCOUNT_TRIE_COLD_STREAK_MAX`) tracking whether recent
+    /// blocks observed cold `ACCOUNT_TRIE` reads across at least `ACCOUNT_TRIE_COLD_MIN_SHARDS`
+    /// shards. Read once at block merkle start and updated once at teardown on the coordinator
+    /// thread (zero worker atomic contention or `MerkleScheduler` layout impact).
+    account_trie_cold_streak: std::sync::atomic::AtomicU8,
     /// Cache handoff slot from the mempool prewarmer to
     /// `execute_block_pipeline`; see `PrewarmedCache` and `crate::prewarm`.
     prewarmed: PrewarmedCache,
@@ -3407,6 +3420,7 @@ impl Blockchain {
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
             merkle_pool: OnceLock::new(),
+            account_trie_cold_streak: std::sync::atomic::AtomicU8::new(0),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -3443,6 +3457,7 @@ impl Blockchain {
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: OnceLock::new(),
+            account_trie_cold_streak: std::sync::atomic::AtomicU8::new(0),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -3500,6 +3515,7 @@ impl Blockchain {
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
             merkle_pool: OnceLock::new(),
+            account_trie_cold_streak: std::sync::atomic::AtomicU8::new(0),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -4966,6 +4982,32 @@ impl Blockchain {
         )
     }
 
+    #[inline]
+    fn batch_account_trie_prefetch_enabled(&self) -> bool {
+        self.account_trie_cold_streak.load(Ordering::Relaxed) > 0
+    }
+
+    #[inline]
+    fn update_account_trie_cold_streak(&self, cold_shards: u32) {
+        if cold_shards >= ACCOUNT_TRIE_COLD_MIN_SHARDS {
+            self.account_trie_cold_streak
+                .store(ACCOUNT_TRIE_COLD_STREAK_MAX, Ordering::Relaxed);
+        } else {
+            let mut cur = self.account_trie_cold_streak.load(Ordering::Relaxed);
+            while cur > 0 {
+                match self.account_trie_cold_streak.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_inner_with_handoff(
         &self,
@@ -5009,12 +5051,14 @@ impl Blockchain {
             .unwrap_or_else(|| MerkleWorkerBudgets::for_host(fast_cpus, pool_threads));
         #[cfg(not(test))]
         let budgets = MerkleWorkerBudgets::for_host(fast_cpus, pool_threads);
+        let batch_account_trie_prefetch = self.batch_account_trie_prefetch_enabled();
         let scheduler = Arc::new(MerkleScheduler::new_with_handoff(
             trie_ctx.clone(),
             active_handoff,
             budgets,
             report_storage_roots,
             warming_done.is_done(),
+            batch_account_trie_prefetch,
         ));
         warming_done.attach(&scheduler);
         let scheduler_ref = scheduler.as_ref();
@@ -5555,7 +5599,10 @@ impl Blockchain {
         });
         // Release all `TrieReadContext` / DB handles inline on the coordinator thread while
         // offloading pure-memory shard bookkeeping + any spilled garbage to `DROP_QUEUE`.
-        let teardown = scheduler.take_teardown_garbage();
+        let (teardown, cold_shards) = scheduler.take_teardown_garbage();
+        if result.is_ok() {
+            self.update_account_trie_cold_streak(cold_shards);
+        }
         drop(scheduler);
         if let Some(queue) = drop_queue() {
             queue.defer_merkle_teardown(teardown);
@@ -10582,6 +10629,21 @@ impl SegmentedInbox {
     }
 }
 
+/// 64-byte cache-line-aligned wrapper around each shard's `Mutex<ShardState>` so adding
+/// per-shard metadata can never shift `MerkleScheduler::shards` off a 64-byte stride and induce
+/// cross-shard false sharing on 16-core hosts.
+#[repr(align(64))]
+struct AlignedShard(std::sync::Mutex<ShardState>);
+
+impl std::ops::Deref for AlignedShard {
+    type Target = std::sync::Mutex<ShardState>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Dependency-driven 16-shard scheduler multiplexing the 16 logical nibble shards onto a
 /// host-sized persistent worker pool (`1..=16` `io_uring`-registered threads).
 ///
@@ -10592,7 +10654,7 @@ impl SegmentedInbox {
 struct MerkleScheduler {
     budgets: MerkleWorkerBudgets,
     inboxes: [std::sync::Mutex<SegmentedInbox>; 16],
-    shards: [std::sync::Mutex<ShardState>; 16],
+    shards: [AlignedShard; 16],
     collected: [std::sync::Mutex<Option<CollectedStateMsg>>; 16],
     /// Counts shards that have not yet finished processing their own `FinishRouting`.
     /// When this decrements `1 -> 0`, every cross-shard `MerklizeStorage` / `DeleteStorage`
@@ -10606,11 +10668,6 @@ struct MerkleScheduler {
     /// Kept separate from `worker_cv` so worker `notify_one()` calls can never wake the
     /// coordinator instead of a worker.
     completion_cv: std::sync::Condvar,
-    /// Per-block bitmask of shards whose initial `state_trie` lookup/write exceeded
-    /// [`ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD`]. Once at least [`ACCOUNT_TRIE_COLD_MIN_SHARDS`]
-    /// distinct shards report cold reads, shards batch-prefetch unseen `ProcessAccount` paths
-    /// from their bounded inbox quantum via `state_trie.prefetch_sorted`.
-    cold_account_trie_mask: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     test_worker_notify_one_calls: AtomicUsize,
     #[cfg(test)]
@@ -10633,6 +10690,7 @@ impl MerkleScheduler {
             budgets,
             report_storage_roots,
             initially_warming_done,
+            false,
         )
     }
 
@@ -10642,6 +10700,7 @@ impl MerkleScheduler {
         budgets: MerkleWorkerBudgets,
         report_storage_roots: bool,
         initially_warming_done: bool,
+        batch_account_trie_prefetch: bool,
     ) -> Self {
         let initial_phase = if initially_warming_done {
             SchedulerPhase::ExecPostWarm
@@ -10652,12 +10711,13 @@ impl MerkleScheduler {
             budgets,
             inboxes: std::array::from_fn(|_| std::sync::Mutex::new(SegmentedInbox::default())),
             shards: std::array::from_fn(|i| {
-                std::sync::Mutex::new(ShardState::new_with_handoff(
+                AlignedShard(std::sync::Mutex::new(ShardState::new_with_handoff(
                     i as u8,
                     trie_ctx.clone(),
                     handoff.clone(),
                     report_storage_roots,
-                ))
+                    batch_account_trie_prefetch,
+                )))
             }),
             collected: std::array::from_fn(|_| std::sync::Mutex::new(None)),
             unrouted_shards: AtomicUsize::new(16),
@@ -10680,7 +10740,6 @@ impl MerkleScheduler {
             }),
             worker_cv: std::sync::Condvar::new(),
             completion_cv: std::sync::Condvar::new(),
-            cold_account_trie_mask: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             test_worker_notify_one_calls: AtomicUsize::new(0),
             #[cfg(test)]
@@ -10698,20 +10757,6 @@ impl MerkleScheduler {
     #[inline]
     fn all_routing_finished(&self) -> bool {
         self.unrouted_shards.load(Ordering::Acquire) == 0
-    }
-
-    #[inline]
-    fn note_cold_account_trie_shard(&self, shard: u8) {
-        self.cold_account_trie_mask
-            .fetch_or(1u32 << (shard & 15), Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn account_trie_is_cold(&self) -> bool {
-        self.cold_account_trie_mask
-            .load(Ordering::Relaxed)
-            .count_ones()
-            >= ACCOUNT_TRIE_COLD_MIN_SHARDS
     }
 
     fn push_request_unnotified(&self, shard: u8, req: WorkerRequest) {
@@ -11111,12 +11156,16 @@ impl MerkleScheduler {
             .take()
     }
 
-    fn take_teardown_garbage(&self) -> Vec<DeferredMerkleShard> {
+    fn take_teardown_garbage(&self) -> (Vec<DeferredMerkleShard>, u32) {
         let mut out = Vec::with_capacity(16);
+        let mut cold_shards = 0u32;
         for shard_lock in &self.shards {
             let mut shard = shard_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if shard.account_trie_cold.observed_cold() {
+                cold_shards += 1;
+            }
             let extracted = DeferredMerkleShard {
                 accounts: std::mem::take(&mut shard.accounts),
                 expected_shards: std::mem::take(&mut shard.expected_shards),
@@ -11129,7 +11178,7 @@ impl MerkleScheduler {
                 out.push(extracted);
             }
         }
-        out
+        (out, cold_shards)
     }
 
     fn take_collected(&self) -> Result<Vec<CollectedStateMsg>, StoreError> {
@@ -11293,6 +11342,58 @@ struct PendingSlotRouting {
 
 /// Per-nibble logical shard state machine owned exclusively by at most one worker thread at a
 /// time (enforced by [`MerkleScheduler`]'s `running_mask`).
+/// Compact 1-byte per-shard cold `ACCOUNT_TRIE` state packed alongside `ShardState`'s existing
+/// flag bytes so `Mutex<ShardState>` retains its 64-byte cache-line multiple stride inside
+/// `MerkleScheduler::shards`.
+///
+/// Bit layout:
+/// - bit 7 (`0x80`): `batch_enabled` (decided once per block from `Blockchain::account_trie_cold_streak`)
+/// - bit 6 (`0x40`): `observed_cold` (set once any successful pure `ACCOUNT_TRIE` op exceeds threshold)
+/// - bits 0..6 (`0x3F`): `samples` (`0..=ACCOUNT_TRIE_COLD_MAX_SAMPLES_PER_SHARD`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AccountTrieColdState(u8);
+
+impl AccountTrieColdState {
+    const BATCH_ENABLED_BIT: u8 = 0x80;
+    const OBSERVED_COLD_BIT: u8 = 0x40;
+    const SAMPLES_MASK: u8 = 0x3F;
+
+    #[inline]
+    const fn new(batch_enabled: bool) -> Self {
+        Self(if batch_enabled {
+            Self::BATCH_ENABLED_BIT
+        } else {
+            0
+        })
+    }
+
+    #[inline]
+    const fn batch_enabled(self) -> bool {
+        (self.0 & Self::BATCH_ENABLED_BIT) != 0
+    }
+
+    #[inline]
+    const fn observed_cold(self) -> bool {
+        (self.0 & Self::OBSERVED_COLD_BIT) != 0
+    }
+
+    #[inline]
+    const fn can_sample(self) -> bool {
+        !self.observed_cold()
+            && (self.0 & Self::SAMPLES_MASK) < ACCOUNT_TRIE_COLD_MAX_SAMPLES_PER_SHARD
+    }
+
+    #[inline]
+    fn record_sample(&mut self, is_cold: bool) {
+        let samples = (self.0 & Self::SAMPLES_MASK)
+            .saturating_add(1)
+            .min(Self::SAMPLES_MASK);
+        let cold_bit = if is_cold { Self::OBSERVED_COLD_BIT } else { 0 };
+        self.0 =
+            (self.0 & (Self::BATCH_ENABLED_BIT | Self::OBSERVED_COLD_BIT)) | cold_bit | samples;
+    }
+}
+
 struct ShardState {
     index: u8,
     trie_ctx: TrieReadContext,
@@ -11325,11 +11426,11 @@ struct ShardState {
     /// `pending_slot_routing` continuation, preserving strict per-shard FIFO order.
     inbox_carryover: VecDeque<WorkerRequest>,
     /// Number of leading entries in `inbox_carryover` whose unseen `ProcessAccount` paths
-    /// were already included in a batched `state_trie.prefetch_sorted` call.
-    inbox_prefetched_len: usize,
-    /// Whether this shard has already sampled its initial `state_trie` lookup/write latency
-    /// for per-block cold `ACCOUNT_TRIE` detection.
-    sampled_account_trie_latency: bool,
+    /// were already included in a batched `state_trie.prefetch_sorted` call (`u16` fits in
+    /// `ShardState`'s existing padding so `Mutex<ShardState>` stays 64-byte-stride aligned).
+    inbox_prefetched_len: u16,
+    /// Packed 1-byte cold `ACCOUNT_TRIE` batching and sampling state for this shard.
+    account_trie_cold: AccountTrieColdState,
     pending_slot_routing: Option<PendingSlotRouting>,
     drain_buffers: Option<std::collections::btree_map::IntoIter<H256, ShardedStorageBuffer>>,
     pending_sharded_finalize: Option<PendingShardedFinalize>,
@@ -11366,7 +11467,7 @@ struct ShardState {
 impl ShardState {
     #[cfg(test)]
     fn new(index: u8, trie_ctx: TrieReadContext, report_storage_roots: bool) -> Self {
-        Self::new_with_handoff(index, trie_ctx, None, report_storage_roots)
+        Self::new_with_handoff(index, trie_ctx, None, report_storage_roots, false)
     }
 
     fn new_with_handoff(
@@ -11374,6 +11475,7 @@ impl ShardState {
         trie_ctx: TrieReadContext,
         handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
         report_storage_roots: bool,
+        batch_account_trie_prefetch: bool,
     ) -> Self {
         Self {
             index,
@@ -11400,7 +11502,7 @@ impl ShardState {
             dirty_local: FifoPrefixSet::default(),
             inbox_carryover: VecDeque::new(),
             inbox_prefetched_len: 0,
-            sampled_account_trie_latency: false,
+            account_trie_cold: AccountTrieColdState::new(batch_account_trie_prefetch),
             pending_slot_routing: None,
             drain_buffers: None,
             pending_sharded_finalize: None,
@@ -11756,20 +11858,20 @@ impl ShardState {
         Ok(self.state_trie.as_mut().expect("state_trie initialized"))
     }
 
-    /// When cold `ACCOUNT_TRIE` reads have been observed in this block, batch-prefetch distinct
-    /// unseen `ProcessAccount` paths from the newly drained bounded inbox quantum via
+    /// When cross-block cold `ACCOUNT_TRIE` batching is armed for this block, batch-prefetch
+    /// distinct unseen `ProcessAccount` paths from the newly drained bounded inbox quantum via
     /// `Trie::prefetch_sorted` before applying messages in strict FIFO order.
     ///
     /// Speculative prefetch errors are intentionally ignored so canonical error reporting remains
     /// bound to the exact failing message in FIFO order inside [`Self::handle_message`].
-    fn prefetch_inbox_account_paths(&mut self, scheduler: &MerkleScheduler) {
-        if !scheduler.account_trie_is_cold()
-            || self.inbox_prefetched_len >= self.inbox_carryover.len()
-        {
+    #[inline(never)]
+    fn prefetch_inbox_account_paths(&mut self) {
+        let prefetched = self.inbox_prefetched_len as usize;
+        if prefetched >= self.inbox_carryover.len() {
             return;
         }
         let mut prefixes = Vec::new();
-        for req in self.inbox_carryover.iter().skip(self.inbox_prefetched_len) {
+        for req in self.inbox_carryover.iter().skip(prefetched) {
             if let WorkerRequest::ProcessAccount {
                 prefix,
                 parent_state,
@@ -11801,10 +11903,24 @@ impl ShardState {
             .iter()
             .map(|p| Nibbles::from_bytes(p.as_bytes()))
             .collect();
-        if let Ok(state_trie) = self.state_trie_mut()
-            && state_trie.prefetch_sorted(&paths).is_ok()
-        {
-            self.inbox_prefetched_len = self.inbox_carryover.len();
+        let should_sample = self.account_trie_cold.can_sample();
+        let prefetch_outcome = if let Ok(state_trie) = self.state_trie_mut() {
+            let t0 = should_sample.then(std::time::Instant::now);
+            let ok = state_trie.prefetch_sorted(&paths).is_ok();
+            let elapsed = t0.map(|t| t.elapsed());
+            Some((ok, elapsed))
+        } else {
+            None
+        };
+        if let Some((true, elapsed)) = prefetch_outcome {
+            if let Some(elapsed) = elapsed {
+                let per_key_floor =
+                    ACCOUNT_TRIE_COLD_BATCH_PER_KEY.saturating_mul(paths.len() as u32);
+                let is_cold =
+                    elapsed >= ACCOUNT_TRIE_COLD_SINGLE_THRESHOLD && elapsed >= per_key_floor;
+                self.account_trie_cold.record_sample(is_cold);
+            }
+            self.inbox_prefetched_len = self.inbox_carryover.len().min(u16::MAX as usize) as u16;
         }
     }
 
@@ -12310,7 +12426,9 @@ impl ShardState {
         } else {
             !scheduler.inbox_is_empty(self.index)
         };
-        self.prefetch_inbox_account_paths(scheduler);
+        if self.account_trie_cold.batch_enabled() {
+            self.prefetch_inbox_account_paths();
+        }
 
         let had_incoming = !self.inbox_carryover.is_empty();
         let mut msgs_processed = 0usize;
@@ -12352,9 +12470,14 @@ impl ShardState {
                     break;
                 }
             }
-            let already_prefetched = self.inbox_prefetched_len > 0;
+            let already_prefetched =
+                if self.account_trie_cold.batch_enabled() && self.inbox_prefetched_len > 0 {
+                    self.inbox_prefetched_len -= 1;
+                    true
+                } else {
+                    false
+                };
             let msg = self.inbox_carryover.pop_front().expect("checked front");
-            self.inbox_prefetched_len = self.inbox_prefetched_len.saturating_sub(1);
             let (routed, msg_prefetched) = self.handle_message_inner(
                 msg,
                 already_prefetched,
@@ -12734,76 +12857,65 @@ impl ShardState {
             } => {
                 let mut dirty_buckets = 0u16;
 
-                let should_sample =
-                    !self.sampled_account_trie_latency && !scheduler.account_trie_is_cold();
-                let mut sampled_elapsed: Option<std::time::Duration> = None;
+                let existed_before = self.accounts.contains_key(&prefix);
+                let mut should_sample =
+                    !existed_before && !already_prefetched && self.account_trie_cold.can_sample();
 
                 // Load parent account state once per account. Prefer the authoritative state
                 // already cached in `CachingDatabase` / `FlatStateCache`, falling back to
                 // `state_trie.get()` whenever absent. For storage-only updates, prefetch the
                 // state-trie path now so its branch nodes warm during execution overlap.
-                if !self.accounts.contains_key(&prefix) {
-                    let state_trie = self.state_trie_mut()?;
-                    if !already_prefetched && info.is_none() && !account_storage.is_empty() {
-                        let t0 = should_sample.then(std::time::Instant::now);
-                        let _ =
-                            state_trie.prefetch_sorted(&[Nibbles::from_bytes(prefix.as_bytes())]);
-                        if let Some(t0) = t0 {
-                            sampled_elapsed = Some(t0.elapsed());
-                        }
-                    }
-                    let account_state = match parent_state {
-                        Some(cached) => {
-                            #[cfg(test)]
-                            if let Some(counters) = test_counters {
-                                counters.cached_parent_hits.fetch_add(1, Ordering::Release);
-                            }
-                            #[cfg(debug_assertions)]
+                if !existed_before {
+                    let mut single_prefetch_elapsed = None;
+                    let account_state = {
+                        let state_trie = self.state_trie_mut()?;
+                        if !already_prefetched && info.is_none() && !account_storage.is_empty() {
+                            let t0 = should_sample.then(std::time::Instant::now);
+                            if state_trie
+                                .prefetch_sorted(&[Nibbles::from_bytes(prefix.as_bytes())])
+                                .is_ok()
                             {
-                                let t0 = (should_sample && sampled_elapsed.is_none())
-                                    .then(std::time::Instant::now);
-                                let from_trie = match state_trie.get(prefix.as_bytes())? {
+                                single_prefetch_elapsed = t0.map(|t| t.elapsed());
+                            }
+                        }
+                        match parent_state {
+                            Some(cached) => {
+                                #[cfg(test)]
+                                if let Some(counters) = test_counters {
+                                    counters.cached_parent_hits.fetch_add(1, Ordering::Release);
+                                }
+                                #[cfg(debug_assertions)]
+                                {
+                                    let from_trie = match state_trie.get(prefix.as_bytes())? {
+                                        Some(rlp) => AccountState::decode(&rlp)?,
+                                        None => AccountState::default(),
+                                    };
+                                    debug_assert_eq!(
+                                        cached, from_trie,
+                                        "cached parent AccountState diverged from state_trie for {prefix:?}"
+                                    );
+                                }
+                                cached
+                            }
+                            None => {
+                                #[cfg(test)]
+                                if let Some(counters) = test_counters {
+                                    counters
+                                        .state_trie_fallbacks
+                                        .fetch_add(1, Ordering::Release);
+                                }
+                                match state_trie.get(prefix.as_bytes())? {
                                     Some(rlp) => AccountState::decode(&rlp)?,
                                     None => AccountState::default(),
-                                };
-                                if let Some(t0) = t0
-                                    && t0.elapsed() >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD
-                                {
-                                    sampled_elapsed = Some(t0.elapsed());
                                 }
-                                debug_assert_eq!(
-                                    cached, from_trie,
-                                    "cached parent AccountState diverged from state_trie for {prefix:?}"
-                                );
-                            }
-                            cached
-                        }
-                        None => {
-                            #[cfg(test)]
-                            if let Some(counters) = test_counters {
-                                counters
-                                    .state_trie_fallbacks
-                                    .fetch_add(1, Ordering::Release);
-                            }
-                            let t0 = (should_sample && sampled_elapsed.is_none())
-                                .then(std::time::Instant::now);
-                            let rlp_res = state_trie.get(prefix.as_bytes());
-                            if let Some(t0) = t0 {
-                                let elapsed = t0.elapsed();
-                                // `state_trie.get` can hit `ACCOUNT_FLATKEYVALUE` directly without
-                                // traversing trie nodes; only consume the shard sample here if it
-                                // already proved cold latency, otherwise leave the sample for the
-                                // subsequent `write_account_to_state_trie`.
-                                if elapsed >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD {
-                                    sampled_elapsed = Some(elapsed);
-                                }
-                            }
-                            match rlp_res? {
-                                Some(rlp) => AccountState::decode(&rlp)?,
-                                None => AccountState::default(),
                             }
                         }
                     };
+                    if let Some(elapsed) = single_prefetch_elapsed {
+                        self.account_trie_cold
+                            .record_sample(elapsed >= ACCOUNT_TRIE_COLD_SINGLE_THRESHOLD);
+                        should_sample = false;
+                    }
                     self.accounts.insert(prefix, account_state);
                 }
 
@@ -12821,27 +12933,17 @@ impl ShardState {
                     acct.balance = info.balance;
                     acct.code_hash = info.code_hash;
                     let acct_snapshot = *acct;
-                    if should_sample && sampled_elapsed.is_none() {
+                    if should_sample {
                         let _ = self.state_trie_mut()?;
                         let t0 = std::time::Instant::now();
                         let write_res = self.write_account_to_state_trie(prefix, acct_snapshot);
-                        sampled_elapsed = Some(t0.elapsed());
-                        self.sampled_account_trie_latency = true;
-                        if sampled_elapsed.is_some_and(|d| d >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD)
-                        {
-                            scheduler.note_cold_account_trie_shard(self.index);
+                        if write_res.is_ok() {
+                            self.account_trie_cold
+                                .record_sample(t0.elapsed() >= ACCOUNT_TRIE_COLD_SINGLE_THRESHOLD);
                         }
                         write_res?;
                     } else {
                         self.write_account_to_state_trie(prefix, acct_snapshot)?;
-                    }
-                }
-                if let Some(elapsed) = sampled_elapsed
-                    && !self.sampled_account_trie_latency
-                {
-                    self.sampled_account_trie_latency = true;
-                    if elapsed >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD {
-                        scheduler.note_cold_account_trie_shard(self.index);
                     }
                 }
 
@@ -22931,28 +23033,42 @@ mod fcu_pool_maintenance_tests {
 
     #[test]
     fn account_trie_inbox_batch_prefetch_cold_gate_and_equivalence() {
+        // 0. Ensure `AlignedShard` keeps 64-byte cache-line alignment and stride on every target
+        // so `MerkleScheduler::shards` introduces zero cross-shard false sharing.
+        assert_eq!(std::mem::align_of::<AlignedShard>(), 64);
+        assert_eq!(
+            std::mem::size_of::<AlignedShard>() % 64,
+            0,
+            "AlignedShard stride must remain a multiple of 64 bytes (got {})",
+            std::mem::size_of::<AlignedShard>()
+        );
+
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let blockchain = Blockchain::for_test_harness(store.clone());
         let budgets = MerkleWorkerBudgets::for_host(6, 6);
         let trie_ctx = store
             .open_trie_read_context(*EMPTY_TRIE_HASH)
             .expect("trie_ctx");
         let scheduler = MerkleScheduler::new(trie_ctx.clone(), budgets, false, true);
 
-        // 1. Cold gate requires `ACCOUNT_TRIE_COLD_MIN_SHARDS` (4) distinct shards.
-        assert!(!scheduler.account_trie_is_cold());
-        scheduler.note_cold_account_trie_shard(0);
-        scheduler.note_cold_account_trie_shard(0);
-        scheduler.note_cold_account_trie_shard(3);
-        scheduler.note_cold_account_trie_shard(7);
+        // 1. Cross-block cold gate requires `ACCOUNT_TRIE_COLD_MIN_SHARDS` (4) distinct shards
+        // and decays cleanly back to disabled after `ACCOUNT_TRIE_COLD_STREAK_MAX` warm blocks.
+        assert!(!blockchain.batch_account_trie_prefetch_enabled());
+        blockchain.update_account_trie_cold_streak(3);
         assert!(
-            !scheduler.account_trie_is_cold(),
-            "fewer than ACCOUNT_TRIE_COLD_MIN_SHARDS distinct cold shards must not arm batching"
+            !blockchain.batch_account_trie_prefetch_enabled(),
+            "fewer than ACCOUNT_TRIE_COLD_MIN_SHARDS cold shards must not arm batching"
         );
-        scheduler.note_cold_account_trie_shard(12);
+        blockchain.update_account_trie_cold_streak(ACCOUNT_TRIE_COLD_MIN_SHARDS);
         assert!(
-            scheduler.account_trie_is_cold(),
-            "four distinct cold shards must arm batched ACCOUNT_TRIE inbox prefetch"
+            blockchain.batch_account_trie_prefetch_enabled(),
+            "ACCOUNT_TRIE_COLD_MIN_SHARDS cold shards must arm cross-block batching"
         );
+        // One warm block preserves batching via hysteresis; a second warm block disarms it.
+        blockchain.update_account_trie_cold_streak(0);
+        assert!(blockchain.batch_account_trie_prefetch_enabled());
+        blockchain.update_account_trie_cold_streak(0);
+        assert!(!blockchain.batch_account_trie_prefetch_enabled());
 
         // 2. Duplicate/single unseen prefixes below `ACCOUNT_TRIE_INBOX_PREFETCH_MIN_BATCH`
         // leave `inbox_prefetched_len == 0`, while >= 2 distinct unseen prefixes advance it
@@ -22984,7 +23100,7 @@ mod fcu_pool_maintenance_tests {
         };
 
         // First push two updates for the SAME prefix: only 1 distinct prefix -> no batch mark.
-        let mut shard = ShardState::new(0, trie_ctx.clone(), false);
+        let mut shard = ShardState::new_with_handoff(0, trie_ctx.clone(), None, false, true);
         shard
             .inbox_carryover
             .push_back(WorkerRequest::ProcessAccount {
@@ -23007,7 +23123,7 @@ mod fcu_pool_maintenance_tests {
                 removed_storage: false,
                 has_code: false,
             });
-        shard.prefetch_inbox_account_paths(&scheduler);
+        shard.prefetch_inbox_account_paths();
         assert_eq!(shard.inbox_prefetched_len, 0);
 
         // Now enqueue two more distinct prefixes behind a slot-budgeted first account so the
@@ -23095,8 +23211,9 @@ mod fcu_pool_maintenance_tests {
         );
 
         // 3. Populated parent state trie: compare cold-batched vs unbatched runs over real
-        // persisted branch/leaf nodes (forcing `prefetch_sorted` to fetch and install DB nodes)
-        // and verify bit-identical collected root hash and emitted trie nodes.
+        // persisted branch/leaf nodes (forcing `prefetch_sorted` to fetch and install DB nodes),
+        // collapse + commit through the exact production root finalization path, and verify
+        // bit-identical canonical state root hash and emitted trie nodes.
         let mut seed_addrs = Vec::new();
         let mut seed_prefixes = Vec::new();
         for nonce in 1u64..128 {
@@ -23161,13 +23278,16 @@ mod fcu_pool_maintenance_tests {
             .expect("populated trie_ctx");
 
         let run_populated = |cold_enabled: bool| -> (H256, Vec<TrieNode>) {
-            let sched = MerkleScheduler::new(populated_ctx.clone(), budgets, false, true);
-            if cold_enabled {
-                for s in 0..4u8 {
-                    sched.note_cold_account_trie_shard(s);
-                }
-            }
-            let mut sh = ShardState::new(0, populated_ctx.clone(), false);
+            let sched = MerkleScheduler::new_with_handoff(
+                populated_ctx.clone(),
+                None,
+                budgets,
+                false,
+                true,
+                cold_enabled,
+            );
+            let mut sh =
+                ShardState::new_with_handoff(0, populated_ctx.clone(), None, false, cold_enabled);
             for &idx in &[4usize, 1, 5, 0, 3] {
                 sched.push_request_unnotified(
                     0,
@@ -23191,9 +23311,13 @@ mod fcu_pool_maintenance_tests {
                 .expect("populated step");
             assert!(sh.inbox_carryover.is_empty());
             let st = sh.take_or_open_state_trie().expect("populated state trie");
-            let (subroot, nodes) = collect_trie(0, st).expect("collect populated trie");
-            let root_hash = Node::Branch(subroot)
-                .compute_hash(&NativeCrypto)
+            let (subroot, mut nodes) = collect_trie(0, st).expect("collect populated trie");
+            let collapsed = collapse_root_node(&populated_ctx, None, *subroot)
+                .expect("collapse populated root")
+                .expect("non-empty collapsed root");
+            let mut root_ref = NodeRef::from(collapsed);
+            let root_hash = root_ref
+                .commit_sequential(Nibbles::default(), &mut nodes, &NativeCrypto)
                 .finalize(&NativeCrypto);
             (root_hash, nodes)
         };
