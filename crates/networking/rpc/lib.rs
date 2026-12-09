@@ -111,9 +111,9 @@ pub use eth::{
 };
 pub use rpc::{
     ClientVersion, ClientVersionParts, NodeData, RpcApiContext, RpcHandler, RpcRequestWrapper,
-    WebSocketConfig, handle_eth_subscribe, handle_eth_unsubscribe, handle_websocket,
-    map_debug_requests, map_eth_requests, map_http_requests, rpc_response, serve_websocket,
-    shutdown_signal, validate_batch,
+    WS_MAX_MESSAGE_SIZE, WebSocketConfig, handle_eth_subscribe, handle_eth_unsubscribe,
+    handle_websocket, limit_websocket_messages, map_debug_requests, map_eth_requests,
+    map_http_requests, rpc_response, serve_websocket, shutdown_signal, validate_batch,
 };
 pub use subscription_manager::{
     NotificationSinks, SubscriptionManager, SubscriptionManagerProtocol,

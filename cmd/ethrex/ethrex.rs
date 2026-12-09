@@ -4,10 +4,11 @@ use ethrex::{
     initializers::{init_l1, init_tracing},
     utils::{NodeConfigFile, get_client_version, is_memory_datadir, store_node_config_file},
 };
+use ethrex_blockchain::Blockchain;
 use ethrex_p2p::{peer_table::PeerTable, types::SharedLocalNode};
 use ethrex_storage::Store;
 use serde::Deserialize;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -53,6 +54,7 @@ async fn server_shutdown(
     peer_table: PeerTable,
     shared_local_node: SharedLocalNode,
     store: &Store,
+    blockchain: &Arc<Blockchain>,
 ) {
     info!("Server shut down started...");
     // Stop feeding new blocks before draining, so the persist queue can't grow.
@@ -69,6 +71,14 @@ async fn server_shutdown(
     .is_err()
     {
         tracing::warn!("Auth-RPC server did not finish shutting down before deadline; continuing");
+    }
+    // No block is imported any more: stop the witness builds before the store shuts down, so
+    // none writes to it afterwards. A build already running finishes first.
+    let witness_blockchain = Arc::clone(blockchain);
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || witness_blockchain.shutdown_witness_worker()).await
+    {
+        error!("Failed to stop the execution witness builds: {err}");
     }
     // Drain the persist worker, force-flush the block-data buffer, and fsync the
     // DB. Without this an abrupt exit (e.g. `docker restart -t 0`) loses the
@@ -207,7 +217,7 @@ async fn main() -> eyre::Result<()> {
     info!("ethrex version: {}", get_client_version());
     tokio::spawn(periodically_check_version_update());
 
-    let (datadir, cancel_token, authrpc_done, peer_table, shared_local_node, store) =
+    let (datadir, cancel_token, authrpc_done, peer_table, shared_local_node, store, blockchain) =
         init_l1(opts, Some(log_filter_handler)).await?;
 
     let mut signal_terminate = signal(SignalKind::terminate())?;
@@ -216,14 +226,14 @@ async fn main() -> eyre::Result<()> {
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain).await;
         }
         _ = signal_terminate.recv() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain).await;
         }
         // A fatal subsystem (e.g. the RPC server) cancels the token to abort the node.
         _ = cancel_token.cancelled() => {
-            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store).await;
+            server_shutdown(&datadir, &cancel_token, &authrpc_done, peer_table, shared_local_node, &store, &blockchain).await;
         }
     }
 

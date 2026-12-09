@@ -2543,6 +2543,16 @@ impl Blockchain {
         None
     }
 
+    /// Stops building the witnesses `--precompute-witnesses` stores: the builds waiting are
+    /// dropped and one already running finishes, so call it before the store shuts down, and
+    /// no witness is written to it afterwards. Blocks until that build ends. Calling it again
+    /// does nothing more.
+    pub fn shutdown_witness_worker(&self) {
+        if let Some(worker) = &self.witness_worker {
+            worker.shutdown();
+        }
+    }
+
     /// The witness of a stored block, serialized as `debug_executionWitness` answers with.
     ///
     /// Re-executes the block on its parent's state, logging what it reads, and replays the
@@ -2932,6 +2942,8 @@ impl Blockchain {
         let block_hash = block.hash();
 
         let mut witness = None;
+        // Written only once the block is stored (see below).
+        let mut witness_to_store = None;
         let mut background_witness_job = None;
         if let Some(log) = witness_log
             && let Some(account_updates) = accumulated_updates
@@ -2957,12 +2969,10 @@ impl Blockchain {
                 match (should_store_witness, force_witness) {
                     (true, true) => {
                         witness = Some(generated_witness.clone());
-                        self.storage
-                            .store_witness(block_hash, block_number, generated_witness)?;
+                        witness_to_store = Some(generated_witness);
                     }
                     (true, false) => {
-                        self.storage
-                            .store_witness(block_hash, block_number, generated_witness)?;
+                        witness_to_store = Some(generated_witness);
                     }
                     (false, true) => {
                         witness = Some(generated_witness);
@@ -2972,26 +2982,40 @@ impl Blockchain {
             }
         };
 
-        // Store the block's BAL so peers can request it later without re-execution.
+        // The block's BAL is stored so peers can request it later without re-execution.
         // On the parallel Amsterdam validation path the BAL is supplied via the header
         // and `produced_bal` is None, so fall back to the validated incoming `bal`.
         // Pre-Amsterdam blocks have no BAL on either source, so nothing is stored.
         // Encode the BAL once: the same bytes are written to storage and sized for
         // the metric below, instead of encoding (and re-sorting) it a second time
         // just to measure it.
-        let mut _bal_size_bytes = 0usize;
-        if let Some(bal) = produced_bal.as_ref().or(input_bal.as_deref()) {
-            let encoded = bal.encode_to_vec();
-            _bal_size_bytes = encoded.len();
-            if let Err(err) = self
-                .storage
-                .store_block_access_list_encoded(block_hash, encoded)
+        let encoded_bal = produced_bal
+            .as_ref()
+            .or(input_bal.as_deref())
+            .map(RLPEncode::encode_to_vec);
+        let _bal_size_bytes = encoded_bal.as_ref().map_or(0, Vec::len);
+
+        let result = self.store_block_with_depth(block, account_updates_list, res, commit_depth);
+
+        // Only a stored block, whose state root checked out, gets its witness and its BAL
+        // written: a block rejected there leaves neither behind. The block is stored by
+        // then, so a failed write is reported without failing its import.
+        if result.is_ok() {
+            if let Some(generated_witness) = witness_to_store
+                && let Err(err) =
+                    self.storage
+                        .store_witness(block_hash, block_number, generated_witness)
+            {
+                warn!("Failed to store execution witness for block {block_hash}: {err}");
+            }
+            if let Some(encoded) = encoded_bal
+                && let Err(err) = self
+                    .storage
+                    .store_block_access_list_encoded(block_hash, encoded)
             {
                 warn!("Failed to store block access list for block {block_hash}: {err}");
             }
         }
-
-        let result = self.store_block_with_depth(block, account_updates_list, res, commit_depth);
 
         let stored = Instant::now();
 
@@ -5796,6 +5820,72 @@ mod tests {
             Arc::new(NativeCrypto),
         )
         .expect("imported block witness must support stateless validation");
+    }
+
+    /// A block whose state root does not match, imported with its witness asked for while
+    /// witnesses are precomputed, SHALL be rejected and SHALL leave no witness behind, in
+    /// memory or in the database.
+    #[tokio::test]
+    async fn a_block_with_a_wrong_state_root_leaves_no_witness_behind() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                precompute_witnesses: true,
+                ..Default::default()
+            },
+        );
+        blockchain.set_synced();
+        let genesis_header = store
+            .get_block_header(0)
+            .expect("genesis header read")
+            .expect("genesis header stored");
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: H160::zero(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let block_template = create_payload(&args, &store, Bytes::new()).expect("template");
+        let block = blockchain
+            .build_payload(block_template)
+            .expect("payload")
+            .payload;
+        let mut header = block.header.clone();
+        header.state_root = H256::repeat_byte(0x55);
+        let _ = header.hash.take();
+        let invalid = Block::new(header, block.body);
+        let hash = invalid.hash();
+
+        match blockchain.add_block_pipeline_with_witness(invalid, None) {
+            Err(ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch)) => {}
+            Err(other) => panic!("expected a state root mismatch, got {other:?}"),
+            Ok(_) => panic!("a wrong state root is rejected"),
+        }
+        assert!(store.witness_cache().get(&hash).is_none(), "kept in memory");
+        assert!(
+            store
+                .read_persisted_witness_json(1, hash)
+                .expect("witness read")
+                .is_none(),
+            "written to the database"
+        );
     }
 
     /// A block imported with witnesses precomputed gets its witness built on the witness

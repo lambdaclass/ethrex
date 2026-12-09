@@ -873,6 +873,7 @@ pub async fn init_l1(
     PeerTable,
     SharedLocalNode,
     Store,
+    Arc<Blockchain>,
 )> {
     let network = get_network(&opts);
     let datadir = crate::cli::compute_effective_datadir(&opts.datadir, &network, opts.dev);
@@ -1052,6 +1053,7 @@ pub async fn init_l1(
         peer_handler.peer_table,
         shared_local_node,
         store,
+        blockchain,
     ))
 }
 

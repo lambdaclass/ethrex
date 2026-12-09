@@ -70,8 +70,12 @@ impl CanonicalChainCache {
         &self.hashes[(number % CANONICAL_HASH_SLOTS as u64) as usize]
     }
 
-    /// The canonical hash of `number`, if kept.
+    /// The canonical hash of `number`, if kept. [`EMPTY_SLOT`] marks a slot holding no
+    /// height, so that number is never kept.
     pub(crate) fn get(&self, number: BlockNumber) -> Option<BlockHash> {
+        if number == EMPTY_SLOT {
+            return None;
+        }
         let slot = self
             .slot(number)
             .read()
@@ -89,6 +93,9 @@ impl CanonicalChainCache {
     /// unless a write to the table committed since: the read may have seen the table
     /// before that write, whose own entries are put here after it.
     pub(crate) fn fill(&self, epoch: u64, number: BlockNumber, hash: BlockHash) {
+        if number == EMPTY_SLOT {
+            return;
+        }
         let mut slot = self
             .slot(number)
             .write()
@@ -113,6 +120,9 @@ impl CanonicalChainCache {
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.remove(removed);
         for (number, hash) in inserted {
+            if number == EMPTY_SLOT {
+                continue;
+            }
             *self
                 .slot(number)
                 .write()
@@ -368,5 +378,25 @@ mod tests {
         cache.fill_finalized(Some(1));
         assert_eq!(cache.finalized(), Some(Some(3)));
         assert_eq!(cache.safe(), Some(Some(4)));
+    }
+
+    /// The number marking an empty slot SHALL never read as a kept height: not on an empty
+    /// cache, and not after a write or a read handed that number.
+    #[test]
+    fn the_empty_slot_number_is_never_kept() {
+        let cache = CanonicalChainCache::default();
+        assert_eq!(cache.get(EMPTY_SLOT), None);
+
+        cache.committed([(EMPTY_SLOT, hash(1)), (7, hash(2))], no_heights());
+        assert_eq!(cache.get(EMPTY_SLOT), None);
+        assert_eq!(cache.get(7), Some(hash(2)));
+
+        cache.fill(cache.epoch(), EMPTY_SLOT, hash(3));
+        assert_eq!(cache.get(EMPTY_SLOT), None);
+        // The height sharing the empty number's slot is kept as usual.
+        let neighbour = EMPTY_SLOT - CANONICAL_HASH_SLOTS as u64;
+        cache.fill(cache.epoch(), neighbour, hash(4));
+        assert_eq!(cache.get(neighbour), Some(hash(4)));
+        assert_eq!(cache.get(EMPTY_SLOT), None);
     }
 }

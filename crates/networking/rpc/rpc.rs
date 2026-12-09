@@ -1390,9 +1390,9 @@ enum AuthRpcStartup {
 
 /// Aborts a spawned helper task when dropped so early returns or future cancellation never
 /// leave detached tasks behind.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop<T = ()>(tokio::task::JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -1845,11 +1845,23 @@ pub async fn bind_listener(
 /// WebSocket upgrade handler. Shared by the merged HTTP listener (as the `GET` route) and
 /// the standalone WebSocket listener. A `GET` without a valid upgrade is rejected by
 /// [`WebSocketUpgrade`] with a 4xx status (`400` for missing/invalid upgrade headers).
+/// Largest message, and frame, a WebSocket client may send: the HTTP request body limit and
+/// the IPC message limit, so no transport takes a larger request than the others. Responses
+/// and notifications the node sends are not bounded by it.
+pub const WS_MAX_MESSAGE_SIZE: usize = 2 * 1024 * 1024;
+
+/// `ws` with the size limits every RPC WebSocket upgrade applies to what clients send (see
+/// [`WS_MAX_MESSAGE_SIZE`]).
+pub fn limit_websocket_messages(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(WS_MAX_MESSAGE_SIZE)
+}
+
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<RpcApiContext>,
 ) -> axum::response::Response {
-    ws.on_upgrade(|socket| async move {
+    limit_websocket_messages(ws).on_upgrade(|socket| async move {
         let route_context = ctx.clone();
         serve_websocket(socket, ctx, move |req| {
             let context = route_context.clone();
@@ -2309,7 +2321,10 @@ where
 }
 
 /// [`serve_routed`] on a task of its own. Should that task panic, every request it was
-/// serving gets an internal error rather than no answer.
+/// serving gets an internal error rather than no answer. Dropping the returned future, as
+/// closing the connection does, aborts the task (see [`AbortOnDrop`]): a request whose
+/// connection closed stops at its next await, running its handlers' cancellation, instead
+/// of running on with no one to answer.
 pub(crate) fn spawn_routed<F, Fut, O, E>(
     wrapper: RpcRequestWrapper,
     route: F,
@@ -2327,9 +2342,11 @@ where
         }
     };
     let batch = matches!(wrapper, RpcRequestWrapper::Multiple(_));
-    let task = tokio::spawn(async move { serve_routed(wrapper, &route).await });
+    let mut task = AbortOnDrop(tokio::spawn(
+        async move { serve_routed(wrapper, &route).await },
+    ));
     async move {
-        match task.await {
+        match (&mut task.0).await {
             Ok(response) => response,
             Err(err) => {
                 tracing::error!("An RPC request task failed: {err}");
@@ -5239,6 +5256,105 @@ mod tests {
             !socket_path.exists(),
             "the IPC socket is removed on shutdown"
         );
+    }
+
+    /// The limits every RPC WebSocket applies SHALL refuse a client message over
+    /// [`WS_MAX_MESSAGE_SIZE`], and SHALL NOT bound the messages the node sends.
+    #[tokio::test]
+    async fn websocket_limits_bound_client_messages_but_not_what_the_node_sends() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|upgrade: WebSocketUpgrade| async move {
+                limit_websocket_messages(upgrade).on_upgrade(|mut socket| async move {
+                    // Answers each message with one larger than any client may send.
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if let Message::Text(text) = message {
+                            let reply =
+                                format!("{}:{}", text.len(), "a".repeat(WS_MAX_MESSAGE_SIZE + 1));
+                            if socket.send(Message::Text(reply.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+
+        ws.send(ClientMessage::Text("small".into())).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("timed out waiting for the reply")
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Text(reply) = reply else {
+            panic!("expected a text reply, got {reply:?}");
+        };
+        assert!(reply.starts_with("5:"));
+        assert_eq!(reply.len(), 2 + WS_MAX_MESSAGE_SIZE + 1);
+
+        let oversized = "a".repeat(WS_MAX_MESSAGE_SIZE + 1);
+        let _ = ws.send(ClientMessage::Text(oversized.into())).await;
+        let after = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("the node closes the connection");
+        assert!(
+            !matches!(after, Some(Ok(ClientMessage::Text(_)))),
+            "an oversized message was served"
+        );
+    }
+
+    /// Dropping the future of a request served on a task of its own, as closing its
+    /// connection does, SHALL abort that task, dropping its handler.
+    #[tokio::test]
+    async fn dropping_a_routed_request_aborts_its_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let route = {
+            let dropped = dropped.clone();
+            move |_request: RpcRequest| {
+                let handler = SetOnDrop(dropped.clone());
+                let started = started_tx.lock().unwrap().take();
+                async move {
+                    let _handler = handler;
+                    if let Some(started) = started {
+                        let _ = started.send(());
+                    }
+                    std::future::pending::<Result<Value, RpcErr>>().await
+                }
+            }
+        };
+        let response = spawn_routed(
+            RpcRequestWrapper::Single(request("eth_chainId", "[]", 1)),
+            route,
+        );
+        started_rx.await.unwrap();
+        drop(response);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the request's task kept running"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Notification entries fed to a WebSocket SHALL reach the client once flushed, one
