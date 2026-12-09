@@ -1,21 +1,28 @@
 #!/usr/bin/env bash
 #
-# Bumps the stateless-validator guests to an ere release. The bump-ere workflow
-# runs it on a schedule, and it can be run by hand from anywhere in the repo:
+# Bumps the SP1 and OpenVM stateless-validator guests to an ere release. The
+# bump-ere workflow runs it on a schedule, and it can be run by hand from anywhere
+# in the repo:
 #
 #   .github/scripts/bump-ere.sh            # the newest ere release
 #   .github/scripts/bump-ere.sh v0.18.1    # a specific release
 #
 # It does every mechanical part of a bump:
-#   - the ere tag in the four stateless-validator manifests;
+#   - the ere tag in the three stateless-validator manifests (the parent, sp1 and
+#     openvm);
 #   - ERE_TAG and the SDK table in zkvm-version.sh, read from ere's own Cargo.lock
 #     at the tag with the same rule ere-catalog uses;
 #   - versioned release-asset names, `stateless-validator-ethrex-<zkvm>-<sdk>`;
-#   - the four lockfiles.
+#   - the three lockfiles.
 #
 # Not mechanical, and left to review: openvm `[patch]` tables and toolchain
 # overrides, which have broken past bumps, and whether the guests still build for
 # their zkVM targets, which PR CI does not do (dispatch tag_release.yaml).
+#
+# Not done here at all: the ZisK guest. It is crates/guest-program-v2/bin/zisk,
+# which pins `ziskos` and `zisk-definitions` directly and wraps syscalls and hints
+# specific to that ZisK version, so an ere release that moves the ZisK version
+# stops this script before anything is edited. That bump is made by hand.
 #
 # Exit status: 0 when bumped or already current, 1 on any error. If
 # BUMP_ERE_SUMMARY is set, a Markdown summary of the bump is written there, for
@@ -28,7 +35,7 @@ cd "$ROOT"
 
 VERSION_SCRIPT=.github/scripts/zkvm-version.sh
 BASE=crates/guest-program/stateless-validator
-WORKSPACES=("$BASE" "$BASE/bin/sp1" "$BASE/bin/zisk" "$BASE/bin/openvm")
+WORKSPACES=("$BASE" "$BASE/bin/sp1" "$BASE/bin/openvm")
 
 die() { echo "bump-ere: $*" >&2; exit 1; }
 
@@ -119,6 +126,14 @@ sdk_version() { # <owner crate> <dependency>, as ere-catalog's detect_dep_versio
 new_sp1=$(sdk_version ere-verifier-sp1 sp1-verifier)
 new_zisk=$(sdk_version ere-verifier-zisk zisk-verifier)
 new_openvm=$(sdk_version ere-platform-openvm openvm)
+
+if [[ $new_zisk != "$old_zisk" ]]; then
+    die "ere $new_tag moves ZisK from $old_zisk to $new_zisk. The ZisK guest,
+crates/guest-program-v2/bin/zisk, pins ziskos and zisk-definitions directly and
+wraps syscalls and hints specific to the ZisK version, so this bump cannot be
+made mechanically: update and audit that crate for ZisK $new_zisk, and bump ere
+by hand together with it. Nothing was edited."
+fi
 
 # From here on the tree is edited.
 for workspace in "${WORKSPACES[@]}"; do

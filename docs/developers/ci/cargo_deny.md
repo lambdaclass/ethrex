@@ -21,7 +21,7 @@ Dependency licenses are not checked. `pr_lint_license.yaml` already enforces eth
 | `Cargo.lock` (node, L2, prover) | `deny.toml` |
 | `crates/l2/tee/quote-gen/Cargo.lock` | `deny.toml` |
 | `crates/guest-program/bin/{sp1,zisk,openvm}/Cargo.lock` | `crates/guest-program/deny.toml` |
-| `crates/guest-program/stateless-validator/bin/{sp1,zisk,openvm}/Cargo.lock` | `crates/guest-program/deny.toml` |
+| `crates/guest-program/stateless-validator/bin/{sp1,openvm}/Cargo.lock` | `crates/guest-program/deny.toml` |
 | `crates/guest-program-v2/bin/zisk/Cargo.lock` | `crates/guest-program/deny.toml` |
 
 The guest lockfiles have their own config because they decide the bytes of the guest ELFs: updating a crate in them changes the verification keys, so their advisories are fixed together with a deliberate VK change rather than in the PR that notices them.

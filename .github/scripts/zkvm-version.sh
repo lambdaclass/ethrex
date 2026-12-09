@@ -7,10 +7,15 @@
 # `stateless-validator-<guest>-<zkvm>-v<version>.{elf,vk}` and republishes guest
 # ELFs verbatim, so dropping it makes our assets not drop-in for that pipeline.
 #
-# The guests reach their SDK through `ere-platform-{zisk,sp1,openvm}`, so the ere
-# tag in their manifests is not the SDK version. The table below instead mirrors
-# what `ere-catalog` resolves at ERE_TAG, and every run first checks the manifests
-# still pin that tag — a silent bump cannot mislabel an artifact.
+# The SP1 and OpenVM guests reach their SDK through `ere-platform-{sp1,openvm}`,
+# so the ere tag in their manifests is not the SDK version. The table below instead
+# mirrors what `ere-catalog` resolves at ERE_TAG, and every run first checks the
+# manifests still pin that tag — a silent bump cannot mislabel an artifact.
+#
+# The ZisK guest is crates/guest-program-v2/bin/zisk, which pins `ziskos` and
+# `zisk-definitions` directly rather than going through ere. Every run also checks
+# that both pin the ZisK version in the table: the ELF links that ziskos, and
+# ere's images at ERE_TAG run that ZisK version, so the two must be the same.
 #
 # The same check is why the release workflow asks for the tag here rather than
 # repeating it: the guests are compiled by ere's compiler image and then executed
@@ -46,7 +51,6 @@ BASE="$ROOT/crates/guest-program/stateless-validator"
 MANIFESTS=(
     "$BASE/Cargo.toml"
     "$BASE/bin/sp1/Cargo.toml"
-    "$BASE/bin/zisk/Cargo.toml"
     "$BASE/bin/openvm/Cargo.toml"
 )
 
@@ -61,6 +65,31 @@ for manifest in "${MANIFESTS[@]}"; do
         echo "table in this script to the SDK versions that ere-catalog resolves"
         echo "at the new tag, then update ERE_TAG. .github/scripts/bump-ere.sh does"
         echo "all of this."
+    } >&2
+    exit 1
+done
+
+# The ZisK guest's SDK pins, one `<dep> = { ..., tag = "..." }` line each, trailing
+# comment ignored. Matched as literal strings: a `rev`, a `branch`, another tag, a
+# second line or another layout fails.
+ZISK_MANIFEST="$ROOT/crates/guest-program-v2/bin/zisk/Cargo.toml"
+ZISK_SDK=$(zkvm_version zisk)
+[[ -f $ZISK_MANIFEST ]] || { echo "no manifest at $ZISK_MANIFEST" >&2; exit 1; }
+for dep in ziskos zisk-definitions; do
+    lines=$(grep -E "^${dep}[[:space:]]*=" "$ZISK_MANIFEST" || true)
+    pin=${lines%%#*}
+    if [[ -n $lines && $lines != *$'\n'* && $pin == *"tag = \"$ZISK_SDK\""* &&
+        ! $pin =~ [{,][[:space:]]*(rev|branch)[[:space:]]*= ]]; then
+        continue
+    fi
+    {
+        echo "$dep in $ZISK_MANIFEST does not pin tag = \"$ZISK_SDK\"."
+        echo "crates/guest-program-v2/bin/zisk/Cargo.toml must pin ziskos and"
+        echo "zisk-definitions by tag, on one line each, at the ZisK version that"
+        echo "\`zkvm_version zisk\` reports ($ZISK_SDK), the one ere-catalog resolves at"
+        echo "ERE_TAG ($ERE_TAG). Otherwise the released ELF links a ZisK other than the"
+        echo "one ere's images run. A ZisK bump is made by hand together with that"
+        echo "crate; see .github/scripts/bump-ere.sh."
     } >&2
     exit 1
 done

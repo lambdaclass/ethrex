@@ -211,21 +211,83 @@ jobs:
           docker pull ghcr.io/eth-act/ere/ere-compiler-${{ matrix.zkvm }}:${ERE_TAG}
           docker pull ghcr.io/eth-act/ere/ere-server-${{ matrix.zkvm }}:${ERE_TAG}
 
+      # The ZisK guest is crates/guest-program-v2/bin/zisk; SP1 and OpenVM stay on
+      # crates/guest-program/stateless-validator/bin/<zkvm>. The ZisK guest's LLVM
+      # settings live in crates/guest-program-v2/.cargo/config.toml, but
+      # ere-compiler sets CARGO_ENCODED_RUSTFLAGS, and with it set cargo ignores
+      # every config file. So they are read from that file here and passed as
+      # ERE_RUSTFLAGS, which ere appends to its own flags. Not ERE_PROFILE=ethrex:
+      # that profile adds four LLVM settings the config leaves out on purpose,
+      # and lacks -enable-tail-merge=false. ere already passes
+      # +unaligned-scalar-mem, so the config's copy is dropped, and since ere
+      # splits ERE_RUSTFLAGS on whitespace, no flag may contain any.
+      - name: Resolve the ZisK guest rustflags
+        if: matrix.zkvm == 'zisk'
+        run: |
+          set -euo pipefail
+          flags=$(python3 - <<'EOF'
+          import sys, tomllib
+
+          config = "crates/guest-program-v2/.cargo/config.toml"
+          with open(config, "rb") as f:
+              config_flags = tomllib.load(f)["target"]["riscv64ima-zisk-zkvm-elf"]["rustflags"]
+
+          ere_pair = ["-C", "target-feature=+unaligned-scalar-mem"]
+          flags, i = [], 0
+          while i < len(config_flags):
+              if config_flags[i:i + 2] == ere_pair:
+                  i += 2
+                  continue
+              flags.append(config_flags[i])
+              i += 1
+          if any("unaligned-scalar-mem" in flag for flag in flags):
+              sys.exit(f"::error::{config} sets unaligned-scalar-mem in a form this step does not drop")
+
+          flags += [
+              "-C", "llvm-args=-enable-tail-merge=false",
+              "--remap-path-prefix=/tmp/ethrex-guest-zisk-build=/ethrex-guest",
+              "--remap-path-prefix=/usr/local/cargo=/cargo",
+              "--remap-path-prefix=/usr/local/rustup=/rustup",
+          ]
+          split = [flag for flag in flags if not flag or any(c.isspace() for c in flag)]
+          if split:
+              sys.exit(f"::error::ere splits ERE_RUSTFLAGS on whitespace, so these flags would break: {split}")
+          print(" ".join(flags))
+          EOF
+          )
+          if [ -z "$flags" ]; then
+            echo "::error::no rustflags resolved for the ZisK guest"
+            exit 1
+          fi
+          echo "ERE_RUSTFLAGS=$flags"
+          echo "ERE_RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+
+      # The ZisK workspace is copied to the fixed path its README builds at, and
+      # machine paths are remapped: cargo derives symbol hashes from source paths,
+      # and they decide the code layout, so the ELF does not depend on where the
+      # runner checks the tree out.
       - name: Compile guest
         run: |
+          set -euo pipefail
           compiler_env=()
+          guest_mount=(-v "$PWD:/ethrex")
+          guest_dir=/ethrex/crates/guest-program/stateless-validator/bin/${{ matrix.zkvm }}
           if [ "${{ matrix.zkvm }}" = "zisk" ]; then
-            compiler_env+=(-e "ERE_PROFILE=ethrex")
+            stage="$RUNNER_TEMP/ethrex-guest-zisk-build"
+            rsync -a --delete --exclude target/ crates/guest-program-v2/ "$stage/"
+            compiler_env+=(-e "ERE_RUSTFLAGS=$ERE_RUSTFLAGS")
+            guest_mount=(-v "$stage:/tmp/ethrex-guest-zisk-build")
+            guest_dir=/tmp/ethrex-guest-zisk-build/bin/zisk
           fi
           mkdir -p output
           docker run \
             "${compiler_env[@]}" \
             -e RUST_LOG=info \
-            -v $PWD:/ethrex \
+            "${guest_mount[@]}" \
             -v $PWD/output:/output \
             ghcr.io/eth-act/ere/ere-compiler-${{ matrix.zkvm }}:${ERE_TAG} \
             --compiler-kind rust-customized \
-            --guest-dir /ethrex/crates/guest-program/stateless-validator/bin/${{ matrix.zkvm }} \
+            --guest-dir "$guest_dir" \
             --output-dir /output \
             --elf-name ${{ steps.artifact.outputs.name }}.elf
 

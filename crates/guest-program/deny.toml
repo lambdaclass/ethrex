@@ -1,6 +1,6 @@
 # cargo-deny configuration for the zkVM guest lockfiles:
 #   crates/guest-program/bin/{sp1,zisk,openvm}
-#   crates/guest-program/stateless-validator/bin/{sp1,zisk,openvm}
+#   crates/guest-program/stateless-validator/bin/{sp1,openvm}
 #   crates/guest-program-v2/bin/zisk
 # (risc0 is skipped, as in `make check-cargo-lock`: its lockfile does not
 # resolve today.)
