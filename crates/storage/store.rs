@@ -4872,6 +4872,7 @@ impl Store {
     ///
     /// Also writes `reorg_marker` (see [`crate::reorg_marker`]) in the same batch when
     /// it is given.
+    #[allow(clippy::too_many_arguments)]
     async fn forkchoice_update_inner_with(
         &self,
         fcu_guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
