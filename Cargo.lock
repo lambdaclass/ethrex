@@ -6304,7 +6304,7 @@ dependencies = [
 [[package]]
 name = "librocksdb-sys"
 version = "0.17.3+10.4.2"
-source = "git+https://github.com/lambdaclass/rust-rocksdb.git?rev=8b578001a8751fe3ff3a6807ef4397e930b84bd5#8b578001a8751fe3ff3a6807ef4397e930b84bd5"
+source = "git+https://github.com/lambdaclass/rust-rocksdb.git?rev=82516ef9fb21bb79f27ba872bc7e48370f0e27ad#82516ef9fb21bb79f27ba872bc7e48370f0e27ad"
 dependencies = [
  "bindgen 0.72.1",
  "bzip2-sys",
@@ -9984,7 +9984,8 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.24.0"
-source = "git+https://github.com/lambdaclass/rust-rocksdb.git?rev=8b578001a8751fe3ff3a6807ef4397e930b84bd5#8b578001a8751fe3ff3a6807ef4397e930b84bd5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddb7af00d2b17dbd07d82c0063e25411959748ff03e8d4f96134c2ff41fce34f"
 dependencies = [
  "libc",
  "librocksdb-sys",

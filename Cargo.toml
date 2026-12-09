@@ -182,24 +182,25 @@ libssz-derive = "0.3.0"
 redundant_clone = "warn"
 
 # TEMPORARY FORK (remove once upstreamed or replaced by ethrexdb):
-# Pins `rocksdb 0.24.0` / `librocksdb-sys 0.17.3+10.4.2` to `lambdaclass/rust-rocksdb`
-# (`ethrex/io-uring-coroutines-v1`) solely to carry the ~60-LOC upstream RocksDB 10.4.2
-# C++20 `io_uring` coroutine fixes and scoped `coroutines` Cargo feature:
-#   - Scoped `coroutines` feature in `librocksdb-sys/build.rs` (zero global `CXXFLAGS`
-#     leak into SP1/L2, bundled minimal header-only C++20 `<coroutine>` shim, `-std=c++20`).
+# Pins `librocksdb-sys 0.17.3+10.4.2` to `lambdaclass/rust-rocksdb`
+# (`ethrex/io-uring-coroutines-v1`) solely to carry the minimal upstream RocksDB 10.4.2
+# C++20 `io_uring` coroutine hardening patches and ~210-LOC header-only `<coroutine>` shim:
+#   - Scoped C++20 `USE_COROUTINES=1` build under `io-uring` on Linux in
+#     `librocksdb-sys/build.rs` (zero global `CXXFLAGS` leak into SP1/L2, liburing >= 2.1
+#     probe forwarding `include_paths`, `cargo:rerun-if-changed` tracking).
 #   - Seccomp `EPERM` / per-thread ring failure fallback (`SupportedOps::kAsyncIO` gated on
 #     `thread_local_io_urings_ != nullptr` + synchronous `Read()` fallback in `ReadAsync`).
-#   - `-EINTR` / `-EAGAIN` retry + ring teardown in `PosixFileSystem::Poll` / `AbortIO`
-#     (instead of `abort()` on signals).
-#   - `sqe == nullptr` guard + post-submit `*io_handle` publication in `ReadAsync`.
+#   - `-EINTR` / `-EAGAIN` retry in `PosixFileSystem::Poll` / `AbortIO` / `MultiRead`
+#     (instead of `abort()` on signals) and out-of-order / cancel-submit hardening in `AbortIO`.
+#   - `sqe == nullptr` guard, pre-SQE handle allocation, post-submit `*io_handle` publication
+#     in `ReadAsync`, and shared-ring NOP handling in `MultiRead` / `Poll` / `AbortIO`.
 #   - Short-read completion loop with genuine EOF detection in `PosixFileSystem::Poll`.
-#   - Pre-allocated `AsyncFileReader::io_handles_`, `extern "C"` exception barrier in
-#     `rocksdb_batched_multi_get_cf`, and `FilePickerMultiGet::fp_ctx_array_{}` init.
+#   - Pre-allocated `AsyncFileReader::io_handles_`, `extern "C"` termination barrier and
+#     `strdup` OOM check in `rocksdb_batched_multi_get_cf`, and `FilePickerMultiGet::fp_ctx_array_{}`.
 #
 # Any future engineer or agent upgrading `rocksdb` / `librocksdb-sys` should check whether
 # these fixes have landed upstream in `facebook/rocksdb` + `rust-rocksdb/rust-rocksdb` and
 # drop this `[patch.crates-io]` block (and the matching `deny.toml` `allow-git` entry) as
 # soon as they have, or once `ethrexdb` owns live state.
 [patch.crates-io]
-rocksdb = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "8b578001a8751fe3ff3a6807ef4397e930b84bd5" }
-librocksdb-sys = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "8b578001a8751fe3ff3a6807ef4397e930b84bd5" }
+librocksdb-sys = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "82516ef9fb21bb79f27ba872bc7e48370f0e27ad" }
