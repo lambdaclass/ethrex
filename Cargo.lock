@@ -1744,7 +1744,7 @@ dependencies = [
  "bitflags 2.11.1",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -1764,7 +1764,7 @@ dependencies = [
  "bitflags 2.11.1",
  "cexpr",
  "clang-sys",
- "itertools 0.11.0",
+ "itertools 0.10.5",
  "log",
  "prettyplease",
  "proc-macro2",
@@ -6304,7 +6304,7 @@ dependencies = [
 [[package]]
 name = "librocksdb-sys"
 version = "0.17.3+10.4.2"
-source = "git+https://github.com/lambdaclass/rust-rocksdb.git?rev=a1a8a318b68dd26551872a24c41d8bf2592113ff#a1a8a318b68dd26551872a24c41d8bf2592113ff"
+source = "git+https://github.com/lambdaclass/rust-rocksdb.git?rev=2091be6bbae86c9ca0e5c49ce5ce4d61c04097f2#2091be6bbae86c9ca0e5c49ce5ce4d61c04097f2"
 dependencies = [
  "bindgen 0.72.1",
  "bzip2-sys",
