@@ -1854,7 +1854,7 @@ pub fn prewarm_block_for_pgo_training(
     _blockchain: &Blockchain,
     _parent: &BlockHeader,
     _next_header: &BlockHeader,
-    _txs: &[Transaction],
+    _txs: &[ethrex_common::types::Transaction],
 ) {
 }
 
