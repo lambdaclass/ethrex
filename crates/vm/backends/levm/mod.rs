@@ -7376,12 +7376,18 @@ const LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS: usize = 7;
 ///
 /// With post-TCO/BOLT/8KB-RocksDB execution (`#7870`, `#7871`, `#7872`), warmer workers execute
 /// fast enough that skipping `8` transactions ahead of Core 0 starved warmer reuse (`76.6%` ->
-/// `61.6%` on 6-thread `SIGMA`) while [`ReadAhead::low_core_warm_cutoff_applies`] already cancels
-/// overtaken light/medium runs immediately. A lead of `1` skips only units whose `last_position()`
-/// Core 0 is already executing or past (`last_position() <= core0_pos`) while recovering
-/// near-frontier warmable transactions.
+/// `61.6%` on 6-thread `SIGMA`), while [`ReadAhead::low_core_warm_cutoff_applies`] cooperatively
+/// cancels overtaken final transactions of eligible light/medium runs. A lead of `1` skips only
+/// units whose `last_position()` Core 0 is already executing or past (`last_position() <=
+/// core0_pos`) while recovering near-frontier warmable transactions.
 #[cfg(feature = "rayon")]
 const LOW_CORE_WARM_MIN_LEAD: usize = 1;
+
+/// Minimum block transaction count above which Wave 1 applies the low-core warm-store lookahead
+/// skip. Kept at `8` so short `<= 8`-transaction blocks are never skipped between `disarm(pos)`
+/// and `arm(pos + 1)`.
+#[cfg(feature = "rayon")]
+const LOW_CORE_WARM_MIN_BLOCK_TXS: usize = 8;
 
 /// Gas-limit ceiling below which low-core warm-store lookahead skipping and overtaken-tx
 /// cancellation apply. Heavy transactions (`>= 500k` gas) are kept running even when overtaken so
@@ -15706,7 +15712,7 @@ impl LEVM {
                 let is_probe = !unit.prior_head_sender && i.is_multiple_of(DISCOVERY_PROBE_EVERY);
                 if !cold
                     && fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
-                    && n_txs > LOW_CORE_WARM_MIN_LEAD
+                    && n_txs > LOW_CORE_WARM_MIN_BLOCK_TXS
                     && !is_probe
                     && let Some(results) = results
                     && let Some(core0_pos) = results.read_ahead.core0_progress()
@@ -27965,8 +27971,10 @@ mod read_ahead_retry_tests {
 
         // Low-core warm-store frontier & cutoff apply only to light/medium txs (< 500k gas)
         // on <= 7 fast CPUs when reads are warm. `LOW_CORE_WARM_MIN_LEAD == 1` skips only
-        // units whose `last_position()` is already active on Core 0 (`<= core0_pos`).
+        // units whose `last_position()` is already active on Core 0 (`<= core0_pos`), while
+        // short blocks (`<= LOW_CORE_WARM_MIN_BLOCK_TXS`) retain unconditional Wave-1 admission.
         assert_eq!(LOW_CORE_WARM_MIN_LEAD, 1);
+        assert_eq!(LOW_CORE_WARM_MIN_BLOCK_TXS, 8);
         assert_eq!(
             ReadAhead::low_core_warm_min_lead(21_000, 6),
             LOW_CORE_WARM_MIN_LEAD
