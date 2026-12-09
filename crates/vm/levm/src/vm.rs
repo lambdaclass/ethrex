@@ -3807,7 +3807,7 @@ impl<'a> VM<'a> {
                     None
                 };
                 let dispatch_buf = bb_table.map_or(raw_buf, |t| t.quickened());
-                let vals = &mut *frame.stack.values;
+                let vals = &mut frame.stack.values.0;
                 let memory = &mut frame.memory;
                 let to = &frame.to.0;
                 let msg_sender = &frame.msg_sender.0;

@@ -19,6 +19,44 @@ use std::{
 /// [`u64`]s that make up a [`U256`]
 const U64_PER_U256: usize = U256::MAX.0.len();
 
+/// 32-byte-aligned backing storage for the 1024-word (`32 KiB`) EVM stack.
+///
+/// Guarantees every 32-byte [`U256`] slot starts on a 32-byte boundary (never straddling a
+/// 64-byte cache line) under any global allocator, and exposes 32-byte alignment to LLVM.
+#[repr(C, align(32))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignedStackValues(pub [U256; STACK_LIMIT]);
+
+impl std::ops::Deref for AlignedStackValues {
+    type Target = [U256; STACK_LIMIT];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AlignedStackValues {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[U256]> for AlignedStackValues {
+    #[inline(always)]
+    fn as_ref(&self) -> &[U256] {
+        &self.0
+    }
+}
+
+impl AsMut<[U256]> for AlignedStackValues {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut [U256] {
+        &mut self.0
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 /// The EVM uses a stack-based architecture and does not use registers like some other VMs.
 ///
@@ -31,7 +69,7 @@ const U64_PER_U256: usize = U256::MAX.0.len();
 /// [`pop`](Self::pop) methods support working with multiple elements instead of a single one,
 /// reducing the number of checks performed on the stack.
 pub struct Stack {
-    pub values: Box<[U256; STACK_LIMIT]>,
+    pub values: Box<AlignedStackValues>,
     pub(crate) offset: usize,
 }
 
@@ -327,7 +365,7 @@ impl Stack {
 impl Default for Stack {
     fn default() -> Self {
         Self {
-            values: Box::new([U256::zero(); STACK_LIMIT]),
+            values: Box::new(AlignedStackValues([U256::zero(); STACK_LIMIT])),
             offset: STACK_LIMIT,
         }
     }
@@ -1112,5 +1150,27 @@ mod tests {
 
         let nonce = acc.original_accounts_info.get(&addr).map(|a| a.info.nonce);
         assert_eq!(nonce, Some(1));
+    }
+
+    #[test]
+    fn stack_backing_is_32_byte_aligned() {
+        assert_eq!(std::mem::align_of::<AlignedStackValues>(), 32);
+        assert_eq!(
+            std::mem::size_of::<AlignedStackValues>(),
+            STACK_LIMIT.saturating_mul(std::mem::size_of::<U256>())
+        );
+
+        let mut stack = Stack::default();
+        assert_eq!(stack.values.as_ptr().addr() & 31, 0);
+
+        let push_res = stack.push(U256::from(0xdead_beef_u64));
+        assert!(push_res.is_ok());
+
+        let cloned = stack.clone();
+        assert_eq!(cloned.values.as_ptr().addr() & 31, 0);
+        assert_eq!(
+            cloned.peek::<1>().ok().map(|s| s[0]),
+            Some(U256::from(0xdead_beef_u64))
+        );
     }
 }
