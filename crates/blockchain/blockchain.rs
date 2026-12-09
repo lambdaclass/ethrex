@@ -2850,6 +2850,29 @@ pub(crate) struct PrewarmedEntry {
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_trie_nodes: Option<PublishedTrieHandoff>,
+    /// Takeover/eviction stop guard observed by the inter-slot prewarmer's raw RocksDB trie
+    /// fallback even when `prewarmed_trie_nodes` is `None` or already exhausted. Flipped to
+    /// `true` on block-import takeover and on `Drop` (slot replacement or expiration).
+    #[cfg(feature = "rayon")]
+    pub(crate) consumed: PrewarmConsumedGuard,
+}
+
+#[cfg(feature = "rayon")]
+pub(crate) struct PrewarmConsumedGuard(pub(crate) Arc<AtomicBool>);
+
+#[cfg(feature = "rayon")]
+impl PrewarmConsumedGuard {
+    #[inline]
+    pub(crate) fn mark_consumed(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl Drop for PrewarmConsumedGuard {
+    fn drop(&mut self) {
+        self.mark_consumed();
+    }
 }
 
 impl PrewarmedCache {
@@ -3992,6 +4015,10 @@ impl Blockchain {
         #[cfg(feature = "rayon")]
         let mut prewarmed_trie_nodes: Option<PublishedTrieHandoff> =
             prewarmed.as_mut().and_then(|e| {
+                // Signal takeover immediately so any in-flight raw RocksDB trie fallback in the
+                // background prewarmer stops before starting further shards, even when no decoded
+                // handoff was allocated or its budget was already exhausted.
+                e.consumed.mark_consumed();
                 let published = e.prewarmed_trie_nodes.take()?;
                 published.seal();
                 if published.is_empty() || e.parent_state_root != parent_header.state_root {
@@ -4089,30 +4116,51 @@ impl Blockchain {
         if let Some(warmed) = warmed {
             warmed.set_parent_store(&caching_store);
         }
+        // Seed only a small head window synchronously on Core 0 (`~15–25 µs`) so Core 0 starts
+        // `merkleizer`, `warm_handle`, and `prepare_block` immediately instead of stalling ~0.6 ms
+        // hashing/seeding the full block serially. `warm_handle` seeds `PREWARM_SEED_HEAD_SYNC..N`
+        // in parallel across Rayon workers before Wave-1 starts and drops `prewarmed_txs` off
+        // Core 0.
         #[cfg(feature = "rayon")]
-        let seeded_trie_hints: Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>> =
-            if let (Some(warmed), Some(prewarmed_txs)) = (warmed, prewarmed_txs.as_deref())
-                && block_fork < Fork::Amsterdam
-            {
-                let (seeded, hints) = warmed.seed_from_prewarmed_with_trie_hints(
+        const PREWARM_SEED_HEAD_SYNC: usize = 16;
+        #[cfg(feature = "rayon")]
+        let head_seed_end = block.body.transactions.len().min(PREWARM_SEED_HEAD_SYNC);
+        #[cfg(feature = "rayon")]
+        let (mut seeded_trie_hints, mut head_spec_writes): (
+            Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
+            ethrex_vm::backends::levm::SeededSpecWrites,
+        ) = if let (Some(warmed), Some(prewarmed_txs_ref)) = (warmed, prewarmed_txs.as_deref())
+            && block_fork < Fork::Amsterdam
+            && matches!(vm.vm_type, ethrex_vm::backends::VMType::L1)
+            && !prewarmed_txs_ref.is_empty()
+        {
+            let (seeded, hints, deferred_spec) = warmed
+                .seed_from_prewarmed_range_with_deferred_spec(
                     &block.body.transactions,
+                    0..head_seed_end,
                     &block.header,
                     &chain_config,
-                    prewarmed_txs,
+                    prewarmed_txs_ref,
                     &NativeCrypto,
+                    None,
+                    false,
                 );
-                if seeded > 0 {
-                    debug!(
-                        block = block.header.number,
-                        seeded,
-                        total = block.body.transactions.len(),
-                        "Seeded WarmedTxs from mempool prewarmer"
-                    );
-                }
-                hints
-            } else {
-                Vec::new()
-            };
+            if seeded > 0 {
+                debug!(
+                    block = block.header.number,
+                    seeded,
+                    head_window = head_seed_end,
+                    total = block.body.transactions.len(),
+                    "Seeded head WarmedTxs from mempool prewarmer"
+                );
+            }
+            (hints, deferred_spec)
+        } else {
+            (
+                Vec::new(),
+                ethrex_vm::backends::levm::SeededSpecWrites::default(),
+            )
+        };
         // Replace the VM's store with the caching version
         vm.db.store = caching_store.clone();
 
@@ -4344,11 +4392,21 @@ impl Blockchain {
                 #[cfg(feature = "rayon")]
                 let bal_prefetch_enabled = self.options.bal_prefetch_enabled;
                 #[cfg(feature = "rayon")]
+                let chain_config_ref = &chain_config;
+                #[cfg(feature = "rayon")]
+                let mut prewarmed_txs_for_warmer = prewarmed_txs;
+                #[cfg(feature = "rayon")]
+                let head_spec_writes_for_warmer = std::mem::take(&mut head_spec_writes);
+                #[cfg(feature = "rayon")]
                 let warm_handle = (!collect_witness)
                     .then(|| {
                         std::thread::Builder::new()
                             .name("block_executor_warmer".to_string())
                             .spawn_scoped(s, move || {
+                                // Keep `prewarmed_txs_for_warmer` owned by the warmer thread so
+                                // unincluded mempool `WarmedTx` captures are always dropped off
+                                // Core 0's critical path (including on BAL / short blocks).
+                                let prewarmed_txs_owned = prewarmed_txs_for_warmer.take();
                                 ethrex_common::utils::seed_inherited_baseline_affinity(
                                     inherited_baseline,
                                 );
@@ -4402,6 +4460,53 @@ impl Blockchain {
                                             }
                                         }
                                     } else {
+                                        // Publish deferred head-window storage writes off Core 0
+                                        // before Wave-1 begins (skipping any positions Core 0
+                                        // already closed or executed).
+                                        if let Some(warmed) = warmed {
+                                            warmed.publish_deferred_spec_writes(
+                                                head_spec_writes_for_warmer,
+                                                Some(cancelled_ref),
+                                            );
+                                        }
+                                        // Parallel tail seeding from the inter-slot mempool
+                                        // prewarmer before Wave-1 starts: hashes, probes
+                                        // `GLOBAL_SIGNER_CACHE`, installs captures, and publishes
+                                        // storage writes into `SpeculativeSlotIndex` in parallel
+                                        // across Rayon workers, then drops remaining unincluded
+                                        // mempool captures strictly off Core 0.
+                                        if let (Some(warmed), Some(prewarmed_txs)) =
+                                            (warmed, prewarmed_txs_owned)
+                                        {
+                                            if block_fork < Fork::Amsterdam
+                                                && matches!(vm_type, ethrex_vm::backends::VMType::L1)
+                                                && block.body.transactions.len() > head_seed_end
+                                                && !prewarmed_txs.is_empty()
+                                                && !cancelled_ref.load(Ordering::Relaxed)
+                                            {
+                                                let (tail_seeded, tail_hints) = warmed
+                                                    .seed_from_prewarmed_range_with_trie_hints(
+                                                        &block.body.transactions,
+                                                        head_seed_end..block.body.transactions.len(),
+                                                        &block.header,
+                                                        chain_config_ref,
+                                                        &prewarmed_txs,
+                                                        &NativeCrypto,
+                                                        Some(cancelled_ref),
+                                                        true,
+                                                    );
+                                                if tail_seeded > 0 {
+                                                    debug!(
+                                                        block = block.header.number,
+                                                        tail_seeded,
+                                                        total = block.body.transactions.len(),
+                                                        "Seeded tail WarmedTxs from mempool prewarmer"
+                                                    );
+                                                }
+                                                seeded_trie_hints.extend(tail_hints);
+                                            }
+                                            drop(prewarmed_txs);
+                                        }
                                         // Pre-Amsterdam / P2P sync: speculative tx re-execution.
                                         // Only enable speculative trie-path warming when the
                                         // backend has an external read cache (RocksDB); in-memory
