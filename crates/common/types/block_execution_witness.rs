@@ -124,25 +124,9 @@ impl TryFrom<ExecutionWitness> for RpcExecutionWitness {
         for node in value.storage_trie_roots.values() {
             node.encode_subtrie(&mut nodes)?;
         }
-        // Canonical witness ordering (EIP-8025, geth `ExtWitness`): state nodes
-        // and codes sorted lexicographically and deduplicated (identical
-        // storage subtries would otherwise emit identical nodes twice); headers
-        // ascending by block number and deduplicated (the same ancestor header
-        // can be referenced by more than one block).
-        nodes.sort();
-        nodes.dedup();
         let mut codes = value.codes;
-        codes.sort();
-        codes.dedup();
         let mut headers = value.block_headers_bytes;
-        headers.sort_by_cached_key(|bytes| {
-            // Undecodable headers sort last; consumers reject them on decode anyway.
-            BlockHeader::decode(bytes)
-                .map(|header| header.number)
-                .unwrap_or(u64::MAX)
-        });
-        // Identical headers share a block number, so they are now adjacent.
-        headers.dedup();
+        sort_witness_lists(&mut nodes, &mut codes, &mut headers);
         Ok(Self {
             state: nodes.into_iter().map(Bytes::from).collect(),
             keys: Vec::new(),
@@ -150,6 +134,87 @@ impl TryFrom<ExecutionWitness> for RpcExecutionWitness {
             headers: headers.into_iter().map(Bytes::from).collect(),
         })
     }
+}
+
+/// Puts a witness's lists in canonical order (EIP-8025, `ExtWitness`): state nodes and
+/// codes sorted lexicographically and deduplicated (identical storage subtries would otherwise
+/// emit identical nodes twice); headers ascending by block number and deduplicated (the same
+/// ancestor header can be referenced by more than one block).
+pub fn sort_witness_lists(
+    nodes: &mut Vec<Vec<u8>>,
+    codes: &mut Vec<Vec<u8>>,
+    headers: &mut Vec<Vec<u8>>,
+) {
+    nodes.sort();
+    nodes.dedup();
+    codes.sort();
+    codes.dedup();
+    headers.sort_by_cached_key(|bytes| {
+        // Undecodable headers sort last; consumers reject them on decode anyway.
+        BlockHeader::decode(bytes)
+            .map(|header| header.number)
+            .unwrap_or(u64::MAX)
+    });
+    // Identical headers share a block number, so they are now adjacent.
+    headers.dedup();
+}
+
+impl RpcExecutionWitness {
+    /// The witness as JSON, byte for byte what `serde_json::to_vec` writes, built in one
+    /// buffer sized up front with each item's hex written straight into it.
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        write_witness_json(&self.state, &self.keys, &self.codes, &self.headers)
+    }
+}
+
+/// Writes `{"state":[..],"keys":[..],"codes":[..],"headers":[..]}`, each item a `0x`-prefixed
+/// lowercase hex string: an [`RpcExecutionWitness`] of these lists, serialized exactly as
+/// `serde_json::to_vec` does, without building one.
+pub fn write_witness_json<S, K, C, H>(
+    state: &[S],
+    keys: &[K],
+    codes: &[C],
+    headers: &[H],
+) -> Vec<u8>
+where
+    S: AsRef<[u8]>,
+    K: AsRef<[u8]>,
+    C: AsRef<[u8]>,
+    H: AsRef<[u8]>,
+{
+    // Each item takes its hex, the `0x` prefix, two quotes and a comma.
+    fn list_len<T: AsRef<[u8]>>(items: &[T]) -> usize {
+        2 + items
+            .iter()
+            .map(|item| 2 * item.as_ref().len() + 5)
+            .sum::<usize>()
+    }
+    fn write_list<T: AsRef<[u8]>>(out: &mut Vec<u8>, items: &[T]) {
+        out.push(b'[');
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            out.push(b'"');
+            serde_utils::push_hex_prefixed(out, item.as_ref());
+            out.push(b'"');
+        }
+        out.push(b']');
+    }
+
+    let mut out = Vec::with_capacity(
+        40 + list_len(state) + list_len(keys) + list_len(codes) + list_len(headers),
+    );
+    out.extend_from_slice(b"{\"state\":");
+    write_list(&mut out, state);
+    out.extend_from_slice(b",\"keys\":");
+    write_list(&mut out, keys);
+    out.extend_from_slice(b",\"codes\":");
+    write_list(&mut out, codes);
+    out.extend_from_slice(b",\"headers\":");
+    write_list(&mut out, headers);
+    out.push(b'}');
+    out
 }
 
 /// Geth's `ExtWitness` wire shape, returned by
@@ -1840,5 +1905,62 @@ mod block_hash_tests {
             assert_eq!(state.get_block_hash(7, &crypto).unwrap(), expected);
         }
         assert_eq!(crypto.0.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod witness_json_tests {
+    use super::*;
+
+    fn witness(
+        state: &[&[u8]],
+        keys: &[&[u8]],
+        codes: &[&[u8]],
+        headers: &[&[u8]],
+    ) -> RpcExecutionWitness {
+        let to_bytes = |items: &[&[u8]]| {
+            items
+                .iter()
+                .map(|item| Bytes::copy_from_slice(item))
+                .collect()
+        };
+        RpcExecutionWitness {
+            state: to_bytes(state),
+            keys: to_bytes(keys),
+            codes: to_bytes(codes),
+            headers: to_bytes(headers),
+        }
+    }
+
+    #[test]
+    fn direct_json_matches_serde_byte_for_byte() {
+        let large: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+        let cases = [
+            witness(&[], &[], &[], &[]),
+            witness(&[b""], &[], &[b""], &[]),
+            witness(
+                &[&[0x00], &[0xff, 0x0a]],
+                &[&[0x22, 0x5c]],
+                &[&large],
+                &[&[0xf9, 0x02]],
+            ),
+            witness(&[&large, &[0x80]], &[], &[&[0x60, 0x00]], &[&large, &large]),
+        ];
+        for witness in cases {
+            assert_eq!(
+                witness.to_json_bytes(),
+                serde_json::to_vec(&witness).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn direct_json_round_trips_through_serde() {
+        let witness = witness(&[&[1, 2, 3]], &[], &[&[0x60]], &[&[0xc0]]);
+        let parsed: RpcExecutionWitness = serde_json::from_slice(&witness.to_json_bytes()).unwrap();
+        assert_eq!(parsed.state, witness.state);
+        assert_eq!(parsed.codes, witness.codes);
+        assert_eq!(parsed.headers, witness.headers);
+        assert!(parsed.keys.is_empty());
     }
 }

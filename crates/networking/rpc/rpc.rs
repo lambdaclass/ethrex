@@ -3538,6 +3538,10 @@ pub(crate) async fn dispatch_public_request(
         "debug_traceBlockByHash" => TraceBlockByHashRequest::call_raw(req, context).await,
         "debug_traceTransaction" => TraceTransactionRequest::call_raw(req, context).await,
         "debug_traceCall" => TraceCallRequest::call_raw(req, context).await,
+        "debug_executionWitness" => ExecutionWitnessRequest::call_raw_unboxed(req, context).await,
+        "debug_executionWitnessByBlockHash" => {
+            ExecutionWitnessByBlockHashRequest::call_raw_unboxed(req, context).await
+        }
         "eth_getCode" => GetCodeRequest::call_direct(req, context).await,
         "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
         "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,

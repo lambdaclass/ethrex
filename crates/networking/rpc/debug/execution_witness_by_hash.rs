@@ -1,9 +1,13 @@
 use ethrex_common::types::BlockHash;
-use ethrex_common::types::block_execution_witness::RpcExecutionWitness;
 use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
-use crate::{RpcApiContext, RpcErr, RpcHandler};
+use crate::{
+    RpcApiContext, RpcErr, RpcHandler,
+    debug::execution_witness::{block_witness_json, output_into_value},
+    response::RpcOutput,
+    rpc::RawRpcHandler,
+};
 
 pub struct ExecutionWitnessByBlockHashRequest {
     pub block_hash: BlockHash,
@@ -28,36 +32,27 @@ impl RpcHandler for ExecutionWitnessByBlockHashRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        debug!(
-            "Requested execution witness for block hash: {:?}",
-            self.block_hash
-        );
+        output_into_value(self.handle_raw(context).await?)
+    }
+}
 
-        let block = context
-            .storage
-            .get_block_by_hash(self.block_hash)
-            .await?
-            .ok_or(RpcErr::Internal("Block not found".to_string()))?;
-
-        // Check if we have a cached witness for this block
-        if let Some(json_bytes) = context
-            .storage
-            .get_witness_json_bytes(block.header.number, block.hash())?
-        {
-            return serde_json::from_slice(&json_bytes)
-                .map_err(|e| RpcErr::Internal(format!("Failed to parse cached witness: {e}")));
+impl RawRpcHandler for ExecutionWitnessByBlockHashRequest {
+    /// A witness kept in memory is answered before any await; any other is read, waited for
+    /// or built in a boxed future, which reads the block's header only to find the witness in
+    /// the database.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        if let Some(json) = context.storage.witness_cache().get(&self.block_hash) {
+            return Ok(RpcOutput::Raw(json));
         }
-
-        let execution_witness = context
-            .blockchain
-            .generate_witness_for_blocks(&[block])
-            .await
-            .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
-
-        let rpc_execution_witness = RpcExecutionWitness::try_from(execution_witness)
-            .map_err(|e| RpcErr::Internal(format!("Failed to create rpc execution witness {e}")))?;
-
-        serde_json::to_value(rpc_execution_witness)
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+        Box::pin(async move {
+            debug!(
+                "Requested execution witness for block hash: {:?}",
+                self.block_hash
+            );
+            block_witness_json(&context, None, self.block_hash)
+                .await
+                .map(RpcOutput::Raw)
+        })
+        .await
     }
 }

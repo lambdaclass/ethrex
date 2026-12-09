@@ -11,6 +11,50 @@ use std::collections::HashMap;
 use std::result::Result;
 use std::sync::{Arc, Mutex};
 
+/// What a block's execution read from the state beneath it, as its witness needs it: the
+/// accounts and the slots of each, the bytecodes, and the block hashes. Cloning shares the
+/// log, so a [`DatabaseLogger`] can record into one its caller keeps.
+#[derive(Clone, Default)]
+pub struct WitnessReadLog {
+    pub block_hashes_accessed: Arc<Mutex<HashMap<u64, CoreH256>>>,
+    pub state_accessed: Arc<Mutex<HashMap<CoreAddress, Vec<CoreH256>>>>,
+    pub code_accessed: Arc<Mutex<Vec<CoreH256>>>,
+}
+
+/// The reads of a [`WitnessReadLog`], taken out of it.
+#[derive(Clone, Debug, Default)]
+pub struct WitnessReads {
+    /// Block hashes read, by block number.
+    pub block_hashes: HashMap<u64, CoreH256>,
+    /// Accounts read, each with the slots read from it, in read order and possibly repeated.
+    pub state: HashMap<CoreAddress, Vec<CoreH256>>,
+    /// Bytecode hashes read, in read order and possibly repeated.
+    pub codes: Vec<CoreH256>,
+}
+
+impl WitnessReadLog {
+    /// Takes the reads logged so far, leaving the log empty.
+    pub fn take(&self) -> Result<WitnessReads, DatabaseError> {
+        let lock_error = || DatabaseError::Custom("Could not lock mutex".to_string());
+        Ok(WitnessReads {
+            block_hashes: std::mem::take(
+                &mut *self
+                    .block_hashes_accessed
+                    .lock()
+                    .map_err(|_| lock_error())?,
+            ),
+            state: std::mem::take(&mut *self.state_accessed.lock().map_err(|_| lock_error())?),
+            codes: std::mem::take(&mut *self.code_accessed.lock().map_err(|_| lock_error())?),
+        })
+    }
+}
+
+/// Records every state read made through it into a [`WitnessReadLog`].
+///
+/// It answers no read from memory itself (`cached_*` and `peek_account_code` keep their
+/// `None` defaults), so whatever sits above it reads everything through it and every read is
+/// logged, whether or not the store beneath it caches. Placed directly beneath the block's
+/// executor, it logs exactly the reads that execution makes.
 #[derive(Clone)]
 pub struct DatabaseLogger {
     pub block_hashes_accessed: Arc<Mutex<HashMap<u64, CoreH256>>>,
@@ -21,12 +65,61 @@ pub struct DatabaseLogger {
 
 impl DatabaseLogger {
     pub fn new(store: Arc<dyn LevmDatabase>) -> Self {
+        Self::with_log(store, &WitnessReadLog::default())
+    }
+
+    /// A logger over `store` that records into `log`.
+    pub fn with_log(store: Arc<dyn LevmDatabase>, log: &WitnessReadLog) -> Self {
         Self {
-            block_hashes_accessed: Arc::new(Mutex::new(HashMap::new())),
-            state_accessed: Arc::new(Mutex::new(HashMap::new())),
-            code_accessed: Arc::new(Mutex::new(vec![])),
+            block_hashes_accessed: log.block_hashes_accessed.clone(),
+            state_accessed: log.state_accessed.clone(),
+            code_accessed: log.code_accessed.clone(),
             store,
         }
+    }
+
+    /// The log this logger records into.
+    pub fn log(&self) -> WitnessReadLog {
+        WitnessReadLog {
+            block_hashes_accessed: self.block_hashes_accessed.clone(),
+            state_accessed: self.state_accessed.clone(),
+            code_accessed: self.code_accessed.clone(),
+        }
+    }
+
+    fn record_accounts(&self, addresses: &[CoreAddress]) -> Result<(), DatabaseError> {
+        let mut state = self
+            .state_accessed
+            .lock()
+            .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+        for address in addresses {
+            state.entry(*address).or_default();
+        }
+        Ok(())
+    }
+
+    fn record_slots(&self, keys: &[(CoreAddress, CoreH256)]) -> Result<(), DatabaseError> {
+        let mut state = self
+            .state_accessed
+            .lock()
+            .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?;
+        for (address, key) in keys {
+            state.entry(*address).or_default().push(*key);
+        }
+        Ok(())
+    }
+
+    fn record_codes(&self, code_hashes: &[CoreH256]) -> Result<(), DatabaseError> {
+        self.code_accessed
+            .lock()
+            .map_err(|_| DatabaseError::Custom("Could not lock mutex".to_string()))?
+            .extend(
+                code_hashes
+                    .iter()
+                    .filter(|hash| **hash != *EMPTY_KECCAK_HASH)
+                    .copied(),
+            );
+        Ok(())
     }
 }
 
@@ -139,6 +232,108 @@ impl LevmDatabase for DatabaseLogger {
             );
         }
         self.store.as_ref().prefetch_codes(code_hashes)
+    }
+
+    fn precompile_cache(&self) -> Option<&ethrex_levm::precompiles::PrecompileCache> {
+        // Precompile results depend on their input only, not on state.
+        self.store.precompile_cache()
+    }
+
+    fn record_block_writes(&self, updates: &[ethrex_common::types::AccountUpdate]) {
+        self.store.record_block_writes(updates)
+    }
+
+    // The batched reads record every item, as their loop defaults would through the
+    // single reads above, and keep the store's batched read path.
+
+    fn get_account_states_batch(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<Vec<AccountState>, DatabaseError> {
+        self.record_accounts(addresses)?;
+        self.store.get_account_states_batch(addresses)
+    }
+
+    fn get_account_states_batch_counted(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<
+        (
+            Vec<AccountState>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.record_accounts(addresses)?;
+        self.store.get_account_states_batch_counted(addresses)
+    }
+
+    fn get_account_states_batch_with_root_hints(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<Vec<AccountStateWithHint>, DatabaseError> {
+        self.record_accounts(addresses)?;
+        self.store
+            .get_account_states_batch_with_root_hints(addresses)
+    }
+
+    fn get_account_states_batch_counted_with_root_hints(
+        &self,
+        addresses: &[CoreAddress],
+    ) -> Result<
+        (
+            Vec<AccountStateWithHint>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.record_accounts(addresses)?;
+        self.store
+            .get_account_states_batch_counted_with_root_hints(addresses)
+    }
+
+    fn get_storage_values_batch(
+        &self,
+        keys: &[(CoreAddress, CoreH256)],
+    ) -> Result<Vec<CoreU256>, DatabaseError> {
+        self.record_slots(keys)?;
+        self.store.get_storage_values_batch(keys)
+    }
+
+    fn get_storage_values_batch_counted(
+        &self,
+        keys: &[(CoreAddress, CoreH256)],
+    ) -> Result<
+        (
+            Vec<CoreU256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.record_slots(keys)?;
+        self.store.get_storage_values_batch_counted(keys)
+    }
+
+    fn get_account_codes_batch(
+        &self,
+        code_hashes: &[CoreH256],
+    ) -> Result<Vec<Option<Code>>, DatabaseError> {
+        self.record_codes(code_hashes)?;
+        self.store.get_account_codes_batch(code_hashes)
+    }
+
+    fn get_account_codes_batch_counted(
+        &self,
+        code_hashes: &[CoreH256],
+    ) -> Result<
+        (
+            Vec<Option<Code>>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        DatabaseError,
+    > {
+        self.record_codes(code_hashes)?;
+        self.store.get_account_codes_batch_counted(code_hashes)
     }
 
     fn get_code_metadata(&self, code_hash: CoreH256) -> Result<CodeMetadata, DatabaseError> {

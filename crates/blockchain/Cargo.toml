@@ -40,6 +40,7 @@ rustix = { version = "1.1", features = ["fs"] }
 tokio = { workspace = true, features = ["full"] }
 ethrex-levm.workspace = true
 tempfile.workspace = true
+serde_json.workspace = true
 
 [lib]
 path = "./blockchain.rs"
