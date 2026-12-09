@@ -18430,6 +18430,9 @@ impl LEVM {
             initcode_pool,
             Some(substate_pool),
         )?;
+        // The substate goes back to the pool (and is cleared) right after `execute`, and nothing
+        // here reads its warmth, so the root frame's warmth need not be journaled for reverts.
+        vm.set_discard_root_warmth_on_revert(true);
         vm.cancel_check = cancel_check;
         vm.cancel_atomic = cancel_atomic;
         vm.speculative = cancel_check.is_some() || cancel_atomic.is_some();
