@@ -87,7 +87,9 @@ use ethrex_levm::{
     vm::VM,
 };
 #[cfg(feature = "rayon")]
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+};
 #[cfg(feature = "rayon")]
 use rayon::slice::ParallelSlice;
 #[cfg(feature = "rayon")]
@@ -3912,8 +3914,15 @@ impl SpeculativeSlotIndex {
         self.is_enabled() && self.total_entries.load(Ordering::Acquire) > 0
     }
 
-    /// Advances the per-position producer generation (never returning 0) under `entry.slot`
-    /// when a capture is installed, returning the live generation assigned to that capture.
+    /// Reserved sentinel generation indicating Core 0 has missed, rejected, or moved past
+    /// `position` on the canonical path. Once set via [`Self::close_producer`], no racing
+    /// background installer can allocate a fresh generation or publish speculative writes for
+    /// `position`, and any in-flight or already-published generation is immediately retired.
+    const SPEC_GEN_CLOSED: u32 = u32::MAX;
+
+    /// Advances the per-position producer generation (never returning 0 or `SPEC_GEN_CLOSED`)
+    /// under `entry.slot` when a capture is installed, returning the live generation assigned to
+    /// that capture, or `0` if `position` is out of bounds or permanently closed by Core 0.
     /// Whenever replacing an existing non-zero generation, bumps `version` unconditionally so
     /// consumers observe the logical generation retirement even if Core 0 took the prior capture
     /// or a prune sweep already removed its physical entries.
@@ -3922,13 +3931,16 @@ impl SpeculativeSlotIndex {
         let Some(slot) = self.live_gens.get(position) else {
             return 0;
         };
-        let mut cur = slot.load(Ordering::Relaxed);
+        let mut cur = slot.load(Ordering::Acquire);
         loop {
+            if cur == Self::SPEC_GEN_CLOSED {
+                return 0;
+            }
             let mut next = cur.wrapping_add(1);
-            if next == 0 {
+            if next == 0 || next == Self::SPEC_GEN_CLOSED {
                 next = 1;
             }
-            match slot.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            match slot.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     if cur != 0 {
                         self.version.fetch_add(1, Ordering::Release);
@@ -3937,6 +3949,28 @@ impl SpeculativeSlotIndex {
                 }
                 Err(actual) => cur = actual,
             }
+        }
+    }
+
+    #[inline]
+    fn is_producer_closed(&self, position: usize) -> bool {
+        self.live_gens
+            .get(position)
+            .is_some_and(|g| g.load(Ordering::Acquire) == Self::SPEC_GEN_CLOSED)
+    }
+
+    /// Atomically retires any live producer generation at `position` and permanently closes
+    /// `position` against future generation allocation or publication. Called on Core 0's miss
+    /// and rejection paths (including `WouldBlock` on `take_now`) so a racing background
+    /// installer holding `entry.slot` can never publish a stale generation past Core 0.
+    #[inline]
+    fn close_producer(&self, position: usize) {
+        let Some(slot) = self.live_gens.get(position) else {
+            return;
+        };
+        let prev = slot.swap(Self::SPEC_GEN_CLOSED, Ordering::AcqRel);
+        if prev != 0 && prev != Self::SPEC_GEN_CLOSED {
+            self.version.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -3961,16 +3995,17 @@ impl SpeculativeSlotIndex {
     /// Lock-free generation invalidation for a capture rejected by Core 0 (`holds() == false`):
     /// only retires `expected_gen` (if non-zero and still live), preventing a delayed publisher
     /// of the rejected capture from exposing invalid speculative writes and bumping `version`.
+    #[cfg(test)]
     #[inline]
     fn invalidate_if_gen(&self, position: usize, expected_gen: u32) {
-        if expected_gen == 0 {
+        if expected_gen == 0 || expected_gen == Self::SPEC_GEN_CLOSED {
             return;
         }
         let Some(slot) = self.live_gens.get(position) else {
             return;
         };
         let mut next = expected_gen.wrapping_add(1);
-        if next == 0 {
+        if next == 0 || next == Self::SPEC_GEN_CLOSED {
             next = 1;
         }
         if slot
@@ -3983,7 +4018,7 @@ impl SpeculativeSlotIndex {
 
     #[inline]
     fn is_gen_live(&self, position: usize, expected_gen: u32) -> bool {
-        if expected_gen == 0 {
+        if expected_gen == 0 || expected_gen == Self::SPEC_GEN_CLOSED {
             return false;
         }
         self.live_gens
@@ -6525,6 +6560,13 @@ struct WarmedSlot {
     /// once their sender's committed nonce matches `tx.nonce()`.
     #[cfg(feature = "rayon")]
     needs_overlay_warm: bool,
+    /// Set once Core 0 takes a capture from this slot via `take_now`. Prevents any concurrent
+    /// Wave-2 refresh lease, Wave-1 `put`, or tail installer from installing a replacement or
+    /// allocating a fresh producer generation after Core 0 accepted the original capture, while
+    /// keeping the accepted capture's generation live until the committed overlay advances past
+    /// this position.
+    #[cfg(feature = "rayon")]
+    claimed_by_core0: bool,
 }
 
 #[derive(Default)]
@@ -6595,17 +6637,21 @@ impl<'a> InFlightGuard<'a> {
             slot.in_flight = false;
             entry.in_flight.store(false, Ordering::Release);
             let aborted = abort.is_some_and(|flag| flag.load(Ordering::Acquire));
-            if !aborted && let Some(mut warmed) = warmed {
+            if !aborted
+                && !slot.claimed_by_core0
+                && let Some(mut warmed) = warmed
+            {
                 let pub_gen = self.results.spec_index.advance_producer_gen(self.position);
                 warmed.spec_pub_gen = pub_gen;
-                if !warmed.slots.is_empty() {
+                if pub_gen != 0 && !warmed.slots.is_empty() {
                     publish_spec = Some((pub_gen, warmed.sender, Arc::clone(&warmed.slots)));
                 }
                 replaced_tx = slot.tx.replace(warmed);
                 slot.spec_masked_commit = false;
                 slot.needs_overlay_warm = false;
             }
-            let ready = (slot.tx.is_some() || slot.needs_overlay_warm)
+            let ready = !slot.claimed_by_core0
+                && (slot.tx.is_some() || slot.needs_overlay_warm)
                 && slot.rewarm_count < MAX_CONFLICT_REWARMS;
             entry.ready_for_wave2.store(ready, Ordering::Release);
             #[cfg(test)]
@@ -6791,6 +6837,18 @@ fn warmed_txs_recycler() -> &'static Mutex<Vec<RecycledWarmedTxs>> {
     &RECYCLER
 }
 
+#[cfg(all(test, feature = "rayon"))]
+type SeedHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// Opaque batch of generation-tagged storage writes collected during Core 0's synchronous head
+/// prewarm seeding so the background warmer can publish them into [`SpeculativeSlotIndex`] off
+/// Core 0 before Wave-1 begins.
+#[cfg(feature = "rayon")]
+#[derive(Default)]
+pub struct SeededSpecWrites {
+    entries: Vec<(usize, u32, Address, Arc<[SlotWrite]>)>,
+}
+
 /// One slot per transaction of a block, filled by the warmer and taken by execution.
 pub struct WarmedTxs {
     slots: Vec<WarmedSlotEntry>,
@@ -6837,6 +6895,10 @@ pub struct WarmedTxs {
     test_hold_prelaunch_pos: AtomicUsize,
     #[cfg(test)]
     test_stale_prelaunch_rejected: AtomicUsize,
+    #[cfg(all(test, feature = "rayon"))]
+    test_seed_after_lock_check: Mutex<Option<SeedHook>>,
+    #[cfg(all(test, feature = "rayon"))]
+    test_seed_after_gen_alloc: Mutex<Option<SeedHook>>,
 }
 
 impl WarmedTxs {
@@ -6911,6 +6973,10 @@ impl WarmedTxs {
             test_hold_prelaunch_pos: AtomicUsize::new(usize::MAX),
             #[cfg(test)]
             test_stale_prelaunch_rejected: AtomicUsize::new(0),
+            #[cfg(all(test, feature = "rayon"))]
+            test_seed_after_lock_check: Mutex::new(None),
+            #[cfg(all(test, feature = "rayon"))]
+            test_seed_after_gen_alloc: Mutex::new(None),
         }
     }
 
@@ -7400,9 +7466,114 @@ impl WarmedTxs {
         prewarmed: &PrewarmedTxMap,
         crypto: &dyn Crypto,
     ) -> (usize, Vec<Arc<PrewarmDirtyKeys>>) {
+        self.seed_from_prewarmed_range_with_trie_hints(
+            txs,
+            0..txs.len(),
+            header,
+            chain_config,
+            prewarmed,
+            crypto,
+            None,
+            false,
+        )
+    }
+
+    /// Seeds transactions in `range` from `prewarmed` into `self.slots`, returning `(seeded,
+    /// trie_hints)`. When `parallel` is `true` (background warmer tail pass), computes missing
+    /// transaction hashes, probes `GLOBAL_SIGNER_CACHE`, checks header compatibility, installs
+    /// captures, and publishes storage writes into [`SpeculativeSlotIndex`] in bounded batches
+    /// across Rayon workers while honoring `cancelled` and skipping positions Core 0 has already
+    /// armed, closed, or executed.
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_from_prewarmed_range_with_trie_hints(
+        &self,
+        txs: &[Transaction],
+        range: std::ops::Range<usize>,
+        header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+        prewarmed: &PrewarmedTxMap,
+        crypto: &dyn Crypto,
+        cancelled: Option<&AtomicBool>,
+        parallel: bool,
+    ) -> (usize, Vec<Arc<PrewarmDirtyKeys>>) {
         let track_unhinted =
             prewarmed.hints_enabled.load(Ordering::Relaxed) && should_speculative_trie_prefetch();
-        self.seed_from_prewarmed_inner(txs, header, chain_config, prewarmed, crypto, track_unhinted)
+        let (seeded, hints, _deferred) = self.seed_from_prewarmed_range_inner(
+            txs,
+            range,
+            header,
+            chain_config,
+            prewarmed,
+            crypto,
+            track_unhinted,
+            cancelled,
+            parallel,
+            false,
+        );
+        (seeded, hints)
+    }
+
+    /// Like [`Self::seed_from_prewarmed_range_with_trie_hints`], but defers publishing the
+    /// seeded captures' storage writes into [`SpeculativeSlotIndex`] by returning an opaque
+    /// [`SeededSpecWrites`] batch. Used by Core 0's synchronous head window so write-heavy
+    /// captures never acquire `SpeculativeSlotIndex` shard write locks on Core 0 before the
+    /// merkleizer and background warmer start; the background warmer publishes the returned batch
+    /// via [`Self::publish_deferred_spec_writes`] before Wave-1 begins.
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_from_prewarmed_range_with_deferred_spec(
+        &self,
+        txs: &[Transaction],
+        range: std::ops::Range<usize>,
+        header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+        prewarmed: &PrewarmedTxMap,
+        crypto: &dyn Crypto,
+        cancelled: Option<&AtomicBool>,
+        parallel: bool,
+    ) -> (usize, Vec<Arc<PrewarmDirtyKeys>>, SeededSpecWrites) {
+        let track_unhinted =
+            prewarmed.hints_enabled.load(Ordering::Relaxed) && should_speculative_trie_prefetch();
+        self.seed_from_prewarmed_range_inner(
+            txs,
+            range,
+            header,
+            chain_config,
+            prewarmed,
+            crypto,
+            track_unhinted,
+            cancelled,
+            parallel,
+            true,
+        )
+    }
+
+    /// Publishes generation-tagged storage writes returned by
+    /// [`Self::seed_from_prewarmed_range_with_deferred_spec`] into [`SpeculativeSlotIndex`],
+    /// skipping any entry whose generation was already closed/invalidated by Core 0 or once
+    /// `cancelled` / `overlay.done` triggers.
+    #[cfg(feature = "rayon")]
+    pub fn publish_deferred_spec_writes(
+        &self,
+        deferred: SeededSpecWrites,
+        cancelled: Option<&AtomicBool>,
+    ) {
+        if deferred.entries.is_empty() || !self.spec_index.is_enabled() {
+            return;
+        }
+        let is_cancelled = || {
+            cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+                || self.overlay.done.load(Ordering::Acquire)
+        };
+        for (pos, pub_gen, sender, slots) in deferred.entries {
+            if is_cancelled() {
+                break;
+            }
+            if self.spec_index.is_gen_live(pos, pub_gen) {
+                self.publish_speculative_slots(pos, pub_gen, sender, &slots);
+            }
+        }
     }
 
     #[cfg(feature = "rayon")]
@@ -7415,85 +7586,232 @@ impl WarmedTxs {
         crypto: &dyn Crypto,
         track_unhinted: bool,
     ) -> (usize, Vec<Arc<PrewarmDirtyKeys>>) {
-        if !crypto.is_native_crypto() || txs.is_empty() || prewarmed.is_empty() {
-            return (0, Vec::new());
+        let (seeded, hints, _deferred) = self.seed_from_prewarmed_range_inner(
+            txs,
+            0..txs.len(),
+            header,
+            chain_config,
+            prewarmed,
+            crypto,
+            track_unhinted,
+            None,
+            false,
+            false,
+        );
+        (seeded, hints)
+    }
+
+    #[cfg(feature = "rayon")]
+    #[allow(clippy::too_many_arguments)]
+    fn seed_from_prewarmed_range_inner(
+        &self,
+        txs: &[Transaction],
+        range: std::ops::Range<usize>,
+        header: &BlockHeader,
+        chain_config: &ethrex_common::types::ChainConfig,
+        prewarmed: &PrewarmedTxMap,
+        crypto: &dyn Crypto,
+        track_unhinted: bool,
+        cancelled: Option<&AtomicBool>,
+        parallel: bool,
+        defer_spec_publish: bool,
+    ) -> (usize, Vec<Arc<PrewarmDirtyKeys>>, SeededSpecWrites) {
+        let end = range.end.min(txs.len());
+        let start = range.start.min(end);
+        let is_cancelled = || {
+            cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+                || self.overlay.done.load(Ordering::Acquire)
+        };
+        if !crypto.is_native_crypto() || start >= end || prewarmed.is_empty() || is_cancelled() {
+            return (0, Vec::new(), SeededSpecWrites::default());
         }
         let evm_config = EVMConfig::new_from_chain_config(chain_config, header);
         let Ok(base_blob_fee_per_gas) =
             get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)
         else {
-            return (0, Vec::new());
+            return (0, Vec::new(), SeededSpecWrites::default());
         };
-        // Transaction hashes are already seeded on the dedicated engine-payload pool during
-        // payload decoding; compute any missing hashes outside the `prewarmed.inner` lock.
-        let hashes: Vec<H256> = txs.iter().map(|tx| tx.hash(crypto)).collect();
-        let mut matched: Vec<(usize, &Transaction, WarmedTx, Option<Arc<PrewarmDirtyKeys>>)> =
-            Vec::new();
-        // Bound `prewarmed.inner` lock holds into short batches and stop immediately once the
-        // map drains so concurrent background prewarmers are never stalled across huge blocks.
-        const SEED_LOCK_BATCH: usize = 64;
-        for (batch_idx, chunk) in hashes.chunks(SEED_LOCK_BATCH).enumerate() {
-            let base = batch_idx * SEED_LOCK_BATCH;
-            let mut inner = prewarmed
-                .inner
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if inner.map.is_empty() {
-                break;
+        let publish_spec_enabled =
+            evm_config.fork < Fork::Amsterdam && self.spec_index.is_enabled();
+        type SeededSpecEntry = (usize, u32, Address, Arc<[SlotWrite]>);
+        type InstalledSeedItem = (
+            Option<Arc<PrewarmDirtyKeys>>,
+            Option<UnhintedSeededView>,
+            Option<SeededSpecEntry>,
+        );
+        let install_one = |(pos, tx, mut warmed, dirty): (
+            usize,
+            &Transaction,
+            WarmedTx,
+            Option<Arc<PrewarmDirtyKeys>>,
+        )|
+         -> Option<InstalledSeedItem> {
+            if is_cancelled()
+                || self.is_core0_active_or_past(pos)
+                || self.spec_index.is_producer_closed(pos)
+            {
+                return None;
             }
-            for (offset, tx_hash) in chunk.iter().enumerate() {
-                let pos = base + offset;
-                if let Some(entry) = inner.map.remove(tx_hash) {
-                    inner.tx_bytes = inner.tx_bytes.saturating_sub(entry.tx_bytes);
-                    inner.dirty_bytes = inner.dirty_bytes.saturating_sub(entry.dirty_bytes);
-                    matched.push((pos, &txs[pos], *entry.warmed, entry.dirty));
-                    if inner.map.is_empty() {
-                        inner.map.shrink_to_fit();
-                        break;
-                    }
-                }
-            }
-            inner.compact_dirty_order();
-            prewarmed.sync_approx(&inner);
-            if inner.map.is_empty() {
-                break;
-            }
-        }
-        // Install matched captures and probe `GLOBAL_SIGNER_CACHE` strictly outside
-        // `prewarmed.inner`. Never rebuild missing `PrewarmDirtyKeys` synchronously on the
-        // `engine_newPayload` path: only record unhinted views when speculative trie prefetch is
-        // enabled, so warm `< 24`-CPU hosts never retain extra `Arc` clones past consumption.
-        let mut seeded = 0usize;
-        let mut hints = Vec::with_capacity(matched.len());
-        let mut unhinted_views = Vec::new();
-        for (pos, tx, warmed, dirty) in matched {
             if tx.cached_sender().is_none() {
                 tx.seed_sender_from_global_cache_verified(crypto);
             }
-            if warmed.prewarm_env_compatible(header, base_blob_fee_per_gas, tx)
-                && let Some(entry) = self.slots.get(pos)
-            {
+            if !warmed.prewarm_env_compatible(header, base_blob_fee_per_gas, tx) {
+                return None;
+            }
+            let entry = self.slots.get(pos)?;
+            let mut publish_spec: Option<SeededSpecEntry> = None;
+            let mut unhinted_view: Option<UnhintedSeededView> = None;
+            let installed = {
                 let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.tx.is_none() && !slot.in_flight {
-                    let unhinted_view = if dirty.is_none() && track_unhinted {
-                        Some((
-                            Arc::clone(&warmed.accounts),
-                            Arc::clone(&warmed.slots),
-                            warmed.coinbase_credit,
-                        ))
+                if slot.tx.is_none()
+                    && !slot.in_flight
+                    && !slot.claimed_by_core0
+                    && !self.is_core0_active_or_past(pos)
+                    && !self.spec_index.is_producer_closed(pos)
+                {
+                    #[cfg(test)]
+                    if let Some(hook) = self
+                        .test_seed_after_lock_check
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                    {
+                        hook(pos);
+                    }
+                    let mut closed_during_alloc = false;
+                    if publish_spec_enabled && !warmed.slots.is_empty() {
+                        let pub_gen = self.spec_index.advance_producer_gen(pos);
+                        if pub_gen == 0 {
+                            closed_during_alloc = true;
+                        } else {
+                            warmed.spec_pub_gen = pub_gen;
+                            publish_spec =
+                                Some((pos, pub_gen, warmed.sender, Arc::clone(&warmed.slots)));
+                            #[cfg(test)]
+                            if let Some(hook) = self
+                                .test_seed_after_gen_alloc
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .clone()
+                            {
+                                hook(pos);
+                            }
+                        }
+                    }
+                    if closed_during_alloc {
+                        false
                     } else {
-                        None
-                    };
-                    slot.tx = Some(warmed);
-                    entry.ready_for_wave2.store(true, Ordering::Release);
-                    seeded += 1;
+                        if dirty.is_none() && track_unhinted {
+                            unhinted_view = Some((
+                                Arc::clone(&warmed.accounts),
+                                Arc::clone(&warmed.slots),
+                                warmed.coinbase_credit,
+                            ));
+                        }
+                        slot.tx = Some(warmed);
+                        entry.ready_for_wave2.store(true, Ordering::Release);
+                        true
+                    }
+                } else {
+                    false
+                }
+            };
+            if !installed {
+                return None;
+            }
+            // Either return the generation-tagged writes for the background warmer to publish
+            // off Core 0 (synchronous head window), or publish them inline outside `entry.slot`
+            // on the background warmer's tail workers before Wave-1 starts.
+            let deferred_spec = if defer_spec_publish {
+                publish_spec
+            } else {
+                if let Some((spec_pos, pub_gen, sender, slots)) = publish_spec {
+                    self.publish_speculative_slots(spec_pos, pub_gen, sender, &slots);
+                }
+                None
+            };
+            Some((dirty, unhinted_view, deferred_spec))
+        };
+
+        // Hash, drain, and immediately install in bounded 64-tx batches so early tail positions
+        // (e.g. `16..80`) become available to Core 0 immediately instead of waiting for the entire
+        // block tail to finish scanning, while stopping promptly on cancellation or map drain.
+        const SEED_LOCK_BATCH: usize = 64;
+        let mut batch_hashes: Vec<H256> = Vec::with_capacity((end - start).min(SEED_LOCK_BATCH));
+        let mut batch_matched: Vec<(usize, &Transaction, WarmedTx, Option<Arc<PrewarmDirtyKeys>>)> =
+            Vec::new();
+        let mut seeded = 0usize;
+        let mut hints = Vec::new();
+        let mut unhinted_views = Vec::new();
+        let mut deferred_entries = Vec::new();
+        let mut batch_start = start;
+        while batch_start < end {
+            if is_cancelled() || prewarmed.is_empty() {
+                break;
+            }
+            let batch_end = (batch_start + SEED_LOCK_BATCH).min(end);
+            let chunk = &txs[batch_start..batch_end];
+            batch_hashes.clear();
+            if parallel && chunk.len() >= 32 {
+                chunk
+                    .par_iter()
+                    .map(|tx| tx.hash(crypto))
+                    .collect_into_vec(&mut batch_hashes);
+            } else {
+                batch_hashes.extend(chunk.iter().map(|tx| tx.hash(crypto)));
+            }
+            if is_cancelled() {
+                break;
+            }
+            batch_matched.clear();
+            let map_empty = {
+                let mut inner = prewarmed
+                    .inner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if inner.map.is_empty() {
+                    true
+                } else {
+                    for (offset, tx_hash) in batch_hashes.iter().enumerate() {
+                        let pos = batch_start + offset;
+                        if let Some(entry) = inner.map.remove(tx_hash) {
+                            inner.tx_bytes = inner.tx_bytes.saturating_sub(entry.tx_bytes);
+                            inner.dirty_bytes = inner.dirty_bytes.saturating_sub(entry.dirty_bytes);
+                            batch_matched.push((pos, &txs[pos], *entry.warmed, entry.dirty));
+                            if inner.map.is_empty() {
+                                inner.map.shrink_to_fit();
+                                break;
+                            }
+                        }
+                    }
+                    inner.compact_dirty_order();
+                    prewarmed.sync_approx(&inner);
+                    inner.map.is_empty()
+                }
+            };
+            if !batch_matched.is_empty() && !is_cancelled() {
+                let drained = std::mem::take(&mut batch_matched);
+                let installed_items: Vec<InstalledSeedItem> = if parallel && drained.len() >= 16 {
+                    drained.into_par_iter().filter_map(install_one).collect()
+                } else {
+                    drained.into_iter().filter_map(install_one).collect()
+                };
+                seeded += installed_items.len();
+                for (dirty, unhinted_view, deferred_spec) in installed_items {
                     if let Some(hint) = dirty {
                         hints.push(hint);
                     } else if let Some(view) = unhinted_view {
                         unhinted_views.push(view);
                     }
+                    if let Some(spec) = deferred_spec {
+                        deferred_entries.push(spec);
+                    }
                 }
             }
+            if map_empty {
+                break;
+            }
+            batch_start = batch_end;
         }
         if !unhinted_views.is_empty() {
             let mut dst = self
@@ -7503,7 +7821,13 @@ impl WarmedTxs {
             dst.extend(unhinted_views);
             self.has_unhinted_seeded.store(true, Ordering::Release);
         }
-        (seeded, hints)
+        (
+            seeded,
+            hints,
+            SeededSpecWrites {
+                entries: deferred_entries,
+            },
+        )
     }
 
     /// Returns `true` when there are pre-built seeded trie hints or unhinted seeded captures
@@ -8115,12 +8439,13 @@ impl WarmedTxs {
             let mut slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
             // Never overwrite a slot that Wave-2 has already claimed (`in_flight`), already
             // populated, or already re-warmed against a newer committed overlay.
-            if slot.in_flight || slot.tx.is_some() || slot.rewarm_count > 0 {
+            if slot.in_flight || slot.tx.is_some() || slot.rewarm_count > 0 || slot.claimed_by_core0
+            {
                 return;
             }
             let pub_gen = self.spec_index.advance_producer_gen(position);
             warmed.spec_pub_gen = pub_gen;
-            if !warmed.slots.is_empty() {
+            if pub_gen != 0 && !warmed.slots.is_empty() {
                 publish_spec = Some((pub_gen, warmed.sender, Arc::clone(&warmed.slots)));
             }
             slot.tx = Some(warmed);
@@ -8165,8 +8490,35 @@ impl WarmedTxs {
         };
         let taken = slot.tx.take();
         #[cfg(feature = "rayon")]
-        entry.ready_for_wave2.store(false, Ordering::Release);
+        {
+            if taken.is_some() {
+                slot.claimed_by_core0 = true;
+            }
+            entry.ready_for_wave2.store(false, Ordering::Release);
+        }
         taken
+    }
+
+    /// Canonical Core-0 consume entry point: attempts non-blocking `take_now(position)` (marking
+    /// the slot claimed by Core 0 under `entry.slot` so any outstanding Wave-2 refresh lease
+    /// cannot install a replacement after an accepted take), and on a miss (`None` from either an
+    /// empty slot or `WouldBlock`) atomically closes `position` in `SpeculativeSlotIndex`.
+    #[inline]
+    fn take_canonical(&self, position: usize) -> Option<WarmedTx> {
+        let taken = self.take_now(position);
+        #[cfg(feature = "rayon")]
+        if taken.is_none() {
+            self.spec_index.close_producer(position);
+        }
+        taken
+    }
+
+    /// Canonical Core-0 rejection entry point: atomically retires any live producer generation
+    /// and permanently closes `position` in `SpeculativeSlotIndex` when `holds()` returns `false`.
+    #[cfg(feature = "rayon")]
+    #[inline]
+    fn reject_canonical(&self, position: usize) {
+        self.spec_index.close_producer(position);
     }
 
     /// Whether Core 0 is already actively executing `position` or has completed it. Checking both
@@ -11968,7 +12320,7 @@ impl LEVM {
                     && crypto.is_native_crypto()
                     && !matches!(tx, Transaction::FrameTransaction(_))
             });
-            let warmed_tx = reusable.and_then(|warmed| warmed.take_now(tx_idx));
+            let warmed_tx = reusable.and_then(|warmed| warmed.take_canonical(tx_idx));
             let (report, precomputed_bloom) = match warmed_tx {
                 Some(warmed_tx)
                     if warmed_tx.holds(
@@ -11999,14 +12351,12 @@ impl LEVM {
                     warmed_tx.apply(db, block.header.coinbase, overlay_arg)?
                 }
                 _rejected => {
-                    // If Core 0 rejected a taken capture (`holds() == false`), lock-free
-                    // invalidate its specific producer generation so neither a delayed publisher
-                    // nor an already-published entry can expose the rejected capture's writes.
+                    // Atomically retire any live producer generation AND permanently close
+                    // `tx_idx` against racing installers/publishers on `holds() == false` (misses
+                    // on `take_canonical` already closed `tx_idx` before returning `None`).
                     #[cfg(feature = "rayon")]
-                    if let (Some(warmed), Some(rejected_tx)) = (reusable, _rejected) {
-                        warmed
-                            .spec_index
-                            .invalidate_if_gen(tx_idx, rejected_tx.spec_pub_gen);
+                    if let Some(warmed) = reusable {
+                        warmed.reject_canonical(tx_idx);
                     }
                     #[cfg(feature = "rayon")]
                     let publish_overlay = warmed.is_some() && tx_idx + 1 < n_txs;
@@ -21721,6 +22071,415 @@ mod reuse_tests {
         assert_eq!(seeded, 1);
         assert!(slots.has_warmed(0));
         assert!(!slots.has_warmed(1));
+
+        // 9. `seed_from_prewarmed_range_with_trie_hints` (both head sync & parallel tail)
+        // publishes seeded storage writes into `SpeculativeSlotIndex`, skips positions Core 0
+        // has already armed/executed, and retracts via `invalidate_if_gen` on Core-0 miss.
+        let contract = Address::from_low_u64_be(0xCAFE);
+        let slot_key = H256::from_low_u64_be(0x77);
+        let written_val = U256::from(0x1234);
+        let make_slot_writer = |nonce: u64| {
+            let mut w = make_prewarmed(BlockEnvReads::default());
+            w.sender_nonce = Some(nonce);
+            w.slots = vec![SlotWrite {
+                address: contract,
+                key: slot_key,
+                before: U256::zero(),
+                after: written_val,
+            }]
+            .into();
+            w
+        };
+        let txs_40: Vec<Transaction> = (0u64..40).map(tx).collect();
+        let map2 = PrewarmedTxMap::new();
+        for (i, t) in txs_40.iter().enumerate() {
+            let w = if i == 5 {
+                make_prewarmed(BlockEnvReads {
+                    used_coinbase: true,
+                    ..Default::default()
+                })
+            } else {
+                make_slot_writer(i as u64)
+            };
+            map2.insert(t.hash(&NativeCrypto), w);
+        }
+        let slots2 = WarmedTxs::new(txs_40.len());
+        // Simulate Core 0 already having executed pos 0..2 and armed pos 20.
+        slots2.executed.store(2, Ordering::Release);
+        slots2.read_ahead.arm(20);
+
+        let (head_n, _) = slots2.seed_from_prewarmed_range_with_trie_hints(
+            &txs_40,
+            0..16,
+            &real_header,
+            &chain_config,
+            &map2,
+            &NativeCrypto,
+            None,
+            false,
+        );
+        // 0, 1 skipped (executed), 5 rejected (used_coinbase with different coinbase) => 13 seeded.
+        assert_eq!(head_n, 13);
+        assert!(!slots2.has_warmed(0));
+        assert!(!slots2.has_warmed(1));
+        assert!(slots2.has_warmed(2));
+        assert!(!slots2.has_warmed(5));
+
+        let (tail_n, _) = slots2.seed_from_prewarmed_range_with_trie_hints(
+            &txs_40,
+            16..txs_40.len(),
+            &real_header,
+            &chain_config,
+            &map2,
+            &NativeCrypto,
+            None,
+            true,
+        );
+        // 20 skipped (armed by Core 0) => 23 seeded.
+        assert_eq!(tail_n, 23);
+        assert!(!slots2.has_warmed(20));
+        assert!(slots2.has_warmed(21));
+
+        // Cross-sender consumer at pos 25 sees pos 24's published storage write in `spec_index`.
+        assert_eq!(
+            slots2.spec_index.latest_before(
+                contract,
+                slot_key,
+                0,
+                25,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            Some(written_val)
+        );
+        // Core 0 taking pos 24 and invalidating its generation retracts pos 24's write cleanly.
+        let taken24 = slots2.take_now(24).expect("pos 24 must be seeded");
+        assert_ne!(taken24.spec_pub_gen, 0);
+        slots2
+            .spec_index
+            .invalidate_if_gen(24, taken24.spec_pub_gen);
+        assert_eq!(
+            slots2.spec_index.latest_before(
+                contract,
+                slot_key,
+                24,
+                25,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None,
+            "invalidated seeded producer must not forward stale writes"
+        );
+        slots2.read_ahead.disarm(20);
+
+        // 10. Deferred head publication + barrier-controlled Core-0 miss (`WouldBlock` and empty
+        // slot) closure tests: proves a racing tail installer holding `entry.slot` after passing
+        // `is_core0_active_or_past` can NEVER expose a stale producer generation to Wave-1 once
+        // Core 0 takes the miss path (`close_producer`).
+        let txs_4: Vec<Transaction> = (100u64..104).map(tx).collect();
+        let slots3 = Arc::new(WarmedTxs::new(txs_4.len()));
+        // 10a. Deferred head publish skips Shard locks during head seeding, publishes live
+        // entries later, and drops any entry closed by Core 0 before publication.
+        let map_def = PrewarmedTxMap::new();
+        map_def.insert(txs_4[0].hash(&NativeCrypto), make_slot_writer(100));
+        map_def.insert(txs_4[1].hash(&NativeCrypto), make_slot_writer(101));
+        let (def_n, _, deferred) = slots3.seed_from_prewarmed_range_with_deferred_spec(
+            &txs_4,
+            0..2,
+            &real_header,
+            &chain_config,
+            &map_def,
+            &NativeCrypto,
+            None,
+            false,
+        );
+        assert_eq!(def_n, 2);
+        // Not published yet on Core 0!
+        assert_eq!(
+            slots3.spec_index.latest_before(
+                contract,
+                slot_key,
+                0,
+                3,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None
+        );
+        // Close pos 1 before deferred publication; pos 0 must publish, pos 1 must be skipped.
+        slots3.spec_index.close_producer(1);
+        slots3.publish_deferred_spec_writes(deferred, None);
+        assert_eq!(
+            slots3.spec_index.latest_before(
+                contract,
+                slot_key,
+                0,
+                1,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            Some(written_val),
+            "live deferred head write at pos 0 must publish"
+        );
+        assert_eq!(
+            slots3.spec_index.latest_before(
+                contract,
+                slot_key,
+                1,
+                3,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None,
+            "closed deferred head write at pos 1 must not publish"
+        );
+
+        // 10b. Interleaving A1: Tail worker holds `entry.slot` after `is_core0_active_or_past`,
+        // BEFORE `advance_producer_gen`. Core 0 calls `take_now(2)` -> `None` (`WouldBlock`),
+        // calls `close_producer(2)` and arms `read_ahead`. Worker resumes -> `advance_producer_gen`
+        // returns `0` and refuses to install or publish!
+        let map_race1 = Arc::new(PrewarmedTxMap::new());
+        map_race1.insert(txs_4[2].hash(&NativeCrypto), make_slot_writer(102));
+        let b1_enter = Arc::new(std::sync::Barrier::new(2));
+        let b1_resume = Arc::new(std::sync::Barrier::new(2));
+        {
+            let b_enter = Arc::clone(&b1_enter);
+            let b_resume = Arc::clone(&b1_resume);
+            *slots3.test_seed_after_lock_check.lock().unwrap() = Some(Arc::new(move |p| {
+                if p == 2 {
+                    b_enter.wait();
+                    b_resume.wait();
+                }
+            }));
+        }
+        let s3_worker = Arc::clone(&slots3);
+        let txs_worker = txs_4.clone();
+        let hdr_worker = real_header.clone();
+        let cfg_worker = chain_config;
+        let map_worker = Arc::clone(&map_race1);
+        let t1 = std::thread::spawn(move || {
+            s3_worker.seed_from_prewarmed_range_with_trie_hints(
+                &txs_worker,
+                2..3,
+                &hdr_worker,
+                &cfg_worker,
+                &map_worker,
+                &NativeCrypto,
+                None,
+                false,
+            )
+        });
+        b1_enter.wait();
+        // Drive production `take_canonical` while worker holds `entry.slot` (`WouldBlock` ->
+        // `None` + internal `close_producer` without any test-side manual closure!):
+        assert!(
+            slots3.take_canonical(2).is_none(),
+            "take_canonical must return None on WouldBlock while installer holds entry.slot"
+        );
+        slots3.read_ahead.arm(2);
+        b1_resume.wait();
+        let (race1_seeded, _) = t1.join().unwrap();
+        *slots3.test_seed_after_lock_check.lock().unwrap() = None;
+        assert_eq!(race1_seeded, 0, "closed producer must abort installation");
+        assert!(!slots3.has_warmed(2));
+        assert_eq!(
+            slots3.spec_index.latest_before(
+                contract,
+                slot_key,
+                2,
+                3,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None
+        );
+        slots3.read_ahead.disarm(2);
+
+        // 10c. Interleaving A2: Tail worker holds `entry.slot` AFTER `advance_producer_gen` (so
+        // `pub_gen` was allocated before Core 0 arrived!). Core 0 calls production
+        // `take_canonical(3)` -> `None` (`WouldBlock`) + internal `close_producer(3)`. Worker
+        // releases `entry.slot` and runs `publish_speculative_slots(3, pub_gen, ...)` -> rejected!
+        let map_race2 = Arc::new(PrewarmedTxMap::new());
+        map_race2.insert(txs_4[3].hash(&NativeCrypto), make_slot_writer(103));
+        let b2_enter = Arc::new(std::sync::Barrier::new(2));
+        let b2_resume = Arc::new(std::sync::Barrier::new(2));
+        {
+            let b_enter = Arc::clone(&b2_enter);
+            let b_resume = Arc::clone(&b2_resume);
+            *slots3.test_seed_after_gen_alloc.lock().unwrap() = Some(Arc::new(move |p| {
+                if p == 3 {
+                    b_enter.wait();
+                    b_resume.wait();
+                }
+            }));
+        }
+        let s3_worker2 = Arc::clone(&slots3);
+        let txs_worker2 = txs_4.clone();
+        let hdr_worker2 = real_header.clone();
+        let cfg_worker2 = chain_config;
+        let map_worker2 = Arc::clone(&map_race2);
+        let t2 = std::thread::spawn(move || {
+            s3_worker2.seed_from_prewarmed_range_with_trie_hints(
+                &txs_worker2,
+                3..4,
+                &hdr_worker2,
+                &cfg_worker2,
+                &map_worker2,
+                &NativeCrypto,
+                None,
+                false,
+            )
+        });
+        b2_enter.wait();
+        assert!(slots3.take_canonical(3).is_none());
+        b2_resume.wait();
+        let _ = t2.join().unwrap();
+        *slots3.test_seed_after_gen_alloc.lock().unwrap() = None;
+        assert_eq!(
+            slots3.spec_index.latest_before(
+                contract,
+                slot_key,
+                3,
+                4,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None,
+            "take_canonical on WouldBlock must prevent post-lock publish from exposing stale writes"
+        );
+
+        // 10d. Empty-slot miss + `holds()` rejection through production `take_canonical` /
+        // `reject_canonical`, PLUS Wave-2 refresh lease race on an accepted capture:
+        let slots4 = Arc::new(WarmedTxs::new(4));
+        // Empty-slot miss via `take_canonical(0)` closes pos 0 against subsequent tail install.
+        assert!(slots4.take_canonical(0).is_none());
+        let map_empty = PrewarmedTxMap::new();
+        map_empty.insert(txs_4[0].hash(&NativeCrypto), make_slot_writer(100));
+        let (seeded_after_empty, _) = slots4.seed_from_prewarmed_range_with_trie_hints(
+            &txs_4,
+            0..1,
+            &real_header,
+            &chain_config,
+            &map_empty,
+            &NativeCrypto,
+            None,
+            false,
+        );
+        assert_eq!(seeded_after_empty, 0);
+        assert_eq!(
+            slots4.spec_index.latest_before(
+                contract,
+                slot_key,
+                0,
+                2,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None
+        );
+
+        // `holds()` rejection via `take_canonical(1)` + `reject_canonical(1)` retracts pos 1.
+        let map_rej = PrewarmedTxMap::new();
+        map_rej.insert(txs_4[1].hash(&NativeCrypto), make_slot_writer(101));
+        assert_eq!(
+            slots4
+                .seed_from_prewarmed_range_with_trie_hints(
+                    &txs_4,
+                    1..2,
+                    &real_header,
+                    &chain_config,
+                    &map_rej,
+                    &NativeCrypto,
+                    None,
+                    false,
+                )
+                .0,
+            1
+        );
+        assert!(slots4.take_canonical(1).is_some());
+        slots4.reject_canonical(1);
+        assert_eq!(
+            slots4.spec_index.latest_before(
+                contract,
+                slot_key,
+                1,
+                3,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            None
+        );
+
+        // Wave-2 speculative-only refresh lease race: pos 2 has an accepted original capture
+        // (`written_val`), while a Wave-2 worker holds an active `InFlightGuard` (leaving the
+        // original in `slot.tx` for Core 0). Core 0 calls `take_canonical(2)` and accepts it
+        // (while `committed_through` still trails pos 2). Wave-2 then completes with a DIFFERENT
+        // value (`0x9999`) — `claimed_by_core0` must discard the replacement and preserve ONLY
+        // the accepted original write `written_val` in `spec_index`!
+        let map_w2 = PrewarmedTxMap::new();
+        map_w2.insert(txs_4[2].hash(&NativeCrypto), make_slot_writer(102));
+        assert_eq!(
+            slots4
+                .seed_from_prewarmed_range_with_trie_hints(
+                    &txs_4,
+                    2..3,
+                    &real_header,
+                    &chain_config,
+                    &map_w2,
+                    &NativeCrypto,
+                    None,
+                    false,
+                )
+                .0,
+            1
+        );
+        // Simulate Wave-2 claiming a speculative-only refresh lease while keeping `slot.tx`.
+        let w2_gen = {
+            let entry = &slots4.slots[2];
+            let mut slot = entry.slot.lock().unwrap();
+            slot.in_flight = true;
+            entry.in_flight.store(true, Ordering::Release);
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.generation
+        };
+        let b_w2_taken = Arc::new(std::sync::Barrier::new(2));
+        let b_w2_for_worker = Arc::clone(&b_w2_taken);
+        let s4_for_worker = Arc::clone(&slots4);
+        let mut replacement = make_slot_writer(102);
+        let stale_replacement_val = U256::from(0x9999);
+        replacement.slots = vec![SlotWrite {
+            address: contract,
+            key: slot_key,
+            before: U256::zero(),
+            after: stale_replacement_val,
+        }]
+        .into();
+        let w2_thread = std::thread::spawn(move || {
+            let guard = InFlightGuard {
+                results: &s4_for_worker,
+                position: 2,
+                generation: w2_gen,
+                completed: false,
+            };
+            // Pause until Core 0 takes & accepts the original capture.
+            b_w2_for_worker.wait();
+            guard.finish(Some(replacement));
+        });
+        // Core 0 takes and accepts the original capture (does NOT call `reject_canonical`).
+        let accepted = slots4
+            .take_canonical(2)
+            .expect("original capture must be taken by Core 0");
+        assert_eq!(accepted.slots[0].after, written_val);
+        b_w2_taken.wait();
+        w2_thread.join().unwrap();
+        // While `committed_through` still trails pos 2, `spec_index` must still serve the
+        // accepted original write (`written_val`), NEVER the discarded Wave-2 refresh (`0x9999`).
+        assert_eq!(
+            slots4.spec_index.latest_before(
+                contract,
+                slot_key,
+                2,
+                3,
+                Address::from_low_u64_be(0xDEAD),
+            ),
+            Some(written_val),
+            "Wave-2 refresh completing after Core-0 accept must not overwrite accepted generation"
+        );
+        assert!(
+            !slots4.has_warmed(2),
+            "claimed_by_core0 must discard Wave-2 replacement capture"
+        );
     }
 
     #[cfg(feature = "rayon")]
