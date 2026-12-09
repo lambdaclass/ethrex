@@ -5979,18 +5979,35 @@ pub(crate) mod tests {
             "{pool_rings} rings for {pool_threads} threads"
         );
 
-        // Positive control: batched reads run straight on short-lived threads leave rings.
+        // Positive control: batched reads run straight on threads open per-thread io_uring rings
+        // while those threads are alive, and patched RocksDB tears them down cleanly on exit.
         let before = io_uring_rings();
-        for range in take_ranges(POSITIVE_CONTROL) {
-            std::thread::scope(|scope| {
-                scope.spawn(|| raw_read(range));
-            });
-        }
-        let leaked = io_uring_rings() - before;
+        let opened_barrier = std::sync::Barrier::new(POSITIVE_CONTROL + 1);
+        let release_barrier = std::sync::Barrier::new(POSITIVE_CONTROL + 1);
+        let opened_while_alive = std::thread::scope(|scope| {
+            for range in take_ranges(POSITIVE_CONTROL) {
+                let (opened_barrier, release_barrier, raw_read) =
+                    (&opened_barrier, &release_barrier, &raw_read);
+                scope.spawn(move || {
+                    raw_read(range);
+                    opened_barrier.wait();
+                    release_barrier.wait();
+                });
+            }
+            opened_barrier.wait();
+            let active = io_uring_rings().saturating_sub(before);
+            release_barrier.wait();
+            active
+        });
         assert!(
-            leaked >= POSITIVE_CONTROL / 2,
-            "{leaked} rings left by {POSITIVE_CONTROL} short-lived readers: io_uring is \
+            opened_while_alive >= POSITIVE_CONTROL / 2,
+            "{opened_while_alive} rings opened by {POSITIVE_CONTROL} live readers: io_uring is \
              unavailable on this kernel, so this test cannot tell a leak from no leak"
+        );
+        assert_eq!(
+            io_uring_rings(),
+            before,
+            "short-lived raw readers leaked io_uring rings after thread exit"
         );
 
         let rings = io_uring_rings();
