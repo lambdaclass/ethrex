@@ -571,6 +571,32 @@ pub fn delete_self_destruct_accounts(vm: &mut VM<'_>) -> Result<(), VMError> {
         let account_snapshot = vm.db.get_account(*address)?;
         vm.state_journal.record_account(*address, account_snapshot);
 
+        // Preserve any EIP-2929 warm storage keys into `substate.accessed_storage_slots` so
+        // `VM::make_access_list` retains them even after destruction wipes `account.storage`,
+        // and journal the displaced `AccountStorage` so `undo_last_transaction` restores
+        // committed prior-tx slots and pre-flush dirty baselines verbatim.
+        let tx_epoch = vm.tx_epoch;
+        let displaced = {
+            let account = vm.db.get_account_mut(*address)?;
+            for (&key, entry) in &account.storage.entries {
+                if entry.is_warm(tx_epoch) {
+                    vm.substate.has_access_list_slots = true;
+                    vm.substate
+                        .accessed_storage_slots
+                        .entry((*address, key))
+                        .or_default()
+                        .warm = true;
+                }
+            }
+            core::mem::take(&mut account.storage)
+        };
+        vm.db.pending_dirty_slots = vm
+            .db
+            .pending_dirty_slots
+            .saturating_sub(displaced.dirty_slots.len());
+        vm.state_journal
+            .record_displaced_storage(*address, displaced);
+
         if vm.env.config.fork >= Fork::Amsterdam {
             // EIP-8246: preserve balance; clear nonce, code, and storage.
             let account = vm.db.get_account_mut(*address)?;

@@ -479,18 +479,21 @@ pub enum BalValidationError {
 /// A map that passes is walked once, in its own order; only a failure pays for sorting the
 /// keys and walking again. `check` only reads, so the second walk sees what the first did.
 #[cfg(feature = "rayon")]
-fn first_failure_by_key<K: Ord, V, S, E>(
-    map: &std::collections::HashMap<K, V, S>,
-    mut check: impl FnMut(&K, &V) -> Result<(), E>,
-) -> Result<(), E> {
+fn first_failure_by_key<'a, K: Ord + 'a, V: 'a, M, E>(
+    map: &'a M,
+    mut check: impl FnMut(&'a K, &'a V) -> Result<(), E>,
+) -> Result<(), E>
+where
+    &'a M: IntoIterator<Item = (&'a K, &'a V)>,
+{
     if map
-        .iter()
+        .into_iter()
         .try_for_each(|(key, value)| check(key, value))
         .is_ok()
     {
         return Ok(());
     }
-    let mut entries: Vec<(&K, &V)> = map.iter().collect();
+    let mut entries: Vec<(&'a K, &'a V)> = map.into_iter().collect();
     entries.sort_unstable_by_key(|(a, _)| *a);
     entries
         .into_iter()
@@ -2942,28 +2945,10 @@ impl WarmedTx {
                 end += 1;
             }
             let group = &self.slots[i..end];
-            {
-                let account = db.get_account_mut(address)?;
-                if group.len() > 1 {
-                    account.storage.reserve(group.len());
-                }
-                for slot in group {
-                    account.storage.insert(slot.key, slot.after);
-                }
-            }
-            db.mark_storage_dirty_keys(address, group.iter().map(|slot| slot.key));
-            // Maintain the `get_state_transitions_tx` diff invariant: every key in
-            // `current.storage` must exist in `initial.storage` with its pre-batch baseline.
-            // `holds()` verified `slot.before` matches the pre-tx value, so inserting only when
-            // absent preserves any earlier pre-batch baseline in `initial`.
-            if let Some(init) = db.initial_accounts_state.get_mut(&address) {
-                if group.len() > 1 {
-                    init.storage.reserve(group.len());
-                }
-                for slot in group {
-                    init.storage.entry(slot.key).or_insert(slot.before);
-                }
-            }
+            db.apply_warmed_slots(
+                address,
+                group.iter().map(|slot| (slot.key, slot.before, slot.after)),
+            )?;
             i = end;
         }
         for code in &self.codes {
@@ -6729,10 +6714,21 @@ thread_local! {
 
 struct BlockExecScratchGuard {
     scratch: Option<BlockExecScratch>,
+    max_retained_stacks: usize,
+    max_retained_memory_bytes: usize,
 }
 
 impl BlockExecScratchGuard {
     fn take() -> Self {
+        Self::take_with_caps(8, 256 * 1024)
+    }
+
+    #[cfg(feature = "rayon")]
+    fn take_worker() -> Self {
+        Self::take_with_caps(4, 128 * 1024)
+    }
+
+    fn take_with_caps(max_retained_stacks: usize, max_retained_memory_bytes: usize) -> Self {
         let scratch = BLOCK_EXEC_SCRATCH
             .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
             .ok()
@@ -6740,6 +6736,8 @@ impl BlockExecScratchGuard {
             .unwrap_or_else(BlockExecScratch::new);
         Self {
             scratch: Some(scratch),
+            max_retained_stacks,
+            max_retained_memory_bytes,
         }
     }
 
@@ -6750,10 +6748,8 @@ impl BlockExecScratchGuard {
 
 impl Drop for BlockExecScratchGuard {
     fn drop(&mut self) {
-        const MAX_RETAINED_STACKS: usize = 8;
         const MAX_RETAINED_MEMORIES: usize = 1;
         const MAX_RETAINED_INITCODES: usize = 2;
-        const MAX_RETAINED_MEMORY_BYTES: usize = 256 * 1024;
         const MAX_RETAINED_INITCODE_BYTES: usize = 64 * 1024;
         const MAX_RETAINED_KECCAK_SCRATCH_BYTES: usize = 64 * 1024;
 
@@ -6763,15 +6759,16 @@ impl Drop for BlockExecScratchGuard {
         if std::thread::panicking() {
             return;
         }
-        scratch.stack_pool.truncate(MAX_RETAINED_STACKS);
+        scratch.stack_pool.truncate(self.max_retained_stacks);
         if scratch.stack_pool.capacity() > STACK_LIMIT {
             let mut capped = Vec::with_capacity(STACK_LIMIT);
             capped.append(&mut scratch.stack_pool);
             scratch.stack_pool = capped;
         }
+        let max_mem = self.max_retained_memory_bytes;
         scratch
             .memory_pool
-            .retain(|mem| mem.buffer_capacity() <= MAX_RETAINED_MEMORY_BYTES);
+            .retain(|mem| mem.buffer_capacity() <= max_mem);
         scratch.memory_pool.truncate(MAX_RETAINED_MEMORIES);
         if scratch.memory_pool.capacity() > 4 {
             let mut capped = Vec::with_capacity(1);
@@ -10557,72 +10554,20 @@ fn stream_speculative_writes_to_sink(
             AccountStatus::Destroyed | AccountStatus::DestroyedModified
         );
         let mut any_slot_written = false;
-        let mut slot_iter = account.storage.iter();
-        let mut slot_idx = 0usize;
-        while rem_slots > 0 {
-            if slot_idx & 63 == 0 {
-                if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
-                    if rem_accounts > 0 && (info_changed || status_removed || any_slot_written) {
-                        accounts.push(*address);
-                    }
-                    if !should_stop() {
-                        flush(
-                            &mut slots,
-                            &mut accounts,
-                            &mut rem_slots,
-                            &mut rem_accounts,
-                            &mut emitted_any,
-                        );
-                    }
-                    return emitted_any;
-                }
-                let (rs, ra) = sink.remaining_budget();
-                rem_slots = rs;
-                rem_accounts = ra;
-                if rem_slots == 0 {
-                    // Refresh BEFORE advancing `slot_iter` so the next slot stays available for
-                    // the account-only scan below.
-                    break;
-                }
-            }
-            let Some((key, value)) = slot_iter.next() else {
-                break;
-            };
-            slot_idx += 1;
-            *visited += 1;
-            if *visited >= MAX_SPECULATIVE_WRITE_VISITS {
-                if rem_accounts > 0 && (info_changed || status_removed || any_slot_written) {
-                    accounts.push(*address);
-                }
-                if !should_stop() {
-                    flush(
-                        &mut slots,
-                        &mut accounts,
-                        &mut rem_slots,
-                        &mut rem_accounts,
-                        &mut emitted_any,
-                    );
-                }
-                return emitted_any;
-            }
-            if initial.and_then(|initial| initial.storage.get(key)) != Some(value) {
-                any_slot_written = true;
-                slots.push((*address, *key));
-                if slots.len() >= rem_slots.min(CHUNK_SLOTS) {
-                    flush(
-                        &mut slots,
-                        &mut accounts,
-                        &mut rem_slots,
-                        &mut rem_accounts,
-                        &mut emitted_any,
-                    );
-                }
-            }
-        }
-        if !any_slot_written && rem_accounts > 0 && !(info_changed || status_removed) {
-            for (key, value) in slot_iter {
+        let use_dirty_fast_path = !account.storage.dirty_slots().is_empty()
+            || initial.is_none_or(|i| i.storage.is_empty());
+        if use_dirty_fast_path {
+            // O(dirty) fast path: iterate deduplicated `dirty_slots` directly without
+            // scanning read-only entries or performing O(N^2) baseline lookups.
+            let dirty = account.storage.dirty_slots();
+            let mut slot_idx = 0usize;
+            while rem_slots > 0 && slot_idx < dirty.len() {
                 if slot_idx & 63 == 0 {
                     if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                        if rem_accounts > 0 && (info_changed || status_removed || any_slot_written)
+                        {
+                            accounts.push(*address);
+                        }
                         if !should_stop() {
                             flush(
                                 &mut slots,
@@ -10637,13 +10582,17 @@ fn stream_speculative_writes_to_sink(
                     let (rs, ra) = sink.remaining_budget();
                     rem_slots = rs;
                     rem_accounts = ra;
-                    if rem_accounts == 0 {
+                    if rem_slots == 0 {
                         break;
                     }
                 }
+                let (key, baseline) = dirty[slot_idx];
                 slot_idx += 1;
                 *visited += 1;
                 if *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                    if rem_accounts > 0 && (info_changed || status_removed || any_slot_written) {
+                        accounts.push(*address);
+                    }
                     if !should_stop() {
                         flush(
                             &mut slots,
@@ -10655,9 +10604,164 @@ fn stream_speculative_writes_to_sink(
                     }
                     return emitted_any;
                 }
-                if initial.and_then(|initial| initial.storage.get(key)) != Some(value) {
+                if account.storage.get(&key).is_some_and(|v| *v != baseline) {
                     any_slot_written = true;
+                    slots.push((*address, key));
+                    if slots.len() >= rem_slots.min(CHUNK_SLOTS) {
+                        flush(
+                            &mut slots,
+                            &mut accounts,
+                            &mut rem_slots,
+                            &mut rem_accounts,
+                            &mut emitted_any,
+                        );
+                    }
+                }
+            }
+            if !any_slot_written && rem_accounts > 0 && !(info_changed || status_removed) {
+                for &(key, baseline) in &dirty[slot_idx..] {
+                    if slot_idx & 63 == 0 {
+                        if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                            if !should_stop() {
+                                flush(
+                                    &mut slots,
+                                    &mut accounts,
+                                    &mut rem_slots,
+                                    &mut rem_accounts,
+                                    &mut emitted_any,
+                                );
+                            }
+                            return emitted_any;
+                        }
+                        let (rs, ra) = sink.remaining_budget();
+                        rem_slots = rs;
+                        rem_accounts = ra;
+                        if rem_accounts == 0 {
+                            break;
+                        }
+                    }
+                    slot_idx += 1;
+                    *visited += 1;
+                    if *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                        if !should_stop() {
+                            flush(
+                                &mut slots,
+                                &mut accounts,
+                                &mut rem_slots,
+                                &mut rem_accounts,
+                                &mut emitted_any,
+                            );
+                        }
+                        return emitted_any;
+                    }
+                    if account.storage.get(&key).is_some_and(|v| *v != baseline) {
+                        any_slot_written = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let mut slot_iter = account.storage.iter();
+            let mut slot_idx = 0usize;
+            while rem_slots > 0 {
+                if slot_idx & 63 == 0 {
+                    if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                        if rem_accounts > 0 && (info_changed || status_removed || any_slot_written)
+                        {
+                            accounts.push(*address);
+                        }
+                        if !should_stop() {
+                            flush(
+                                &mut slots,
+                                &mut accounts,
+                                &mut rem_slots,
+                                &mut rem_accounts,
+                                &mut emitted_any,
+                            );
+                        }
+                        return emitted_any;
+                    }
+                    let (rs, ra) = sink.remaining_budget();
+                    rem_slots = rs;
+                    rem_accounts = ra;
+                    if rem_slots == 0 {
+                        break;
+                    }
+                }
+                let Some((key, value)) = slot_iter.next() else {
                     break;
+                };
+                slot_idx += 1;
+                *visited += 1;
+                if *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                    if rem_accounts > 0 && (info_changed || status_removed || any_slot_written) {
+                        accounts.push(*address);
+                    }
+                    if !should_stop() {
+                        flush(
+                            &mut slots,
+                            &mut accounts,
+                            &mut rem_slots,
+                            &mut rem_accounts,
+                            &mut emitted_any,
+                        );
+                    }
+                    return emitted_any;
+                }
+                if initial.is_some_and(|init| init.storage.get(key) != Some(value)) {
+                    any_slot_written = true;
+                    slots.push((*address, *key));
+                    if slots.len() >= rem_slots.min(CHUNK_SLOTS) {
+                        flush(
+                            &mut slots,
+                            &mut accounts,
+                            &mut rem_slots,
+                            &mut rem_accounts,
+                            &mut emitted_any,
+                        );
+                    }
+                }
+            }
+            if !any_slot_written && rem_accounts > 0 && !(info_changed || status_removed) {
+                for (key, value) in slot_iter {
+                    if slot_idx & 63 == 0 {
+                        if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                            if !should_stop() {
+                                flush(
+                                    &mut slots,
+                                    &mut accounts,
+                                    &mut rem_slots,
+                                    &mut rem_accounts,
+                                    &mut emitted_any,
+                                );
+                            }
+                            return emitted_any;
+                        }
+                        let (rs, ra) = sink.remaining_budget();
+                        rem_slots = rs;
+                        rem_accounts = ra;
+                        if rem_accounts == 0 {
+                            break;
+                        }
+                    }
+                    slot_idx += 1;
+                    *visited += 1;
+                    if *visited >= MAX_SPECULATIVE_WRITE_VISITS {
+                        if !should_stop() {
+                            flush(
+                                &mut slots,
+                                &mut accounts,
+                                &mut rem_slots,
+                                &mut rem_accounts,
+                                &mut emitted_any,
+                            );
+                        }
+                        return emitted_any;
+                    }
+                    if initial.is_some_and(|init| init.storage.get(key) != Some(value)) {
+                        any_slot_written = true;
+                        break;
+                    }
                 }
             }
         }
@@ -10739,7 +10843,7 @@ fn speculative_writes_capped_with_visits(
         let mut slot_iter = account.storage.iter();
         let mut slot_idx = 0usize;
         if slots.len() < max_slots {
-            for (key, value) in &mut slot_iter {
+            for (key, _value) in &mut slot_iter {
                 if slot_idx & 63 == 0 {
                     if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
                         if accounts.len() < max_accounts
@@ -10766,7 +10870,10 @@ fn speculative_writes_capped_with_visits(
                     }
                     return (slots, accounts);
                 }
-                if initial.and_then(|initial| initial.storage.get(key)) != Some(value) {
+                if account
+                    .storage
+                    .is_slot_changed(key, initial.map(|i| &i.storage))
+                {
                     any_slot_written = true;
                     slots.push((*address, *key));
                     if slots.len() >= max_slots {
@@ -10779,7 +10886,7 @@ fn speculative_writes_capped_with_visits(
             // Continue scanning remaining slots in account-only mode (including if the slot
             // budget filled concurrently mid-loop above) until the first changed slot establishes
             // that this account changed.
-            for (key, value) in slot_iter {
+            for (key, _value) in slot_iter {
                 if slot_idx & 63 == 0 {
                     if should_stop() || *visited >= MAX_SPECULATIVE_WRITE_VISITS {
                         return (slots, accounts);
@@ -10796,7 +10903,10 @@ fn speculative_writes_capped_with_visits(
                 if *visited >= MAX_SPECULATIVE_WRITE_VISITS {
                     return (slots, accounts);
                 }
-                if initial.and_then(|initial| initial.storage.get(key)) != Some(value) {
+                if account
+                    .storage
+                    .is_slot_changed(key, initial.map(|i| &i.storage))
+                {
                     any_slot_written = true;
                     break;
                 }
@@ -11954,10 +12064,20 @@ impl LEVM {
             // `get_state_transitions_tx` drains `current_accounts_state`.
             Self::validate_bal_pre_exec_index(db, &bal, &validation_index)?;
 
-            // Drain system call state and snapshot for per-tx db seeding
+            // Drain system call state and snapshot for per-tx db seeding.
+            // Normal accounts stay resident in `current_accounts_state` (the single source of
+            // truth for storage slots); merge any removed/destroyed entries from
+            // `initial_accounts_state` and scrub all tx-local `SlotEntry` metadata so
+            // BAL-parallel worker DBs import pure committed values with `tx_epoch == 0`.
             LEVM::get_state_transitions_tx(db)?;
-            db.current_accounts_state.clear();
-            let system_seed = Arc::new(std::mem::take(&mut db.initial_accounts_state));
+            let mut system_seed_map = std::mem::take(&mut db.current_accounts_state);
+            for (addr, acc) in std::mem::take(&mut db.initial_accounts_state) {
+                system_seed_map.entry(addr).or_insert(acc);
+            }
+            for acc in system_seed_map.values_mut() {
+                acc.storage.scrub_tx_metadata();
+            }
+            let system_seed = Arc::new(system_seed_map);
 
             let parallel_result = Self::execute_block_parallel(
                 block,
@@ -15576,10 +15696,13 @@ impl LEVM {
                         let run_head = std::panic::AssertUnwindSafe(|| {
                             let _worker_pin =
                                 ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
-                            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-                            let mut memory_pool = Vec::with_capacity(1);
-                            let mut initcode_pool = Vec::new();
-                            let mut substate_pool: Option<Substate> = None;
+                            let mut worker_scratch = BlockExecScratchGuard::take_worker();
+                            let BlockExecScratch {
+                                stack_pool,
+                                memory_pool,
+                                initcode_pool,
+                                substate_pool,
+                            } = worker_scratch.get_mut();
                             loop {
                                 let idx = head_next_ref.fetch_add(1, Ordering::Relaxed);
                                 let Some(unit) = head_units_ref.get(idx) else {
@@ -15596,10 +15719,10 @@ impl LEVM {
                                     None,
                                     None,
                                     &head_store_ref,
-                                    &mut stack_pool,
-                                    &mut memory_pool,
-                                    &mut initcode_pool,
-                                    &mut substate_pool,
+                                    stack_pool,
+                                    memory_pool,
+                                    initcode_pool,
+                                    substate_pool,
                                 );
                             }
                         });
@@ -15682,10 +15805,13 @@ impl LEVM {
                                 let run_monster = std::panic::AssertUnwindSafe(|| {
                                     let _worker_pin =
                                         ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
-                                    let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-                                    let mut memory_pool = Vec::with_capacity(1);
-                                    let mut initcode_pool = Vec::new();
-                                    let mut substate_pool: Option<Substate> = None;
+                                    let mut worker_scratch = BlockExecScratchGuard::take_worker();
+                                    let BlockExecScratch {
+                                        stack_pool,
+                                        memory_pool,
+                                        initcode_pool,
+                                        substate_pool,
+                                    } = worker_scratch.get_mut();
                                     warm_fn(
                                         &unit,
                                         true,
@@ -15694,10 +15820,10 @@ impl LEVM {
                                         Some(&ctrl.cont),
                                         None,
                                         &head_store_ref,
-                                        &mut stack_pool,
-                                        &mut memory_pool,
-                                        &mut initcode_pool,
-                                        &mut substate_pool,
+                                        stack_pool,
+                                        memory_pool,
+                                        initcode_pool,
+                                        substate_pool,
                                     );
                                     if let Some(writes) = writes
                                         && !head_stopped()
@@ -15893,10 +16019,14 @@ impl LEVM {
                                 outer_scope.spawn(move |_| {
                                     let _prelaunch_guard = DecrOnDrop(prelaunch_remaining_ref);
                                     let run_suffix = std::panic::AssertUnwindSafe(|| {
-                                        let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-                                        let mut memory_pool = Vec::with_capacity(1);
-                                        let mut initcode_pool = Vec::new();
-                                        let mut substate_pool: Option<Substate> = None;
+                                        let mut worker_scratch =
+                                            BlockExecScratchGuard::take_worker();
+                                        let BlockExecScratch {
+                                            stack_pool,
+                                            memory_pool,
+                                            initcode_pool,
+                                            substate_pool,
+                                        } = worker_scratch.get_mut();
                                         warm_fn(
                                             &suffix_unit,
                                             true,
@@ -15905,10 +16035,10 @@ impl LEVM {
                                             None,
                                             Some((warm_db, 1, spec_db)),
                                             &head_store_ref,
-                                            &mut stack_pool,
-                                            &mut memory_pool,
-                                            &mut initcode_pool,
-                                            &mut substate_pool,
+                                            stack_pool,
+                                            memory_pool,
+                                            initcode_pool,
+                                            substate_pool,
                                         );
                                         if let Some(writes) = writes
                                             && !head_stopped()
@@ -16765,10 +16895,13 @@ impl LEVM {
         // finishes. Guarded by `ReadAheadPoolLease` so concurrent block imports never stall.
         let serve_read_aheads = |results: &WarmedTxs| {
             let mut worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
-            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-            let mut memory_pool = Vec::with_capacity(1);
-            let mut initcode_pool = Vec::new();
-            let mut substate_pool: Option<Substate> = None;
+            let mut worker_scratch = BlockExecScratchGuard::take_worker();
+            let BlockExecScratch {
+                stack_pool,
+                memory_pool,
+                initcode_pool,
+                substate_pool,
+            } = worker_scratch.get_mut();
             let read_ahead_state = &results.read_ahead;
             loop {
                 worker_pin.sync(true);
@@ -16792,10 +16925,10 @@ impl LEVM {
                     read_ahead(
                         position,
                         is_wave1,
-                        &mut stack_pool,
-                        &mut memory_pool,
-                        &mut initcode_pool,
-                        &mut substate_pool,
+                        stack_pool,
+                        memory_pool,
+                        initcode_pool,
+                        substate_pool,
                     )
                 });
                 if let Err(payload) = std::panic::catch_unwind(reading) {
@@ -17532,10 +17665,13 @@ impl LEVM {
         let wave1_signal_at = (num_workers / 2).max(1);
         let n_txs = txs_with_sender.len();
         let worker = |lane: usize| {
-            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-            let mut memory_pool = Vec::with_capacity(1);
-            let mut initcode_pool = Vec::new();
-            let mut substate_pool: Option<Substate> = None;
+            let mut worker_scratch = BlockExecScratchGuard::take_worker();
+            let BlockExecScratch {
+                stack_pool,
+                memory_pool,
+                initcode_pool,
+                substate_pool,
+            } = worker_scratch.get_mut();
             let mut take = |i: usize| {
                 if claimed[i].swap(true, Ordering::Relaxed) {
                     return;
@@ -17579,10 +17715,10 @@ impl LEVM {
                     is_probe,
                 );
                 warm_one(
-                    &mut stack_pool,
-                    &mut memory_pool,
-                    &mut initcode_pool,
-                    &mut substate_pool,
+                    stack_pool,
+                    memory_pool,
+                    initcode_pool,
+                    substate_pool,
                     unit,
                     passes,
                     upfront,
@@ -17722,10 +17858,13 @@ impl LEVM {
         let run_wave2_lane = |results: &WarmedTxs, lane: usize, wave2_workers: usize| {
             let mut worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
             let store = store.clone();
-            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-            let mut memory_pool = Vec::with_capacity(1);
-            let mut initcode_pool = Vec::new();
-            let mut substate_pool: Option<Substate> = None;
+            let mut worker_scratch = BlockExecScratchGuard::take_worker();
+            let BlockExecScratch {
+                stack_pool,
+                memory_pool,
+                initcode_pool,
+                substate_pool,
+            } = worker_scratch.get_mut();
             // Flush any partial Wave-2 trie-warm batch on lane exit (including execution
             // cancellation while merkleization is still draining; `SpeculativeTrieBatch` checks
             // `trie_warm_done` so expired flushes are immediate no-ops).
@@ -17874,10 +18013,10 @@ impl LEVM {
                             &mut db,
                             vm_type,
                             base_blob_fee_per_gas,
-                            &mut stack_pool,
-                            &mut memory_pool,
-                            &mut initcode_pool,
-                            &mut substate_pool,
+                            stack_pool,
+                            memory_pool,
+                            initcode_pool,
+                            substate_pool,
                             false,
                             false,
                             crypto,
@@ -18075,10 +18214,13 @@ impl LEVM {
             None => rayon_threads.min(units.len()).max(1),
         };
         let run_worker = || {
-            let mut stack_pool = Vec::with_capacity(STACK_LIMIT);
-            let mut memory_pool = Vec::with_capacity(1);
-            let mut initcode_pool = Vec::new();
-            let mut substate_pool: Option<Substate> = None;
+            let mut worker_scratch = BlockExecScratchGuard::take_worker();
+            let BlockExecScratch {
+                stack_pool,
+                memory_pool,
+                initcode_pool,
+                substate_pool,
+            } = worker_scratch.get_mut();
             loop {
                 if should_stop() {
                     return;
@@ -18118,10 +18260,10 @@ impl LEVM {
                             &mut group_db,
                             vm_type,
                             base_blob_fee_per_gas,
-                            &mut stack_pool,
-                            &mut memory_pool,
-                            &mut initcode_pool,
-                            &mut substate_pool,
+                            stack_pool,
+                            memory_pool,
+                            initcode_pool,
+                            substate_pool,
                             false,
                             false,
                             crypto,
@@ -18211,10 +18353,10 @@ impl LEVM {
                         &mut group_db,
                         vm_type,
                         base_blob_fee_per_gas,
-                        &mut stack_pool,
-                        &mut memory_pool,
-                        &mut initcode_pool,
-                        &mut substate_pool,
+                        stack_pool,
+                        memory_pool,
+                        initcode_pool,
+                        substate_pool,
                         true,
                         unit.split,
                         crypto,
@@ -19286,7 +19428,7 @@ impl LEVM {
         vm.stateless_execute()?;
 
         // Execute the tx again, now with the created access list.
-        tx.access_list = vm.substate.make_access_list();
+        tx.access_list = vm.make_access_list();
         let converted_tx = generic_tx_to_transaction(&tx)?;
         let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, None)?;
 
@@ -21675,8 +21817,10 @@ mod reuse_tests {
         );
         // The original slot value stays the baseline the state diff compares against.
         assert_eq!(
-            db.initial_accounts_state[&pool()].storage[&key()],
-            U256::from(5)
+            db.current_accounts_state[&pool()]
+                .storage
+                .pre_flush_value(&key()),
+            Some(U256::from(5))
         );
     }
 
@@ -29974,10 +30118,8 @@ mod read_ahead_retry_tests {
         let contract = Address::from_low_u64_be(0xabc1);
         let deleted = Address::from_low_u64_be(0xabc2);
         let slot = H256::from_low_u64_be(7);
-        db.get_account_mut(contract)
-            .unwrap()
-            .storage
-            .insert(slot, U256::from(42));
+        db.write_storage_slot(contract, slot, U256::from(42), U256::zero())
+            .unwrap();
         db.get_account_mut(contract).unwrap().status = AccountStatus::Modified;
         db.get_account_mut(deleted).unwrap().status = AccountStatus::Destroyed;
         let (slots, accounts) = speculative_writes(&db);

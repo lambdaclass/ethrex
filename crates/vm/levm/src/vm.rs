@@ -113,6 +113,7 @@ pub(crate) struct SubstateCheckpoint {
     logs_len: usize,
     refunded_gas: u64,
     transient_journal_len: usize,
+    tx_originals_len: usize,
 }
 
 #[derive(Debug, Default)]
@@ -139,7 +140,19 @@ pub struct Substate {
     /// Neither are the transaction-entry addresses in `warm_tx_addresses`.
     accessed_addresses: AccessedAddresses,
     /// Storage slots accessed per address (for EIP-2929 warm/cold gas costs).
+    /// On the normal execution hot path, warmth and tx-start originals live directly in each
+    /// account's unified [`crate::account::SlotEntry`]; this map is populated only for EIP-2930
+    /// initial access-list slots (~2% of txs) and standalone `Substate` callers.
     pub(crate) accessed_storage_slots: AccessedStorageSlots,
+    /// True iff `accessed_storage_slots` may contain warm/original entries (e.g. from an
+    /// EIP-2930 access list or standalone `Substate` API). Allows the hot path to skip probing
+    /// `accessed_storage_slots` completely on ~98% of transactions.
+    pub(crate) has_access_list_slots: bool,
+    /// Flat per-tx table of EIP-2200/3529 transaction-start original storage values, indexed by
+    /// `SlotEntry::original_idx` when `SLOT_FLAG_HAS_ORIGINAL` is set. Keeps `SlotEntry` at
+    /// 48 bytes while preserving O(1) zero-hash-probe `SSTORE` lookups and exact LIFO
+    /// truncation on nested `REVERT`.
+    pub(crate) tx_originals: Vec<U256>,
     /// Addresses supplied in the transaction's initial EIP-2930 access list (preserved in
     /// `make_access_list` even when they have no accessed storage keys).
     initial_access_list_addresses: Vec<Address>,
@@ -181,6 +194,7 @@ impl Substate {
         accessed_storage_slots: AccessedStorageSlots,
         initial_access_list_addresses: Vec<Address>,
     ) -> Self {
+        let has_access_list_slots = !accessed_storage_slots.is_empty();
         Self {
             journal: Vec::new(),
             checkpoints: Vec::new(),
@@ -189,6 +203,8 @@ impl Substate {
             warm_tx_addresses: None,
             accessed_addresses,
             accessed_storage_slots,
+            has_access_list_slots,
+            tx_originals: Vec::new(),
             initial_access_list_addresses,
             created_accounts: FxHashSet::default(),
             refunded_gas: 0,
@@ -259,6 +275,13 @@ impl Substate {
         self.checkpoints.len()
     }
 
+    #[inline(always)]
+    pub(crate) fn record_tx_original(&mut self, value: U256) -> Result<u32, InternalError> {
+        let idx = u32::try_from(self.tx_originals.len()).map_err(|_| InternalError::Overflow)?;
+        self.tx_originals.push(value);
+        Ok(idx)
+    }
+
     /// Push a checkpoint that can be either reverted or committed. All data up to this point is
     /// still accessible.
     #[inline]
@@ -268,6 +291,7 @@ impl Substate {
             logs_len: self.logs.len(),
             refunded_gas: self.refunded_gas,
             transient_journal_len: self.transient_journal.len(),
+            tx_originals_len: self.tx_originals.len(),
         });
     }
 
@@ -282,13 +306,34 @@ impl Substate {
         }
     }
 
-    /// Discard current changes and revert to last backup.
+    /// Discard current changes and revert to last backup (standalone `Substate` API).
+    ///
+    /// Callers with an attached [`VM`] / [`GeneralizedDatabase`] MUST call
+    /// [`VM::revert_substate_backup`] so tx-local warmth and original-value flags on unified
+    /// [`crate::account::SlotEntry`] records are rolled back alongside `Substate`.
     ///
     /// Does nothing if the substate has no backup.
     pub fn revert_backup(&mut self) {
+        self.revert_backup_inner(None, 0);
+    }
+
+    /// Discard current changes and revert to last backup, clearing tx-local warmth/original
+    /// flags on unified [`crate::account::SlotEntry`] records in `db` as well as any fallback
+    /// entries in `accessed_storage_slots`.
+    pub(crate) fn revert_backup_with_db(&mut self, db: &mut GeneralizedDatabase, tx_epoch: u32) {
+        self.revert_backup_inner(Some(db), tx_epoch);
+    }
+
+    fn revert_backup_inner(&mut self, mut db: Option<&mut GeneralizedDatabase>, tx_epoch: u32) {
         if let Some(cp) = self.checkpoints.pop() {
             self.refunded_gas = cp.refunded_gas;
             self.logs.truncate(cp.logs_len);
+            if db.is_some() {
+                // Only truncate `tx_originals` when we can also clear `SLOT_FLAG_HAS_ORIGINAL`
+                // on the attached database's `SlotEntry` records; standalone `Substate::revert_backup`
+                // without a DB never drops live original indices out from under `SlotEntry`.
+                self.tx_originals.truncate(cp.tx_originals_len);
+            }
             while self.transient_journal.len() > cp.transient_journal_len {
                 if let Some((key, prev)) = self.transient_journal.pop() {
                     match prev {
@@ -311,12 +356,30 @@ impl Substate {
                             self.accessed_addresses.remove(&addr);
                         }
                         SubstateJournalEntry::AccessedSlot(addr, key) => {
-                            if let Some(slot) = self.accessed_storage_slots.get_mut(&(addr, key)) {
+                            if let Some(db_ref) = db.as_deref_mut()
+                                && let Some(acc) = db_ref.current_accounts_state.get_mut(&addr)
+                                && let Some(slot) = acc.storage.get_entry_mut(&key)
+                            {
+                                slot.clear_warm(tx_epoch);
+                            }
+                            if self.has_access_list_slots
+                                && let Some(slot) =
+                                    self.accessed_storage_slots.get_mut(&(addr, key))
+                            {
                                 slot.warm = false;
                             }
                         }
                         SubstateJournalEntry::SlotOriginal(addr, key) => {
-                            if let Some(slot) = self.accessed_storage_slots.get_mut(&(addr, key)) {
+                            if let Some(db_ref) = db.as_deref_mut()
+                                && let Some(acc) = db_ref.current_accounts_state.get_mut(&addr)
+                                && let Some(slot) = acc.storage.get_entry_mut(&key)
+                            {
+                                slot.clear_original(tx_epoch);
+                            }
+                            if self.has_access_list_slots
+                                && let Some(slot) =
+                                    self.accessed_storage_slots.get_mut(&(addr, key))
+                            {
                                 slot.original = None;
                             }
                         }
@@ -375,6 +438,7 @@ impl Substate {
     /// Mark a storage slot as accessed and return whether the slot was cold.
     #[inline]
     pub fn add_accessed_slot(&mut self, address: Address, key: H256) -> bool {
+        self.has_access_list_slots = true;
         let entry = self
             .accessed_storage_slots
             .entry((address, key))
@@ -400,6 +464,7 @@ impl Substate {
         key: H256,
         current_value: U256,
     ) -> (U256, bool) {
+        self.has_access_list_slots = true;
         let entry = self
             .accessed_storage_slots
             .entry((address, key))
@@ -869,16 +934,17 @@ impl<'a> AtomicCancel<'a> {
 ///    `addr_of!` / `addr_of_mut!` (flags such as `has_tx_reads` are captured in [`Self::enter_chain`]
 ///    before `db_ptr` is created).
 /// 2. **Address & borrow stability**: Inside an uninterrupted TCO chain, neither
-///    `db.current_accounts_state`, `account.storage`, nor `substate.accessed_storage_slots` ever
-///    inserts, removes, or rehashes entries, and `current_call_frame.to` never changes. Whenever a
-///    handler is about to call `get_mut` on `accessed_storage_slots` or `(*acc_ptr).storage` (or
-///    take `&mut substate`), it must first clear the matching cached pointers via
-///    [`Self::clear_last_slot`] so no stale raw pointer is dereferenced after a map reborrow.
+///    `db.current_accounts_state`, `account.storage.entries`, nor `substate.accessed_storage_slots`
+///    ever inserts, removes, or rehashes entries, and `current_call_frame.to` never changes.
+///    Whenever a handler is about to call `get_mut` on `(*acc_ptr).storage.entries`, it must first
+///    clear the cached slot pointer via [`Self::clear_last_slot`] so no stale raw pointer is
+///    dereferenced after a map reborrow.
 /// 3. **Coupled slot-cache invariant**: `last_slot_ptr` is non-null if and only if
-///    `last_access_ptr`, `cached_to_account`, and `db_ptr` are all non-null and mutually
-///    consistent for `(current_call_frame.to, last_slot_u256)`. All updates must go through
-///    [`Self::enter_chain`], [`Self::set_last_slot`], [`Self::clear_last_slot`],
-///    [`Self::clear_slot_pointers`], and [`Self::clear_pointers`].
+///    `cached_to_account` and `db_ptr` are non-null and mutually consistent for
+///    `(current_call_frame.to, last_slot_u256)` AND the pointed-to [`SlotEntry`] is already warm
+///    and recorded for `tx_epoch`. All updates must go through [`Self::enter_chain`],
+///    [`Self::set_last_slot`], [`Self::clear_last_slot`], [`Self::clear_slot_pointers`], and
+///    [`Self::clear_pointers`].
 #[cfg(all(
     feature = "nightly-tco",
     not(feature = "perf_opcode_timings"),
@@ -889,11 +955,13 @@ pub(crate) struct TcoSlotCache {
     pub(crate) last_slot_u256: U256,
     pub(crate) db_ptr: *mut GeneralizedDatabase,
     pub(crate) cached_to_account: *mut crate::account::LevmAccount,
-    pub(crate) last_slot_ptr: *mut U256,
-    pub(crate) last_access_ptr: *mut SlotAccess,
+    pub(crate) last_slot_ptr: *mut crate::account::SlotEntry,
+    pub(crate) cold_sload_cost: i64,
+    pub(crate) tx_epoch: u32,
     pub(crate) progress_countdown: u32,
     pub(crate) is_native_keccak: bool,
     pub(crate) has_tx_reads: bool,
+    pub(crate) has_access_list_slots: bool,
 }
 
 #[cfg(all(
@@ -909,10 +977,12 @@ impl Default for TcoSlotCache {
             db_ptr: core::ptr::null_mut(),
             cached_to_account: core::ptr::null_mut(),
             last_slot_ptr: core::ptr::null_mut(),
-            last_access_ptr: core::ptr::null_mut(),
+            cold_sload_cost: i64::try_from(crate::gas_cost::SLOAD_COLD_DYNAMIC).unwrap_or(i64::MAX),
+            tx_epoch: 0,
             progress_countdown: 0,
             is_native_keccak: false,
             has_tx_reads: false,
+            has_access_list_slots: false,
         }
     }
 }
@@ -925,38 +995,43 @@ impl Default for TcoSlotCache {
 ))]
 impl TcoSlotCache {
     /// Initializes per-chain DB state before entering a TCO handler chain.
-    /// Captures `has_tx_reads` before deriving `db_ptr` so in-chain env opcodes never touch
-    /// `VM::db` directly while `db_ptr` is live.
+    /// Captures `has_tx_reads`, `tx_epoch`, `cold_sload_cost`, and `has_access_list_slots`
+    /// before deriving `db_ptr` so in-chain opcodes never touch `VM::db` directly while
+    /// `db_ptr` is live.
     #[inline(always)]
-    pub(crate) fn enter_chain(&mut self, db: &mut GeneralizedDatabase) {
+    pub(crate) fn enter_chain(
+        &mut self,
+        db: &mut GeneralizedDatabase,
+        tx_epoch: u32,
+        cold_sload_cost: i64,
+        has_access_list_slots: bool,
+    ) {
         self.clear_slot_pointers();
+        self.tx_epoch = tx_epoch;
+        self.cold_sload_cost = cold_sload_cost;
         self.has_tx_reads = db.tx_reads.is_some();
+        self.has_access_list_slots = has_access_list_slots;
         self.db_ptr = core::ptr::from_mut(db);
     }
 
-    /// Installs a verified warm slot entry into the 1-entry cache atomically.
+    /// Installs a verified warm [`SlotEntry`] into the 1-entry cache atomically.
     #[inline(always)]
     pub(crate) fn set_last_slot(
         &mut self,
         slot_u256: U256,
-        slot_ptr: *mut U256,
-        access_ptr: *mut SlotAccess,
+        slot_ptr: *mut crate::account::SlotEntry,
     ) {
         debug_assert!(!self.db_ptr.is_null());
         debug_assert!(!self.cached_to_account.is_null());
         debug_assert!(!slot_ptr.is_null());
-        debug_assert!(!access_ptr.is_null());
         self.last_slot_u256 = slot_u256;
         self.last_slot_ptr = slot_ptr;
-        self.last_access_ptr = access_ptr;
     }
 
-    /// Invalidates the 1-entry slot pointers before re-borrowing `accessed_storage_slots`,
-    /// `account.storage`, or `substate`.
+    /// Invalidates the 1-entry slot pointer before re-borrowing `account.storage.entries`.
     #[inline(always)]
     pub(crate) fn clear_last_slot(&mut self) {
         self.last_slot_ptr = core::ptr::null_mut();
-        self.last_access_ptr = core::ptr::null_mut();
     }
 
     #[inline(always)]
@@ -987,6 +1062,9 @@ pub struct VM<'a> {
     pub state_journal: StateJournal,
     /// Database for reading/writing account state.
     pub db: &'a mut GeneralizedDatabase,
+    /// Monotonic transaction epoch acquired from `db.begin_tx()` at VM creation; stamps
+    /// tx-local warmth, original value, and speculative read-recording flags on [`SlotEntry`].
+    pub(crate) tx_epoch: u32,
     /// The transaction being executed. Borrowed for the VM's lifetime (the caller owns it for at
     /// least that long), avoiding a per-tx deep clone of the access/authorization lists.
     pub tx: &'a Transaction,
@@ -1527,11 +1605,13 @@ impl<'a> VM<'a> {
         let hooks = VmHooks::from_vm_type(&vm_type);
         let preserve_top_level_backup = hooks.reads_top_level_backup();
 
+        let tx_epoch = db.begin_tx();
         let mut vm = Self {
             call_frames: take_pooled_call_frames(),
             substate,
             state_journal: StateJournal::take_pooled(),
             db,
+            tx_epoch,
             tx,
             hooks,
             cached_min_gas_used: None,
@@ -1957,7 +2037,7 @@ impl<'a> VM<'a> {
         impl ExecuteAbortRollbackGuard<'_, '_> {
             fn rollback_inner(&mut self) -> Result<(), VMError> {
                 while self.vm.substate.backup_depth() > self.substate_backups_before {
-                    self.vm.substate.revert_backup();
+                    self.vm.revert_substate_backup();
                 }
                 let mut rollback_res = if let Some(cp) = self.tx_start_checkpoint.take() {
                     self.vm.state_journal.rollback(cp, self.vm.db)
@@ -2229,7 +2309,7 @@ impl<'a> VM<'a> {
                 if context_result.is_success() {
                     exec_guard.vm.substate.commit_backup();
                 } else {
-                    exec_guard.vm.substate.revert_backup();
+                    exec_guard.vm.revert_substate_backup();
                 }
             }
 
@@ -2386,7 +2466,7 @@ impl<'a> VM<'a> {
         impl FrameTxRollbackGuard<'_, '_> {
             fn rollback_inner(&mut self) -> Result<(), VMError> {
                 while self.vm.substate.backup_depth() > self.substate_backups_before {
-                    self.vm.substate.revert_backup();
+                    self.vm.revert_substate_backup();
                 }
                 self.vm.state_gas_used = self.state_gas_used_at_tx_entry;
                 self.vm.state_gas_reservoir = self.state_gas_reservoir_at_tx_entry;
@@ -2739,7 +2819,7 @@ impl<'a> VM<'a> {
                 .state_journal
                 .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
             let (frame_success, frame_gas_used, frame_logs) = if value_transfer_reverted {
-                self.substate.revert_backup();
+                self.revert_substate_backup();
                 self.state_journal.rollback(frame_checkpoint, self.db)?;
                 (false, frame.gas_limit, Vec::new())
             } else if bytecode.is_empty() && !is_delegation_7702 {
@@ -2766,7 +2846,7 @@ impl<'a> VM<'a> {
                             self.substate.commit_backup();
                             (true, gas_used, this_frame_logs)
                         } else {
-                            self.substate.revert_backup();
+                            self.revert_substate_backup();
                             self.state_journal.rollback(frame_checkpoint, self.db)?;
                             (false, gas_used, Vec::new())
                         }
@@ -2775,7 +2855,7 @@ impl<'a> VM<'a> {
                         if e.should_propagate() {
                             return Err(e);
                         }
-                        self.substate.revert_backup();
+                        self.revert_substate_backup();
                         self.state_journal.rollback(frame_checkpoint, self.db)?;
                         (false, frame.gas_limit, Vec::new())
                     }
@@ -2879,7 +2959,7 @@ impl<'a> VM<'a> {
                                         // inside `handle_state_backup`; handle a reverting precompile
                                         // frame that returned early before `handle_state_backup`.
                                         if vm.substate.backup_depth() >= frame_backup_depth {
-                                            vm.substate.revert_backup();
+                                            vm.revert_substate_backup();
                                             vm.restore_cache_state()?;
                                         }
                                         Ok((false, gas_used, Vec::new()))
@@ -2894,7 +2974,7 @@ impl<'a> VM<'a> {
                                     // backups left open) must be reverted and the cache rolled back to
                                     // `frame_checkpoint` here.
                                     while vm.substate.backup_depth() >= frame_backup_depth {
-                                        vm.substate.revert_backup();
+                                        vm.revert_substate_backup();
                                     }
                                     vm.state_journal.rollback(frame_checkpoint, vm.db)?;
                                     // Roll back abandoned nested tracer entries for this failed frame.
@@ -2957,7 +3037,7 @@ impl<'a> VM<'a> {
             // Atomic batch: if a frame in the batch reverted, revert the
             // batch-level snapshot and skip remaining frames in the batch.
             if in_atomic_batch && !frame_success {
-                self.substate.revert_backup(); // revert batch-level snapshot
+                self.revert_substate_backup(); // revert batch-level snapshot
                 self.restore_cache_state()?;
                 // EIP-7928: drop the batch's recorded changes. `restore` re-files a
                 // freshly-written slot as a read and leaves `touched_addresses`
@@ -3434,7 +3514,7 @@ impl<'a> VM<'a> {
             };
 
             let (frame_success, frame_gas_used) = if value_transfer_reverted {
-                self.substate.revert_backup();
+                self.revert_substate_backup();
                 self.restore_cache_state()?;
                 (false, frame.gas_limit)
             } else if bytecode.is_empty() && !is_delegation_7702 {
@@ -3449,13 +3529,13 @@ impl<'a> VM<'a> {
                             self.substate.commit_backup();
                             (true, gas_used)
                         } else {
-                            self.substate.revert_backup();
+                            self.revert_substate_backup();
                             self.restore_cache_state()?;
                             (false, gas_used)
                         }
                     }
                     Err(_) => {
-                        self.substate.revert_backup();
+                        self.revert_substate_backup();
                         self.restore_cache_state()?;
                         (false, frame.gas_limit)
                     }
@@ -3502,7 +3582,7 @@ impl<'a> VM<'a> {
                         (ctx_result.is_success(), gas_used)
                     }
                     Err(_e) => {
-                        self.substate.revert_backup();
+                        self.revert_substate_backup();
                         self.restore_cache_state()?;
                         (false, frame.gas_limit)
                     }
@@ -5712,6 +5792,11 @@ impl Substate {
         if self.accessed_storage_slots.capacity() > 256 {
             self.accessed_storage_slots.shrink_to(64);
         }
+        self.has_access_list_slots = false;
+        self.tx_originals.clear();
+        if self.tx_originals.capacity() > 256 {
+            self.tx_originals.shrink_to(64);
+        }
         self.initial_access_list_addresses.clear();
         if self.initial_access_list_addresses.capacity() > 64 {
             self.initial_access_list_addresses.shrink_to(0);
@@ -5763,6 +5848,11 @@ impl Substate {
         self.accessed_addresses.shrink_to(256);
         self.accessed_storage_slots.clear();
         self.accessed_storage_slots.shrink_to(256);
+        self.has_access_list_slots = false;
+        self.tx_originals.clear();
+        if self.tx_originals.capacity() > 256 {
+            self.tx_originals.shrink_to(64);
+        }
         self.keccak_scratch.clear_poison();
         let buf = self
             .keccak_scratch
@@ -5793,6 +5883,7 @@ impl Substate {
                         original: None,
                     },
                 );
+                self.has_access_list_slots = true;
             }
         }
     }
@@ -5846,6 +5937,7 @@ impl<'a> VM<'a> {
             Stack::default(),
             Memory::default(),
         );
+        let tx_epoch = db.begin_tx();
         VM {
             call_frames: Vec::new(),
             current_call_frame,
@@ -5854,6 +5946,7 @@ impl<'a> VM<'a> {
             substate: Substate::default(),
             state_journal: StateJournal::default(),
             db,
+            tx_epoch,
             tx,
             hooks: VmHooks::Empty,
             cached_min_gas_used: None,
@@ -5895,6 +5988,58 @@ impl<'a> VM<'a> {
             ))]
             tco_cache: TcoSlotCache::default(),
         }
+    }
+
+    /// Reverts the active substate backup checkpoint, rolling back tx-local warmth and
+    /// tx-start original flags on unified [`crate::account::SlotEntry`] records in `self.db`
+    /// as well as any fallback entries in `self.substate.accessed_storage_slots`.
+    #[inline]
+    pub fn revert_substate_backup(&mut self) {
+        self.substate.revert_backup_with_db(self.db, self.tx_epoch);
+    }
+
+    /// Returns whether `(address, key)` is currently EIP-2929 warm in this transaction
+    /// without mutating warmth (used by Amsterdam+ `SSTORE` pre-gate).
+    #[inline]
+    pub fn is_storage_slot_accessed(&self, address: &Address, key: &H256) -> bool {
+        if let Some(acc) = self.db.current_accounts_state.get(address)
+            && let Some(entry) = acc.storage.get_entry(key)
+            && entry.is_warm(self.tx_epoch)
+        {
+            return true;
+        }
+        self.substate.has_access_list_slots && self.substate.is_slot_accessed(address, key)
+    }
+
+    /// Builds an EIP-2930 access list combining `Substate` initial/fallback entries with all
+    /// storage slots warmed in unified [`crate::account::SlotEntry`] records for this tx.
+    pub fn make_access_list(&self) -> Vec<AccessListEntry> {
+        let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
+        for &address in &self.substate.initial_access_list_addresses {
+            entries.entry(address).or_default();
+        }
+        if self.substate.has_access_list_slots {
+            for (&(address, key), slot) in &self.substate.accessed_storage_slots {
+                if slot.warm {
+                    entries.entry(address).or_default().insert(key);
+                }
+            }
+        }
+        let tx_epoch = self.tx_epoch;
+        for (&address, account) in &self.db.current_accounts_state {
+            for (&key, entry) in &account.storage.entries {
+                if entry.is_warm(tx_epoch) {
+                    entries.entry(address).or_default().insert(key);
+                }
+            }
+        }
+        entries
+            .into_iter()
+            .map(|(address, storage_keys)| AccessListEntry {
+                address,
+                storage_keys: storage_keys.into_iter().collect(),
+            })
+            .collect()
     }
 
     /// Returns true if an optional cooperative cancellation callback or atomic flag has fired.
@@ -7041,6 +7186,418 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                 "{kind:?}"
             );
             assert!(vm.substate.is_address_accessed(&addr(DELEGATE)), "{kind:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unified_slot_entry_nested_revert_warmth_original_and_tx_reads() -> Result<(), VMError> {
+        use crate::account::{
+            SLOT_FLAG_DIRTY, SLOT_FLAG_HAS_ORIGINAL, SLOT_FLAG_READ_RECORDED, SLOT_FLAG_WARM,
+        };
+        use crate::db::gen_db::TxReads;
+        use crate::opcode_handlers::OpcodeHandler;
+        use crate::opcode_handlers::stack_memory_storage_flow::{OpSLoadHandler, OpSStoreHandler};
+        use ethrex_common::utils::u256_to_h256;
+
+        let key_u256 = U256::from(7u64);
+        let key = u256_to_h256(key_u256);
+        let target = addr(RECIPIENT);
+
+        let mut db = database();
+        db.get_account_mut(target)?
+            .storage
+            .insert(key, U256::from(10u64));
+        db.tx_reads = Some(TxReads::default());
+
+        let tx = call_to_recipient();
+        let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+        vm.current_call_frame.to = target;
+        vm.current_call_frame.gas_remaining = 1_000_000;
+
+        // Enter nested child checkpoint.
+        let sj_cp = vm.state_journal.checkpoint(None);
+        vm.substate.push_backup();
+
+        // Child SLOAD(7) -> cold (2100 gas), sets WARM + READ_RECORDED.
+        let gas_before = vm.current_call_frame.gas_remaining;
+        vm.current_call_frame.stack.push(key_u256)?;
+        OpSLoadHandler::eval(&mut vm)?;
+        assert_eq!(vm.current_call_frame.stack.pop1()?, U256::from(10u64));
+        assert_eq!(
+            gas_before - vm.current_call_frame.gas_remaining,
+            crate::gas_cost::SLOAD_COLD_DYNAMIC as i64
+        );
+        assert!(vm.is_storage_slot_accessed(&target, &key));
+
+        // Child SSTORE(7, 99) -> captures original=10 in tx_originals[0], writes 99.
+        vm.current_call_frame.stack.push(U256::from(99u64))?;
+        vm.current_call_frame.stack.push(key_u256)?;
+        OpSStoreHandler::eval(&mut vm)?;
+        assert_eq!(vm.substate.tx_originals.len(), 1);
+        assert_eq!(vm.substate.tx_originals[0], U256::from(10u64));
+        assert_eq!(
+            vm.db.current_accounts_state[&target].storage.get(&key),
+            Some(&U256::from(99u64))
+        );
+
+        // Child REVERTs: warmth & original rolled back, value restored to 10, tx_reads retained!
+        vm.revert_substate_backup();
+        vm.state_journal.rollback(sj_cp, vm.db)?;
+
+        assert!(!vm.is_storage_slot_accessed(&target, &key));
+        assert!(vm.substate.tx_originals.is_empty());
+        let entry = vm.db.current_accounts_state[&target]
+            .storage
+            .get_entry(&key)
+            .unwrap();
+        assert_eq!(entry.current, U256::from(10u64));
+        assert_eq!(entry.flags & SLOT_FLAG_WARM, 0);
+        assert_eq!(entry.flags & SLOT_FLAG_HAS_ORIGINAL, 0);
+        assert_ne!(entry.flags & SLOT_FLAG_READ_RECORDED, 0);
+        assert_eq!(
+            vm.db.tx_reads.as_ref().unwrap().slots.get(&(target, key)),
+            Some(&U256::from(10u64))
+        );
+
+        // Parent SLOAD(7) MUST pay cold gas (2100) because child reverted!
+        let gas_before_parent = vm.current_call_frame.gas_remaining;
+        vm.current_call_frame.stack.push(key_u256)?;
+        OpSLoadHandler::eval(&mut vm)?;
+        assert_eq!(vm.current_call_frame.stack.pop1()?, U256::from(10u64));
+        assert_eq!(
+            gas_before_parent - vm.current_call_frame.gas_remaining,
+            crate::gas_cost::SLOAD_COLD_DYNAMIC as i64
+        );
+
+        // Parent SSTORE(7, 50) captures original=10, then nested child SSTORE(7, 77) + REVERT,
+        // then parent SSTORE(7, 10) restores original and earns EIP-3529 2800 refund!
+        vm.current_call_frame.stack.push(U256::from(50u64))?;
+        vm.current_call_frame.stack.push(key_u256)?;
+        OpSStoreHandler::eval(&mut vm)?;
+
+        let sj_cp2 = vm.state_journal.checkpoint(None);
+        vm.substate.push_backup();
+        vm.current_call_frame.stack.push(U256::from(77u64))?;
+        vm.current_call_frame.stack.push(key_u256)?;
+        OpSStoreHandler::eval(&mut vm)?;
+        vm.revert_substate_backup();
+        vm.state_journal.rollback(sj_cp2, vm.db)?;
+
+        assert_eq!(
+            vm.db.current_accounts_state[&target].storage.get(&key),
+            Some(&U256::from(50u64))
+        );
+        let refund_before = vm.substate.refunded_gas;
+        vm.current_call_frame.stack.push(U256::from(10u64))?;
+        vm.current_call_frame.stack.push(key_u256)?;
+        OpSStoreHandler::eval(&mut vm)?;
+        assert_eq!(vm.substate.refunded_gas - refund_before, 2800);
+        assert_ne!(
+            vm.db.current_accounts_state[&target]
+                .storage
+                .get_entry(&key)
+                .unwrap()
+                .flags
+                & SLOT_FLAG_DIRTY,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unified_slot_entry_access_list_survives_child_revert() -> Result<(), VMError> {
+        use crate::account::SLOT_FLAG_HAS_ORIGINAL;
+        use crate::opcode_handlers::OpcodeHandler;
+        use crate::opcode_handlers::stack_memory_storage_flow::{OpSLoadHandler, OpSStoreHandler};
+        use ethrex_common::types::EIP1559Transaction;
+        use ethrex_common::utils::u256_to_h256;
+
+        let key_u256 = U256::from(11u64);
+        let key = u256_to_h256(key_u256);
+        let target = addr(RECIPIENT);
+
+        let mut db = database();
+        db.get_account_mut(target)?
+            .storage
+            .insert(key, U256::from(5u64));
+
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            to: TxKind::Call(target),
+            access_list: vec![(target, vec![key])],
+            ..Default::default()
+        });
+        let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+        vm.current_call_frame.to = target;
+        vm.current_call_frame.gas_remaining = 1_000_000;
+        assert!(vm.substate.has_access_list_slots);
+        assert!(vm.is_storage_slot_accessed(&target, &key));
+
+        // Child modifies pre-warmed slot then REVERTs.
+        let sj_cp = vm.state_journal.checkpoint(None);
+        vm.substate.push_backup();
+        vm.current_call_frame.stack.push(U256::from(123u64))?;
+        vm.current_call_frame.stack.push(key_u256)?;
+        OpSStoreHandler::eval(&mut vm)?;
+        vm.revert_substate_backup();
+        vm.state_journal.rollback(sj_cp, vm.db)?;
+
+        // Warmth MUST survive (from EIP-2930 access list), while HAS_ORIGINAL and value revert.
+        assert!(vm.is_storage_slot_accessed(&target, &key));
+        assert!(vm.substate.tx_originals.is_empty());
+        let entry = vm.db.current_accounts_state[&target]
+            .storage
+            .get_entry(&key)
+            .unwrap();
+        assert_eq!(entry.current, U256::from(5u64));
+        assert_eq!(entry.flags & SLOT_FLAG_HAS_ORIGINAL, 0);
+
+        // Parent SLOAD pays WARM gas (100).
+        let gas_before = vm.current_call_frame.gas_remaining;
+        vm.current_call_frame.stack.push(key_u256)?;
+        OpSLoadHandler::eval(&mut vm)?;
+        assert_eq!(vm.current_call_frame.stack.pop1()?, U256::from(5u64));
+        assert_eq!(
+            gas_before - vm.current_call_frame.gas_remaining,
+            crate::gas_cost::SLOAD_WARM_DYNAMIC as i64
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unified_slot_entry_cross_tx_epoch_and_streaming_flush_no_evict() -> Result<(), VMError> {
+        use crate::opcode_handlers::OpcodeHandler;
+        use crate::opcode_handlers::stack_memory_storage_flow::{OpSLoadHandler, OpSStoreHandler};
+        use ethrex_common::utils::u256_to_h256;
+
+        let key_u256 = U256::from(3u64);
+        let key = u256_to_h256(key_u256);
+        let target = addr(RECIPIENT);
+
+        let mut db = database();
+        db.get_account_mut(target)?
+            .storage
+            .insert(key, U256::from(10u64));
+
+        // Tx 1: write slot 3: 10 -> 42 and flush via streaming `get_state_transitions_tx`.
+        let tx = call_to_recipient();
+        {
+            let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+            vm.current_call_frame.to = target;
+            vm.current_call_frame.gas_remaining = 1_000_000;
+            vm.current_call_frame.stack.push(U256::from(42u64))?;
+            vm.current_call_frame.stack.push(key_u256)?;
+            OpSStoreHandler::eval(&mut vm)?;
+        }
+        let updates1 = db.get_state_transitions_tx()?;
+        assert_eq!(updates1.len(), 1);
+        assert_eq!(
+            updates1[0].added_storage.get(&key),
+            Some(&U256::from(42u64))
+        );
+        assert!(db.current_accounts_state.contains_key(&target));
+
+        // Tx 2: touch account with `exists` flipped (zero net state transition) & flush.
+        // Account MUST NOT be evicted from `current_accounts_state` (preserving committed 42).
+        {
+            let acc = db.get_account_mut(target)?;
+            acc.mark_modified();
+            acc.has_storage = !acc.has_storage;
+            db.dirty_accounts.push(target);
+        }
+        let updates2 = db.get_state_transitions_tx()?;
+        assert!(updates2.is_empty());
+        assert!(db.current_accounts_state.contains_key(&target));
+        assert_eq!(
+            db.current_accounts_state[&target].storage.get(&key),
+            Some(&U256::from(42u64))
+        );
+
+        // Tx 3: slot 3 MUST start cold (new tx_epoch) and read 42 (not backing-store 10).
+        {
+            let mut vm = new_vm(Fork::Osaka, &mut db, &tx)?;
+            vm.current_call_frame.to = target;
+            vm.current_call_frame.gas_remaining = 1_000_000;
+            assert!(!vm.is_storage_slot_accessed(&target, &key));
+            let gas_before = vm.current_call_frame.gas_remaining;
+            vm.current_call_frame.stack.push(key_u256)?;
+            OpSLoadHandler::eval(&mut vm)?;
+            assert_eq!(vm.current_call_frame.stack.pop1()?, U256::from(42u64));
+            assert_eq!(
+                gas_before - vm.current_call_frame.gas_remaining,
+                crate::gas_cost::SLOAD_COLD_DYNAMIC as i64
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unified_slot_entry_tx_epoch_u32_wrap_preserves_dirty_and_resets_warmth()
+    -> Result<(), VMError> {
+        use crate::account::{SLOT_FLAG_DIRTY, SLOT_FLAG_HAS_ORIGINAL, SLOT_FLAG_WARM};
+
+        let key = ethrex_common::utils::u256_to_h256(U256::from(99u64));
+        let target = addr(RECIPIENT);
+
+        let mut db = database();
+        db.tx_epoch = u32::MAX;
+        db.get_account_mut(target)?
+            .storage
+            .write_slot(key, U256::from(777u64), U256::zero());
+        {
+            let entry = db
+                .current_accounts_state
+                .get_mut(&target)
+                .unwrap()
+                .storage
+                .get_entry_mut(&key)
+                .unwrap();
+            entry.tx_epoch = 1;
+            entry.flags |= SLOT_FLAG_WARM | SLOT_FLAG_HAS_ORIGINAL;
+            entry.journal_epoch = 5;
+        }
+
+        // Wrapping `u32::MAX -> 1` MUST clear all entries' stale tx_epoch/flags/journal_epoch
+        // so epoch 1 cannot alias an old entry, while preserving SLOT_FLAG_DIRTY and current!
+        let next_epoch = db.begin_tx();
+        assert_eq!(next_epoch, 1);
+        let entry = db.current_accounts_state[&target]
+            .storage
+            .get_entry(&key)
+            .unwrap();
+        assert_eq!(entry.current, U256::from(777u64));
+        assert_eq!(entry.tx_epoch, 0);
+        assert_eq!(entry.journal_epoch, 0);
+        assert_eq!(entry.flags, SLOT_FLAG_DIRTY);
+        assert!(!entry.is_warm(next_epoch));
+        assert!(!entry.has_original(next_epoch));
+        assert!(entry.is_dirty());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_base_system_seed_does_not_leak_tx_epoch_warmth_or_originals() -> Result<(), VMError> {
+        use crate::opcode_handlers::OpcodeHandler;
+        use crate::opcode_handlers::stack_memory_storage_flow::{OpSLoadHandler, OpSStoreHandler};
+        use ethrex_common::utils::u256_to_h256;
+        use std::sync::Arc;
+
+        let key_u256 = U256::from(17u64);
+        let key = u256_to_h256(key_u256);
+        let target = addr(RECIPIENT);
+
+        // Simulate `prepare_block` system call on main DB stamping epoch 2 + WARM + HAS_ORIGINAL.
+        let mut main_db = database();
+        main_db.get_account_mut(target)?;
+        let tx = call_to_recipient();
+        {
+            let mut vm = new_vm(Fork::Osaka, &mut main_db, &tx)?;
+            assert_eq!(vm.tx_epoch, 2);
+            vm.current_call_frame.to = target;
+            vm.current_call_frame.gas_remaining = 1_000_000;
+            vm.current_call_frame.stack.push(U256::from(0xBEEFu64))?;
+            vm.current_call_frame.stack.push(key_u256)?;
+            OpSStoreHandler::eval(&mut vm)?;
+        }
+        main_db.get_state_transitions_tx()?;
+
+        // Scrub and publish as `shared_base` (same pattern as `system_seed` in BAL parallel).
+        let mut seed_map = std::mem::take(&mut main_db.current_accounts_state);
+        for acc in seed_map.values_mut() {
+            acc.storage.scrub_tx_metadata();
+        }
+        let shared_base = Arc::new(seed_map);
+
+        // Fresh worker DB starts at epoch 1 -> VM advances to epoch 2 (same numeric epoch!).
+        let mut worker_db =
+            GeneralizedDatabase::new_with_shared_base(Arc::new(EmptyDb), shared_base);
+        let mut worker_vm = new_vm(Fork::Osaka, &mut worker_db, &tx)?;
+        assert_eq!(worker_vm.tx_epoch, 2);
+        worker_vm.current_call_frame.to = target;
+        worker_vm.current_call_frame.gas_remaining = 1_000_000;
+        worker_vm.db.get_account(target)?;
+
+        // Worker SLOAD MUST pay COLD gas (2100), NOT 100, and read seeded 0xBEEF!
+        assert!(!worker_vm.is_storage_slot_accessed(&target, &key));
+        let gas_before = worker_vm.current_call_frame.gas_remaining;
+        worker_vm.current_call_frame.stack.push(key_u256)?;
+        OpSLoadHandler::eval(&mut worker_vm)?;
+        assert_eq!(
+            worker_vm.current_call_frame.stack.pop1()?,
+            U256::from(0xBEEFu64)
+        );
+        assert_eq!(
+            gas_before - worker_vm.current_call_frame.gas_remaining,
+            crate::gas_cost::SLOAD_COLD_DYNAMIC as i64
+        );
+
+        // Worker SSTORE MUST capture its own tx_originals[0] = 0xBEEF cleanly.
+        worker_vm
+            .current_call_frame
+            .stack
+            .push(U256::from(0xCAFEu64))?;
+        worker_vm.current_call_frame.stack.push(key_u256)?;
+        OpSStoreHandler::eval(&mut worker_vm)?;
+        assert_eq!(worker_vm.substate.tx_originals, vec![U256::from(0xBEEFu64)]);
+        Ok(())
+    }
+
+    #[test]
+    fn undo_last_transaction_restores_storage_after_selfdestruct() -> Result<(), VMError> {
+        use crate::hooks::default_hook::delete_self_destruct_accounts;
+        use crate::opcode_handlers::OpcodeHandler;
+        use crate::opcode_handlers::stack_memory_storage_flow::{OpSLoadHandler, OpSStoreHandler};
+        use crate::utils::restore_cache_state;
+        use ethrex_common::utils::u256_to_h256;
+
+        let key_u256 = U256::from(5u64);
+        let key = u256_to_h256(key_u256);
+        let target = addr(RECIPIENT);
+
+        for fork in [Fork::Shanghai, Fork::Amsterdam] {
+            let mut db = database();
+            let tx = call_to_recipient();
+
+            // Tx A writes slot 5 = 7 and flushes via streaming `get_state_transitions_tx`
+            // (so 7 lives ONLY in `current_accounts_state`, not `initial_accounts_state`).
+            {
+                let mut vm = new_vm(fork, &mut db, &tx)?;
+                vm.current_call_frame.to = target;
+                vm.current_call_frame.gas_remaining = 1_000_000;
+                vm.current_call_frame.stack.push(U256::from(7u64))?;
+                vm.current_call_frame.stack.push(key_u256)?;
+                OpSStoreHandler::eval(&mut vm)?;
+            }
+            let updates = db.get_state_transitions_tx()?;
+            assert_eq!(updates[0].added_storage.get(&key), Some(&U256::from(7u64)));
+
+            // Tx B warms slot 5 via SLOAD, then marks `target` selfdestructed and finalizes.
+            let tx_backup = {
+                let mut vm = new_vm(fork, &mut db, &tx)?;
+                vm.current_call_frame.to = target;
+                vm.current_call_frame.gas_remaining = 1_000_000;
+                vm.current_call_frame.stack.push(key_u256)?;
+                OpSLoadHandler::eval(&mut vm)?;
+                assert_eq!(vm.current_call_frame.stack.pop1()?, U256::from(7u64));
+                vm.substate.add_selfdestruct(target);
+                delete_self_destruct_accounts(&mut vm)?;
+                // `make_access_list` MUST still include warmed slot 5 after destruction!
+                let al = vm.make_access_list();
+                assert!(
+                    al.iter()
+                        .any(|e| e.address == target && e.storage_keys.contains(&key)),
+                    "{fork:?}: make_access_list lost warmed slot after selfdestruct"
+                );
+                vm.state_journal.to_call_frame_backup(None)
+            };
+
+            // Undo Tx B before flushing B -> slot 5 MUST still read 7 (not 0)!
+            restore_cache_state(&mut db, tx_backup)?;
+            assert_eq!(
+                db.current_accounts_state[&target].storage.get(&key),
+                Some(&U256::from(7u64)),
+                "{fork:?}: undo_last_transaction lost committed storage after selfdestruct"
+            );
         }
         Ok(())
     }
