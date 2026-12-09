@@ -794,26 +794,30 @@ fn replay_account_storage(
 }
 
 /// The headers from the oldest one `BLOCKHASH` reached, or the parent if none is older, up to
-/// the parent of `header`, newest first.
+/// the parent of `header`, newest first. Fails when the hash `BLOCKHASH` read for that block
+/// is not the one of `header`'s ancestor at its number, without walking past that number.
 fn collect_block_headers(
     store: &Store,
     header: &BlockHeader,
     blockhash_reads: &HashMap<u64, H256>,
 ) -> Result<Vec<Vec<u8>>, ChainError> {
-    let first_needed_block_hash = blockhash_reads
-        .keys()
-        .min()
-        .and_then(|number| {
-            (*number < header.number.saturating_sub(1))
-                .then(|| blockhash_reads.get(number))?
-                .copied()
-        })
-        .unwrap_or(header.parent_hash);
+    let (first_needed_number, first_needed_block_hash) = blockhash_reads
+        .iter()
+        .min_by_key(|(number, _)| **number)
+        .filter(|(number, _)| **number < header.number.saturating_sub(1))
+        .map(|(number, hash)| (*number, *hash))
+        .unwrap_or((header.number.saturating_sub(1), header.parent_hash));
 
     let mut block_headers_bytes = Vec::new();
     let mut current_header = header.clone();
     // Walked by hash, not by number, so a header off the canonical chain is followed too.
     while current_header.hash() != first_needed_block_hash {
+        if current_header.number <= first_needed_number || current_header.number == 0 {
+            return Err(ChainError::WitnessGeneration(format!(
+                "The hash read for block {first_needed_number} is not an ancestor of block {}",
+                header.number
+            )));
+        }
         let parent_hash = current_header.parent_hash;
         let current_number = current_header.number - 1;
         current_header = store
@@ -1247,7 +1251,8 @@ const WITNESS_QUEUE_DEPTH: usize = 4;
 /// each to the store's in-memory witnesses before writing it to the database.
 pub(crate) struct WitnessWorker {
     shared: Arc<WorkerShared>,
-    thread: Option<JoinHandle<()>>,
+    /// Taken and joined by the first [`Self::shutdown`].
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct WorkerShared {
@@ -1285,12 +1290,13 @@ impl WitnessWorker {
             })?;
         Ok(Self {
             shared,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
         })
     }
 
     /// Queues `job`, dropping the oldest waiting jobs beyond [`WITNESS_QUEUE_DEPTH`]. A dropped
     /// job releases its parent state, and requests waiting for its witness build it themselves.
+    /// Once the worker is shut down, nothing builds `job`, so it is dropped at once.
     pub(crate) fn submit(&self, job: WitnessJob) {
         let dropped: Vec<WitnessJob> = {
             let mut queue = self
@@ -1298,6 +1304,10 @@ impl WitnessWorker {
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.closed {
+                drop(queue);
+                return;
+            }
             queue.jobs.push_back(job);
             let excess = queue.jobs.len().saturating_sub(WITNESS_QUEUE_DEPTH);
             queue.jobs.drain(..excess).collect()
@@ -1323,8 +1333,12 @@ impl WitnessWorker {
     }
 }
 
-impl Drop for WitnessWorker {
-    fn drop(&mut self) {
+impl WitnessWorker {
+    /// Stops the worker: the jobs waiting are dropped, releasing their parent states and
+    /// waking the requests waiting for their witnesses with nothing, a build already running
+    /// finishes, and the worker's thread is joined. Jobs submitted afterwards are dropped.
+    /// Calling it again, as dropping the worker does, does nothing more.
+    pub(crate) fn shutdown(&self) {
         let dropped = {
             let mut queue = self
                 .shared
@@ -1336,9 +1350,20 @@ impl Drop for WitnessWorker {
         };
         self.shared.wake.notify_all();
         drop(dropped);
-        if let Some(thread) = self.thread.take() {
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(thread) = thread {
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for WitnessWorker {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1932,6 +1957,105 @@ mod tests {
         }
     }
 
+    /// Headers `1..=count` on top of `parent`, each stored, oldest first.
+    async fn stored_chain(store: &Store, parent: &BlockHeader, count: u64) -> Vec<BlockHeader> {
+        let mut headers = Vec::new();
+        let mut parent = parent.clone();
+        for _ in 0..count {
+            let header = child_of(&parent);
+            headers.push(header.clone());
+            parent = header;
+        }
+        store
+            .add_block_headers(headers.clone())
+            .await
+            .expect("headers stored");
+        headers
+    }
+
+    /// The headers a witness carries SHALL run from the block `BLOCKHASH` reached to the
+    /// parent; a hash read for a block that is not an ancestor SHALL fail the collection at
+    /// that block's height, never walking to genesis or past it.
+    #[tokio::test]
+    async fn block_headers_stop_at_the_oldest_block_read_and_reject_a_non_ancestor() {
+        let (store, genesis) = parent_state().await;
+        let chain = stored_chain(&store, &genesis, 3).await;
+        let block = child_of(&chain[2]);
+        let encoded = |index: usize| chain[index].encode_to_vec();
+
+        let reads = HashMap::from([(1, chain[0].hash()), (3, chain[2].hash())]);
+        let headers = collect_block_headers(&store, &block, &reads).expect("headers");
+        assert_eq!(headers, vec![encoded(2), encoded(1), encoded(0)]);
+        let headers = collect_block_headers(&store, &block, &HashMap::new()).expect("headers");
+        assert_eq!(headers, vec![encoded(2)]);
+
+        for number in [0, 1] {
+            let reads = HashMap::from([(number, H256::repeat_byte(0x99))]);
+            match collect_block_headers(&store, &block, &reads) {
+                Err(ChainError::WitnessGeneration(message)) => assert!(
+                    message.contains(&format!("block {number} is not an ancestor")),
+                    "{message}"
+                ),
+                other => panic!("expected a non-ancestor, got {other:?}"),
+            }
+        }
+    }
+
+    /// Shutting the worker down SHALL drop the jobs waiting, releasing their parent states
+    /// and waking their requests with nothing, drop jobs submitted afterwards, join its
+    /// thread, and do nothing more when called again or on drop.
+    #[tokio::test]
+    async fn shutdown_drops_the_jobs_joins_the_thread_and_runs_once() {
+        let (store, parent) = parent_state().await;
+        let header = child_of(&parent);
+        let cache = store.witness_cache();
+        let worker = WitnessWorker::without_thread();
+        let job = |n: u64| {
+            let hash = H256::from_low_u64_be(n);
+            let publisher = cache.begin(hash).expect("nothing kept or in flight");
+            let WitnessSlot::Pending(waiter) = cache.slot(hash) else {
+                panic!("a request waits for the job");
+            };
+            let job = WitnessJob {
+                publisher,
+                block_number: n,
+                trie_ctx: store
+                    .open_trie_read_context(parent.state_root)
+                    .expect("parent state"),
+                inputs: inputs(&header, Case::Empty),
+                queued_at: Instant::now(),
+            };
+            (job, tokio::spawn(waiter.wait()))
+        };
+
+        let (first, first_waiter) = job(1);
+        let (second, second_waiter) = job(2);
+        worker.submit(first);
+        worker.submit(second);
+        assert_eq!(worker.queued(), 2);
+        worker.shutdown();
+        assert_eq!(worker.queued(), 0);
+        // A job's waiter wakes with nothing once the job, and the parent state it pins, is
+        // dropped.
+        assert_eq!(first_waiter.await.expect("waiter"), None);
+        assert_eq!(second_waiter.await.expect("waiter"), None);
+
+        let (late, late_waiter) = job(3);
+        worker.submit(late);
+        assert_eq!(worker.queued(), 0, "nothing is queued once shut down");
+        assert_eq!(late_waiter.await.expect("waiter"), None);
+        worker.shutdown();
+        drop(worker);
+
+        let worker = WitnessWorker::spawn(store.clone()).expect("worker");
+        worker.shutdown();
+        assert!(
+            worker.thread.lock().expect("thread lock").is_none(),
+            "the thread is joined"
+        );
+        worker.shutdown();
+    }
+
     impl WitnessWorker {
         /// A worker whose thread never runs, so the jobs it takes stay queued.
         fn without_thread() -> Self {
@@ -1940,7 +2064,7 @@ mod tests {
                     queue: Mutex::new(WorkerQueue::default()),
                     wake: Condvar::new(),
                 }),
-                thread: None,
+                thread: Mutex::new(None),
             }
         }
     }

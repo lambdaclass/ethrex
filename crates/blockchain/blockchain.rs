@@ -6402,6 +6402,16 @@ impl Blockchain {
             .into_execution_witness(self.storage.get_chain_config())
     }
 
+    /// Stops building the witnesses `--precompute-witnesses` stores: the builds waiting are
+    /// dropped and one already running finishes, so call it before the store shuts down, and
+    /// no witness is written to it afterwards. Blocks until that build ends. Calling it again
+    /// does nothing more.
+    pub fn shutdown_witness_worker(&self) {
+        if let Some(worker) = &self.witness_worker {
+            worker.shutdown();
+        }
+    }
+
     /// The witness of a stored block, serialized as `debug_executionWitness` answers with.
     ///
     /// Re-executes the block on its parent's state, logging what it reads, and replays the
@@ -13636,6 +13646,72 @@ mod tests {
             Arc::new(NativeCrypto),
         )
         .expect("imported block witness must support stateless validation");
+    }
+
+    /// A block whose state root does not match, imported with its witness asked for while
+    /// witnesses are precomputed, SHALL be rejected and SHALL leave no witness behind, in
+    /// memory or in the database.
+    #[tokio::test]
+    async fn a_block_with_a_wrong_state_root_leaves_no_witness_behind() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        let mut store =
+            Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("Failed to add genesis");
+        let blockchain = Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                precompute_witnesses: true,
+                ..Default::default()
+            },
+        );
+        blockchain.set_synced();
+        let genesis_header = store
+            .get_block_header(0)
+            .expect("genesis header read")
+            .expect("genesis header stored");
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: H160::zero(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        };
+        let block_template = create_payload(&args, &store, Bytes::new()).expect("template");
+        let block = blockchain
+            .build_payload(block_template)
+            .expect("payload")
+            .payload;
+        let mut header = block.header.clone();
+        header.state_root = H256::repeat_byte(0x55);
+        let _ = header.hash.take();
+        let invalid = Block::new(header, block.body);
+        let hash = invalid.hash();
+
+        match blockchain.add_block_pipeline_with_witness(invalid, None) {
+            Err(ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch)) => {}
+            Err(other) => panic!("expected a state root mismatch, got {other:?}"),
+            Ok(_) => panic!("a wrong state root is rejected"),
+        }
+        assert!(store.witness_cache().get(&hash).is_none(), "kept in memory");
+        assert!(
+            store
+                .read_persisted_witness_json(1, hash)
+                .expect("witness read")
+                .is_none(),
+            "written to the database"
+        );
     }
 
     /// A block imported with witnesses precomputed gets its witness built on the witness

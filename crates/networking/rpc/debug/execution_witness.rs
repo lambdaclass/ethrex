@@ -1,10 +1,14 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
 
 use bytes::Bytes;
 use ethrex_common::types::{BlockHash, BlockNumber, block_execution_witness::RpcExecutionWitness};
 use ethrex_storage::{WitnessPublisher, WitnessSlot};
 use serde_json::{Value, value::RawValue};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
 use crate::{
@@ -19,6 +23,21 @@ const MAX_CONCURRENT_WITNESS_BUILDS: usize = 2;
 
 static WITNESS_BUILD_PERMITS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WITNESS_BUILDS)));
+
+/// Witness builds that may wait for a permit at once; beyond them a request fails at once,
+/// so a burst of requests for distinct blocks fails fast instead of queueing behind builds
+/// without bound.
+const MAX_WITNESS_BUILD_QUEUE: usize = 8;
+
+/// How long a witness build waits for a permit before it fails.
+const WITNESS_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Witness builds waiting for a permit now.
+static WITNESS_BUILDS_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Most blocks one `debug_executionWitness` range may span. A range re-executes every block
+/// and keeps the state it reads in memory until its witness is out.
+const MAX_WITNESS_BLOCK_RANGE: u64 = 32;
 
 /// Witness builds started, so tests can count them.
 #[cfg(test)]
@@ -105,6 +124,11 @@ impl ExecutionWitnessRequest {
                 "From block number is greater than To block number".to_string(),
             ));
         }
+        if to_block_number - from_block_number >= MAX_WITNESS_BLOCK_RANGE {
+            return Err(RpcErr::InvalidParams(format!(
+                "query exceeds max block range {MAX_WITNESS_BLOCK_RANGE}"
+            )));
+        }
 
         if self.to.is_some() {
             debug!(
@@ -125,27 +149,26 @@ impl ExecutionWitnessRequest {
                 .map(RpcOutput::Raw);
         }
 
-        let mut blocks = Vec::new();
-        for block_number in from_block_number..=to_block_number {
-            let header = context
-                .storage
-                .get_block_header(block_number)?
-                .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
-            let block = context
-                .storage
-                .get_block_by_hash(header.hash())
-                .await?
-                .ok_or(RpcErr::Internal("Could not get block body".to_string()))?;
-            blocks.push(block);
-        }
-
         // A range replays each block on the state the previous one left, storing that state as
-        // it goes (see `Blockchain::generate_witness_for_blocks`), off the async workers.
+        // it goes (see `Blockchain::generate_witness_for_blocks`), off the async workers. Its
+        // blocks are read there too, once a permit is held, so requests waiting for one hold
+        // no blocks.
         let permit = build_permit().await?;
+        let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
         let runtime = tokio::runtime::Handle::current();
         let json = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let mut blocks = Vec::new();
+            for block_number in from_block_number..=to_block_number {
+                let header = storage
+                    .get_block_header(block_number)?
+                    .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
+                let block = storage
+                    .get_block_by_hash_sync(header.hash())?
+                    .ok_or(RpcErr::Internal("Could not get block body".to_string()))?;
+                blocks.push(block);
+            }
             let execution_witness = runtime
                 .block_on(blockchain.generate_witness_for_blocks(&blocks))
                 .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
@@ -235,12 +258,59 @@ async fn read_or_build_witness(
     .map_err(|e| RpcErr::Internal(format!("Execution witness build failed: {e}")))?
 }
 
-async fn build_permit() -> Result<tokio::sync::OwnedSemaphorePermit, RpcErr> {
-    WITNESS_BUILD_PERMITS
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|e| RpcErr::Internal(e.to_string()))
+async fn build_permit() -> Result<OwnedSemaphorePermit, RpcErr> {
+    acquire_build_permit(
+        &WITNESS_BUILD_PERMITS,
+        &WITNESS_BUILDS_WAITING,
+        MAX_WITNESS_BUILD_QUEUE,
+        WITNESS_PERMIT_WAIT_TIMEOUT,
+    )
+    .await
+}
+
+/// A permit of `permits`, at once when one is free. Otherwise the request waits for one, up
+/// to `wait`, unless `max_waiting` requests counted in `waiting` already do, in which case
+/// it fails at once.
+async fn acquire_build_permit(
+    permits: &Arc<Semaphore>,
+    waiting: &AtomicUsize,
+    max_waiting: usize,
+    wait: Duration,
+) -> Result<OwnedSemaphorePermit, RpcErr> {
+    if let Ok(permit) = Arc::clone(permits).try_acquire_owned() {
+        return Ok(permit);
+    }
+    let _waiting = WaitingForPermit::enter(waiting, max_waiting).ok_or_else(|| {
+        RpcErr::LimitExceeded("too many execution witness builds waiting, retry later".to_string())
+    })?;
+    match tokio::time::timeout(wait, Arc::clone(permits).acquire_owned()).await {
+        Ok(permit) => permit.map_err(|e| RpcErr::Internal(e.to_string())),
+        Err(_) => Err(RpcErr::LimitExceeded(
+            "timed out waiting for an execution witness build, retry later".to_string(),
+        )),
+    }
+}
+
+/// A request counted among those waiting for a witness build permit, for as long as it
+/// lives.
+struct WaitingForPermit<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingForPermit<'a> {
+    /// Counts a request in `waiting`, unless `max_waiting` already are.
+    fn enter(waiting: &'a AtomicUsize, max_waiting: usize) -> Option<Self> {
+        waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                (count < max_waiting).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(waiting))
+    }
+}
+
+impl Drop for WaitingForPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The result of a raw handler as a JSON tree, for callers of [`RpcHandler::handle`].
@@ -417,6 +487,75 @@ mod tests {
         let expected: Value = serde_json::from_slice(&reference).expect("reference json");
         assert_eq!(value, expected);
         assert_eq!(builds() - builds_before, 1);
+    }
+
+    /// A range spanning more than [`MAX_WITNESS_BLOCK_RANGE`] blocks SHALL be rejected
+    /// before any of its blocks is read; one spanning exactly that many is not.
+    #[tokio::test]
+    async fn witness_ranges_over_the_limit_are_rejected_before_reading_blocks() {
+        // Only blocks 0 and 1 are stored, so reading block 2 fails.
+        let (context, _blocks) = context_with_imported_blocks(1).await;
+        let range = |to: u64| ExecutionWitnessRequest {
+            from: BlockIdentifier::Number(0),
+            to: Some(BlockIdentifier::Number(to)),
+        };
+        match range(MAX_WITNESS_BLOCK_RANGE)
+            .handle_raw((*context).clone())
+            .await
+        {
+            Err(RpcErr::InvalidParams(message)) => {
+                assert_eq!(message, "query exceeds max block range 32")
+            }
+            Err(other) => panic!("expected the range limit, got {other:?}"),
+            Ok(_) => panic!("expected the range limit"),
+        }
+        match range(MAX_WITNESS_BLOCK_RANGE - 1)
+            .handle_raw((*context).clone())
+            .await
+        {
+            Err(RpcErr::Internal(message)) => assert_eq!(message, "Could not get block header"),
+            Err(other) => panic!("expected a missing block, got {other:?}"),
+            Ok(_) => panic!("expected a missing block"),
+        }
+    }
+
+    /// A build SHALL get a free permit at once, wait for a busy one only while fewer than
+    /// the queue's bound wait, and fail once its wait runs out.
+    #[tokio::test]
+    async fn witness_build_permits_queue_few_waiters_for_a_bounded_time() {
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        let permits = Arc::new(Semaphore::new(1));
+        let acquire = |wait: Duration| {
+            let permits = permits.clone();
+            async move { acquire_build_permit(&permits, &WAITING, 1, wait).await }
+        };
+        let held = acquire(Duration::from_secs(10))
+            .await
+            .expect("a free permit");
+
+        let waiter = tokio::spawn(acquire(Duration::from_secs(10)));
+        while WAITING.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        match acquire(Duration::from_secs(10)).await {
+            Err(RpcErr::LimitExceeded(message)) => assert!(message.contains("too many")),
+            Err(other) => panic!("expected the queue bound, got {other:?}"),
+            Ok(_) => panic!("expected the queue bound"),
+        }
+        drop(held);
+        let held = waiter
+            .await
+            .unwrap()
+            .expect("the waiter gets the freed permit");
+        assert_eq!(WAITING.load(Ordering::SeqCst), 0);
+
+        match acquire(Duration::from_millis(50)).await {
+            Err(RpcErr::LimitExceeded(message)) => assert!(message.contains("timed out")),
+            Err(other) => panic!("expected the wait to run out, got {other:?}"),
+            Ok(_) => panic!("expected the wait to run out"),
+        }
+        assert_eq!(WAITING.load(Ordering::SeqCst), 0);
+        drop(held);
     }
 
     /// `debug_executionWitness` with `params: []` used to index `params[0]` past
