@@ -206,4 +206,4 @@ redundant_clone = "warn"
 # drop this `[patch.crates-io]` block (and the matching `deny.toml` `allow-git` entry) as
 # soon as they have, or once `ethrexdb` owns live state.
 [patch.crates-io]
-librocksdb-sys = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "3d4cf5bd81441d8bbc07e92af5daf2dd0fe55b1f" }
+librocksdb-sys = { git = "https://github.com/lambdaclass/rust-rocksdb.git", rev = "edfbdae736f4f01b8ceee5367778397f395b6266" }

@@ -5934,19 +5934,6 @@ pub(crate) mod tests {
                 KEYS
             );
         };
-        let read_on_new_thread = |read: Read, range: usize| {
-            let keys = range_keys(range);
-            let found = std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
-                        read(&backend, &keys)
-                    })
-                    .join()
-                    .unwrap()
-            });
-            assert_eq!(found, KEYS);
-        };
 
         // Give every batched-read thread its ring: one cold read on each at the same time. The
         // rendezvous counts the threads that started, which may be fewer than asked for.
@@ -6096,8 +6083,18 @@ pub(crate) mod tests {
             std::thread::scope(|scope| {
                 for (reader, range) in readers.enumerate() {
                     let read = entry_points[reader % entry_points.len()].1;
-                    let read_on_new_thread = &read_on_new_thread;
-                    scope.spawn(move || read_on_new_thread(read, range));
+                    let (backend, range_keys) = (&backend, &range_keys);
+                    scope.spawn(move || {
+                        let keys = range_keys(range);
+                        let key_slices: Vec<&[u8]> =
+                            keys.iter().map(|key| key.as_slice()).collect();
+                        assert_eq!(read(backend, &key_slices), KEYS);
+                        assert_eq!(
+                            io_uring_rings(),
+                            rings,
+                            "concurrent live short-lived reader opened rings"
+                        );
+                    });
                 }
             });
         }
@@ -6115,7 +6112,13 @@ pub(crate) mod tests {
                         .spawn(|| {
                             batched_reads::force_point_reads(true);
                             let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
-                            read(&backend, &keys)
+                            let count = read(&backend, &keys);
+                            assert_eq!(
+                                io_uring_rings(),
+                                rings,
+                                "{name}: live point-read fallback thread opened rings"
+                            );
+                            count
                         })
                         .join()
                         .unwrap()
@@ -6138,7 +6141,13 @@ pub(crate) mod tests {
                     scope
                         .spawn(|| {
                             let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
-                            read(&backend, &keys)
+                            let count = read(&backend, &keys);
+                            assert_eq!(
+                                io_uring_rings(),
+                                rings,
+                                "{name}: live small-read thread opened rings"
+                            );
+                            count
                         })
                         .join()
                         .unwrap()
@@ -6165,12 +6174,18 @@ pub(crate) mod tests {
                     .spawn(|| {
                         batched_reads::force_point_reads(forced);
                         let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
-                        found(
+                        let hits = found(
                             backend
                                 .begin_read()
                                 .unwrap()
                                 .multi_get(ACCOUNT_CODES, &keys),
-                        )
+                        );
+                        assert_eq!(
+                            io_uring_rings(),
+                            rings,
+                            "live blob-file reader thread opened rings"
+                        );
+                        hits
                     })
                     .join()
                     .unwrap()
@@ -6195,6 +6210,11 @@ pub(crate) mod tests {
                     let keys = range_keys(first + worker.index());
                     let keys: Vec<&[u8]> = keys.iter().map(|key| key.as_slice()).collect();
                     assert_eq!(entry_points[0].1(&backend, &keys), KEYS);
+                    assert_eq!(
+                        io_uring_rings(),
+                        rings,
+                        "live short-lived rayon worker opened rings"
+                    );
                 });
             }
         };
