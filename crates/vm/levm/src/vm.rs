@@ -122,6 +122,12 @@ pub struct Substate {
     pub(crate) journal: Vec<SubstateJournalEntry>,
     /// Stack of active checkpoints pushed by `push_backup`.
     pub(crate) checkpoints: Vec<SubstateCheckpoint>,
+    /// Checkpoint depth up to which warming an address or slot, and recording a slot's original
+    /// value, is not journaled (see [`Self::should_journal_warmth`]). 0 journals them under every
+    /// checkpoint. [`VM::execute`] raises it to the depth of the transaction's root frame when
+    /// [`VM::set_discard_root_warmth_on_revert`] is on, since nothing reads that warmth once a
+    /// revert of the root frame or of the whole transaction has ended execution.
+    pub(crate) warmth_journal_floor: usize,
     /// Fork of the enclosing transaction. Lets the warmth helpers treat precompile addresses as
     /// always-warm without occupying a hashset slot (EIP-2929). Constant for a tx.
     fork: Fork,
@@ -184,6 +190,7 @@ impl Substate {
         Self {
             journal: Vec::new(),
             checkpoints: Vec::new(),
+            warmth_journal_floor: 0,
             fork,
             selfdestruct_set: FxHashSet::default(),
             warm_tx_addresses: None,
@@ -257,6 +264,15 @@ impl Substate {
     #[inline]
     pub(crate) fn backup_depth(&self) -> usize {
         self.checkpoints.len()
+    }
+
+    /// Whether warming an address or slot, or recording a slot's original value, must be
+    /// journaled so a revert undoes it: only under a checkpoint deeper than
+    /// `warmth_journal_floor`. Self-destructs, created accounts, logs, refunds and transient
+    /// storage are journaled under every checkpoint regardless.
+    #[inline]
+    fn should_journal_warmth(&self) -> bool {
+        self.checkpoints.len() > self.warmth_journal_floor
     }
 
     /// Push a checkpoint that can be either reverted or committed. All data up to this point is
@@ -382,7 +398,7 @@ impl Substate {
         let was_cold = !entry.warm;
         if was_cold {
             entry.warm = true;
-            if !self.checkpoints.is_empty() {
+            if self.should_journal_warmth() {
                 self.journal
                     .push(SubstateJournalEntry::AccessedSlot(address, key));
             }
@@ -400,6 +416,7 @@ impl Substate {
         key: H256,
         current_value: U256,
     ) -> (U256, bool) {
+        let journal_warmth = self.should_journal_warmth();
         let entry = self
             .accessed_storage_slots
             .entry((address, key))
@@ -407,7 +424,7 @@ impl Substate {
         let was_cold = !entry.warm;
         if was_cold {
             entry.warm = true;
-            if !self.checkpoints.is_empty() {
+            if journal_warmth {
                 self.journal
                     .push(SubstateJournalEntry::AccessedSlot(address, key));
             }
@@ -416,7 +433,7 @@ impl Substate {
             Some(orig) => orig,
             None => {
                 entry.original = Some(current_value);
-                if !self.checkpoints.is_empty() {
+                if journal_warmth {
                     self.journal
                         .push(SubstateJournalEntry::SlotOriginal(address, key));
                 }
@@ -454,7 +471,7 @@ impl Substate {
             return false;
         }
         let inserted = self.accessed_addresses.insert(address);
-        if inserted && !self.checkpoints.is_empty() {
+        if inserted && self.should_journal_warmth() {
             self.journal
                 .push(SubstateJournalEntry::AccessedAddress(address));
         }
@@ -869,11 +886,16 @@ impl<'a> AtomicCancel<'a> {
 ///    `addr_of!` / `addr_of_mut!` (flags such as `has_tx_reads` are captured in [`Self::enter_chain`]
 ///    before `db_ptr` is created).
 /// 2. **Address & borrow stability**: Inside an uninterrupted TCO chain, neither
-///    `db.current_accounts_state`, `account.storage`, nor `substate.accessed_storage_slots` ever
-///    inserts, removes, or rehashes entries, and `current_call_frame.to` never changes. Whenever a
-///    handler is about to call `get_mut` on `accessed_storage_slots` or `(*acc_ptr).storage` (or
-///    take `&mut substate`), it must first clear the matching cached pointers via
-///    [`Self::clear_last_slot`] so no stale raw pointer is dereferenced after a map reborrow.
+///    `db.current_accounts_state` nor `account.storage` ever inserts, removes, or rehashes entries,
+///    and `current_call_frame.to` never changes, so `cached_to_account` and `last_slot_ptr` stay
+///    valid for the whole chain. `substate.accessed_storage_slots` is inserted into (and may
+///    rehash) only by the cold-`SLOAD` path of `sload_lookup`, which calls
+///    [`Self::clear_last_slot`] first, so the stale `last_access_ptr` is null before the insert,
+///    and takes the new `last_access_ptr` from the entry the insert returns. Whenever a handler is
+///    about to call `get_mut` or `entry` on `accessed_storage_slots`, `get_mut` on
+///    `(*acc_ptr).storage`, or take `&mut substate`, it must first clear the matching cached
+///    pointers via [`Self::clear_last_slot`] so no stale raw pointer is dereferenced after a map
+///    reborrow.
 /// 3. **Coupled slot-cache invariant**: `last_slot_ptr` is non-null if and only if
 ///    `last_access_ptr`, `cached_to_account`, and `db_ptr` are all non-null and mutually
 ///    consistent for `(current_call_frame.to, last_slot_u256)`. All updates must go through
@@ -894,6 +916,10 @@ pub(crate) struct TcoSlotCache {
     pub(crate) progress_countdown: u32,
     pub(crate) is_native_keccak: bool,
     pub(crate) has_tx_reads: bool,
+    /// `SLOAD`s served from the 1-entry slot cache, and `SSTORE`s committed from it, so tests
+    /// can tell a cache hit from a lookup that reaches the same result.
+    #[cfg(test)]
+    pub(crate) cache_hits: u32,
 }
 
 #[cfg(all(
@@ -913,6 +939,8 @@ impl Default for TcoSlotCache {
             progress_countdown: 0,
             is_native_keccak: false,
             has_tx_reads: false,
+            #[cfg(test)]
+            cache_hits: 0,
         }
     }
 }
@@ -1029,6 +1057,12 @@ pub struct VM<'a> {
     /// demand execution (keeps EIP-7702 authority cache insertions in the bounded probationary
     /// tier so speculative runs cannot evict demand-verified authorities).
     pub speculative: bool,
+    /// Whether [`VM::execute`] may skip journaling the warmth (EIP-2929 accessed addresses and
+    /// slots, and SSTORE original values) the transaction's root frame and preparation record, so
+    /// a revert of the root frame or an aborted transaction leaves that warmth in place. Only for
+    /// callers that drop the substate right after `execute` and never read its warmth again, such
+    /// as block execution; nested call frames still journal and revert theirs. Off by default.
+    discard_root_warmth_on_revert: bool,
 
     /// Whether the top-level call-frame backup must be PRESERVED (deep-cloned) on the
     /// revert / invalid-tx paths because a `BackupHook` will read it in `finalize_execution`
@@ -1545,6 +1579,7 @@ impl<'a> VM<'a> {
             cancel_check: None,
             cancel_atomic: None,
             speculative: false,
+            discard_root_warmth_on_revert: false,
             preserve_top_level_backup,
             state_gas_used: 0,
             state_gas_reservoir: 0,
@@ -1908,6 +1943,14 @@ impl<'a> VM<'a> {
         self.pending_prep_oog = true;
     }
 
+    /// Lets [`VM::execute`] skip journaling the warmth of the transaction's root frame (see
+    /// `discard_root_warmth_on_revert`). Set it only when the substate is dropped right after
+    /// `execute` without reading its accessed addresses or slots, e.g. not when building an
+    /// access list from it.
+    pub fn set_discard_root_warmth_on_revert(&mut self, discard: bool) {
+        self.discard_root_warmth_on_revert = discard;
+    }
+
     /// Executes a whole external transaction. Performing validations at the beginning.
     pub fn execute(&mut self) -> Result<ExecutionReport, VMError> {
         // Detect frame transaction and branch to specialized execution
@@ -1925,6 +1968,7 @@ impl<'a> VM<'a> {
             tx_start_checkpoint: Option<StateJournalCheckpoint>,
             tx_bal_checkpoint: Option<TxCheckpoint>,
             substate_backups_before: usize,
+            saved_warmth_journal_floor: usize,
             saved_tracer_checkpoint: CallTracerCheckpoint,
             saved_opcode_tracer_checkpoint: OpcodeTracerCheckpoint,
             state_gas_used_at_tx_entry: i64,
@@ -1959,6 +2003,7 @@ impl<'a> VM<'a> {
                 while self.vm.substate.backup_depth() > self.substate_backups_before {
                     self.vm.substate.revert_backup();
                 }
+                self.vm.substate.warmth_journal_floor = self.saved_warmth_journal_floor;
                 let mut rollback_res = if let Some(cp) = self.tx_start_checkpoint.take() {
                     self.vm.state_journal.rollback(cp, self.vm.db)
                 } else {
@@ -2072,6 +2117,13 @@ impl<'a> VM<'a> {
         let tx_start_checkpoint = self.state_journal.checkpoint(None);
         let tx_bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.tx_checkpoint());
         let substate_backups_before = self.substate.backup_depth();
+        let saved_warmth_journal_floor = self.substate.warmth_journal_floor;
+        // The root frame's warmth need not be journaled when this transaction opens the
+        // outermost checkpoints and the caller drops the substate after `execute`: a revert of
+        // the root frame (checkpoint 2) or of the whole transaction (checkpoint 1) ends
+        // execution, so nothing reads that warmth again. Deeper checkpoints, those of nested
+        // call frames, still journal theirs.
+        let elide_root_warmth = self.discard_root_warmth_on_revert && substate_backups_before == 0;
         let saved_tracer_checkpoint = self.tracer.checkpoint();
         let saved_opcode_tracer_checkpoint = self.opcode_tracer.checkpoint();
         let state_gas_used_at_tx_entry = self.state_gas_used;
@@ -2127,12 +2179,16 @@ impl<'a> VM<'a> {
         // transaction aborts or panics. `take_logs()` splits off only logs emitted past this
         // checkpoint's `logs_len`, preserving any pre-existing outer-checkpoint logs.
         self.substate.push_backup();
+        if elide_root_warmth {
+            self.substate.warmth_journal_floor = 1;
+        }
 
         let mut exec_guard = ExecuteAbortRollbackGuard {
             vm: self,
             tx_start_checkpoint: Some(tx_start_checkpoint),
             tx_bal_checkpoint,
             substate_backups_before,
+            saved_warmth_journal_floor,
             saved_tracer_checkpoint,
             saved_opcode_tracer_checkpoint,
             state_gas_used_at_tx_entry,
@@ -2220,6 +2276,9 @@ impl<'a> VM<'a> {
 
             let tx_scoped_backup_depth = exec_guard.vm.substate.backup_depth();
             exec_guard.vm.substate.push_backup();
+            if elide_root_warmth {
+                exec_guard.vm.substate.warmth_journal_floor = 2;
+            }
             let context_result = exec_guard.vm.run_execution()?;
             // Normal bytecode execution settles the execution-scoped substate backup in
             // `handle_state_backup`, whereas a top-level precompile call returns early from
@@ -2232,6 +2291,9 @@ impl<'a> VM<'a> {
                     exec_guard.vm.substate.revert_backup();
                 }
             }
+            if elide_root_warmth {
+                exec_guard.vm.substate.warmth_journal_floor = 1;
+            }
 
             exec_guard.vm.finalize_execution(context_result)
         })();
@@ -2241,6 +2303,7 @@ impl<'a> VM<'a> {
                 while exec_guard.vm.substate.backup_depth() > substate_backups_before {
                     exec_guard.vm.substate.commit_backup();
                 }
+                exec_guard.vm.substate.warmth_journal_floor = exec_guard.saved_warmth_journal_floor;
                 exec_guard.completed = true;
                 Ok(report)
             }
@@ -5693,6 +5756,7 @@ impl Substate {
         if self.checkpoints.capacity() > 64 {
             self.checkpoints.shrink_to(16);
         }
+        self.warmth_journal_floor = 0;
         if !self.selfdestruct_set.is_empty() {
             self.selfdestruct_set.clear();
         }
@@ -5887,6 +5951,7 @@ impl<'a> VM<'a> {
             cancel_check: None,
             cancel_atomic: None,
             speculative: false,
+            discard_root_warmth_on_revert: false,
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),
@@ -6284,6 +6349,94 @@ mod substate_pool_tests {
         sub.trim_scratch_for_block_pool(64 * 1024);
         assert_eq!(sub.transient_storage.capacity(), 0);
         assert!(sub.accessed_addresses.capacity() < 512);
+    }
+
+    #[test]
+    fn recycled_substate_has_no_stale_warmth_journal_entries() {
+        use ethrex_common::types::EIP2930Transaction;
+
+        let addr_a = Address::from_low_u64_be(0xAAAA);
+        let addr_b = Address::from_low_u64_be(0xBBBB);
+        let slot_1 = H256::from_low_u64_be(1);
+        let slot_2 = H256::from_low_u64_be(2);
+
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+
+        // Simulate a recycled substate that had the warmth journal floor raised (as block
+        // execution does with `discard_root_warmth_on_revert`).
+        sub.push_backup();
+        sub.push_backup();
+        sub.warmth_journal_floor = 2;
+
+        // Un-journaled warmth at the floor: address and slot accesses, slot original values.
+        assert!(sub.add_accessed_address(addr_a));
+        assert!(sub.add_accessed_slot(addr_a, slot_1));
+        assert_eq!(
+            sub.access_slot_for_sstore(addr_a, slot_2, U256::from(7)),
+            (U256::from(7), true)
+        );
+        assert!(sub.journal.is_empty(), "no warmth journaled at the floor");
+
+        // Journaled nested warmth under a deeper checkpoint.
+        sub.push_backup();
+        assert!(sub.add_accessed_address(addr_b));
+        assert!(sub.add_accessed_slot(addr_b, slot_1));
+        sub.access_slot_for_sstore(addr_b, slot_2, U256::from(5));
+        assert_eq!(sub.journal.len(), 4, "nested warmth is journaled");
+        sub.revert_backup();
+
+        // Pad the journal well past the shrink threshold and leave the entries live so
+        // `clear_for_pool` must both clear live journal entries and trim excess capacity.
+        sub.push_backup();
+        for i in 0..1200u64 {
+            sub.add_accessed_address(Address::from_low_u64_be(0x10000 + i));
+        }
+        assert!(
+            sub.journal.len() >= 1200,
+            "live oversized journal entries present before clear_for_pool"
+        );
+
+        // `clear_for_pool` must reset everything, including the floor.
+        sub.clear_for_pool();
+        assert!(sub.journal.is_empty(), "journal cleared");
+        assert!(sub.checkpoints.is_empty(), "checkpoints cleared");
+        assert_eq!(sub.warmth_journal_floor, 0, "floor restored to 0");
+        assert!(sub.journal.capacity() <= 256, "journal capacity bounded");
+        assert!(sub.accessed_addresses.is_empty());
+        assert!(sub.accessed_storage_slots.is_empty());
+
+        // `trim_scratch_for_block_pool` runs after `clear_for_pool` in the block pool path.
+        sub.trim_scratch_for_block_pool(64 * 1024);
+        assert!(sub.accessed_addresses.is_empty());
+        assert!(sub.accessed_storage_slots.is_empty());
+
+        // A reused substate must journal warmth normally after `reset_for_reuse`.
+        let env = Environment {
+            origin: Address::from_low_u64_be(0x1111),
+            config: crate::EVMConfig {
+                fork: Fork::Osaka,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+            to: TxKind::Call(Address::from_low_u64_be(0x5555)),
+            ..Default::default()
+        });
+        sub.reset_for_reuse(&env, &tx);
+        assert_eq!(sub.warmth_journal_floor, 0, "floor stays 0 after reuse");
+
+        sub.push_backup();
+        assert!(sub.add_accessed_slot(addr_a, slot_1));
+        assert_eq!(
+            sub.journal,
+            vec![SubstateJournalEntry::AccessedSlot(addr_a, slot_1)],
+            "warmth is journaled at floor 0"
+        );
     }
 
     #[test]
@@ -7042,6 +7195,441 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             );
             assert!(vm.substate.is_address_accessed(&addr(DELEGATE)), "{kind:?}");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod root_warmth_journal_tests {
+    use super::*;
+    use crate::errors::{DatabaseError, TxResult};
+    use ethrex_common::types::{
+        Account, ChainConfig, CodeMetadata, EIP2930Transaction, FrameTransaction, TxKind,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    const ORIGIN: u64 = 0x1100;
+    const ROOT: u64 = 0x2200;
+    const CHILD: u64 = 0x3300;
+    const PROBED: u64 = 0x4400;
+    const CHILD_PROBED: u64 = 0x5500;
+
+    fn addr(n: u64) -> Address {
+        Address::from_low_u64_be(n)
+    }
+
+    fn slot(n: u64) -> H256 {
+        H256::from_low_u64_be(n)
+    }
+
+    struct EmptyDb;
+    impl crate::db::Database for EmptyDb {
+        fn get_account_state(
+            &self,
+            _address: Address,
+        ) -> Result<ethrex_common::types::AccountState, DatabaseError> {
+            Ok(Default::default())
+        }
+        fn get_storage_value(&self, _address: Address, _key: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+            Ok(Default::default())
+        }
+        fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    /// A database holding the given accounts, each with a large balance and the given code.
+    fn database(accounts: &[(Address, &[u8])]) -> GeneralizedDatabase {
+        let balance = U256::from(10u64).pow(U256::from(30));
+        let accounts: FxHashMap<Address, Account> = accounts
+            .iter()
+            .map(|&(address, code)| {
+                let code = Code::from_bytecode(
+                    Bytes::copy_from_slice(code),
+                    ethrex_crypto::native_crypto(),
+                );
+                (
+                    address,
+                    Account::new(balance, code, 0, FxHashMap::default()),
+                )
+            })
+            .collect();
+        GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), accounts)
+    }
+
+    fn log(n: u64) -> Log {
+        Log {
+            address: addr(n),
+            topics: Vec::new(),
+            data: Bytes::new(),
+        }
+    }
+
+    /// Under a checkpoint no deeper than the floor, warming an address or a slot and recording
+    /// a slot's original value SHALL NOT be journaled, while self-destructs, created accounts,
+    /// logs, refunds and transient storage still are and still revert. Under a deeper
+    /// checkpoint, a nested call's, warmth SHALL be journaled and revert.
+    #[test]
+    fn warmth_at_the_floor_is_not_journaled_but_everything_else_reverts() {
+        let mut substate =
+            Substate::from_accesses(Fork::Osaka, Default::default(), Default::default());
+        substate.push_backup();
+        substate.push_backup();
+        substate.warmth_journal_floor = 2;
+
+        assert!(substate.add_accessed_address(addr(PROBED)));
+        assert!(substate.add_accessed_slot(addr(ROOT), slot(1)));
+        assert_eq!(
+            substate.access_slot_for_sstore(addr(ROOT), slot(2), U256::from(7)),
+            (U256::from(7), true)
+        );
+        assert!(substate.journal.is_empty(), "no warmth entry at the floor");
+
+        assert!(!substate.add_selfdestruct(addr(CHILD)));
+        assert!(!substate.add_created_account(addr(CHILD_PROBED)));
+        substate.add_log(log(ROOT));
+        substate.refunded_gas = 4_800;
+        substate.set_transient(&addr(ROOT), &U256::one(), U256::from(9));
+        assert_eq!(
+            substate.journal,
+            vec![
+                SubstateJournalEntry::Selfdestruct(addr(CHILD)),
+                SubstateJournalEntry::CreatedAccount(addr(CHILD_PROBED)),
+            ]
+        );
+
+        // A nested call one checkpoint deeper journals its warmth, and its revert undoes it.
+        substate.push_backup();
+        assert!(substate.add_accessed_address(addr(CHILD)));
+        assert!(substate.add_accessed_slot(addr(CHILD), slot(1)));
+        substate.access_slot_for_sstore(addr(CHILD), slot(2), U256::from(5));
+        assert_eq!(
+            substate.journal.get(2..),
+            Some(
+                &[
+                    SubstateJournalEntry::AccessedAddress(addr(CHILD)),
+                    SubstateJournalEntry::AccessedSlot(addr(CHILD), slot(1)),
+                    SubstateJournalEntry::AccessedSlot(addr(CHILD), slot(2)),
+                    SubstateJournalEntry::SlotOriginal(addr(CHILD), slot(2)),
+                ][..]
+            )
+        );
+        substate.revert_backup();
+        assert!(!substate.is_address_accessed(&addr(CHILD)));
+        assert!(!substate.is_slot_accessed(&addr(CHILD), &slot(1)));
+        assert!(!substate.is_slot_accessed(&addr(CHILD), &slot(2)));
+        assert_eq!(
+            substate
+                .accessed_storage_slots
+                .get(&(addr(CHILD), slot(2)))
+                .and_then(|access| access.original),
+            None
+        );
+
+        // Reverting the root frame keeps its warmth and undoes everything else.
+        substate.revert_backup();
+        assert!(substate.is_address_accessed(&addr(PROBED)));
+        assert!(substate.is_slot_accessed(&addr(ROOT), &slot(1)));
+        assert!(substate.is_slot_accessed(&addr(ROOT), &slot(2)));
+        assert!(!substate.is_selfdestruct(&addr(CHILD)));
+        assert!(!substate.is_account_created(&addr(CHILD_PROBED)));
+        assert_eq!(substate.total_logs_len(), 0);
+        assert_eq!(substate.refunded_gas, 0);
+        assert_eq!(
+            substate.get_transient(&addr(ROOT), &U256::one()),
+            U256::zero()
+        );
+    }
+
+    /// The root frame: `SLOAD(1)`, `BALANCE(PROBED)`, `SSTORE(3, 1)`, then a `CALL` to `CHILD`,
+    /// which runs `child`, then `REVERT`, or loop forever when `then_loop`.
+    fn root_code(then_loop: bool) -> Vec<u8> {
+        let mut code = vec![0x60, 0x01, 0x54, 0x50, 0x61];
+        code.extend_from_slice(&PROBED.to_be_bytes()[6..]);
+        code.extend_from_slice(&[0x31, 0x50, 0x60, 0x01, 0x60, 0x03, 0x55]);
+        // CALL(gas, CHILD, 0, 0, 0, 0, 0); POP
+        code.extend_from_slice(&[
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61,
+        ]);
+        code.extend_from_slice(&CHILD.to_be_bytes()[6..]);
+        code.extend_from_slice(&[0x5A, 0xF1, 0x50]);
+        if then_loop {
+            // JUMPDEST; PUSH1 <here>; JUMP
+            let here = u8::try_from(code.len()).unwrap_or(u8::MAX);
+            code.extend_from_slice(&[0x5B, 0x60, here, 0x56]);
+        } else {
+            code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xFD]);
+        }
+        code
+    }
+
+    /// `CHILD`'s code: `SLOAD(1)`, `BALANCE(CHILD_PROBED)`, `SSTORE(2, 1)`, then `REVERT`.
+    fn child_code() -> Vec<u8> {
+        let mut code = vec![0x60, 0x01, 0x54, 0x50, 0x61];
+        code.extend_from_slice(&CHILD_PROBED.to_be_bytes()[6..]);
+        code.extend_from_slice(&[
+            0x31, 0x50, 0x60, 0x01, 0x60, 0x02, 0x55, 0x60, 0x00, 0x60, 0x00, 0xFD,
+        ]);
+        code
+    }
+
+    /// How a run of [`run_root`] is interrupted at the root frame's first jump.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Interrupt {
+        /// Not at all: the root frame reverts.
+        None,
+        /// The cancellation check fires, so `execute` returns an error.
+        Cancel,
+        /// The cancellation check panics, so the panic unwinds out of `execute`.
+        Panic,
+    }
+
+    /// Runs a call to `ROOT` (see [`root_code`]) with the root frame's warmth discarded on
+    /// revert or not, interrupted as `interrupt` says, and returns how `execute` ended (`None`
+    /// when it panicked) with the substate it left, having checked that no checkpoint is left
+    /// open and the warmth journal floor is back to 0.
+    #[expect(
+        clippy::panic,
+        reason = "`Interrupt::Panic` needs a cancellation check that panics"
+    )]
+    fn run_root(
+        discard: bool,
+        interrupt: Interrupt,
+    ) -> Result<(Option<Result<ExecutionReport, VMError>>, Substate), VMError> {
+        let root = root_code(interrupt != Interrupt::None);
+        let child = child_code();
+        let mut db = database(&[
+            (addr(ORIGIN), &[]),
+            (addr(ROOT), &root),
+            (addr(CHILD), &child),
+        ]);
+        let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+            to: TxKind::Call(addr(ROOT)),
+            gas_limit: 1_000_000,
+            ..Default::default()
+        });
+        let env = Environment {
+            origin: addr(ORIGIN),
+            gas_limit: 1_000_000,
+            block_gas_limit: 30_000_000,
+            config: crate::environment::EVMConfig::new(
+                Fork::Osaka,
+                crate::environment::EVMConfig::canonical_values(Fork::Osaka),
+            ),
+            ..Default::default()
+        };
+        let cancelled = || true;
+        let panicking = || -> bool { std::panic::panic_any("cancellation check panicked") };
+        let mut vm = VM::new(
+            env,
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )?;
+        vm.set_discard_root_warmth_on_revert(discard);
+        match interrupt {
+            Interrupt::None => {}
+            Interrupt::Cancel => vm.cancel_check = Some(&cancelled),
+            Interrupt::Panic => vm.cancel_check = Some(&panicking),
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.execute())).ok();
+        assert_eq!(vm.substate.warmth_journal_floor, 0, "floor restored");
+        assert_eq!(vm.substate.backup_depth(), 0, "no checkpoint left open");
+        Ok((result, mem::take(&mut vm.substate)))
+    }
+
+    /// The report of a run that did not panic.
+    fn finished(
+        result: Option<Result<ExecutionReport, VMError>>,
+    ) -> Result<ExecutionReport, VMError> {
+        result
+            .ok_or_else(|| VMError::from(InternalError::Custom("execute panicked".to_string())))?
+    }
+
+    /// The root frame's own warmth, warm or cold as `warm`.
+    fn assert_root_warmth(substate: &Substate, warm: bool) {
+        assert_eq!(substate.is_slot_accessed(&addr(ROOT), &slot(1)), warm);
+        assert_eq!(substate.is_slot_accessed(&addr(ROOT), &slot(3)), warm);
+        assert_eq!(substate.is_address_accessed(&addr(PROBED)), warm);
+        assert_eq!(substate.is_address_accessed(&addr(CHILD)), warm);
+        assert_eq!(
+            substate
+                .accessed_storage_slots
+                .get(&(addr(ROOT), slot(3)))
+                .and_then(|access| access.original),
+            warm.then_some(U256::zero())
+        );
+    }
+
+    /// The reverted child's warmth, always undone.
+    fn assert_child_warmth_undone(substate: &Substate) {
+        assert!(!substate.is_slot_accessed(&addr(CHILD), &slot(1)));
+        assert!(!substate.is_slot_accessed(&addr(CHILD), &slot(2)));
+        assert!(!substate.is_address_accessed(&addr(CHILD_PROBED)));
+    }
+
+    /// With the root frame's warmth discarded on revert, a root `REVERT` SHALL keep the warmth
+    /// the root frame recorded, while the warmth of a call it made that reverted is undone.
+    #[test]
+    fn a_root_revert_keeps_the_root_frame_warmth_when_discarding_it() -> Result<(), VMError> {
+        let (result, substate) = run_root(true, Interrupt::None)?;
+        assert!(matches!(finished(result)?.result, TxResult::Revert(_)));
+        assert_root_warmth(&substate, true);
+        assert_child_warmth_undone(&substate);
+        Ok(())
+    }
+
+    /// By default, a root `REVERT` and an aborted transaction SHALL undo the warmth the root
+    /// frame recorded, as building an access list from the substate requires. With the root
+    /// frame's warmth discarded on revert, an abort SHALL keep it and restore the floor.
+    #[test]
+    fn by_default_a_root_revert_or_an_abort_undoes_the_root_frame_warmth() -> Result<(), VMError> {
+        let (result, substate) = run_root(false, Interrupt::None)?;
+        assert!(matches!(finished(result)?.result, TxResult::Revert(_)));
+        assert_root_warmth(&substate, false);
+        assert_child_warmth_undone(&substate);
+
+        for discard in [false, true] {
+            let (result, substate) = run_root(discard, Interrupt::Cancel)?;
+            let result = finished(result);
+            assert!(
+                matches!(
+                    result,
+                    Err(VMError::Internal(ref err))
+                        if matches!(err.as_ref(), InternalError::Custom(msg) if msg == "execution cancelled")
+                ),
+                "discard={discard}: {result:?}"
+            );
+            assert_root_warmth(&substate, discard);
+            assert_child_warmth_undone(&substate);
+        }
+        Ok(())
+    }
+
+    /// A panic unwinding out of `execute` SHALL leave the warmth journal floor back at 0 and no
+    /// checkpoint open, as the rollback guard's `drop` restores them, whether or not the root
+    /// frame's warmth is discarded on revert; the root frame's warmth is kept only when it is.
+    #[test]
+    fn a_panic_unwinding_out_of_execute_restores_the_warmth_floor() -> Result<(), VMError> {
+        for discard in [false, true] {
+            let (result, substate) = run_root(discard, Interrupt::Panic)?;
+            assert!(result.is_none(), "discard={discard}: execute panicked");
+            assert_root_warmth(&substate, discard);
+            assert_child_warmth_undone(&substate);
+        }
+        Ok(())
+    }
+
+    /// A frame transaction SHALL journal its warmth as before even with the root frame's warmth
+    /// discarded on revert: the floor stays 0, a reverting frame's warmth is undone, and a
+    /// committing frame's warmth is kept.
+    #[test]
+    fn a_frame_transaction_ignores_discarding_root_warmth() -> Result<(), VMError> {
+        const SENDER: u64 = 0xF100;
+        const TARGET: u64 = 0xF200;
+        const COMMITTER: u64 = 0xF300;
+        // APPROVE(scope=3): the sender approves execution and pays.
+        let approve_both = [0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA];
+        // SLOAD(1); POP; BALANCE(PROBED); POP; REVERT(0, 0)
+        let mut target = vec![0x60, 0x01, 0x54, 0x50, 0x61];
+        target.extend_from_slice(&PROBED.to_be_bytes()[6..]);
+        target.extend_from_slice(&[0x31, 0x50, 0x60, 0x00, 0x60, 0x00, 0xFD]);
+        // SLOAD(7); POP; BALANCE(CHILD_PROBED); POP; STOP
+        let mut committer = vec![0x60, 0x07, 0x54, 0x50, 0x61];
+        committer.extend_from_slice(&CHILD_PROBED.to_be_bytes()[6..]);
+        committer.extend_from_slice(&[0x31, 0x50, 0x00]);
+        let frame = |mode: FrameMode, flags: u8, to: u64| Frame {
+            mode: u8::from(mode),
+            flags,
+            target: Some(addr(to)),
+            gas_limit: 100_000,
+            value: U256::zero(),
+            data: Bytes::new(),
+        };
+        let frame_tx = FrameTransaction {
+            chain_id: 1,
+            nonce: 0,
+            sender: addr(SENDER),
+            frames: vec![
+                frame(FrameMode::Verify, 0x03, SENDER),
+                frame(FrameMode::Sender, 0, TARGET),
+                frame(FrameMode::Sender, 0, COMMITTER),
+            ],
+            signatures: Vec::new(),
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 1_001,
+            max_fee_per_blob_gas: U256::zero(),
+            blob_versioned_hashes: Vec::new(),
+            inner_hash: Default::default(),
+            cached_canonical: Default::default(),
+        };
+        let env = Environment {
+            origin: addr(SENDER),
+            gas_limit: frame_tx.max_gas(),
+            block_gas_limit: 1_000_000_000,
+            config: crate::environment::EVMConfig::new(
+                Fork::Hegota,
+                crate::environment::EVMConfig::canonical_values(Fork::Hegota),
+            ),
+            chain_id: U256::one(),
+            base_fee_per_gas: U256::one(),
+            gas_price: U256::from(frame_tx.max_fee_per_gas),
+            tx_nonce: 0,
+            ..Default::default()
+        };
+        let tx = Transaction::FrameTransaction(frame_tx);
+
+        let mut gas_used = BTreeSet::new();
+        for discard in [false, true] {
+            let mut db = database(&[
+                (addr(SENDER), &approve_both),
+                (addr(TARGET), &target),
+                (addr(COMMITTER), &committer),
+            ]);
+            let mut vm = VM::new(
+                env.clone(),
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )?;
+            vm.set_discard_root_warmth_on_revert(discard);
+            let report = vm.execute()?;
+            assert_eq!(vm.substate.warmth_journal_floor, 0, "discard={discard}");
+            assert!(
+                !vm.substate.is_slot_accessed(&addr(TARGET), &slot(1)),
+                "discard={discard}: the reverted frame's slot is cold again"
+            );
+            assert!(
+                !vm.substate.is_address_accessed(&addr(PROBED)),
+                "discard={discard}: the reverted frame's address is cold again"
+            );
+            assert!(
+                vm.substate.is_slot_accessed(&addr(COMMITTER), &slot(7)),
+                "discard={discard}: the committed frame's slot stays warm"
+            );
+            assert!(
+                vm.substate.is_address_accessed(&addr(CHILD_PROBED)),
+                "discard={discard}: the committed frame's address stays warm"
+            );
+            gas_used.insert(report.gas_used);
+        }
+        assert_eq!(gas_used.len(), 1, "same gas either way: {gas_used:?}");
         Ok(())
     }
 }

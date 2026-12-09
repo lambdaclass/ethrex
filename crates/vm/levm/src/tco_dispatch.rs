@@ -2625,34 +2625,83 @@ extern "rust-preserve-none" fn op_keccak256(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+// `sload_lookup` charges only the dynamic access cost.
+const _: () = assert!(gas_cost::SLOAD_STATIC == 0);
+
+/// `SLOAD` of a slot already resident in `db.current_accounts_state[to].storage`, warm or cold in
+/// the transaction (EIP-2929), without leaving the TCO chain. Returns the value and the gas to
+/// charge, or `None` when the account or slot is not resident or the slot is cold and `gas_rem`
+/// cannot pay for the cold access; the caller then bails out to the canonical handler, which
+/// loads the slot or raises `OutOfGas` exactly as it would have.
+///
+/// On `None` no EVM, DB, substate, BAL or `tx_reads` state has changed, and neither has
+/// `cached_to_account`. The only effect is `clear_last_slot`, which runs first because
+/// `TcoSlotCache` Invariant #2 requires it before any reborrow of `accessed_storage_slots` or
+/// `account.storage`; leaving the chain then clears every chain pointer anyway
+/// (`TcoChainCleanupGuard`).
+///
+/// A cold slot is marked warm in the same probe that finds it cold, journaled for revert unless
+/// the substate elides journaling at this depth (see `Substate::should_journal_warmth`). The slot
+/// is then recorded in the BAL and in the transaction's reads, as the canonical handler does, and
+/// installed in the 1-entry slot cache so a following `SSTORE` or `SLOAD` of it skips the lookups.
 #[inline(never)]
-unsafe fn sload_warm_lookup(vm: *mut VM<'_>, slot_u256: U256) -> Option<U256> {
+unsafe fn sload_lookup(vm: *mut VM<'_>, slot_u256: U256, gas_rem: i64) -> Option<(U256, i64)> {
     unsafe {
         // SAFETY: Clear cached slot/access pointers before re-borrowing `accessed_storage_slots`
-        // or `account.storage` (see `TcoSlotCache` invariants).
+        // or `account.storage`, and before inserting into `accessed_storage_slots` (see
+        // `TcoSlotCache` invariants).
         (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
 
         let to = *addr_of!((*vm).current_call_frame.to);
         let key = u256_to_h256(slot_u256);
 
-        let access = (*addr_of_mut!((*vm).substate.accessed_storage_slots))
-            .get_mut(&(to, key))
-            .filter(|slot| slot.warm)?;
-        let access_ptr = core::ptr::from_mut(access);
-
         // SAFETY: `db_ptr` is the sole DB root pointer active during this TCO chain; all DB
-        // accesses project disjoint fields from `db_ptr`.
+        // accesses project disjoint fields from `db_ptr`. Neither `current_accounts_state` nor
+        // `account.storage` is inserted into below, so `acc_ptr` and `slot_ptr` stay valid. A
+        // freshly looked-up `acc_ptr` is published to `cached_to_account` only once the lookup
+        // has succeeded, so a `None` leaves the cache as it found it.
         let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
         let mut acc_ptr = *addr_of!((*vm).tco_cache.cached_to_account);
         if acc_ptr.is_null() {
             let acc = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to)?;
             acc_ptr = core::ptr::from_mut(acc);
-            *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
         }
 
         let slot_mut = (*addr_of_mut!((*acc_ptr).storage)).get_mut(&key)?;
         let val = *slot_mut;
         let slot_ptr = core::ptr::from_mut(slot_mut);
+
+        let cold_cost = gas_cost::cold_storage_access_cost(*addr_of!((*vm).env.config.fork)) as i64;
+        let (cost, access_ptr) = if gas_rem >= cold_cost {
+            // The insert may rehash `accessed_storage_slots`; `last_access_ptr` was cleared above
+            // and `access_ptr` is taken after it.
+            let access = (*addr_of_mut!((*vm).substate.accessed_storage_slots))
+                .entry((to, key))
+                .or_default();
+            let cost = if access.warm {
+                gas_cost::SLOAD_WARM_DYNAMIC as i64
+            } else {
+                access.warm = true;
+                if (*addr_of!((*vm).substate.checkpoints)).len()
+                    > *addr_of!((*vm).substate.warmth_journal_floor)
+                {
+                    (*addr_of_mut!((*vm).substate.journal))
+                        .push(SubstateJournalEntry::AccessedSlot(to, key));
+                }
+                cold_cost
+            };
+            (cost, core::ptr::from_mut(access))
+        } else {
+            // Not enough gas for a cold access: only a warm slot is served here. A cold one is
+            // left untouched for the canonical handler, which marks it accessed and halts.
+            let access = (*addr_of_mut!((*vm).substate.accessed_storage_slots))
+                .get_mut(&(to, key))
+                .filter(|slot| slot.warm)?;
+            (
+                gas_cost::SLOAD_WARM_DYNAMIC as i64,
+                core::ptr::from_mut(access),
+            )
+        };
 
         if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
             recorder.record_storage_read(to, slot_u256);
@@ -2663,9 +2712,10 @@ unsafe fn sload_warm_lookup(vm: *mut VM<'_>, slot_u256: U256) -> Option<U256> {
             reads.slots.entry((to, key)).or_insert(val);
         }
 
+        *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
         (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr, access_ptr);
 
-        Some(val)
+        Some((val, cost))
     }
 }
 
@@ -2688,16 +2738,20 @@ extern "rust-preserve-none" fn op_sload(
             // populated in this uninterrupted TCO chain and remains live & unaliased.
             if !last_ptr.is_null() && slot_u256 == *addr_of!((*vm).tco_cache.last_slot_u256) {
                 *top = *last_ptr;
+                #[cfg(test)]
+                {
+                    *addr_of_mut!((*vm).tco_cache.cache_hits) += 1;
+                }
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
-            become op_sload_warm_miss(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            become op_sload_cache_miss(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
         }
     }
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
 #[inline(never)]
-extern "rust-preserve-none" fn op_sload_warm_miss(
+extern "rust-preserve-none" fn op_sload_cache_miss(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -2706,12 +2760,11 @@ extern "rust-preserve-none" fn op_sload_warm_miss(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
-    const COST: i64 = gas_cost::SLOAD_WARM_DYNAMIC as i64;
     unsafe {
         let top = &mut *slot_ptr(stack_end, sp_bytes);
-        if let Some(val) = sload_warm_lookup(vm, *top) {
+        if let Some((val, cost)) = sload_lookup(vm, *top, gas_rem) {
             *top = val;
-            dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            dispatch_next!(vm, code_ptr, ip, gas_rem - cost, sp_bytes, stack_end, table)
         }
     }
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -2832,9 +2885,15 @@ unsafe fn sstore_warm_pre_amsterdam(
         };
 
         // --- Infallible commit phase ---
+        #[cfg(test)]
+        if hit_cache {
+            *addr_of_mut!((*vm).tco_cache.cache_hits) += 1;
+        }
         if (*access_ptr).original.is_none() {
             (*access_ptr).original = Some(original_value);
-            if !(*addr_of!((*vm).substate.checkpoints)).is_empty() {
+            if (*addr_of!((*vm).substate.checkpoints)).len()
+                > *addr_of!((*vm).substate.warmth_journal_floor)
+            {
                 let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
                 (*addr_of_mut!((*vm).substate.journal))
                     .push(SubstateJournalEntry::SlotOriginal(to, key));
@@ -8811,5 +8870,697 @@ mod tests {
         assert_eq!(tco.output.len(), 32);
         assert_eq!(tco.output, canonical.output);
         assert_eq!(tco.gas_used, canonical.gas_used);
+    }
+
+    // ---- Cold-in-transaction SLOAD of a resident slot, served inside the TCO chain ----
+
+    thread_local! {
+        /// Canonical `SLOAD`s run on this thread, i.e. `SLOAD`s the TCO chain bailed out on.
+        static CANONICAL_SLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Canonical `SSTORE`s run on this thread, i.e. `SSTORE`s the TCO chain bailed out on.
+        static CANONICAL_SSTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The canonical `SLOAD` handler, counting each call in `CANONICAL_SLOADS`.
+    struct CountingSLoad;
+    impl crate::opcode_handlers::OpcodeHandler for CountingSLoad {
+        fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+            CANONICAL_SLOADS.with(|count| count.set(count.get() + 1));
+            crate::opcode_handlers::stack_memory_storage_flow::OpSLoadHandler::eval(vm)
+        }
+    }
+
+    /// The canonical `SSTORE` handler, counting each call in `CANONICAL_SSTORES`.
+    struct CountingSStore;
+    impl crate::opcode_handlers::OpcodeHandler for CountingSStore {
+        fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+            CANONICAL_SSTORES.with(|count| count.set(count.get() + 1));
+            crate::opcode_handlers::stack_memory_storage_flow::OpSStoreHandler::eval(vm)
+        }
+    }
+
+    const STORAGE_SENDER: Address = Address::repeat_byte(0x51);
+    const STORAGE_CONTRACT: Address = Address::repeat_byte(0x52);
+    const STORAGE_HELPER: Address = Address::repeat_byte(0x53);
+    const RESIDENT_SLOT: u64 = 5;
+    const RESIDENT_VALUE: u64 = 0x4444;
+    /// What a cold `SLOAD` costs before Amsterdam and from it alike: EIP-8038 raises the cold
+    /// account access to 3,000 at Amsterdam but keeps the cold storage access at 2,100.
+    const COLD_SLOAD: u64 = 2_100;
+    const WARM_SLOAD: u64 = 100;
+
+    /// What one storage transaction left behind.
+    struct StorageRun {
+        report: crate::errors::ExecutionReport,
+        bal: Option<ethrex_common::types::block_access_list::BlockAccessList>,
+        tx_reads: BTreeMap<(Address, H256), U256>,
+        /// `SLOAD`s the canonical handler ran (counted on the TCO run only).
+        canonical_sloads: usize,
+        /// `SSTORE`s the canonical handler ran (counted on the TCO run only).
+        canonical_sstores: usize,
+        /// `SLOAD`s and committed `SSTORE`s the TCO chain served from its 1-entry slot cache.
+        cache_hits: u32,
+        /// Warmth and original value of slot `RESIDENT_SLOT` of `STORAGE_CONTRACT` after the
+        /// transaction.
+        resident_access: Option<crate::vm::SlotAccess>,
+    }
+
+    /// The opcode table of `fork` (Osaka or Amsterdam) with `SLOAD` and `SSTORE` counted in
+    /// `CANONICAL_SLOADS` and `CANONICAL_SSTORES`.
+    fn counting_table(fork: Fork) -> &'static [crate::opcodes::OpCodeFn; 256] {
+        static OSAKA: std::sync::OnceLock<[crate::opcodes::OpCodeFn; 256]> =
+            std::sync::OnceLock::new();
+        static AMSTERDAM: std::sync::OnceLock<[crate::opcodes::OpCodeFn; 256]> =
+            std::sync::OnceLock::new();
+        assert!(matches!(fork, Fork::Osaka | Fork::Amsterdam), "{fork:?}");
+        let table = if fork == Fork::Amsterdam {
+            &AMSTERDAM
+        } else {
+            &OSAKA
+        };
+        table.get_or_init(|| {
+            let mut table = *VM::build_opcode_table(fork);
+            table[usize::from(crate::opcodes::Opcode::SLOAD)] =
+                crate::opcodes::OpCodeFn::new::<CountingSLoad>();
+            table[usize::from(crate::opcodes::Opcode::SSTORE)] =
+                crate::opcodes::OpCodeFn::new::<CountingSStore>();
+            table
+        })
+    }
+
+    /// A call from `STORAGE_SENDER` to `STORAGE_CONTRACT`, whose code is `contract`;
+    /// `STORAGE_HELPER` runs `helper`. Slot `RESIDENT_SLOT` of `STORAGE_CONTRACT` holds
+    /// `RESIDENT_VALUE`, and so does every slot of `resident` its value, all resident in
+    /// `current_accounts_state` before the transaction starts, with BAL recording and `tx_reads`
+    /// enabled after that, and the database's reads paused when `reads_paused`.
+    struct StorageTx<'a> {
+        fork: Fork,
+        contract: &'a [u8],
+        helper: &'a [u8],
+        gas_limit: u64,
+        access_list: Vec<(Address, Vec<H256>)>,
+        discard_root_warmth: bool,
+        resident: Vec<(H256, U256)>,
+        reads_paused: bool,
+    }
+
+    impl StorageTx<'_> {
+        /// Runs the transaction through the TCO chain, or through the canonical handlers when
+        /// `canonical`.
+        fn run(&self, canonical: bool) -> StorageRun {
+            let code = |bc: &[u8]| {
+                Code::from_bytecode_unchecked(
+                    Bytes::copy_from_slice(bc),
+                    H256(ethrex_crypto::keccak::keccak_hash(bc)),
+                )
+            };
+            let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender: STORAGE_SENDER,
+                contracts: vec![
+                    (STORAGE_CONTRACT, code(self.contract)),
+                    (STORAGE_HELPER, code(self.helper)),
+                ],
+            }));
+            db.get_account(STORAGE_CONTRACT).unwrap();
+            let storage = &mut db
+                .current_accounts_state
+                .get_mut(&STORAGE_CONTRACT)
+                .unwrap()
+                .storage;
+            storage.insert(resident_slot(), U256::from(RESIDENT_VALUE));
+            for &(key, value) in &self.resident {
+                storage.insert(key, value);
+            }
+            db.enable_bal_recording();
+            db.set_bal_index(1);
+            db.tx_reads = Some(Default::default());
+            db.reads_paused = self.reads_paused;
+
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: self.gas_limit,
+                to: TxKind::Call(STORAGE_CONTRACT),
+                access_list: self.access_list.clone(),
+                ..Default::default()
+            });
+            let mut env = Environment {
+                origin: STORAGE_SENDER,
+                gas_limit: self.gas_limit,
+                block_gas_limit: 30_000_000,
+                ..Default::default()
+            };
+            env.config.fork = self.fork;
+
+            CANONICAL_SLOADS.with(|count| count.set(0));
+            CANONICAL_SSTORES.with(|count| count.set(0));
+            let (report, cache_hits, resident_access) = {
+                let mut vm = VM::new(
+                    env,
+                    &mut db,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    &NativeCrypto,
+                    None,
+                )
+                .unwrap();
+                vm.set_discard_root_warmth_on_revert(self.discard_root_warmth);
+                if canonical {
+                    vm.opcode_tracer.active = true;
+                    vm.opcode_tracer.cfg.disable_storage = true;
+                } else {
+                    vm.opcode_table = counting_table(self.fork);
+                }
+                let report = vm.execute().unwrap();
+                assert_eq!(vm.substate.warmth_journal_floor, 0, "floor restored");
+                let resident_access = vm
+                    .substate
+                    .accessed_storage_slots
+                    .get(&(STORAGE_CONTRACT, resident_slot()))
+                    .copied();
+                (report, vm.tco_cache.cache_hits, resident_access)
+            };
+            let tx_reads = db
+                .tx_reads
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            StorageRun {
+                report,
+                bal: db.take_bal(),
+                tx_reads,
+                canonical_sloads: CANONICAL_SLOADS.with(std::cell::Cell::get),
+                canonical_sstores: CANONICAL_SSTORES.with(std::cell::Cell::get),
+                cache_hits,
+                resident_access,
+            }
+        }
+
+        /// Runs the transaction through the TCO chain and the canonical handlers, asserts they
+        /// agree on result, gas, output, BAL, `tx_reads` and the resident slot's warmth, and
+        /// returns the TCO run.
+        fn tco_matching_canonical(&self) -> StorageRun {
+            let tco = self.run(false);
+            let canonical = self.run(true);
+            let context = format!("fork={:?} gas_limit={}", self.fork, self.gas_limit);
+            assert_eq!(tco.report.result, canonical.report.result, "{context}");
+            assert_eq!(tco.report.gas_used, canonical.report.gas_used, "{context}");
+            assert_eq!(
+                tco.report.gas_spent, canonical.report.gas_spent,
+                "{context}"
+            );
+            assert_eq!(
+                tco.report.gas_refunded, canonical.report.gas_refunded,
+                "{context}"
+            );
+            assert_eq!(tco.report.output, canonical.report.output, "{context}");
+            assert_eq!(tco.bal, canonical.bal, "BAL {context}");
+            assert_eq!(tco.tx_reads, canonical.tx_reads, "tx_reads {context}");
+            let warmth = |run: &StorageRun| {
+                run.resident_access
+                    .map(|access| (access.warm, access.original))
+            };
+            assert_eq!(warmth(&tco), warmth(&canonical), "slot warmth {context}");
+            tco
+        }
+    }
+
+    /// [`StorageTx::tco_matching_canonical`] with nothing resident beyond `RESIDENT_SLOT` and
+    /// reads recorded.
+    fn tco_matching_canonical(
+        fork: Fork,
+        contract: &[u8],
+        helper: &[u8],
+        gas_limit: u64,
+        access_list: Vec<(Address, Vec<H256>)>,
+        discard_root_warmth: bool,
+    ) -> StorageRun {
+        StorageTx {
+            fork,
+            contract,
+            helper,
+            gas_limit,
+            access_list,
+            discard_root_warmth,
+            resident: Vec::new(),
+            reads_paused: false,
+        }
+        .tco_matching_canonical()
+    }
+
+    fn resident_slot() -> H256 {
+        H256::from_low_u64_be(RESIDENT_SLOT)
+    }
+
+    fn resident_slot_reads(run: &StorageRun) -> Vec<U256> {
+        run.bal
+            .as_ref()
+            .and_then(|bal| {
+                bal.accounts()
+                    .iter()
+                    .find(|account| account.address == STORAGE_CONTRACT)
+                    .map(|account| account.storage_reads.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// The pinned cold and warm `SLOAD` costs, checked against the gas schedule of `fork`.
+    fn cold_and_warm_cost(fork: Fork) -> (u64, u64) {
+        assert_eq!(
+            gas_cost::cold_storage_access_cost(fork),
+            COLD_SLOAD,
+            "{fork:?}"
+        );
+        assert_eq!(gas_cost::SLOAD_WARM_DYNAMIC, WARM_SLOAD);
+        (COLD_SLOAD, WARM_SLOAD)
+    }
+
+    /// A cold `SLOAD` of a slot already resident in memory SHALL be served inside the TCO chain
+    /// with the canonical gas (2,100, before Amsterdam and from it), value, BAL read and
+    /// `tx_reads` entry, and SHALL leave the slot in the 1-entry cache, so the `SSTORE` (before
+    /// Amsterdam) or `SLOAD` (from it) of the same slot right after it hits the cache.
+    #[test]
+    fn tco_serves_a_cold_resident_sload_in_chain_like_canonical() {
+        // SLOAD(5); MSTORE(0); SSTORE(5, 0x77); RETURN(0, 32)
+        let sload_then_sstore = [
+            0x60, 0x05, 0x54, 0x60, 0x00, 0x52, 0x60, 0x77, 0x60, 0x05, 0x55, 0x60, 0x20, 0x60,
+            0x00, 0xF3,
+        ];
+        let run = tco_matching_canonical(
+            Fork::Osaka,
+            &sload_then_sstore,
+            &[],
+            100_000,
+            Vec::new(),
+            false,
+        );
+        assert!(matches!(
+            run.report.result,
+            crate::errors::TxResult::Success
+        ));
+        assert_eq!(
+            U256::from_big_endian(&run.report.output),
+            U256::from(RESIDENT_VALUE)
+        );
+        // 21,000 + PUSH1 + cold SLOAD + PUSH1 + MSTORE (3 + one word) + 2 PUSH1 + warm SSTORE
+        // of a non-zero original (2,900) + 2 PUSH1.
+        assert_eq!(
+            run.report.gas_used,
+            21_000 + 3 + COLD_SLOAD + 3 + 6 + 6 + 2_900 + 6
+        );
+        assert_eq!(run.canonical_sloads, 0, "served inside the TCO chain");
+        assert_eq!(
+            run.canonical_sstores, 0,
+            "the SSTORE ran inside the TCO chain"
+        );
+        assert_eq!(
+            run.cache_hits, 1,
+            "the SSTORE committed from the slot cache"
+        );
+        assert_eq!(
+            run.tx_reads.get(&(STORAGE_CONTRACT, resident_slot())),
+            Some(&U256::from(RESIDENT_VALUE))
+        );
+
+        // SLOAD(5); SLOAD(5); ADD; MSTORE(0); RETURN(0, 32)
+        let sload_twice = [
+            0x60, 0x05, 0x54, 0x60, 0x05, 0x54, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00,
+            0xF3,
+        ];
+        for fork in [Fork::Osaka, Fork::Amsterdam] {
+            let run = tco_matching_canonical(fork, &sload_twice, &[], 100_000, Vec::new(), false);
+            assert!(matches!(
+                run.report.result,
+                crate::errors::TxResult::Success
+            ));
+            assert_eq!(
+                U256::from_big_endian(&run.report.output),
+                U256::from(2 * RESIDENT_VALUE)
+            );
+            assert_eq!(
+                run.canonical_sloads, 0,
+                "{fork:?}: served inside the TCO chain"
+            );
+            assert_eq!(
+                run.cache_hits, 1,
+                "{fork:?}: the second SLOAD hit the slot cache"
+            );
+            // The same transaction with each SLOAD replaced by a POP of its key and a PUSH1 of
+            // 5 (5 gas): only the cold and the warm SLOAD tell the two apart.
+            let no_sload = [
+                0x60, 0x05, 0x50, 0x60, 0x05, 0x60, 0x05, 0x50, 0x60, 0x05, 0x01, 0x60, 0x00, 0x52,
+                0x60, 0x20, 0x60, 0x00, 0xF3,
+            ];
+            let baseline = tco_matching_canonical(fork, &no_sload, &[], 100_000, Vec::new(), false);
+            assert_eq!(
+                run.report.gas_used - baseline.report.gas_used,
+                COLD_SLOAD + WARM_SLOAD - 2 * 5,
+                "{fork:?}"
+            );
+            assert_eq!(resident_slot_reads(&run), vec![U256::from(RESIDENT_SLOT)]);
+            assert_eq!(
+                run.tx_reads.get(&(STORAGE_CONTRACT, resident_slot())),
+                Some(&U256::from(RESIDENT_VALUE))
+            );
+        }
+    }
+
+    /// With at least 100 gas but less than a cold access costs, a cold resident `SLOAD` SHALL
+    /// leave the TCO chain, unchanged, for the canonical handler, which halts with `OutOfGas`;
+    /// the same `SLOAD` of a warm slot with the same gas SHALL succeed inside the chain. With
+    /// exactly the cold cost, the cold one SHALL succeed inside the chain.
+    #[test]
+    fn tco_leaves_a_cold_resident_sload_it_cannot_pay_for_to_canonical() {
+        // SLOAD(5); STOP
+        let sload = [0x60, 0x05, 0x54, 0x00];
+        for fork in [Fork::Osaka, Fork::Amsterdam] {
+            let (cold, warm) = cold_and_warm_cost(fork);
+            let warm_list = vec![(STORAGE_CONTRACT, vec![resident_slot()])];
+            // The intrinsic gas of each transaction, from a run of the same transaction whose
+            // code makes no SLOAD: PUSH1 5; POP; STOP (5 gas).
+            let no_sload = [0x60, 0x05, 0x50, 0x00];
+            let intrinsic =
+                tco_matching_canonical(fork, &no_sload, &[], 100_000, Vec::new(), false)
+                    .report
+                    .gas_used
+                    - 5;
+            let listed_intrinsic =
+                tco_matching_canonical(fork, &no_sload, &[], 100_000, warm_list.clone(), false)
+                    .report
+                    .gas_used
+                    - 5;
+
+            for gas_at_sload in [warm, cold - 1] {
+                let run = tco_matching_canonical(
+                    fork,
+                    &sload,
+                    &[],
+                    intrinsic + 3 + gas_at_sload,
+                    Vec::new(),
+                    false,
+                );
+                assert!(
+                    matches!(
+                        run.report.result,
+                        crate::errors::TxResult::Revert(VMError::ExceptionalHalt(
+                            ExceptionalHalt::OutOfGas
+                        ))
+                    ),
+                    "{fork:?} cold with {gas_at_sload}"
+                );
+                assert_eq!(run.canonical_sloads, 1, "{fork:?}: left to canonical");
+                assert!(resident_slot_reads(&run).is_empty(), "{fork:?}");
+                assert!(run.tx_reads.is_empty(), "{fork:?}");
+
+                let run = tco_matching_canonical(
+                    fork,
+                    &sload,
+                    &[],
+                    listed_intrinsic + 3 + gas_at_sload,
+                    warm_list.clone(),
+                    false,
+                );
+                assert!(
+                    matches!(run.report.result, crate::errors::TxResult::Success),
+                    "{fork:?} warm with {gas_at_sload}"
+                );
+                assert_eq!(run.canonical_sloads, 0, "{fork:?}: served inside the chain");
+            }
+
+            let run =
+                tco_matching_canonical(fork, &sload, &[], intrinsic + 3 + cold, Vec::new(), false);
+            assert!(matches!(
+                run.report.result,
+                crate::errors::TxResult::Success
+            ));
+            assert_eq!(run.report.gas_used, intrinsic + 3 + cold, "{fork:?}");
+            assert_eq!(
+                run.canonical_sloads, 0,
+                "{fork:?}: exact cold cost served in chain"
+            );
+        }
+    }
+
+    /// An `SLOAD` of a slot not resident in memory SHALL leave the TCO chain for the canonical
+    /// handler without warming the slot first, so the canonical handler charges the cold cost.
+    #[test]
+    fn tco_leaves_a_non_resident_sload_to_canonical_without_warming_it() {
+        // SLOAD(9); STOP — slot 9 is not resident.
+        let sload = [0x60, 0x09, 0x54, 0x00];
+        for fork in [Fork::Osaka, Fork::Amsterdam] {
+            let (cold, _) = cold_and_warm_cost(fork);
+            let run = tco_matching_canonical(fork, &sload, &[], 100_000, Vec::new(), false);
+            assert!(matches!(
+                run.report.result,
+                crate::errors::TxResult::Success
+            ));
+            assert_eq!(run.canonical_sloads, 1, "{fork:?}: left to canonical");
+            assert_eq!(run.cache_hits, 0, "{fork:?}");
+            let resident = tco_matching_canonical(
+                fork,
+                &[0x60, 0x05, 0x54, 0x00],
+                &[],
+                100_000,
+                Vec::new(),
+                false,
+            );
+            assert_eq!(
+                run.report.gas_used, resident.report.gas_used,
+                "{fork:?}: both pay the cold cost ({cold})"
+            );
+            assert_eq!(
+                run.tx_reads
+                    .get(&(STORAGE_CONTRACT, H256::from_low_u64_be(9))),
+                Some(&U256::zero())
+            );
+        }
+    }
+
+    /// A cold resident `SLOAD` inside a call that reverts SHALL be undone by the revert, so the
+    /// caller's `SLOAD` of the same slot (same storage, through `DELEGATECALL`) pays the cold
+    /// cost again, whether or not the root frame's own warmth is journaled.
+    #[test]
+    fn tco_cold_resident_sload_in_a_reverting_call_leaves_the_slot_cold() {
+        // DELEGATECALL(gas, STORAGE_HELPER, 0, 0, 0, 0); POP; SLOAD(5); MSTORE(0); RETURN(0, 32)
+        let mut caller = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73];
+        caller.extend_from_slice(STORAGE_HELPER.as_bytes());
+        caller.extend_from_slice(&[
+            0x5A, 0xF4, 0x50, 0x60, 0x05, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+        ]);
+        // SLOAD(5); POP; then REVERT(0, 0) or RETURN(0, 0), which cost the same.
+        let reverting = [0x60, 0x05, 0x54, 0x50, 0x60, 0x00, 0x60, 0x00, 0xFD];
+        let returning = [0x60, 0x05, 0x54, 0x50, 0x60, 0x00, 0x60, 0x00, 0xF3];
+        for fork in [Fork::Osaka, Fork::Amsterdam] {
+            let (cold, warm) = cold_and_warm_cost(fork);
+            for discard_root_warmth in [false, true] {
+                let context = format!("{fork:?} discard_root_warmth={discard_root_warmth}");
+                let reverted = tco_matching_canonical(
+                    fork,
+                    &caller,
+                    &reverting,
+                    200_000,
+                    Vec::new(),
+                    discard_root_warmth,
+                );
+                let returned = tco_matching_canonical(
+                    fork,
+                    &caller,
+                    &returning,
+                    200_000,
+                    Vec::new(),
+                    discard_root_warmth,
+                );
+                for run in [&reverted, &returned] {
+                    assert!(
+                        matches!(run.report.result, crate::errors::TxResult::Success),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        U256::from_big_endian(&run.report.output),
+                        U256::from(RESIDENT_VALUE),
+                        "{context}"
+                    );
+                    assert_eq!(run.canonical_sloads, 0, "{context}: both SLOADs in chain");
+                }
+                assert_eq!(
+                    reverted.report.gas_used - returned.report.gas_used,
+                    cold - warm,
+                    "{context}: the caller pays the cold cost again after the revert"
+                );
+            }
+        }
+    }
+
+    /// A root `REVERT` after a cold resident `SLOAD` and an `SSTORE` of the same slot, both
+    /// served inside the TCO chain, SHALL keep the slot warm with its original value when the
+    /// root frame's warmth is discarded on revert, and SHALL make it cold again with no original
+    /// value otherwise, exactly as the canonical handlers do.
+    #[test]
+    fn tco_root_revert_keeps_resident_slot_warmth_only_when_discarding_it() {
+        // SLOAD(5); POP; SSTORE(5, 0x77); REVERT(0, 0)
+        let code = [
+            0x60, 0x05, 0x54, 0x50, 0x60, 0x77, 0x60, 0x05, 0x55, 0x60, 0x00, 0x60, 0x00, 0xFD,
+        ];
+        for discard_root_warmth in [false, true] {
+            let run = tco_matching_canonical(
+                Fork::Osaka,
+                &code,
+                &[],
+                100_000,
+                Vec::new(),
+                discard_root_warmth,
+            );
+            assert!(matches!(
+                run.report.result,
+                crate::errors::TxResult::Revert(VMError::RevertOpcode)
+            ));
+            assert_eq!(
+                run.canonical_sloads, 0,
+                "the SLOAD ran inside the TCO chain"
+            );
+            assert_eq!(
+                run.canonical_sstores, 0,
+                "the SSTORE ran inside the TCO chain"
+            );
+            assert_eq!(
+                run.cache_hits, 1,
+                "the SSTORE committed from the slot cache"
+            );
+            let access = run.resident_access.unwrap();
+            if discard_root_warmth {
+                assert!(access.warm, "kept warm");
+                assert_eq!(access.original, Some(U256::from(RESIDENT_VALUE)));
+            } else {
+                assert!(!access.warm, "cold again");
+                assert_eq!(access.original, None);
+            }
+        }
+    }
+
+    /// While the database's reads are paused, a cold resident `SLOAD` served inside the TCO
+    /// chain SHALL record nothing in `tx_reads`, like the canonical handler, and still record
+    /// the BAL read.
+    #[test]
+    fn tco_cold_resident_sload_records_no_read_while_reads_are_paused() {
+        // SLOAD(5); STOP
+        let sload = [0x60, 0x05, 0x54, 0x00];
+        for fork in [Fork::Osaka, Fork::Amsterdam] {
+            let run = StorageTx {
+                fork,
+                contract: &sload,
+                helper: &[],
+                gas_limit: 100_000,
+                access_list: Vec::new(),
+                discard_root_warmth: false,
+                resident: Vec::new(),
+                reads_paused: true,
+            }
+            .tco_matching_canonical();
+            assert!(matches!(
+                run.report.result,
+                crate::errors::TxResult::Success
+            ));
+            assert_eq!(run.canonical_sloads, 0, "{fork:?}: served inside the chain");
+            assert!(
+                !run.tx_reads
+                    .contains_key(&(STORAGE_CONTRACT, resident_slot())),
+                "{fork:?}: no read recorded while paused"
+            );
+            assert_eq!(resident_slot_reads(&run), vec![U256::from(RESIDENT_SLOT)]);
+        }
+    }
+
+    /// Forty cold resident `SLOAD`s in one TCO chain grow `accessed_storage_slots` through
+    /// several rehashes; each SHALL still be served inside the chain, and the warm re-reads and
+    /// the `SSTORE` after them SHALL see the slots and values the canonical handlers see.
+    #[test]
+    fn tco_serves_cold_resident_sloads_while_the_accessed_slots_map_grows() {
+        const SLOTS: u8 = 40;
+        let value = |slot: u8| U256::from(u64::from(slot) << 8);
+        let mut code = Vec::new();
+        // Cold SLOAD(i); POP, for every slot.
+        for slot in 1..=SLOTS {
+            code.extend_from_slice(&[0x60, slot, 0x54, 0x50]);
+        }
+        // Sum of warm re-reads, from the last slot down to slot 1.
+        code.extend_from_slice(&[0x60, 0x00]);
+        for slot in (1..=SLOTS).rev() {
+            code.extend_from_slice(&[0x60, slot, 0x54, 0x01]);
+        }
+        // MSTORE(0, sum); SSTORE(1, sum), right after slot 1 was read; RETURN(0, 32)
+        code.extend_from_slice(&[
+            0x80, 0x60, 0x00, 0x52, 0x60, 0x01, 0x55, 0x60, 0x20, 0x60, 0x00, 0xF3,
+        ]);
+        let resident = (1..=SLOTS)
+            .map(|slot| (H256::from_low_u64_be(u64::from(slot)), value(slot)))
+            .collect::<Vec<_>>();
+        let sum = (1..=SLOTS).fold(U256::zero(), |sum, slot| sum + value(slot));
+        for fork in [Fork::Osaka, Fork::Amsterdam] {
+            let run = StorageTx {
+                fork,
+                contract: &code,
+                helper: &[],
+                gas_limit: 1_000_000,
+                access_list: Vec::new(),
+                discard_root_warmth: true,
+                resident: resident.clone(),
+                reads_paused: false,
+            }
+            .tco_matching_canonical();
+            assert!(
+                matches!(run.report.result, crate::errors::TxResult::Success),
+                "{fork:?}"
+            );
+            assert_eq!(U256::from_big_endian(&run.report.output), sum, "{fork:?}");
+            assert_eq!(run.canonical_sloads, 0, "{fork:?}: every SLOAD in chain");
+            assert_eq!(run.tx_reads.len(), usize::from(SLOTS), "{fork:?}");
+            // The first warm re-read is of slot 40, which the last cold SLOAD left in the
+            // cache. Before Amsterdam the SSTORE of slot 1, just read, commits from it too.
+            if fork < Fork::Amsterdam {
+                assert_eq!(run.canonical_sstores, 0, "{fork:?}: the SSTORE in chain");
+                assert_eq!(
+                    run.cache_hits, 2,
+                    "{fork:?}: slot 40 SLOAD and slot 1 SSTORE"
+                );
+            } else {
+                assert_eq!(run.cache_hits, 1, "{fork:?}: slot 40 SLOAD");
+            }
+        }
+    }
+
+    /// An `SSTORE` that finds its slot in the 1-entry cache but cannot pay for the write SHALL
+    /// leave the TCO chain for the canonical handler, which halts with `OutOfGas`, and SHALL not
+    /// count as served from the cache.
+    #[test]
+    fn tco_cache_hit_sstore_it_cannot_pay_for_is_left_to_canonical() {
+        // SLOAD(5); POP; SSTORE(5, 0x77); STOP
+        let code = [0x60, 0x05, 0x54, 0x50, 0x60, 0x77, 0x60, 0x05, 0x55, 0x00];
+        // 21,000 + PUSH1 + cold SLOAD + POP + 2 PUSH1 before the SSTORE, which then has more
+        // than the 2,300 stipend but less than the 2,900 the write costs.
+        let gas_before_sstore = 21_000 + 3 + COLD_SLOAD + 2 + 6;
+        let run = tco_matching_canonical(
+            Fork::Osaka,
+            &code,
+            &[],
+            gas_before_sstore + 2_500,
+            Vec::new(),
+            false,
+        );
+        assert!(matches!(
+            run.report.result,
+            crate::errors::TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::OutOfGas))
+        ));
+        assert_eq!(
+            run.canonical_sloads, 0,
+            "the SLOAD ran inside the TCO chain"
+        );
+        assert_eq!(run.canonical_sstores, 1, "the SSTORE was left to canonical");
+        assert_eq!(run.cache_hits, 0, "a bailed-out SSTORE is no cache hit");
     }
 }

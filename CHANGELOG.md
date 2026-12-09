@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-12-09
+
+- Keep resident, transaction-cold `SLOAD`s in LEVM’s TCO chain, seed the cache for subsequent `SLOAD`s and eligible pre-Amsterdam `SSTORE`s, and skip root warmth/original-value journaling in pooled execution while preserving nested-call rollback. A 2,000-block symmetric replay with `rocksdb-io-uring` reduced mean latency by 1.64% on warm 24T and 0.54% on cold 12T; a 1h 30m live mainnet A/B soak reduced execution p95 by 5.23% under a 31 GiB memory limit. Adds no new `unsafe`.
+
 ### 2026-12-08
 
 - Reduce LEVM transaction overhead by storing initial warm addresses inline and reusing call frame buffers: 2,000-block warm mainnet replay improves mean block time by 0.34%; paired live mainnet validation with a 31 GiB memory limit improves block time 18.49 → 18.17 ms (−1.75% raw, −2.89% net), with p99 down 13.9%.
