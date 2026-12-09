@@ -813,6 +813,29 @@ pub enum Subcommand {
         with_bal: Option<String>,
     },
     #[command(
+        name = "pgo-train",
+        hide = true,
+        about = "Run deterministic self-contained SST + Engine API PGO training workload"
+    )]
+    PgoTrain {
+        #[arg(
+            long = "dir",
+            required = true,
+            value_name = "TRAINING_DIRECTORY",
+            help = "Dedicated directory for PGO training database and corpus (must be empty or non-existent for --phase seed/all)"
+        )]
+        dir: PathBuf,
+        #[arg(
+            long = "chain",
+            required = true,
+            value_name = "CHAIN_RLP_PATH",
+            help = "Path to the mainnet-mix RLP chain fixture (e.g. fixtures/pgo/chain.rlp)"
+        )]
+        chain: PathBuf,
+        #[arg(long = "phase", required = true, value_enum)]
+        phase: crate::pgo_train::PgoTrainPhase,
+    },
+    #[command(
         name = "export",
         about = "Export blocks in the current chain into a file in rlp encoding"
     )]
@@ -1048,6 +1071,10 @@ impl Subcommand {
                     with_bal.as_deref(),
                 )
                 .await?;
+            }
+            Subcommand::PgoTrain { dir, chain, phase } => {
+                let genesis = network.get_genesis()?;
+                crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
             }
             Subcommand::Export { path, first, last } => {
                 export_blocks(&path, &effective_datadir, first, last).await

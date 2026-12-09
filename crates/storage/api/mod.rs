@@ -134,6 +134,13 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(())
     }
 
+    /// Flushes every column family to SST files and compacts them to the bottommost level.
+    /// Used by offline tooling (such as PGO training DB seeding) to materialize real L6 SST
+    /// files, Ribbon/Bloom filters, and BlobDB files before reopening the store.
+    fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Returns per-column-family and DB-wide RocksDB observability stats, or
     /// `None` for backends that don't expose them (e.g. in-memory).
     fn db_stats(&self) -> Option<RocksDbStats> {

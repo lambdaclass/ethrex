@@ -74,6 +74,7 @@ pub mod ipc;
 pub mod ipc;
 mod mempool;
 mod net;
+pub mod pgo_train;
 mod response;
 pub mod rpc;
 mod server;

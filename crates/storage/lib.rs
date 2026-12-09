@@ -98,7 +98,7 @@ pub use store::{
     default_rocksdb_block_cache_size, detected_memory_limit_bytes, encode_code,
     flat_state_cache_budget_for, has_valid_db, hash_address, hash_key, read_chain_id_from_db,
     rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
-    thread_trie_root_wait_us,
+    thread_trie_root_wait_us, verify_pgo_seed_db_read_only,
 };
 pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
 

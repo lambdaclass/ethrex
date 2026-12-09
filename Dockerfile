@@ -153,8 +153,8 @@ COPY --link Cargo.toml Cargo.lock ./
 COPY --link .cargo ./.cargo
 # Only these fixture subdirs are needed at build time: genesis/ and keys/ are
 # embedded via include_str!/include_bytes!, and fixtures/pgo/ (544 KB, non-LFS)
-# is the deterministic 24-block Osaka mainnet-mix PGO training workload (~208 Mgas
-# by gas used: ~64% DeFi/EVM, ~9% precompiles, ~27% state/trie + transfers).
+# provides the Osaka base genesis + system contracts used by `ethrex pgo-train`
+# (and the post-build smoke test).
 COPY --link fixtures/genesis ./fixtures/genesis
 COPY --link fixtures/keys ./fixtures/keys
 COPY --link fixtures/pgo ./fixtures/pgo
@@ -197,11 +197,11 @@ case "$PGO" in
         unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 
         cleanup() {
-            rm -rf /tmp/pgo-target /tmp/pgo-raw /tmp/pgo-db /tmp/pgo.profdata /tmp/pgo-train.log
+            rm -rf /tmp/pgo-target /tmp/pgo-raw /tmp/pgo-seed-raw /tmp/pgo-db /tmp/pgo.profdata /tmp/pgo-seed.log /tmp/pgo-train.log
         }
         trap cleanup EXIT
         cleanup
-        mkdir -p /tmp/pgo-raw /tmp/pgo-db
+        mkdir -p /tmp/pgo-raw /tmp/pgo-seed-raw
 
         # Pass 1: build instrumented binary in an isolated target dir so /ethrex/target
         # is untouched. Passing --target and --config target.<triple>.rustflags=[...]
@@ -216,27 +216,45 @@ case "$PGO" in
                 ${IO_URING_FLAGS:-} ${BUILD_FLAGS:-}
 
         # Belt-and-suspenders: clear /tmp/pgo-raw before training so only the
-        # training run's profiles can be merged.
-        rm -rf /tmp/pgo-raw
-        mkdir -p /tmp/pgo-raw
+        # steady-state training run's profiles can be merged.
+        rm -rf /tmp/pgo-raw /tmp/pgo-seed-raw
+        mkdir -p /tmp/pgo-raw /tmp/pgo-seed-raw
 
-        # Train on the compact mainnet-mix Osaka block-import workload. Pin global
-        # Rayon/Tokio pools so worker counts stay bounded across builders, and assert
-        # all 24 blocks imported through the canonical tip hash.
+        # Phase 1 (unmerged seed): materialize two SST-backed Osaka DBs (complete FlatKeyValue,
+        # L0 Bloom + L6 Ribbon SSTs, BlobDB, LZ4 block SSTs): (1) SST-backed fixtures/pgo/chain.rlp
+        # and (2) deep 8,192-account / 24,576-slot multi-shard SST + full TCO corpus. Discard seed
+        # .profraw so cold-genesis / SST=0 / fkv_complete=false samples never pollute PGO weights.
+        if ! RAYON_NUM_THREADS=4 \
+            TOKIO_WORKER_THREADS=4 \
+            LLVM_PROFILE_FILE="/tmp/pgo-seed-raw/seed-%p-%m.profraw" \
+            "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" \
+                --network /ethrex/fixtures/pgo/genesis.json \
+                pgo-train --dir /tmp/pgo-db --chain /ethrex/fixtures/pgo/chain.rlp --phase seed > /tmp/pgo-seed.log 2>&1; then
+            cat /tmp/pgo-seed.log >&2
+            exit 1
+        fi
+        cat /tmp/pgo-seed.log
+        rm -rf /tmp/pgo-seed-raw
+
+        # Phase 2 (profiled steady-state training): reopen both SST-backed DBs with cold
+        # HyperClockCache & active FlatStateCache, replay mainnet-mix fixtures/pgo/chain.rlp
+        # blocks 7..=24 (4 via loopback Auth-RPC + PrewarmedTrieHandoff, 14 via bounded pipeline
+        # at mainnet DB_COMMIT_THRESHOLD) plus 12 lean deep-SST/full-TCO/BlobDB/eth_call blocks.
         if ! RAYON_NUM_THREADS=4 \
             TOKIO_WORKER_THREADS=4 \
             LLVM_PROFILE_FILE="/tmp/pgo-raw/ethrex-%p-%m.profraw" \
             "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" \
-                --datadir /tmp/pgo-db \
                 --network /ethrex/fixtures/pgo/genesis.json \
-                import-bench /ethrex/fixtures/pgo/chain.rlp > /tmp/pgo-train.log 2>&1; then
+                pgo-train --dir /tmp/pgo-db --chain /ethrex/fixtures/pgo/chain.rlp --phase train > /tmp/pgo-train.log 2>&1; then
             cat /tmp/pgo-train.log >&2
             exit 1
         fi
         cat /tmp/pgo-train.log
-        if ! grep -qF "[METRIC] BLOCK 24 0x19ae782d3d95a8c1b692799d8962b5f1ee17da718974b5277e416eb16def1008 " /tmp/pgo-train.log \
-            || ! grep -qF "Import completed blocks=24 " /tmp/pgo-train.log; then
-            echo "expected 24 imported blocks through canonical tip 0x19ae782d... during PGO training" >&2
+        if ! grep -qF "chain_final_block=24 chain_final_hash=0x19ae782d3d95a8c1b692799d8962b5f1ee17da718974b5277e416eb16def1008 " /tmp/pgo-train.log \
+            || ! grep -qF "final_block=20 final_hash=0x186ec723272ae1f917d85516c4365071d1578a85668afb12e1dd7e1fa09f55d4 " /tmp/pgo-train.log \
+            || ! grep -qF "PGO train completed chain_blocks=18 " /tmp/pgo-train.log \
+            || ! grep -qF "fkv_complete=true " /tmp/pgo-train.log; then
+            echo "expected SST-backed PGO training canonical tips 0x19ae782d... and 0x186ec723... with fkv_complete=true" >&2
             exit 1
         fi
 
