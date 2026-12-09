@@ -2726,16 +2726,21 @@ fn parse_ribbon_filter(raw: Option<&str>) -> bool {
     }
 }
 
-/// Default `estimated_entry_charge` passed to RocksDB's `HyperClockCache` (10 KiB).
+/// Default `estimated_entry_charge` passed to RocksDB's `HyperClockCache` (8 KiB).
 ///
 /// Passing a non-zero estimate selects RocksDB's `FixedHyperClockTable` (flat open-addressed
 /// probing without `AutoHyperClockTable`'s chained buckets, `SplitForGrow` resize locks, or
-/// ~1.92 GiB virtual mmap reservation). At 10 KiB, RocksDB's `CalcHashBits` allocates 32,768
-/// slots per shard (2,097,152 total slots, 128 MiB metadata = 1.0–1.25% of capacity) across
-/// both the 10 GiB constrained-host and 12 GiB default mainnet caches, providing 2.2–2.7×
-/// headroom for 16 KiB trie/flat-KV blocks and >= 68% capacity fill at 10 GiB (>= 57% at
-/// 12 GiB) even on pure 4 KiB blocks.
-const DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE: usize = 10 * 1024;
+/// ~1.92 GiB virtual mmap reservation). Matching the 8 KiB data block size of the 4 state/trie
+/// CFs keeps `SIGMA` 10 GiB constrained-host hot caches (`10,176 MiB`, 64 shards) at
+/// `hash_bits = 15` (32,768 slots/shard, 128 MiB metadata = 1.26% of hot capacity, ~62%
+/// pure-8 KiB load, zero metadata tax on uncompacted 16 KiB DBs; operators with unusually
+/// code-heavy 4 KiB workloads can override via `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE=6144`)
+/// while stepping `UTILITY` 12 GiB default mainnet hot caches (`12,160 MiB`) to `hash_bits = 16`
+/// (65,536 slots/shard, 256 MiB metadata = 2.11% of hot capacity, ~37% pure-8 KiB load) and
+/// stepping 512 MiB / 6.4 GiB / 24 GiB (CLI override) caches up by one hash bit so 8 KiB blocks
+/// stay strictly below RocksDB's `kStrictLoadFactor = 0.84` slot eviction ceiling across all
+/// production cache sizes.
+const DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE: usize = 8 * 1024;
 
 /// Minimum non-zero `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` accepted for `FixedHyperClockTable`
 /// (4 KiB, matching the smallest block size configured across ethrex column families).
@@ -2776,7 +2781,7 @@ const MIN_HYPER_CLOCK_ENTRIES_PER_SHARD: usize = 64;
 const HYPER_CLOCK_MIN_SHARD_SIZE: usize = 32 * 1024 * 1024;
 const HYPER_CLOCK_MAX_DEFAULT_SHARD_BITS: u32 = 6;
 
-/// Parses `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` (default 10 KiB; `0` selects
+/// Parses `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE` (default 8 KiB; `0` selects
 /// `AutoHyperClockTable`; non-zero overrides must be within `4 KiB..=64 KiB`) and enforces
 /// per-shard safety bounds for `block_cache_size`.
 fn parse_hyper_clock_entry_charge(raw: Option<&str>, block_cache_size: usize) -> usize {
@@ -3030,7 +3035,7 @@ impl RocksDBBackend {
         // HyperClockCaches rather than LRU caches: a hit takes no shard mutex, so block
         // execution and the threads warming its reads ahead of it, which look up the same
         // hot blocks at the same time, do not queue behind each other on a shard lock.
-        // Passing a non-zero `estimated_entry_charge` (default 10 KiB for caches >= 1 MiB)
+        // Passing a non-zero `estimated_entry_charge` (default 8 KiB for caches >= 1 MiB)
         // selects RocksDB's `FixedHyperClockTable` (flat open-addressed probing without
         // `AutoHyperClockTable`'s chained buckets, `SplitForGrow` resize locks, or ~1.92 GiB
         // virtual mmap reservation). Opt out back to `AutoHyperClockTable` via
@@ -3176,7 +3181,14 @@ impl RocksDBBackend {
                     cf_opts.set_memtable_prefix_bloom_ratio(0.02);
                     cf_opts.set_memtable_whole_key_filtering(true);
 
-                    block_opts.set_block_size(16 * 1024); // 16KB
+                    // 8 KiB data blocks halve cold-miss read amplification and roughly double
+                    // distinct cached blocks in bounded caches; `index_block_restart_interval = 8`
+                    // delta-encodes index keys so SST index size shrinks below the legacy 16 KiB
+                    // `r=1` baseline while keeping binary search fast. Forward/backward compatible:
+                    // RocksDB reads restart metadata from each SST footer, so mixed 16 KiB L6 and
+                    // 8 KiB `r=8` L0..L5 SSTs and binary downgrade work seamlessly.
+                    block_opts.set_block_size(8 * 1024); // 8KB
+                    block_opts.set_index_block_restart_interval(8);
                     configure_state_filter(&mut block_opts);
                 }
                 ACCOUNT_FLATKEYVALUE | STORAGE_FLATKEYVALUE => {
@@ -3190,7 +3202,9 @@ impl RocksDBBackend {
                     cf_opts.set_memtable_prefix_bloom_ratio(0.02);
                     cf_opts.set_memtable_whole_key_filtering(true);
 
-                    block_opts.set_block_size(16 * 1024); // 16KB
+                    // Match the 8 KiB `r=8` SST layout used for state trie CFs above.
+                    block_opts.set_block_size(8 * 1024); // 8KB
+                    block_opts.set_index_block_restart_interval(8);
                     configure_state_filter(&mut block_opts);
                 }
                 ACCOUNT_CODES | ACCOUNT_CODE_METADATA => {
@@ -4614,7 +4628,7 @@ pub(crate) mod tests {
     use ethrex_rlp::decode::RLPDecode;
 
     /// Modest block-cache size for unit tests where production 12 GiB sizing is incidental,
-    /// avoiding 128 MiB of eager `FixedHyperClockTable` metadata per parallel test DB.
+    /// avoiding 128–256 MiB of eager `FixedHyperClockTable` metadata per parallel test DB.
     const TEST_ROCKSDB_BLOCK_CACHE_SIZE: usize = 8 * 1024 * 1024;
 
     #[test]
@@ -8562,12 +8576,12 @@ pub(crate) mod tests {
         const MIB: usize = 1024 * KIB;
         const GIB: usize = 1024 * MIB;
 
-        // Default 10 KiB across test (8/16 MiB) and production (512 MiB, 10 GiB, 12 GiB) caches.
+        // Default 8 KiB across test (8/16 MiB) and production (512 MiB, 10 GiB, 12 GiB) caches.
         for cap in [8 * MIB, 16 * MIB, 512 * MIB, 10 * GIB, 12 * GIB] {
             assert_eq!(
                 parse_hyper_clock_entry_charge(None, cap),
                 DEFAULT_HYPER_CLOCK_ESTIMATED_ENTRY_CHARGE,
-                "expected 10 KiB fixed table for capacity {cap}"
+                "expected 8 KiB fixed table for capacity {cap}"
             );
             assert_eq!(
                 parse_hyper_clock_entry_charge(Some("0"), cap),
@@ -8613,7 +8627,7 @@ pub(crate) mod tests {
             64 * KIB
         );
 
-        // Unparseable or out-of-range (< 4 KiB or > 64 KiB) overrides fall back to default (10 KiB).
+        // Unparseable or out-of-range (< 4 KiB or > 64 KiB) overrides fall back to default (8 KiB).
         for bad in [
             "abc",
             "-1",
@@ -8679,7 +8693,7 @@ pub(crate) mod tests {
     #[test]
     fn open_handles_tiny_test_and_production_block_cache_sizes() {
         // Exercise tiny positive capacities (Auto fallback), test sizes (8/16 MiB Fixed),
-        // and the 512 MiB production floor (Fixed with 5 MiB upfront metadata across the hot
+        // and the 512 MiB production floor (Fixed with 9 MiB upfront metadata across the hot
         // and cold caches).
         for cap in [
             1,
@@ -8695,16 +8709,16 @@ pub(crate) mod tests {
 
             let initial_stats = backend.db_stats().expect("initial db_stats");
             if cap == crate::store::MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES {
-                // 512 MiB = 448 MiB hot (8 shards × 8,192 slots × 64 B = 4 MiB) + 64 MiB cold
-                // (2 shards × 8,192 slots × 64 B = 1 MiB) = exactly 5 MiB upfront Fixed metadata.
+                // 512 MiB = 448 MiB hot (8 shards × 16,384 slots × 64 B = 8 MiB) + 64 MiB cold
+                // (2 shards × 8,192 slots × 64 B = 1 MiB) = exactly 9 MiB upfront Fixed metadata.
                 assert_eq!(
                     initial_stats.block_cache_usage_bytes,
-                    5 * 1024 * 1024,
-                    "expected 5 MiB FixedHyperClockTable upfront metadata at 512 MiB"
+                    9 * 1024 * 1024,
+                    "expected 9 MiB FixedHyperClockTable upfront metadata at 512 MiB"
                 );
             }
 
-            // Write and flush across both 4 KiB (`ACCOUNT_CODES`) and 16 KiB (`ACCOUNT_TRIE_NODES`)
+            // Write and flush across both 4 KiB (`ACCOUNT_CODES`) and 8 KiB (`ACCOUNT_TRIE_NODES`)
             // CFs, then read back twice to exercise block cache admission and lookup.
             let mut wb = backend.begin_write().expect("begin_write");
             wb.put_batch(ACCOUNT_CODES, vec![(vec![0x11; 32], vec![0xaa; 512])])
@@ -8807,21 +8821,21 @@ pub(crate) mod tests {
 
         match mode.as_str() {
             "fixed" => {
-                // At 16 MiB and 10 KiB estimated entry charge, FixedHyperClockTable allocates
-                // 2,048 slots * 64 B = 128 KiB for the 14 MiB hot cache plus 512 slots * 64 B =
-                // 32 KiB for the 2 MiB cold cache (1 shard each) = 160 KiB upfront metadata on
+                // At 16 MiB and 8 KiB estimated entry charge, FixedHyperClockTable allocates
+                // 4,096 slots * 64 B = 256 KiB for the 14 MiB hot cache plus 512 slots * 64 B =
+                // 32 KiB for the 2 MiB cold cache (1 shard each) = 288 KiB upfront metadata on
                 // an empty DB.
                 assert_eq!(
                     stats.block_cache_usage_bytes,
-                    160 * 1024,
-                    "expected FixedHyperClockTable 160 KiB upfront metadata at 16 MiB, got {}",
+                    288 * 1024,
+                    "expected FixedHyperClockTable 288 KiB upfront metadata at 16 MiB, got {}",
                     stats.block_cache_usage_bytes
                 );
             }
             "auto" => {
                 // AutoHyperClockTable starts with a single memory page per cache (4 KiB on
                 // x86_64, up to 64 KiB on 64 KiB page systems), so the hot and cold caches hold
-                // at most 128 KiB, below FixedHyperClockTable's 160 KiB.
+                // at most 128 KiB, below FixedHyperClockTable's 288 KiB.
                 assert!(
                     stats.block_cache_usage_bytes > 0
                         && stats.block_cache_usage_bytes <= 2 * 64 * 1024,
@@ -8856,5 +8870,572 @@ pub(crate) mod tests {
         );
 
         println!("ROCKSDB_HCC_CHILD_OK:{mode}");
+    }
+
+    #[test]
+    fn state_and_trie_8kb_r8_mixed_sst_and_rollback_compatibility() {
+        const STATE_TRIE_CFS: [&str; 4] = [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+        ];
+        // Write enough multi-block data per CF (> 90 KiB) so both the legacy 16 KiB r=1 L6
+        // SSTs (> 5 data blocks) and the new 8 KiB r=8 L0 SSTs (> 14 data blocks, spanning
+        // multiple restart groups of 8) exercise multi-block index binary search and restart
+        // intervals.
+        const INITIAL_KEYS: usize = 320;
+        const OVERWRITE_KEYS: usize = 120;
+        const NEW_KEYS: usize = 320;
+        const ACCOUNTS: usize = 8;
+
+        fn open_legacy_16kb_r1_db(path: &Path) -> DBWithThreadMode<MultiThreaded> {
+            let mut db_opts = Options::default();
+            db_opts.create_if_missing(true);
+            db_opts.create_missing_column_families(true);
+            db_opts.set_num_levels(ROCKSDB_NUM_LEVELS as i32);
+            db_opts.set_level_compaction_dynamic_level_bytes(true);
+            let existing = DBWithThreadMode::<MultiThreaded>::list_cf(&db_opts, path)
+                .unwrap_or_else(|_| vec!["default".to_string()]);
+            let mut cf_names: HashSet<String> = existing.into_iter().collect();
+            cf_names.extend(TABLES.iter().map(|t| (*t).to_string()));
+            let descriptors: Vec<ColumnFamilyDescriptor> = cf_names
+                .into_iter()
+                .map(|name| {
+                    let mut cf_opts = Options::default();
+                    cf_opts.set_compression_type(rocksdb::DBCompressionType::None);
+                    let mut block_opts = BlockBasedOptions::default();
+                    match name.as_str() {
+                        ACCOUNT_TRIE_NODES | STORAGE_TRIE_NODES | ACCOUNT_FLATKEYVALUE
+                        | STORAGE_FLATKEYVALUE => {
+                            block_opts.set_block_size(16 * 1024);
+                            block_opts.set_index_block_restart_interval(1);
+                            block_opts
+                                .set_hybrid_ribbon_filter(10.0, (ROCKSDB_NUM_LEVELS - 1) as i32);
+                            block_opts.set_optimize_filters_for_memory(true);
+                        }
+                        TRANSACTION_LOCATIONS => {
+                            cf_opts.set_merge_operator_associative(
+                                "tx_locations_merge",
+                                tx_locations_merge_op,
+                            );
+                            block_opts.set_block_size(16 * 1024);
+                        }
+                        ACCOUNT_CODES => {
+                            cf_opts.set_enable_blob_files(true);
+                            cf_opts.set_min_blob_size(32);
+                            block_opts.set_block_size(4 * 1024);
+                        }
+                        _ => {
+                            block_opts.set_block_size(16 * 1024);
+                        }
+                    }
+                    cf_opts.set_block_based_table_factory(&block_opts);
+                    ColumnFamilyDescriptor::new(name, cf_opts)
+                })
+                .collect();
+            DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(&db_opts, path, descriptors)
+                .expect("open legacy 16 KiB r=1 RocksDB")
+        }
+
+        fn make_key(table: &str, idx: usize) -> Vec<u8> {
+            if table == STORAGE_FLATKEYVALUE {
+                // Realistic 64-byte (account_hash || slot_hash) layout so prefix_iterator
+                // over the 32-byte account prefix exercises multi-block seeks.
+                let mut key = vec![0u8; 64];
+                let acc = (idx % ACCOUNTS) as u64;
+                let slot = (idx / ACCOUNTS) as u64;
+                key[0..8].copy_from_slice(&acc.to_be_bytes());
+                key[32..40].copy_from_slice(&slot.to_be_bytes());
+                key
+            } else {
+                let mut key = vec![0u8; 32];
+                key[0..8].copy_from_slice(&(idx as u64).to_be_bytes());
+                key[8] = table.as_bytes()[0];
+                key
+            }
+        }
+
+        fn make_val(tag: u8, idx: usize) -> Vec<u8> {
+            let mut val = vec![tag ^ (idx as u8); 280];
+            val[0..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            val[8] = tag;
+            val
+        }
+
+        fn parse_table_prop(props: &str, key: &str) -> u64 {
+            props
+                .split(';')
+                .find_map(|field| field.trim().strip_prefix(key))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Seed legacy L6 SSTs with 16 KiB block_size and index_block_restart_interval = 1.
+        {
+            let raw = open_legacy_16kb_r1_db(dir.path());
+            for table in STATE_TRIE_CFS {
+                let cf = raw.cf_handle(table).expect("cf");
+                for idx in 0..INITIAL_KEYS {
+                    raw.put_cf(&cf, make_key(table, idx), make_val(0x10, idx))
+                        .expect("put legacy");
+                }
+                raw.flush_cf(&cf).expect("flush legacy");
+                raw.compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
+                let l6_files: u64 = raw
+                    .property_value_cf(&cf, "rocksdb.num-files-at-level6")
+                    .expect("prop l6")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                assert!(
+                    l6_files >= 1,
+                    "expected compacted legacy 16 KiB r=1 SST at L6 for {table}, got {l6_files}"
+                );
+            }
+        }
+
+        // 2. Reopen with RocksDBBackend (8 KiB + index_block_restart_interval = 8), verify
+        //    legacy L6 reads, then write overwrites + new keys into L0 8 KiB r=8 SSTs.
+        {
+            let backend = RocksDBBackend::open(dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE)
+                .expect("open RocksDBBackend over legacy 16 KiB r=1 DB");
+
+            let view = backend.begin_read().expect("begin_read");
+            for table in STATE_TRIE_CFS {
+                let sample_keys: Vec<Vec<u8>> = (0..INITIAL_KEYS)
+                    .step_by(17)
+                    .map(|i| make_key(table, i))
+                    .collect();
+                let key_refs: Vec<&[u8]> = sample_keys.iter().map(Vec::as_slice).collect();
+                let results = view.multi_get(table, &key_refs);
+                for (i, res) in (0..INITIAL_KEYS).step_by(17).zip(results) {
+                    assert_eq!(
+                        res.expect("multi_get legacy L6"),
+                        Some(make_val(0x10, i)),
+                        "legacy L6 mismatch in {table} idx={i}"
+                    );
+                }
+            }
+            drop(view);
+
+            let mut wb = backend.begin_write().expect("begin_write");
+            for table in STATE_TRIE_CFS {
+                let mut batch = Vec::with_capacity(OVERWRITE_KEYS + NEW_KEYS);
+                for idx in 0..OVERWRITE_KEYS {
+                    batch.push((make_key(table, idx), make_val(0x20, idx)));
+                }
+                for idx in INITIAL_KEYS..(INITIAL_KEYS + NEW_KEYS) {
+                    batch.push((make_key(table, idx), make_val(0x30, idx)));
+                }
+                wb.put_batch(table, batch).expect("put_batch 8KB r=8");
+            }
+            wb.commit().expect("commit 8KB r=8");
+
+            for table in STATE_TRIE_CFS {
+                let cf = backend.db.cf_handle_fast(table).expect("cf");
+                backend.db.flush_cf(cf.as_cf()).expect("flush L0 8KB r=8");
+                let l0_files: u64 = backend
+                    .db
+                    .property_value_cf(cf.as_cf(), "rocksdb.num-files-at-level0")
+                    .expect("prop l0")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let l6_files: u64 = backend
+                    .db
+                    .property_value_cf(cf.as_cf(), "rocksdb.num-files-at-level6")
+                    .expect("prop l6")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                assert!(
+                    l0_files >= 1 && l6_files >= 1,
+                    "expected mixed L0 (8 KiB r=8) + L6 (16 KiB r=1) files in {table}, got L0={l0_files} L6={l6_files}"
+                );
+            }
+
+            // Verify bit-exact reads across overwritten L0, untouched L6, new L0, and absent keys
+            // on the normal read-write backend (point get, multi_get, and prefix_iterator).
+            let view = backend.begin_read().expect("begin_read mixed");
+            for table in STATE_TRIE_CFS {
+                let mut all_keys = Vec::with_capacity(INITIAL_KEYS + NEW_KEYS + 1);
+                for idx in 0..(INITIAL_KEYS + NEW_KEYS) {
+                    all_keys.push(make_key(table, idx));
+                }
+                all_keys.push(make_key(table, INITIAL_KEYS + NEW_KEYS + 99));
+                let key_refs: Vec<&[u8]> = all_keys.iter().map(Vec::as_slice).collect();
+                let mg = view.multi_get(table, &key_refs);
+                for idx in 0..(INITIAL_KEYS + NEW_KEYS) {
+                    let expected = if idx < OVERWRITE_KEYS {
+                        make_val(0x20, idx)
+                    } else if idx < INITIAL_KEYS {
+                        make_val(0x10, idx)
+                    } else {
+                        make_val(0x30, idx)
+                    };
+                    assert_eq!(
+                        view.get(table, &all_keys[idx]).expect("get mixed"),
+                        Some(expected.clone()),
+                        "mixed point-get mismatch in {table} idx={idx}"
+                    );
+                    assert_eq!(
+                        mg[idx].as_ref().expect("multi_get mixed"),
+                        &Some(expected),
+                        "mixed multi_get mismatch in {table} idx={idx}"
+                    );
+                }
+                assert_eq!(
+                    mg[INITIAL_KEYS + NEW_KEYS]
+                        .as_ref()
+                        .expect("multi_get absent"),
+                    &None,
+                    "expected None for absent key in {table}"
+                );
+            }
+
+            // Exercise prefix_iterator over STORAGE_FLATKEYVALUE across mixed L0 (8KB r=8) + L6 (16KB r=1).
+            for acc in 0..ACCOUNTS {
+                let mut prefix = vec![0u8; 32];
+                prefix[0..8].copy_from_slice(&(acc as u64).to_be_bytes());
+                let seen: Vec<(Vec<u8>, Vec<u8>)> = view
+                    .prefix_iterator(STORAGE_FLATKEYVALUE, &prefix)
+                    .expect("prefix_iterator mixed")
+                    .map(|r| {
+                        let (k, v) = r.expect("iter item");
+                        (k.to_vec(), v.to_vec())
+                    })
+                    .take_while(|(k, _)| k.starts_with(&prefix))
+                    .collect();
+                let expected_count = (0..(INITIAL_KEYS + NEW_KEYS))
+                    .filter(|i| i % ACCOUNTS == acc)
+                    .count();
+                assert_eq!(
+                    seen.len(),
+                    expected_count,
+                    "prefix_iterator count mismatch for account {acc}"
+                );
+                for (k, v) in seen {
+                    let slot = u64::from_be_bytes(k[32..40].try_into().unwrap()) as usize;
+                    let idx = slot * ACCOUNTS + acc;
+                    let expected = if idx < OVERWRITE_KEYS {
+                        make_val(0x20, idx)
+                    } else if idx < INITIAL_KEYS {
+                        make_val(0x10, idx)
+                    } else {
+                        make_val(0x30, idx)
+                    };
+                    assert_eq!(v, expected, "prefix_iterator value mismatch idx={idx}");
+                }
+            }
+        }
+
+        // 3. Reopen read-only (`open_read_only`) and verify mixed L0 (8KB r=8) + L6 (16KB r=1)
+        //    reads remain 100% bit-exact.
+        {
+            let ro = RocksDBBackend::open_read_only(dir.path()).expect("open_read_only mixed");
+            let ro_view = ro.begin_read().expect("ro begin_read");
+            for table in STATE_TRIE_CFS {
+                for idx in [
+                    0,
+                    OVERWRITE_KEYS - 1,
+                    OVERWRITE_KEYS,
+                    INITIAL_KEYS - 1,
+                    INITIAL_KEYS,
+                    INITIAL_KEYS + NEW_KEYS - 1,
+                ] {
+                    let expected = if idx < OVERWRITE_KEYS {
+                        make_val(0x20, idx)
+                    } else if idx < INITIAL_KEYS {
+                        make_val(0x10, idx)
+                    } else {
+                        make_val(0x30, idx)
+                    };
+                    assert_eq!(
+                        ro_view.get(table, &make_key(table, idx)).expect("ro get"),
+                        Some(expected),
+                        "open_read_only mismatch in {table} idx={idx}"
+                    );
+                }
+            }
+            let mut prefix = vec![0u8; 32];
+            prefix[0..8].copy_from_slice(&3u64.to_be_bytes());
+            let ro_count = ro_view
+                .prefix_iterator(STORAGE_FLATKEYVALUE, &prefix)
+                .expect("ro prefix_iterator")
+                .map(|r| r.expect("ro iter item"))
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .count();
+            assert_eq!(
+                ro_count,
+                (0..(INITIAL_KEYS + NEW_KEYS))
+                    .filter(|i| i % ACCOUNTS == 3)
+                    .count()
+            );
+        }
+
+        // 4. Simulate binary downgrade/rollback: reopen mixed DB with legacy 16 KiB r=1 config,
+        //    verify reads before AND after full compaction rewriting 8 KiB r=8 L0 into 16 KiB r=1.
+        {
+            let legacy = open_legacy_16kb_r1_db(dir.path());
+            for pass in ["pre-compaction", "post-compaction"] {
+                if pass == "post-compaction" {
+                    for table in STATE_TRIE_CFS {
+                        let cf = legacy.cf_handle(table).expect("cf");
+                        legacy.compact_range_cf(&cf, None::<&[u8]>, None::<&[u8]>);
+                    }
+                }
+                for table in STATE_TRIE_CFS {
+                    let cf = legacy.cf_handle(table).expect("cf");
+                    for idx in 0..(INITIAL_KEYS + NEW_KEYS) {
+                        let expected = if idx < OVERWRITE_KEYS {
+                            make_val(0x20, idx)
+                        } else if idx < INITIAL_KEYS {
+                            make_val(0x10, idx)
+                        } else {
+                            make_val(0x30, idx)
+                        };
+                        assert_eq!(
+                            legacy
+                                .get_cf(&cf, make_key(table, idx))
+                                .expect("rollback get"),
+                            Some(expected),
+                            "rollback ({pass}) mismatch in {table} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Verify on fresh DBs that newly flushed state/trie CFs write ~8 KiB data blocks with
+        //    smaller delta-encoded index blocks (`index_block_restart_interval = 8`) than legacy
+        //    16 KiB `r=1`, while untouched CFs (e.g. CANONICAL_BLOCK_HASHES) remain ~16 KiB.
+        let fresh_dir = tempfile::tempdir().expect("fresh tempdir");
+        let fresh_legacy_dir = tempfile::tempdir().expect("fresh legacy tempdir");
+        let fresh = RocksDBBackend::open(fresh_dir.path(), TEST_ROCKSDB_BLOCK_CACHE_SIZE)
+            .expect("open fresh RocksDBBackend");
+        let fresh_legacy = open_legacy_16kb_r1_db(fresh_legacy_dir.path());
+        let mut wb = fresh.begin_write().expect("begin_write fresh");
+        for table in [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+            CANONICAL_BLOCK_HASHES,
+        ] {
+            let batch: Vec<(Vec<u8>, Vec<u8>)> = (0..512)
+                .map(|i| (make_key(table, i), make_val(0x44, i)))
+                .collect();
+            if STATE_TRIE_CFS.contains(&table) {
+                let legacy_cf = fresh_legacy.cf_handle(table).expect("legacy cf");
+                for (k, v) in &batch {
+                    fresh_legacy
+                        .put_cf(&legacy_cf, k, v)
+                        .expect("put fresh legacy");
+                }
+                fresh_legacy
+                    .flush_cf(&legacy_cf)
+                    .expect("flush fresh legacy");
+            }
+            wb.put_batch(table, batch).expect("put_batch fresh");
+        }
+        wb.commit().expect("commit fresh");
+
+        fn parse_index_block_size(props: &str) -> u64 {
+            props
+                .split(';')
+                .find_map(|field| {
+                    let trimmed = field.trim();
+                    if trimmed.starts_with("index block size") {
+                        trimmed
+                            .split_once('=')
+                            .and_then(|(_, v)| v.trim().parse().ok())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0)
+        }
+
+        for table in STATE_TRIE_CFS {
+            let cf = fresh.db.cf_handle_fast(table).expect("cf");
+            fresh.db.flush_cf(cf.as_cf()).expect("flush fresh state cf");
+            let props = fresh
+                .db
+                .property_value_cf(cf.as_cf(), "rocksdb.aggregated-table-properties")
+                .expect("props")
+                .expect("props string");
+            let data_size = parse_table_prop(&props, "data block size=");
+            let num_blocks = parse_table_prop(&props, "# data blocks=");
+            let new_idx_size = parse_index_block_size(&props);
+            assert!(
+                num_blocks >= 16,
+                "expected >= 16 data blocks for 8 KiB {table}, got {num_blocks} ({props})"
+            );
+            let avg_block = data_size / num_blocks;
+            assert!(
+                (6 * 1024..=10 * 1024).contains(&avg_block),
+                "expected ~8 KiB avg data block size for {table}, got {avg_block} B"
+            );
+
+            let legacy_cf = fresh_legacy.cf_handle(table).expect("legacy cf");
+            let legacy_props = fresh_legacy
+                .property_value_cf(&legacy_cf, "rocksdb.aggregated-table-properties")
+                .expect("legacy props")
+                .expect("legacy props string");
+            let legacy_idx_size = parse_index_block_size(&legacy_props);
+            assert!(
+                new_idx_size > 0 && new_idx_size < legacy_idx_size,
+                "expected 8 KiB r=8 index block ({new_idx_size} B) to shrink below legacy 16 KiB r=1 ({legacy_idx_size} B) for {table}"
+            );
+        }
+        let canon_cf = fresh.db.cf_handle_fast(CANONICAL_BLOCK_HASHES).expect("cf");
+        fresh
+            .db
+            .flush_cf(canon_cf.as_cf())
+            .expect("flush fresh canonical");
+        let canon_props = fresh
+            .db
+            .property_value_cf(canon_cf.as_cf(), "rocksdb.aggregated-table-properties")
+            .expect("canon props")
+            .expect("canon props string");
+        let canon_avg = parse_table_prop(&canon_props, "data block size=")
+            / parse_table_prop(&canon_props, "# data blocks=");
+        assert!(
+            (12 * 1024..=20 * 1024).contains(&canon_avg),
+            "expected untouched CANONICAL_BLOCK_HASHES to remain ~16 KiB blocks, got {canon_avg} B"
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn hyper_clock_cache_sizing_invariants_across_production_tiers() {
+        use crate::store::{
+            MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, rocksdb_block_cache_size_beside_flat_state_for,
+        };
+
+        const KIB: usize = 1024;
+        const GIB: usize = 1024 * MIB;
+        const HANDLE_SIZE_BYTES: usize = 64;
+
+        // Mirror RocksDB's GetDefaultCacheShardBits(capacity, 32 MiB) capped at 64 shards.
+        fn default_num_shards(capacity: usize) -> usize {
+            let mut shard_bits = 0u32;
+            let mut q = capacity / HYPER_CLOCK_MIN_SHARD_SIZE;
+            while q > 1 && shard_bits < HYPER_CLOCK_MAX_DEFAULT_SHARD_BITS {
+                q >>= 1;
+                shard_bits += 1;
+            }
+            1usize << shard_bits
+        }
+
+        // Verify exact FixedHyperClockTable hash_bits, metadata footprint, and slot-load headroom
+        // directly against RocksDB's C++ allocator across all production cache tiers:
+        // - 512 MiB floor
+        // - 16 GiB host (~6.4 GiB)
+        // - SIGMA 32 GiB constrained host (10 GiB: 10,176 MiB hot + 64 MiB cold)
+        // - UTILITY 64 GiB unconstrained host (12 GiB: 12,160 MiB hot + 128 MiB cold)
+        let tiers: [(&str, usize, usize, u32, usize, u32, usize); 4] = [
+            (
+                "512 MiB floor",
+                MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+                cold_block_cache_bytes(MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, Some(8 * GIB)),
+                14,
+                8 * MIB,
+                13,
+                MIB,
+            ),
+            (
+                "16 GiB host (6.4 GiB)",
+                rocksdb_block_cache_size_beside_flat_state_for(Some(16 * GIB)),
+                cold_block_cache_bytes(
+                    rocksdb_block_cache_size_beside_flat_state_for(Some(16 * GIB)),
+                    Some(16 * GIB),
+                ),
+                15,
+                128 * MIB,
+                13,
+                MIB,
+            ),
+            (
+                "SIGMA 32 GiB (10 GiB)",
+                rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB)),
+                cold_block_cache_bytes(
+                    rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB)),
+                    Some(32 * GIB),
+                ),
+                15,
+                128 * MIB,
+                13,
+                MIB,
+            ),
+            (
+                "UTILITY 64 GiB (12 GiB)",
+                rocksdb_block_cache_size_beside_flat_state_for(Some(64 * GIB)),
+                cold_block_cache_bytes(
+                    rocksdb_block_cache_size_beside_flat_state_for(Some(64 * GIB)),
+                    Some(64 * GIB),
+                ),
+                16,
+                256 * MIB,
+                13,
+                2 * MIB,
+            ),
+        ];
+
+        for (
+            label,
+            total_cap,
+            cold_cap,
+            expected_hot_hb,
+            expected_hot_meta,
+            expected_cold_hb,
+            expected_cold_meta,
+        ) in tiers
+        {
+            let hot_cap = total_cap - cold_cap;
+            for (kind, cap, expected_hb, expected_meta) in [
+                ("hot", hot_cap, expected_hot_hb, expected_hot_meta),
+                ("cold", cold_cap, expected_cold_hb, expected_cold_meta),
+            ] {
+                let entry_charge = parse_hyper_clock_entry_charge(None, cap);
+                assert_eq!(
+                    entry_charge,
+                    8 * KIB,
+                    "{label} {kind} cache must select 8 KiB default entry charge"
+                );
+                let cache = Cache::new_hyper_clock_cache(cap, entry_charge);
+                let usage = cache.get_usage();
+                // Drop immediately so peak RSS stays bounded to a single cache's slot table.
+                drop(cache);
+
+                assert_eq!(
+                    usage, expected_meta,
+                    "{label} {kind} FixedHyperClockTable upfront metadata mismatch"
+                );
+                let shards = default_num_shards(cap);
+                let total_slots = usage / HANDLE_SIZE_BYTES;
+                let slots_per_shard = total_slots / shards;
+                assert!(slots_per_shard.is_power_of_two());
+                assert_eq!(
+                    slots_per_shard.trailing_zeros(),
+                    expected_hb,
+                    "{label} {kind} expected hash_bits={expected_hb}"
+                );
+
+                // Even if the entire net cache capacity is filled with pure 8 KiB blocks or a
+                // 7 KiB mixed state+code workload, slot occupancy must stay strictly below
+                // RocksDB's FixedHyperClockTable::kStrictLoadFactor (0.84) eviction ceiling.
+                let net_data_cap = cap - usage;
+                let strict_slot_limit = (total_slots * 84) / 100;
+                for avg_block in [8 * KIB, 7 * KIB] {
+                    let max_entries = net_data_cap / avg_block;
+                    assert!(
+                        max_entries < strict_slot_limit,
+                        "{label} {kind} overflows 84% strict load factor at avg_block={avg_block} B: \
+                         max_entries={max_entries} >= strict_slot_limit={strict_slot_limit}"
+                    );
+                }
+            }
+        }
     }
 }
