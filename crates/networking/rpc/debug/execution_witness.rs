@@ -1,8 +1,48 @@
-use ethrex_common::types::block_execution_witness::RpcExecutionWitness;
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ethrex_common::types::{BlockHash, BlockNumber, block_execution_witness::RpcExecutionWitness};
+use ethrex_storage::{WitnessPublisher, WitnessSlot};
 use serde_json::{Value, value::RawValue};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
-use crate::{RpcApiContext, RpcErr, RpcHandler, types::block_identifier::BlockIdentifier};
+use crate::{
+    RpcApiContext, RpcErr, RpcHandler, response::RpcOutput, rpc::RawRpcHandler,
+    types::block_identifier::BlockIdentifier,
+};
+
+/// Witness builds that may run at once. Each re-executes a block and replays its reads
+/// against its parent's state, so a burst of requests for distinct blocks must not take
+/// every core from block import.
+const MAX_CONCURRENT_WITNESS_BUILDS: usize = 2;
+
+static WITNESS_BUILD_PERMITS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WITNESS_BUILDS)));
+
+/// Witness builds that may wait for a permit at once; beyond them a request fails at once,
+/// so a burst of requests for distinct blocks fails fast instead of queueing behind builds
+/// without bound.
+const MAX_WITNESS_BUILD_QUEUE: usize = 8;
+
+/// How long a witness build waits for a permit before it fails.
+const WITNESS_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Witness builds waiting for a permit now.
+static WITNESS_BUILDS_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Most blocks one `debug_executionWitness` range may span. A range re-executes every block
+/// and keeps the state it reads in memory until its witness is out.
+const MAX_WITNESS_BLOCK_RANGE: u64 = 32;
+
+/// Witness builds started, so tests can count them.
+#[cfg(test)]
+pub(crate) static WITNESS_BUILDS_STARTED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 pub struct ExecutionWitnessRequest {
     pub from: BlockIdentifier,
@@ -35,6 +75,33 @@ impl RpcHandler for ExecutionWitnessRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        output_into_value(self.handle_raw(context).await?)
+    }
+}
+
+impl RawRpcHandler for ExecutionWitnessRequest {
+    /// The witness of one block named by number or as the latest, kept in memory, is
+    /// answered before any await. One such block whose witness is not kept is read, waited
+    /// for or built in a boxed future, without resolving the block again; anything else is
+    /// resolved first.
+    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+        if self.to.is_none()
+            && let Some(number) = self.from.number_in_memory(&context.storage)
+            && let Some(hash) = context.storage.get_canonical_block_hash_sync(number)?
+        {
+            if let Some(json) = context.storage.witness_cache().get(&hash) {
+                return Ok(RpcOutput::Raw(json));
+            }
+            return Box::pin(block_witness_json(&context, Some(number), hash))
+                .await
+                .map(RpcOutput::Raw);
+        }
+        Box::pin(self.serve(context)).await
+    }
+}
+
+impl ExecutionWitnessRequest {
+    async fn serve(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let from_block_number = self
             .from
             .resolve_block_number(&context.storage)
@@ -57,6 +124,11 @@ impl RpcHandler for ExecutionWitnessRequest {
                 "From block number is greater than To block number".to_string(),
             ));
         }
+        if to_block_number - from_block_number >= MAX_WITNESS_BLOCK_RANGE {
+            return Err(RpcErr::InvalidParams(format!(
+                "query exceeds max block range {MAX_WITNESS_BLOCK_RANGE}"
+            )));
+        }
 
         if self.to.is_some() {
             debug!(
@@ -66,53 +138,425 @@ impl RpcHandler for ExecutionWitnessRequest {
             debug!("Requested execution witness for block: {from_block_number}",);
         }
 
-        let mut blocks = Vec::new();
-        for block_number in from_block_number..=to_block_number {
-            let header = context
+        if from_block_number == to_block_number {
+            let hash = context
                 .storage
-                .get_block_header(block_number)?
-                .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
-            let block = context
-                .storage
-                .get_block_by_hash(header.hash())
+                .get_canonical_block_hash(from_block_number)
                 .await?
-                .ok_or(RpcErr::Internal("Could not get block body".to_string()))?;
-            blocks.push(block);
+                .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
+            return block_witness_json(&context, Some(from_block_number), hash)
+                .await
+                .map(RpcOutput::Raw);
         }
 
-        if blocks.len() == 1 {
-            // Check if we have a cached witness for this block
-            // Use raw JSON bytes path to avoid deserialization + re-serialization
-            let block = &blocks[0];
-            if let Some(json_bytes) = context
-                .storage
-                .get_witness_json_bytes(block.header.number, block.hash())?
-            {
-                // Parse directly to Value - witness is already in RPC format
-                return serde_json::from_slice(&json_bytes)
-                    .map_err(|e| RpcErr::Internal(format!("Failed to parse cached witness: {e}")));
+        // A range replays each block on the state the previous one left, storing that state as
+        // it goes (see `Blockchain::generate_witness_for_blocks`), off the async workers. Its
+        // blocks are read there too, once a permit is held, so requests waiting for one hold
+        // no blocks.
+        let permit = build_permit().await?;
+        let storage = context.storage.clone();
+        let blockchain = context.blockchain.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let json = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut blocks = Vec::new();
+            for block_number in from_block_number..=to_block_number {
+                let header = storage
+                    .get_block_header(block_number)?
+                    .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
+                let block = storage
+                    .get_block_by_hash_sync(header.hash())?
+                    .ok_or(RpcErr::Internal("Could not get block body".to_string()))?;
+                blocks.push(block);
+            }
+            let execution_witness = runtime
+                .block_on(blockchain.generate_witness_for_blocks(&blocks))
+                .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
+            let rpc_execution_witness =
+                RpcExecutionWitness::try_from(execution_witness).map_err(|e| {
+                    RpcErr::Internal(format!("Failed to create rpc execution witness {e}"))
+                })?;
+            Ok::<_, RpcErr>(Bytes::from(rpc_execution_witness.to_json_bytes()))
+        })
+        .await
+        .map_err(|e| RpcErr::Internal(format!("Execution witness build failed: {e}")))??;
+        Ok(RpcOutput::Raw(json))
+    }
+}
+
+/// The serialized witness of block `hash`: the one kept in memory, the one being built (by
+/// block import or by another request), or one this request reads from the database or
+/// builds, which every request for the block meanwhile waits for. The block's `number` is
+/// read from its header when not given, and only when the witness is not in memory.
+pub(crate) async fn block_witness_json(
+    context: &RpcApiContext,
+    number: Option<BlockNumber>,
+    hash: BlockHash,
+) -> Result<Bytes, RpcErr> {
+    // A build that ends without a witness (a precomputation dropped behind newer blocks, or
+    // a request that failed) leaves its waiters to try again, once.
+    for _ in 0..2 {
+        match context.storage.witness_cache().slot(hash) {
+            WitnessSlot::Ready(json) => return Ok(json),
+            WitnessSlot::Pending(waiter) => {
+                if let Some(json) = waiter.wait().await {
+                    return Ok(json);
+                }
+            }
+            WitnessSlot::Build(publisher) => {
+                return read_or_build_witness(context, number, publisher).await;
             }
         }
+    }
+    Err(RpcErr::Internal(
+        "Failed to build execution witness".to_string(),
+    ))
+}
 
-        let execution_witness = context
-            .blockchain
-            .generate_witness_for_blocks(&blocks)
-            .await
+async fn read_or_build_witness(
+    context: &RpcApiContext,
+    number: Option<BlockNumber>,
+    publisher: WitnessPublisher,
+) -> Result<Bytes, RpcErr> {
+    let hash = publisher.block_hash();
+    let storage = context.storage.clone();
+    // Store reads, the header's included, run off the async workers.
+    let persisted = tokio::task::spawn_blocking(move || {
+        let number = match number {
+            Some(number) => number,
+            None => {
+                storage
+                    .get_block_header_by_hash(hash)?
+                    .ok_or(RpcErr::Internal("Block not found".to_string()))?
+                    .number
+            }
+        };
+        Ok::<_, RpcErr>(storage.read_persisted_witness_json(number, hash)?)
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("Execution witness read failed: {e}")))??;
+    if let Some(json) = persisted {
+        publisher.publish(json.clone());
+        return Ok(json);
+    }
+
+    let permit = build_permit().await?;
+    let blockchain = context.blockchain.clone();
+    // The build owns the publisher, so it publishes for the requests waiting on it even if
+    // this one goes away.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        #[cfg(test)]
+        WITNESS_BUILDS_STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let json = blockchain
+            .build_block_witness_json(hash)
             .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
+        publisher.publish(json.clone());
+        Ok(json)
+    })
+    .await
+    .map_err(|e| RpcErr::Internal(format!("Execution witness build failed: {e}")))?
+}
 
-        let rpc_execution_witness = RpcExecutionWitness::try_from(execution_witness)
-            .map_err(|e| RpcErr::Internal(format!("Failed to create rpc execution witness {e}")))?;
+async fn build_permit() -> Result<OwnedSemaphorePermit, RpcErr> {
+    acquire_build_permit(
+        &WITNESS_BUILD_PERMITS,
+        &WITNESS_BUILDS_WAITING,
+        MAX_WITNESS_BUILD_QUEUE,
+        WITNESS_PERMIT_WAIT_TIMEOUT,
+    )
+    .await
+}
 
-        serde_json::to_value(rpc_execution_witness)
-            .map_err(|error| RpcErr::Internal(error.to_string()))
+/// A permit of `permits`, at once when one is free. Otherwise the request waits for one, up
+/// to `wait`, unless `max_waiting` requests counted in `waiting` already do, in which case
+/// it fails at once.
+async fn acquire_build_permit(
+    permits: &Arc<Semaphore>,
+    waiting: &AtomicUsize,
+    max_waiting: usize,
+    wait: Duration,
+) -> Result<OwnedSemaphorePermit, RpcErr> {
+    if let Ok(permit) = Arc::clone(permits).try_acquire_owned() {
+        return Ok(permit);
+    }
+    let _waiting = WaitingForPermit::enter(waiting, max_waiting).ok_or_else(|| {
+        RpcErr::LimitExceeded("too many execution witness builds waiting, retry later".to_string())
+    })?;
+    match tokio::time::timeout(wait, Arc::clone(permits).acquire_owned()).await {
+        Ok(permit) => permit.map_err(|e| RpcErr::Internal(e.to_string())),
+        Err(_) => Err(RpcErr::LimitExceeded(
+            "timed out waiting for an execution witness build, retry later".to_string(),
+        )),
+    }
+}
+
+/// A request counted among those waiting for a witness build permit, for as long as it
+/// lives.
+struct WaitingForPermit<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingForPermit<'a> {
+    /// Counts a request in `waiting`, unless `max_waiting` already are.
+    fn enter(waiting: &'a AtomicUsize, max_waiting: usize) -> Option<Self> {
+        waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                (count < max_waiting).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(waiting))
+    }
+}
+
+impl Drop for WaitingForPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The result of a raw handler as a JSON tree, for callers of [`RpcHandler::handle`].
+pub(crate) fn output_into_value(output: RpcOutput) -> Result<Value, RpcErr> {
+    match output {
+        RpcOutput::Value(value) => Ok(value),
+        RpcOutput::Raw(json) => serde_json::from_slice(&json)
+            .map_err(|e| RpcErr::Internal(format!("Failed to parse execution witness: {e}"))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::raw_params;
+    use crate::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest;
+    use crate::test_utils::{TestContext, default_context_with_storage, raw_params};
+    use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+    use ethrex_common::types::{Block, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis};
+    use ethrex_common::{H160, H256};
+    use ethrex_storage::{EngineType, Store};
     use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    /// A context whose store holds `count` blocks built and imported on the execution-api
+    /// genesis, each made canonical, with no witness precomputed.
+    async fn context_with_imported_blocks(count: usize) -> (TestContext, Vec<Block>) {
+        let genesis: Genesis = serde_json::from_str(include_str!(
+            "../../../../fixtures/genesis/execution-api.json"
+        ))
+        .expect("genesis");
+        let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        store
+            .add_initial_state(genesis)
+            .await
+            .expect("genesis state");
+        let context = default_context_with_storage(store.clone()).await;
+        let mut parent = store
+            .get_block_header(0)
+            .expect("genesis header read")
+            .expect("genesis header stored");
+        let mut blocks = Vec::new();
+        for _ in 0..count {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: H160::zero(),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 1,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let template = create_payload(&args, &store, bytes::Bytes::new()).expect("template");
+            let block = context
+                .blockchain
+                .build_payload(template)
+                .expect("payload")
+                .payload;
+            context
+                .blockchain
+                .add_block_pipeline(block.clone(), None)
+                .expect("import");
+            store
+                .forkchoice_update(vec![], block.header.number, block.hash(), None, None)
+                .await
+                .expect("forkchoice");
+            parent = block.header.clone();
+            blocks.push(block);
+        }
+        (context, blocks)
+    }
+
+    fn raw(output: RpcOutput) -> Bytes {
+        match output {
+            RpcOutput::Raw(json) => json,
+            RpcOutput::Value(_) => panic!("a witness is answered as raw JSON"),
+        }
+    }
+
+    /// Requests for a witness wait for the build in flight, whoever started it, instead of
+    /// building it again; concurrent requests for one block, by number and by hash, share a
+    /// single build; and the witness they get is the re-execution reference's, raw or as a
+    /// JSON tree. One test, as builds are counted process-wide.
+    #[tokio::test]
+    async fn witness_requests_share_one_build_and_wait_for_the_build_in_flight() {
+        let (context, blocks) = context_with_imported_blocks(2).await;
+        let builds = || WITNESS_BUILDS_STARTED.load(Ordering::SeqCst);
+
+        // Block 1's witness is being built elsewhere, as a block import builds it.
+        let builds_before = builds();
+        let publisher = context
+            .storage
+            .witness_cache()
+            .begin(blocks[0].hash())
+            .expect("nothing kept or in flight");
+        let waiting = tokio::spawn({
+            let context = (*context).clone();
+            async move {
+                ExecutionWitnessRequest {
+                    from: BlockIdentifier::Number(1),
+                    to: None,
+                }
+                .handle_raw(context)
+                .await
+            }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiting.is_finished(), "the request waits for the build");
+        let published =
+            Bytes::from_static(b"{\"state\":[],\"keys\":[],\"codes\":[],\"headers\":[]}");
+        publisher.publish(published.clone());
+        assert_eq!(
+            raw(waiting.await.expect("join").expect("witness")),
+            published
+        );
+        assert_eq!(builds(), builds_before, "the request built nothing itself");
+
+        // Block 2's witness is neither kept nor in flight: one request builds it, the rest wait.
+        let builds_before = builds();
+        let block_hash = blocks[1].hash();
+        let requests: Vec<_> = (0..8)
+            .map(|index| {
+                let context = (*context).clone();
+                tokio::spawn(async move {
+                    if index % 2 == 0 {
+                        ExecutionWitnessRequest {
+                            from: BlockIdentifier::Number(2),
+                            to: None,
+                        }
+                        .handle_raw(context)
+                        .await
+                    } else {
+                        ExecutionWitnessByBlockHashRequest { block_hash }
+                            .handle_raw(context)
+                            .await
+                    }
+                })
+            })
+            .collect();
+        let mut answers = Vec::new();
+        for request in requests {
+            answers.push(raw(request.await.expect("join").expect("witness")));
+        }
+        assert_eq!(
+            builds() - builds_before,
+            1,
+            "one build serves every request"
+        );
+        let reference = serde_json::to_vec(
+            &RpcExecutionWitness::try_from(
+                context
+                    .blockchain
+                    .generate_witness_for_blocks(&blocks[1..2])
+                    .await
+                    .expect("reference witness"),
+            )
+            .expect("reference rpc witness"),
+        )
+        .expect("serialize");
+        assert!(answers.iter().all(|answer| *answer == reference));
+
+        // Kept in memory now, it is answered as the same JSON tree without another build.
+        let value = ExecutionWitnessRequest {
+            from: BlockIdentifier::Number(2),
+            to: None,
+        }
+        .handle((*context).clone())
+        .await
+        .expect("witness");
+        let expected: Value = serde_json::from_slice(&reference).expect("reference json");
+        assert_eq!(value, expected);
+        assert_eq!(builds() - builds_before, 1);
+    }
+
+    /// A range spanning more than [`MAX_WITNESS_BLOCK_RANGE`] blocks SHALL be rejected
+    /// before any of its blocks is read; one spanning exactly that many is not.
+    #[tokio::test]
+    async fn witness_ranges_over_the_limit_are_rejected_before_reading_blocks() {
+        // Only blocks 0 and 1 are stored, so reading block 2 fails.
+        let (context, _blocks) = context_with_imported_blocks(1).await;
+        let range = |to: u64| ExecutionWitnessRequest {
+            from: BlockIdentifier::Number(0),
+            to: Some(BlockIdentifier::Number(to)),
+        };
+        match range(MAX_WITNESS_BLOCK_RANGE)
+            .handle_raw((*context).clone())
+            .await
+        {
+            Err(RpcErr::InvalidParams(message)) => {
+                assert_eq!(message, "query exceeds max block range 32")
+            }
+            Err(other) => panic!("expected the range limit, got {other:?}"),
+            Ok(_) => panic!("expected the range limit"),
+        }
+        match range(MAX_WITNESS_BLOCK_RANGE - 1)
+            .handle_raw((*context).clone())
+            .await
+        {
+            Err(RpcErr::Internal(message)) => assert_eq!(message, "Could not get block header"),
+            Err(other) => panic!("expected a missing block, got {other:?}"),
+            Ok(_) => panic!("expected a missing block"),
+        }
+    }
+
+    /// A build SHALL get a free permit at once, wait for a busy one only while fewer than
+    /// the queue's bound wait, and fail once its wait runs out.
+    #[tokio::test]
+    async fn witness_build_permits_queue_few_waiters_for_a_bounded_time() {
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        let permits = Arc::new(Semaphore::new(1));
+        let acquire = |wait: Duration| {
+            let permits = permits.clone();
+            async move { acquire_build_permit(&permits, &WAITING, 1, wait).await }
+        };
+        let held = acquire(Duration::from_secs(10))
+            .await
+            .expect("a free permit");
+
+        let waiter = tokio::spawn(acquire(Duration::from_secs(10)));
+        while WAITING.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        match acquire(Duration::from_secs(10)).await {
+            Err(RpcErr::LimitExceeded(message)) => assert!(message.contains("too many")),
+            Err(other) => panic!("expected the queue bound, got {other:?}"),
+            Ok(_) => panic!("expected the queue bound"),
+        }
+        drop(held);
+        let held = waiter
+            .await
+            .unwrap()
+            .expect("the waiter gets the freed permit");
+        assert_eq!(WAITING.load(Ordering::SeqCst), 0);
+
+        match acquire(Duration::from_millis(50)).await {
+            Err(RpcErr::LimitExceeded(message)) => assert!(message.contains("timed out")),
+            Err(other) => panic!("expected the wait to run out, got {other:?}"),
+            Ok(_) => panic!("expected the wait to run out"),
+        }
+        assert_eq!(WAITING.load(Ordering::SeqCst), 0);
+        drop(held);
+    }
 
     /// `debug_executionWitness` with `params: []` used to index `params[0]` past
     /// the end of an empty vector. The panic unwound through the connection task,

@@ -27,6 +27,7 @@ use crate::{
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, BackendTrieDBLocked, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
+    witness_cache::WitnessCache,
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -2598,6 +2599,10 @@ pub struct Store {
     /// Signalled when an input of the node's sync status may have changed: the
     /// canonical head, the sync target, the executed head or the synced flag.
     sync_status_changed: Arc<tokio::sync::watch::Sender<()>>,
+
+    /// Execution witnesses kept serialized, and the witness builds in flight. Shared by
+    /// every clone, so block import and the RPC see the same witnesses.
+    witness_cache: Arc<WitnessCache>,
 
     /// What the forkchoice writes, kept in memory: recent canonical hashes, the safe and
     /// finalized numbers and the head last committed (see [`CanonicalChainCache`]).
@@ -6171,6 +6176,7 @@ impl Store {
             safe_commit_root,
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
+            witness_cache: Arc::default(),
             canonical: Arc::default(),
             background_threads: Default::default(),
         };
@@ -7164,27 +7170,62 @@ impl Store {
         composite_key
     }
 
-    /// Stores a pre-serialized execution witness for a block.
-    ///
-    /// The witness is converted to RPC format (RpcExecutionWitness) before storage
-    /// to avoid expensive `encode_subtrie` traversal on every read. This pre-computes
-    /// the serialization at write time instead of read time.
+    /// Stores the execution witness of a block, serialized as `debug_executionWitness`
+    /// answers with (see [`Self::store_witness_json`]).
     pub fn store_witness(
         &self,
         block_hash: BlockHash,
         block_number: u64,
         witness: ExecutionWitness,
     ) -> Result<(), StoreError> {
-        // Convert to RPC format once at storage time
         let rpc_witness = RpcExecutionWitness::try_from(witness)?;
-        let key = Self::make_witness_key(block_number, &block_hash);
-        let value = serde_json::to_vec(&rpc_witness)?;
-        self.write(EXECUTION_WITNESSES, key, value)?;
-        // Clean up old witnesses (keep only last 128)
-        self.cleanup_old_witnesses(block_number)
+        self.store_witness_json(block_hash, block_number, rpc_witness.to_json_bytes().into())
     }
 
-    fn cleanup_old_witnesses(&self, latest_block_number: u64) -> Result<(), StoreError> {
+    /// Stores the serialized witness of a block: kept in memory first, so requests for it are
+    /// answered at once, then written to the database, dropping the witnesses more than
+    /// [`MAX_WITNESSES`] blocks behind it.
+    pub fn store_witness_json(
+        &self,
+        block_hash: BlockHash,
+        block_number: u64,
+        json: Bytes,
+    ) -> Result<(), StoreError> {
+        self.witness_cache.insert(block_hash, json.clone());
+        self.persist_witness_json(block_hash, block_number, &json)
+    }
+
+    /// Writes the serialized witness of a block to the database, dropping the witnesses more
+    /// than [`MAX_WITNESSES`] blocks behind it. Leaves the in-memory witnesses alone.
+    pub fn persist_witness_json(
+        &self,
+        block_hash: BlockHash,
+        block_number: u64,
+        json: &[u8],
+    ) -> Result<(), StoreError> {
+        let key = Self::make_witness_key(block_number, &block_hash);
+        let mut txn = self.backend.begin_write()?;
+        // The pruning goes in first: a batch grown past the witness's megabytes copies them
+        // again.
+        self.prune_old_witnesses(txn.as_mut(), block_number)?;
+        txn.put(EXECUTION_WITNESSES, &key, json)?;
+        txn.commit()
+    }
+
+    /// The execution witnesses kept serialized in memory, and the witness builds in flight.
+    pub fn witness_cache(&self) -> &Arc<WitnessCache> {
+        &self.witness_cache
+    }
+
+    /// Drops, in `txn`, the witnesses of every block from the oldest one kept up to
+    /// [`MAX_WITNESSES`] blocks behind `latest_block_number`, every fork of each, and records
+    /// where the next pruning starts. The witnesses are dropped by key range, without reading
+    /// them: each is megabytes long.
+    fn prune_old_witnesses(
+        &self,
+        txn: &mut dyn StorageWriteBatch,
+        latest_block_number: u64,
+    ) -> Result<(), StoreError> {
         // If we have less than 128 blocks, no cleanup needed
         if latest_block_number <= MAX_WITNESSES {
             return Ok(());
@@ -7192,44 +7233,23 @@ impl Store {
 
         let threshold = latest_block_number - MAX_WITNESSES;
 
-        if let Some(oldest_block_number) = self.get_oldest_witness_number()? {
-            let prefix = oldest_block_number.to_be_bytes();
-            let mut to_delete = Vec::new();
+        // Witness keys start with the block number, big-endian, so the blocks up to the
+        // threshold, forks included, are one key range.
+        if let Some(oldest_block_number) = self.get_oldest_witness_number()?
+            && oldest_block_number <= threshold
+        {
+            txn.delete_range(
+                EXECUTION_WITNESSES,
+                &oldest_block_number.to_be_bytes(),
+                &(threshold + 1).to_be_bytes(),
+            )?;
+        }
 
-            {
-                let read_txn = self.backend.begin_read()?;
-                let iter = read_txn.prefix_iterator(EXECUTION_WITNESSES, &prefix)?;
-
-                // We may have multiple witnesses for the same block number (forks)
-                for item in iter {
-                    let (key, _value) = item?;
-                    let mut block_number_bytes = [0u8; 8];
-                    block_number_bytes.copy_from_slice(&key[0..8]);
-                    let block_number = u64::from_be_bytes(block_number_bytes);
-                    if block_number > threshold {
-                        break;
-                    }
-                    to_delete.push(key.to_vec());
-                }
-            }
-
-            for key in to_delete {
-                self.delete(EXECUTION_WITNESSES, key)?;
-            }
-        };
-
-        self.update_oldest_witness_number(threshold + 1)?;
-
-        Ok(())
-    }
-
-    fn update_oldest_witness_number(&self, oldest_block_number: u64) -> Result<(), StoreError> {
-        self.write(
+        txn.put(
             MISC_VALUES,
-            b"oldest_witness_block_number".to_vec(),
-            oldest_block_number.to_le_bytes().to_vec(),
-        )?;
-        Ok(())
+            b"oldest_witness_block_number",
+            &(threshold + 1).to_le_bytes(),
+        )
     }
 
     fn get_oldest_witness_number(&self) -> Result<Option<u64>, StoreError> {
@@ -7243,18 +7263,32 @@ impl Store {
         Ok(Some(u64::from_le_bytes(array)))
     }
 
-    /// Returns the raw JSON bytes of a cached witness for a block.
-    ///
-    /// This is the most efficient method for the RPC handler since it avoids
-    /// deserialization and re-serialization. The bytes can be parsed directly
-    /// as a JSON Value for the RPC response.
+    /// The serialized witness of a block, as `debug_executionWitness` answers with: the one
+    /// kept in memory, else the one in the database, which is then kept in memory too.
     pub fn get_witness_json_bytes(
         &self,
         block_number: u64,
         block_hash: BlockHash,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Option<Bytes>, StoreError> {
+        if let Some(json) = self.witness_cache.get(&block_hash) {
+            return Ok(Some(json));
+        }
+        let Some(json) = self.read_persisted_witness_json(block_number, block_hash)? else {
+            return Ok(None);
+        };
+        self.witness_cache.insert(block_hash, json.clone());
+        Ok(Some(json))
+    }
+
+    /// The serialized witness of a block written to the database, without looking at or
+    /// filling the in-memory witnesses.
+    pub fn read_persisted_witness_json(
+        &self,
+        block_number: u64,
+        block_hash: BlockHash,
+    ) -> Result<Option<Bytes>, StoreError> {
         let key = Self::make_witness_key(block_number, &block_hash);
-        self.read(EXECUTION_WITNESSES, key)
+        Ok(self.read(EXECUTION_WITNESSES, key)?.map(Bytes::from))
     }
 
     /// Returns the deserialized RpcExecutionWitness for a block.
@@ -7266,12 +7300,8 @@ impl Store {
         block_number: u64,
         block_hash: BlockHash,
     ) -> Result<Option<RpcExecutionWitness>, StoreError> {
-        let key = Self::make_witness_key(block_number, &block_hash);
-        match self.read(EXECUTION_WITNESSES, key)? {
-            Some(value) => {
-                let witness: RpcExecutionWitness = serde_json::from_slice(&value)?;
-                Ok(Some(witness))
-            }
+        match self.get_witness_json_bytes(block_number, block_hash)? {
+            Some(json) => Ok(Some(serde_json::from_slice(&json)?)),
             None => Ok(None),
         }
     }
@@ -20506,9 +20536,10 @@ mod witness_pruning_tests {
                 .store_witness(hash, number, ExecutionWitness::default())
                 .unwrap()
         };
+        // Pruning applies to the database; the witnesses kept in memory are bounded by bytes.
         let kept = |number: u64, hash: BlockHash| {
             store
-                .get_witness_json_bytes(number, hash)
+                .read_persisted_witness_json(number, hash)
                 .unwrap()
                 .is_some()
         };

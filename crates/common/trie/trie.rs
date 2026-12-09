@@ -239,6 +239,12 @@ impl Trie {
         self.db.as_ref()
     }
 
+    /// The database the trie reads its nodes from, giving up the trie and anything it holds in
+    /// memory.
+    pub fn into_db(self) -> Box<dyn TrieDB> {
+        self.db
+    }
+
     /// Drops the backing [`TrieDB`] synchronously on the caller's thread and returns only the
     /// owned in-memory trie structures (`root`, `pending_removal`, `dirty`) for bounded deferred
     /// deallocation.

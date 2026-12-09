@@ -82,6 +82,7 @@ pub mod store;
 pub mod trie;
 pub mod trie_handoff;
 pub mod utils;
+pub mod witness_cache;
 
 pub use api::{CfStats, RocksDbStats, SpeculativeBatchResult, SstFilterProbe};
 pub use layering::apply_prefix;
@@ -101,6 +102,7 @@ pub use store::{
     thread_trie_root_wait_us, verify_pgo_seed_db_read_only,
 };
 pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
+pub use witness_cache::{WitnessCache, WitnessPublisher, WitnessSlot, WitnessWaiter};
 
 /// Registers the calling persistent thread to run RocksDB batched reads inline (zero-copy pinned
 /// slices without `POOL` channel handoff) when `rocksdb-io-uring` is enabled.

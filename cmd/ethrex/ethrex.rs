@@ -8,7 +8,7 @@ use ethrex_blockchain::Blockchain;
 use ethrex_p2p::{peer_table::PeerTable, types::SharedLocalNode};
 use ethrex_storage::Store;
 use serde::Deserialize;
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -68,7 +68,7 @@ async fn server_shutdown(
     peer_table: PeerTable,
     shared_local_node: SharedLocalNode,
     store: &Store,
-    blockchain: &Blockchain,
+    blockchain: &Arc<Blockchain>,
     p2p_context: &ethrex_p2p::network::P2PContext,
 ) {
     info!("Server shut down started...");
@@ -92,6 +92,14 @@ async fn server_shutdown(
     .is_err()
     {
         tracing::warn!("Auth-RPC server did not finish shutting down before deadline; continuing");
+    }
+    // No block is imported any more: stop the witness builds before the store shuts down, so
+    // none writes to it afterwards. A build already running finishes first.
+    let witness_blockchain = Arc::clone(blockchain);
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || witness_blockchain.shutdown_witness_worker()).await
+    {
+        error!("Failed to stop the execution witness builds: {err}");
     }
     // Drain the persist worker, force-flush the block-data buffer, and fsync the
     // DB. Without this an abrupt exit (e.g. `docker restart -t 0`) loses the
