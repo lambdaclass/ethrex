@@ -47,7 +47,7 @@ inputs:
     required: false
     default: "true"
   pgo:
-    description: "Whether to enable 2-pass Rust PGO ('0' or '1')"
+    description: "Whether to enable 2-pass Rust PGO (plus post-link LLVM BOLT on amd64) ('0' or '1')"
     required: false
     default: "0"
 

@@ -95,6 +95,7 @@ jobs:
 
   pgo-smoke:
     name: PGO Docker build smoke test (${{ matrix.arch }})
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -136,12 +137,53 @@ jobs:
           set -euo pipefail
           meta="$(mktemp)"
           import_log="$(mktemp)"
-          trap 'rm -f "$meta" "$import_log"' EXIT
+          pgo_bin="$(mktemp)"
+          cid=""
+          cleanup_smoke() {
+            if [ -n "$cid" ]; then
+              docker rm -f "$cid" > /dev/null 2>&1 || true
+            fi
+            rm -f "$meta" "$import_log" "$pgo_bin"
+          }
+          trap cleanup_smoke EXIT
 
           # Verify the composite action actually forwarded PGO=1 into the build.
           pgo_label="$(docker image inspect --format '{{ index .Config.Labels "org.ethrex.pgo" }}' ethrex:smoke-pgo)"
           if [ "$pgo_label" != "1" ]; then
             echo "::error::expected org.ethrex.pgo=1 label on ethrex:smoke-pgo, got '$pgo_label'"
+            exit 1
+          fi
+
+          # Verify runtime image minimalism (no bolt packages) and expected BOLT
+          # layout (present on amd64, absent on arm64) with zero unexpected DT_NEEDED.
+          installed_pkgs="$(docker run --rm --entrypoint dpkg-query ethrex:smoke-pgo -W -f='${Package}\n')"
+          if printf '%s\n' "$installed_pkgs" | grep -qi 'bolt'; then
+            echo "::error::runtime image must not contain any bolt packages"
+            exit 1
+          fi
+          cid="$(docker create ethrex:smoke-pgo)"
+          docker cp "$cid:/usr/local/bin/ethrex" "$pgo_bin"
+          docker rm "$cid" > /dev/null
+          cid=""
+          sections="$(LC_ALL=C readelf -S "$pgo_bin")"
+          dynamic="$(LC_ALL=C readelf -d "$pgo_bin")"
+          if [ "${{ matrix.arch }}" = "amd64" ]; then
+            if ! printf '%s\n' "$sections" | grep -q '\.bolt\.org\.text'; then
+              echo "::error::expected BOLT-optimized binary (.bolt.org.text) on amd64 PGO=1 image"
+              exit 1
+            fi
+          else
+            if printf '%s\n' "$sections" | grep -q '\.bolt\.org\.text'; then
+              echo "::error::unexpected BOLT section (.bolt.org.text) on ${{ matrix.arch }} image"
+              exit 1
+            fi
+          fi
+          if ! printf '%s\n' "$sections" | grep -q '\.symtab'; then
+            echo "::error::expected .symtab symbol table to be preserved on ${{ matrix.arch }} PGO=1 image"
+            exit 1
+          fi
+          if printf '%s\n' "$dynamic" | grep -qiE '\(NEEDED\).*(liburing|bolt)'; then
+            echo "::error::unexpected dynamic dependency (liburing/bolt) in ethrex binary"
             exit 1
           fi
 
