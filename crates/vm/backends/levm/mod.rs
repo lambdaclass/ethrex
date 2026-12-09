@@ -3047,8 +3047,20 @@ struct CommittedOverlay {
 #[cfg(feature = "rayon")]
 impl Default for CommittedOverlay {
     fn default() -> Self {
+        Self::from_log(OverlayLog::default())
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl CommittedOverlay {
+    fn from_log(log: OverlayLog) -> Self {
+        debug_assert!(log.commit_id == 0);
+        debug_assert!(log.accounts.is_empty());
+        debug_assert!(log.slots.is_empty());
+        debug_assert!(log.codes.is_empty());
+        debug_assert!(log.cleared_storage.is_empty());
         Self {
-            log: std::sync::RwLock::new(OverlayLog::default()),
+            log: std::sync::RwLock::new(log),
             commit_id: AtomicUsize::new(0),
             published_through_tx: AtomicUsize::new(0),
             has_codes: AtomicBool::new(false),
@@ -3059,10 +3071,7 @@ impl Default for CommittedOverlay {
             done: AtomicBool::new(false),
         }
     }
-}
 
-#[cfg(feature = "rayon")]
-impl CommittedOverlay {
     fn publish(
         &self,
         accounts: &[(Address, OverlayAccount)],
@@ -5548,9 +5557,143 @@ impl Drop for InFlightGuard<'_> {
 #[cfg(feature = "rayon")]
 type UnhintedSeededView = (Arc<[AccountWrite]>, Arc<[SlotWrite]>, U256);
 
+/// Per-thread reusable per-tx VM scratch pools retained across sequential blocks so Core 0
+/// avoids cold stack/memory/initcode/substate allocation at the start of every block.
+struct BlockExecScratch {
+    stack_pool: Vec<Stack>,
+    memory_pool: Vec<Memory>,
+    initcode_pool: Vec<InitcodeBuffer>,
+    substate_pool: Option<Substate>,
+}
+
+impl BlockExecScratch {
+    fn new() -> Self {
+        Self {
+            stack_pool: Vec::with_capacity(STACK_LIMIT),
+            memory_pool: Vec::with_capacity(1),
+            initcode_pool: Vec::new(),
+            substate_pool: None,
+        }
+    }
+}
+
+thread_local! {
+    static BLOCK_EXEC_SCRATCH: std::cell::RefCell<Option<BlockExecScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct BlockExecScratchGuard {
+    scratch: Option<BlockExecScratch>,
+}
+
+impl BlockExecScratchGuard {
+    fn take() -> Self {
+        let scratch = BLOCK_EXEC_SCRATCH
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(BlockExecScratch::new);
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut BlockExecScratch {
+        self.scratch.get_or_insert_with(BlockExecScratch::new)
+    }
+}
+
+impl Drop for BlockExecScratchGuard {
+    fn drop(&mut self) {
+        const MAX_RETAINED_STACKS: usize = 8;
+        const MAX_RETAINED_MEMORIES: usize = 1;
+        const MAX_RETAINED_INITCODES: usize = 2;
+        const MAX_RETAINED_MEMORY_BYTES: usize = 256 * 1024;
+        const MAX_RETAINED_INITCODE_BYTES: usize = 64 * 1024;
+        const MAX_RETAINED_KECCAK_SCRATCH_BYTES: usize = 64 * 1024;
+
+        let Some(mut scratch) = self.scratch.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        scratch.stack_pool.truncate(MAX_RETAINED_STACKS);
+        if scratch.stack_pool.capacity() > STACK_LIMIT {
+            let mut capped = Vec::with_capacity(STACK_LIMIT);
+            capped.append(&mut scratch.stack_pool);
+            scratch.stack_pool = capped;
+        }
+        scratch
+            .memory_pool
+            .retain(|mem| mem.buffer_capacity() <= MAX_RETAINED_MEMORY_BYTES);
+        scratch.memory_pool.truncate(MAX_RETAINED_MEMORIES);
+        if scratch.memory_pool.capacity() > 4 {
+            let mut capped = Vec::with_capacity(1);
+            capped.append(&mut scratch.memory_pool);
+            scratch.memory_pool = capped;
+        }
+        scratch
+            .initcode_pool
+            .retain(|buf| buf.allocated_bytes() <= MAX_RETAINED_INITCODE_BYTES);
+        scratch.initcode_pool.truncate(MAX_RETAINED_INITCODES);
+        if scratch.initcode_pool.capacity() > 8 {
+            let mut capped = Vec::with_capacity(MAX_RETAINED_INITCODES);
+            capped.append(&mut scratch.initcode_pool);
+            scratch.initcode_pool = capped;
+        }
+        if let Some(substate) = scratch.substate_pool.as_mut() {
+            substate.trim_scratch_for_block_pool(MAX_RETAINED_KECCAK_SCRATCH_BYTES);
+        }
+        let _ = BLOCK_EXEC_SCRATCH.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(scratch);
+            }
+        });
+    }
+}
+
+/// Maximum cleared [`WarmedTxs`] shells retained in the global recycler.
+const MAX_RECYCLED_WARMED_TXS: usize = 2;
+/// Hard capacity ceiling for recycled `WarmedTxs.slots` vector.
+const MAX_RECYCLED_WARMED_SLOTS_CAP: usize = 2_048;
+#[cfg(feature = "rayon")]
+const MAX_RECYCLED_OVERLAY_ACCOUNTS_CAP: usize = 4_096;
+#[cfg(feature = "rayon")]
+const MAX_RECYCLED_OVERLAY_SLOTS_CAP: usize = 16_384;
+#[cfg(feature = "rayon")]
+const MAX_RECYCLED_OVERLAY_SMALL_CAP: usize = 1_024;
+
+struct RecycledWarmedTxs {
+    slots: Vec<WarmedSlotEntry>,
+    #[cfg(feature = "rayon")]
+    overlay_log: OverlayLog,
+}
+
+impl RecycledWarmedTxs {
+    fn is_empty(&self) -> bool {
+        #[cfg(feature = "rayon")]
+        let overlay_empty = self.overlay_log.commit_id == 0
+            && self.overlay_log.accounts.is_empty()
+            && self.overlay_log.slots.is_empty()
+            && self.overlay_log.codes.is_empty()
+            && self.overlay_log.cleared_storage.is_empty();
+        #[cfg(not(feature = "rayon"))]
+        let overlay_empty = true;
+        self.slots.is_empty() && overlay_empty
+    }
+}
+
+fn warmed_txs_recycler() -> &'static Mutex<Vec<RecycledWarmedTxs>> {
+    static RECYCLER: Mutex<Vec<RecycledWarmedTxs>> = Mutex::new(Vec::new());
+    &RECYCLER
+}
+
 /// One slot per transaction of a block, filled by the warmer and taken by execution.
 pub struct WarmedTxs {
-    slots: Box<[WarmedSlotEntry]>,
+    slots: Vec<WarmedSlotEntry>,
     /// How many of the block's transactions execution has finished.
     executed: AtomicUsize,
     /// Live committed intra-block state published by execution so idle warmer cores can
@@ -5594,12 +5737,47 @@ pub struct WarmedTxs {
 
 impl WarmedTxs {
     pub fn new(transactions: usize) -> Self {
-        #[cfg(feature = "rayon")]
-        let overlay = Arc::new(CommittedOverlay::default());
-        Self {
-            slots: (0..transactions)
+        Self::from_parts(
+            (0..transactions)
                 .map(|_| WarmedSlotEntry::default())
                 .collect(),
+            #[cfg(feature = "rayon")]
+            OverlayLog::default(),
+        )
+    }
+
+    /// Creates a [`WarmedTxs`] reusing pre-cleared, capacity-capped `slots` and `OverlayLog`
+    /// backing tables from the bounded recycler when available, falling back to [`Self::new`].
+    ///
+    /// Every slot entry, atomic flag, overlay commit counter, and map is freshly initialized so
+    /// zero state or metadata can leak across blocks.
+    pub fn new_pooled(transactions: usize) -> Self {
+        let recycled = warmed_txs_recycler()
+            .try_lock()
+            .ok()
+            .and_then(|mut g| g.pop());
+        let Some(mut recycled) = recycled else {
+            return Self::new(transactions);
+        };
+        debug_assert!(recycled.is_empty());
+        recycled
+            .slots
+            .resize_with(transactions, WarmedSlotEntry::default);
+        Self::from_parts(
+            recycled.slots,
+            #[cfg(feature = "rayon")]
+            recycled.overlay_log,
+        )
+    }
+
+    fn from_parts(
+        slots: Vec<WarmedSlotEntry>,
+        #[cfg(feature = "rayon")] overlay_log: OverlayLog,
+    ) -> Self {
+        #[cfg(feature = "rayon")]
+        let overlay = Arc::new(CommittedOverlay::from_log(overlay_log));
+        Self {
+            slots,
             executed: AtomicUsize::new(0),
             #[cfg(feature = "rayon")]
             read_ahead: Arc::new(ReadAhead::new(overlay.clone())),
@@ -5628,11 +5806,116 @@ impl WarmedTxs {
         }
     }
 
+    /// Clears all warmed transaction payloads and overlay histories off the critical path and
+    /// parks the empty, capacity-capped shell in the bounded recycler for reuse by the next block.
+    ///
+    /// Oversized buffers are dropped rather than pinned; if the recycler is full (or its lock is
+    /// poisoned), `self` is simply dropped.
+    pub fn recycle_or_drop(self) {
+        let recycler = warmed_txs_recycler();
+        let is_full = match recycler.lock() {
+            Ok(guard) => guard.len() >= MAX_RECYCLED_WARMED_TXS,
+            Err(_) => true,
+        };
+        if is_full {
+            drop(self);
+            return;
+        }
+        #[cfg(feature = "rayon")]
+        let Self {
+            mut slots,
+            overlay,
+            read_ahead,
+            ..
+        } = self;
+        #[cfg(not(feature = "rayon"))]
+        let Self { mut slots, .. } = self;
+
+        // Drop `read_ahead` first so it releases its `Arc<CommittedOverlay>` reference before
+        // `Arc::try_unwrap(overlay)`.
+        #[cfg(feature = "rayon")]
+        drop(read_ahead);
+
+        let slots = if slots.capacity() > MAX_RECYCLED_WARMED_SLOTS_CAP {
+            drop(slots);
+            Vec::new()
+        } else {
+            slots.clear();
+            slots
+        };
+
+        #[cfg(feature = "rayon")]
+        let overlay_log = match Arc::try_unwrap(overlay) {
+            Ok(owned) => {
+                let mut log = owned
+                    .log
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner);
+                log.commit_id = 0;
+                if log.accounts.capacity() > MAX_RECYCLED_OVERLAY_ACCOUNTS_CAP {
+                    drop(log.accounts);
+                    log.accounts = SeededHashMap::default();
+                } else {
+                    log.accounts.clear();
+                }
+                if log.slots.capacity() > MAX_RECYCLED_OVERLAY_SLOTS_CAP {
+                    drop(log.slots);
+                    log.slots = SeededHashMap::default();
+                } else {
+                    log.slots.clear();
+                }
+                if log.codes.capacity() > MAX_RECYCLED_OVERLAY_SMALL_CAP {
+                    drop(log.codes);
+                    log.codes = SeededHashMap::default();
+                } else {
+                    log.codes.clear();
+                }
+                if log.cleared_storage.capacity() > MAX_RECYCLED_OVERLAY_SMALL_CAP {
+                    drop(log.cleared_storage);
+                    log.cleared_storage = SeededHashMap::default();
+                } else {
+                    log.cleared_storage.clear();
+                }
+                log
+            }
+            Err(shared) => {
+                drop(shared);
+                OverlayLog::default()
+            }
+        };
+
+        let recycled = RecycledWarmedTxs {
+            slots,
+            #[cfg(feature = "rayon")]
+            overlay_log,
+        };
+        debug_assert!(recycled.is_empty());
+
+        if let Ok(mut guard) = recycler.lock()
+            && guard.len() < MAX_RECYCLED_WARMED_TXS
+        {
+            guard.push(recycled);
+        }
+    }
+
     /// Finalizes the per-block cold-store classifier sample after both warming and Core-0
     /// execution have completed so all ordinary execution store reads are accounted for before
     /// any deferred cache-hit votes or mode transitions are applied.
     #[cfg(feature = "rayon")]
     pub fn finish_cold_classifier(&self) {
+        // Always release any unconsumed prewarmed write views synchronously after the warmer
+        // thread has joined (for example if the warmer panicked before draining them), so
+        // `WarmedTxs` never carries stale `Arc<[AccountWrite]>` / `Arc<[SlotWrite]>` slices
+        // into `DROP_QUEUE`.
+        let mut views = self
+            .unhinted_seeded_views
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        views.clear();
+        views.shrink_to_fit();
+        drop(views);
+        self.has_unhinted_seeded.store(false, Ordering::Release);
+
         let sampler = self
             .pending_sampler
             .lock()
@@ -5660,7 +5943,7 @@ impl WarmedTxs {
         #[cfg_attr(not(feature = "rayon"), allow(unused_mut))]
         let mut total = alloc_size_bound(
             self.slots
-                .len()
+                .capacity()
                 .saturating_mul(core::mem::size_of::<WarmedSlotEntry>()),
         );
         #[cfg(feature = "rayon")]
@@ -5680,6 +5963,13 @@ impl WarmedTxs {
                         .unwrap_or_else(PoisonError::into_inner)
                         .capacity()
                         .saturating_mul(core::mem::size_of::<usize>()),
+                ))?
+                .checked_add(alloc_size_bound(
+                    self.unhinted_seeded_views
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .capacity()
+                        .saturating_mul(core::mem::size_of::<UnhintedSeededView>()),
                 ))?;
             let log = self
                 .overlay
@@ -5868,6 +6158,32 @@ impl WarmedTxs {
                         .capacity()
                         .saturating_mul(core::mem::size_of::<usize>()),
                 ))?;
+                if total > budget {
+                    return None;
+                }
+            }
+            drop(log);
+            const ARC_HEADER_BYTES: usize = 2 * core::mem::size_of::<usize>();
+            let views = self
+                .unhinted_seeded_views
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (accounts, slots, _) in views.iter() {
+                total = total
+                    .checked_add(alloc_size_bound(
+                        ARC_HEADER_BYTES.saturating_add(
+                            accounts
+                                .len()
+                                .saturating_mul(core::mem::size_of::<AccountWrite>()),
+                        ),
+                    ))?
+                    .checked_add(alloc_size_bound(
+                        ARC_HEADER_BYTES.saturating_add(
+                            slots
+                                .len()
+                                .saturating_mul(core::mem::size_of::<SlotWrite>()),
+                        ),
+                    ))?;
                 if total > budget {
                     return None;
                 }
@@ -10234,13 +10550,13 @@ impl LEVM {
         let base_blob_fee_per_gas =
             get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
 
-        let mut shared_stack_pool = Vec::with_capacity(STACK_LIMIT);
-        // Holds at most one root memory buffer at a time (each tx pops one and reclaims one).
-        let mut shared_memory_pool = Vec::with_capacity(1);
-        // CREATE initcode buffers, reused across txs like the stacks.
-        let mut shared_initcode_pool = Vec::new();
-        // Reusable per-tx Substate hash tables / journal buffers.
-        let mut shared_substate_pool: Option<Substate> = None;
+        let mut block_scratch = BlockExecScratchGuard::take();
+        let BlockExecScratch {
+            stack_pool: shared_stack_pool,
+            memory_pool: shared_memory_pool,
+            initcode_pool: shared_initcode_pool,
+            substate_pool: shared_substate_pool,
+        } = block_scratch.get_mut();
 
         let n_txs = block.body.transactions.len();
         let mut receipts = Vec::with_capacity(n_txs);
@@ -10390,10 +10706,10 @@ impl LEVM {
                         db,
                         vm_type,
                         base_blob_fee_per_gas,
-                        &mut shared_stack_pool,
-                        &mut shared_memory_pool,
-                        &mut shared_initcode_pool,
-                        &mut shared_substate_pool,
+                        shared_stack_pool,
+                        shared_memory_pool,
+                        shared_initcode_pool,
+                        shared_substate_pool,
                         false,
                         false,
                         crypto,
@@ -27933,5 +28249,159 @@ mod read_ahead_retry_tests {
             "previously seen keys must not suppress the retry ladder"
         );
         assert!(stat(&ra.stats.retries) >= 1);
+    }
+
+    static TEST_WARMED_TXS_RECYCLER_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn recycled_warmed_txs_zero_leakage_and_bounds() {
+        let _guard = TEST_WARMED_TXS_RECYCLER_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Ok(mut pool) = warmed_txs_recycler().lock() {
+            pool.clear();
+        }
+
+        let warmed1 = WarmedTxs::new_pooled(32);
+        let addr = Address::from_low_u64_be(0x77);
+        let slot_key = H256::from_low_u64_be(0x88);
+        warmed1.overlay.publish(
+            &[(
+                addr,
+                OverlayAccount {
+                    nonce: 5,
+                    balance: U256::from(999),
+                    code_hash: *EMPTY_KECCAK_HASH,
+                    has_storage: true,
+                    exists: true,
+                    destroyed: false,
+                },
+            )],
+            &[((addr, slot_key), U256::from(42))],
+            &[],
+        );
+        warmed1.executed.store(12, Ordering::Relaxed);
+        warmed1.recycle_or_drop();
+
+        // Pop for a smaller next block: zero stale overlay commits or executed counters.
+        let warmed2 = WarmedTxs::new_pooled(8);
+        assert_eq!(warmed2.slots.len(), 8);
+        assert!(warmed2.slots.capacity() >= 32);
+        assert_eq!(warmed2.executed.load(Ordering::Relaxed), 0);
+        assert!(warmed2.parent_store.get().is_none());
+        let log = warmed2
+            .overlay
+            .log
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(log.commit_id, 0);
+        assert!(log.accounts.is_empty());
+        assert!(log.slots.is_empty());
+        assert!(log.accounts.capacity() > 0);
+        assert!(log.slots.capacity() > 0);
+        drop(log);
+        drop(warmed2);
+
+        // Oversized slot buffer must be dropped, never pinned.
+        let outlier = WarmedTxs::new(MAX_RECYCLED_WARMED_SLOTS_CAP + 128);
+        outlier.recycle_or_drop();
+        let after_outlier = WarmedTxs::new_pooled(4);
+        assert!(
+            after_outlier.slots.capacity() <= MAX_RECYCLED_WARMED_SLOTS_CAP,
+            "oversized WarmedTxs slots buffer must not be pinned"
+        );
+        drop(after_outlier);
+
+        // Strict slot cap enforcement.
+        for _ in 0..(MAX_RECYCLED_WARMED_TXS + 4) {
+            WarmedTxs::new(16).recycle_or_drop();
+        }
+        assert_eq!(
+            warmed_txs_recycler()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            MAX_RECYCLED_WARMED_TXS
+        );
+    }
+}
+
+#[cfg(test)]
+mod block_exec_scratch_tests {
+    use super::*;
+    use ethrex_common::types::{Fork, InitcodeBuffer};
+    use ethrex_levm::vm::{AccessedAddresses, AccessedStorageSlots, Substate};
+
+    #[test]
+    fn block_exec_scratch_guard_reuses_bounds_and_drops_on_panic() {
+        let _ = BLOCK_EXEC_SCRATCH.try_with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+
+        {
+            let mut guard = BlockExecScratchGuard::take();
+            let s = guard.get_mut();
+            for _ in 0..12 {
+                s.stack_pool.push(Stack::default());
+            }
+            // Oversized Memory (> 256 KiB) must be dropped on return.
+            let mut huge_mem = Memory::new();
+            let _ = huge_mem.resize(512 * 1024);
+            huge_mem.reset_for_reuse();
+            assert!(huge_mem.buffer_capacity() >= 512 * 1024);
+            s.memory_pool.push(huge_mem);
+
+            // Oversized InitcodeBuffer (> 64 KiB) must be dropped on return.
+            let mut huge_init = InitcodeBuffer::default();
+            huge_init.set(&vec![0x5b; 128 * 1024]);
+            huge_init.clear();
+            assert!(huge_init.allocated_bytes() >= 128 * 1024);
+            s.initcode_pool.push(huge_init);
+
+            // Small InitcodeBuffer (<= 64 KiB) must be retained.
+            let mut small_init = InitcodeBuffer::default();
+            small_init.set(&[0x60, 0x00, 0x60, 0x00]);
+            small_init.clear();
+            s.initcode_pool.push(small_init);
+
+            let sub = Substate::from_accesses(
+                Fork::Osaka,
+                AccessedAddresses::default(),
+                AccessedStorageSlots::default(),
+            );
+            s.substate_pool = Some(sub);
+        }
+
+        // Re-take must find strictly bounded stacks, zero huge memory, only small initcode,
+        // and the retained substate.
+        {
+            let mut guard = BlockExecScratchGuard::take();
+            let s = guard.get_mut();
+            assert_eq!(s.stack_pool.len(), 8);
+            assert!(
+                s.memory_pool.is_empty(),
+                "oversized Memory must not be pinned in TLS"
+            );
+            assert_eq!(
+                s.initcode_pool.len(),
+                1,
+                "only bounded InitcodeBuffer may be retained"
+            );
+            assert!(s.substate_pool.is_some(), "substate retained");
+        }
+
+        // Unwinding from a panic must drop the guard without returning buffers to TLS.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = BlockExecScratchGuard::take();
+            guard.get_mut().stack_pool.push(Stack::default());
+            panic!("simulated execution panic");
+        }));
+        assert!(panicked.is_err());
+
+        let mut after_panic = BlockExecScratchGuard::take();
+        assert!(
+            after_panic.get_mut().stack_pool.is_empty(),
+            "panic unwind must leave thread-local scratch clean"
+        );
     }
 }

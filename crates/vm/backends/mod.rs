@@ -105,6 +105,18 @@ impl Evm {
         }
     }
 
+    /// Like [`Self::new_for_l1`], reusing pre-cleared, capacity-capped [`GeneralizedDatabase`]
+    /// backing tables from the bounded recycler when available.
+    pub fn new_for_l1_pooled(db: impl VmDatabase + 'static, crypto: Arc<dyn Crypto>) -> Self {
+        let wrapped_db: DynVmDatabase = Box::new(db);
+        Evm {
+            db: GeneralizedDatabase::new_pooled(Arc::new(wrapped_db)),
+            vm_type: VMType::L1,
+            crypto,
+            stateless_validator: None,
+        }
+    }
+
     pub fn new_for_l2(
         db: impl VmDatabase + 'static,
         fee_config: FeeConfig,

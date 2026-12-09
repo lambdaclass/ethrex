@@ -5746,6 +5746,34 @@ impl Substate {
             .clear();
     }
 
+    /// Normalizes hash-table tombstones and bounds all `Substate` buffers before parking a pooled
+    /// `Substate` across blocks so one large or reverted transaction cannot pin multi-MiB tables
+    /// or scratch buffers in thread-local storage.
+    ///
+    /// Uses `shrink_to(...)` (which inspects the underlying bucket allocation rather than
+    /// tombstone-reduced `capacity()`) so delete-to-empty rollback tables can never bypass the cap.
+    pub fn trim_scratch_for_block_pool(&mut self, max_keccak_scratch_bytes: usize) {
+        self.selfdestruct_set.clear();
+        self.selfdestruct_set.shrink_to(0);
+        self.created_accounts.clear();
+        self.created_accounts.shrink_to(0);
+        self.transient_storage.clear();
+        self.transient_storage.shrink_to(0);
+        self.accessed_addresses.clear();
+        self.accessed_addresses.shrink_to(256);
+        self.accessed_storage_slots.clear();
+        self.accessed_storage_slots.shrink_to(256);
+        self.keccak_scratch.clear_poison();
+        let buf = self
+            .keccak_scratch
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        buf.clear();
+        if buf.capacity() > max_keccak_scratch_bytes {
+            let _ = core::mem::take(buf);
+        }
+    }
+
     /// Resets a pooled `Substate` to the exact initial state produced by [`Substate::initialize`].
     pub(crate) fn reset_for_reuse(&mut self, env: &Environment, tx: &Transaction) {
         self.clear_for_pool();
@@ -6210,6 +6238,52 @@ mod substate_pool_tests {
         sub.clear_for_pool();
         assert!(sub.accessed_storage_slots.is_empty());
         assert!(sub.accessed_storage_slots.capacity() < 300);
+    }
+
+    #[test]
+    fn trim_scratch_for_block_pool_drops_oversized_keccak_scratch() {
+        let mut sub = Substate::from_accesses(
+            Fork::Osaka,
+            AccessedAddresses::default(),
+            AccessedStorageSlots::default(),
+        );
+        sub.keccak_scratch
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(256 * 1024);
+        assert!(
+            sub.keccak_scratch
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .capacity()
+                >= 256 * 1024
+        );
+
+        sub.trim_scratch_for_block_pool(64 * 1024);
+        assert_eq!(
+            sub.keccak_scratch
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .capacity(),
+            0
+        );
+
+        // Delete-to-empty rollback tables with tombstones must also be shrunk cleanly.
+        for i in 0..512u64 {
+            sub.transient_storage
+                .insert((Address::from_low_u64_be(i), U256::from(i)), U256::one());
+            sub.accessed_addresses.insert(Address::from_low_u64_be(i));
+        }
+        for i in 0..512u64 {
+            sub.transient_storage
+                .remove(&(Address::from_low_u64_be(i), U256::from(i)));
+            sub.accessed_addresses.remove(&Address::from_low_u64_be(i));
+        }
+        assert!(sub.transient_storage.is_empty());
+        assert!(sub.accessed_addresses.is_empty());
+        sub.trim_scratch_for_block_pool(64 * 1024);
+        assert_eq!(sub.transient_storage.capacity(), 0);
+        assert!(sub.accessed_addresses.capacity() < 512);
     }
 
     #[test]
