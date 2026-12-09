@@ -7372,10 +7372,16 @@ const HEAVY_DISCOVERY_PASSES: usize = 3;
 #[cfg(feature = "rayon")]
 const LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS: usize = 7;
 
-/// Minimum transaction lead ahead of Core 0 for light/medium warm-store units on low-core hosts
-/// so warmer workers leapfrog past doomed near-frontier transactions instead of chasing Core 0.
+/// Minimum transaction lead ahead of Core 0 for light/medium warm-store units on low-core hosts.
+///
+/// With post-TCO/BOLT/8KB-RocksDB execution (`#7870`, `#7871`, `#7872`), warmer workers execute
+/// fast enough that skipping `8` transactions ahead of Core 0 starved warmer reuse (`76.6%` ->
+/// `61.6%` on 6-thread `SIGMA`) while [`ReadAhead::low_core_warm_cutoff_applies`] already cancels
+/// overtaken light/medium runs immediately. A lead of `1` skips only units whose `last_position()`
+/// Core 0 is already executing or past (`last_position() <= core0_pos`) while recovering
+/// near-frontier warmable transactions.
 #[cfg(feature = "rayon")]
-const LOW_CORE_WARM_MIN_LEAD: usize = 8;
+const LOW_CORE_WARM_MIN_LEAD: usize = 1;
 
 /// Gas-limit ceiling below which low-core warm-store lookahead skipping and overtaken-tx
 /// cancellation apply. Heavy transactions (`>= 500k` gas) are kept running even when overtaken so
@@ -27958,11 +27964,15 @@ mod read_ahead_retry_tests {
         assert_eq!(ra.core0_progress(), Some(6));
 
         // Low-core warm-store frontier & cutoff apply only to light/medium txs (< 500k gas)
-        // on <= 7 fast CPUs when reads are warm.
+        // on <= 7 fast CPUs when reads are warm. `LOW_CORE_WARM_MIN_LEAD == 1` skips only
+        // units whose `last_position()` is already active on Core 0 (`<= core0_pos`).
+        assert_eq!(LOW_CORE_WARM_MIN_LEAD, 1);
         assert_eq!(
             ReadAhead::low_core_warm_min_lead(21_000, 6),
             LOW_CORE_WARM_MIN_LEAD
         );
+        assert!(5 < 5usize.saturating_add(ReadAhead::low_core_warm_min_lead(21_000, 6)));
+        assert!(!(6 < 5usize.saturating_add(ReadAhead::low_core_warm_min_lead(21_000, 6))));
         assert_eq!(
             ReadAhead::low_core_warm_min_lead(LOW_CORE_WARM_LIGHT_GAS_LIMIT - 1, 7),
             LOW_CORE_WARM_MIN_LEAD
