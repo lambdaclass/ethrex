@@ -11801,8 +11801,9 @@ impl ShardState {
             .iter()
             .map(|p| Nibbles::from_bytes(p.as_bytes()))
             .collect();
-        if let Ok(state_trie) = self.state_trie_mut() {
-            let _ = state_trie.prefetch_sorted(&paths);
+        if let Ok(state_trie) = self.state_trie_mut()
+            && state_trie.prefetch_sorted(&paths).is_ok()
+        {
             self.inbox_prefetched_len = self.inbox_carryover.len();
         }
     }
@@ -12733,6 +12734,11 @@ impl ShardState {
             } => {
                 let mut dirty_buckets = 0u16;
 
+                let sample_start = (!self.sampled_account_trie_latency
+                    && !scheduler.account_trie_is_cold())
+                .then(std::time::Instant::now);
+                let mut touched_state_trie = false;
+
                 // Load parent account state once per account. Prefer the authoritative state
                 // already cached in `CachingDatabase` / `FlatStateCache`, falling back to
                 // `state_trie.get()` whenever absent. For storage-only updates, prefetch the
@@ -12740,6 +12746,7 @@ impl ShardState {
                 if !self.accounts.contains_key(&prefix) {
                     let state_trie = self.state_trie_mut()?;
                     if !already_prefetched && info.is_none() && !account_storage.is_empty() {
+                        touched_state_trie = true;
                         let _ =
                             state_trie.prefetch_sorted(&[Nibbles::from_bytes(prefix.as_bytes())]);
                     }
@@ -12763,6 +12770,7 @@ impl ShardState {
                             cached
                         }
                         None => {
+                            touched_state_trie = true;
                             #[cfg(test)]
                             if let Some(counters) = test_counters {
                                 counters
@@ -12792,16 +12800,18 @@ impl ShardState {
                     acct.balance = info.balance;
                     acct.code_hash = info.code_hash;
                     let acct_snapshot = *acct;
-                    if !self.sampled_account_trie_latency && !scheduler.account_trie_is_cold() {
-                        let t0 = std::time::Instant::now();
-                        let res = self.write_account_to_state_trie(prefix, acct_snapshot);
+                    let write_res = self.write_account_to_state_trie(prefix, acct_snapshot);
+                    if let Some(t0) = sample_start {
                         self.sampled_account_trie_latency = true;
                         if t0.elapsed() >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD {
                             scheduler.note_cold_account_trie_shard(self.index);
                         }
-                        res?;
-                    } else {
-                        self.write_account_to_state_trie(prefix, acct_snapshot)?;
+                    }
+                    write_res?;
+                } else if touched_state_trie && let Some(t0) = sample_start {
+                    self.sampled_account_trie_latency = true;
+                    if t0.elapsed() >= ACCOUNT_TRIE_COLD_SAMPLE_THRESHOLD {
+                        scheduler.note_cold_account_trie_shard(self.index);
                     }
                 }
 
@@ -23055,5 +23065,111 @@ mod fcu_pool_maintenance_tests {
             actual_trie.hash_no_commit(&NativeCrypto),
             expected_trie.hash_no_commit(&NativeCrypto),
         );
+
+        // 3. Populated parent state trie: compare cold-batched vs unbatched runs over real
+        // persisted branch/leaf nodes (forcing `prefetch_sorted` to fetch and install DB nodes)
+        // and verify bit-identical collected root hash and emitted trie nodes.
+        let mut seed_addrs = Vec::new();
+        let mut seed_prefixes = Vec::new();
+        for nonce in 1u64..128 {
+            let addr = Address::from_low_u64_be(0x5000 + nonce);
+            let h = keccak(addr);
+            if h.as_fixed_bytes()[0] >> 4 == 0 {
+                seed_addrs.push(addr);
+                seed_prefixes.push(h);
+                if seed_addrs.len() == 6 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(seed_addrs.len(), 6);
+        let seed_updates: Vec<AccountUpdate> = seed_addrs
+            .iter()
+            .enumerate()
+            .map(|(idx, &address)| AccountUpdate {
+                address,
+                removed: false,
+                info: Some(AccountInfo {
+                    code_hash: *EMPTY_KECCAK_HASH,
+                    balance: U256::from(1000 + idx as u64),
+                    nonce: 1 + idx as u64,
+                }),
+                code: None,
+                added_storage: Default::default(),
+                removed_storage: false,
+            })
+            .collect();
+        let mut seed_trie = store
+            .open_state_trie(*EMPTY_TRIE_HASH)
+            .expect("open seed state trie");
+        let seed_batch = store
+            .apply_account_updates_from_trie_batch(&mut seed_trie, &seed_updates)
+            .expect("seed batch");
+        let parent_root = seed_batch.state_trie_hash;
+        assert_ne!(parent_root, *EMPTY_TRIE_HASH);
+        let mut seed_header = BlockHeader {
+            number: 1,
+            state_root: parent_root,
+            ..Default::default()
+        };
+        seed_header.parent_hash = H256::zero();
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: seed_batch.state_updates,
+                    storage_updates: seed_batch.storage_updates,
+                    wiped_storages: seed_batch.wiped_storages,
+                    blocks: vec![Block::new(seed_header, Default::default())],
+                    receipts: vec![],
+                    code_updates: seed_batch.code_updates,
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                *EMPTY_TRIE_HASH,
+            )
+            .expect("persist seed state trie");
+        let populated_ctx = store
+            .open_trie_read_context(parent_root)
+            .expect("populated trie_ctx");
+
+        let run_populated = |cold_enabled: bool| -> (H256, Vec<TrieNode>) {
+            let sched = MerkleScheduler::new(populated_ctx.clone(), budgets, false, true);
+            if cold_enabled {
+                sched.note_cold_account_trie_shard(0);
+                sched.note_cold_account_trie_shard(1);
+            }
+            let mut sh = ShardState::new(0, populated_ctx.clone(), false);
+            for &idx in &[4usize, 1, 5, 0, 3] {
+                sched.push_request_unnotified(
+                    0,
+                    WorkerRequest::ProcessAccount {
+                        prefix: seed_prefixes[idx],
+                        parent_state: None,
+                        info: Some(AccountInfo {
+                            code_hash: *EMPTY_KECCAK_HASH,
+                            balance: U256::from(50_000 + idx as u64),
+                            nonce: 10 + idx as u64,
+                        }),
+                        storage: ProcessAccountStorage::Empty,
+                        removed: false,
+                        removed_storage: false,
+                        has_code: false,
+                    },
+                );
+            }
+            let _ = sh
+                .step(&sched, SchedulerPhase::ExecPostWarm, None)
+                .expect("populated step");
+            assert!(sh.inbox_carryover.is_empty());
+            let st = sh.take_or_open_state_trie().expect("populated state trie");
+            let root_hash = st.hash_no_commit(&NativeCrypto);
+            let (_, nodes) = collect_trie(0, st).expect("collect populated trie");
+            (root_hash, nodes)
+        };
+
+        let (unbatched_root, unbatched_nodes) = run_populated(false);
+        let (batched_root, batched_nodes) = run_populated(true);
+        assert_eq!(batched_root, unbatched_root);
+        assert_eq!(batched_nodes, unbatched_nodes);
     }
 }
