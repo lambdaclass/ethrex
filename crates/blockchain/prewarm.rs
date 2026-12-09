@@ -1719,6 +1719,145 @@ fn warm_dirty_trie_nodes_chunked(
     }
 }
 
+/// Deterministically executes one synchronous prewarm pass for offline PGO training:
+/// runs `txs` under LEVM's `CANCEL_CALLBACK` warming path, populates `PrewarmedTxMap`
+/// and `PrewarmedTrieHandoff` via `Store::prepare_decoded_trie_handoff`, and publishes
+/// the resulting [`PrewarmedEntry`] into `blockchain.prewarmed` for consumption by the
+/// very next block.
+///
+/// Never called on production paths; uses no wall-clock deadlines so PGO training stays
+/// 100% deterministic across builders and architectures.
+#[cfg(feature = "rayon")]
+pub fn prewarm_block_for_pgo_training(
+    blockchain: &Blockchain,
+    parent: &BlockHeader,
+    next_header: &BlockHeader,
+    txs: &[Transaction],
+) {
+    use crate::vm::StoreVmDatabase;
+    use ethrex_vm::backends::{CachingDatabase, VMType, levm::LEVM};
+
+    let commit_generation = blockchain.storage.trie_commit_generation();
+    let Ok(vm_db) =
+        StoreVmDatabase::new_with_unshared_state_view(blockchain.storage.clone(), parent.clone())
+    else {
+        return;
+    };
+    let inner: Arc<dyn ethrex_vm::backends::LevmDatabase> =
+        Arc::new(Box::new(vm_db) as ethrex_vm::DynVmDatabase);
+    let cache = Arc::new(CachingDatabase::new(
+        inner,
+        blockchain.options.precompile_cache_enabled,
+    ));
+    let config = blockchain.storage.get_chain_config();
+    let warmed_fork = config.fork(next_header.timestamp);
+    let flat_view =
+        blockchain
+            .flat_state
+            .view_at_with_root(parent.hash(), parent.state_root, warmed_fork);
+    if let Some(view) = &flat_view {
+        cache.attach_flat_state(view.clone());
+    }
+    let cache_dyn: Arc<dyn ethrex_vm::backends::LevmDatabase> = cache.clone();
+
+    let prewarmed_txs = Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new());
+    // Always use unconstrained handoff sizing during PGO training so builder RAM
+    // does not vary the profiled PrewarmedTrieHandoff code path across CI hosts.
+    let published_handoff = crate::try_create_published_trie_handoff(parent.state_root, false);
+    let prewarmed_trie_nodes = published_handoff.as_ref().map(|p| p.handoff());
+
+    let view: Vec<(&Transaction, Address)> = txs
+        .iter()
+        .filter_map(|tx| tx.sender(&NativeCrypto).ok().map(|s| (tx, s)))
+        .collect();
+    if view.is_empty() {
+        return;
+    }
+
+    let should_stop = || false;
+    let vm_should_stop = || false;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut sweep_state = PrewarmTrieSweepState::new(PrewarmTrieSweepPolicy::default());
+    let warm_trie = blockchain.storage.has_read_cache();
+    let dirty_sink = warm_trie.then(|| sweep_state.make_pass_sink(true));
+    let writes_sink: Option<&dyn ethrex_vm::backends::levm::WarmWritesSink> = dirty_sink
+        .as_ref()
+        .map(|s| s as &dyn ethrex_vm::backends::levm::WarmWritesSink);
+
+    let _ = LEVM::warm_txs_capturing_with_writes_and_dirty_hints(
+        &view,
+        next_header,
+        cache_dyn,
+        VMType::L1,
+        &NativeCrypto,
+        &should_stop,
+        &vm_should_stop,
+        Some(&prewarmed_txs),
+        Some(4),
+        writes_sink,
+        warm_trie,
+    );
+
+    if let Some(dirty_sink) = dirty_sink
+        && let Some(buf) = dirty_sink.take_keys()
+    {
+        sweep_state.ingest_pass_keys(buf, &should_stop, &should_stop);
+    }
+
+    if let Some(ref handoff) = prewarmed_trie_nodes
+        && warm_trie
+        && !handoff.is_sealed()
+        && handoff.has_budget()
+    {
+        let _ = sweep_state.try_flush_pending(
+            Instant::now(),
+            &should_stop,
+            &should_stop,
+            |slots, accounts, slot_chunk, acct_chunk, walked_s, walked_a| {
+                let (nodes, ok) = warm_dirty_trie_nodes_chunked(
+                    &blockchain.storage,
+                    parent.state_root,
+                    handoff,
+                    slots,
+                    accounts,
+                    slot_chunk,
+                    acct_chunk,
+                    walked_s,
+                    walked_a,
+                    &cancel_flag,
+                    None,
+                    &should_stop,
+                );
+                (nodes, ok, Instant::now())
+            },
+        );
+    }
+
+    let displaced = blockchain.prewarmed.0.lock().ok().and_then(|mut slot| {
+        slot.replace(PrewarmedEntry {
+            parent_hash: parent.hash(),
+            parent_state_root: parent.state_root,
+            fork: warmed_fork,
+            deadline_unix: u64::MAX,
+            cache,
+            flat_view,
+            commit_generation,
+            prewarmed_txs,
+            prewarmed_trie_nodes: published_handoff,
+        })
+    });
+    drop(displaced);
+}
+
+#[cfg(not(feature = "rayon"))]
+pub fn prewarm_block_for_pgo_training(
+    _blockchain: &Blockchain,
+    _parent: &BlockHeader,
+    _next_header: &BlockHeader,
+    _txs: &[Transaction],
+) {
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1520,6 +1520,14 @@ mod db_handle {
         }
 
         #[inline]
+        pub(super) fn compact_range_cf(&self, cf: &impl AsColumnFamilyRef) {
+            let mut compact = rocksdb::CompactOptions::default();
+            compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+            self.db()
+                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+        }
+
+        #[inline]
         pub(super) fn flush_cf_opt(
             &self,
             cf: &impl AsColumnFamilyRef,
@@ -3818,6 +3826,16 @@ impl StorageBackend for RocksDBBackend {
         self.db
             .flush_wal(true)
             .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+    }
+
+    fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        self.flush()?;
+        for table in TABLES {
+            if let Some(cf) = self.db.cf_handle_fast(table) {
+                self.db.compact_range_cf(cf.as_cf());
+            }
+        }
+        Ok(())
     }
 }
 

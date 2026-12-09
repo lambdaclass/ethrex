@@ -11384,6 +11384,46 @@ impl Store {
             .map_err(|_| StoreError::Custom("FlatKeyValue thread disconnected.".to_string()))
     }
 
+    /// Flushes all column families' memtables to SST files without compacting them.
+    pub fn flush_all_cfs(&self) -> Result<(), StoreError> {
+        self.backend.flush()
+    }
+
+    /// Flushes and compacts all column families to the bottommost level (materializing
+    /// L6 Ribbon-filtered SSTs and BlobDB files). Intended for offline tooling such as
+    /// PGO training DB seeding.
+    pub fn compact_all_cfs(&self) -> Result<(), StoreError> {
+        self.backend.compact_all_cfs()
+    }
+
+    /// Commits the in-memory trie diff-layers up to and including `state_root` to disk
+    /// through the persistence worker, waits until durable, and verifies the root landed on disk.
+    /// Intended for offline PGO training seeding so reopening the seeded DB requires zero replay.
+    pub async fn commit_state_root_to_disk(&self, state_root: H256) -> Result<(), StoreError> {
+        let persist_tx = self.persist_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = persist_tx
+                .lock()
+                .map_err(|_| StoreError::Custom("persist_tx lock poisoned".to_string()))?;
+            let tx = guard
+                .as_ref()
+                .ok_or_else(|| StoreError::Custom("persist worker not running".to_string()))?;
+            tx.send(PersistMessage::Commit(state_root))
+                .map_err(|e| StoreError::Custom(format!("failed to send commit message: {e}")))
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("commit task join error: {e}")))??;
+        self.wait_for_persistence_idle().await?;
+        let read_view = self.backend.begin_read()?;
+        let on_disk_root = disk_state_root(read_view.as_ref())?;
+        if on_disk_root != state_root {
+            return Err(StoreError::Custom(format!(
+                "commit_state_root_to_disk did not persist expected root {state_root:#x} (disk has {on_disk_root:#x})"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn create_checkpoint(&self, path: impl AsRef<Path>) -> Result<(), StoreError> {
         self.backend.create_checkpoint(path.as_ref())?;
         init_metadata_file(path.as_ref())?;
@@ -16784,6 +16824,133 @@ pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
     {
         let _ = path;
         None
+    }
+}
+
+/// Verifies a seeded PGO database strictly read-only (zero WAL flush, zero CF creation,
+/// zero schema migration, zero writes) before `pgo-train --phase train` opens it read-write.
+///
+/// Fails closed unless schema version, `chain_id`, `LatestBlockNumber`, durable-head
+/// `flushed_upto`, canonical tip hash, and `FlatKeyValue` completion all match the expected
+/// PGO seed identity.
+pub fn verify_pgo_seed_db_read_only(
+    path: &Path,
+    expected_chain_id: u64,
+    expected_tip_number: BlockNumber,
+    expected_tip_hash: H256,
+) -> Result<(), StoreError> {
+    if !has_valid_db(path) {
+        return Err(StoreError::Custom(format!(
+            "no valid ethrex database found at {}",
+            path.display()
+        )));
+    }
+    match read_store_schema_version(path)? {
+        Some(version) if version == STORE_SCHEMA_VERSION => {}
+        other => {
+            return Err(StoreError::Custom(format!(
+                "PGO seed DB schema version {other:?} != expected {STORE_SCHEMA_VERSION}"
+            )));
+        }
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        let _ = (expected_chain_id, expected_tip_number, expected_tip_hash);
+        Err(StoreError::Custom(
+            "PGO training requires the rocksdb storage backend".to_string(),
+        ))
+    }
+    #[cfg(feature = "rocksdb")]
+    {
+        let backend = RocksDBBackend::open_read_only(path)?;
+        let view = backend.begin_snapshot_read()?;
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ChainIdOnly {
+            chain_id: u64,
+        }
+        let cfg_bytes = view
+            .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::ChainConfig))?
+            .ok_or_else(|| StoreError::Custom("PGO seed DB missing ChainConfig".to_string()))?;
+        let stored_chain_id = serde_json::from_slice::<ChainIdOnly>(&cfg_bytes)
+            .map_err(|e| StoreError::Custom(format!("invalid ChainConfig JSON: {e}")))?
+            .chain_id;
+        if stored_chain_id != expected_chain_id {
+            return Err(StoreError::Custom(format!(
+                "PGO seed DB chain_id {stored_chain_id} != expected {expected_chain_id}"
+            )));
+        }
+
+        let latest_bytes = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            .ok_or_else(|| {
+                StoreError::Custom("PGO seed DB missing LatestBlockNumber".to_string())
+            })?;
+        let latest = decode_block_number(latest_bytes)?;
+        if latest != expected_tip_number {
+            return Err(StoreError::Custom(format!(
+                "PGO seed DB tip is block {latest} != expected {expected_tip_number}"
+            )));
+        }
+
+        let flushed_bytes = view.get(MISC_VALUES, FLUSHED_UPTO_KEY)?.ok_or_else(|| {
+            StoreError::Custom("PGO seed DB missing flushed_upto marker".to_string())
+        })?;
+        let flushed = decode_flushed_upto(&flushed_bytes)?;
+        if flushed != expected_tip_number {
+            return Err(StoreError::Custom(format!(
+                "PGO seed DB durable head {flushed} != expected {expected_tip_number}"
+            )));
+        }
+
+        let tip_hash_bytes = view
+            .get(CANONICAL_BLOCK_HASHES, &expected_tip_number.to_le_bytes())?
+            .ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "PGO seed DB missing canonical hash for block {expected_tip_number}"
+                ))
+            })?;
+        let tip_hash = H256::decode(&tip_hash_bytes)?;
+        if tip_hash != expected_tip_hash {
+            return Err(StoreError::Custom(format!(
+                "PGO seed DB tip hash {tip_hash:#x} != expected {expected_tip_hash:#x}"
+            )));
+        }
+
+        let header_bytes = view
+            .get(HEADERS, &expected_tip_hash.encode_to_vec())?
+            .ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "PGO seed DB missing header for tip {expected_tip_hash:#x}"
+                ))
+            })?;
+        let tip_header = BlockHeader::decode(&header_bytes)?;
+        if tip_header.hash() != expected_tip_hash {
+            return Err(StoreError::Custom(format!(
+                "PGO seed DB tip header hash mismatch (got {:#x}, expected {expected_tip_hash:#x})",
+                tip_header.hash()
+            )));
+        }
+        let on_disk_root = disk_state_root(view.as_ref())?;
+        if on_disk_root != tip_header.state_root {
+            return Err(StoreError::Custom(format!(
+                "PGO seed DB on-disk state root {on_disk_root:#x} != tip state root {:#x}",
+                tip_header.state_root
+            )));
+        }
+
+        let frontier = view.get(MISC_VALUES, b"last_written")?.unwrap_or_default();
+        if !Store::flatkeyvalue_generation_complete(Some(&frontier)) {
+            return Err(StoreError::Custom(
+                "PGO seed DB does not have complete FlatKeyValue tables".to_string(),
+            ));
+        }
+
+        Ok(())
     }
 }
 
