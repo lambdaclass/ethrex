@@ -17,6 +17,7 @@ use ethrex_common::H256;
 #[cfg(feature = "rayon")]
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::constants::EMPTY_TRIE_HASH;
+use ethrex_common::evm::calculate_create_address;
 #[cfg(feature = "rayon")]
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 #[cfg(feature = "rayon")]
@@ -17362,12 +17363,41 @@ impl LEVM {
         adjust_disabled_base_fee(&mut env);
 
         let converted_tx = generic_tx_to_transaction(&tx)?;
+
+        // The sender, the recipient (or the created contract) and the active precompiles are
+        // warm from the start, so the list holds them only with a storage key.
+        let callee = match converted_tx.to() {
+            TxKind::Call(to) => to,
+            TxKind::Create => {
+                calculate_create_address(env.origin, db.get_account(env.origin)?.info.nonce)
+            }
+        };
+        let mut excluded = vec![env.origin, callee];
+        excluded.extend(ethrex_levm::precompiles::active_precompile_addresses(
+            env.config.fork,
+            vm_type,
+            db.precompile_moves.as_deref(),
+        ));
+        // From Shanghai the coinbase is warm from the start too (EIP-3651), so an access to it
+        // leaves no trace. Unless it is warm for one of the reasons above or the transaction
+        // lists it, it starts cold in this run, which only collects the accesses, so that an
+        // explicit access lists it. The run with the list keeps it warm as usual.
+        let unwarm_coinbase = env.config.fork >= Fork::Shanghai
+            && !excluded.contains(&env.coinbase)
+            && !tx
+                .access_list
+                .iter()
+                .any(|entry| entry.address == env.coinbase);
+
         let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
+        if unwarm_coinbase {
+            vm.substate.remove_accessed_address(&env.coinbase);
+        }
 
         vm.stateless_execute()?;
 
         // Execute the tx again, now with the created access list.
-        tx.access_list = vm.substate.make_access_list();
+        tx.access_list = vm.substate.make_access_list_excluding(&excluded);
         let converted_tx = generic_tx_to_transaction(&tx)?;
         let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, None)?;
 
