@@ -21,8 +21,10 @@
 //!   `run_dispatch_fast` absorbs preceding ops into a fused basic block).
 //! - Split-path inline `MLOAD`/`MSTORE`/`MSTORE8` using `Memory::cached_base` with `#[cold]`
 //!   out-of-line grow handlers (keeping hot handlers call-free and prologue-free).
-//! - AVX 32-byte vector stores (`store_u256`) on `SHL`/`SHR`/`SAR` to avoid store-to-load
-//!   forwarding stalls.
+//! - 32-byte-aligned EVM stack backing (`AlignedStackValues` / `AlignedWord`) with register-only
+//!   AVX `SWAP1..SWAP16`, aligned vector `DUP`/`AND`/`OR`/`XOR`/`NOT`/`EQ`, and aligned 32-byte
+//!   vector stores (`store_u256`) on `SHL`/`SHR`/`SAR` and unfused `EQ` to avoid red-zone spills
+//!   and store-to-load forwarding stalls.
 //! - Unchanged `BYTECODE_PADDING` (33 bytes) and full coverage of Shanghai/Cancun/Osaka
 //!   arithmetic, bitwise, memory, copy, and environment opcodes.
 
@@ -279,28 +281,81 @@ macro_rules! jump_valid_dest {
     }};
 }
 
+/// 32-byte-aligned view of a single EVM stack slot backed by
+/// [`crate::call_frame::AlignedStackValues`].
+///
+/// Layout matches [`U256`] identically (`size = 32`, zero padding) while exposing the 32-byte
+/// alignment guarantee across TCO handler boundaries so LLVM emits aligned 32-byte vector
+/// loads/stores (`vmovdqa`/`vmovaps`).
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct AlignedWord(U256);
+
+const _: () = {
+    assert!(core::mem::size_of::<U256>() == WORD_BYTES as usize);
+    assert!(core::mem::size_of::<AlignedWord>() == WORD_BYTES as usize);
+    assert!(core::mem::align_of::<AlignedWord>() == WORD_BYTES as usize);
+    assert!(core::mem::align_of::<crate::call_frame::AlignedStackValues>() == WORD_BYTES as usize);
+};
+
 #[inline(always)]
 unsafe fn slot_ptr(stack_end: *mut U256, byte_off: isize) -> *mut U256 {
+    debug_assert_eq!(stack_end.addr() & 31, 0);
+    debug_assert_eq!(byte_off & 31, 0);
     unsafe { stack_end.byte_offset(byte_off) }
 }
 
+/// Writes a zero-extended `u64` directly to the four `u64` limbs without touching YMM
+/// registers (avoiding `vzeroupper` and GPR->XMM cross-domain latency on `PUSH1..8`/`LT`/`ISZERO`).
 #[inline(always)]
-fn store_u64(slot: &mut U256, val: u64) {
-    slot.0[0] = val;
-    slot.0[1] = 0;
-    slot.0[2] = 0;
-    slot.0[3] = 0;
+fn store_u64(slot: &mut AlignedWord, val: u64) {
+    slot.0.0[0] = val;
+    slot.0.0[1] = 0;
+    slot.0.0[2] = 0;
+    slot.0.0[3] = 0;
 }
 
-/// Writes a full 256-bit word with a single 32-byte store on AVX targets to avoid
+/// Swaps two 32-byte-aligned EVM stack slots in vector registers on AVX targets, avoiding
+/// the stack-temporary spill/reload that `core::ptr::swap` emits on 32-byte structs.
+///
+/// Caller must be inside an `unsafe` block and guarantee `a` and `b` are valid, 32-byte-aligned
+/// `*mut AlignedWord` pointers into the active stack backing.
+macro_rules! swap_aligned_slots {
+    ($a:expr, $b:expr) => {{
+        let a_ptr: *mut AlignedWord = $a;
+        let b_ptr: *mut AlignedWord = $b;
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
+        {
+            use core::arch::x86_64::{__m256i, _mm256_load_si256, _mm256_store_si256};
+            const {
+                assert!(core::mem::size_of::<AlignedWord>() == 32);
+                assert!(core::mem::align_of::<AlignedWord>() == 32);
+            };
+            let va = _mm256_load_si256(a_ptr.cast::<__m256i>());
+            let vb = _mm256_load_si256(b_ptr.cast::<__m256i>());
+            _mm256_store_si256(a_ptr.cast::<__m256i>(), vb);
+            _mm256_store_si256(b_ptr.cast::<__m256i>(), va);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
+        {
+            core::ptr::swap(a_ptr, b_ptr);
+        }
+    }};
+}
+
+/// Writes a full 256-bit word with a single 32-byte aligned store on AVX targets to avoid
 /// narrow-store-to-wide-load forwarding stalls before subsequent vector stack reads.
 #[inline(always)]
-fn store_u256(slot: &mut U256, value: U256) {
+fn store_u256(slot: &mut AlignedWord, value: U256) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
     unsafe {
-        use core::arch::x86_64::{_mm256_set_epi64x, _mm256_storeu_si256};
-        const { assert!(core::mem::size_of::<U256>() == 32) };
-        _mm256_storeu_si256(
+        use core::arch::x86_64::{_mm256_set_epi64x, _mm256_store_si256};
+        const {
+            assert!(core::mem::size_of::<AlignedWord>() == 32);
+            assert!(core::mem::align_of::<AlignedWord>() == 32);
+            assert!(core::mem::size_of::<U256>() == 32);
+        };
+        _mm256_store_si256(
             core::ptr::from_mut(slot).cast(),
             _mm256_set_epi64x(
                 value.0[3].cast_signed(),
@@ -312,7 +367,7 @@ fn store_u256(slot: &mut U256, value: U256) {
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
     {
-        *slot = value;
+        slot.0 = value;
     }
 }
 
@@ -570,8 +625,8 @@ macro_rules! def_binop_u256 {
                 let new_gas = $gas_rem - $gas;
                 let new_sp = $sp_bytes + WORD_BYTES;
                 unsafe {
-                    let $lhs = *slot_ptr($stack_end, $sp_bytes);
-                    let $rhs = &mut *slot_ptr($stack_end, new_sp);
+                    let $lhs = &*slot_ptr($stack_end, $sp_bytes).cast::<AlignedWord>();
+                    let $rhs = &mut *slot_ptr($stack_end, new_sp).cast::<AlignedWord>();
                     $body
                     dispatch_next!($vm, $code_ptr, $ip, new_gas, new_sp, $stack_end, $table)
                 }
@@ -612,13 +667,13 @@ macro_rules! def_binop_u256_checked_gas {
 }
 
 def_binop_u256!(op_add, gas_cost::ADD as i64, |lhs, rhs| {
-    *rhs = add_u256(lhs, *rhs);
+    rhs.0 = add_u256(lhs.0, rhs.0);
 });
 def_binop_u256!(op_mul, gas_cost::MUL as i64, |lhs, rhs| {
-    *rhs = wrapping_mul(&lhs, rhs);
+    rhs.0 = wrapping_mul(&lhs.0, &rhs.0);
 });
 def_binop_u256!(op_sub, gas_cost::SUB as i64, |lhs, rhs| {
-    *rhs = sub_u256(lhs, *rhs);
+    rhs.0 = sub_u256(lhs.0, rhs.0);
 });
 def_binop_u256_checked_gas!(op_div, gas_cost::DIV as i64, |lhs, rhs| {
     *rhs = u256_div::div(lhs, *rhs);
@@ -661,16 +716,17 @@ def_binop_u256_checked_gas!(op_smod, gas_cost::SMOD as i64, |lhs, slot| {
     *slot = res;
 });
 def_binop_u256!(op_signextend, gas_cost::SIGNEXTEND as i64, |index, slot| {
-    *slot = sign_extend(index, *slot);
+    slot.0 = sign_extend(index.0, slot.0);
 });
 def_binop_u256!(op_lt, gas_cost::LT as i64, |lhs, rhs| {
-    store_u64(rhs, u64::from(lhs < *rhs));
+    store_u64(rhs, u64::from(lhs.0 < rhs.0));
 });
 def_binop_u256!(op_gt, gas_cost::GT as i64, |lhs, rhs| {
-    store_u64(rhs, u64::from(lhs > *rhs));
+    store_u64(rhs, u64::from(lhs.0 > rhs.0));
 });
 def_binop_u256!(op_slt, gas_cost::SLT as i64, |lhs, slot| {
-    let rhs = *slot;
+    let lhs = lhs.0;
+    let rhs = slot.0;
     let res = match (lhs.bit(255), rhs.bit(255)) {
         (false, true) => 0,
         (true, false) => 1,
@@ -679,7 +735,8 @@ def_binop_u256!(op_slt, gas_cost::SLT as i64, |lhs, slot| {
     store_u64(slot, res);
 });
 def_binop_u256!(op_sgt, gas_cost::SGT as i64, |lhs, slot| {
-    let rhs = *slot;
+    let lhs = lhs.0;
+    let rhs = slot.0;
     let res = match (lhs.bit(255), rhs.bit(255)) {
         (false, true) => 1,
         (true, false) => 0,
@@ -693,7 +750,7 @@ def_binop_u256!(
     gas_cost::EQ as i64,
     |vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table, lhs, rhs| {
         const { assert!(BYTECODE_PADDING > 32) };
-        let is_eq = lhs == *rhs;
+        let is_eq = lhs.0 == rhs.0;
         // Superinstruction: EQ + PUSH1/PUSH2 + JUMPI (+ JUMPDEST fusion on taken jump).
         // `EQ` reduces stack depth by 1 (`d <= 1024 => d - 1 <= 1023`), so the subsequent
         // `PUSH1/PUSH2` can never overflow the 1024-item stack. Active on both canonical
@@ -764,7 +821,7 @@ def_binop_u256!(
                     )
                 }
             }
-            store_u64(rhs, u64::from(is_eq));
+            store_u256(rhs, U256([u64::from(is_eq), 0, 0, 0]));
             let next_handler = *table.add(usize::from(next_op));
             become (next_handler.0)(
                 vm,
@@ -776,23 +833,24 @@ def_binop_u256!(
                 table,
             )
         }
-        store_u64(rhs, u64::from(is_eq));
+        store_u256(rhs, U256([u64::from(is_eq), 0, 0, 0]));
     }
 );
 def_binop_u256!(op_and, gas_cost::AND as i64, |lhs, rhs| {
-    *rhs = lhs & *rhs;
+    *rhs = AlignedWord(lhs.0 & rhs.0);
 });
 def_binop_u256!(op_or, gas_cost::OR as i64, |lhs, rhs| {
-    *rhs = lhs | *rhs;
+    *rhs = AlignedWord(lhs.0 | rhs.0);
 });
 def_binop_u256!(op_xor, gas_cost::XOR as i64, |lhs, rhs| {
-    *rhs = lhs ^ *rhs;
+    *rhs = AlignedWord(lhs.0 ^ rhs.0);
 });
 def_binop_u256!(op_byte, gas_cost::BYTE as i64, |index, slot| {
+    let index = index.0;
     let byte_val: u64 = if (index.0[1] | index.0[2] | index.0[3]) == 0 && index.0[0] < 32 {
         let idx = index.0[0] as usize;
         let le_byte = 31 - idx;
-        let limb = slot.0[le_byte >> 3];
+        let limb = slot.0.0[le_byte >> 3];
         (limb >> ((le_byte & 7) << 3)) & 0xff
     } else {
         0
@@ -800,23 +858,23 @@ def_binop_u256!(op_byte, gas_cost::BYTE as i64, |index, slot| {
     store_u64(slot, byte_val);
 });
 def_binop_u256!(op_shl, gas_cost::SHL as i64, |shift_amount, slot| {
-    let res = match u8::try_from(shift_amount) {
-        Ok(s) => shift_left(slot, s),
+    let res = match u8::try_from(shift_amount.0) {
+        Ok(s) => shift_left(&slot.0, s),
         Err(_) => U256::zero(),
     };
     store_u256(slot, res);
 });
 def_binop_u256!(op_shr, gas_cost::SHR as i64, |shift_amount, slot| {
-    let res = match u8::try_from(shift_amount) {
-        Ok(s) => shift_right(slot, s, 0),
+    let res = match u8::try_from(shift_amount.0) {
+        Ok(s) => shift_right(&slot.0, s, 0),
         Err(_) => U256::zero(),
     };
     store_u256(slot, res);
 });
 def_binop_u256!(op_sar, gas_cost::SAR as i64, |shift_amount, slot| {
-    let fill = 0u64.wrapping_sub(slot.0[3] >> 63);
-    let res = match u8::try_from(shift_amount) {
-        Ok(s) => shift_right(slot, s, fill),
+    let fill = 0u64.wrapping_sub(slot.0.0[3] >> 63);
+    let res = match u8::try_from(shift_amount.0) {
+        Ok(s) => shift_right(&slot.0, s, fill),
         Err(_) => U256([fill; 4]),
     };
     store_u256(slot, res);
@@ -863,8 +921,8 @@ extern "rust-preserve-none" fn op_mulmod(
         unsafe {
             let multiplicand = *slot_ptr(stack_end, sp_bytes);
             let multiplier = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
-            let out = &mut *slot_ptr(stack_end, new_sp);
-            let modulus = *out;
+            let out = &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>();
+            let modulus = out.0;
             if modulus.is_zero() || multiplicand.is_zero() || multiplier.is_zero() {
                 store_u64(out, 0);
             } else if *addr_of!((*vm).tco_cache.is_native_keccak) {
@@ -881,7 +939,7 @@ extern "rust-preserve-none" fn op_mulmod(
                     &b_bytes,
                     &m_bytes,
                 );
-                *out = U256::from_big_endian(&result_bytes);
+                out.0 = U256::from_big_endian(&result_bytes);
             } else {
                 // Custom Crypto providers may touch a retained Memory clone or unwind: bail to
                 // the cold path so exact pre-opcode registers are spilled and `tco_cache` is
@@ -906,8 +964,8 @@ extern "rust-preserve-none" fn op_not(
 ) -> TcoExit {
     if sp_bytes < 0 {
         unsafe {
-            let top = &mut *slot_ptr(stack_end, sp_bytes);
-            *top = !*top;
+            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+            *top = AlignedWord(!top.0);
             dispatch_next!(vm, code_ptr, ip, gas_rem - 3, sp_bytes, stack_end, table)
         }
     } else {
@@ -926,8 +984,8 @@ extern "rust-preserve-none" fn op_clz(
 ) -> TcoExit {
     if sp_bytes < 0 {
         unsafe {
-            let top = &mut *slot_ptr(stack_end, sp_bytes);
-            store_u64(top, u64::from(top.leading_zeros()));
+            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+            store_u64(top, u64::from(top.0.leading_zeros()));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 5, sp_bytes, stack_end, table)
         }
     } else {
@@ -1021,8 +1079,8 @@ extern "rust-preserve-none" fn op_iszero<const CANCEL_MODE: u8>(
                     }
                 }
             }
-            let top = &mut *slot_ptr(stack_end, sp_bytes);
-            store_u64(top, u64::from(top.is_zero()));
+            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+            store_u64(top, u64::from(top.0.is_zero()));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 3, sp_bytes, stack_end, table)
         }
     } else {
@@ -1128,13 +1186,13 @@ extern "rust-preserve-none" fn op_calldataload(
 ) -> TcoExit {
     if sp_bytes < 0 {
         unsafe {
-            let top = &mut *slot_ptr(stack_end, sp_bytes);
+            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
             let Some(bytes) = (*addr_of!((*vm).current_call_frame.calldata)).try_as_slice() else {
                 bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
             };
-            if let Ok(offset) = usize::try_from(*top) {
+            if let Ok(offset) = usize::try_from(top.0) {
                 if let Some(val) = try_load_calldata_word_fast(bytes, offset) {
-                    *top = val;
+                    *top = AlignedWord(val);
                     dispatch_next!(vm, code_ptr, ip, gas_rem - 3, sp_bytes, stack_end, table)
                 }
             } else {
@@ -1159,7 +1217,7 @@ extern "rust-preserve-none" fn op_calldatasize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.calldata)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp), len);
+            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1180,7 +1238,7 @@ extern "rust-preserve-none" fn op_codesize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.bytecode)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp), len);
+            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1221,7 +1279,7 @@ extern "rust-preserve-none" fn op_returndatasize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.sub_return_data)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp), len);
+            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1262,7 +1320,7 @@ extern "rust-preserve-none" fn op_timestamp(
         if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
             store_u64(
-                &mut *slot_ptr(stack_end, new_sp),
+                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
                 *addr_of!((*vm).env.timestamp),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -1284,7 +1342,7 @@ extern "rust-preserve-none" fn op_number(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             store_u64(
-                &mut *slot_ptr(stack_end, new_sp),
+                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
                 *addr_of!((*vm).env.block_number),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -1329,7 +1387,7 @@ extern "rust-preserve-none" fn op_gaslimit(
         if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
             store_u64(
-                &mut *slot_ptr(stack_end, new_sp),
+                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
                 *addr_of!((*vm).env.block_gas_limit),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -2002,7 +2060,10 @@ extern "rust-preserve-none" fn op_pc(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let cur_pc = (ip.offset_from(code_ptr) as u64).wrapping_sub(1);
-            store_u64(&mut *slot_ptr(stack_end, new_sp), cur_pc);
+            store_u64(
+                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+                cur_pc,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -2023,7 +2084,7 @@ extern "rust-preserve-none" fn op_msize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.memory)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp), len);
+            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -2044,7 +2105,10 @@ extern "rust-preserve-none" fn op_gas(
     if new_gas >= 0 && sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            store_u64(&mut *slot_ptr(stack_end, new_sp), new_gas as u64);
+            store_u64(
+                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+                new_gas as u64,
+            );
             dispatch_next!(vm, code_ptr, ip, new_gas, new_sp, stack_end, table)
         }
     } else {
@@ -2080,7 +2144,7 @@ extern "rust-preserve-none" fn op_push0(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            store_u64(&mut *slot_ptr(stack_end, new_sp), 0);
+            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), 0);
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -2109,7 +2173,8 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                     let mem = &*addr_of!((*vm).current_call_frame.memory);
                     if imm + 32 <= mem.len() {
                         let new_sp = sp_bytes - WORD_BYTES;
-                        *slot_ptr(stack_end, new_sp) = mem.load_word_cached(imm);
+                        *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() =
+                            AlignedWord(mem.load_word_cached(imm));
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -2196,7 +2261,10 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                 _ => {}
             }
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(&mut *slot_ptr(stack_end, new_sp), imm as u64);
+            store_u64(
+                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+                imm as u64,
+            );
             let next_handler = *table.add(usize::from(next_op));
             become (next_handler.0)(
                 vm,
@@ -2282,7 +2350,10 @@ extern "rust-preserve-none" fn op_push2<const CANCEL_MODE: u8>(
                 _ => {}
             }
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(&mut *slot_ptr(stack_end, new_sp), imm as u64);
+            store_u64(
+                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+                imm as u64,
+            );
             let next_handler = *table.add(usize::from(next_op));
             become (next_handler.0)(
                 vm,
@@ -2314,7 +2385,7 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            let slot = &mut *slot_ptr(stack_end, new_sp);
+            let slot = &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>();
             if N <= 8 {
                 let mut v = 0u64;
                 for i in 0..N {
@@ -2323,11 +2394,11 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
                 store_u64(slot, v);
             } else if N == 32 {
                 let raw = ip.cast::<[u8; 32]>().read_unaligned();
-                *slot = u256_from_big_endian_const(raw);
+                *slot = AlignedWord(u256_from_big_endian_const(raw));
             } else {
                 let mut buf = [0u8; 32];
                 core::ptr::copy_nonoverlapping(ip, buf.as_mut_ptr().add(32 - N), N);
-                *slot = u256_from_big_endian_const(buf);
+                *slot = AlignedWord(u256_from_big_endian_const(buf));
             }
             dispatch_next!(
                 vm,
@@ -2363,10 +2434,10 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
                 // DUP2 + SWAP1 fusion: transforms [top, second, ...] into [top, second, second, ...]
                 // in one dispatch without a store-to-load forwarding stall on the pushed slot.
                 if next_op == 0x90 {
-                    let top = *slot_ptr(stack_end, sp_bytes);
-                    let second = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
-                    *slot_ptr(stack_end, new_sp) = top;
-                    *slot_ptr(stack_end, sp_bytes) = second;
+                    let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    let second = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
+                    *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = top;
+                    *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>() = second;
                     dispatch_next!(
                         vm,
                         code_ptr,
@@ -2377,8 +2448,8 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
                         table
                     )
                 }
-                let val = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
-                *slot_ptr(stack_end, new_sp) = val;
+                let val = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
+                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
                 let next_handler = *table.add(usize::from(next_op));
                 become (next_handler.0)(
                     vm,
@@ -2390,8 +2461,8 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
                     table,
                 )
             }
-            let val = *slot_ptr(stack_end, sp_bytes + depth_bytes);
-            *slot_ptr(stack_end, new_sp) = val;
+            let val = *slot_ptr(stack_end, sp_bytes + depth_bytes).cast::<AlignedWord>();
+            *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
             dispatch_next!(vm, code_ptr, ip, gas_rem - 3, new_sp, stack_end, table)
         }
     } else {
@@ -2414,9 +2485,9 @@ extern "rust-preserve-none" fn op_swap1(
             let next_op = *ip;
             // SWAP1 + POP fusion (avoids writing the discarded slot and saves one dispatch).
             if next_op == 0x50 {
-                let top = *slot_ptr(stack_end, sp_bytes);
+                let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
                 let new_sp = sp_bytes + WORD_BYTES;
-                *slot_ptr(stack_end, new_sp) = top;
+                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = top;
                 dispatch_next!(
                     vm,
                     code_ptr,
@@ -2427,9 +2498,9 @@ extern "rust-preserve-none" fn op_swap1(
                     table
                 )
             }
-            core::ptr::swap(
-                slot_ptr(stack_end, sp_bytes),
-                slot_ptr(stack_end, sp_bytes + WORD_BYTES),
+            swap_aligned_slots!(
+                slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(),
+                slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>()
             );
             let next_handler = *table.add(usize::from(next_op));
             become (next_handler.0)(
@@ -2460,9 +2531,9 @@ extern "rust-preserve-none" fn op_swap<const DEPTH: usize>(
     let depth_bytes = (DEPTH as isize) * WORD_BYTES;
     if sp_bytes < -depth_bytes {
         unsafe {
-            core::ptr::swap(
-                slot_ptr(stack_end, sp_bytes),
-                slot_ptr(stack_end, sp_bytes + depth_bytes),
+            swap_aligned_slots!(
+                slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(),
+                slot_ptr(stack_end, sp_bytes + depth_bytes).cast::<AlignedWord>()
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 3, sp_bytes, stack_end, table)
         }
@@ -2905,7 +2976,7 @@ extern "rust-preserve-none" fn op_tload(
     if gas_rem >= COST && sp_bytes < 0 {
         unsafe {
             if (*addr_of!((*vm).substate.transient_storage)).is_empty() {
-                store_u64(&mut *slot_ptr(stack_end, sp_bytes), 0);
+                store_u64(&mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(), 0);
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
             become op_tload_lookup(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -3255,6 +3326,7 @@ impl VM<'_> {
                 let gas_rem = (*frame_ptr).gas_remaining;
                 let code_ptr = (*addr_of!((*frame_ptr).bytecode)).dispatch_buf().as_ptr();
                 let stack_end = (*addr_of_mut!((*frame_ptr).stack.values))
+                    .0
                     .as_mut_ptr()
                     .add(STACK_LIMIT);
                 let first_op = *code_ptr.add(pc);
@@ -8631,5 +8703,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tco_aligned_word_and_swap_dup_eq_match_canonical() {
+        assert_eq!(core::mem::size_of::<AlignedWord>(), 32);
+        assert_eq!(core::mem::align_of::<AlignedWord>(), 32);
+
+        // Build a bytecode exercising PUSH0/1/2/4/20/32, SWAP1..=SWAP16, DUP1..=DUP16,
+        // DUP2+SWAP1 fusion, SWAP1+POP fusion, EQ (both true & false, unfused), AND/OR/XOR/NOT,
+        // and SHL/SHR/SAR, then return the final 32-byte word.
+        let mut bc = Vec::new();
+        // Push 17 distinct 256-bit words (mixing 0, u64, 20-byte, and full 32-byte values).
+        bc.push(0x5F); // PUSH0
+        for i in 1u8..=16 {
+            bc.push(0x7F); // PUSH32
+            let mut word = [0u8; 32];
+            word[0] = i;
+            word[15] = i.wrapping_mul(17);
+            word[31] = i.wrapping_mul(31);
+            bc.extend_from_slice(&word);
+        }
+        // Exercise every SWAP1..=SWAP16 (0x90..=0x9F) followed by a non-POP opcode so both
+        // unfused SWAP1 and all op_swap::<2..=16> run.
+        for op in 0x90u8..=0x9F {
+            bc.push(op);
+            bc.push(0x19); // NOT (also exercises aligned op_not)
+        }
+        // Exercise DUP1..=DUP16 (0x80..=0x8F), folding each into the top via XOR/OR/AND.
+        for (idx, op) in (0x80u8..=0x8F).enumerate() {
+            bc.push(op);
+            bc.push(match idx % 3 {
+                0 => 0x18, // XOR
+                1 => 0x17, // OR
+                _ => 0x16, // AND
+            });
+        }
+        // Exercise DUP2 + SWAP1 fusion (0x81, 0x90), SWAP1 + POP fusion (0x90, 0x50),
+        // and unfused EQ (both equal and unequal -> store_u256).
+        bc.extend_from_slice(&[
+            0x81, 0x90, // DUP2; SWAP1
+            0x90, 0x50, // SWAP1; POP
+            0x61, 0x12, 0x34, 0x18, // PUSH2; XOR
+            0x63, 0xde, 0xad, 0xbe, 0xef, 0x18, // PUSH4; XOR
+            0x73, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+            0x18, // PUSH20; XOR
+            0x80, 0x14, // DUP1; EQ -> 1 (unfused)
+            0x60, 0x01, 0x14, // PUSH1 1; EQ -> 1
+            0x60, 0x02, 0x14, // PUSH1 2; EQ -> 0
+            0x18, // XOR with previous slot
+            0x60, 0x08, 0x1B, // PUSH1 8; SHL
+            0x60, 0x04, 0x1C, // PUSH1 4; SHR
+            0x60, 0x02, 0x1D, // PUSH1 2; SAR
+            0x60, 0x00, 0x52, // PUSH1 0; MSTORE
+            0x60, 0x20, 0x60, 0x00, 0xF3, // PUSH1 32; PUSH1 0; RETURN
+        ]);
+
+        let sender = Address::from_low_u64_be(0x1111);
+        let target = Address::from_low_u64_be(0x2222);
+        let code = Code::from_bytecode_unchecked(
+            Bytes::copy_from_slice(&bc),
+            H256(ethrex_crypto::keccak::keccak_hash(&bc)),
+        );
+        let run_with = |traced: bool| {
+            let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code.clone())],
+            }));
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit: 500_000,
+                to: TxKind::Call(target),
+                value: U256::zero(),
+                data: Bytes::new(),
+                access_list: Vec::new(),
+                ..Default::default()
+            });
+            let mut env = Environment::default();
+            env.config.fork = Fork::Osaka;
+            env.origin = sender;
+            env.gas_limit = 500_000;
+            env.block_gas_limit = 10_000_000;
+            env.gas_price = U256::one();
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            if traced {
+                vm.opcode_tracer.active = true;
+                vm.opcode_tracer.cfg.disable_storage = true;
+            }
+            vm.execute().unwrap()
+        };
+
+        let tco = run_with(false);
+        let canonical = run_with(true);
+        assert!(tco.is_success());
+        assert_eq!(tco.output.len(), 32);
+        assert_eq!(tco.output, canonical.output);
+        assert_eq!(tco.gas_used, canonical.gas_used);
     }
 }
