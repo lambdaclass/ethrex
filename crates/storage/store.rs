@@ -7205,9 +7205,11 @@ impl Store {
     ) -> Result<(), StoreError> {
         let key = Self::make_witness_key(block_number, &block_hash);
         let mut txn = self.backend.begin_write()?;
+        // The pruning goes in first: a batch grown past the witness's megabytes copies them
+        // again.
+        self.prune_old_witnesses(txn.as_mut(), block_number)?;
         txn.put(EXECUTION_WITNESSES, &key, json)?;
-        txn.commit()?;
-        self.cleanup_old_witnesses(block_number)
+        txn.commit()
     }
 
     /// The execution witnesses kept serialized in memory, and the witness builds in flight.
@@ -7215,7 +7217,15 @@ impl Store {
         &self.witness_cache
     }
 
-    fn cleanup_old_witnesses(&self, latest_block_number: u64) -> Result<(), StoreError> {
+    /// Drops, in `txn`, the witnesses of every block from the oldest one kept up to
+    /// [`MAX_WITNESSES`] blocks behind `latest_block_number`, every fork of each, and records
+    /// where the next pruning starts. The witnesses are dropped by key range, without reading
+    /// them: each is megabytes long.
+    fn prune_old_witnesses(
+        &self,
+        txn: &mut dyn StorageWriteBatch,
+        latest_block_number: u64,
+    ) -> Result<(), StoreError> {
         // If we have less than 128 blocks, no cleanup needed
         if latest_block_number <= MAX_WITNESSES {
             return Ok(());
@@ -7223,44 +7233,23 @@ impl Store {
 
         let threshold = latest_block_number - MAX_WITNESSES;
 
-        if let Some(oldest_block_number) = self.get_oldest_witness_number()? {
-            let prefix = oldest_block_number.to_be_bytes();
-            let mut to_delete = Vec::new();
+        // Witness keys start with the block number, big-endian, so the blocks up to the
+        // threshold, forks included, are one key range.
+        if let Some(oldest_block_number) = self.get_oldest_witness_number()?
+            && oldest_block_number <= threshold
+        {
+            txn.delete_range(
+                EXECUTION_WITNESSES,
+                &oldest_block_number.to_be_bytes(),
+                &(threshold + 1).to_be_bytes(),
+            )?;
+        }
 
-            {
-                let read_txn = self.backend.begin_read()?;
-                let iter = read_txn.prefix_iterator(EXECUTION_WITNESSES, &prefix)?;
-
-                // We may have multiple witnesses for the same block number (forks)
-                for item in iter {
-                    let (key, _value) = item?;
-                    let mut block_number_bytes = [0u8; 8];
-                    block_number_bytes.copy_from_slice(&key[0..8]);
-                    let block_number = u64::from_be_bytes(block_number_bytes);
-                    if block_number > threshold {
-                        break;
-                    }
-                    to_delete.push(key.to_vec());
-                }
-            }
-
-            for key in to_delete {
-                self.delete(EXECUTION_WITNESSES, key)?;
-            }
-        };
-
-        self.update_oldest_witness_number(threshold + 1)?;
-
-        Ok(())
-    }
-
-    fn update_oldest_witness_number(&self, oldest_block_number: u64) -> Result<(), StoreError> {
-        self.write(
+        txn.put(
             MISC_VALUES,
-            b"oldest_witness_block_number".to_vec(),
-            oldest_block_number.to_le_bytes().to_vec(),
-        )?;
-        Ok(())
+            b"oldest_witness_block_number",
+            &(threshold + 1).to_le_bytes(),
+        )
     }
 
     fn get_oldest_witness_number(&self) -> Result<Option<u64>, StoreError> {

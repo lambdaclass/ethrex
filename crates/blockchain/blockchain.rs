@@ -6398,7 +6398,7 @@ impl Blockchain {
             .take()
             .map_err(|e| ChainError::WitnessGeneration(e.to_string()))?;
         let inputs = witness::WitnessInputs::new(block, account_updates, reads);
-        witness::collect_witness_parts(&self.storage, &trie_ctx, inputs)?
+        witness::collect_witness_parts(&self.storage, &trie_ctx, inputs, witness::PostState::Skip)?
             .into_execution_witness(self.storage.get_chain_config())
     }
 
@@ -6435,6 +6435,7 @@ impl Blockchain {
         let logger = Arc::new(DatabaseLogger::new(Arc::new(vm_db)));
         let mut vm = Evm::new_from_db_for_l1(logger.clone(), ethrex_crypto::native_crypto_arc());
         attach_stateless_validator(&mut vm);
+        let started = Instant::now();
         vm.execute_block(&block)?;
         let account_updates = vm.get_state_transitions()?;
         drop(vm);
@@ -6444,11 +6445,37 @@ impl Blockchain {
             .map_err(|e| ChainError::WitnessGeneration(e.to_string()))?;
         drop(logger);
 
+        let executed = Instant::now();
         let inputs = witness::WitnessInputs::new(&block, account_updates, reads);
-        let parts = witness::collect_witness_parts(&self.storage, &trie_ctx, inputs)?;
+        // The replay hashes the state the block's updates lead to, so a witness built from a
+        // re-execution that went another way is never served.
+        let parts = witness::collect_witness_parts(
+            &self.storage,
+            &trie_ctx,
+            inputs,
+            witness::PostState::Hash,
+        )?;
         drop(trie_ctx);
-        validate_state_root(&block.header, parts.post_state_root())?;
-        Ok(parts.into_rpc_json()?.into())
+        let post_state_root = parts.post_state_root().ok_or_else(|| {
+            ChainError::WitnessGeneration("The witness replay hashed no state".to_string())
+        })?;
+        validate_state_root(&block.header, post_state_root)?;
+        let collected = Instant::now();
+        let collect_stats = parts.stats();
+        let (json, json_stats) = parts.rpc_json_with_stats()?;
+        let ms =
+            |from: Instant, to: Instant| to.saturating_duration_since(from).as_secs_f64() * 1e3;
+        info!(
+            block = block.header.number,
+            size_mb = format!("{:.2}", json.len() as f64 / (1024.0 * 1024.0)),
+            exec_ms = format!("{:.1}", ms(started, executed)),
+            collect_ms = format!("{:.1}", ms(executed, collected)),
+            json_ms = format!("{:.1}", ms(collected, Instant::now())),
+            phases = %collect_stats,
+            json_phases = %json_stats,
+            "Execution witness built on demand"
+        );
+        Ok(json.into())
     }
 
     #[instrument(
@@ -6968,9 +6995,14 @@ impl Blockchain {
             if background_witness {
                 background_witness_job = Some((trie_ctx, inputs));
             } else {
-                let generated_witness =
-                    witness::collect_witness_parts(&self.storage, &trie_ctx, inputs)?
-                        .into_execution_witness(self.storage.get_chain_config())?;
+                // The import checks the state the block's updates lead to.
+                let generated_witness = witness::collect_witness_parts(
+                    &self.storage,
+                    &trie_ctx,
+                    inputs,
+                    witness::PostState::Skip,
+                )?
+                .into_execution_witness(self.storage.get_chain_config())?;
                 // Release the pinned parent snapshot before checking extendability or
                 // persisting the witness/block.
                 drop(trie_ctx);

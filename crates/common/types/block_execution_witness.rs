@@ -149,6 +149,12 @@ pub fn sort_witness_lists(
     nodes.dedup();
     codes.sort();
     codes.dedup();
+    sort_witness_headers(headers);
+}
+
+/// Puts a witness's headers in canonical order, as [`sort_witness_lists`] does: ascending by
+/// block number and deduplicated.
+pub fn sort_witness_headers(headers: &mut Vec<Vec<u8>>) {
     headers.sort_by_cached_key(|bytes| {
         // Undecodable headers sort last; consumers reject them on decode anyway.
         BlockHeader::decode(bytes)

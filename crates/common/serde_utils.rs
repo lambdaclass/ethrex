@@ -687,6 +687,22 @@ pub fn push_hex_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     );
 }
 
+/// Writes `bytes` as `0x`-prefixed lowercase hex into `out`, which takes exactly
+/// `2 + 2 * bytes.len()` bytes, using SIMD.
+///
+/// # Panics
+///
+/// If `out` is shorter than that.
+pub fn write_hex_prefixed(out: &mut [u8], bytes: &[u8]) {
+    let (prefix, hex) = out.split_at_mut(2);
+    prefix.copy_from_slice(b"0x");
+    let _ = hex_simd::encode(
+        bytes,
+        hex_simd::Out::from_slice(hex),
+        hex_simd::AsciiCase::Lower,
+    );
+}
+
 /// Decodes a hex string (stripping any leading `"0x"` prefixes, matching
 /// [`vec_u8::deserialize`]) into `out` using SIMD, reusing `out`'s allocation.
 pub fn decode_hex_into(hex_str: &str, out: &mut Vec<u8>) -> Result<(), hex_simd::Error> {
