@@ -356,6 +356,16 @@ impl DeployedCodeCache {
     }
 }
 
+/// What the streaming pass of `get_state_transitions_tx` found in an account's written slots.
+#[derive(Clone)]
+enum StagedAccountSlots {
+    /// The written slots whose current value differs from the baseline.
+    Slots(SeededHashMap<H256, U256>),
+    /// A written slot is missing from the baseline storage; the flush fails if `dirty_accounts`
+    /// lists the account.
+    MissingInitialSlot,
+}
+
 /// Per-`GeneralizedDatabase` free-list of cleared, bounded-capacity `LevmAccount.storage` maps
 /// harvested off-critical-path on the drop thread. Cloning a `GeneralizedDatabase` starts with an
 /// empty pool so sibling clones never duplicate idle buffers.
@@ -399,6 +409,10 @@ pub struct GeneralizedDatabase {
     /// flushes. Non-streaming paths (e.g. payload building, speculative warming, parallel BAL)
     /// leave this disabled so hot-slot writes do not accumulate an unread write log.
     pub(crate) track_dirty_storage: bool,
+    /// Scratch map of `get_state_transitions_tx`: the changed slots of each account (or a
+    /// missing baseline slot), gathered from `dirty_storage` before the per-account pass. Empty between flushes; kept only so
+    /// its table is reused.
+    staged_slot_changes: SeededHashMap<Address, StagedAccountSlots>,
     /// Shared read-only base state (pre-block snapshot of system-touched addresses for
     /// parallel groups, captured from `initial_accounts_state` after `prepare_block`).
     /// Checked on `load_account` AFTER the `lazy_bal` hook so the BAL overlay (which
@@ -836,6 +850,7 @@ impl GeneralizedDatabase {
             dirty_storage,
             dirty_storage_overflowed: _,
             track_dirty_storage: _,
+            staged_slot_changes,
             shared_base,
             codes,
             bal_seeded_code_hashes,
@@ -869,6 +884,7 @@ impl GeneralizedDatabase {
         drop(lazy_bal);
         drop(precompile_moves);
         drop(deployed_code_cache);
+        drop(staged_slot_changes);
 
         DeferredDatabaseCaches {
             current_accounts_state,
@@ -897,6 +913,7 @@ impl GeneralizedDatabase {
             dirty_storage: Vec::new(),
             dirty_storage_overflowed: false,
             track_dirty_storage: false,
+            staged_slot_changes: Default::default(),
             shared_base: None,
             tx_backup: None,
             codes: Default::default(),
@@ -954,6 +971,7 @@ impl GeneralizedDatabase {
             dirty_storage,
             dirty_storage_overflowed: false,
             track_dirty_storage: false,
+            staged_slot_changes: Default::default(),
             shared_base: None,
             tx_backup: None,
             codes,
@@ -1000,6 +1018,7 @@ impl GeneralizedDatabase {
             dirty_storage: Vec::new(),
             dirty_storage_overflowed: false,
             track_dirty_storage: false,
+            staged_slot_changes: Default::default(),
             shared_base: Some(shared_base),
             tx_backup: None,
             codes: SeededHashMap::with_capacity_and_hasher(capacity / 4, Default::default()),
@@ -1079,6 +1098,7 @@ impl GeneralizedDatabase {
             dirty_storage: Vec::new(),
             dirty_storage_overflowed: false,
             track_dirty_storage: false,
+            staged_slot_changes: Default::default(),
             shared_base: None,
             tx_backup: None,
             codes,
@@ -1311,6 +1331,10 @@ impl GeneralizedDatabase {
     /// Maximum `(address, key)` entries buffered in `dirty_storage` before compacting or
     /// falling back to a full per-account storage scan for the current flush (~200 KiB cap).
     const MAX_DIRTY_STORAGE_LOG: usize = 4096;
+
+    /// Largest per-account scratch capacity (`dirty_accounts`, `staged_slot_changes`) kept
+    /// across streaming flushes; a burst above it frees its buffer instead.
+    const MAX_RETAINED_FLUSH_ACCOUNTS: usize = 1024;
 
     #[inline]
     pub fn pending_dirty_storage_len(&self) -> usize {
@@ -1865,6 +1889,11 @@ impl GeneralizedDatabase {
         Ok(account_updates)
     }
 
+    /// Diffs the accounts mutated since the last flush against their baseline, folds the
+    /// changes into the baseline, and returns one update per changed account.
+    ///
+    /// Updates come in the order accounts were first mutated, not sorted by address: each
+    /// address appears at most once per flush, and consumers key updates by address.
     pub fn get_state_transitions_tx(&mut self) -> Result<Vec<AccountUpdate>, VMError> {
         if self.dirty_accounts.is_empty() {
             self.dirty_storage.clear();
@@ -1875,19 +1904,79 @@ impl GeneralizedDatabase {
         let mut dirty_storage = std::mem::take(&mut self.dirty_storage);
         let dirty_storage_overflowed = std::mem::replace(&mut self.dirty_storage_overflowed, false);
         let use_dirty_storage = self.track_dirty_storage && !dirty_storage_overflowed;
-        if use_dirty_storage && !dirty_storage.is_empty() {
-            if dirty_addresses.len() > 1 {
-                dirty_addresses.sort_unstable();
-                dirty_addresses.dedup();
-            }
-            if dirty_storage.len() > 1 {
-                dirty_storage.sort_unstable();
-                dirty_storage.dedup();
+        // Taken out so an error return cannot leave stale entries for the next flush.
+        let mut staged_slot_changes = std::mem::take(&mut self.staged_slot_changes);
+
+        // Phase 1 (streaming): diff the written slots in log order, one run of consecutive
+        // entries for the same account at a time, instead of sorting the log. A run looks up
+        // its account and baseline once; each slot then costs two slot-map probes. Phase 1 only
+        // reads: a differing value is staged, and Phase 2 folds it into the baseline once the
+        // account passes every check that can fail, so an error leaves the baselines of the
+        // accounts not yet emitted untouched. A slot logged twice stages its current value
+        // twice. Destroyed accounts are left to the full-storage scan of Phase 2.
+        //
+        // Phase 1 cannot fail: the log may hold accounts that `dirty_accounts` does not list,
+        // which are not flushed. A missing baseline account is skipped and a missing baseline
+        // slot is staged as `MissingInitialSlot`; Phase 2 returns the error for either only
+        // when it reaches a listed account.
+        if use_dirty_storage {
+            for run in dirty_storage.chunk_by(|a, b| a.0 == b.0) {
+                let Some(&(address, _)) = run.first() else {
+                    continue;
+                };
+                let Some(new_state_account) = self.current_accounts_state.get(&address) else {
+                    continue;
+                };
+                if new_state_account.is_unmodified()
+                    || new_state_account.storage.is_empty()
+                    || matches!(
+                        new_state_account.status,
+                        AccountStatus::Destroyed | AccountStatus::DestroyedModified
+                    )
+                {
+                    continue;
+                }
+                let Some(initial_state_account) = self.initial_accounts_state.get(&address) else {
+                    continue;
+                };
+                if matches!(
+                    initial_state_account.status,
+                    AccountStatus::Destroyed | AccountStatus::DestroyedModified
+                ) {
+                    continue;
+                }
+                for &(_, key) in run {
+                    let Some(&new_value) = new_state_account.storage.get(&key) else {
+                        continue;
+                    };
+                    let Some(&old_value) = initial_state_account.storage.get(&key) else {
+                        // Overrides any changes staged by an earlier run of this account, and a
+                        // later run cannot replace it.
+                        staged_slot_changes.insert(address, StagedAccountSlots::MissingInitialSlot);
+                        break;
+                    };
+                    if new_value != old_value
+                        && let StagedAccountSlots::Slots(changes) = staged_slot_changes
+                            .entry(address)
+                            .or_insert_with(|| StagedAccountSlots::Slots(SeededHashMap::default()))
+                    {
+                        changes.insert(key, new_value);
+                    }
+                }
             }
         }
-        let mut account_updates: Vec<AccountUpdate> = Vec::with_capacity(dirty_addresses.len());
-        let mut storage_cursor = 0usize;
+        let peak_staged_accounts = staged_slot_changes.len();
 
+        // Phase 2: diff each dirty account. A duplicate address is skipped by the
+        // `is_unmodified` check, since its first visit resets or removes the account.
+        // `dirty_accounts` repeats an account each time a reverted call frame restores it and a
+        // later frame writes it again, so its length can far exceed the number of updates.
+        let mut account_updates: Vec<AccountUpdate> = Vec::with_capacity(
+            dirty_addresses
+                .len()
+                .min(self.current_accounts_state.len())
+                .min(128),
+        );
         for &address in &dirty_addresses {
             let Some(new_state_account) = self.current_accounts_state.get_mut(&address) else {
                 continue;
@@ -1976,48 +2065,26 @@ impl GeneralizedDatabase {
                 }
             } else if use_dirty_storage {
                 // Normal non-destroyed account with streaming dirty-slot tracking enabled:
-                // advance the sorted merge cursor (skipping EOAs / slotless accounts in O(1))
-                // and fold differing slots into `initial_state_account.storage` in place.
+                // Phase 1 already diffed its written slots; fold the changes into the baseline
+                // now that the account's lookups have succeeded, or fail on the baseline slot
+                // Phase 1 found missing. Slotless accounts (EOAs) never have staged entries, so
+                // they skip the probe.
                 if !new_state_account.storage.is_empty()
-                    && let Some(tail) = dirty_storage.get(storage_cursor..)
-                    && let Some(&(first_addr, _)) = tail.first()
+                    && !staged_slot_changes.is_empty()
+                    && let Some(staged) = staged_slot_changes.remove(&address)
                 {
-                    if first_addr < address {
-                        storage_cursor = storage_cursor.saturating_add(1);
-                        if let Some(rest) = dirty_storage.get(storage_cursor..)
-                            && rest.first().is_some_and(|&(a, _)| a < address)
-                        {
-                            storage_cursor = storage_cursor
-                                .saturating_add(rest.partition_point(|&(a, _)| a < address));
+                    let StagedAccountSlots::Slots(changes) = staged else {
+                        return Err(VMError::from(InternalError::Custom(format!(
+                            "Failed to get old value from account's initial storage for address: {address}"
+                        ))));
+                    };
+                    for (&key, &value) in &changes {
+                        if let Some(slot) = initial_state_account.storage.get_mut(&key) {
+                            *slot = value;
                         }
                     }
-                    let start = storage_cursor;
-                    while dirty_storage
-                        .get(storage_cursor)
-                        .is_some_and(|&(a, _)| a == address)
-                    {
-                        storage_cursor = storage_cursor.saturating_add(1);
-                    }
-                    if let Some(slot_slice) = dirty_storage.get(start..storage_cursor) {
-                        for &(_, key) in slot_slice {
-                            let Some(&new_value) = new_state_account.storage.get(&key) else {
-                                continue;
-                            };
-                            let old_value =
-                                initial_state_account.storage.get_mut(&key).ok_or_else(|| {
-                                    VMError::from(InternalError::Custom(format!(
-                                        "Failed to get old value from account's initial storage for address: {address}"
-                                    )))
-                                })?;
-                            if new_value != *old_value {
-                                added_storage
-                                    .get_or_insert_with(SeededHashMap::default)
-                                    .insert(key, new_value);
-                                *old_value = new_value;
-                                storage_updated = true;
-                            }
-                        }
-                    }
+                    storage_updated = !changes.is_empty();
+                    added_storage = Some(changes);
                 }
             } else {
                 // Non-streaming fallback when `enable_streaming_dirty_storage()` was not called
@@ -2138,12 +2205,23 @@ impl GeneralizedDatabase {
 
         // Reuse scratch buffer capacity across flushes (capped to avoid retaining huge spikes).
         dirty_addresses.clear();
-        if dirty_addresses.capacity() <= 1024 {
+        if dirty_addresses.capacity() <= Self::MAX_RETAINED_FLUSH_ACCOUNTS {
             self.dirty_accounts = dirty_addresses;
         }
         dirty_storage.clear();
         if dirty_storage.capacity() <= Self::MAX_DIRTY_STORAGE_LOG {
             self.dirty_storage = dirty_storage;
+        }
+        // Normalize via `drain()` (resets hashbrown's `growth_left` and clears tombstones from
+        // Phase 2's `remove` calls) before inspecting `capacity()`, so it reflects the true
+        // bucket count. Any staged changes or missing baseline slots for accounts `dirty_accounts`
+        // does not list are dropped here: like every unlisted account, they are not flushed. The
+        // table is kept only if neither its peak occupancy nor its capacity went past the cap.
+        let _ = staged_slot_changes.drain();
+        if peak_staged_accounts <= Self::MAX_RETAINED_FLUSH_ACCOUNTS
+            && staged_slot_changes.capacity() <= Self::MAX_RETAINED_FLUSH_ACCOUNTS
+        {
+            self.staged_slot_changes = staged_slot_changes;
         }
 
         Ok(account_updates)
@@ -2818,6 +2896,491 @@ mod tx_reads_tests {
         let _ = db.get_state_transitions().unwrap();
         assert!(db.deployed_code_cache.entries.is_empty());
         assert_eq!(db.deployed_code_cache.total_bytes, 0);
+    }
+
+    /// Every account exists with balance 10, nonce 1 and storage in the trie; every slot
+    /// holds 5.
+    struct Contracts;
+
+    impl Database for Contracts {
+        fn get_account_state(&self, _: Address) -> Result<AccountState, DatabaseError> {
+            Ok(AccountState {
+                nonce: 1,
+                balance: U256::from(10),
+                storage_root: H256::repeat_byte(0x55),
+                ..Default::default()
+            })
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::from(5))
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            Ok(Code::from_bytecode_unchecked(
+                bytes::Bytes::new(),
+                code_hash,
+            ))
+        }
+        fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    /// Writes `value` to `slot` of `address` the way execution does: the slot is read first
+    /// (so its baseline is cached), then written through `get_account_mut` and logged.
+    fn write_slot(db: &mut GeneralizedDatabase, address: Address, slot: u64, value: u64) {
+        let key = H256::from_low_u64_be(slot);
+        db.get_account(address).unwrap();
+        db.storage_value(address, key).unwrap();
+        db.get_account_mut(address)
+            .unwrap()
+            .storage
+            .insert(key, U256::from(value));
+        db.mark_storage_dirty(address, key);
+    }
+
+    fn sorted_by_address(mut updates: Vec<AccountUpdate>) -> Vec<AccountUpdate> {
+        updates.sort_by_key(|update| update.address);
+        updates
+    }
+
+    fn slots(pairs: &[(u64, u64)]) -> SeededHashMap<H256, U256> {
+        pairs
+            .iter()
+            .map(|&(slot, value)| (H256::from_low_u64_be(slot), U256::from(value)))
+            .collect()
+    }
+
+    fn update_of(updates: &[AccountUpdate], address: Address) -> &AccountUpdate {
+        updates
+            .iter()
+            .find(|update| update.address == address)
+            .unwrap()
+    }
+
+    /// The streaming flush SHALL emit exactly what the full-storage scan emits, flush after
+    /// flush, with the log holding interleaved runs of several contracts, repeated slots,
+    /// writes back to the baseline, and repeated `dirty_accounts` entries.
+    #[test]
+    fn streaming_flush_matches_full_storage_scan() {
+        let mut streaming = GeneralizedDatabase::new(Arc::new(Contracts));
+        streaming.enable_streaming_dirty_storage();
+        let mut scanning = GeneralizedDatabase::new(Arc::new(Contracts));
+        let a = Address::repeat_byte(0xa1);
+        let b = Address::repeat_byte(0xb2);
+        let c = Address::repeat_byte(0xc3);
+        let windows: [&[(Address, u64, u64)]; 3] = [
+            // Runs a, b, a, c, b, a, c; slot a/1 logged twice with a new value in between;
+            // b/1 logged twice with the same value; a/3 and c/1 written back to 5.
+            &[
+                (a, 1, 11),
+                (a, 2, 12),
+                (b, 1, 21),
+                (a, 1, 13),
+                (c, 1, 5),
+                (b, 1, 21),
+                (a, 3, 5),
+                (c, 2, 9),
+            ],
+            // Rewrites the folded baseline of a/1 (no change), then reverts a/1 and b/1 to 5.
+            &[(a, 1, 13), (b, 2, 22), (a, 1, 5), (b, 1, 5)],
+            // c/2 leaves its folded baseline and comes back within the window.
+            &[(c, 2, 10), (c, 2, 9)],
+        ];
+        let mut emitted = Vec::new();
+        for window in windows {
+            for &(address, slot, value) in window {
+                write_slot(&mut streaming, address, slot, value);
+                write_slot(&mut scanning, address, slot, value);
+            }
+            streaming.dirty_accounts.push(a);
+            scanning.dirty_accounts.push(a);
+            let streamed = sorted_by_address(streaming.get_state_transitions_tx().unwrap());
+            let scanned = sorted_by_address(scanning.get_state_transitions_tx().unwrap());
+            assert_eq!(streamed, scanned);
+            emitted.push(streamed);
+        }
+
+        let first = &emitted[0];
+        assert_eq!(first.len(), 3);
+        assert_eq!(
+            update_of(first, a).added_storage,
+            slots(&[(1, 13), (2, 12)])
+        );
+        assert_eq!(update_of(first, b).added_storage, slots(&[(1, 21)]));
+        assert_eq!(update_of(first, c).added_storage, slots(&[(2, 9)]));
+        assert!(first.iter().all(|update| update.info.is_none()));
+        let second = &emitted[1];
+        assert_eq!(second.len(), 2);
+        assert_eq!(update_of(second, a).added_storage, slots(&[(1, 5)]));
+        assert_eq!(
+            update_of(second, b).added_storage,
+            slots(&[(1, 5), (2, 22)])
+        );
+        assert!(emitted[2].is_empty());
+    }
+
+    /// Destroyed accounts SHALL keep the full-storage diff (old values read as zero, or taken
+    /// from a destroyed baseline), even though their written slots are in the log.
+    #[test]
+    fn streaming_flush_leaves_destroyed_accounts_to_the_full_scan() {
+        let mut streaming = GeneralizedDatabase::new(Arc::new(Contracts));
+        streaming.enable_streaming_dirty_storage();
+        let mut scanning = GeneralizedDatabase::new(Arc::new(Contracts));
+        let destroyed = Address::repeat_byte(0xd4);
+        let other = Address::repeat_byte(0xe5);
+
+        let mut emitted = Vec::new();
+        for db in [&mut streaming, &mut scanning] {
+            let mut flushes = Vec::new();
+            write_slot(db, destroyed, 1, 11);
+            write_slot(db, destroyed, 2, 12);
+            flushes.push(sorted_by_address(db.get_state_transitions_tx().unwrap()));
+
+            // Destroyed and recreated in one window, with writes before and after.
+            write_slot(db, other, 1, 31);
+            {
+                let account = db.get_account_mut(destroyed).unwrap();
+                account.storage.clear();
+                account.has_storage = false;
+                account.mark_destroyed();
+                account.mark_modified();
+            }
+            write_slot(db, destroyed, 3, 33);
+            write_slot(db, destroyed, 1, 0);
+            write_slot(db, other, 2, 32);
+            flushes.push(sorted_by_address(db.get_state_transitions_tx().unwrap()));
+
+            // Written again on its destroyed baseline: slot 3 changes, slot 4 is new.
+            write_slot(db, destroyed, 3, 34);
+            write_slot(db, destroyed, 4, 44);
+            flushes.push(sorted_by_address(db.get_state_transitions_tx().unwrap()));
+
+            // A resident account no longer flagged destroyed, over a destroyed baseline that
+            // lacks the written slot: still diffed by the full scan, against zero.
+            write_slot(db, destroyed, 5, 55);
+            db.current_accounts_state
+                .get_mut(&destroyed)
+                .unwrap()
+                .status = AccountStatus::Modified;
+            flushes.push(sorted_by_address(db.get_state_transitions_tx().unwrap()));
+            emitted.push(flushes);
+        }
+        assert_eq!(emitted[0], emitted[1]);
+
+        let recreated = update_of(&emitted[0][1], destroyed);
+        assert!(recreated.removed_storage);
+        assert_eq!(recreated.added_storage, slots(&[(3, 33)]));
+        assert_eq!(
+            update_of(&emitted[0][1], other).added_storage,
+            slots(&[(1, 31), (2, 32)])
+        );
+        let rewritten = update_of(&emitted[0][2], destroyed);
+        assert!(!rewritten.removed_storage);
+        assert_eq!(rewritten.added_storage, slots(&[(3, 34), (4, 44)]));
+        assert_eq!(
+            update_of(&emitted[0][3], destroyed).added_storage,
+            slots(&[(5, 55)])
+        );
+    }
+
+    /// A flush that fails on an account SHALL leave the storage baseline of that account and of
+    /// every account after it untouched and nothing staged, so the writes are still diffed when
+    /// registered again; an account's interleaved runs SHALL then be emitted in one update.
+    #[test]
+    fn streaming_flush_error_leaves_unreached_baselines_untouched() {
+        let mut db = GeneralizedDatabase::new(Arc::new(Contracts));
+        db.enable_streaming_dirty_storage();
+        let failing = Address::repeat_byte(0xf6);
+        let later = Address::repeat_byte(0x07);
+        // Runs failing, later, failing, later.
+        let writes = [
+            (failing, 1, 11),
+            (later, 1, 21),
+            (failing, 2, 12),
+            (later, 2, 22),
+        ];
+        for (address, slot, value) in writes {
+            write_slot(&mut db, address, slot, value);
+        }
+        assert_eq!(db.dirty_accounts, vec![failing, later]);
+
+        // A changed code hash whose code is not cached fails the flush on `failing`.
+        let code_hash = db.current_accounts_state[&failing].info.code_hash;
+        db.current_accounts_state
+            .get_mut(&failing)
+            .unwrap()
+            .info
+            .code_hash = H256::repeat_byte(0xcc);
+        let err = db.get_state_transitions_tx().unwrap_err();
+        assert!(
+            matches!(&err, VMError::Internal(internal)
+                if matches!(&**internal, InternalError::Custom(msg) if msg.contains("Failed to get code"))),
+            "{err:?}"
+        );
+        for address in [failing, later] {
+            assert_eq!(
+                db.initial_accounts_state[&address].storage,
+                slots(&[(1, 5), (2, 5)])
+            );
+        }
+        assert!(db.staged_slot_changes.is_empty());
+
+        db.current_accounts_state
+            .get_mut(&failing)
+            .unwrap()
+            .info
+            .code_hash = code_hash;
+        db.dirty_accounts.extend([failing, later]);
+        for (address, slot, _) in writes {
+            db.mark_storage_dirty(address, H256::from_low_u64_be(slot));
+        }
+        let updates = db.get_state_transitions_tx().unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            update_of(&updates, failing).added_storage,
+            slots(&[(1, 11), (2, 12)])
+        );
+        assert_eq!(
+            update_of(&updates, later).added_storage,
+            slots(&[(1, 21), (2, 22)])
+        );
+        assert_eq!(
+            db.initial_accounts_state[&failing].storage,
+            slots(&[(1, 11), (2, 12)])
+        );
+        assert_eq!(
+            db.initial_accounts_state[&later].storage,
+            slots(&[(1, 21), (2, 22)])
+        );
+    }
+
+    /// Writes `value` to `slot` of `address` without reading the slot first, so its baseline
+    /// holds no value for it.
+    fn write_unread_slot(db: &mut GeneralizedDatabase, address: Address, slot: u64, value: u64) {
+        let key = H256::from_low_u64_be(slot);
+        db.get_account_mut(address)
+            .unwrap()
+            .storage
+            .insert(key, U256::from(value));
+        db.mark_storage_dirty(address, key);
+    }
+
+    fn assert_internal_error(result: Result<Vec<AccountUpdate>, VMError>, expected: &str) {
+        let err = result.unwrap_err();
+        assert!(
+            matches!(&err, VMError::Internal(internal)
+                if matches!(&**internal, InternalError::Custom(msg) if msg == expected)),
+            "{err:?}"
+        );
+    }
+
+    /// A flush SHALL ignore a logged account that `dirty_accounts` does not list, even one whose
+    /// baseline, or a baseline slot of a written slot, is missing, and flush the listed accounts.
+    /// A listed account SHALL still fail the flush with the per-account pass's error, also when
+    /// another run of its writes staged changes before or after the missing slot.
+    #[test]
+    fn streaming_flush_fails_only_on_listed_accounts_missing_a_baseline() {
+        let listed = Address::repeat_byte(0x1a);
+        let no_baseline = Address::repeat_byte(0x2b);
+        let no_baseline_slot = Address::repeat_byte(0x3c);
+
+        let mut db = GeneralizedDatabase::new(Arc::new(Contracts));
+        db.enable_streaming_dirty_storage();
+        write_slot(&mut db, no_baseline, 1, 11);
+        db.initial_accounts_state.remove(&no_baseline);
+        write_unread_slot(&mut db, no_baseline_slot, 1, 21);
+        write_slot(&mut db, listed, 1, 31);
+        db.dirty_accounts.retain(|&address| address == listed);
+        let updates = db.get_state_transitions_tx().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(update_of(&updates, listed).added_storage, slots(&[(1, 31)]));
+        assert!(db.staged_slot_changes.is_empty());
+        for unlisted in [no_baseline, no_baseline_slot] {
+            assert!(!db.current_accounts_state[&unlisted].is_unmodified());
+        }
+
+        // Runs listed, other, listed, other, listed; only the second run of `listed` writes a
+        // slot missing from its baseline.
+        let other = Address::repeat_byte(0x4d);
+        let mut db = GeneralizedDatabase::new(Arc::new(Contracts));
+        db.enable_streaming_dirty_storage();
+        write_slot(&mut db, listed, 1, 31);
+        write_slot(&mut db, other, 1, 41);
+        write_unread_slot(&mut db, listed, 2, 32);
+        write_slot(&mut db, other, 2, 42);
+        write_slot(&mut db, listed, 3, 33);
+        assert_internal_error(
+            db.get_state_transitions_tx(),
+            &format!(
+                "Failed to get old value from account's initial storage for address: {listed}"
+            ),
+        );
+        assert!(db.staged_slot_changes.is_empty());
+
+        let mut db = GeneralizedDatabase::new(Arc::new(Contracts));
+        db.enable_streaming_dirty_storage();
+        write_slot(&mut db, listed, 1, 31);
+        db.initial_accounts_state.remove(&listed);
+        assert_internal_error(
+            db.get_state_transitions_tx(),
+            &format!("Failed to get account {listed} from immutable cache"),
+        );
+    }
+
+    /// An account that reverted call frames restore and later frames write again is listed in
+    /// `dirty_accounts` once per write; a flush SHALL not reserve room for an update per entry.
+    #[test]
+    fn flush_bounds_the_update_reservation() {
+        let mut db = GeneralizedDatabase::new(Arc::new(Contracts));
+        db.enable_streaming_dirty_storage();
+        for resident in (0x3_0000..0x3_0100).map(Address::from_low_u64_be) {
+            db.get_account(resident).unwrap();
+        }
+        let contract = Address::repeat_byte(0x0c);
+        write_slot(&mut db, contract, 1, 11);
+        db.dirty_accounts
+            .extend(std::iter::repeat_n(contract, 10_000));
+
+        let updates = db.get_state_transitions_tx().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(updates.capacity() <= 128, "{}", updates.capacity());
+    }
+
+    /// Flushes SHALL reuse the `dirty_accounts`, `dirty_storage` and staging allocations, and
+    /// SHALL free a per-account buffer that a burst grew past the retention cap.
+    #[test]
+    fn streaming_flush_reuses_scratch_buffers_up_to_a_cap() {
+        let mut db = GeneralizedDatabase::new(Arc::new(Contracts));
+        db.enable_streaming_dirty_storage();
+        let contracts: Vec<Address> = (0x1_0001..=0x1_0008)
+            .map(Address::from_low_u64_be)
+            .collect();
+
+        for (value, &contract) in (100..).zip(&contracts) {
+            write_slot(&mut db, contract, 1, value);
+        }
+        assert_eq!(db.get_state_transitions_tx().unwrap().len(), 8);
+        assert!(db.dirty_accounts.is_empty() && db.dirty_accounts.capacity() >= 8);
+        assert!(db.dirty_storage.is_empty() && db.dirty_storage.capacity() >= 8);
+        assert!(db.staged_slot_changes.is_empty() && db.staged_slot_changes.capacity() >= 8);
+        let accounts_buffer = db.dirty_accounts.as_ptr();
+        let storage_buffer = db.dirty_storage.as_ptr();
+        let staging_capacity = db.staged_slot_changes.capacity();
+
+        for (value, &contract) in (200..).zip(&contracts) {
+            write_slot(&mut db, contract, 1, value);
+        }
+        assert_eq!(db.get_state_transitions_tx().unwrap().len(), 8);
+        assert_eq!(db.dirty_accounts.as_ptr(), accounts_buffer);
+        assert_eq!(db.dirty_storage.as_ptr(), storage_buffer);
+        assert_eq!(db.staged_slot_changes.capacity(), staging_capacity);
+
+        let burst = GeneralizedDatabase::MAX_RETAINED_FLUSH_ACCOUNTS + 1;
+        for contract in (0x2_0000..).take(burst).map(Address::from_low_u64_be) {
+            write_slot(&mut db, contract, 1, 7);
+        }
+        assert_eq!(db.get_state_transitions_tx().unwrap().len(), burst);
+        assert_eq!(db.dirty_accounts.capacity(), 0);
+        assert_eq!(db.staged_slot_changes.capacity(), 0);
+        assert!(db.dirty_storage.capacity() <= GeneralizedDatabase::MAX_DIRTY_STORAGE_LOG);
+    }
+
+    /// `new_pooled` + `get_state_transitions_tx` + `into_caches_for_drop` + `recycle_or_drop`
+    /// SHALL leave `staged_slot_changes` empty and never leak state across recycled instances;
+    /// the recycled storage maps SHALL be harvested into `storage_map_pool` and consumed by the
+    /// second DB, and a slot written with a value that matches db1's folded baseline SHALL
+    /// still appear as a change against db2's own store.
+    #[test]
+    fn recycled_gen_db_staged_slot_changes_never_leak() {
+        let _guard = TEST_GEN_DB_RECYCLER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut pool) = gen_db_recycler().lock() {
+            pool.clear();
+        }
+
+        struct SlotStore(U256);
+
+        impl Database for SlotStore {
+            fn get_account_state(&self, _: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState {
+                    nonce: 1,
+                    balance: U256::from(10),
+                    storage_root: H256::repeat_byte(0x55),
+                    ..Default::default()
+                })
+            }
+            fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                Ok(self.0)
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::from_bytecode_unchecked(
+                    bytes::Bytes::new(),
+                    code_hash,
+                ))
+            }
+            fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        let a = Address::repeat_byte(0xaa);
+        let mut db = GeneralizedDatabase::new_pooled(Arc::new(SlotStore(U256::from(5))));
+        assert!(db.staged_slot_changes.is_empty());
+        db.enable_streaming_dirty_storage();
+        for slot in 1..=5 {
+            write_slot(&mut db, a, slot, 100 + slot);
+        }
+        let updates = db.get_state_transitions_tx().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(db.staged_slot_changes.is_empty());
+
+        let deferred = db.into_caches_for_drop();
+        deferred.recycle_or_drop();
+
+        let mut db2 = GeneralizedDatabase::new_pooled(Arc::new(SlotStore(U256::from(99))));
+        assert!(db2.staged_slot_changes.is_empty());
+        assert!(
+            !db2.storage_map_pool.0.is_empty(),
+            "cleared LevmAccount.storage maps must be harvested into storage_map_pool"
+        );
+        assert!(db2.storage_map_pool.0.iter().all(SeededHashMap::is_empty));
+
+        db2.enable_streaming_dirty_storage();
+        let before_pool_len = db2.storage_map_pool.0.len();
+        db2.get_account(a).unwrap();
+        let val = db2.storage_value(a, H256::from_low_u64_be(1)).unwrap();
+        assert_eq!(
+            val,
+            U256::from(99),
+            "db2 must read its own store, not db1's folded baseline"
+        );
+        assert!(
+            db2.storage_map_pool.0.len() < before_pool_len,
+            "first storage access must pop recycled maps from storage_map_pool"
+        );
+
+        write_slot(&mut db2, a, 1, 101);
+        let updates2 = db2.get_state_transitions_tx().unwrap();
+        assert_eq!(updates2.len(), 1);
+        assert_eq!(
+            update_of(&updates2, a).added_storage,
+            slots(&[(1, 101)]),
+            "db1's folded baseline must not leak: writing 101 over store value 99 must be a change"
+        );
+        assert!(db2.staged_slot_changes.is_empty());
     }
 
     #[test]

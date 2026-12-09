@@ -12,6 +12,10 @@
 
 ## Perf
 
+### 2026-12-09
+
+- Remove sorting from LEVM streaming state flushes and fuse the sender debit and nonce increment: 5,000-block cold replay mean block time improves 20.10 → 19.915 ms (−0.92%); paired live mainnet mean block time improves −3.18% after host calibration (95% CI [−4.38%, −2.00%]), remaining neutral within 95% CI under a 31 GiB memory limit.
+
 ### 2026-12-08
 
 - Reduce LEVM transaction overhead by storing initial warm addresses inline and reusing call frame buffers: 2,000-block warm mainnet replay improves mean block time by 0.34%; paired live mainnet validation with a 31 GiB memory limit improves block time 18.49 → 18.17 ms (−1.75% raw, −2.89% net), with p99 down 13.9%.

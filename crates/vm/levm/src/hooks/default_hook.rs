@@ -100,7 +100,18 @@ impl Hook for DefaultHook {
         }
 
         // (3) INSUFFICIENT_ACCOUNT_FUNDS
-        deduct_caller(vm, gaslimit_price_product, sender_address)?;
+        // Checked here; the debit is applied together with the nonce bump (7) after checks
+        // (1)-(10) and the EIP-4844 checks, so a transaction they reject leaves the sender
+        // untouched.
+        let up_front_cost = if vm.env.disable_balance_check {
+            U256::zero()
+        } else {
+            let up_front_cost = sender_up_front_cost(vm, gaslimit_price_product)?;
+            if sender_balance < up_front_cost {
+                return Err(TxValidationError::InsufficientAccountFunds.into());
+            }
+            up_front_cost
+        };
 
         // (4) INSUFFICIENT_MAX_FEE_PER_GAS
         validate_sufficient_max_fee_per_gas(vm)?;
@@ -114,8 +125,9 @@ impl Hook for DefaultHook {
         vm.add_intrinsic_gas(&intrinsic)?;
 
         // (7) NONCE_IS_MAX
-        vm.increment_account_nonce(sender_address)
-            .map_err(|_| TxValidationError::NonceIsMax)?;
+        if sender_nonce.checked_add(1).is_none() {
+            return Err(TxValidationError::NonceIsMax.into());
+        }
 
         // check for nonce mismatch
         if !vm.env.disable_nonce_check && sender_nonce != vm.env.tx_nonce {
@@ -152,6 +164,12 @@ impl Hook for DefaultHook {
         if vm.env.tx_max_fee_per_blob_gas.is_some() {
             validate_4844_tx(vm)?;
         }
+
+        // Checks (1)-(10) and the EIP-4844 checks passed: debit the up-front cost (3) and bump
+        // the nonce (7). Validation below runs after the charge (the EIP-7702 checks, such as
+        // the empty authorization list); when it rejects the transaction, `VM::execute`'s
+        // rollback guard restores the sender.
+        debit_sender_and_increment_nonce(vm, sender_address, up_front_cost)?;
 
         // EIP-8037: enter the atomic prepare region (EELS `interpreter.py`'s depth-0
         // `try` around `set_delegation` + `prepare_dispatch`). Taken after the sender
@@ -898,7 +916,16 @@ pub fn deduct_caller(
         return Ok(());
     }
 
-    // Up front cost is the maximum amount of wei that a user is willing to pay for. Gaslimit * gasprice + value + blob_gas_cost
+    let up_front_cost = sender_up_front_cost(vm, gas_limit_price_product)?;
+
+    vm.decrease_account_balance(sender_address, up_front_cost)
+        .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+
+    Ok(())
+}
+
+/// Up front cost is the maximum amount of wei that a user is willing to pay for. Gaslimit * gasprice + value + blob_gas_cost
+fn sender_up_front_cost(vm: &VM<'_>, gas_limit_price_product: U256) -> Result<U256, VMError> {
     let value = vm.current_call_frame.msg_value;
 
     let blob_gas_cost =
@@ -915,8 +942,42 @@ pub fn deduct_caller(
     // because if the upfront cost is bigger than U256, then,
     // technically, the sender will not be able to pay it.
 
-    vm.decrease_account_balance(sender_address, up_front_cost)
-        .map_err(|_| TxValidationError::InsufficientAccountFunds)?;
+    Ok(up_front_cost)
+}
+
+/// Debits `up_front_cost` from the sender and increments its nonce through one account access,
+/// with the journal, block access list and read-tracking effects of [`deduct_caller`] followed
+/// by [`VM::increment_account_nonce`]. A zero cost leaves the balance and its records untouched,
+/// as [`VM::decrease_account_balance`] does.
+fn debit_sender_and_increment_nonce(
+    vm: &mut VM<'_>,
+    sender_address: Address,
+    up_front_cost: U256,
+) -> Result<(), VMError> {
+    let account = vm.get_account_mut(sender_address)?;
+    let initial_balance = account.info.balance;
+    let new_balance = initial_balance
+        .checked_sub(up_front_cost)
+        .ok_or(TxValidationError::InsufficientAccountFunds)?;
+    let new_nonce = account
+        .info
+        .nonce
+        .checked_add(1)
+        .ok_or(TxValidationError::NonceIsMax)?;
+    account.info.balance = new_balance;
+    account.info.nonce = new_nonce;
+
+    if !up_front_cost.is_zero() {
+        vm.db
+            .observe_balance_at_least(sender_address, initial_balance, up_front_cost);
+        if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+            recorder.set_initial_balance(sender_address, initial_balance);
+            recorder.record_balance_change(sender_address, new_balance);
+        }
+    }
+    if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+        recorder.record_nonce_change(sender_address, new_nonce);
+    }
 
     Ok(())
 }
@@ -990,4 +1051,547 @@ pub fn set_bytecode_and_code_address(vm: &mut VM<'_>) -> Result<(), VMError> {
     vm.current_call_frame.set_code(bytecode)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+mod tests {
+    use super::*;
+    use crate::{
+        EVMConfig, Environment,
+        call_frame::AccountBackupSnapshot,
+        db::{
+            Database,
+            gen_db::{GeneralizedDatabase, TxReads, TxTouched},
+        },
+        errors::DatabaseError,
+        tracing::LevmCallTracer,
+        vm::VMType,
+    };
+    use ethrex_common::{
+        Bytes,
+        types::{
+            AccountState, ChainConfig, CodeMetadata, EIP1559Transaction, Transaction, TxKind,
+            block_access_list::{AccountChanges, BalanceChange, NonceChange},
+        },
+    };
+    use std::sync::Arc;
+
+    fn sender() -> Address {
+        Address::repeat_byte(0x5e)
+    }
+
+    fn recipient() -> Address {
+        Address::repeat_byte(0x7e)
+    }
+
+    /// PUSH1 0 STOP: code that makes its holder a contract, not an EOA.
+    fn contract_code() -> Bytes {
+        Bytes::from_static(&[0x60, 0x00, 0x00])
+    }
+
+    /// An EIP-7702 delegation designator, which a sender may hold and stay an EOA.
+    fn delegation_code() -> Bytes {
+        let mut code = vec![0xef, 0x01, 0x00];
+        code.extend_from_slice(Address::repeat_byte(0x11).as_bytes());
+        Bytes::from(code)
+    }
+
+    /// Holds the sender, with `code` as its code; every other account is empty.
+    struct SenderStore {
+        account: AccountState,
+        code: Code,
+    }
+
+    impl Database for SenderStore {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            Ok(if address == sender() {
+                self.account
+            } else {
+                AccountState::default()
+            })
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            Ok(if code_hash == self.code.hash {
+                self.code.clone()
+            } else {
+                Code::default()
+            })
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            let length = if code_hash == self.code.hash {
+                self.code.code().len()
+            } else {
+                0
+            };
+            Ok(CodeMetadata {
+                length: u64::try_from(length).unwrap(),
+            })
+        }
+    }
+
+    /// A value transfer from `sender()` to `recipient()` and its block; valid as built.
+    struct Case {
+        fork: Fork,
+        balance: U256,
+        sender_nonce: u64,
+        sender_code: Bytes,
+        tx_nonce: u64,
+        value: u64,
+        gas_limit: u64,
+        max_fee_per_gas: u64,
+        max_priority_fee_per_gas: u64,
+        base_fee_per_gas: u64,
+        block_gas_limit: u64,
+        disable_balance_check: bool,
+        disable_nonce_check: bool,
+        tx_max_fee_per_blob_gas: Option<u64>,
+        tx_blob_hashes: Vec<H256>,
+    }
+
+    impl Default for Case {
+        fn default() -> Self {
+            Self {
+                fork: Fork::Prague,
+                balance: U256::from(1_000_000_000u64),
+                sender_nonce: 7,
+                sender_code: Bytes::new(),
+                tx_nonce: 7,
+                value: 1_000,
+                gas_limit: 50_000,
+                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: 1,
+                base_fee_per_gas: 5,
+                block_gas_limit: 30_000_000,
+                disable_balance_check: false,
+                disable_nonce_check: false,
+                tx_max_fee_per_blob_gas: None,
+                tx_blob_hashes: Vec::new(),
+            }
+        }
+    }
+
+    /// What `DefaultHook::prepare_execution` returned, and the sender's journal entries as
+    /// `(balance, nonce)` before the change each one backs up.
+    struct Prepared {
+        result: Result<(), VMError>,
+        sender_backups: Vec<(U256, u64)>,
+    }
+
+    impl Case {
+        fn gas_price(&self) -> u64 {
+            self.max_fee_per_gas
+                .min(self.base_fee_per_gas + self.max_priority_fee_per_gas)
+        }
+
+        fn up_front_cost(&self) -> U256 {
+            U256::from(self.gas_price()) * U256::from(self.gas_limit) + U256::from(self.value)
+        }
+
+        /// A database over the store, recording touched accounts, reads and the block access
+        /// list for transaction index 1.
+        fn db(&self) -> GeneralizedDatabase {
+            let code =
+                Code::from_bytecode(self.sender_code.clone(), ethrex_crypto::native_crypto());
+            let account = AccountState {
+                nonce: self.sender_nonce,
+                balance: self.balance,
+                code_hash: code.hash,
+                ..Default::default()
+            };
+            let mut db = GeneralizedDatabase::new(Arc::new(SenderStore { account, code }));
+            db.tx_touched = Some(TxTouched::default());
+            db.tx_reads = Some(TxReads::default());
+            db.enable_bal_recording();
+            db.set_bal_index(1);
+            db
+        }
+
+        /// Runs `f` on a VM for this transaction over `db`.
+        fn with_vm<R>(&self, db: &mut GeneralizedDatabase, f: impl FnOnce(&mut VM<'_>) -> R) -> R {
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: self.tx_nonce,
+                max_priority_fee_per_gas: self.max_priority_fee_per_gas,
+                max_fee_per_gas: self.max_fee_per_gas,
+                gas_limit: self.gas_limit,
+                to: TxKind::Call(recipient()),
+                value: U256::from(self.value),
+                ..Default::default()
+            });
+            let env = Environment {
+                origin: sender(),
+                gas_limit: self.gas_limit,
+                config: EVMConfig {
+                    fork: self.fork,
+                    ..Default::default()
+                },
+                chain_id: U256::from(1),
+                base_fee_per_gas: U256::from(self.base_fee_per_gas),
+                gas_price: U256::from(self.gas_price()),
+                tx_max_fee_per_gas: Some(U256::from(self.max_fee_per_gas)),
+                tx_max_priority_fee_per_gas: Some(U256::from(self.max_priority_fee_per_gas)),
+                tx_nonce: self.tx_nonce,
+                block_gas_limit: self.block_gas_limit,
+                disable_balance_check: self.disable_balance_check,
+                disable_nonce_check: self.disable_nonce_check,
+                tx_max_fee_per_blob_gas: self.tx_max_fee_per_blob_gas.map(U256::from),
+                tx_blob_hashes: self.tx_blob_hashes.clone(),
+                ..Default::default()
+            };
+            let mut vm = VM::new(
+                env,
+                db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            f(&mut vm)
+        }
+
+        /// Runs `DefaultHook::prepare_execution` directly, with no rollback guard around it.
+        fn prepare(&self, db: &mut GeneralizedDatabase) -> Prepared {
+            self.with_vm(db, |vm| Prepared {
+                result: DefaultHook.prepare_execution(vm),
+                sender_backups: sender_backups(vm)
+                    .iter()
+                    .map(|backup| (backup.info.balance, backup.info.nonce))
+                    .collect(),
+            })
+        }
+    }
+
+    fn sender_backups(vm: &VM<'_>) -> Vec<AccountBackupSnapshot> {
+        vm.state_journal
+            .accounts
+            .iter()
+            .filter(|(address, _)| *address == sender())
+            .map(|(_, backup)| backup.clone())
+            .collect()
+    }
+
+    fn sender_changes(db: &mut GeneralizedDatabase) -> Option<AccountChanges> {
+        db.take_bal()
+            .unwrap()
+            .accounts()
+            .iter()
+            .find(|changes| changes.address == sender())
+            .cloned()
+    }
+
+    /// With several checks failing, validation SHALL report the error LEVM's `prepare_execution`
+    /// reported before the sender debit and nonce bump were deferred: the first failing check in
+    /// its numbered order. This pins parity with that implementation; it makes no claim about
+    /// which error the specification mandates for a transaction with several faults. A
+    /// transaction rejected by checks (1)-(10), which all run before the sender charge, SHALL
+    /// leave the sender exactly as it was loaded, with no rollback guard around
+    /// `prepare_execution`: same balance and nonce, unmodified, and absent from the dirty list,
+    /// the journal, the touched list and the block access list's balance and nonce changes.
+    /// Validation after the charge, such as the EIP-7702 check for an empty authorization list,
+    /// is out of scope: its rejections rely on `VM::execute`'s rollback guard.
+    #[test]
+    fn prepare_execution_keeps_its_error_precedence_and_leaves_sender_untouched() {
+        let cases = [
+            (
+                "funds short and max fee below base fee",
+                Case {
+                    balance: U256::from(1),
+                    max_fee_per_gas: 4,
+                    ..Default::default()
+                },
+                TxValidationError::InsufficientAccountFunds,
+            ),
+            (
+                "max fee below base fee",
+                Case {
+                    max_fee_per_gas: 4,
+                    ..Default::default()
+                },
+                TxValidationError::InsufficientMaxFeePerGas,
+            ),
+            (
+                "max fee below base fee and gas below intrinsic",
+                Case {
+                    fork: Fork::Cancun,
+                    gas_limit: 20_000,
+                    max_fee_per_gas: 4,
+                    ..Default::default()
+                },
+                TxValidationError::InsufficientMaxFeePerGas,
+            ),
+            (
+                "gas below intrinsic and nonce at max",
+                Case {
+                    fork: Fork::Cancun,
+                    gas_limit: 20_000,
+                    sender_nonce: u64::MAX,
+                    tx_nonce: u64::MAX,
+                    ..Default::default()
+                },
+                TxValidationError::IntrinsicGasTooLow,
+            ),
+            (
+                "nonce at max and mismatched",
+                Case {
+                    sender_nonce: u64::MAX,
+                    tx_nonce: 0,
+                    ..Default::default()
+                },
+                TxValidationError::NonceIsMax,
+            ),
+            (
+                "nonce mismatched and sender a contract",
+                Case {
+                    tx_nonce: 8,
+                    sender_code: contract_code(),
+                    ..Default::default()
+                },
+                TxValidationError::NonceMismatch {
+                    expected: 7,
+                    actual: 8,
+                },
+            ),
+            (
+                "priority fee above max fee and sender a contract",
+                Case {
+                    max_priority_fee_per_gas: 11,
+                    sender_code: contract_code(),
+                    ..Default::default()
+                },
+                TxValidationError::PriorityGreaterThanMaxFeePerGas {
+                    priority_fee: U256::from(11),
+                    max_fee_per_gas: U256::from(10),
+                },
+            ),
+            (
+                "sender a contract and gas above the block limit",
+                Case {
+                    sender_code: contract_code(),
+                    block_gas_limit: 40_000,
+                    ..Default::default()
+                },
+                TxValidationError::SenderNotEOA(sender()),
+            ),
+            (
+                "gas above the block limit",
+                Case {
+                    block_gas_limit: 40_000,
+                    ..Default::default()
+                },
+                TxValidationError::GasAllowanceExceeded {
+                    block_gas_limit: 40_000,
+                    tx_gas_limit: 50_000,
+                },
+            ),
+        ];
+
+        for (name, case, expected) in cases {
+            let mut db = case.db();
+            let prepared = case.prepare(&mut db);
+            assert!(
+                matches!(&prepared.result, Err(VMError::TxValidation(err)) if **err == expected),
+                "{name}: expected {expected:?}, got {:?}",
+                prepared.result
+            );
+            let account = &db.current_accounts_state[&sender()];
+            assert!(account.is_unmodified(), "{name}");
+            assert_eq!(account.info.balance, case.balance, "{name}");
+            assert_eq!(account.info.nonce, case.sender_nonce, "{name}");
+            assert!(!db.dirty_accounts.contains(&sender()), "{name}");
+            assert!(prepared.sender_backups.is_empty(), "{name}");
+            assert!(
+                !db.tx_touched.as_ref().unwrap().accounts.contains(&sender()),
+                "{name}"
+            );
+            assert!(
+                sender_changes(&mut db).is_none_or(|changes| changes.balance_changes.is_empty()
+                    && changes.nonce_changes.is_empty()),
+                "{name}"
+            );
+        }
+    }
+
+    /// A valid transaction SHALL debit the up-front cost and bump the nonce through one account
+    /// access: one journal entry holding the loaded state, one dirty and one touched entry, the
+    /// affordability bound in the reads, and one balance and one nonce change in the block
+    /// access list. An EIP-7702 delegated sender is an EOA and goes through the same way.
+    #[test]
+    fn prepare_execution_debits_and_bumps_the_sender_once() {
+        for sender_code in [Bytes::new(), delegation_code()] {
+            let case = Case {
+                sender_code,
+                ..Default::default()
+            };
+            let mut db = case.db();
+            let prepared = case.prepare(&mut db);
+            prepared.result.unwrap();
+
+            let new_balance = case.balance - case.up_front_cost();
+            let account = &db.current_accounts_state[&sender()];
+            assert!(!account.is_unmodified());
+            assert_eq!(account.info.balance, new_balance);
+            assert_eq!(account.info.nonce, 8);
+            assert_eq!(prepared.sender_backups, vec![(case.balance, 7)]);
+            let dirty = db.dirty_accounts.iter().filter(|&&a| a == sender()).count();
+            assert_eq!(dirty, 1);
+            let touched = &db.tx_touched.as_ref().unwrap().accounts;
+            assert_eq!(touched.first(), Some(&sender()));
+            assert_eq!(touched.iter().filter(|&&a| a == sender()).count(), 1);
+
+            let reads = db.tx_reads.as_ref().unwrap();
+            let max_cost = U256::from(case.max_fee_per_gas) * U256::from(case.gas_limit)
+                + U256::from(case.value);
+            assert_eq!(reads.min_balances.get(&sender()), Some(&max_cost));
+            assert!(!reads.nonces.contains(&sender()));
+
+            let changes = sender_changes(&mut db).unwrap();
+            assert_eq!(
+                changes.balance_changes,
+                vec![BalanceChange::new(1, new_balance)]
+            );
+            assert_eq!(changes.nonce_changes, vec![NonceChange::new(1, 8)]);
+        }
+    }
+
+    /// With the balance check disabled, the sender SHALL keep its balance, even one too small to
+    /// pay, and only its nonce SHALL change; with a zero up-front cost the balance SHALL be left
+    /// out of the block access list the same way.
+    #[test]
+    fn prepare_execution_without_a_debit_only_bumps_the_nonce() {
+        let unchecked = Case {
+            balance: U256::zero(),
+            disable_balance_check: true,
+            ..Default::default()
+        };
+        let free = Case {
+            value: 0,
+            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0,
+            base_fee_per_gas: 0,
+            ..Default::default()
+        };
+        for case in [unchecked, free] {
+            let mut db = case.db();
+            let prepared = case.prepare(&mut db);
+            prepared.result.unwrap();
+
+            let account = &db.current_accounts_state[&sender()];
+            assert_eq!(account.info.balance, case.balance);
+            assert_eq!(account.info.nonce, 8);
+            assert_eq!(prepared.sender_backups, vec![(case.balance, 7)]);
+            let changes = sender_changes(&mut db).unwrap();
+            assert!(changes.balance_changes.is_empty());
+            assert_eq!(changes.nonce_changes, vec![NonceChange::new(1, 8)]);
+        }
+    }
+
+    /// With the nonce check disabled, any transaction nonce SHALL pass and the sender's own
+    /// nonce SHALL still be the one incremented.
+    #[test]
+    fn prepare_execution_without_the_nonce_check_bumps_the_sender_nonce() {
+        let case = Case {
+            tx_nonce: 3,
+            disable_nonce_check: true,
+            ..Default::default()
+        };
+        let mut db = case.db();
+        case.prepare(&mut db).result.unwrap();
+        assert_eq!(db.current_accounts_state[&sender()].info.nonce, 8);
+    }
+
+    /// The fused sender charge SHALL leave the same account, journal entries, touched and
+    /// dirty lists, read bounds and block access list as `deduct_caller` followed by
+    /// `VM::increment_account_nonce`, with and without a cost to debit. Crediting the cost back
+    /// afterwards makes the block access list depend on the initial balance each path records.
+    #[test]
+    fn fused_sender_charge_matches_deduct_caller_then_increment_nonce() {
+        let free = Case {
+            value: 0,
+            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0,
+            base_fee_per_gas: 0,
+            ..Default::default()
+        };
+        for case in [Case::default(), free] {
+            let up_front_cost = case.up_front_cost();
+            let gas_limit_price_product = U256::from(case.gas_price()) * U256::from(case.gas_limit);
+            let charge = |fused: bool| {
+                let mut db = case.db();
+                let backups = case.with_vm(&mut db, |vm| {
+                    vm.db.get_account(sender()).unwrap();
+                    if fused {
+                        debit_sender_and_increment_nonce(vm, sender(), up_front_cost).unwrap();
+                    } else {
+                        deduct_caller(vm, gas_limit_price_product, sender()).unwrap();
+                        vm.increment_account_nonce(sender()).unwrap();
+                    }
+                    vm.increase_account_balance(sender(), up_front_cost)
+                        .unwrap();
+                    sender_backups(vm)
+                });
+                (
+                    db.current_accounts_state[&sender()].clone(),
+                    backups,
+                    db.tx_touched.take().unwrap().accounts,
+                    std::mem::take(&mut db.dirty_accounts),
+                    db.tx_reads
+                        .take()
+                        .unwrap()
+                        .min_balances
+                        .get(&sender())
+                        .copied(),
+                    db.take_bal().unwrap(),
+                )
+            };
+            assert_eq!(charge(true), charge(false));
+        }
+    }
+
+    /// A type-3 (EIP-4844) blob transaction that fails `validate_4844_tx` SHALL be rejected
+    /// without debiting the sender or bumping its nonce, and without leaving journal, touched,
+    /// dirty or block-access-list entries for the sender.
+    #[test]
+    fn prepare_execution_rejects_invalid_4844_tx_without_touching_sender() {
+        let case = Case {
+            tx_max_fee_per_blob_gas: Some(1),
+            tx_blob_hashes: Vec::new(),
+            ..Default::default()
+        };
+        let mut db = case.db();
+        let prepared = case.prepare(&mut db);
+        assert!(
+            matches!(
+                &prepared.result,
+                Err(VMError::TxValidation(err)) if **err == TxValidationError::Type3TxZeroBlobs
+            ),
+            "expected Type3TxZeroBlobs, got {:?}",
+            prepared.result
+        );
+        let account = &db.current_accounts_state[&sender()];
+        assert!(account.is_unmodified());
+        assert_eq!(account.info.balance, case.balance);
+        assert_eq!(account.info.nonce, case.sender_nonce);
+        assert!(!db.dirty_accounts.contains(&sender()));
+        assert!(prepared.sender_backups.is_empty());
+        assert!(!db.tx_touched.as_ref().unwrap().accounts.contains(&sender()),);
+        assert!(sender_changes(&mut db).is_none_or(
+            |changes| changes.balance_changes.is_empty() && changes.nonce_changes.is_empty()
+        ),);
+    }
 }
