@@ -88,6 +88,19 @@ pub fn restore_cache_state(
         }
     }
 
+    for (address, mut storage) in callframe_backup.displaced_account_storage {
+        storage.scrub_tx_flags_preserving_dirty();
+        if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+            let old_dirty = current_account.storage.dirty_slots.len();
+            let new_dirty = storage.dirty_slots.len();
+            current_account.storage = storage;
+            db.pending_dirty_slots = db
+                .pending_dirty_slots
+                .saturating_sub(old_dirty)
+                .saturating_add(new_dirty);
+        }
+    }
+
     for ((address, key), value) in callframe_backup.original_account_storage_slots {
         // This call to `get_account_mut` should never return None, because we are looking up accounts
         // that had their storage modified, which means they should be in the cache. That's why
@@ -97,8 +110,11 @@ pub fn restore_cache_state(
             .get_mut(&address)
             .ok_or(InternalError::AccountNotFound)?;
 
-        account.storage.insert(key, value);
-        db.mark_storage_dirty(address, key);
+        let prev_len = account.storage.dirty_slots.len();
+        account.storage.write_slot(key, value, value);
+        if account.storage.dirty_slots.len() > prev_len {
+            db.pending_dirty_slots = db.pending_dirty_slots.saturating_add(1);
+        }
     }
 
     // Evict codes the reverted frame(s) deployed: a stale by-hash cache entry

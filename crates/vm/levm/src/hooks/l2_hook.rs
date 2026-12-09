@@ -775,9 +775,8 @@ fn transfer_fee_token(vm: &mut VM<'_>, data: Bytes) -> Result<(), VMError> {
         .map(|acc| &acc.storage);
 
     // Back up original values for changed slots so restore_cache_state can revert them,
-    // and record only the actually changed/removed keys as dirty for streaming flushes.
-    // Reuse the simulation's saved preimage for ordinary uncached slots (avoiding a duplicate
-    // store read), while preserving the pre-Cancun `Destroyed`/`DestroyedModified` zero rule.
+    // and collect `(key, old_value, new_value)` updates so `write_slot` tracks pre-flush baselines.
+    let mut changed_slots: Vec<(ethrex_common::H256, U256, U256)> = Vec::new();
     for (key, new_value) in &new_storage {
         let old_value = if let Some(&v) = current_storage.get(key) {
             v
@@ -790,34 +789,31 @@ fn transfer_fee_token(vm: &mut VM<'_>, data: Bytes) -> Result<(), VMError> {
         };
         if old_value != *new_value {
             vm.backup_storage_slot(fee_token, *key, old_value)?;
-            vm.db.mark_storage_dirty(fee_token, *key);
+            changed_slots.push((*key, old_value, *new_value));
         }
     }
-    // Back up slots that will be removed by the bulk replacement
+    // Back up slots that were present before but absent in `new_storage`.
     for (key, &old_value) in &current_storage {
         if !new_storage.contains_key(key) {
             vm.backup_storage_slot(fee_token, *key, old_value)?;
-            vm.db.mark_storage_dirty(fee_token, *key);
+            changed_slots.push((*key, old_value, U256::zero()));
         }
     }
 
-    // Apply new storage
-    vm.db.get_account_mut(fee_token)?.storage = new_storage;
+    // Apply changed slots via `write_storage_slot` so dirty baselines stay exact.
+    for (key, old_value, new_value) in changed_slots {
+        vm.db
+            .write_storage_slot(fee_token, key, new_value, old_value)?;
+    }
 
-    // update the initial state account
-    let initial_state_fee_token = db_clone
-        .initial_accounts_state
-        .get(&fee_token)
-        .cloned()
-        .ok_or_else(|| {
-            VMError::from(InternalError::Custom(
-                "No initial state found for fee token".to_owned(),
-            ))
-        })?;
-    // We have to merge, not insert
-    vm.db
-        .initial_accounts_state
-        .insert(fee_token, initial_state_fee_token);
+    // Ensure `initial_accounts_state` has the fee token account header if missing.
+    if !vm.db.initial_accounts_state.contains_key(&fee_token)
+        && let Some(initial_state_fee_token) = db_clone.initial_accounts_state.get(&fee_token)
+    {
+        vm.db
+            .initial_accounts_state
+            .insert(fee_token, initial_state_fee_token.clone());
+    }
 
     Ok(())
 }

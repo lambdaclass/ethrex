@@ -43,9 +43,12 @@
 )]
 
 use crate::{
-    account::AccountStatus,
+    account::{
+        AccountStatus, SLOT_FLAG_DIRTY, SLOT_FLAG_HAS_ORIGINAL, SLOT_FLAG_READ_RECORDED,
+        SLOT_FLAG_WARM,
+    },
     constants::{STACK_LIMIT, WORD_SIZE_IN_BYTES_USIZE},
-    db::gen_db::{AccountSnapshot, GeneralizedDatabase},
+    db::gen_db::AccountSnapshot,
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
     memory::{CallData, ReturnData, calculate_memory_size},
@@ -2626,19 +2629,14 @@ extern "rust-preserve-none" fn op_keccak256(
 }
 
 #[inline(never)]
-unsafe fn sload_warm_lookup(vm: *mut VM<'_>, slot_u256: U256) -> Option<U256> {
+unsafe fn sload_warm_lookup(vm: *mut VM<'_>, gas_rem: i64, slot_u256: U256) -> Option<(U256, i64)> {
     unsafe {
-        // SAFETY: Clear cached slot/access pointers before re-borrowing `accessed_storage_slots`
-        // or `account.storage` (see `TcoSlotCache` invariants).
+        // SAFETY: Clear cached slot pointer before re-borrowing `account.storage.entries`
+        // (see `TcoSlotCache` invariants).
         (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
 
         let to = *addr_of!((*vm).current_call_frame.to);
         let key = u256_to_h256(slot_u256);
-
-        let access = (*addr_of_mut!((*vm).substate.accessed_storage_slots))
-            .get_mut(&(to, key))
-            .filter(|slot| slot.warm)?;
-        let access_ptr = core::ptr::from_mut(access);
 
         // SAFETY: `db_ptr` is the sole DB root pointer active during this TCO chain; all DB
         // accesses project disjoint fields from `db_ptr`.
@@ -2650,22 +2648,57 @@ unsafe fn sload_warm_lookup(vm: *mut VM<'_>, slot_u256: U256) -> Option<U256> {
             *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
         }
 
-        let slot_mut = (*addr_of_mut!((*acc_ptr).storage)).get_mut(&key)?;
-        let val = *slot_mut;
-        let slot_ptr = core::ptr::from_mut(slot_mut);
+        // Single hash probe into unified per-account `SlotEntry` table handles BOTH warm
+        // and cold-in-tx resident slots without touching `accessed_storage_slots` or bailing.
+        let entry = (*addr_of_mut!((*acc_ptr).storage.entries)).get_mut(&key)?;
+        let tx_epoch = *addr_of!((*vm).tco_cache.tx_epoch);
+        let is_warm = entry.is_warm(tx_epoch);
+
+        let (cost, journal_warm) = if is_warm {
+            (gas_cost::SLOAD_WARM_DYNAMIC as i64, false)
+        } else {
+            let pre_warmed = *addr_of!((*vm).tco_cache.has_access_list_slots)
+                && (*addr_of!((*vm).substate.accessed_storage_slots))
+                    .get(&(to, key))
+                    .is_some_and(|s| s.warm);
+            if pre_warmed {
+                (gas_cost::SLOAD_WARM_DYNAMIC as i64, false)
+            } else {
+                (*addr_of!((*vm).tco_cache.cold_sload_cost), true)
+            }
+        };
+
+        if gas_rem < cost {
+            return None;
+        }
+
+        if !is_warm {
+            entry.sync_epoch(tx_epoch);
+            entry.flags |= SLOT_FLAG_WARM;
+            if journal_warm && !(*addr_of!((*vm).substate.checkpoints)).is_empty() {
+                (*addr_of_mut!((*vm).substate.journal))
+                    .push(SubstateJournalEntry::AccessedSlot(to, key));
+            }
+        }
+
+        let val = entry.current;
+        let slot_ptr = core::ptr::from_mut(entry);
 
         if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
             recorder.record_storage_read(to, slot_u256);
         }
-        if !*addr_of!((*db_ptr).reads_paused)
+        if *addr_of!((*vm).tco_cache.has_tx_reads)
+            && ((*slot_ptr).flags & SLOT_FLAG_READ_RECORDED) == 0
+            && !*addr_of!((*db_ptr).reads_paused)
             && let Some(reads) = (*addr_of_mut!((*db_ptr).tx_reads)).as_mut()
         {
             reads.slots.entry((to, key)).or_insert(val);
+            (*slot_ptr).flags |= SLOT_FLAG_READ_RECORDED;
         }
 
-        (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr, access_ptr);
+        (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr);
 
-        Some(val)
+        Some((val, cost))
     }
 }
 
@@ -2684,10 +2717,10 @@ extern "rust-preserve-none" fn op_sload(
             let top = &mut *slot_ptr(stack_end, sp_bytes);
             let slot_u256 = *top;
             let last_ptr = *addr_of!((*vm).tco_cache.last_slot_ptr);
-            // SAFETY: Non-null `last_slot_ptr` guarantees the slot was warmed, recorded, and
-            // populated in this uninterrupted TCO chain and remains live & unaliased.
+            // SAFETY: Non-null `last_slot_ptr` guarantees the `SlotEntry` was warmed, recorded,
+            // and populated in this uninterrupted TCO chain and remains live & unaliased.
             if !last_ptr.is_null() && slot_u256 == *addr_of!((*vm).tco_cache.last_slot_u256) {
-                *top = *last_ptr;
+                *top = (*last_ptr).current;
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
             become op_sload_warm_miss(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -2706,12 +2739,11 @@ extern "rust-preserve-none" fn op_sload_warm_miss(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
-    const COST: i64 = gas_cost::SLOAD_WARM_DYNAMIC as i64;
     unsafe {
         let top = &mut *slot_ptr(stack_end, sp_bytes);
-        if let Some(val) = sload_warm_lookup(vm, *top) {
+        if let Some((val, cost)) = sload_warm_lookup(vm, gas_rem, *top) {
             *top = val;
-            dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            dispatch_next!(vm, code_ptr, ip, gas_rem - cost, sp_bytes, stack_end, table)
         }
     }
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -2728,33 +2760,26 @@ unsafe fn sstore_warm_pre_amsterdam(
         let to = *addr_of!((*vm).current_call_frame.to);
         // SAFETY: `db_ptr` is the sole DB root pointer active during this TCO chain.
         let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
+        let tx_epoch = *addr_of!((*vm).tco_cache.tx_epoch);
 
         let last_ptr = *addr_of!((*vm).tco_cache.last_slot_ptr);
         let hit_cache =
             !last_ptr.is_null() && slot_u256 == *addr_of!((*vm).tco_cache.last_slot_u256);
 
         // SAFETY: By `TcoSlotCache`'s coupled slot-cache invariant, a non-null `last_slot_ptr`
-        // guarantees `cached_to_account` and `last_access_ptr` are non-null and point to the
-        // matching live entries for `(to, slot_u256)`.
-        let (acc_ptr, slot_ptr, access_ptr, key_opt) = if hit_cache {
+        // guarantees `cached_to_account` is non-null and points to the matching live `LevmAccount`
+        // for `(to, slot_u256)`, and `*last_slot_ptr` is already warm & recorded for `tx_epoch`.
+        let (acc_ptr, slot_ptr, key_opt, is_warm_entry) = if hit_cache {
             (
                 *addr_of!((*vm).tco_cache.cached_to_account),
                 last_ptr,
-                *addr_of!((*vm).tco_cache.last_access_ptr),
                 None,
+                true,
             )
         } else {
             (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
 
             let key = u256_to_h256(slot_u256);
-            let Some(access) = (*addr_of_mut!((*vm).substate.accessed_storage_slots))
-                .get_mut(&(to, key))
-                .filter(|slot| slot.warm)
-            else {
-                return -1;
-            };
-            let access_ptr = core::ptr::from_mut(access);
-
             let mut acc_ptr = *addr_of!((*vm).tco_cache.cached_to_account);
             if acc_ptr.is_null() {
                 let Some(acc) = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to)
@@ -2765,22 +2790,46 @@ unsafe fn sstore_warm_pre_amsterdam(
                 *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
             }
 
-            let Some(slot_mut) = (*addr_of_mut!((*acc_ptr).storage)).get_mut(&key) else {
+            let Some(entry) = (*addr_of_mut!((*acc_ptr).storage.entries)).get_mut(&key) else {
                 return -1;
             };
+            let is_warm_entry = entry.is_warm(tx_epoch);
             (
                 acc_ptr,
-                core::ptr::from_mut(slot_mut),
-                access_ptr,
+                core::ptr::from_mut(entry),
                 Some(key),
+                is_warm_entry,
             )
         };
 
-        let current_value = *slot_ptr;
-        let original_value = (*access_ptr).original.unwrap_or(current_value);
+        let (was_cold, pre_warmed) = if is_warm_entry {
+            (false, false)
+        } else {
+            let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
+            let pre_warmed = *addr_of!((*vm).tco_cache.has_access_list_slots)
+                && (*addr_of!((*vm).substate.accessed_storage_slots))
+                    .get(&(to, key))
+                    .is_some_and(|s| s.warm);
+            (!pre_warmed, pre_warmed)
+        };
 
-        // Pre-Amsterdam warm SSTORE gas cost (EIP-2200 + EIP-2929).
-        let cost: i64 = if value == current_value {
+        let current_value = (*slot_ptr).current;
+        let has_original = (*slot_ptr).has_original(tx_epoch);
+        let original_value = if has_original {
+            let idx = (*slot_ptr).original_idx as usize;
+            let Some(&orig) = (&*addr_of!((*vm).substate.tx_originals)).get(idx) else {
+                return -1;
+            };
+            orig
+        } else {
+            if (*addr_of!((*vm).substate.tx_originals)).len() >= u32::MAX as usize {
+                return -1;
+            }
+            current_value
+        };
+
+        // Pre-Amsterdam SSTORE gas cost (EIP-2200 + EIP-2929, warm or cold resident).
+        let mut cost: i64 = if value == current_value {
             gas_cost::SSTORE_DEFAULT_DYNAMIC as i64
         } else if current_value == original_value {
             if original_value.is_zero() {
@@ -2791,6 +2840,9 @@ unsafe fn sstore_warm_pre_amsterdam(
         } else {
             gas_cost::SSTORE_DEFAULT_DYNAMIC as i64
         };
+        if was_cold {
+            cost += gas_cost::SLOAD_COLD_DYNAMIC as i64;
+        }
 
         if gas_rem < cost {
             return -1;
@@ -2832,8 +2884,22 @@ unsafe fn sstore_warm_pre_amsterdam(
         };
 
         // --- Infallible commit phase ---
-        if (*access_ptr).original.is_none() {
-            (*access_ptr).original = Some(original_value);
+        if !is_warm_entry {
+            (*slot_ptr).sync_epoch(tx_epoch);
+            (*slot_ptr).flags |= SLOT_FLAG_WARM;
+            if !pre_warmed && !(*addr_of!((*vm).substate.checkpoints)).is_empty() {
+                let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
+                (*addr_of_mut!((*vm).substate.journal))
+                    .push(SubstateJournalEntry::AccessedSlot(to, key));
+            }
+        }
+        if !has_original {
+            let originals = &mut *addr_of_mut!((*vm).substate.tx_originals);
+            let idx = originals.len() as u32;
+            originals.push(original_value);
+            (*slot_ptr).sync_epoch(tx_epoch);
+            (*slot_ptr).original_idx = idx;
+            (*slot_ptr).flags |= SLOT_FLAG_HAS_ORIGINAL;
             if !(*addr_of!((*vm).substate.checkpoints)).is_empty() {
                 let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
                 (*addr_of_mut!((*vm).substate.journal))
@@ -2843,21 +2909,29 @@ unsafe fn sstore_warm_pre_amsterdam(
 
         if !hit_cache {
             let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
-            if !*addr_of!((*db_ptr).reads_paused)
+            if *addr_of!((*vm).tco_cache.has_tx_reads)
+                && ((*slot_ptr).flags & SLOT_FLAG_READ_RECORDED) == 0
+                && !*addr_of!((*db_ptr).reads_paused)
                 && let Some(reads) = (*addr_of_mut!((*db_ptr).tx_reads)).as_mut()
             {
                 reads.slots.entry((to, key)).or_insert(current_value);
+                (*slot_ptr).flags |= SLOT_FLAG_READ_RECORDED;
             }
             if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
                 recorder.record_storage_read(to, slot_u256);
             }
-            (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr, access_ptr);
+            (*addr_of_mut!((*vm).tco_cache)).set_last_slot(slot_u256, slot_ptr);
         }
 
         if value != current_value {
             let key = key_opt.unwrap_or_else(|| u256_to_h256(slot_u256));
             *addr_of_mut!((*vm).substate.refunded_gas) = new_refunded;
-            (*addr_of_mut!((*vm).state_journal)).record_slot(to, key, current_value);
+            (*addr_of_mut!((*vm).state_journal)).record_slot_with_entry(
+                to,
+                key,
+                current_value,
+                &mut (*slot_ptr).journal_epoch,
+            );
 
             if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
                 recorder.capture_pre_storage(to, slot_u256, current_value);
@@ -2878,7 +2952,8 @@ unsafe fn sstore_warm_pre_amsterdam(
             let status_ptr = addr_of_mut!((*acc_ptr).status);
             let has_storage = *addr_of!((*acc_ptr).has_storage);
             let exists_ptr = addr_of_mut!((*acc_ptr).exists);
-            if !*addr_of!((*db_ptr).reads_paused)
+            if *addr_of!((*vm).tco_cache.has_tx_reads)
+                && !*addr_of!((*db_ptr).reads_paused)
                 && let Some(reads) = (*addr_of_mut!((*db_ptr).tx_reads)).as_mut()
             {
                 reads.accounts.entry(to).or_insert_with(|| AccountSnapshot {
@@ -2904,14 +2979,13 @@ unsafe fn sstore_warm_pre_amsterdam(
                 *status_ptr = AccountStatus::DestroyedModified;
             }
             *exists_ptr = true;
-            *slot_ptr = value;
-            GeneralizedDatabase::mark_storage_dirty_parts(
-                *addr_of!((*db_ptr).track_dirty_storage),
-                &mut *addr_of_mut!((*db_ptr).dirty_storage_overflowed),
-                &mut *addr_of_mut!((*db_ptr).dirty_storage),
-                to,
-                key,
-            );
+            if ((*slot_ptr).flags & SLOT_FLAG_DIRTY) == 0 {
+                (*slot_ptr).flags |= SLOT_FLAG_DIRTY;
+                (*addr_of_mut!((*acc_ptr).storage.dirty_slots)).push((key, current_value));
+                let pending = addr_of_mut!((*db_ptr).pending_dirty_slots);
+                *pending = (*pending).saturating_add(1);
+            }
+            (*slot_ptr).current = value;
         }
 
         gas_rem - cost
@@ -3305,7 +3379,12 @@ impl VM<'_> {
             // rehashed DB maps). Capture `has_tx_reads` BEFORE creating `db_ptr` so in-chain
             // env opcodes never touch `VM::db` directly while `db_ptr` is live.
             self.current_call_frame.memory.refresh_cached_base()?;
-            self.tco_cache.enter_chain(self.db);
+            self.tco_cache.enter_chain(
+                self.db,
+                self.tx_epoch,
+                gas_cost::cold_storage_access_cost(self.env.config.fork) as i64,
+                self.substate.has_access_list_slots,
+            );
 
             // Invalidate all per-TCO-chain raw pointers on both normal exit and panic unwind
             // before any slow op, frame transition, rollback, or caller recovery touches VM state.
@@ -5616,8 +5695,9 @@ mod tests {
                         "dirty_accounts mismatch"
                     );
                     assert_eq!(
-                        db_tco.dirty_storage, db_ref.dirty_storage,
-                        "dirty_storage mismatch"
+                        db_tco.pending_dirty_storage_len(),
+                        db_ref.pending_dirty_storage_len(),
+                        "pending_dirty_storage_len mismatch"
                     );
                     for addr in [parent_addr, child_addr] {
                         let st_tco = db_tco
@@ -5767,7 +5847,10 @@ mod tests {
             assert_eq!(acc_tco.status, AccountStatus::DestroyedModified);
             assert_eq!(acc_tco.status, acc_ref.status);
             assert_eq!(acc_tco.exists, acc_ref.exists);
-            assert_eq!(db_tco.dirty_storage, db_ref.dirty_storage);
+            assert_eq!(
+                db_tco.pending_dirty_storage_len(),
+                db_ref.pending_dirty_storage_len()
+            );
             let accts_tco: BTreeMap<_, _> =
                 db_tco.tx_reads.as_ref().unwrap().accounts.iter().collect();
             let accts_ref: BTreeMap<_, _> =
@@ -6517,7 +6600,6 @@ mod tests {
             assert!(vm_cb.tco_cache.db_ptr.is_null());
             assert!(vm_cb.tco_cache.cached_to_account.is_null());
             assert!(vm_cb.tco_cache.last_slot_ptr.is_null());
-            assert!(vm_cb.tco_cache.last_access_ptr.is_null());
             let new_addr = vm_cb.current_call_frame.memory.buffer_addr();
             assert_ne!(old_addr, new_addr);
             assert_eq!(
@@ -6733,7 +6815,6 @@ mod tests {
         assert!(vm.tco_cache.db_ptr.is_null());
         assert!(vm.tco_cache.cached_to_account.is_null());
         assert!(vm.tco_cache.last_slot_ptr.is_null());
-        assert!(vm.tco_cache.last_access_ptr.is_null());
         let new_addr = vm.current_call_frame.memory.buffer_addr();
         assert_ne!(old_addr, new_addr);
         assert_eq!(vm.current_call_frame.memory.cached_base.addr(), new_addr);
