@@ -1,4 +1,4 @@
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use ethrex_common::Address;
 use ethrex_common::H256;
@@ -356,6 +356,28 @@ impl DeployedCodeCache {
     }
 }
 
+/// Per-`GeneralizedDatabase` free-list of cleared, bounded-capacity `LevmAccount.storage` maps
+/// harvested off-critical-path on the drop thread. Cloning a `GeneralizedDatabase` starts with an
+/// empty pool so sibling clones never duplicate idle buffers.
+#[derive(Default)]
+struct StorageMapPool(Vec<SeededHashMap<H256, U256>>);
+
+impl Clone for StorageMapPool {
+    fn clone(&self) -> Self {
+        Self(Vec::new())
+    }
+}
+
+#[inline]
+fn ensure_storage_map(storage: &mut SeededHashMap<H256, U256>, pool: &mut StorageMapPool) {
+    if storage.capacity() == 0
+        && let Some(recycled) = pool.0.pop()
+    {
+        debug_assert!(recycled.is_empty());
+        *storage = recycled;
+    }
+}
+
 #[derive(Clone)]
 pub struct GeneralizedDatabase {
     pub store: Arc<dyn Database>,
@@ -429,6 +451,9 @@ pub struct GeneralizedDatabase {
     current_accounts_peak_cap: usize,
     codes_peak_cap: usize,
     parent_storage_meta_peak_cap: usize,
+    /// Pre-cleared, capacity-capped `LevmAccount.storage` maps harvested from a prior block on
+    /// the drop thread so contracts avoid cold `0 -> 3 -> 7 -> 14` hash-table growth on first read.
+    storage_map_pool: StorageMapPool,
 }
 
 /// Owned pure-memory caches extracted from a [`GeneralizedDatabase`] for deferred deallocation.
@@ -452,6 +477,7 @@ pub struct DeferredDatabaseCaches {
     current_accounts_peak_cap: usize,
     codes_peak_cap: usize,
     parent_storage_meta_peak_cap: usize,
+    storage_map_pool: Vec<SeededHashMap<H256, U256>>,
 }
 
 impl DeferredDatabaseCaches {
@@ -493,6 +519,11 @@ impl DeferredDatabaseCaches {
         ))?
         .checked_add(super::hash_map_table_bytes::<Address, LevmAccount>(
             self.initial_accounts_state.capacity(),
+        ))?
+        .checked_add(super::alloc_size_bound(
+            self.storage_map_pool
+                .capacity()
+                .saturating_mul(core::mem::size_of::<SeededHashMap<H256, U256>>()),
         ))?;
         if let Some(base) = self.shared_base.as_deref() {
             total = total
@@ -525,6 +556,12 @@ impl DeferredDatabaseCaches {
                 return None;
             }
         }
+        for map in &self.storage_map_pool {
+            total = total.checked_add(super::hash_map_table_bytes::<H256, U256>(map.capacity()))?;
+            if total > budget {
+                return None;
+            }
+        }
         Some(total)
     }
 
@@ -547,11 +584,230 @@ impl DeferredDatabaseCaches {
         self.estimated_bytes_bounded(usize::MAX)
             .unwrap_or(usize::MAX)
     }
+
+    /// Clears all entries off the critical path, harvests bounded `LevmAccount.storage` maps,
+    /// drops any oversized buffers, and parks the clean shell into the bounded global recycler
+    /// for reuse by the next block's [`GeneralizedDatabase`].
+    ///
+    /// If the recycler is already full (or its lock is poisoned), `self` is simply dropped.
+    pub fn recycle_or_drop(self) {
+        let recycler = gen_db_recycler();
+        let is_full = match recycler.lock() {
+            Ok(guard) => guard.len() >= MAX_RECYCLED_DB_CACHES,
+            Err(_) => true,
+        };
+        if is_full {
+            drop(self);
+            return;
+        }
+        let Self {
+            mut current_accounts_state,
+            mut initial_accounts_state,
+            mut dirty_accounts,
+            mut dirty_storage,
+            shared_base,
+            mut codes,
+            mut bal_seeded_code_hashes,
+            mut code_metadata,
+            accessed_accounts,
+            mut parent_storage_meta,
+            current_accounts_peak_cap,
+            codes_peak_cap,
+            parent_storage_meta_peak_cap,
+            storage_map_pool: existing_pool,
+        } = self;
+
+        // Release non-recycled handles immediately.
+        drop(shared_base);
+        drop(accessed_accounts);
+
+        // Harvest bounded empty `LevmAccount.storage` maps from unused pool entries and drained
+        // account states, strictly bounded by both map count and total estimated table bytes.
+        let mut harvested = Vec::with_capacity(
+            existing_pool
+                .len()
+                .saturating_add(current_accounts_state.len())
+                .min(MAX_POOLED_STORAGE_MAPS),
+        );
+        let mut harvested_bytes = 0usize;
+        let mut try_harvest = |mut storage: SeededHashMap<H256, U256>| {
+            // Normalize (`drain()` clears entries and resets hashbrown growth_left) BEFORE
+            // inspecting `capacity()` so tombstones never understate the retained allocation.
+            let _ = storage.drain();
+            let cap = storage.capacity();
+            if !(MIN_POOLED_STORAGE_MAP_CAP..=MAX_POOLED_STORAGE_MAP_CAP).contains(&cap)
+                || harvested.len() >= MAX_POOLED_STORAGE_MAPS
+            {
+                drop(storage);
+                return;
+            }
+            let table_bytes = super::hash_map_table_bytes::<H256, U256>(cap);
+            let Some(next_bytes) = harvested_bytes.checked_add(table_bytes) else {
+                drop(storage);
+                return;
+            };
+            if next_bytes > MAX_POOLED_STORAGE_BYTES {
+                drop(storage);
+                return;
+            }
+            harvested_bytes = next_bytes;
+            harvested.push(storage);
+        };
+
+        for map in existing_pool {
+            try_harvest(map);
+        }
+        for (_, account) in current_accounts_state.drain() {
+            try_harvest(account.storage);
+        }
+        for (_, account) in initial_accounts_state.drain() {
+            try_harvest(account.storage);
+        }
+
+        // Normalize deletion-capable tables (`drain()`) before applying retention caps. If a
+        // table was deleted-to-empty before drop, hashbrown may leave tombstones so
+        // `capacity() < peak_cap`; drop any such table (or any table exceeding `MAX_CAP`) so
+        // recycled tables never hide tombstones or undercharge a later `DROP_QUEUE` admission.
+        let current_accounts_state = if current_accounts_peak_cap > MAX_RECYCLED_ACCOUNTS_CAP
+            || current_accounts_state.capacity() > MAX_RECYCLED_ACCOUNTS_CAP
+            || current_accounts_state.capacity() < current_accounts_peak_cap
+        {
+            drop(current_accounts_state);
+            CacheDB::default()
+        } else {
+            current_accounts_state
+        };
+        let initial_accounts_state =
+            if initial_accounts_state.capacity() > MAX_RECYCLED_ACCOUNTS_CAP {
+                drop(initial_accounts_state);
+                CacheDB::default()
+            } else {
+                initial_accounts_state
+            };
+        let _ = parent_storage_meta.drain();
+        let parent_storage_meta = if parent_storage_meta_peak_cap > MAX_RECYCLED_ACCOUNTS_CAP
+            || parent_storage_meta.capacity() > MAX_RECYCLED_ACCOUNTS_CAP
+            || parent_storage_meta.capacity() < parent_storage_meta_peak_cap
+        {
+            drop(parent_storage_meta);
+            SeededHashMap::default()
+        } else {
+            parent_storage_meta
+        };
+        let _ = codes.drain();
+        let codes = if codes_peak_cap > MAX_RECYCLED_CODES_CAP
+            || codes.capacity() > MAX_RECYCLED_CODES_CAP
+            || codes.capacity() < codes_peak_cap
+        {
+            drop(codes);
+            SeededHashMap::default()
+        } else {
+            codes
+        };
+        code_metadata.clear();
+        let code_metadata = if code_metadata.capacity() > MAX_RECYCLED_CODES_CAP {
+            drop(code_metadata);
+            SeededHashMap::default()
+        } else {
+            code_metadata
+        };
+        bal_seeded_code_hashes.clear();
+        let bal_seeded_code_hashes = if bal_seeded_code_hashes.capacity() > MAX_RECYCLED_CODES_CAP {
+            drop(bal_seeded_code_hashes);
+            SeededHashSet::default()
+        } else {
+            bal_seeded_code_hashes
+        };
+        let dirty_accounts = if dirty_accounts.capacity() > MAX_RECYCLED_DIRTY_ACCOUNTS_CAP {
+            drop(dirty_accounts);
+            Vec::new()
+        } else {
+            dirty_accounts.clear();
+            dirty_accounts
+        };
+        let dirty_storage = if dirty_storage.capacity() > MAX_RECYCLED_DIRTY_STORAGE_CAP {
+            drop(dirty_storage);
+            Vec::new()
+        } else {
+            dirty_storage.clear();
+            dirty_storage
+        };
+
+        let recycled = RecycledDatabaseCaches {
+            current_accounts_state,
+            initial_accounts_state,
+            dirty_accounts,
+            dirty_storage,
+            codes,
+            bal_seeded_code_hashes,
+            code_metadata,
+            parent_storage_meta,
+            storage_map_pool: harvested,
+        };
+        debug_assert!(recycled.is_empty());
+
+        if let Ok(mut guard) = recycler.lock()
+            && guard.len() < MAX_RECYCLED_DB_CACHES
+        {
+            guard.push(recycled);
+        }
+    }
+}
+
+/// Maximum cleared [`GeneralizedDatabase`] table shells retained in the global recycler.
+const MAX_RECYCLED_DB_CACHES: usize = 2;
+/// Hard capacity ceiling for recycled account / parent-storage-meta maps.
+const MAX_RECYCLED_ACCOUNTS_CAP: usize = 4_096;
+/// Hard capacity ceiling for recycled `codes`, `code_metadata`, and `bal_seeded_code_hashes`.
+const MAX_RECYCLED_CODES_CAP: usize = 2_048;
+/// Hard capacity ceiling for recycled `dirty_accounts` vector.
+const MAX_RECYCLED_DIRTY_ACCOUNTS_CAP: usize = 1_024;
+/// Hard capacity ceiling for recycled `dirty_storage` vector.
+const MAX_RECYCLED_DIRTY_STORAGE_CAP: usize = 8_192;
+/// Minimum capacity for a `LevmAccount.storage` map to be worth recycling.
+const MIN_POOLED_STORAGE_MAP_CAP: usize = 4;
+/// Maximum capacity for a single recycled `LevmAccount.storage` map (outliers drop normally).
+const MAX_POOLED_STORAGE_MAP_CAP: usize = 128;
+/// Maximum number of recycled `LevmAccount.storage` maps held in one shell.
+const MAX_POOLED_STORAGE_MAPS: usize = 768;
+/// Hard total table-byte ceiling for all recycled `LevmAccount.storage` maps in one shell (1 MiB).
+const MAX_POOLED_STORAGE_BYTES: usize = 1024 * 1024;
+
+struct RecycledDatabaseCaches {
+    current_accounts_state: CacheDB,
+    initial_accounts_state: CacheDB,
+    dirty_accounts: Vec<Address>,
+    dirty_storage: Vec<(Address, H256)>,
+    codes: SeededHashMap<H256, Code>,
+    bal_seeded_code_hashes: SeededHashSet<H256>,
+    code_metadata: SeededHashMap<H256, CodeMetadata>,
+    parent_storage_meta: SeededHashMap<Address, super::StorageRootHint>,
+    storage_map_pool: Vec<SeededHashMap<H256, U256>>,
+}
+
+impl RecycledDatabaseCaches {
+    fn is_empty(&self) -> bool {
+        self.current_accounts_state.is_empty()
+            && self.initial_accounts_state.is_empty()
+            && self.dirty_accounts.is_empty()
+            && self.dirty_storage.is_empty()
+            && self.codes.is_empty()
+            && self.bal_seeded_code_hashes.is_empty()
+            && self.code_metadata.is_empty()
+            && self.parent_storage_meta.is_empty()
+            && self.storage_map_pool.iter().all(SeededHashMap::is_empty)
+    }
+}
+
+fn gen_db_recycler() -> &'static Mutex<Vec<RecycledDatabaseCaches>> {
+    static RECYCLER: Mutex<Vec<RecycledDatabaseCaches>> = Mutex::new(Vec::new());
+    &RECYCLER
 }
 
 const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
     assert_send_static::<DeferredDatabaseCaches>();
+    assert_send_static::<RecycledDatabaseCaches>();
 };
 
 fn cache_db_entries_bytes_bounded(db: &CacheDB, budget: usize) -> Option<usize> {
@@ -599,6 +855,7 @@ impl GeneralizedDatabase {
             codes_peak_cap,
             parent_storage_meta_peak_cap,
             deployed_code_cache,
+            storage_map_pool,
         } = self;
         // Release all database / snapshot references and transient fields synchronously on this
         // thread (normally `None` at block end; dropping inline on error paths ensures zero
@@ -627,6 +884,7 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap,
             codes_peak_cap,
             parent_storage_meta_peak_cap,
+            storage_map_pool: storage_map_pool.0,
         }
     }
 
@@ -658,6 +916,64 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
+            storage_map_pool: StorageMapPool::default(),
+        }
+    }
+
+    /// Creates a [`GeneralizedDatabase`] reusing pre-cleared, capacity-capped backing tables and
+    /// harvested `LevmAccount.storage` maps from the bounded recycler when available, falling back
+    /// to [`Self::new`] when empty.
+    ///
+    /// Every map and vector is empty and every scalar/handle field is freshly initialized, so
+    /// zero state or metadata can leak across blocks.
+    pub fn new_pooled(store: Arc<dyn Database>) -> Self {
+        let recycled = gen_db_recycler().try_lock().ok().and_then(|mut g| g.pop());
+        let Some(recycled) = recycled else {
+            return Self::new(store);
+        };
+        debug_assert!(recycled.is_empty());
+        let RecycledDatabaseCaches {
+            current_accounts_state,
+            initial_accounts_state,
+            dirty_accounts,
+            dirty_storage,
+            codes,
+            bal_seeded_code_hashes,
+            code_metadata,
+            parent_storage_meta,
+            storage_map_pool,
+        } = recycled;
+        let current_accounts_peak_cap = current_accounts_state.capacity();
+        let codes_peak_cap = codes.capacity();
+        let parent_storage_meta_peak_cap = parent_storage_meta.capacity();
+        Self {
+            store,
+            current_accounts_state,
+            initial_accounts_state,
+            dirty_accounts,
+            dirty_storage,
+            dirty_storage_overflowed: false,
+            track_dirty_storage: false,
+            shared_base: None,
+            tx_backup: None,
+            codes,
+            deployed_code_cache: DeployedCodeCache::default(),
+            bal_seeded_code_hashes,
+            code_metadata,
+            bal_recorder: None,
+            skip_initial_tracking: false,
+            accessed_accounts: None,
+            tx_reads: None,
+            reads_paused: false,
+            tx_touched: None,
+            lazy_bal: None,
+            parent_storage_meta,
+            parent_storage_meta_store: None,
+            precompile_moves: None,
+            current_accounts_peak_cap,
+            codes_peak_cap,
+            parent_storage_meta_peak_cap,
+            storage_map_pool: StorageMapPool(storage_map_pool),
         }
     }
 
@@ -703,6 +1019,7 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
+            storage_map_pool: StorageMapPool::default(),
         }
     }
 
@@ -781,6 +1098,7 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
+            storage_map_pool: StorageMapPool::default(),
         }
     }
 
@@ -1319,6 +1637,7 @@ impl GeneralizedDatabase {
             let &acct_idx = cursor.index.addr_to_idx.get(&address)?;
             seed_one_storage_slot_from_bal(&cursor.bal, &cursor.index, acct_idx, key, max_idx)
         }) {
+            ensure_storage_map(&mut account.storage, &mut self.storage_map_pool);
             account.storage.insert(key, value);
             return Ok(value);
         }
@@ -1336,6 +1655,7 @@ impl GeneralizedDatabase {
             .and_then(|initial| initial.storage.get(&key))
             .copied()
         {
+            ensure_storage_map(&mut account.storage, &mut self.storage_map_pool);
             account.storage.insert(key, value);
             return Ok(value);
         }
@@ -1348,6 +1668,7 @@ impl GeneralizedDatabase {
             .current_accounts_state
             .get_mut(&address)
             .ok_or(InternalError::AccountNotFound)?;
+        ensure_storage_map(&mut account.storage, &mut self.storage_map_pool);
         account.storage.insert(key, value);
 
         Ok(value)
@@ -1386,6 +1707,7 @@ impl GeneralizedDatabase {
         // Account must already be in initial_accounts_state
         match self.initial_accounts_state.get_mut(&address) {
             Some(account) => {
+                ensure_storage_map(&mut account.storage, &mut self.storage_map_pool);
                 account.storage.insert(key, value);
             }
             None => {
@@ -2075,7 +2397,27 @@ impl<'a> VM<'a> {
             touched.slots.push((address, key));
         }
         let account = self.get_account_mut(address)?;
-        account.storage.insert(key, new_value);
+        if account.storage.capacity() == 0 {
+            if let Some(recycled) = self.db.storage_map_pool.0.pop() {
+                debug_assert!(recycled.is_empty());
+                let acc = self
+                    .db
+                    .current_accounts_state
+                    .get_mut(&address)
+                    .ok_or(InternalError::AccountNotFound)?;
+                acc.storage = recycled;
+                acc.storage.insert(key, new_value);
+            } else {
+                let acc = self
+                    .db
+                    .current_accounts_state
+                    .get_mut(&address)
+                    .ok_or(InternalError::AccountNotFound)?;
+                acc.storage.insert(key, new_value);
+            }
+        } else {
+            account.storage.insert(key, new_value);
+        }
         self.db.mark_storage_dirty(address, key);
         Ok(())
     }
@@ -2512,5 +2854,239 @@ mod tx_reads_tests {
             db.pending_dirty_storage_len(),
             GeneralizedDatabase::MAX_DIRTY_STORAGE_LOG
         );
+    }
+
+    static TEST_GEN_DB_RECYCLER_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn recycled_gen_db_zero_state_leakage_and_storage_map_reuse() {
+        let _guard = TEST_GEN_DB_RECYCLER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Drain any leftover shells from unrelated tests.
+        if let Ok(mut pool) = gen_db_recycler().lock() {
+            pool.clear();
+        }
+
+        let store_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct DropTrackingStore {
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+            slot_value: U256,
+        }
+        impl Drop for DropTrackingStore {
+            fn drop(&mut self) {
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        impl Database for DropTrackingStore {
+            fn get_account_state(&self, _addr: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState {
+                    nonce: 7,
+                    balance: U256::from(1234),
+                    storage_root: H256::repeat_byte(0x11),
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                })
+            }
+            fn get_storage_value(&self, _addr: Address, _key: H256) -> Result<U256, DatabaseError> {
+                Ok(self.slot_value)
+            }
+            fn get_block_hash(&self, _block_number: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _code_hash: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        let store1 = Arc::new(DropTrackingStore {
+            dropped: Arc::clone(&store_dropped),
+            slot_value: U256::from(0xDEAD),
+        });
+        let mut db1 = GeneralizedDatabase::new_pooled(store1);
+        let addr1 = Address::from_low_u64_be(0x101);
+        let _ = db1.get_account(addr1).unwrap();
+        for i in 0..16u64 {
+            let slot = H256::from_low_u64_be(i);
+            let val = db1.storage_value(addr1, slot).unwrap();
+            assert_eq!(val, U256::from(0xDEAD));
+        }
+        db1.dirty_accounts.push(addr1);
+        db1.dirty_storage.push((addr1, H256::from_low_u64_be(1)));
+        db1.codes.insert(H256::repeat_byte(0x22), Code::default());
+        db1.parent_storage_meta
+            .insert(addr1, (H256::repeat_byte(0x33), None));
+
+        let deferred = db1.into_caches_for_drop();
+        assert!(
+            store_dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "backing store must drop synchronously before recycle_or_drop"
+        );
+        deferred.recycle_or_drop();
+
+        // Pop for a completely different block/store: zero stale entries must leak.
+        let store2 = Arc::new(DropTrackingStore {
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            slot_value: U256::from(0xBEEF),
+        });
+        let mut db2 = GeneralizedDatabase::new_pooled(store2);
+        assert!(db2.current_accounts_state.is_empty());
+        assert!(db2.initial_accounts_state.is_empty());
+        assert!(db2.dirty_accounts.is_empty());
+        assert!(db2.dirty_storage.is_empty());
+        assert!(db2.codes.is_empty());
+        assert!(db2.parent_storage_meta.is_empty());
+        assert!(db2.parent_storage_meta_store.is_none());
+        assert!(db2.current_accounts_state.capacity() > 0);
+        assert!(
+            !db2.storage_map_pool.0.is_empty(),
+            "cleared LevmAccount.storage maps must be harvested into storage_map_pool"
+        );
+        assert!(db2.storage_map_pool.0.iter().all(SeededHashMap::is_empty));
+        // Cloning must not duplicate idle pooled storage maps.
+        let cloned = db2.clone();
+        assert!(cloned.storage_map_pool.0.is_empty());
+
+        // Reading the same address/slot must observe store2's value, never store1's.
+        let before_pool_len = db2.storage_map_pool.0.len();
+        let _ = db2.get_account(addr1).unwrap();
+        let val2 = db2.storage_value(addr1, H256::from_low_u64_be(0)).unwrap();
+        assert_eq!(val2, U256::from(0xBEEF));
+        assert!(
+            db2.storage_map_pool.0.len() < before_pool_len,
+            "first storage access must pop recycled maps from storage_map_pool"
+        );
+    }
+
+    #[test]
+    fn recycled_gen_db_drops_oversized_buffers_and_enforces_slot_cap() {
+        let _guard = TEST_GEN_DB_RECYCLER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut pool) = gen_db_recycler().lock() {
+            pool.clear();
+        }
+
+        // Oversized containers from an outlier block must be dropped, never pinned.
+        let mut outlier = GeneralizedDatabase::new(Arc::new(OneAccount));
+        outlier
+            .current_accounts_state
+            .reserve(MAX_RECYCLED_ACCOUNTS_CAP.saturating_add(512));
+        outlier
+            .dirty_storage
+            .reserve(MAX_RECYCLED_DIRTY_STORAGE_CAP.saturating_add(512));
+        let mut huge_acc = LevmAccount::default();
+        huge_acc
+            .storage
+            .reserve(MAX_POOLED_STORAGE_MAP_CAP.saturating_add(128));
+        outlier
+            .current_accounts_state
+            .insert(Address::from_low_u64_be(1), huge_acc);
+        outlier.codes.reserve(32);
+
+        outlier.into_caches_for_drop().recycle_or_drop();
+
+        let reused = GeneralizedDatabase::new_pooled(Arc::new(OneAccount));
+        assert_eq!(
+            reused.current_accounts_state.capacity(),
+            0,
+            "oversized current_accounts_state must be dropped"
+        );
+        assert_eq!(
+            reused.dirty_storage.capacity(),
+            0,
+            "oversized dirty_storage must be dropped"
+        );
+        assert!(
+            reused.storage_map_pool.0.is_empty(),
+            "oversized LevmAccount.storage map must not enter storage_map_pool"
+        );
+        assert!(
+            reused.codes.capacity() >= 32,
+            "normal-sized maps in the same shell still recycle"
+        );
+
+        // Enforce strict global slot bound (`MAX_RECYCLED_DB_CACHES`).
+        for _ in 0..MAX_RECYCLED_DB_CACHES.saturating_add(4) {
+            let db = GeneralizedDatabase::new(Arc::new(OneAccount));
+            db.into_caches_for_drop().recycle_or_drop();
+        }
+        let retained = gen_db_recycler()
+            .lock()
+            .map(|g| g.len())
+            .unwrap_or(usize::MAX);
+        assert_eq!(retained, MAX_RECYCLED_DB_CACHES);
+    }
+
+    #[test]
+    fn recycled_gen_db_drops_tombstoned_delete_to_empty_tables_and_preserves_byte_estimate() {
+        let _guard = TEST_GEN_DB_RECYCLER_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut pool) = gen_db_recycler().lock() {
+            pool.clear();
+        }
+
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        // Case A: In-bounds `codes` deleted to empty so hashbrown tombstones lower `capacity()`
+        // below `codes_peak_cap`. Recycling via `drain()` must normalize tombstones back to full
+        // capacity so the next `DROP_QUEUE` admission charges the true allocation.
+        // Fill close to hashbrown's 7/8 load limit (440/448) before deleting so SIMD groups
+        // contain no EMPTY bytes and `remove()` deterministically leaves DELETED tombstones.
+        let keys: Vec<H256> = (1..=440u64).map(H256::from_low_u64_be).collect();
+        for &k in &keys {
+            db.codes.insert(k, Code::default());
+        }
+        let peak = db.codes.capacity();
+        db.codes_peak_cap = peak;
+        for &k in &keys {
+            db.codes.remove(&k);
+        }
+        assert!(db.codes.is_empty());
+        assert!(
+            db.codes.capacity() < peak,
+            "delete-to-empty must leave hashbrown tombstones so capacity() < codes_peak_cap"
+        );
+        db.into_caches_for_drop().recycle_or_drop();
+
+        let reused = GeneralizedDatabase::new_pooled(Arc::new(OneAccount));
+        assert_eq!(reused.codes.capacity(), peak);
+        assert_eq!(reused.codes_peak_cap, peak);
+        let deferred = reused.into_caches_for_drop();
+        assert_eq!(deferred.codes_peak_cap, peak);
+        assert!(
+            deferred.fixed_table_bytes().unwrap()
+                >= crate::db::hash_map_table_bytes::<H256, Code>(peak)
+        );
+        drop(deferred);
+
+        // Case B: Oversized `codes` deleted to empty so tombstones understate `capacity()` must
+        // still be dropped rather than pinned across blocks.
+        let mut big = GeneralizedDatabase::new(Arc::new(OneAccount));
+        let big_count = MAX_RECYCLED_CODES_CAP.saturating_add(256);
+        for i in 1..=big_count {
+            let key = H256::from_low_u64_be(u64::try_from(i).unwrap());
+            big.codes.insert(key, Code::default());
+        }
+        big.codes_peak_cap = big.codes.capacity();
+        for i in 1..=big_count {
+            let key = H256::from_low_u64_be(u64::try_from(i).unwrap());
+            big.codes.remove(&key);
+        }
+        assert!(big.codes.is_empty());
+        big.initial_accounts_state
+            .insert(Address::from_low_u64_be(1), LevmAccount::default());
+        big.into_caches_for_drop().recycle_or_drop();
+
+        let after_big = GeneralizedDatabase::new_pooled(Arc::new(OneAccount));
+        assert!(after_big.initial_accounts_state.capacity() > 0);
+        assert_eq!(after_big.codes.capacity(), 0);
+        assert_eq!(after_big.codes_peak_cap, 0);
     }
 }

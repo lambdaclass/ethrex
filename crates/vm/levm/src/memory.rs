@@ -517,6 +517,14 @@ impl Memory {
         self.cached_base = core::ptr::null_mut();
     }
 
+    /// Capacity in bytes of the backing memory buffer, or `usize::MAX` if currently borrowed.
+    #[inline]
+    pub fn buffer_capacity(&self) -> usize {
+        self.buffer
+            .try_borrow()
+            .map_or(usize::MAX, |buf| buf.capacity())
+    }
+
     /// Gets the Memory for the next children callframe.
     #[inline]
     pub fn next_memory(&self) -> Memory {

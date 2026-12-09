@@ -78,6 +78,13 @@ impl InitcodeBuffer {
     pub fn is_allocated(&self) -> bool {
         self.bytecode.capacity() > 0 || self.jumpdests.is_some()
     }
+
+    /// Approximate total heap bytes retained by the bytecode buffer and jumpdest bitmap.
+    pub fn allocated_bytes(&self) -> usize {
+        self.bytecode
+            .capacity()
+            .saturating_add(self.jumpdests.as_ref().map_or(0, |bitmap| bitmap.len()))
+    }
 }
 
 /// A zeroed jump-destination bitmap of `len` bytes, in one allocation: one built in a `Vec`

@@ -448,6 +448,32 @@ impl PrecompileCache {
         }
     }
 
+    /// Clears every cached precompile entry and resets byte accounting while preserving bounded
+    /// outer shard table capacities for reuse by a subsequent block.
+    ///
+    /// Oversized shard maps (`capacity() > MAX_RECYCLED_SHARD_CAP`) are dropped and replaced with
+    /// empty default tables so outlier blocks never pin large allocations.
+    pub(crate) fn clear_for_recycle(self) -> Self {
+        const MAX_RECYCLED_SHARD_CAP: usize = 256;
+        let shards = self.shards.map(|lock| {
+            let mut shard = lock
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if shard.capacity() > MAX_RECYCLED_SHARD_CAP {
+                drop(shard);
+                RwLock::default()
+            } else {
+                shard.clear();
+                RwLock::new(shard)
+            }
+        });
+        Self {
+            shards,
+            used_bytes: core::sync::atomic::AtomicUsize::new(0),
+            max_bytes: PRECOMPILE_CACHE_MAX_BYTES,
+        }
+    }
+
     /// O(1) lower bound covering the outer shard hash tables before walking cached entries.
     pub fn fixed_table_bytes(&self) -> Option<usize> {
         let mut total = 0usize;

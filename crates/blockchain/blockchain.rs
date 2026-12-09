@@ -479,6 +479,16 @@ fn drop_panic_safe<T>(val: T) -> bool {
     }
 }
 
+/// Runs a pure-memory recycling/clearing step `f(val)` on the background drop worker inside the
+/// same panic-containment boundary as [`drop_panic_safe`]. If `f` panics mid-clear, the partially
+/// cleared container is never pushed into any recycler and the panic payload is disposed safely.
+fn recycle_panic_safe<T, F: FnOnce(T)>(val: T, f: F) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(val))) {
+        Ok(()) => true,
+        Err(payload) => dispose_panic_payload_bounded(payload),
+    }
+}
+
 fn run_drop_worker(inner: Arc<DropQueueInner>) {
     // Ensure abnormal worker exit closes the queue under the mutex so producers immediately fall
     // back inline instead of queueing into an orphaned buffer.
@@ -524,9 +534,17 @@ fn run_drop_worker(inner: Arc<DropQueueInner>) {
                     block_cache_caches,
                     warmed,
                 } = *bundle;
-                drop_panic_safe(vm_caches)
-                    & drop_panic_safe(block_cache_caches)
-                    & drop_panic_safe(warmed)
+                recycle_panic_safe(vm_caches, |c| c.recycle_or_drop())
+                    & recycle_panic_safe(block_cache_caches, |c| {
+                        if let Some(bc) = c {
+                            bc.recycle_or_drop();
+                        }
+                    })
+                    & recycle_panic_safe(warmed, |w| {
+                        if let Some(warmed) = w {
+                            warmed.recycle_or_drop();
+                        }
+                    })
             }
             DeferredDropPayload::BalSynthesisAccounts(accounts) => drop_panic_safe(accounts),
             DeferredDropPayload::TrieRoot(root) => drop_panic_safe(root),
@@ -4015,10 +4033,17 @@ impl Blockchain {
                 entry.cache
             }
             None => {
-                let cache = Arc::new(CachingDatabase::new(
-                    original_store.clone(),
-                    self.options.precompile_cache_enabled,
-                ));
+                let cache = Arc::new(if collect_witness {
+                    CachingDatabase::new(
+                        original_store.clone(),
+                        self.options.precompile_cache_enabled,
+                    )
+                } else {
+                    CachingDatabase::new_pooled(
+                        original_store.clone(),
+                        self.options.precompile_cache_enabled,
+                    )
+                });
                 if let Some(view) = &flat_view {
                     cache.attach_flat_state(view.clone());
                 }
@@ -4041,8 +4066,10 @@ impl Blockchain {
         }
         // Without a BAL, execution takes the warmer's result for each transaction that read
         // nothing an earlier transaction changed. Witness collection runs no warmer.
-        let warmed_owned = (bal.is_none() && !collect_witness)
-            .then(|| ethrex_vm::backends::levm::WarmedTxs::new(block.body.transactions.len()));
+        let warmed_owned =
+            (cfg!(feature = "rayon") && bal.is_none() && !collect_witness).then(|| {
+                ethrex_vm::backends::levm::WarmedTxs::new_pooled(block.body.transactions.len())
+            });
         let warmed = warmed_owned.as_ref();
         // Register parent store identity synchronously BEFORE spawning the warmer or starting
         // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
@@ -7096,7 +7123,7 @@ impl Blockchain {
                 parent_header.clone(),
                 parent_state_view,
             );
-            let vm = self.new_evm(vm_db)?;
+            let vm = self.new_evm_pooled(vm_db)?;
             (vm, None)
         };
 
@@ -9245,6 +9272,10 @@ impl Blockchain {
 
     pub fn new_evm<D: VmDatabase + 'static>(&self, vm_db: D) -> Result<Evm, EvmError> {
         new_evm(&self.options.r#type, vm_db)
+    }
+
+    fn new_evm_pooled<D: VmDatabase + 'static>(&self, vm_db: D) -> Result<Evm, EvmError> {
+        new_evm_pooled(&self.options.r#type, vm_db)
     }
 
     /// The [`VMType`] this chain executes with. Exposed so the RPC layer can answer
@@ -13174,6 +13205,27 @@ pub fn new_evm<D: VmDatabase + 'static>(
     let mut evm = match blockchain_type {
         BlockchainType::L1 => Evm::new_for_l1(vm_db, ethrex_crypto::native_crypto_arc()),
         BlockchainType::L2(l2_config) => {
+            let fee_config = *l2_config
+                .fee_config
+                .read()
+                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?;
+
+            Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
+        }
+    };
+    attach_stateless_validator(&mut evm);
+    Ok(evm)
+}
+
+fn new_evm_pooled<D: VmDatabase + 'static>(
+    blockchain_type: &BlockchainType,
+    vm_db: D,
+) -> Result<Evm, EvmError> {
+    let mut evm = match blockchain_type {
+        BlockchainType::L1 => Evm::new_for_l1_pooled(vm_db, ethrex_crypto::native_crypto_arc()),
+        BlockchainType::L2(l2_config) => {
+            // Keep L2 on fresh tables because `l2_hook` clones `GeneralizedDatabase` during
+            // fee-token simulations.
             let fee_config = *l2_config
                 .fee_config
                 .read()
