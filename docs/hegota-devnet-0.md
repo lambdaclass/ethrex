@@ -29,10 +29,10 @@ The EF blockchain runner supports `Bogota` through `BOGOTA_CONFIG` and `Amsterda
 
 | EIP | Pinned specification target | Implemented behavior |
 |---|---|---|
-| [EIP-8141](https://github.com/ethereum/EIPs/blob/d44d2fd4/EIPS/eip-8141.md) | EIPs `d44d2fd4`; EELS [`forks/bogota` at `05a99ac9a7`](https://github.com/ethereum/execution-specs/tree/05a99ac9a7/src/ethereum/forks/bogota) | Proof frames, account approval, two-dimensional gas, blob transport, frame receipts, and mempool validation. |
+| [EIP-8141](https://github.com/ethereum/EIPs/blob/d44d2fd4/EIPS/eip-8141.md) | EIPs `d44d2fd4`; EELS [`forks/bogota` at `05a99ac9a7`](https://github.com/ethereum/execution-specs/tree/05a99ac9a7/src/ethereum/forks/bogota) | Proof frames, account approval, two-dimensional gas, blob transport, frame receipts, and mempool validation; leanSPHINCS uses `bindings-v0.23.0-beta.3`. |
 | [EIP-7851](https://github.com/ethereum/EIPs/blob/2531ce094ea203db1999382143aa12b081b524e1/EIPS/eip-7851.md) | EIPs `2531ce09` | Deferred self-delegation updates and retirement of protocol-level ECDSA authority. |
-| [EIP-8151](https://github.com/ethereum/EIPs/blob/4cb5eb97/EIPS/eip-8151.md) | EIPs `4cb5eb97` ([EIPs#12862](https://github.com/ethereum/EIPs/pull/12862)); [EELS#4152](https://github.com/ethereum/execution-specs/pull/4152) at `e7f7cd31bc` | Account-code checks, access charging, transient signature vouching, and mempool signer dependencies. |
-| [EIP-8483](https://github.com/ethereum/EIPs/blob/430e1563bfa9825a9b0d724d15a557196815e255/EIPS/eip-8483.md) | EIPs `430e1563`; predeploys from [EELS#4084 at `167dd231c4`](https://github.com/ethereum/execution-specs/commit/167dd231c4), aligned with [sys-asm#60](https://github.com/ethereum/sys-asm/pull/60) | Validator and builder registration system calls, request types `0x05` and `0x06`, and leanVM `bindings-v0.23.0-beta.2` predeploys. |
+| [EIP-8151](https://github.com/ethereum/EIPs/blob/78597b809ff30dec636687e60885710b3d227972/EIPS/eip-8151.md) | Merged EIPs [`78597b80`](https://github.com/ethereum/EIPs/commit/78597b809ff30dec636687e60885710b3d227972) ([EIPs#12862](https://github.com/ethereum/EIPs/pull/12862)); [EELS#4152](https://github.com/ethereum/execution-specs/pull/4152) at `e7f7cd31bc` | Account-code checks, access charging, transient signature vouching, and mempool signer dependencies. |
+| [EIP-8483](https://github.com/ethereum/EIPs/blob/05c188b0d3a1181b7c2d24331ce8cf2db4089c1a/EIPS/eip-8483.md) | Merged EIPs `05c188b0` ([EIPs#12888](https://github.com/ethereum/EIPs/pull/12888)); predeploys from [EELS#4084 at `167dd231c4`](https://github.com/ethereum/execution-specs/commit/167dd231c4), aligned with [sys-asm#60](https://github.com/ethereum/sys-asm/pull/60) | Validator and builder registration system calls, request types `0x05` and `0x06`, and leanVM `bindings-v0.23.0-beta.2` predeploys; `beta.3` leanXMSS is wire-identical. |
 
 ## EIP-8141: Frame Transactions
 
@@ -43,6 +43,8 @@ The four modes are `DEFAULT`, `VERIFY`, `SENDER`, and `PROOF`. Each frame declar
 The canonical RLP payload nests the fee pair and each frame’s gas-limit pair. Signature hashing replaces proof bytes with their claim and length. Transaction hashing also commits to a witness hash over the proofs.
 
 Protocol verifiers occupy `0x81a1`, `0x81a2`, and `0x81a3`. Direct message calls halt. Delegation stored at a verifier address is not followed. An account delegating to a verifier executes empty code with empty output while retaining delegation access gas and BAL read recording.
+
+The leanSPHINCS verifier at `0x81a3` uses leanVM [`bindings-v0.23.0-beta.3`](https://github.com/leanEthereum/leanVM/releases/tag/bindings-v0.23.0-beta.3), pinned to [`c61a17c4`](https://github.com/leanEthereum/leanVM/commit/c61a17c4349fc810cb3715cf6d7ae71a871da365). Its 32-byte claim key is `keccak256(pk)`, and its proof is `pk[36] || sig[5646]`: 5,682 bytes, or 5,746 bytes including the key and message. It verifies the 36-byte signed message `msg || 0x00000000`. Native verification costs 21,200 gas; the 100-gas warm entry charge makes the minimum proof-frame budget 21,300 gas.
 
 Blob-carrying frame transactions have RPC, mempool, P2P, and payload support. Receipts expose the payer and per-frame execution gas, state gas, status, and logs. Atomic-batch rollback removes batch effects while preserving execution gas already consumed.
 
@@ -113,7 +115,7 @@ Because `ecRecover` reads state, a proof verifier’s pure-context `STATICCALL` 
 
 ### Vouched Signatures (`TSTORE`)
 
-An account whose raw code fails the code check can authorize an individual recovery input through its own transient storage. The EIP-8151 target is [`4cb5eb97`](https://github.com/ethereum/EIPs/blob/4cb5eb97/EIPS/eip-8151.md), with the corresponding execution specification in [EELS#4152 at `e7f7cd31bc`](https://github.com/ethereum/execution-specs/commit/e7f7cd31bc).
+An account whose raw code fails the code check can authorize an individual recovery input through its own transient storage. The EIP-8151 target is the merged revision [`78597b80`](https://github.com/ethereum/EIPs/blob/78597b809ff30dec636687e60885710b3d227972/EIPS/eip-8151.md), with the corresponding execution specification in [EELS#4152 at `e7f7cd31bc`](https://github.com/ethereum/execution-specs/commit/e7f7cd31bc).
 
 The key is derived as follows:
 
@@ -161,7 +163,9 @@ Post-block revalidation refreshes the dependencies from the new simulation. `Mem
 
 ## EIP-8483: Post-Quantum Registration Requests
 
-The predeploys use leanVM `bindings-v0.23.0-beta.2` runtimes from [sys-asm#60 at `a38d73b`](https://github.com/ethereum/sys-asm/tree/a38d73b), pinned through [EELS#4084 at `167dd231c4`](https://github.com/ethereum/execution-specs/commit/167dd231c4). The addresses and runtime bytes also match [ethereum-genesis-generator#351](https://github.com/ethpandaops/ethereum-genesis-generator/pull/351). This predeploy revision is newer than the EIP-8483 text pinned above.
+The predeploys use leanVM `bindings-v0.23.0-beta.2` runtimes from [sys-asm#60 at `a38d73b`](https://github.com/ethereum/sys-asm/tree/a38d73b), pinned through [EELS#4084 at `167dd231c4`](https://github.com/ethereum/execution-specs/commit/167dd231c4). The addresses and runtime bytes also match [ethereum-genesis-generator#351](https://github.com/ethpandaops/ethereum-genesis-generator/pull/351). The merged EIP-8483 revision [`05c188b0`](https://github.com/ethereum/EIPs/blob/05c188b0d3a1181b7c2d24331ce8cf2db4089c1a/EIPS/eip-8483.md), from [EIPs#12888](https://github.com/ethereum/EIPs/pull/12888), incorporates these predeploys and the 144-bit single-tree leanXMSS format.
+
+leanXMSS in `bindings-v0.23.0-beta.3` is wire-identical to `beta.2`; its public-key, message, and signature encodings remain compatible with these predeploys.
 
 | Property | Validator registration | Builder registration |
 |---|---:|---:|
@@ -234,6 +238,7 @@ The two registration entries use the addresses above. Amsterdam reports the prec
 | `FRAME_TX_SECP256K1_VERIFIER` | `0x00000000000000000000000000000000000081a1` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_P256_VERIFIER` | `0x00000000000000000000000000000000000081a2` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_LEANSPHINCS_VERIFIER` | `0x00000000000000000000000000000000000081a3` | `crates/common/types/transaction.rs` |
+| `LEANSPHINCS_VERIFIER_GAS` | `21,200` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_MAX_VERIFY_GAS` | `100,000` execution gas | `crates/common/types/transaction.rs` |
 | `FRAME_TX_MAX_VERIFY_STATE_GAS` | `500,000` state gas | `crates/common/types/transaction.rs` |
 | `VALIDATOR_PQ_REGISTRATION_TYPE` | `0x05` | `crates/common/types/requests.rs` |
@@ -265,11 +270,11 @@ Paths are relative to the repository root.
 | Native genesis | `fixtures/genesis/l1_native.json` | Updated registration addresses and runtimes |
 | EF blockchain forks | `tooling/ef_tests/blockchain/fork.rs` | `BOGOTA_CONFIG`, `AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG`, `Fork::Bogota`, `Fork::AmsterdamToBogotaAtTime15k` |
 | EF engine fork parsing | `tooling/ef_tests/engine/src/fixture.rs` | Bogota, Hegota, and Heze mapping |
-| EIP-8141 format and policy constants | `crates/common/types/transaction.rs` | `FrameTransaction`, `Frame`, `FrameMode`, `WrappedFrameTransaction`, `FRAME_TX_MAX_VERIFY_GAS`, signer-limit constants |
+| EIP-8141 format and policy constants | `crates/common/types/transaction.rs` | `FrameTransaction`, `Frame`, `FrameMode`, `WrappedFrameTransaction`, `FRAME_TX_MAX_VERIFY_GAS`, `LEANSPHINCS_VERIFIER_GAS`, signer-limit constants |
 | EIP-8141 execution | `crates/vm/levm/src/vm.rs` | `FrameTxContext`, `VM::execute_frame_tx`, `verify_proof_frame_claim` |
 | EIP-8141 instructions | `crates/vm/levm/src/opcode_handlers/frame_tx.rs` | `OpApproveHandler`, `OpHasClaimHandler`, `OpPureStaticCallHandler`, `execute_default_verify` |
-| Protocol verifiers | `crates/vm/levm/src/protocol_verifiers.rs` | `protocol_verifier_gas`, `verify_protocol_claim` |
-| Native leanSPHINCS | `crates/common/crypto/leansphincs.rs`; `crates/common/crypto/Cargo.toml`; `crates/blockchain/Cargo.toml` | `leansphincs_verify`, `leansphincs` feature |
+| Protocol verifiers | `crates/vm/levm/src/protocol_verifiers.rs` | `protocol_verifier_gas`, `verify_protocol_claim`, `LEANSPHINCS_PROOF_LENGTH` |
+| Native leanSPHINCS | `crates/common/crypto/leansphincs.rs`; `crates/common/crypto/Cargo.toml`; `crates/blockchain/Cargo.toml` | `leansphincs_verify`, `LEANSPHINCS_PUBLIC_KEY_SIZE`, `LEANSPHINCS_MESSAGE_SIZE`, `LEANSPHINCS_SIGNATURE_SIZE`, `leansphincs` feature |
 | EIP-7851 indicators | `crates/common/types/account.rs` | `ECDSA_DISABLED_DELEGATION_PREFIX`, `is_ecdsa_disabled_delegation`, `is_delegation_indicator` |
 | EIP-7851 opcode | `crates/vm/levm/src/opcode_handlers/system.rs`; `crates/vm/levm/src/opcodes.rs`; `crates/vm/levm/src/gas_cost.rs` | `OpSetSelfDelegateHandler`, `Opcode::SETSELFDELEGATE`, `SETSELFDELEGATE` gas |
 | Delegation execution and authorization | `crates/vm/levm/src/utils.rs` | `code_has_delegation`, `delegated_code`, `follows_delegation`, `VM::eip7702_set_access_code` |
