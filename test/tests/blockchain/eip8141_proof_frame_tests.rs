@@ -22,7 +22,7 @@ use ethrex_common::{
         Transaction,
     },
 };
-use ethrex_crypto::NativeCrypto;
+use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
 use ethrex_rpc::{
     rpc::RpcHandler, test_utils::default_context_with_storage,
     types::transaction::SendRawTransactionRequest,
@@ -32,34 +32,51 @@ use serde_json::json;
 
 const RECIPIENT: Address = H160([0x86; 20]);
 const GWEI: u64 = 1_000_000_000;
+/// Length in bytes of a leanSPHINCS public key.
+const PUBLIC_KEY_SIZE: usize = 36;
 /// Length in bytes of a leanSPHINCS signature.
-const SIGNATURE_SIZE: usize = 7740;
+const SIGNATURE_SIZE: usize = 5646;
 
-/// A leanSPHINCS key pair and the account it controls.
+/// A leanSPHINCS key pair, its claim key `keccak256(public)` and the account it
+/// controls.
 struct Key {
     secret: [u8; 32],
-    public: H256,
+    public: [u8; PUBLIC_KEY_SIZE],
+    claim_key: H256,
     account: Address,
 }
 
 fn key(seed: u8) -> Key {
     let secret = [seed; 32];
+    let public = lean_sphincs::key_gen(&secret).to_bytes();
     Key {
         secret,
-        public: H256(lean_sphincs::key_gen(&secret).to_bytes()),
+        public,
+        claim_key: H256(keccak_hash(public)),
         account: H160([seed; 20]),
     }
 }
 
+/// The leanSPHINCS proof `public || signature` of `msg` by `signer`, for a claim
+/// whose key is `keccak256(public)`: the signature signs `msg || 0x00000000`.
+fn proof(public: &[u8; PUBLIC_KEY_SIZE], signer: &Key, msg: H256) -> Vec<u8> {
+    let mut signed = [0u8; 36];
+    signed[..32].copy_from_slice(msg.as_bytes());
+    let mut proof = public.to_vec();
+    proof.extend_from_slice(&lean_sphincs::sign(&signer.secret, &signed).to_bytes());
+    proof
+}
+
 /// Account code of a post-quantum account controlled by the leanSPHINCS key
-/// `public_key`: approve both scopes if the transaction proves that key's claim,
-/// through the leanSPHINCS verifier, over the canonical signature hash.
-fn account_code(public_key: H256) -> Vec<u8> {
+/// whose claim key is `claim_key`: approve both scopes if the transaction proves
+/// that key's claim, through the leanSPHINCS verifier, over the canonical
+/// signature hash.
+fn account_code(claim_key: H256) -> Vec<u8> {
     let mut code = vec![
         0x60, 0x08, 0xB0, // TXPARAM(0x08): the signature hash, as `msg`
-        0x7F, // PUSH32 public_key, as `key`
+        0x7F, // PUSH32 claim_key, as `key`
     ];
-    code.extend_from_slice(public_key.as_bytes());
+    code.extend_from_slice(claim_key.as_bytes());
     code.extend_from_slice(&[
         0x61, 0x81, 0xA3, // PUSH2 LEANSPHINCS_VERIFIER, as `verifier`
         0xB4, // HASCLAIM
@@ -89,7 +106,7 @@ async fn setup_store(keys: &[&Key]) -> (Store, u64) {
         genesis.alloc.insert(
             key.account,
             GenesisAccount {
-                code: Bytes::from(account_code(key.public)),
+                code: Bytes::from(account_code(key.claim_key)),
                 storage: BTreeMap::new(),
                 balance: U256::from(10u64).pow(U256::from(18u64)),
                 nonce: 0,
@@ -117,12 +134,13 @@ fn blockchain(store: Store) -> Blockchain {
 
 /// `[PROOF, VERIFY, SENDER]` from the key's account, signed by `signer`: a proof
 /// frame claiming the account's key for the canonical signature hash, the
-/// account's validation frame, and a call to `RECIPIENT`.
+/// account's validation frame, and a call to `RECIPIENT`. The proof carries the
+/// account's public key and `signer`'s signature.
 fn proof_transaction(chain_id: u64, key: &Key, signer: &Key) -> FrameTransaction {
-    let mut claim = key.public.as_bytes().to_vec();
+    let mut claim = key.claim_key.as_bytes().to_vec();
     claim.extend_from_slice(&[0u8; 32]);
     let mut placeholder = claim.clone();
-    placeholder.extend_from_slice(&[0u8; SIGNATURE_SIZE]);
+    placeholder.extend_from_slice(&[0u8; PUBLIC_KEY_SIZE + SIGNATURE_SIZE]);
     let mut tx = FrameTransaction {
         chain_id,
         nonce_keys: vec![],
@@ -166,9 +184,7 @@ fn proof_transaction(chain_id: u64, key: &Key, signer: &Key) -> FrameTransaction
     // The proof is elided from the signature hash, so it is signed last.
     let sig_hash = tx.compute_sig_hash();
     let mut data = claim;
-    data.extend_from_slice(
-        &lean_sphincs::sign(&signer.secret, sig_hash.as_fixed_bytes()).to_bytes(),
-    );
+    data.extend_from_slice(&proof(&key.public, signer, sig_hash));
     tx.frames[0].data = Bytes::from(data);
     tx
 }
@@ -247,12 +263,51 @@ async fn pool_admits_a_proof_frame_transaction_only_on_a_claim_that_holds() {
         "got {result:?}"
     );
 
+    // Another key's public key and signature: the public key does not hash to the
+    // claim key.
+    let mut swapped = proof_transaction(chain_id, &key, &key);
+    let sig_hash = swapped.compute_sig_hash();
+    let mut data = swapped.frames[0].proof_claim().to_vec();
+    data.extend_from_slice(&proof(&other_key.public, &other_key, sig_hash));
+    swapped.frames[0].data = Bytes::from(data);
+    let result = blockchain
+        .add_transaction_to_pool(Transaction::FrameTransaction(swapped))
+        .await;
+    assert!(
+        matches!(result, Err(MempoolError::InvalidFrameProof)),
+        "got {result:?}"
+    );
+
+    // A proof one byte short or one byte long, signed for its own length.
+    for length in [
+        PUBLIC_KEY_SIZE + SIGNATURE_SIZE - 1,
+        PUBLIC_KEY_SIZE + SIGNATURE_SIZE + 1,
+    ] {
+        let mut resized = proof_transaction(chain_id, &key, &key);
+        let mut data = resized.frames[0].proof_claim().to_vec();
+        data.resize(64 + length, 0);
+        resized.frames[0].data = Bytes::from(data);
+        let sig_hash = resized.compute_sig_hash();
+        let mut resized_proof = proof(&key.public, &key, sig_hash);
+        resized_proof.resize(length, 0);
+        let mut data = resized.frames[0].proof_claim().to_vec();
+        data.extend_from_slice(&resized_proof);
+        resized.frames[0].data = Bytes::from(data);
+        let result = blockchain
+            .add_transaction_to_pool(Transaction::FrameTransaction(resized))
+            .await;
+        assert!(
+            matches!(result, Err(MempoolError::InvalidFrameProof)),
+            "{length}: got {result:?}"
+        );
+    }
+
     // A proof frame that cannot pay for its verifier.
     let mut underfunded = proof_transaction(chain_id, &key, &key);
     underfunded.frames[0].gas_limit = LEANSPHINCS_VERIFIER_GAS + 99;
     let sig_hash = underfunded.compute_sig_hash();
     let mut data = underfunded.frames[0].proof_claim().to_vec();
-    data.extend_from_slice(&lean_sphincs::sign(&key.secret, sig_hash.as_fixed_bytes()).to_bytes());
+    data.extend_from_slice(&proof(&key.public, &key, sig_hash));
     underfunded.frames[0].data = Bytes::from(data);
     let result = blockchain
         .add_transaction_to_pool(Transaction::FrameTransaction(underfunded))

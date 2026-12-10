@@ -5363,7 +5363,7 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=92a97c919b2f2d6fe09853090b6b23f781ecec07#92a97c919b2f2d6fe09853090b6b23f781ecec07"
+source = "git+https://github.com/leanEthereum/leanVM?rev=c61a17c4349fc810cb3715cf6d7ae71a871da365#c61a17c4349fc810cb3715cf6d7ae71a871da365"
 
 [[package]]
 name = "kzg-rs"
@@ -5443,7 +5443,7 @@ dependencies = [
 [[package]]
 name = "lean_sphincs"
 version = "0.1.0"
-source = "git+https://github.com/leanEthereum/leanVM?rev=92a97c919b2f2d6fe09853090b6b23f781ecec07#92a97c919b2f2d6fe09853090b6b23f781ecec07"
+source = "git+https://github.com/leanEthereum/leanVM?rev=c61a17c4349fc810cb3715cf6d7ae71a871da365#c61a17c4349fc810cb3715cf6d7ae71a871da365"
 dependencies = [
  "keccak256",
 ]

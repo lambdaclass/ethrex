@@ -4,7 +4,7 @@
 //! `P256_VERIFIER` and `LEANSPHINCS_VERIFIER`. They are addresses, not precompiles:
 //! only a proof frame targeting one evaluates it, natively, and every message call
 //! to one halts. Each takes `key (32 bytes) || msg (32 bytes) || proof` and holds
-//! the claim when `proof` is a valid signature of `msg` under `key`.
+//! the claim when `proof` shows that the signer `key` names signed `msg`.
 
 use ethrex_common::{
     Address,
@@ -40,8 +40,13 @@ const SECP256R1_N_HALF: [u8; 32] = [
 const SECP256K1_PROOF_LENGTH: usize = 65;
 /// Length of a P-256 proof: `r || s || qx || qy`, 32 bytes each.
 const P256_PROOF_LENGTH: usize = 128;
-/// Length of a leanSPHINCS proof: the signature.
-const LEANSPHINCS_PROOF_LENGTH: usize = 7740;
+/// Length of a leanSPHINCS public key.
+const LEANSPHINCS_PUBLIC_KEY_LENGTH: usize = 36;
+/// Length of a leanSPHINCS signature.
+const LEANSPHINCS_SIGNATURE_LENGTH: usize = 5646;
+/// Length of a leanSPHINCS proof: the public key, then the signature.
+const LEANSPHINCS_PROOF_LENGTH: usize =
+    LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH;
 /// Length of the claim the input opens with: `key || msg`.
 const CLAIM_LENGTH: usize = 64;
 
@@ -86,7 +91,7 @@ pub fn verify_protocol_claim(address: &Address, input: &[u8], crypto: &dyn Crypt
     } else if *address == FRAME_TX_P256_VERIFIER {
         p256_verifier(input, crypto)
     } else if *address == FRAME_TX_LEANSPHINCS_VERIFIER {
-        leansphincs_verifier(input)
+        leansphincs_verifier(input, crypto)
     } else {
         false
     }
@@ -161,30 +166,40 @@ fn p256_verifier(input: &[u8], crypto: &dyn Crypto) -> bool {
     crypto.secp256r1_verify(&msg, &signature, &public_key)
 }
 
-/// `LEANSPHINCS_VERIFIER`: `key` is the public key `PK.seed || PK.root` and
-/// `proof` is the 7740-byte signature. Without the native verifier linked in, no
-/// claim holds.
+/// `LEANSPHINCS_VERIFIER`: `key` is `keccak256(pk)` and `proof` is
+/// `pk (36 bytes) || signature (5646 bytes)`, where `pk` is the public key
+/// `PK.seed || PK.root`. The signature signs the 36-byte message `msg || 0x00000000`.
+/// Without the native verifier linked in, no claim holds.
 #[expect(
     clippy::indexing_slicing,
     reason = "the input length is checked before each fixed-offset slice"
 )]
-fn leansphincs_verifier(input: &[u8]) -> bool {
+fn leansphincs_verifier(input: &[u8], crypto: &dyn Crypto) -> bool {
     if input.len() != CLAIM_LENGTH + LEANSPHINCS_PROOF_LENGTH {
         return false;
     }
+    let pk_end = CLAIM_LENGTH + LEANSPHINCS_PUBLIC_KEY_LENGTH;
+    let (key, msg, pk, signature) = (
+        &input[0..32],
+        &input[32..CLAIM_LENGTH],
+        &input[CLAIM_LENGTH..pk_end],
+        &input[pk_end..],
+    );
+    if crypto.keccak256(pk) != key {
+        return false;
+    }
+    let mut signed_msg = [0u8; 36];
+    signed_msg[..32].copy_from_slice(msg);
     #[cfg(feature = "leansphincs")]
     {
-        let (Ok(key), Ok(msg)) = (
-            <&[u8; 32]>::try_from(&input[0..32]),
-            <&[u8; 32]>::try_from(&input[32..64]),
-        ) else {
+        let Ok(pk) = <&[u8; LEANSPHINCS_PUBLIC_KEY_LENGTH]>::try_from(pk) else {
             return false;
         };
-        ethrex_crypto::leansphincs::leansphincs_verify(key, msg, &input[64..])
+        ethrex_crypto::leansphincs::leansphincs_verify(pk, &signed_msg, signature)
     }
     #[cfg(not(feature = "leansphincs"))]
     {
-        let _ = &input[64..];
+        let _ = (signed_msg, signature);
         false
     }
 }

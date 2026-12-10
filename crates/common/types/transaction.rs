@@ -3314,7 +3314,7 @@ pub const SECP256K1_VERIFIER_GAS: u64 = 3000;
 /// Gas the `P256_VERIFIER` protocol verifier costs on every input.
 pub const P256_VERIFIER_GAS: u64 = 6900;
 /// Gas the `LEANSPHINCS_VERIFIER` protocol verifier costs on every input.
-pub const LEANSPHINCS_VERIFIER_GAS: u64 = 13200;
+pub const LEANSPHINCS_VERIFIER_GAS: u64 = 21_200;
 /// EIP-8141 §Mempool `MAX_VERIFY_GAS`: the maximum gas a public-mempool node
 /// should expend simulating the validation prefix, including its proof frames.
 /// Their `limits.execution` count against this budget (rule 6), so a frame tx
