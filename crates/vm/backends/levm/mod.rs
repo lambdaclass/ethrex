@@ -9846,7 +9846,6 @@ struct StreamingReceiptsHasher {
     tx: Option<std::sync::mpsc::Sender<ReceiptBatch>>,
     rx: std::sync::mpsc::Receiver<(Vec<Receipt>, H256, Bloom)>,
     batch: ReceiptBatch,
-    batch_size: usize,
     aborted: Arc<AtomicBool>,
     finished: bool,
 }
@@ -9894,14 +9893,10 @@ impl StreamingReceiptsHasher {
         if queue.try_send(job).is_err() {
             return None;
         }
-        // On low-tx-count high-gas blocks (< 16 txs, >= 10M gas), flush every receipt immediately
-        // so large log blooms overlap with subsequent transactions instead of buffering until end.
-        let batch_size = if capacity < 16 { 1 } else { Self::BATCH_SIZE };
         Some(Self {
             tx: Some(batch_tx),
             rx: done_rx,
-            batch: Vec::with_capacity(batch_size),
-            batch_size,
+            batch: Vec::with_capacity(Self::BATCH_SIZE),
             aborted,
             finished: false,
         })
@@ -9909,10 +9904,10 @@ impl StreamingReceiptsHasher {
 
     fn push(&mut self, idx: usize, receipt: Receipt, precomputed_bloom: Option<Bloom>) {
         self.batch.push((idx, receipt, precomputed_bloom));
-        if self.batch.len() >= self.batch_size
+        if self.batch.len() >= Self::BATCH_SIZE
             && let Some(tx) = self.tx.as_ref()
         {
-            let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(self.batch_size));
+            let batch = std::mem::replace(&mut self.batch, Vec::with_capacity(Self::BATCH_SIZE));
             let _ = tx.send(batch);
         }
     }
@@ -10265,36 +10260,12 @@ impl WarmIoChannel {
     }
 }
 
-/// Returns `true` when sequential execution should offload receipts trie/bloom hashing to the
-/// dedicated background `receipts-hasher` thread (`>= 16` transactions, or a low-tx-count
-/// high-gas block with `>= 10M` gas).
-#[cfg(feature = "rayon")]
-#[inline]
-pub const fn should_stream_receipts(n_txs: usize, gas_used: u64) -> bool {
-    n_txs >= 16 || (n_txs > 0 && gas_used >= 10_000_000)
-}
-
 /// Eagerly initializes the streaming receipts hasher OS thread so it is spawned with the
 /// process's default affinity mask before any per-block P-core affinity guard narrows the
 /// calling thread.
 #[cfg(feature = "rayon")]
 pub fn init_receipts_hasher() {
     let _ = receipts_hasher_queue();
-}
-
-#[cfg(all(test, feature = "rayon"))]
-static RECEIPTS_HASHER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(all(test, feature = "rayon"))]
-fn wait_receipts_hasher_idle_for_test() {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while RECEIPTS_HASHER_BUSY.load(Ordering::Acquire) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for StreamingReceiptsHasher lease release"
-        );
-        std::thread::yield_now();
-    }
 }
 
 /// Plain threads sleeping on a bounded two-lane queue (priority before best-effort), rather than
@@ -12412,7 +12383,7 @@ impl LEVM {
         #[cfg(feature = "rayon")]
         let mut published_overlay_codes: SeededHashSet<H256> = SeededHashSet::default();
         #[cfg(feature = "rayon")]
-        let mut receipts_hasher = if should_stream_receipts(n_txs, block.header.gas_used) {
+        let mut receipts_hasher = if n_txs >= 16 {
             StreamingReceiptsHasher::try_start(n_txs)
         } else {
             None
@@ -22660,11 +22631,6 @@ mod reuse_tests {
     fn streaming_receipts_hasher_matches_compute_and_handles_early_drop() {
         use ethrex_common::types::compute_receipts_root_and_logs_bloom;
 
-        let _guard = RECEIPTS_HASHER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        wait_receipts_hasher_idle_for_test();
-
         // Early drop (simulating mid-block execution error) must terminate cleanly without hanging.
         {
             let mut aborted = StreamingReceiptsHasher::try_start(32).unwrap();
@@ -22718,7 +22684,6 @@ mod reuse_tests {
         let (out_receipts, root, bloom) = hasher.finish().unwrap();
         assert_eq!(out_receipts, receipts);
         assert_eq!((root, bloom), expected);
-        wait_receipts_hasher_idle_for_test();
     }
 
     #[cfg(feature = "rayon")]
@@ -32382,57 +32347,5 @@ mod cross_sender_speculative_forwarding_tests {
                 .is_some(),
             "retracting masking speculative B=5 at the same commit_snap MUST mark capture stale against committed A=10"
         );
-    }
-
-    #[test]
-    fn streaming_receipts_hasher_small_block_batch_size_and_root_equivalence() {
-        use ethrex_common::types::{Log, Receipt, TxType};
-
-        assert!(!should_stream_receipts(0, 0));
-        assert!(!should_stream_receipts(0, 20_000_000));
-        assert!(!should_stream_receipts(5, 9_999_999));
-        assert!(should_stream_receipts(5, 10_000_000));
-        assert!(should_stream_receipts(16, 21_000));
-
-        let _guard = RECEIPTS_HASHER_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        wait_receipts_hasher_idle_for_test();
-
-        let sample_receipts: Vec<Receipt> = (0..5u64)
-            .map(|i| {
-                Receipt::new(
-                    TxType::EIP1559,
-                    true,
-                    (i + 1) * 3_000_000,
-                    vec![Log {
-                        address: Address::from_low_u64_be(i + 1),
-                        topics: vec![H256::from_low_u64_be(i + 100)],
-                        data: Bytes::from(vec![0xAB; 64]),
-                    }],
-                )
-            })
-            .collect();
-
-        let mut expected_builder = ReceiptsTrieBuilder::new();
-        for (idx, r) in sample_receipts.iter().enumerate() {
-            expected_builder.push(idx, r, None, &NativeCrypto);
-        }
-        let (expected_root, expected_bloom) = expected_builder.finish(&NativeCrypto);
-
-        let mut hasher = StreamingReceiptsHasher::try_start(sample_receipts.len())
-            .expect("receipts hasher lease must be available under test lock");
-        assert_eq!(
-            hasher.batch_size, 1,
-            "low-tx-count high-gas blocks (< 16 txs) must stream every receipt immediately"
-        );
-        for (idx, r) in sample_receipts.into_iter().enumerate() {
-            hasher.push(idx, r, None);
-        }
-        let (got_receipts, got_root, got_bloom) = hasher.finish().expect("hasher finished");
-        assert_eq!(got_receipts.len(), 5);
-        assert_eq!(got_root, expected_root);
-        assert_eq!(got_bloom, expected_bloom);
-        wait_receipts_hasher_idle_for_test();
     }
 }
