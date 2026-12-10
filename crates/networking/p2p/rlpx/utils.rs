@@ -83,6 +83,7 @@ pub fn compress_pubkey(pk: H512) -> Option<PublicKey> {
     PublicKey::from_slice(&full_pk).ok()
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub fn snappy_compress(encoded_data: Vec<u8>) -> Result<Vec<u8>, RLPEncodeError> {
     let mut snappy_encoder = SnappyEncoder::new();
     let mut msg_data = vec![0; max_compress_len(encoded_data.len()) + 1];
@@ -142,20 +143,25 @@ pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPD
     fn malformed(what: &str) -> RLPDecodeError {
         RLPDecodeError::InvalidCompression(format!("snappy block: {what}"))
     }
-    fn le(bytes: &[u8]) -> usize {
-        bytes
-            .iter()
-            .rev()
-            .fold(0, |value, byte| (value << 8) | usize::from(*byte))
+    /// A little-endian field of at most four bytes.
+    fn le(bytes: &[u8]) -> Result<usize, RLPDecodeError> {
+        let mut value = [0; 4];
+        value
+            .get_mut(..bytes.len())
+            .ok_or_else(|| malformed("field too long"))?
+            .copy_from_slice(bytes);
+        usize::try_from(u32::from_le_bytes(value)).map_err(|_| malformed("field too long"))
     }
 
     // Decompressed length: a varint of at most five bytes.
     let mut total: usize = 0;
-    let mut pos = 0;
-    loop {
+    let mut pos: usize = 0;
+    for shift in [0, 7, 14, 21, 28] {
         let byte = *data.get(pos).ok_or_else(|| malformed("truncated length"))?;
-        total |= usize::from(byte & 0x7f) << (7 * pos);
-        pos += 1;
+        total |= usize::from(byte & 0x7f)
+            .checked_shl(shift)
+            .ok_or_else(|| malformed("length varint too long"))?;
+        pos = pos.saturating_add(1);
         if byte & 0x80 == 0 {
             break;
         }
@@ -173,53 +179,65 @@ pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPD
         let tag = *data
             .get(pos)
             .ok_or_else(|| malformed("truncated element"))?;
-        pos += 1;
+        pos = pos.saturating_add(1);
+        let missing = want.saturating_sub(out.len());
         // Bytes the element holds after the tag, and its length and copy offset.
         let (extra, run, offset) = match tag & 3 {
             0 => {
                 let short = usize::from(tag >> 2);
                 let len_bytes = short.saturating_sub(59);
                 let len_field = data
-                    .get(pos..pos + len_bytes)
+                    .get(pos..pos.saturating_add(len_bytes))
                     .ok_or_else(|| malformed("truncated literal length"))?;
-                let run = if len_bytes == 0 { short } else { le(len_field) } + 1;
-                pos += len_bytes;
+                let run = if len_bytes == 0 {
+                    short
+                } else {
+                    le(len_field)?
+                }
+                .saturating_add(1);
+                pos = pos.saturating_add(len_bytes);
                 let literal = data
-                    .get(pos..pos + run)
+                    .get(pos..pos.saturating_add(run))
                     .ok_or_else(|| malformed("truncated literal"))?;
                 // A literal can run for a whole 64 KiB block; take only what is wanted.
-                out.extend_from_slice(&literal[..run.min(want - out.len())]);
-                pos += run;
+                out.extend(literal.iter().take(missing));
+                pos = pos.saturating_add(run);
                 continue;
             }
             1 => {
                 let low = *data.get(pos).ok_or_else(|| malformed("truncated copy"))?;
                 (
                     1,
-                    4 + usize::from((tag >> 2) & 7),
-                    (usize::from(tag >> 5) << 8) | usize::from(low),
+                    usize::from((tag >> 2) & 7).saturating_add(4),
+                    usize::from(u16::from_be_bytes([tag >> 5, low])),
                 )
             }
             2 => {
                 let field = data
-                    .get(pos..pos + 2)
+                    .get(pos..pos.saturating_add(2))
                     .ok_or_else(|| malformed("truncated copy"))?;
-                (2, 1 + usize::from(tag >> 2), le(field))
+                (2, usize::from(tag >> 2).saturating_add(1), le(field)?)
             }
             _ => {
                 let field = data
-                    .get(pos..pos + 4)
+                    .get(pos..pos.saturating_add(4))
                     .ok_or_else(|| malformed("truncated copy"))?;
-                (4, 1 + usize::from(tag >> 2), le(field))
+                (4, usize::from(tag >> 2).saturating_add(1), le(field)?)
             }
         };
-        pos += extra;
+        pos = pos.saturating_add(extra);
         if offset == 0 || offset > out.len() {
             return Err(malformed("copy offset outside the output"));
         }
         // Copies may overlap their own output, so go byte by byte.
-        for _ in 0..run.min(want - out.len()) {
-            out.push(out[out.len() - offset]);
+        for _ in 0..run.min(missing) {
+            let byte = out
+                .len()
+                .checked_sub(offset)
+                .and_then(|from| out.get(from))
+                .copied()
+                .ok_or_else(|| malformed("copy offset outside the output"))?;
+            out.push(byte);
         }
     }
     Ok(out)

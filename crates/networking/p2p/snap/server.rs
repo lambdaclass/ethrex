@@ -181,6 +181,7 @@ where
 
 // Request Processing
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_account_range_request(
     request: GetAccountRange,
     store: Store,
@@ -231,6 +232,7 @@ pub async fn process_account_range_request_bounded(
     .await
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub async fn process_storage_ranges_request(
     request: GetStorageRanges,
     store: Store,
@@ -321,6 +323,7 @@ pub async fn process_storage_ranges_request_bounded(
     .await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_byte_codes_request(
     request: GetByteCodes,
     store: Store,
@@ -368,6 +371,7 @@ pub async fn process_byte_codes_request_bounded(
     .await
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn process_trie_nodes_request(
     request: GetTrieNodes,
     store: Store,

@@ -1,3 +1,12 @@
+// Benchmarks, like tests, may panic: the crate's panic lints apply to the code they measure.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 use bytes::Bytes;
 use criterion::{BatchSize, Bencher, BenchmarkId, Criterion, criterion_group, criterion_main};
 use ethereum_types::{Address, Bloom, H256, U256};

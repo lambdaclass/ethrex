@@ -358,19 +358,20 @@ pub(crate) async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
 async fn receive_handshake_msg<S: AsyncRead + std::marker::Unpin>(
     mut stream: S,
 ) -> Result<Vec<u8>, PeerConnectionError> {
-    let mut buf = vec![0; 2];
+    let mut size = [0; 2];
 
     // Read the message's size
-    stream.read_exact(&mut buf).await?;
-    let ack_data = [buf[0], buf[1]];
-    let msg_size = u16::from_be_bytes(ack_data) as usize;
+    stream.read_exact(&mut size).await?;
+    let msg_size = usize::from(u16::from_be_bytes(size));
     if msg_size > P2P_MAX_MESSAGE_SIZE {
         return Err(PeerConnectionError::InvalidMessageLength);
     }
-    buf.resize(msg_size + 2, 0);
 
     // Read the rest of the message
-    stream.read_exact(&mut buf[2..]).await?;
+    let mut msg = vec![0; msg_size];
+    stream.read_exact(&mut msg).await?;
+    let mut buf = size.to_vec();
+    buf.append(&mut msg);
     Ok(buf)
 }
 
@@ -537,6 +538,7 @@ fn encrypt_message(
 
 /// [`encrypt_message`] with its random inputs (padding length, per-message key and IV) given,
 /// so the fuzz harness can build deterministic handshake messages.
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn encrypt_message_with(
     remote_static_pubkey: &PublicKey,
     mut encoded_msg: Vec<u8>,

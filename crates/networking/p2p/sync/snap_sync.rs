@@ -115,6 +115,7 @@ impl SnapBlockSyncState {
 }
 
 /// Performs snap sync cycle - fetches state via snap protocol while downloading blocks in parallel
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn sync_cycle_snap(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
@@ -308,6 +309,7 @@ pub async fn sync_cycle_snap(
 }
 
 /// Main snap sync logic - downloads state via snap protocol
+#[allow(clippy::arithmetic_side_effects)]
 pub async fn snap_sync(
     peers: &mut PeerHandler,
     store: &Store,
@@ -795,6 +797,7 @@ async fn discard_partial_state(flat: FlatState, datadir: &Path, err: SyncError) 
 ///
 /// Shared by snap/1 and snap/2: both arrive here with the state at `pivot_header`
 /// on disk, however they reconciled it.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 async fn finish_snap_sync(
     peers: &mut PeerHandler,
     store: &Store,
@@ -943,6 +946,7 @@ pub async fn store_block_bodies(
     Ok(())
 }
 
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub async fn update_pivot(
     block_number: u64,
     block_timestamp: u64,
@@ -1182,6 +1186,7 @@ pub fn block_is_stale(block_header: &BlockHeader) -> bool {
     is_stale
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub fn calculate_staleness_timestamp(timestamp: u64) -> u64 {
     timestamp + staleness_window()
 }
@@ -1192,6 +1197,7 @@ pub fn calculate_staleness_timestamp(timestamp: u64) -> u64 {
 /// The staleness check and the figure reported in diagnostics have to come from
 /// here and not be spelled out twice, or they drift apart the moment the block
 /// time is not the mainnet 12s.
+#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 fn staleness_window() -> u64 {
     (*SNAP_LIMIT as u64) * *SECONDS_PER_BLOCK
 }
@@ -1237,6 +1243,7 @@ async fn snap2_peer_available(peers: &PeerHandler) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::expect_used)]
 pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_state_root");
     let validated = tokio::task::spawn_blocking(move || {
@@ -1257,6 +1264,7 @@ pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
     validated.is_ok()
 }
 
+#[allow(clippy::expect_used)]
 pub async fn validate_storage_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_storage_root");
     let is_valid = tokio::task::spawn_blocking(move || {
@@ -1285,6 +1293,7 @@ pub async fn validate_storage_root(store: Store, state_root: H256) -> bool {
     is_valid.is_ok()
 }
 
+#[allow(clippy::expect_used)]
 pub fn validate_bytecodes(store: Store, state_root: H256) -> bool {
     info!("Starting validate_bytecodes");
     let mut is_valid = true;
@@ -1571,6 +1580,7 @@ async fn scan_accounts(
 /// to; accounts absent from it hold no storage and are written through
 /// unchanged.
 #[cfg(feature = "rocksdb")]
+#[allow(clippy::expect_used)]
 async fn insert_accounts(
     store: Store,
     storage_roots: &BTreeMap<H256, H256>,
@@ -1623,6 +1633,12 @@ async fn insert_accounts(
 /// (see [`insert_accounts`]): the served roots come from a spread of pivots and
 /// only the reconstructed ones are consistent with the slots actually held.
 #[cfg(feature = "rocksdb")]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
 async fn insert_storages(
     store: Store,
     accounts_with_storage: BTreeSet<H256>,

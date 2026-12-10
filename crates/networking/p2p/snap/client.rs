@@ -98,6 +98,7 @@ struct StorageTask {
 /// the live list. We scan the group rather than relying on `accounts.first()`
 /// because the canonical account can shift across calls if the set of tracked
 /// accounts changes between iterations of `accounts_with_storage_root`.
+#[allow(clippy::indexing_slicing)]
 fn clear_completed_interval(
     account_storage_roots: &mut AccountStorageRoots,
     accounts_by_root_hash: &[(H256, Vec<H256>)],
@@ -152,6 +153,11 @@ fn clear_completed_interval(
 ///
 /// - There are no available peers (the node just started up or was rejected by all other nodes)
 /// - No peer returned a valid response in the given time and retry limits
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used
+)]
 pub async fn request_account_range(
     peers: &mut PeerHandler,
     start: H256,
@@ -370,6 +376,11 @@ pub async fn request_account_range(
 /// Returns the bytecodes or None if:
 /// - There are no available peers (the node just started up or was rejected by all other nodes)
 /// - No peer returned a valid response in the given time and retry limits
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 pub async fn request_bytecodes(
     peers: &mut PeerHandler,
     all_bytecode_hashes: &[H256],
@@ -559,6 +570,12 @@ pub async fn request_bytecodes(
 /// Returns the list of hashed storage keys and values for each account's storage or None if:
 /// - There are no available peers (the node just started up or was rejected by all other nodes)
 /// - No peer returned a valid response in the given time and retry limits
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
 pub async fn request_storage_ranges(
     peers: &mut PeerHandler,
     account_storage_roots: &mut AccountStorageRoots,
@@ -1128,6 +1145,7 @@ pub async fn request_storage_ranges(
 /// Returns `SnapError::InvalidHash` if any returned node's hash does not match
 /// the requested path, and `SnapError::InvalidData` on an empty or oversized
 /// response.
+#[allow(clippy::indexing_slicing)]
 pub async fn request_state_trienodes(
     mut connection: PeerConnection,
     permit: RequestPermit,
@@ -1214,7 +1232,7 @@ pub async fn request_storage_trienodes(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::arithmetic_side_effects, clippy::type_complexity)]
 async fn request_account_range_worker(
     peer_id: H256,
     mut connection: PeerConnection,
@@ -1308,7 +1326,7 @@ async fn request_account_range_worker(
     Ok::<(), SnapError>(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)]
 async fn request_storage_ranges_worker(
     task: StorageTask,
     peer_id: H256,

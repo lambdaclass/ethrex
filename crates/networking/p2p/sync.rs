@@ -54,8 +54,18 @@ pub use snap_sync::{
 };
 
 #[cfg(feature = "sync-test")]
+#[allow(clippy::expect_used)]
+fn execute_batch_size_from_env() -> usize {
+    std::env::var("EXECUTE_BATCH_SIZE")
+        .map(|var| {
+            var.parse()
+                .expect("Execute batch size environmental variable is not a number")
+        })
+        .unwrap_or(EXECUTE_BATCH_SIZE_DEFAULT)
+}
+#[cfg(feature = "sync-test")]
 lazy_static::lazy_static! {
-    static ref EXECUTE_BATCH_SIZE: usize = std::env::var("EXECUTE_BATCH_SIZE").map(|var| var.parse().expect("Execute batch size environmental variable is not a number")).unwrap_or(EXECUTE_BATCH_SIZE_DEFAULT);
+    static ref EXECUTE_BATCH_SIZE: usize = execute_batch_size_from_env();
 }
 #[cfg(not(feature = "sync-test"))]
 lazy_static::lazy_static! {

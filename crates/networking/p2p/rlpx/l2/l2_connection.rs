@@ -96,6 +96,7 @@ impl L2ConnState {
         }
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     pub(crate) fn set_established(&mut self) -> Result<(), PeerConnectionError> {
         match self {
             Self::Unsupported => Err(PeerConnectionError::IncompatibleProtocol),
@@ -270,6 +271,7 @@ pub(crate) fn broadcast_l2_message(
         ))),
     }
 }
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) async fn send_new_block(
     established: &mut Established,
 ) -> Result<(), PeerConnectionError> {
@@ -463,6 +465,7 @@ async fn should_process_batch_sealed(
 
 /// Sends the batches the peer hasn't been sent yet, a few per tick: every connection starts from
 /// the first batch, and one per tick would delay new batches by minutes on a long chain.
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) async fn send_sealed_batch(
     established: &mut Established,
 ) -> Result<(), PeerConnectionError> {
@@ -482,6 +485,7 @@ pub(crate) async fn send_sealed_batch(
     Ok(())
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 async fn next_batch_sealed_msg(
     established: &mut Established,
 ) -> Result<Option<BatchSealed>, PeerConnectionError> {
@@ -526,6 +530,7 @@ async fn next_batch_sealed_msg(
     Ok(Some(msg))
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub async fn process_batches_on_queue(
     established: &mut Established,
 ) -> Result<(), PeerConnectionError> {

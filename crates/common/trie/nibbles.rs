@@ -46,6 +46,11 @@ unsafe fn expand_bytes_to_nibbles(bytes: &[u8], output: *mut u8) {
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 unsafe fn expand_bytes_to_nibbles_x86_64(bytes: &[u8], output: *mut u8) {
     use core::arch::x86_64::*;
 
@@ -148,6 +153,7 @@ unsafe fn expand_bytes_to_nibbles_aarch64(bytes: &[u8], output: *mut u8) {
 
 #[allow(unsafe_code)]
 #[inline]
+#[allow(clippy::arithmetic_side_effects)]
 unsafe fn expand_bytes_to_nibbles_scalar(bytes: &[u8], output: *mut u8) {
     // SAFETY: caller guarantees output is valid for bytes.len() * 2 bytes.
     unsafe {
@@ -200,6 +206,11 @@ unsafe fn pack_nibble_pairs(nibbles: &[u8], output: *mut u8) {
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 unsafe fn pack_nibble_pairs_x86_64(nibbles: &[u8], output: *mut u8) {
     let n = nibbles.len(); // always even
     #[cfg_attr(not(target_feature = "ssse3"), allow(unused_mut))]
@@ -276,6 +287,7 @@ unsafe fn pack_nibble_pairs_aarch64(nibbles: &[u8], output: *mut u8) {
 
 #[allow(unsafe_code)]
 #[inline]
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 unsafe fn pack_nibble_pairs_scalar(nibbles: &[u8], output: *mut u8) {
     for (o, pair) in nibbles.as_chunks::<2>().0.iter().enumerate() {
         // SAFETY: `o < nibbles.len() / 2` and the caller guarantees `output` is
@@ -312,6 +324,11 @@ fn count_common_prefix(a: &[u8], b: &[u8]) -> usize {
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[inline]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 unsafe fn count_common_prefix_x86_64(a: &[u8], b: &[u8]) -> usize {
     use core::arch::x86_64::*;
 
@@ -465,6 +482,7 @@ impl Nibbles {
     /// Returns `Some(len)` (<= 65) when `bytes.len() <= 32`, or `None` for longer keys.
     #[allow(unsafe_code)]
     #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn expand_bytes_into_stack(bytes: &[u8], out: &mut [u8; 65]) -> Option<usize> {
         if bytes.len() > 32 {
             return None;
@@ -490,6 +508,7 @@ impl Nibbles {
     }
 
     /// Splits incoming bytes into nibbles and appends the leaf flag (a 16 nibble at the end) if is_leaf is true
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn from_raw(bytes: &[u8], is_leaf: bool) -> Self {
         let extra = usize::from(is_leaf);
         let mut data = Vec::with_capacity(bytes.len() * 2 + extra);
@@ -549,6 +568,7 @@ impl Nibbles {
 
     /// If `prefix` is a prefix of self, move the offset after
     /// the prefix and return true, otherwise return false.
+    #[allow(clippy::indexing_slicing)]
     pub fn skip_prefix(&mut self, prefix: &Nibbles) -> bool {
         if self.len() >= prefix.len() && &self.data[..prefix.len()] == prefix.as_ref() {
             self.already_consumed.extend_from_slice(&prefix.data);
@@ -560,6 +580,7 @@ impl Nibbles {
     }
 
     /// Compares self to another, comparing prefixes only in case of unequal lengths.
+    #[allow(clippy::indexing_slicing)]
     pub fn compare_prefix(&self, prefix: &Nibbles) -> cmp::Ordering {
         if self.len() > prefix.len() {
             self.data[..prefix.len()].cmp(&prefix.data)
@@ -574,7 +595,7 @@ impl Nibbles {
     }
 
     /// Removes and returns the first nibble
-    #[allow(clippy::should_implement_trait)]
+    #[allow(clippy::indexing_slicing, clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<u8> {
         (!self.is_empty()).then(|| {
             self.already_consumed.push(self.data[0]);
@@ -588,6 +609,7 @@ impl Nibbles {
     }
 
     /// Returns the nibbles after the given offset
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn offset(&self, offset: usize) -> Nibbles {
         let mut already_consumed = Vec::with_capacity(self.already_consumed.len() + offset);
         already_consumed.extend_from_slice(&self.already_consumed);
@@ -599,6 +621,7 @@ impl Nibbles {
     }
 
     /// Returns the nibbles beween the start and end indexes
+    #[allow(clippy::indexing_slicing)]
     pub fn slice(&self, start: usize, end: usize) -> Nibbles {
         Nibbles::from_hex(self.data[start..end].to_vec())
     }
@@ -609,6 +632,7 @@ impl Nibbles {
     }
 
     /// Return the nibble at the given index, will panic if the index is out of range
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn at(&self, i: usize) -> usize {
         self.data[i] as usize
     }
@@ -629,6 +653,7 @@ impl Nibbles {
     /// Returns `None` if `out` is too small.
     #[allow(unsafe_code)]
     #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn encode_compact_into<'a>(&self, out: &'a mut [u8]) -> Option<&'a [u8]> {
         let is_leaf = self.is_leaf();
         let mut hex = if is_leaf {
@@ -659,6 +684,7 @@ impl Nibbles {
 
     /// Encodes the nibbles in compact form
     #[allow(unsafe_code)]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn encode_compact(&self) -> Vec<u8> {
         let is_leaf = self.is_leaf();
         let mut hex = if is_leaf {
@@ -703,6 +729,7 @@ impl Nibbles {
     }
 
     /// Returns true if the nibbles contain the leaf flag (16) at the end
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn is_leaf(&self) -> bool {
         if self.is_empty() {
             false
@@ -712,6 +739,7 @@ impl Nibbles {
     }
 
     /// Combines the nibbles into bytes, trimming the leaf flag if necessary
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn to_bytes(&self) -> Vec<u8> {
         // Trim leaf flag
         let data = if !self.is_empty() && self.is_leaf() {
@@ -729,6 +757,7 @@ impl Nibbles {
     }
 
     /// Concatenates self and another Nibbles returning a new Nibbles
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn concat(&self, other: &Nibbles) -> Nibbles {
         let mut data = Vec::with_capacity(self.data.len() + other.data.len());
         data.extend_from_slice(&self.data);
@@ -740,6 +769,7 @@ impl Nibbles {
     }
 
     /// Returns a copy of self with the nibble added at the end
+    #[allow(clippy::arithmetic_side_effects)]
     pub fn append_new(&self, nibble: u8) -> Nibbles {
         let mut data = Vec::with_capacity(self.data.len() + 1);
         data.extend_from_slice(&self.data);
@@ -794,6 +824,11 @@ impl RLPDecode for Nibbles {
 }
 
 // Code taken from https://github.com/ethereum/go-ethereum/blob/a1093d98eb3260f2abf340903c2d968b2b891c11/trie/encoding.go#L82
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::indexing_slicing
+)]
 fn compact_to_hex(compact: &[u8]) -> Vec<u8> {
     if compact.is_empty() {
         return vec![];
@@ -813,6 +848,7 @@ fn compact_to_hex(compact: &[u8]) -> Vec<u8> {
 }
 
 // Code taken from https://github.com/ethereum/go-ethereum/blob/a1093d98eb3260f2abf340903c2d968b2b891c11/trie/encoding.go#L96
+#[allow(clippy::arithmetic_side_effects)]
 fn keybytes_to_hex(keybytes: &[u8]) -> Vec<u8> {
     let nibble_count = keybytes.len() * 2;
     let mut nibbles = Vec::with_capacity(nibble_count + 1);

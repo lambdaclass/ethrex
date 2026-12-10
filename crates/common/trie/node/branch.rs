@@ -57,6 +57,7 @@ impl BranchNode {
 
     /// Zero-allocation slice-cursor variant of [`get`](Self::get).
     #[inline]
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn get_slice(
         &self,
         db: &dyn TrieDB,
@@ -97,6 +98,7 @@ impl BranchNode {
     }
 
     /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn insert_slice(
         &mut self,
         db: &dyn TrieDB,
@@ -167,6 +169,7 @@ impl BranchNode {
     }
 
     /// Retrieves a value from the subtrie originating from this node given its path
+    #[allow(clippy::indexing_slicing)]
     pub fn get(&self, db: &dyn TrieDB, mut path: Nibbles) -> Result<Option<ValueRLP>, TrieError> {
         // If path is at the end, return to its own value if present.
         // Otherwise, check the corresponding choice and delegate accordingly if present.
@@ -196,6 +199,7 @@ impl BranchNode {
     }
 
     /// Inserts a value into the subtrie originating from this node
+    #[allow(clippy::indexing_slicing)]
     pub fn insert(
         &mut self,
         db: &dyn TrieDB,
@@ -267,6 +271,11 @@ impl BranchNode {
     /// Removes a value from the subtrie originating from this node given its path
     /// Returns the new root of the subtrie (or a `Mutated` variant if the new root is `self`)
     /// and the removed value if it existed in the subtrie.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     pub fn remove(
         &mut self,
         db: &dyn TrieDB,
@@ -419,6 +428,7 @@ impl BranchNode {
     /// Traverses own subtrie until reaching the node containing `path`
     /// Appends all encoded nodes traversed to `node_path` (including self)
     /// Only nodes with encoded len over or equal to 32 bytes are included
+    #[allow(clippy::indexing_slicing)]
     pub fn get_path(
         &self,
         db: &dyn TrieDB,

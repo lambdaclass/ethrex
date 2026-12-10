@@ -41,16 +41,13 @@ pub trait RLPDecode: Sized {
 impl RLPDecode for bool {
     #[inline(always)]
     fn decode_unfinished(buf: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        if buf.is_empty() {
-            return Err(RLPDecodeError::InvalidLength);
+        // One match on the first byte: no index, so nothing can panic.
+        match buf {
+            [RLP_NULL, rest @ ..] => Ok((false, rest)),
+            [0x01, rest @ ..] => Ok((true, rest)),
+            [] => Err(RLPDecodeError::InvalidLength),
+            _ => Err(RLPDecodeError::MalformedBoolean),
         }
-        let value = match buf[0] {
-            RLP_NULL => false,
-            0x01 => true,
-            _ => return Err(RLPDecodeError::MalformedBoolean),
-        };
-
-        Ok((value, &buf[1..]))
     }
 }
 
@@ -269,12 +266,9 @@ impl RLPDecode for IpAddr {
 // [u8; N] implementation or similar (Bytes, BytesMut, etc).
 impl<T: RLPDecode> RLPDecode for Vec<T> {
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        if rlp.is_empty() {
-            return Err(RLPDecodeError::InvalidLength);
-        }
-
-        if rlp[0] == RLP_EMPTY_LIST {
-            return Ok((Vec::new(), &rlp[1..]));
+        let (first, rest) = rlp.split_first().ok_or(RLPDecodeError::InvalidLength)?;
+        if *first == RLP_EMPTY_LIST {
+            return Ok((Vec::new(), rest));
         }
 
         let (is_list, payload, input_rest) = decode_rlp_item(rlp)?;
@@ -363,81 +357,79 @@ impl<T1: RLPDecode, T2: RLPDecode, T3: RLPDecode, T4: RLPDecode> RLPDecode for (
     }
 }
 
+/// The header of a long-form RLP item (prefix `0xB8..=0xBF` or `0xF8..=0xFF`) whose prefix
+/// byte `first_byte` has been split off `rest`: whether it is a list, the length of its
+/// big-endian length (1 to 8), and the length of its payload. With `canonical`, a payload
+/// that fits the short form is rejected.
+///
+/// The bytes come from peers: every length is checked before it is used, and none of
+/// this panics or overflows on any input.
+#[inline(always)]
+fn long_item_header(
+    first_byte: u8,
+    rest: &[u8],
+    canonical: bool,
+) -> Result<(bool, usize, usize), RLPDecodeError> {
+    let is_list = first_byte > 0xF7;
+    let long_base = if is_list { 0xF7 } else { 0xB7 };
+    // `first_byte` is above `long_base`, so this is 1 to 8.
+    let length_of_length = usize::from(first_byte.wrapping_sub(long_base));
+    let length_bytes = rest
+        .get(..length_of_length)
+        .ok_or(RLPDecodeError::InvalidLength)?;
+    // `static_left_pad` rejects leading-zero length bytes (non-minimal length).
+    let payload_len = usize::from_be_bytes(static_left_pad(length_bytes)?);
+    // Canonical RLP: lengths < 56 must use the short form.
+    if canonical && payload_len < RLP_SHORT_ITEM_LIMIT {
+        return Err(RLPDecodeError::MalformedData);
+    }
+    if payload_len > MAX_RLP_BYTES {
+        return Err(RLPDecodeError::InvalidLength);
+    }
+    Ok((is_list, length_of_length, payload_len))
+}
+
 /// Decodes an RLP item from a slice of bytes.
 /// It returns a 3-element tuple with the following elements:
 /// - A boolean indicating if the item is a list or not.
 /// - The payload of the item, without its prefix.
 /// - The remaining bytes after the item.
+///
+/// The short forms, which almost every item uses, take one bounds-checked split each;
+/// no length is computed with arithmetic that could overflow, and nothing indexes.
 pub fn decode_rlp_item(data: &[u8]) -> Result<(bool, &[u8], &[u8]), RLPDecodeError> {
-    if data.is_empty() {
-        return Err(RLPDecodeError::InvalidLength);
-    }
-
-    let first_byte = data[0];
-
+    let (first, rest) = data.split_first().ok_or(RLPDecodeError::InvalidLength)?;
+    let first_byte = *first;
     match first_byte {
-        0..=0x7F => Ok((false, &data[..1], &data[1..])),
+        // A single byte below 0x80 is its own payload.
+        0..=0x7F => Ok((false, core::slice::from_ref(first), rest)),
         0x80..=0xB7 => {
-            let length = (first_byte - 0x80) as usize;
-            if length > MAX_RLP_BYTES || data.len() < length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            let payload = &data[1..length + 1];
+            let (payload, rest) = rest
+                .split_at_checked(usize::from(first_byte.wrapping_sub(RLP_NULL)))
+                .ok_or(RLPDecodeError::InvalidLength)?;
             // Canonical RLP: a single byte in 0x00..=0x7f is its own encoding, so it must
             // never be wrapped in a 1-byte string (e.g. `0x81 0x01` instead of `0x01`).
-            if length == 1 && payload[0] < 0x80 {
+            if let [byte] = payload
+                && *byte < 0x80
+            {
                 return Err(RLPDecodeError::MalformedData);
             }
-            Ok((false, payload, &data[length + 1..]))
-        }
-        0xB8..=0xBF => {
-            let length_of_length = (first_byte - 0xB7) as usize;
-            if data.len() < length_of_length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            let length_bytes = &data[1..length_of_length + 1];
-            // `static_left_pad` rejects leading-zero length bytes (non-minimal length).
-            let length = usize::from_be_bytes(static_left_pad(length_bytes)?);
-            // Canonical RLP: lengths < 56 must use the short-string form (0x80..=0xB7).
-            if length < RLP_SHORT_ITEM_LIMIT {
-                return Err(RLPDecodeError::MalformedData);
-            }
-            if length > MAX_RLP_BYTES || data.len() < length_of_length + length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            Ok((
-                false,
-                &data[length_of_length + 1..length_of_length + length + 1],
-                &data[length_of_length + length + 1..],
-            ))
+            Ok((false, payload, rest))
         }
         RLP_EMPTY_LIST..=0xF7 => {
-            let length = (first_byte - RLP_EMPTY_LIST) as usize;
-            if length > MAX_RLP_BYTES || data.len() < length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            Ok((true, &data[1..length + 1], &data[length + 1..]))
+            let (payload, rest) = rest
+                .split_at_checked(usize::from(first_byte.wrapping_sub(RLP_EMPTY_LIST)))
+                .ok_or(RLPDecodeError::InvalidLength)?;
+            Ok((true, payload, rest))
         }
-        0xF8..=0xFF => {
-            let list_length = (first_byte - 0xF7) as usize;
-            if data.len() < list_length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            let length_bytes = &data[1..list_length + 1];
-            // `static_left_pad` rejects leading-zero length bytes (non-minimal length).
-            let payload_length = usize::from_be_bytes(static_left_pad(length_bytes)?);
-            // Canonical RLP: payloads < 56 must use the short-list form (0xC0..=0xF7).
-            if payload_length < RLP_SHORT_ITEM_LIMIT {
-                return Err(RLPDecodeError::MalformedData);
-            }
-            if payload_length > MAX_RLP_BYTES || data.len() < list_length + payload_length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            Ok((
-                true,
-                &data[list_length + 1..list_length + payload_length + 1],
-                &data[list_length + payload_length + 1..],
-            ))
+        _ => {
+            let (is_list, length_of_length, payload_len) =
+                long_item_header(first_byte, rest, true)?;
+            let (payload, rest) = rest
+                .get(length_of_length..)
+                .and_then(|after_length| after_length.split_at_checked(payload_len))
+                .ok_or(RLPDecodeError::InvalidLength)?;
+            Ok((is_list, payload, rest))
         }
     }
 }
@@ -450,59 +442,24 @@ pub fn decode_rlp_item(data: &[u8]) -> Result<(bool, &[u8], &[u8]), RLPDecodeErr
 /// - The payload of the item, including its prefix.
 /// - The remaining bytes after the item.
 pub fn get_item_with_prefix(data: &[u8]) -> Result<(&[u8], &[u8]), RLPDecodeError> {
-    if data.is_empty() {
-        return Err(RLPDecodeError::InvalidLength);
-    }
-
-    let first_byte = data[0];
-
-    match first_byte {
-        0..=0x7F => Ok((&data[..1], &data[1..])),
-        0x80..=0xB7 => {
-            let length = (first_byte - 0x80) as usize;
-            if length > MAX_RLP_BYTES || data.len() < length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            Ok((&data[..length + 1], &data[length + 1..]))
+    let (&first_byte, rest) = data.split_first().ok_or(RLPDecodeError::InvalidLength)?;
+    // The length of the whole item, prefix included. In the short forms it follows from
+    // the prefix byte alone: `0x80 + n` and `0xC0 + n` head `n + 1` bytes.
+    let item_len = match first_byte {
+        0..=0x7F => 1,
+        0x80..=0xB7 => usize::from(first_byte.wrapping_sub(0x7F)),
+        RLP_EMPTY_LIST..=0xF7 => usize::from(first_byte.wrapping_sub(0xBF)),
+        _ => {
+            let (_, length_of_length, payload_len) = long_item_header(first_byte, rest, false)?;
+            // At most 1 + 8 + MAX_RLP_BYTES: no overflow, but checked all the same.
+            payload_len
+                .checked_add(length_of_length)
+                .and_then(|len| len.checked_add(1))
+                .ok_or(RLPDecodeError::InvalidLength)?
         }
-        0xB8..=0xBF => {
-            let length_of_length = (first_byte - 0xB7) as usize;
-            if data.len() < length_of_length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            let length_bytes = &data[1..length_of_length + 1];
-            let length = usize::from_be_bytes(static_left_pad(length_bytes)?);
-            if length > MAX_RLP_BYTES || data.len() < length_of_length + length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            Ok((
-                &data[..length_of_length + length + 1],
-                &data[length_of_length + length + 1..],
-            ))
-        }
-        RLP_EMPTY_LIST..=0xF7 => {
-            let length = (first_byte - RLP_EMPTY_LIST) as usize;
-            if length > MAX_RLP_BYTES || data.len() < length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            Ok((&data[..length + 1], &data[length + 1..]))
-        }
-        0xF8..=0xFF => {
-            let list_length = (first_byte - 0xF7) as usize;
-            if data.len() < list_length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            let length_bytes = &data[1..list_length + 1];
-            let payload_length = usize::from_be_bytes(static_left_pad(length_bytes)?);
-            if payload_length > MAX_RLP_BYTES || data.len() < list_length + payload_length + 1 {
-                return Err(RLPDecodeError::InvalidLength);
-            }
-            Ok((
-                &data[..list_length + payload_length + 1],
-                &data[list_length + payload_length + 1..],
-            ))
-        }
-    }
+    };
+    data.split_at_checked(item_len)
+        .ok_or(RLPDecodeError::InvalidLength)
 }
 
 pub fn is_encoded_as_bytes(rlp: &[u8]) -> Result<bool, RLPDecodeError> {
@@ -513,8 +470,11 @@ pub fn is_encoded_as_bytes(rlp: &[u8]) -> Result<bool, RLPDecodeError> {
 /// Receives an RLP bytes item (prefix between 0xb8 and 0xbf) and returns its payload
 pub fn get_rlp_bytes_item_payload(rlp: &[u8]) -> Result<&[u8], RLPDecodeError> {
     let prefix = rlp.first().ok_or(RLPDecodeError::InvalidLength)?;
-    let offset: usize = (prefix - 0xb8 + 1).into();
-    rlp.get(offset + 1..).ok_or(RLPDecodeError::InvalidLength)
+    let length_of_length = prefix
+        .checked_sub(0xb7)
+        .ok_or(RLPDecodeError::MalformedData)?;
+    rlp.get(usize::from(length_of_length).saturating_add(1)..)
+        .ok_or(RLPDecodeError::InvalidLength)
 }
 
 /// Decodes the payload of an RLP item from a slice of bytes.
@@ -538,7 +498,7 @@ pub fn static_left_pad<const N: usize>(data: &[u8]) -> Result<[u8; N], RLPDecode
     if data.is_empty() {
         return Ok(result);
     }
-    if data[0] == 0 {
+    if data.first() == Some(&0) {
         return Err(RLPDecodeError::MalformedData);
     }
     if data.len() > N {

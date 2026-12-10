@@ -42,6 +42,7 @@ impl RLPxMessage for StatusMessage70 {
         Ok(())
     }
 
+    #[allow(clippy::as_conversions)]
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;

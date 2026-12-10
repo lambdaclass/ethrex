@@ -186,6 +186,7 @@ impl ChunkWriter {
         })
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn push_storages(&mut self, account_hash: H256, slots: Vec<(H256, U256)>) {
         if slots.is_empty() {
             return;
@@ -197,11 +198,13 @@ impl ChunkWriter {
         });
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn is_full(&self) -> bool {
         self.accounts.len() * size_of::<AccountState>() >= RANGE_FILE_CHUNK_SIZE
             || self.buffered_slots * size_of::<(H256, U256)>() >= RANGE_FILE_CHUNK_SIZE
     }
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn flush(&mut self) -> Result<(), SyncError> {
         if self.accounts.is_empty() && self.storages.is_empty() {
             return Ok(());
@@ -228,7 +231,7 @@ impl ChunkWriter {
 /// Returns the pivot the flat state ends up describing. That is the header the
 /// reconstruction must verify against, and the pivot is frozen from the moment
 /// this returns.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::as_conversions, clippy::too_many_arguments)]
 pub async fn download_state(
     peers: &mut PeerHandler,
     store: &Store,
@@ -421,6 +424,7 @@ async fn publish(
 
 /// Hand out as much work as there are free peers for, returning whether
 /// anything was scheduled.
+#[allow(clippy::arithmetic_side_effects)]
 async fn schedule(
     peers: &mut PeerHandler,
     tasks: &mut BTreeMap<RangeId, RangeTask>,
@@ -540,7 +544,11 @@ fn next_storage_batch(task: &mut RangeTask) -> Option<Vec<(H256, StorageWork)>> 
 }
 
 /// Fold one worker's answer back into its range.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::too_many_arguments
+)]
 async fn handle_response(
     response: Response,
     peers: &PeerHandler,

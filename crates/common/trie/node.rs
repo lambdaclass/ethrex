@@ -534,6 +534,7 @@ impl NodeRef {
     /// Commits all unhashed nodes in this subtrie without re-cloning uniquely owned
     /// `Arc<Node>`s, batching Keccak-256 via SIMD (`keccak256_batch`) and optionally
     /// parallelizing across dirty root branch children on multi-threaded native hosts.
+    #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     fn commit_ref(
         &self,
         path: Nibbles,
@@ -603,6 +604,11 @@ impl NodeRef {
         self.commit_subtrie_simd(path, acc, crypto)
     }
 
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     fn commit_subtrie_simd(
         &self,
         root_path: Nibbles,
@@ -1250,6 +1256,7 @@ impl NodeRef {
         self.memoize_hashes(buf, crypto);
     }
 
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn memoize_hashes(&self, buf: &mut Vec<u8>, crypto: &(impl Crypto + ?Sized)) {
         let NodeRef::Node(root_node, root_hash) = self else {
             return;
@@ -1506,6 +1513,7 @@ impl Node {
 
     /// Zero-allocation slice-cursor variant of [`get`](Self::get).
     #[inline]
+    #[allow(clippy::indexing_slicing)]
     pub(crate) fn get_slice(
         &self,
         db: &dyn TrieDB,
@@ -1542,6 +1550,7 @@ impl Node {
 
     /// Zero-allocation slice-cursor variant of [`insert`](Self::insert).
     #[inline]
+    #[allow(clippy::indexing_slicing)]
     pub(crate) fn insert_slice(
         &mut self,
         db: &dyn TrieDB,
