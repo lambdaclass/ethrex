@@ -183,6 +183,7 @@ struct FlatReadView {
     disk: Arc<dyn StorageReadView>,
     commit_generation: u64,
     reaches_disk_root: bool,
+    disk_root: H256,
 }
 
 #[cfg(test)]
@@ -2152,14 +2153,34 @@ impl ShardedCodeMetadataCache {
 
 /// Commits of trie layers to disk, so a reader can tell whether the layer cache it cloned and
 /// the disk it reads describe the same state.
-#[derive(Debug, Default)]
-struct TrieCommits {
+#[derive(Debug)]
+pub(crate) struct TrieCommits {
+    /// Serializes all `ACCOUNT_TRIE_NODES` writers (layer commits and out-of-band direct writes)
+    /// across the backend write, layer-cache swap, and marker publication while keeping `inner`
+    /// free for concurrent readers. Guarantees at most one active writer at any time so
+    /// `generation` parity is exact and `finish(Some(root))` can never publish a stale root over
+    /// a concurrent writer.
+    writer_lock: Mutex<()>,
     inner: Mutex<TrieCommitMarker>,
+    /// Notified whenever a writer finishes (returning `generation` to even) so blocking readers
+    /// encountering an unbindable direct write (`odd && committing.is_none()`) wait without
+    /// opening and discarding snapshots.
+    writer_done: std::sync::Condvar,
     /// Lock-free mirror of `TrieCommitMarker::generation` (even while idle, odd while a commit
     /// to disk is in progress). Updated under `inner` lock before releasing so any reader that
     /// observes an unchanged even generation after reading live state is guaranteed no commit
     /// started before or during that read.
     generation: AtomicU64,
+    /// Whether `disk_state_root` memoization is enabled for this store. Disabled for
+    /// caller-supplied test backends (`Store::from_backend_for_test`) where callers may retain
+    /// independent handles to the underlying backend.
+    allow_disk_root_cache: bool,
+}
+
+impl Default for TrieCommits {
+    fn default() -> Self {
+        Self::new(true)
+    }
 }
 
 /// Where commits of trie layers stand, read and changed as one value.
@@ -2169,30 +2190,103 @@ struct TrieCommitMarker {
     /// and even again once its layers are gone from the layer cache.
     generation: u64,
     /// The root the commit in progress writes up to; meaningful only while `generation` is odd.
-    committing: H256,
+    /// `None` while idle or during an out-of-band direct `ACCOUNT_TRIE_NODES` write (genesis,
+    /// snap sync, BAL healing, `Store::write*` / `delete`).
+    committing: Option<H256>,
+    /// Cached `disk_state_root` valid ONLY while `generation` is even and unchanged. Cleared to
+    /// `None` on every `begin()`, `begin_disk_write()`, and `bump_epoch()`; populated lazily on
+    /// first read under an unchanged even generation or published atomically when a layer commit
+    /// completes.
+    disk_state_root: Option<H256>,
 }
 
-/// A commit of trie layers in progress; ends when dropped.
-struct TrieCommitInProgress<'a>(&'a TrieCommits);
+/// A commit of trie layers (or direct `ACCOUNT_TRIE_NODES` write) in progress; ends when
+/// finished explicitly or dropped. Holds `writer_lock` through the backend write, cache swap,
+/// and marker publication.
+pub(crate) struct TrieCommitInProgress<'a> {
+    commits: &'a TrieCommits,
+    _writer_guard: std::sync::MutexGuard<'a, ()>,
+    finished: bool,
+}
 
 impl TrieCommits {
+    fn new(allow_disk_root_cache: bool) -> Self {
+        Self {
+            writer_lock: Mutex::new(()),
+            inner: Mutex::new(TrieCommitMarker::default()),
+            writer_done: std::sync::Condvar::new(),
+            generation: AtomicU64::new(0),
+            allow_disk_root_cache,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, TrieCommitMarker> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Marks a commit of the layers up to `root` as in progress until the returned guard drops.
+    fn lock_writer(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writer_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks a commit of the layers up to `root` as in progress until the returned guard finishes
+    /// or drops. Serializes against any other `ACCOUNT_TRIE_NODES` writer via `writer_lock` while
+    /// leaving `inner` free for concurrent readers.
     fn begin(&self, root: H256) -> TrieCommitInProgress<'_> {
+        let writer_guard = self.lock_writer();
         let mut marker = self.lock();
+        debug_assert!(marker.generation.is_multiple_of(2));
         marker.generation += 1;
-        marker.committing = root;
+        marker.committing = Some(root);
+        marker.disk_state_root = None;
         self.generation.store(marker.generation, Ordering::Release);
-        TrieCommitInProgress(self)
+        drop(marker);
+        TrieCommitInProgress {
+            commits: self,
+            _writer_guard: writer_guard,
+            finished: false,
+        }
+    }
+
+    /// Marks an out-of-band direct write to `ACCOUNT_TRIE_NODES` (outside `commit_to_disk`) as in
+    /// progress until the returned guard drops, serializing against all other account-trie
+    /// writers, invalidating any cached `disk_state_root`, and preventing concurrent snapshot
+    /// bindings from racing the write.
+    pub(crate) fn begin_disk_write(&self) -> TrieCommitInProgress<'_> {
+        let writer_guard = self.lock_writer();
+        let mut marker = self.lock();
+        debug_assert!(marker.generation.is_multiple_of(2));
+        marker.generation += 1;
+        marker.committing = None;
+        marker.disk_state_root = None;
+        self.generation.store(marker.generation, Ordering::Release);
+        drop(marker);
+        TrieCommitInProgress {
+            commits: self,
+            _writer_guard: writer_guard,
+            finished: false,
+        }
     }
 
     fn marker(&self) -> TrieCommitMarker {
         *self.lock()
+    }
+
+    /// Returns the current marker, waiting on `writer_done` (without opening a DB snapshot) if an
+    /// unbindable out-of-band direct `ACCOUNT_TRIE_NODES` write (`odd && committing.is_none()`)
+    /// is currently active.
+    fn marker_for_bind(&self) -> TrieCommitMarker {
+        let mut marker = self.lock();
+        while !marker.generation.is_multiple_of(2) && marker.committing.is_none() {
+            marker = self
+                .writer_done
+                .wait(marker)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *marker
     }
 
     fn try_marker(&self) -> Option<TrieCommitMarker> {
@@ -2203,24 +2297,79 @@ impl TrieCommits {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Caches `root` iff caching is enabled and `generation` is still the exact even
+    /// `expected_generation` observed when the snapshot that read `root` was bound.
+    fn cache_disk_state_root(&self, expected_generation: u64, root: H256) {
+        if !self.allow_disk_root_cache || !expected_generation.is_multiple_of(2) {
+            return;
+        }
+        let mut marker = self.lock();
+        if marker.generation == expected_generation {
+            marker.disk_state_root = Some(root);
+        }
+    }
+
+    /// Non-blocking variant of [`Self::cache_disk_state_root`] for speculative callers.
+    fn try_cache_disk_state_root(&self, expected_generation: u64, root: H256) {
+        if !self.allow_disk_root_cache || !expected_generation.is_multiple_of(2) {
+            return;
+        }
+        if let Ok(mut marker) = self.inner.try_lock()
+            && marker.generation == expected_generation
+        {
+            marker.disk_state_root = Some(root);
+        }
+    }
+
     /// Advances the generation by 2 (preserving evenness) when the layer cache's overlay state
     /// changes (`install_overlay_for_reorg`, `clear_reorg_overlay`, `abort_reorg`), invalidating
-    /// any concurrent [`TrieReadContext::live_reads_consistent_since`] check and forcing any
-    /// overlapping snapshot bind to retry against the post-swap cache.
+    /// any concurrent [`TrieReadContext::live_reads_consistent_since`] check, clearing any cached
+    /// `disk_state_root`, and forcing any overlapping snapshot bind to retry against the
+    /// post-swap cache.
     fn bump_epoch(&self) {
         let mut marker = self.lock();
         marker.generation += 2;
+        marker.disk_state_root = None;
         self.generation.store(marker.generation, Ordering::Release);
+    }
+}
+
+impl TrieCommitInProgress<'_> {
+    /// Completes the commit, advancing `generation` back to even and optionally publishing the
+    /// verified post-commit `disk_state_root` atomically under the marker lock before releasing
+    /// `writer_lock` on drop.
+    fn finish(mut self, disk_state_root: Option<H256>) {
+        self.finished = true;
+        let mut marker = self.commits.lock();
+        debug_assert!(!marker.generation.is_multiple_of(2));
+        marker.generation += 1;
+        marker.committing = None;
+        marker.disk_state_root = if self.commits.allow_disk_root_cache {
+            disk_state_root
+        } else {
+            None
+        };
+        self.commits
+            .generation
+            .store(marker.generation, Ordering::Release);
+        self.commits.writer_done.notify_all();
     }
 }
 
 impl Drop for TrieCommitInProgress<'_> {
     fn drop(&mut self) {
-        let mut marker = self.0.lock();
+        if self.finished {
+            return;
+        }
+        let mut marker = self.commits.lock();
+        debug_assert!(!marker.generation.is_multiple_of(2));
         marker.generation += 1;
-        self.0
+        marker.committing = None;
+        marker.disk_state_root = None;
+        self.commits
             .generation
             .store(marker.generation, Ordering::Release);
+        self.commits.writer_done.notify_all();
     }
 }
 
@@ -2229,8 +2378,13 @@ impl TrieCommitMarker {
     /// `end` describe one state for a read at a root whose layer chain passes through a root
     /// when `passes_through` says so: no commit started or ended in between, and either none
     /// was in progress or the root's chain passes through the root that commit writes up to.
+    ///
+    /// Ignores `disk_state_root` so lazy population of the cache during an unchanged even
+    /// generation never triggers a spurious snapshot retry.
     fn binds_one_state(self, end: Self, passes_through: impl FnOnce(H256) -> bool) -> bool {
-        self == end && (self.generation.is_multiple_of(2) || passes_through(self.committing))
+        self.generation == end.generation
+            && self.committing == end.committing
+            && (self.generation.is_multiple_of(2) || self.committing.is_some_and(passes_through))
     }
 }
 
@@ -5497,6 +5651,8 @@ impl Store {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), StoreError> {
+        let _committing =
+            (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.begin_disk_write());
         let backend = self.backend.clone();
         let mut txn = backend.begin_write()?;
         txn.put(table, &key, &value)?;
@@ -5512,8 +5668,10 @@ impl Store {
         value: Vec<u8>,
     ) -> Result<(), StoreError> {
         let backend = self.backend.clone();
+        let trie_commits = (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.clone());
 
         tokio::task::spawn_blocking(move || {
+            let _committing = trie_commits.as_deref().map(TrieCommits::begin_disk_write);
             let mut txn = backend.begin_write()?;
             txn.put(table, &key, &value)?;
             txn.commit()
@@ -5556,8 +5714,10 @@ impl Store {
         batch_ops: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), StoreError> {
         let backend = self.backend.clone();
+        let trie_commits = (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.clone());
 
         tokio::task::spawn_blocking(move || {
+            let _committing = trie_commits.as_deref().map(TrieCommits::begin_disk_write);
             let mut txn = backend.begin_write()?;
             txn.put_batch(table, batch_ops)?;
             txn.commit()
@@ -5572,6 +5732,8 @@ impl Store {
         table: &'static str,
         batch_ops: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), StoreError> {
+        let _committing =
+            (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.begin_disk_write());
         let backend = self.backend.clone();
         let mut txn = backend.begin_write()?;
         txn.put_batch(table, batch_ops)?;
@@ -5613,6 +5775,8 @@ impl Store {
 
     /// Delete a key from a table
     pub fn delete(&self, table: &'static str, key: Vec<u8>) -> Result<(), StoreError> {
+        let _committing =
+            (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.begin_disk_write());
         let mut txn = self.backend.begin_write()?;
         txn.delete(table, &key)?;
         txn.commit()
@@ -5983,16 +6147,21 @@ impl Store {
 
     /// Builds a store over a caller-supplied backend, so a test in another crate can wrap
     /// a backend to observe or stall its writes and flushes. For testing only.
+    ///
+    /// Disables `disk_state_root` memoization because callers retain a handle to the raw backend
+    /// (or may wrap it in multiple independent `Store` instances).
     #[cfg(any(test, feature = "testing"))]
     pub fn from_backend_for_test(
         backend: Arc<dyn StorageBackend>,
         db_path: impl AsRef<Path>,
     ) -> Result<Self, StoreError> {
-        Self::from_backend(
+        Self::from_backend_inner_with_options(
             backend,
             db_path.as_ref().to_path_buf(),
             IN_MEMORY_COMMIT_THRESHOLD,
             DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            strict_fkv_wipe_clean_enabled(),
+            false,
         )
     }
 
@@ -6017,6 +6186,24 @@ impl Store {
         commit_threshold: usize,
         persist_channel_capacity: usize,
         strict_fkv_wipe_clean: bool,
+    ) -> Result<Self, StoreError> {
+        Self::from_backend_inner_with_options(
+            backend,
+            db_path,
+            commit_threshold,
+            persist_channel_capacity,
+            strict_fkv_wipe_clean,
+            true,
+        )
+    }
+
+    fn from_backend_inner_with_options(
+        backend: Arc<dyn StorageBackend>,
+        db_path: PathBuf,
+        commit_threshold: usize,
+        persist_channel_capacity: usize,
+        strict_fkv_wipe_clean: bool,
+        allow_disk_root_cache: bool,
     ) -> Result<Self, StoreError> {
         debug!("Initializing Store with {commit_threshold} in-memory diff-layers");
         let (fkv_tx, fkv_rx) = std::sync::mpsc::sync_channel(0);
@@ -6119,7 +6306,7 @@ impl Store {
                 commit_threshold,
                 safe_commit_root.clone(),
             )))),
-            trie_commits: Arc::default(),
+            trie_commits: Arc::new(TrieCommits::new(allow_disk_root_cache)),
             flatkeyvalue_control_tx: fkv_tx,
             block_data_buffer: Arc::new(RwLock::new(initial_buffer)),
             persist_tx: Arc::new(Mutex::new(Some(persist_tx))),
@@ -7130,6 +7317,7 @@ impl Store {
             .map(|(path, n)| (apply_prefix(None, path).into_vec(), n))
             .collect::<Vec<_>>();
 
+        let _committing = self.trie_commits.begin_disk_write();
         let mut tx = self.backend.begin_write()?;
         tx.put_batch(ACCOUNT_TRIE_NODES, account_trie_nodes)?;
         tx.put_batch(STORAGE_TRIE_NODES, storage_trie_nodes)?;
@@ -10134,10 +10322,10 @@ impl Store {
         let trie_db = TrieWrapper::new(
             state_root,
             self.gated_snapshot(state_root)?,
-            Box::new(BackendTrieDB::new_for_accounts(
-                self.backend.clone(),
-                Vec::new(),
-            )?),
+            Box::new(
+                BackendTrieDB::new_for_accounts(self.backend.clone(), Vec::new())?
+                    .with_trie_commits(self.trie_commits.clone()),
+            ),
             None,
         );
         Ok(Trie::open(Box::new(trie_db), state_root))
@@ -10148,10 +10336,10 @@ impl Store {
     /// Used for internal store operations
     pub fn open_direct_state_trie(&self, state_root: H256) -> Result<Trie, StoreError> {
         Ok(Trie::open(
-            Box::new(BackendTrieDB::new_for_accounts(
-                self.backend.clone(),
-                Vec::new(),
-            )?),
+            Box::new(
+                BackendTrieDB::new_for_accounts(self.backend.clone(), Vec::new())?
+                    .with_trie_commits(self.trie_commits.clone()),
+            ),
             state_root,
         ))
     }
@@ -10219,14 +10407,22 @@ impl Store {
         self.wait_for_pending_trie_root(EMPTY_TRIE_HASH)?;
         let mut attempts = 0u32;
         loop {
-            let start = self.trie_commits.marker();
+            #[cfg(test)]
+            let start = if FLAT_READ_CHECKS_OFF.get() {
+                self.trie_commits.marker()
+            } else {
+                self.trie_commits.marker_for_bind()
+            };
+            #[cfg(not(test))]
+            let start = self.trie_commits.marker_for_bind();
             let trie_cache = self
                 .trie_cache
                 .read()
                 .map_err(|_| StoreError::LockError)?
                 .clone();
             let disk = self.open_snapshot_read_view(view_mode)?;
-            let consistent = start.binds_one_state(self.trie_commits.marker(), |committing| {
+            let end_marker = self.trie_commits.marker();
+            let consistent = start.binds_one_state(end_marker, |committing| {
                 trie_cache.chain_passes_through(EMPTY_TRIE_HASH, committing)
             });
             #[cfg(test)]
@@ -10240,7 +10436,20 @@ impl Store {
                 }
                 continue;
             }
-            let disk_root = disk_state_root(disk.as_ref())?;
+            let even_unchanged =
+                start.generation.is_multiple_of(2) && start.generation == end_marker.generation;
+            let disk_root = if even_unchanged
+                && let Some(cached) = start.disk_state_root.or(end_marker.disk_state_root)
+            {
+                cached
+            } else {
+                let (root, within_bound) = disk_state_root_with_bound_info(disk.as_ref())?;
+                if even_unchanged && within_bound {
+                    self.trie_commits
+                        .cache_disk_state_root(start.generation, root);
+                }
+                root
+            };
             let read_view: Arc<dyn StorageReadView> = if disk_root == EMPTY_TRIE_HASH {
                 disk
             } else {
@@ -10255,6 +10464,7 @@ impl Store {
                 disk: read_view,
                 commit_generation: start.generation,
                 reaches_disk_root: false,
+                disk_root,
             });
         }
     }
@@ -10341,6 +10551,7 @@ impl Store {
             disk,
             commit_generation,
             reaches_disk_root,
+            disk_root: _,
         } = self.bind_flat_reads_with_options(state_root, view_mode, unreachable)?;
         // For an uncached overlay pivot (`!reaches_disk_root && !trie_cache.contains(state_root)`),
         // verify that the overlay actually reconstructs `state_root` (matching
@@ -10519,11 +10730,34 @@ impl Store {
     /// empty state is always readable in isolation, executing a fork child against it without a
     /// reorg overlay would install an unreachable layer that cannot be extended or flushed.
     pub fn can_extend_state_root(&self, state_root: H256) -> Result<bool, StoreError> {
+        // Snapshot-free fast path: when no commit is in progress (even generation) and
+        // `disk_state_root` is cached, verify reachability & presence purely under
+        // `trie_cache.read()` and re-check `trie_commits.generation()` (0 RocksDB snapshots,
+        // 0 DB reads, 0 RLP decode / Keccak256). Fall back to the full snapshot path on any
+        // odd generation, cache miss, active overlay, or generation change.
+        self.wait_for_pending_trie_root(state_root)?;
+        let start = self.trie_commits.marker();
+        if start.generation.is_multiple_of(2)
+            && let Some(disk_root) = start.disk_state_root
+        {
+            let reachable_and_held = {
+                let trie_cache = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
+                trie_cache.chain_passes_through(state_root, disk_root)
+                    && (trie_cache.contains(state_root)
+                        || (state_root == disk_root && trie_cache.overlay().is_none()))
+            };
+            if reachable_and_held && self.trie_commits.generation() == start.generation {
+                return Ok(true);
+            }
+        }
         if let Some(bound) = self.try_bind_flat_reads(state_root)? {
             if bound.trie_cache.contains(state_root) {
                 return Ok(true);
             }
             if state_root == EMPTY_TRIE_HASH && bound.reaches_disk_root {
+                return Ok(true);
+            }
+            if state_root == bound.disk_root && !bound.trie_cache.overlay_serves(state_root) {
                 return Ok(true);
             }
             let state_trie =
@@ -10821,6 +11055,7 @@ impl Store {
             disk: read_view,
             commit_generation,
             reaches_disk_root,
+            disk_root,
         } = match self.try_bind_flat_reads_inner(
             state_root,
             UnreachableState::Skip,
@@ -10858,7 +11093,18 @@ impl Store {
             pinned_root.clone(),
             last_written.clone(),
         )?;
-        let holds_root = if matches!(view_mode, ReadViewMode::Speculative | ReadViewMode::NoCache) {
+        // When neither a cached layer nor an overlay applies (`!cache.contains(state_root)` and
+        // `!cache.overlay_serves(state_root)`), the effective root row is the on-disk row that
+        // `try_bind_flat_reads_inner` already verified hashes to `disk_root` (within
+        // `MAX_TRIE_NODE_RLP_BYTES`). Cached layers and overlay pivots still verify their
+        // effective in-memory root row (zero disk I/O for valid cached layers) so missing,
+        // corrupt, or oversized layered root rows are rejected.
+        let holds_root = if !cache.contains(state_root)
+            && state_root == disk_root
+            && !cache.overlay_serves(state_root)
+        {
+            true
+        } else if matches!(view_mode, ReadViewMode::Speculative | ReadViewMode::NoCache) {
             trie_holds_root_bounded(
                 &pinned_root,
                 read_view.as_ref(),
@@ -11667,9 +11913,19 @@ impl Store {
                 let Some(marker) = self.trie_commits.try_marker() else {
                     return Ok(BindFlatReadsOutcome::Contended);
                 };
+                if !marker.generation.is_multiple_of(2) && marker.committing.is_none() {
+                    return Ok(BindFlatReadsOutcome::Contended);
+                }
                 marker
             } else {
-                self.trie_commits.marker()
+                #[cfg(test)]
+                if FLAT_READ_CHECKS_OFF.get() {
+                    self.trie_commits.marker()
+                } else {
+                    self.trie_commits.marker_for_bind()
+                }
+                #[cfg(not(test))]
+                self.trie_commits.marker_for_bind()
             };
             let fkv_gen_before = self.fkv_table_gen.load(Ordering::SeqCst);
             let mut fkv_complete =
@@ -11764,12 +12020,33 @@ impl Store {
             if should_stop.is_some_and(|f| f()) {
                 return Ok(BindFlatReadsOutcome::Cancelled);
             }
-            let disk_root =
-                if matches!(view_mode, ReadViewMode::Speculative | ReadViewMode::NoCache) {
-                    disk_state_root_bounded(disk.as_ref(), MAX_TRIE_NODE_RLP_BYTES)?
-                } else {
-                    disk_state_root(disk.as_ref())?
-                };
+            let even_unchanged =
+                start.generation.is_multiple_of(2) && start.generation == end_marker.generation;
+            let disk_root = if even_unchanged
+                && let Some(cached_root) = start.disk_state_root.or(end_marker.disk_state_root)
+            {
+                cached_root
+            } else {
+                let (root, within_bound) =
+                    if matches!(view_mode, ReadViewMode::Speculative | ReadViewMode::NoCache) {
+                        (
+                            disk_state_root_bounded(disk.as_ref(), MAX_TRIE_NODE_RLP_BYTES)?,
+                            true,
+                        )
+                    } else {
+                        disk_state_root_with_bound_info(disk.as_ref())?
+                    };
+                if even_unchanged && within_bound {
+                    if non_blocking {
+                        self.trie_commits
+                            .try_cache_disk_state_root(start.generation, root);
+                    } else {
+                        self.trie_commits
+                            .cache_disk_state_root(start.generation, root);
+                    }
+                }
+                root
+            };
             let reaches_disk_root = trie_cache.chain_passes_through(state_root, disk_root);
             #[cfg(test)]
             let reaches_disk_root = reaches_disk_root || FLAT_READ_CHECKS_OFF.get();
@@ -11801,6 +12078,7 @@ impl Store {
                 disk,
                 commit_generation: start.generation,
                 reaches_disk_root,
+                disk_root,
             }));
         }
     }
@@ -12398,6 +12676,16 @@ fn trie_holds_root(trie: &Trie, state_root: H256) -> Result<bool, StoreError> {
 /// The root of the state trie the disk holds, as read through `view`.
 fn disk_state_root(view: &dyn StorageReadView) -> Result<H256, StoreError> {
     root_of_row(view.get(ACCOUNT_TRIE_NODES, &[])?.as_deref())
+}
+
+/// Like [`disk_state_root`], also returning whether the root row length fits within
+/// [`MAX_TRIE_NODE_RLP_BYTES`] so the cached root satisfies bounded speculative checks too.
+fn disk_state_root_with_bound_info(view: &dyn StorageReadView) -> Result<(H256, bool), StoreError> {
+    let row = view.get(ACCOUNT_TRIE_NODES, &[])?;
+    let within_bound = row
+        .as_deref()
+        .is_none_or(|bytes| bytes.len() <= MAX_TRIE_NODE_RLP_BYTES);
+    Ok((root_of_row(row.as_deref())?, within_bound))
 }
 
 /// Bounded zero-copy variant of [`disk_state_root`] using `get_pinned_no_cache_with` so
@@ -15263,7 +15551,10 @@ fn commit_to_disk_with_fkv_trust(
     // From before the first write, which some backends show at once, until the swap below
     // drops the committed layers from the cache, a reader may see either side of each write;
     // see `Store::bind_flat_reads`.
-    let _committing = commits.begin(root);
+    let committing = commits.begin(root);
+    // Track the final `ACCOUNT_TRIE_NODES[&[]]` row written in this batch so `committing.finish`
+    // can publish the verified post-commit `disk_state_root` atomically off the critical path.
+    let mut last_account_root_row: Option<Option<&[u8]>> = None;
     let mut result = Ok(());
     'layers: for layer in &committed_layers {
         // Reverse-diff accumulators for this block's journal entry, one per CF. Each entry
@@ -15599,9 +15890,15 @@ fn commit_to_disk_with_fkv_trust(
 
             let new_value = if value.is_empty() {
                 result = write_tx.delete(table, key);
+                if !is_leaf && is_account && key.is_empty() {
+                    last_account_root_row = Some(None);
+                }
                 None
             } else {
                 result = write_tx.put(table, key, value);
+                if !is_leaf && is_account && key.is_empty() {
+                    last_account_root_row = Some(Some(value.as_slice()));
+                }
                 track_overlay.then(|| value.clone())
             };
             if result.is_err() {
@@ -15804,6 +16101,14 @@ fn commit_to_disk_with_fkv_trust(
     // swapping `trie_cache`, so no concurrent RCU can race the write-back here.
     // See the Ping comment in `install_overlay_for_reorg`.
     *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
+    let committed_disk_root = last_account_root_row.and_then(|row| {
+        if row.is_some_and(|bytes| bytes.len() > MAX_TRIE_NODE_RLP_BYTES) {
+            None
+        } else {
+            root_of_row(row).ok()
+        }
+    });
+    committing.finish(committed_disk_root);
     Ok(())
 }
 
@@ -20982,7 +21287,7 @@ mod trie_commit_tests {
 
         let committing_first = commits.begin(first);
         let start = commits.marker();
-        assert_eq!(start.committing, first);
+        assert_eq!(start.committing, Some(first));
         assert!(!start.generation.is_multiple_of(2));
         assert!(start.binds_one_state(commits.marker(), |root| root == first));
         assert!(!start.binds_one_state(commits.marker(), |root| root == second));
@@ -20991,11 +21296,474 @@ mod trie_commit_tests {
         drop(committing_first);
         let committing_second = commits.begin(second);
         let end = commits.marker();
-        assert_eq!(end.committing, second);
+        assert_eq!(end.committing, Some(second));
         assert!(!start.binds_one_state(end, |root| root == second));
         drop(committing_second);
         assert!(!start.binds_one_state(commits.marker(), |_| true));
         assert!(commits.marker().generation.is_multiple_of(2));
+    }
+
+    /// Lazy population of `disk_state_root` during an unchanged even generation SHALL NOT
+    /// invalidate `binds_one_state`, while stale or odd generations SHALL never populate the
+    /// cache.
+    #[test]
+    fn marker_binds_one_state_ignores_lazy_disk_root_population() {
+        let commits = TrieCommits::default();
+        let root_a = H256::repeat_byte(0x11);
+        let root_b = H256::repeat_byte(0x22);
+
+        let start = commits.marker();
+        assert_eq!(start.disk_state_root, None);
+        commits.cache_disk_state_root(start.generation, root_a);
+        let end = commits.marker();
+        assert_eq!(end.disk_state_root, Some(root_a));
+        assert!(start.binds_one_state(end, |_| false));
+
+        // While a commit is in progress, `disk_state_root` is cleared and cannot be populated
+        // with either the stale even generation or the active odd generation.
+        let guard = commits.begin(root_b);
+        let during = commits.marker();
+        assert_eq!(during.disk_state_root, None);
+        commits.cache_disk_state_root(start.generation, root_a);
+        commits.cache_disk_state_root(during.generation, root_b);
+        assert_eq!(commits.marker().disk_state_root, None);
+
+        // Explicit finish publishes the post-commit root atomically; `bump_epoch` clears it.
+        guard.finish(Some(root_b));
+        let after = commits.marker();
+        assert!(after.generation.is_multiple_of(2));
+        assert_eq!(after.disk_state_root, Some(root_b));
+        commits.bump_epoch();
+        assert_eq!(commits.marker().disk_state_root, None);
+
+        // `begin_disk_write` blocks concurrent `binds_one_state` even if `passes_through` says true.
+        let direct = commits.begin_disk_write();
+        let direct_m = commits.marker();
+        assert_eq!(direct_m.committing, None);
+        assert!(!direct_m.binds_one_state(commits.marker(), |_| true));
+        drop(direct);
+        assert!(commits.marker().generation.is_multiple_of(2));
+        assert_eq!(commits.marker().disk_state_root, None);
+    }
+
+    /// Once `disk_state_root` is cached under an even generation:
+    /// - `can_extend_state_root` for disk root and cached descendants takes ZERO snapshots and
+    ///   ZERO `ACCOUNT_TRIE_NODES[&[]]` reads,
+    /// - `extendable_state_view` takes 1 snapshot and ZERO `ACCOUNT_TRIE_NODES[&[]]` reads,
+    /// - missing/unreachable roots are rejected cleanly,
+    /// - `commit_to_disk` atomically advances the cached `disk_state_root` so old disk root is
+    ///   rejected and the newly committed root stays zero-snapshot extendable, and
+    /// - `clear_reorg_overlay`, `abort_reorg`, `write_batch(ACCOUNT_TRIE_NODES, ...)`, and
+    ///   `open_direct_state_trie` `put_batch` all invalidate the cached root.
+    #[test]
+    fn cached_disk_state_root_fast_paths_and_invalidation() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct CountingView {
+            inner: Arc<dyn StorageReadView>,
+            root_reads: Arc<AtomicUsize>,
+        }
+
+        impl StorageReadView for CountingView {
+            fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                if table == ACCOUNT_TRIE_NODES && key.is_empty() {
+                    self.root_reads.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                self.inner.get(table, key)
+            }
+
+            fn prefix_iterator(
+                &self,
+                table: &'static str,
+                prefix: &[u8],
+            ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError>
+            {
+                self.inner.prefix_iterator(table, prefix)
+            }
+
+            fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.first_key(table)
+            }
+
+            fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.last_key(table)
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingBackend {
+            inner: Arc<dyn StorageBackend>,
+            snapshots: Arc<AtomicUsize>,
+            root_reads: Arc<AtomicUsize>,
+        }
+
+        impl StorageBackend for CountingBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                Ok(Arc::new(CountingView {
+                    inner: self.inner.begin_read()?,
+                    root_reads: self.root_reads.clone(),
+                }))
+            }
+
+            fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                self.snapshots.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(Arc::new(CountingView {
+                    inner: self.inner.begin_snapshot_read()?,
+                    root_reads: self.root_reads.clone(),
+                }))
+            }
+
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+                self.inner.begin_write()
+            }
+
+            fn begin_locked(
+                &self,
+                table: &'static str,
+            ) -> Result<Box<dyn crate::api::StorageLockedView>, StoreError> {
+                self.inner.begin_locked(table)
+            }
+
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+        }
+
+        let (base, base_node) = state_root_node(0x41);
+        let (child, child_node) = state_root_node(0x42);
+        let (direct_root, direct_node) = state_root_node(0x43);
+        let (trie_db_root, trie_db_node) = state_root_node(0x44);
+        let missing = H256::repeat_byte(0xfe);
+
+        let raw: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = raw.begin_write().unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, &[], &base_node).unwrap();
+            tx.commit().unwrap();
+        }
+        let snapshots = Arc::new(AtomicUsize::new(0));
+        let root_reads = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn StorageBackend> = Arc::new(CountingBackend {
+            inner: raw,
+            snapshots: snapshots.clone(),
+            root_reads: root_reads.clone(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+
+        {
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            cache.put_batch(
+                base,
+                child,
+                1,
+                H256::repeat_byte(1),
+                vec![(Nibbles::default(), child_node.clone())],
+            );
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+        }
+
+        // First call populates the cache (1 snapshot, 1 root read).
+        assert_eq!(store.trie_commits.marker().disk_state_root, None);
+        assert!(store.can_extend_state_root(base).unwrap());
+        assert_eq!(store.trie_commits.marker().disk_state_root, Some(base));
+        assert_eq!(snapshots.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(root_reads.load(AtomicOrdering::SeqCst), 1);
+
+        // Warm `can_extend_state_root` for both disk root and cached child: 0 snapshots, 0 reads.
+        snapshots.store(0, AtomicOrdering::SeqCst);
+        root_reads.store(0, AtomicOrdering::SeqCst);
+        assert!(store.can_extend_state_root(base).unwrap());
+        assert!(store.can_extend_state_root(child).unwrap());
+        assert_eq!(snapshots.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(root_reads.load(AtomicOrdering::SeqCst), 0);
+
+        // `extendable_state_view` opens 1 snapshot and does 0 `ACCOUNT_TRIE_NODES[&[]]` reads.
+        assert!(store.extendable_state_view(child).unwrap().is_some());
+        assert!(store.extendable_state_view(base).unwrap().is_some());
+        assert_eq!(snapshots.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(root_reads.load(AtomicOrdering::SeqCst), 0);
+
+        // Unreachable/missing root is rejected cleanly.
+        assert!(!store.can_extend_state_root(missing).unwrap());
+        assert!(store.extendable_state_view(missing).unwrap().is_none());
+
+        // Committing `child` to disk publishes `Some(child)` atomically and invalidates `base`.
+        let (fkv_tx, _fkv_rx) = sync_channel(4);
+        let trie_snap = store.trie_cache.read().unwrap().clone();
+        commit_to_disk(
+            store.backend.as_ref(),
+            &fkv_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            &trie_snap,
+            child,
+            true,
+        )
+        .unwrap();
+        assert_eq!(store.trie_commits.marker().disk_state_root, Some(child));
+
+        snapshots.store(0, AtomicOrdering::SeqCst);
+        root_reads.store(0, AtomicOrdering::SeqCst);
+        assert!(store.can_extend_state_root(child).unwrap());
+        assert_eq!(snapshots.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(root_reads.load(AtomicOrdering::SeqCst), 0);
+        assert!(!store.can_extend_state_root(base).unwrap());
+
+        // `clear_reorg_overlay` and `abort_reorg` both clear the cached root.
+        store.clear_reorg_overlay().unwrap();
+        assert_eq!(store.trie_commits.marker().disk_state_root, None);
+        assert!(store.can_extend_state_root(child).unwrap());
+        assert_eq!(store.trie_commits.marker().disk_state_root, Some(child));
+
+        store.abort_reorg().unwrap();
+        assert_eq!(store.trie_commits.marker().disk_state_root, None);
+        assert!(store.can_extend_state_root(child).unwrap());
+        assert_eq!(store.trie_commits.marker().disk_state_root, Some(child));
+
+        // Direct `Store::write_batch(ACCOUNT_TRIE_NODES, ...)` invalidates cached root.
+        store
+            .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), direct_node)])
+            .unwrap();
+        assert_eq!(store.trie_commits.marker().disk_state_root, None);
+        assert!(!store.can_extend_state_root(child).unwrap());
+        assert!(store.can_extend_state_root(direct_root).unwrap());
+        assert_eq!(
+            store.trie_commits.marker().disk_state_root,
+            Some(direct_root)
+        );
+
+        // Direct `open_direct_state_trie` `put_batch` invalidates cached root.
+        let direct_trie = store.open_direct_state_trie(direct_root).unwrap();
+        direct_trie
+            .db()
+            .put_batch(vec![(Nibbles::default(), trie_db_node)])
+            .unwrap();
+        assert_eq!(store.trie_commits.marker().disk_state_root, None);
+        assert!(!store.can_extend_state_root(direct_root).unwrap());
+        assert!(store.can_extend_state_root(trie_db_root).unwrap());
+        assert_eq!(
+            store.trie_commits.marker().disk_state_root,
+            Some(trie_db_root)
+        );
+
+        // P2 #3: `pin_state_inner` MUST reject cached layers with a missing, corrupt/mismatched,
+        // or oversized root row even though `cache.contains(state_root)` is true.
+        let r_missing = H256::repeat_byte(0x91);
+        let r_corrupt = H256::repeat_byte(0x92);
+        let r_oversized = H256::repeat_byte(0x93);
+        let (_other_root, other_node) = state_root_node(0x94);
+        {
+            let mut cache = (**store.trie_cache.read().unwrap()).clone();
+            cache.put_batch(
+                trie_db_root,
+                r_missing,
+                2,
+                H256::repeat_byte(0x12),
+                vec![(Nibbles::from_hex(vec![1]), vec![0xaa])],
+            );
+            cache.put_batch(
+                trie_db_root,
+                r_corrupt,
+                3,
+                H256::repeat_byte(0x13),
+                vec![(Nibbles::default(), other_node)],
+            );
+            cache.put_batch(
+                trie_db_root,
+                r_oversized,
+                4,
+                H256::repeat_byte(0x14),
+                vec![(Nibbles::default(), vec![0u8; MAX_TRIE_NODE_RLP_BYTES + 1])],
+            );
+            *store.trie_cache.write().unwrap() = Arc::new(cache);
+        }
+        assert!(store.extendable_state_view(r_missing).unwrap().is_none());
+        assert!(store.extendable_state_view(r_corrupt).unwrap().is_none());
+        assert!(store.state_view_no_cache(r_missing).unwrap().is_none());
+        assert!(store.state_view_no_cache(r_corrupt).unwrap().is_none());
+        let oversized_err = store
+            .state_view_no_cache(r_oversized)
+            .err()
+            .expect("oversized cached layer root row must return Err");
+        assert!(
+            oversized_err.to_string().contains("exceeds max size"),
+            "expected oversized error, got: {oversized_err}"
+        );
+
+        // P2 #8: While a direct write (`odd && committing.is_none()`) is active, speculative
+        // readers immediately return `Contended` with 0 snapshots, and blocking readers sleep on
+        // `writer_done` without opening snapshots until the direct write finishes.
+        snapshots.store(0, AtomicOrdering::SeqCst);
+        let direct_guard = store.trie_commits.begin_disk_write();
+        assert!(matches!(
+            store
+                .try_state_view_no_cache(trie_db_root, &|| false)
+                .unwrap(),
+            TryStateViewOutcome::Contended
+        ));
+        assert_eq!(
+            snapshots.load(AtomicOrdering::SeqCst),
+            0,
+            "speculative bind during direct write must open 0 snapshots"
+        );
+        let reader_store = store.clone();
+        let reader = std::thread::spawn(move || reader_store.extendable_state_view(trie_db_root));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !reader.is_finished(),
+            "blocking reader must wait for direct write"
+        );
+        assert_eq!(
+            snapshots.load(AtomicOrdering::SeqCst),
+            0,
+            "blocking reader waiting on direct write must open 0 snapshots"
+        );
+        drop(direct_guard);
+        assert!(reader.join().unwrap().unwrap().is_some());
+        assert_eq!(snapshots.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// P1 #1: Overlapping direct `ACCOUNT_TRIE_NODES` writes and a direct write racing a layer
+    /// commit SHALL be strictly serialized by `writer_lock`: generation parity is ALWAYS odd
+    /// while any writer is active (never even with two active writers), and a layer commit's
+    /// `finish(Some(root_a))` can NEVER overwrite a newer direct writer's disk state `root_b`.
+    #[test]
+    fn overlapping_account_trie_writers_serialize_and_never_publish_stale_root() {
+        let (base, base_node) = state_root_node(0x51);
+        let (root_a, node_a) = state_root_node(0x52);
+        let (root_b, node_b) = state_root_node(0x53);
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, &[], &base_node).unwrap();
+            tx.commit().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            1,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+
+        // (a) Two overlapping direct writes: second writer MUST block until first drops,
+        // keeping generation strictly odd while first is active (never even with 2 writers).
+        let guard1 = store.trie_commits.begin_disk_write();
+        assert!(!store.trie_commits.generation().is_multiple_of(2));
+        let store_w2 = store.clone();
+        let node_b_for_w2 = node_b.clone();
+        let w2_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w2_started_clone = w2_started.clone();
+        let w2 = std::thread::spawn(move || {
+            w2_started_clone.store(true, Ordering::Release);
+            store_w2
+                .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), node_b_for_w2)])
+                .unwrap();
+        });
+        while !w2_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !w2.is_finished(),
+            "overlapping direct write must wait on writer_lock"
+        );
+        assert!(
+            !store.trie_commits.generation().is_multiple_of(2),
+            "generation must stay odd while writer 1 holds guard"
+        );
+        drop(guard1);
+        w2.join().unwrap();
+        assert!(store.trie_commits.generation().is_multiple_of(2));
+        assert_eq!(store.trie_commits.marker().disk_state_root, None);
+        assert!(store.can_extend_state_root(root_b).unwrap());
+        assert_eq!(store.trie_commits.marker().disk_state_root, Some(root_b));
+
+        // (b) Direct write racing a layer commit between disk write and `finish(Some(root_a))`:
+        // the direct writer cannot run until `finish(Some(root_a))` completes, so disk holds
+        // `root_b` and `disk_state_root` is `None` (never stale `Some(root_a)`).
+        let commit_guard = store.trie_commits.begin(root_a);
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, &[], &node_a).unwrap();
+            tx.commit().unwrap();
+        }
+        let store_direct = store.clone();
+        let direct_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let direct_done_clone = direct_done.clone();
+        let direct_thread = std::thread::spawn(move || {
+            store_direct
+                .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), node_b)])
+                .unwrap();
+            direct_done_clone.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            !direct_done.load(Ordering::Acquire),
+            "direct write must serialize after in-progress layer commit"
+        );
+        assert!(!store.trie_commits.generation().is_multiple_of(2));
+        commit_guard.finish(Some(root_a));
+        direct_thread.join().unwrap();
+
+        assert!(store.trie_commits.generation().is_multiple_of(2));
+        assert_eq!(
+            store.trie_commits.marker().disk_state_root,
+            None,
+            "direct write after commit must invalidate root_a instead of leaving it cached"
+        );
+        assert!(!store.can_extend_state_root(root_a).unwrap());
+        assert!(store.can_extend_state_root(root_b).unwrap());
+        assert_eq!(store.trie_commits.marker().disk_state_root, Some(root_b));
+        assert!(!store.can_extend_state_root(base).unwrap());
+    }
+
+    /// P2 #4: `Store::from_backend_for_test` disables `disk_state_root` memoization because the
+    /// caller retains raw backend access or may wrap the same backend in independent `Store`
+    /// handles.
+    #[test]
+    fn from_backend_for_test_disables_disk_root_cache() {
+        let (root_a, node_a) = state_root_node(0x61);
+        let (root_b, node_b) = state_root_node(0x62);
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, &[], &node_a).unwrap();
+            tx.commit().unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+
+        assert!(store.can_extend_state_root(root_a).unwrap());
+        assert_eq!(
+            store.trie_commits.marker().disk_state_root,
+            None,
+            "from_backend_for_test must never memoize disk_state_root"
+        );
+
+        // A raw backend write bypassing `store` is observed immediately.
+        {
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(ACCOUNT_TRIE_NODES, &[], &node_b).unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(!store.can_extend_state_root(root_a).unwrap());
+        assert!(store.can_extend_state_root(root_b).unwrap());
+        assert_eq!(store.trie_commits.marker().disk_state_root, None);
     }
 }
 
