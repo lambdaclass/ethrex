@@ -141,8 +141,8 @@ pub struct PrewarmedTrieHandoff {
     bytes_used: AtomicUsize,
     /// Latched once any admission hits `HandoffInsertOutcome::BudgetFull` so `has_budget()`
     /// stops returning `true` when `bytes_used` sits slightly below `max_bytes` (e.g. `16,383 /
-    /// 16,384 KiB` on constrained hosts), avoiding repeated wasted RocksDB fetches and allowing
-    /// immediate zero-RAM RocksDB block-cache fallback.
+    /// 16,384 KiB` on constrained hosts), stopping further trie-handoff sweeps cleanly without
+    /// issuing wasted RocksDB reads.
     budget_exhausted: AtomicBool,
     max_nodes: usize,
     max_bytes: usize,
