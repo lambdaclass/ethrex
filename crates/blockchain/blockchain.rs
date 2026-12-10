@@ -1540,6 +1540,523 @@ pub struct L2Config {
     pub fee_config: Arc<RwLock<FeeConfig>>,
 }
 
+/// Shared per-block execution/warming/merkleization synchronization signals bundled into a
+/// single `Arc` allocation so persistent coordinator threads and the executor share them with
+/// zero per-signal heap allocations.
+struct PipelineSignals {
+    cancelled: AtomicBool,
+    warming_done: WarmingSignal,
+    queue_length: AtomicUsize,
+}
+
+#[cfg(feature = "rayon")]
+struct TrieWarmDoneGuard(Arc<AtomicBool>);
+
+#[cfg(feature = "rayon")]
+impl Drop for TrieWarmDoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct CoordinatorEnvelope<Job, R> {
+    job: Job,
+    reply_tx: std::sync::mpsc::SyncSender<R>,
+}
+
+/// Lazily-initialized, single-slot persistent OS worker thread for per-block pipeline
+/// coordination (`merkle-coord` and `warmer-coord`).
+///
+/// Eliminates per-block `clone(2)` + stack mmap/munmap + scheduler wake latency while:
+/// - spawning lazily on first block execution (zero cost for `Blockchain` instances that never
+///   execute blocks),
+/// - guaranteeing the worker thread inherits the un-narrowed baseline CPU affinity mask via
+///   `try_with_unpinned_thread_affinity`,
+/// - retiring cleanly (before notifying completion of the finishing job) if baseline affinity
+///   restoration ever fails, so no subsequent job can run on a narrowed mask,
+/// - never deadlocking when two callers run `execute_block_pipeline` concurrently on the same
+///   `Blockchain` (a contended `busy` flag falls back cleanly to a one-shot OS thread), and
+/// - joining cleanly in `Drop` when `Blockchain` is dropped so tests never leak OS threads.
+struct PersistentCoordinator<Job: Send + 'static, R: Send + 'static> {
+    tx: Option<std::sync::mpsc::SyncSender<CoordinatorEnvelope<Job, R>>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    busy: AtomicBool,
+    retired: Arc<AtomicBool>,
+}
+
+impl<Job: Send + 'static, R: Send + 'static> std::fmt::Debug for PersistentCoordinator<Job, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentCoordinator")
+            .field("active", &self.handle.is_some())
+            .field("busy", &self.busy.load(Ordering::Relaxed))
+            .field("retired", &self.retired.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl<Job: Send + 'static, R: Send + 'static> PersistentCoordinator<Job, R> {
+    fn spawn(name: &'static str, run_job: impl FnMut(Job) -> R + Send + 'static) -> Option<Self> {
+        Self::spawn_with_restore_check(
+            name,
+            run_job,
+            ethrex_common::utils::restore_pending_thread_affinity,
+        )
+    }
+
+    fn spawn_with_restore_check(
+        name: &'static str,
+        mut run_job: impl FnMut(Job) -> R + Send + 'static,
+        mut check_restore: impl FnMut() -> bool + Send + 'static,
+    ) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CoordinatorEnvelope<Job, R>>(1);
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_worker = Arc::clone(&retired);
+        let handle = ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
+            std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || {
+                    while let Ok(CoordinatorEnvelope { job, reply_tx }) = rx.recv() {
+                        let result = run_job(job);
+                        // All job guards (including `WorkerCore0YieldGuard`) and `Arc`s are now
+                        // dropped. Retry baseline affinity restore BEFORE notifying completion
+                        // (and thus before the caller can release `busy`). If restore fails, mark
+                        // `retired` before sending `result` and exit cleanly so subsequent jobs
+                        // seamlessly fall back to a fresh baseline-affinity OS thread.
+                        let should_retire = !check_restore();
+                        if should_retire {
+                            retired_worker.store(true, Ordering::Release);
+                        }
+                        let _ = reply_tx.send(result);
+                        if should_retire {
+                            break;
+                        }
+                    }
+                })
+        })?
+        .ok()?;
+        Some(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            busy: AtomicBool::new(false),
+            retired,
+        })
+    }
+
+    fn get_or_spawn<'a>(
+        cell: &'a OnceLock<Self>,
+        name: &'static str,
+        run_job: impl FnMut(Job) -> R + Send + 'static,
+    ) -> Option<&'a Self> {
+        if let Some(coord) = cell.get() {
+            return Some(coord);
+        }
+        let coord = Self::spawn(name, run_job)?;
+        // If two threads raced to initialize `cell`, drop the loser cleanly (its `Drop` closes
+        // the channel and joins its thread) and return the winner.
+        let _ = cell.set(coord);
+        cell.get()
+    }
+
+    /// Dispatches `job` onto the idle persistent thread, or returns `Err(job)` if the thread is
+    /// busy, retired, or closed so the caller can fall back to a one-shot OS thread without
+    /// cloning `job`.
+    fn try_dispatch(&self, job: Job) -> Result<CoordinatorJobHandle<'_, R>, Job> {
+        if self.retired.load(Ordering::Acquire) {
+            return Err(job);
+        }
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(job);
+        }
+        if self.retired.load(Ordering::Acquire) {
+            self.busy.store(false, Ordering::Release);
+            return Err(job);
+        }
+        let Some(tx) = self.tx.as_ref() else {
+            self.busy.store(false, Ordering::Release);
+            return Err(job);
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        match tx.send(CoordinatorEnvelope { job, reply_tx }) {
+            Ok(()) => Ok(CoordinatorJobHandle {
+                reply_rx: Some(reply_rx),
+                busy: Some(&self.busy),
+                fallback_handle: None,
+            }),
+            Err(std::sync::mpsc::SendError(env)) => {
+                self.busy.store(false, Ordering::Release);
+                Err(env.job)
+            }
+        }
+    }
+}
+
+impl<Job: Send + 'static, R: Send + 'static> Drop for PersistentCoordinator<Job, R> {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// RAII join handle for a dispatched coordinator job (either on a persistent thread or on a
+/// one-shot fallback thread). Guarantees completion, handle drop ordering, and `busy` release
+/// even on early `?` return or unwind.
+struct CoordinatorJobHandle<'a, R> {
+    reply_rx: Option<std::sync::mpsc::Receiver<R>>,
+    busy: Option<&'a AtomicBool>,
+    fallback_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<R> CoordinatorJobHandle<'_, R> {
+    fn join(mut self) -> Option<R> {
+        let res = self.reply_rx.take().and_then(|rx| rx.recv().ok());
+        if let Some(handle) = self.fallback_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(busy) = self.busy.take() {
+            busy.store(false, Ordering::Release);
+        }
+        res
+    }
+}
+
+impl<R> Drop for CoordinatorJobHandle<'_, R> {
+    fn drop(&mut self) {
+        if let Some(rx) = self.reply_rx.take() {
+            let _ = rx.recv();
+        }
+        if let Some(handle) = self.fallback_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(busy) = self.busy.take() {
+            busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+type MerkleCoordOutput = Result<
+    (
+        AccountUpdatesList,
+        Option<Vec<AccountUpdate>>,
+        Vec<(H256, H256)>,
+        Vec<(Address, H256)>,
+        Vec<Arc<[AccountUpdate]>>,
+        usize,
+        Instant,
+        Instant,
+        u64,
+    ),
+    StoreError,
+>;
+
+enum MerkleCoordWork {
+    SynthesizedBal {
+        prepared: SeededHashMap<Address, BalSynthesisItem>,
+    },
+    Streaming {
+        rx: Receiver<Vec<AccountUpdate>>,
+        streaming_trie_handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
+        signals: Arc<PipelineSignals>,
+        collect_witness: bool,
+    },
+}
+
+struct MerkleCoordJob {
+    storage: Store,
+    merkle_pool: Arc<OnceLock<Arc<rayon::ThreadPool>>>,
+    account_trie_cold_streak: Arc<std::sync::atomic::AtomicU8>,
+    perf_logs_enabled: bool,
+    parent_state_root: H256,
+    parent_trie_ctx: TrieReadContext,
+    work: MerkleCoordWork,
+    flat_state_active: bool,
+    block_cache: Arc<CachingDatabase>,
+    cache_commit_gen: u64,
+    #[cfg(feature = "rayon")]
+    trie_warm_done: Arc<AtomicBool>,
+}
+
+fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
+    let MerkleCoordJob {
+        storage,
+        merkle_pool,
+        account_trie_cold_streak,
+        perf_logs_enabled,
+        parent_state_root,
+        parent_trie_ctx,
+        work,
+        flat_state_active,
+        block_cache,
+        cache_commit_gen,
+        #[cfg(feature = "rayon")]
+        trie_warm_done,
+    } = job;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        #[cfg(feature = "rayon")]
+        let _merkle_trie_warm_guard = TrieWarmDoneGuard(trie_warm_done);
+        // Resolve/lazily initialize the merkle pool INSIDE the job's panic boundary while this
+        // coordinator thread is on its un-narrowed baseline affinity mask, so pool-creation
+        // errors become a `StoreError` at join rather than unwinding the pipeline caller.
+        let merkle_pool = Blockchain::resolve_merkle_pool(merkle_pool.as_ref());
+        let merkle_trie_wait_before_us =
+            perf_logs_enabled.then(ethrex_storage::thread_trie_root_wait_us);
+        let merkle_start_instant = Instant::now();
+        let mut max_queue_length = 0usize;
+        let (
+            account_updates_list,
+            streaming_witness,
+            storage_roots,
+            prior_storage_roots,
+            flat_write_batches,
+        ) = match work {
+            MerkleCoordWork::SynthesizedBal { prepared } => {
+                let (list, storage_roots) = Blockchain::run_merkleization_bal_from_updates(
+                    &storage,
+                    merkle_pool.as_ref(),
+                    prepared,
+                    parent_state_root,
+                    Some(parent_trie_ctx),
+                    flat_state_active,
+                    block_cache.as_ref(),
+                    cache_commit_gen,
+                    #[cfg(test)]
+                    None,
+                )?;
+                (list, None, storage_roots, Vec::new(), Vec::new())
+            }
+            MerkleCoordWork::Streaming {
+                rx,
+                streaming_trie_handoff,
+                signals,
+                collect_witness,
+            } => Blockchain::run_merkleization_with_handoff(
+                &storage,
+                merkle_pool.as_ref(),
+                account_trie_cold_streak.as_ref(),
+                rx,
+                parent_state_root,
+                Some(parent_trie_ctx),
+                streaming_trie_handoff,
+                &signals.queue_length,
+                &mut max_queue_length,
+                collect_witness,
+                &signals.warming_done,
+                flat_state_active,
+                block_cache.as_ref(),
+                cache_commit_gen,
+                #[cfg(test)]
+                None,
+                #[cfg(test)]
+                None,
+            )?,
+        };
+        let merkle_end_instant = Instant::now();
+        let merkle_trie_wait_us = merkle_trie_wait_before_us.map_or(0, |before| {
+            ethrex_storage::thread_trie_root_wait_us().saturating_sub(before)
+        });
+        Ok((
+            account_updates_list,
+            streaming_witness,
+            storage_roots,
+            prior_storage_roots,
+            flat_write_batches,
+            max_queue_length,
+            merkle_start_instant,
+            merkle_end_instant,
+            merkle_trie_wait_us,
+        ))
+    }))
+    .unwrap_or_else(|payload| {
+        ethrex_vm::backends::levm::dispose_panic_payload(payload);
+        Err(StoreError::Custom(
+            "merkleization thread panicked".to_string(),
+        ))
+    })
+}
+
+#[cfg(feature = "rayon")]
+struct WarmerCoordJob {
+    storage: Store,
+    block: Arc<Block>,
+    caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    vm_type: ethrex_vm::backends::VMType,
+    signals: Arc<PipelineSignals>,
+    trie_warm_done: Arc<AtomicBool>,
+    bal_warmer: Option<Arc<BlockAccessList>>,
+    bal_prefetch_enabled: bool,
+    bal_parallel_exec_enabled: bool,
+    bal_cold_sampler: Option<Arc<ethrex_vm::backends::levm::ColdBlockSampler>>,
+    warmed: Option<Arc<ethrex_vm::backends::levm::WarmedTxs>>,
+    head_spec_writes: ethrex_vm::backends::levm::SeededSpecWrites,
+    prewarmed_txs: Option<Arc<ethrex_vm::backends::levm::PrewarmedTxMap>>,
+    seeded_trie_hints: Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
+    head_seed_end: usize,
+    block_fork: Fork,
+    chain_config: ethrex_common::types::ChainConfig,
+    discovery: bool,
+}
+
+#[cfg(feature = "rayon")]
+fn run_warmer_coord_job(job: WarmerCoordJob) -> Option<(Duration, Instant)> {
+    let WarmerCoordJob {
+        storage,
+        block,
+        caching_store,
+        vm_type,
+        signals,
+        trie_warm_done,
+        bal_warmer,
+        bal_prefetch_enabled,
+        bal_parallel_exec_enabled,
+        bal_cold_sampler,
+        warmed,
+        head_spec_writes,
+        prewarmed_txs,
+        mut seeded_trie_hints,
+        head_seed_end,
+        block_fork,
+        chain_config,
+        discovery,
+    } = job;
+    struct WarmingDoneGuard<'a>(&'a WarmingSignal);
+    impl Drop for WarmingDoneGuard<'_> {
+        fn drop(&mut self) {
+            self.0.signal();
+        }
+    }
+    // Keep `signals` alive across `catch_unwind` so `WarmingDoneGuard` always signals even on
+    // panic; every `Arc` is dropped before returning so caller `Arc::try_unwrap` succeeds.
+    let signals_for_guard = Arc::clone(&signals);
+    let _warming_done_guard = WarmingDoneGuard(&signals_for_guard.warming_done);
+    let start = Instant::now();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        // Ensure the global Rayon thread pool is initialized on baseline affinity BEFORE
+        // `WorkerCore0YieldGuard::enter_warmer()` narrows this thread's mask, so embedders and
+        // test harnesses with lazy Rayon init never spawn Rayon workers inheriting a narrowed
+        // affinity mask.
+        let _ = ethrex_common::utils::try_with_unpinned_thread_affinity(rayon::current_num_threads);
+        // Yield off Core 0 (and its SMT sibling) immediately on wake so a persistent
+        // futex-woken `warmer-coord` never collides with `Core0IsolationSession::pin_executor`
+        // on the waker's CPU.
+        let _coord_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
+        let cancelled_ref = &signals.cancelled;
+        let warming_done_ref = &signals.warming_done;
+        let warmed_ref = warmed.as_deref();
+        let bal_cold_sampler_ref = bal_cold_sampler.as_deref();
+        if let Some(bal) = bal_warmer {
+            drop(prewarmed_txs);
+            if bal_prefetch_enabled {
+                if let Err(e) = LEVM::warm_block_from_bal(&bal, caching_store, cancelled_ref) {
+                    debug!("BAL warming failed (non-fatal): {e}");
+                }
+            } else if !bal_parallel_exec_enabled
+                && let Err(e) = LEVM::warm_block(
+                    block.as_ref(),
+                    caching_store,
+                    vm_type,
+                    &NativeCrypto,
+                    cancelled_ref,
+                    None,
+                    None,
+                    false,
+                    None,
+                    bal_cold_sampler_ref,
+                )
+            {
+                debug!("Block warming failed (non-fatal): {e}");
+            }
+        } else {
+            if let Some(warmed) = warmed_ref {
+                warmed.publish_deferred_spec_writes(head_spec_writes, Some(cancelled_ref));
+            }
+            if let (Some(warmed), Some(prewarmed_txs)) = (warmed_ref, prewarmed_txs) {
+                if block_fork < Fork::Amsterdam
+                    && matches!(vm_type, ethrex_vm::backends::VMType::L1)
+                    && block.body.transactions.len() > head_seed_end
+                    && !prewarmed_txs.is_empty()
+                    && !cancelled_ref.load(Ordering::Relaxed)
+                {
+                    let (tail_seeded, tail_hints) = warmed
+                        .seed_from_prewarmed_range_with_trie_hints(
+                            &block.body.transactions,
+                            head_seed_end..block.body.transactions.len(),
+                            &block.header,
+                            &chain_config,
+                            &prewarmed_txs,
+                            &NativeCrypto,
+                            Some(cancelled_ref),
+                            true,
+                        );
+                    if tail_seeded > 0 {
+                        debug!(
+                            block = block.header.number,
+                            tail_seeded,
+                            total = block.body.transactions.len(),
+                            "Seeded tail WarmedTxs from mempool prewarmer"
+                        );
+                    }
+                    seeded_trie_hints.extend(tail_hints);
+                }
+                drop(prewarmed_txs);
+            }
+            let trie_batch = storage
+                .has_read_cache()
+                .then(|| SpeculativeTrieBatch::new(storage, trie_warm_done));
+            if let Some(ref batch) = trie_batch
+                && ethrex_vm::backends::levm::should_speculative_trie_prefetch()
+                && let Some(warmed) = warmed_ref
+                && warmed.has_seeded_trie_work(&seeded_trie_hints)
+            {
+                let (slots, accounts) = warmed.collect_seeded_unwarmed_trie_keys(
+                    &seeded_trie_hints,
+                    block.header.coinbase,
+                    batch,
+                    &|| cancelled_ref.load(Ordering::Acquire),
+                );
+                batch.record_and_flush_seeded(slots, accounts);
+            } else if let Some(warmed) = warmed_ref {
+                warmed.clear_seeded_unwarmed_trie_views();
+            }
+            let writes_sink: Option<&dyn ethrex_vm::backends::levm::WarmWritesSink> = trie_batch
+                .as_ref()
+                .map(|b| b as &dyn ethrex_vm::backends::levm::WarmWritesSink);
+            if let Err(e) = LEVM::warm_block(
+                block.as_ref(),
+                caching_store,
+                vm_type,
+                &NativeCrypto,
+                cancelled_ref,
+                writes_sink,
+                warmed_ref,
+                discovery,
+                Some(warming_done_ref as &dyn Wave1DoneSignal),
+                None,
+            ) {
+                debug!("Block warming failed (non-fatal): {e}");
+            }
+        }
+    })) {
+        Ok(()) => {
+            let end = Instant::now();
+            Some((end.saturating_duration_since(start), end))
+        }
+        Err(payload) => {
+            ethrex_vm::backends::levm::dispose_panic_payload(payload);
+            if let Err(log_payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                warn!("Warming thread panicked");
+            })) {
+                ethrex_vm::backends::levm::dispose_panic_payload(log_payload);
+            }
+            None
+        }
+    }
+}
+
 /// Core blockchain implementation for block validation and execution.
 ///
 /// The `Blockchain` struct is the main entry point for all blockchain operations:
@@ -1600,12 +2117,19 @@ pub struct Blockchain {
     /// [`Self::preinitialize_merkle_pool`], and harnesses where every instance
     /// merkleizes seed a shared one via [`Self::for_test_harness_with_pool`].
     /// Use [`Self::merkle_pool`] to read it.
-    merkle_pool: OnceLock<Arc<rayon::ThreadPool>>,
+    merkle_pool: Arc<OnceLock<Arc<rayon::ThreadPool>>>,
+    /// Lazily initialized persistent coordinator thread for per-block merkleization
+    /// (eliminating per-block OS thread spawn/teardown while shutting down cleanly on `Drop`).
+    merkle_coord: OnceLock<PersistentCoordinator<MerkleCoordJob, MerkleCoordOutput>>,
+    /// Lazily initialized persistent coordinator thread for per-block speculative warming
+    /// (eliminating per-block OS thread spawn/teardown while shutting down cleanly on `Drop`).
+    #[cfg(feature = "rayon")]
+    warmer_coord: OnceLock<PersistentCoordinator<WarmerCoordJob, Option<(Duration, Instant)>>>,
     /// Cross-block hysteresis counter (`0..=ACCOUNT_TRIE_COLD_STREAK_MAX`) tracking whether recent
     /// blocks observed cold `ACCOUNT_TRIE` reads across at least `ACCOUNT_TRIE_COLD_MIN_SHARDS`
     /// shards. Read once at block merkle start and updated once at teardown on the coordinator
     /// thread (zero worker atomic contention or `MerkleScheduler` layout impact).
-    account_trie_cold_streak: std::sync::atomic::AtomicU8,
+    account_trie_cold_streak: Arc<std::sync::atomic::AtomicU8>,
     /// Cache handoff slot from the mempool prewarmer to
     /// `execute_block_pipeline`; see `PrewarmedCache` and `crate::prewarm`.
     prewarmed: PrewarmedCache,
@@ -3354,16 +3878,21 @@ impl Blockchain {
         Self::build_merkle_pool_inner(num_threads, false)
     }
 
-    /// This `Blockchain`'s merkleization pool, building it on first use while unpinned so its
+    /// Resolves `cell`'s merkleization pool, building it on first use while unpinned so its
     /// process-lifetime workers never inherit a temporary narrowed affinity mask.
-    fn merkle_pool(&self) -> &rayon::ThreadPool {
-        if let Some(pool) = self.merkle_pool.get() {
+    fn resolve_merkle_pool(cell: &OnceLock<Arc<rayon::ThreadPool>>) -> &Arc<rayon::ThreadPool> {
+        if let Some(pool) = cell.get() {
             return pool;
         }
         ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
-            self.merkle_pool.get_or_init(Self::build_merkle_pool)
+            cell.get_or_init(Self::build_merkle_pool)
         })
         .expect("Failed to restore baseline thread affinity before creating merkle thread pool")
+    }
+
+    #[cfg(test)]
+    fn merkle_pool(&self) -> &rayon::ThreadPool {
+        Self::resolve_merkle_pool(self.merkle_pool.as_ref()).as_ref()
     }
 
     /// Builds the persistent merkleization pool now, unless it is already seeded,
@@ -3442,8 +3971,11 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options: blockchain_opts,
-            merkle_pool: OnceLock::new(),
-            account_trie_cold_streak: std::sync::atomic::AtomicU8::new(0),
+            merkle_pool: Arc::new(OnceLock::new()),
+            merkle_coord: OnceLock::new(),
+            #[cfg(feature = "rayon")]
+            warmer_coord: OnceLock::new(),
+            account_trie_cold_streak: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -3479,8 +4011,11 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
-            merkle_pool: OnceLock::new(),
-            account_trie_cold_streak: std::sync::atomic::AtomicU8::new(0),
+            merkle_pool: Arc::new(OnceLock::new()),
+            merkle_coord: OnceLock::new(),
+            #[cfg(feature = "rayon")]
+            warmer_coord: OnceLock::new(),
+            account_trie_cold_streak: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -3537,8 +4072,11 @@ impl Blockchain {
             reorg_in_progress: AtomicBool::new(false),
             payloads: Arc::new(TokioMutex::new(Vec::new())),
             options,
-            merkle_pool: OnceLock::new(),
-            account_trie_cold_streak: std::sync::atomic::AtomicU8::new(0),
+            merkle_pool: Arc::new(OnceLock::new()),
+            merkle_coord: OnceLock::new(),
+            #[cfg(feature = "rayon")]
+            warmer_coord: OnceLock::new(),
+            account_trie_cold_streak: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             prewarmed: PrewarmedCache::default(),
             flat_state: Arc::new(FlatStateCache::new(flat_state_budget, true)),
             fcu_maintenance: FcuPoolMaintenance::default(),
@@ -3948,7 +4486,7 @@ impl Blockchain {
     #[allow(clippy::too_many_arguments)]
     fn execute_block_pipeline(
         &self,
-        block: &Block,
+        block: &Arc<Block>,
         parent_header: &BlockHeader,
         parent_trie_ctx: TrieReadContext,
         mut vm: Evm,
@@ -3989,9 +4527,6 @@ impl Blockchain {
 
         let block_validated_instant = Instant::now();
         let exec_merkle_start = block_validated_instant;
-        let queue_length = AtomicUsize::new(0);
-        let queue_length_ref = &queue_length;
-        let mut max_queue_length = 0;
 
         // Wrap the store with CachingDatabase so both warming and execution
         // can benefit from shared caching of state lookups. If the mempool
@@ -4123,9 +4658,11 @@ impl Blockchain {
         // nothing an earlier transaction changed. Witness collection runs no warmer.
         let warmed_owned =
             (cfg!(feature = "rayon") && bal.is_none() && !collect_witness).then(|| {
-                ethrex_vm::backends::levm::WarmedTxs::new_pooled(block.body.transactions.len())
+                Arc::new(ethrex_vm::backends::levm::WarmedTxs::new_pooled(
+                    block.body.transactions.len(),
+                ))
             });
-        let warmed = warmed_owned.as_ref();
+        let warmed = warmed_owned.as_deref();
         // Register parent store identity synchronously BEFORE spawning the warmer or starting
         // execution so `same_parent_store` is guaranteed true from TX 0 even without prewarm.
         #[cfg(feature = "rayon")]
@@ -4142,7 +4679,7 @@ impl Blockchain {
         #[cfg(feature = "rayon")]
         let head_seed_end = block.body.transactions.len().min(PREWARM_SEED_HEAD_SYNC);
         #[cfg(feature = "rayon")]
-        let (mut seeded_trie_hints, mut head_spec_writes): (
+        let (seeded_trie_hints, mut head_spec_writes): (
             Vec<Arc<ethrex_vm::backends::levm::PrewarmDirtyKeys>>,
             ethrex_vm::backends::levm::SeededSpecWrites,
         ) = if let (Some(warmed), Some(prewarmed_txs_ref)) = (warmed, prewarmed_txs.as_deref())
@@ -4180,22 +4717,15 @@ impl Blockchain {
         // Replace the VM's store with the caching version
         vm.db.store = caching_store.clone();
 
-        let cancelled = AtomicBool::new(false);
+        let signals = Arc::new(PipelineSignals {
+            cancelled: AtomicBool::new(false),
+            warming_done: WarmingSignal::new(!cfg!(feature = "rayon")),
+            queue_length: AtomicUsize::new(0),
+        });
         #[cfg(feature = "rayon")]
         let trie_warm_done = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "rayon")]
-        struct TrieWarmDoneGuard(Arc<AtomicBool>);
-        #[cfg(feature = "rayon")]
-        impl Drop for TrieWarmDoneGuard {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        #[cfg(feature = "rayon")]
         let _trie_warm_done_guard = TrieWarmDoneGuard(trie_warm_done.clone());
-        // Signaled as soon as Wave-1 warming completes (or the warmer thread exits), directly
-        // waking `MerkleScheduler` to transition `ExecWarming -> ExecPostWarm` with zero polling.
-        let warming_done = WarmingSignal::new(!cfg!(feature = "rayon"));
         // Witness collection also forces sequential execution: parallel lanes
         // re-read in-block-created state (e.g. a code deployed by an earlier
         // tx) from the logged store, while sequential execution serves it from
@@ -4360,9 +4890,13 @@ impl Blockchain {
             && bal_warmer.is_some()
             && !self.options.bal_prefetch_enabled
             && !bal_parallel_exec_enabled)
-            .then(|| ethrex_vm::backends::levm::ColdBlockSampler::new(block.header.number));
+            .then(|| {
+                Arc::new(ethrex_vm::backends::levm::ColdBlockSampler::new(
+                    block.header.number,
+                ))
+            });
         #[cfg(feature = "rayon")]
-        let bal_cold_sampler_ref = bal_cold_sampler.as_ref();
+        let bal_cold_sampler_ref = bal_cold_sampler.as_deref();
 
         // Only attach the decoded trie handoff on the non-witness streaming path (skipping
         // synthesized BAL, witness collection, empty handoffs, and mismatched parent roots).
@@ -4390,218 +4924,80 @@ impl Blockchain {
         #[cfg(not(feature = "rayon"))]
         let streaming_trie_handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>> = None;
 
-        let block_cache_ref = block_cache.as_ref();
         // Ensure any stale narrowed affinity from a prior failed restore is cleared before
-        // spawning child threads, regardless of whether this block runs sequentially or in parallel.
+        // initializing persistent coordinator threads or pinning Core 0.
         let baseline_ready = ethrex_common::utils::restore_pending_thread_affinity();
         let inherited_baseline = ethrex_common::utils::pending_thread_baseline_affinity();
         let mut core0_isolation = (runs_sequential && baseline_ready)
             .then(ethrex_common::utils::Core0IsolationSession::start);
-        let (execution_result, merkleization_result, warmer_timing) = std::thread::scope(
-            |s| -> Result<_, ChainError> {
-                #[cfg(feature = "rayon")]
-                let vm_type = vm.vm_type;
-                let cancelled_ref = &cancelled;
-                #[cfg(feature = "rayon")]
-                let trie_warm_done_for_warmer = trie_warm_done.clone();
-                let warming_done_ref = &warming_done;
-                #[cfg(feature = "rayon")]
-                let bal_prefetch_enabled = self.options.bal_prefetch_enabled;
-                #[cfg(feature = "rayon")]
-                let chain_config_ref = &chain_config;
-                #[cfg(feature = "rayon")]
-                let mut prewarmed_txs_for_warmer = prewarmed_txs;
-                #[cfg(feature = "rayon")]
-                let head_spec_writes_for_warmer = std::mem::take(&mut head_spec_writes);
+
+        let (execution_result, merkleization_result, warmer_timing) =
+            (|| -> Result<_, ChainError> {
+                // Dispatch warmer job onto the persistent `warmer-coord` thread (falling back cleanly
+                // to a one-shot OS thread on rare concurrent contention, retirement, or failed restore).
+                // Declared BEFORE `_warm_cancel_guard` so on any early error or unwind,
+                // `_warm_cancel_guard` drops FIRST (signaling cancellation + `warmed.finish()`), and
+                // `warmer_handle` drops AFTER (joining the warmer and releasing `busy` + all `Arc`s).
                 #[cfg(feature = "rayon")]
                 let warm_handle = (!collect_witness)
-                    .then(|| {
-                        std::thread::Builder::new()
+                    .then(|| -> Result<CoordinatorJobHandle<'_, Option<(Duration, Instant)>>, ChainError> {
+                        let job = WarmerCoordJob {
+                            storage: self.storage.clone(),
+                            block: Arc::clone(block),
+                            caching_store: Arc::clone(&caching_store),
+                            vm_type: vm.vm_type,
+                            signals: Arc::clone(&signals),
+                            trie_warm_done: Arc::clone(&trie_warm_done),
+                            bal_warmer,
+                            bal_prefetch_enabled: self.options.bal_prefetch_enabled,
+                            bal_parallel_exec_enabled,
+                            bal_cold_sampler: bal_cold_sampler.clone(),
+                            warmed: warmed_owned.clone(),
+                            head_spec_writes: std::mem::take(&mut head_spec_writes),
+                            prewarmed_txs,
+                            seeded_trie_hints,
+                            head_seed_end,
+                            block_fork,
+                            chain_config,
+                            discovery,
+                        };
+                        let pending_job = match PersistentCoordinator::get_or_spawn(
+                            &self.warmer_coord,
+                            "warmer-coord",
+                            run_warmer_coord_job,
+                        ) {
+                            Some(coord) => match coord.try_dispatch(job) {
+                                Ok(handle) => return Ok(handle),
+                                Err(job) => job,
+                            },
+                            None => job,
+                        };
+                        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                        let fallback = std::thread::Builder::new()
                             .name("block_executor_warmer".to_string())
-                            .spawn_scoped(s, move || {
-                                // Keep `prewarmed_txs_for_warmer` owned by the warmer thread so
-                                // unincluded mempool `WarmedTx` captures are always dropped off
-                                // Core 0's critical path (including on BAL / short blocks).
-                                let prewarmed_txs_owned = prewarmed_txs_for_warmer.take();
+                            .spawn(move || {
                                 ethrex_common::utils::seed_inherited_baseline_affinity(
                                     inherited_baseline,
                                 );
-                                // Ensure `warming_done` is always signaled and no warmer panic
-                                // can escape through `std::thread::scope`'s implicit join (for
-                                // example if spawning the merkleizer fails and exits the scope
-                                // early before the explicit `warm_handle.join()`).
-                                struct WarmingDoneGuard<'a>(&'a WarmingSignal);
-                                impl Drop for WarmingDoneGuard<'_> {
-                                    fn drop(&mut self) {
-                                        self.0.signal();
-                                    }
-                                }
-                                let _warming_done_guard = WarmingDoneGuard(warming_done_ref);
-                                // Warming uses the same caching store, sharing cached state with execution.
-                                // Precompile cache lives inside CachingDatabase, shared automatically.
-                                let start = Instant::now();
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    if let Some(bal) = bal_warmer {
-                                        if bal_prefetch_enabled {
-                                            // Amsterdam+: BAL-based precise prefetching (no tx re-execution).
-                                            if let Err(e) = LEVM::warm_block_from_bal(
-                                                &bal,
-                                                caching_store,
-                                                cancelled_ref,
-                                            ) {
-                                                debug!("BAL warming failed (non-fatal): {e}");
-                                            }
-                                        } else if !bal_parallel_exec_enabled {
-                                            // --no-bal-prefetch combined with --no-bal-parallel-exec:
-                                            // mirror the pre-Amsterdam setup where a parallel speculative
-                                            // warmer races ahead of the serial executor. With parallel
-                                            // exec still on, we skip warming instead — two parallel passes
-                                            // over the same txs would just fight for cores.
-                                            // Warming is best-effort (non-fatal): a warm tx hitting the
-                                            // EXECUTE precompile without a validator just fails and is
-                                            // logged; the real execution path carries the validator.
-                                            if let Err(e) = LEVM::warm_block(
-                                                block,
-                                                caching_store,
-                                                vm_type,
-                                                &NativeCrypto,
-                                                cancelled_ref,
-                                                None,
-                                                None,
-                                                false,
-                                                None,
-                                                bal_cold_sampler_ref,
-                                            ) {
-                                                debug!("Block warming failed (non-fatal): {e}");
-                                            }
-                                        }
-                                    } else {
-                                        // Publish deferred head-window storage writes off Core 0
-                                        // before Wave-1 begins (skipping any positions Core 0
-                                        // already closed or executed).
-                                        if let Some(warmed) = warmed {
-                                            warmed.publish_deferred_spec_writes(
-                                                head_spec_writes_for_warmer,
-                                                Some(cancelled_ref),
-                                            );
-                                        }
-                                        // Parallel tail seeding from the inter-slot mempool
-                                        // prewarmer before Wave-1 starts: hashes, probes
-                                        // `GLOBAL_SIGNER_CACHE`, installs captures, and publishes
-                                        // storage writes into `SpeculativeSlotIndex` in parallel
-                                        // across Rayon workers, then drops remaining unincluded
-                                        // mempool captures strictly off Core 0.
-                                        if let (Some(warmed), Some(prewarmed_txs)) =
-                                            (warmed, prewarmed_txs_owned)
-                                        {
-                                            if block_fork < Fork::Amsterdam
-                                                && matches!(vm_type, ethrex_vm::backends::VMType::L1)
-                                                && block.body.transactions.len() > head_seed_end
-                                                && !prewarmed_txs.is_empty()
-                                                && !cancelled_ref.load(Ordering::Relaxed)
-                                            {
-                                                let (tail_seeded, tail_hints) = warmed
-                                                    .seed_from_prewarmed_range_with_trie_hints(
-                                                        &block.body.transactions,
-                                                        head_seed_end..block.body.transactions.len(),
-                                                        &block.header,
-                                                        chain_config_ref,
-                                                        &prewarmed_txs,
-                                                        &NativeCrypto,
-                                                        Some(cancelled_ref),
-                                                        true,
-                                                    );
-                                                if tail_seeded > 0 {
-                                                    debug!(
-                                                        block = block.header.number,
-                                                        tail_seeded,
-                                                        total = block.body.transactions.len(),
-                                                        "Seeded tail WarmedTxs from mempool prewarmer"
-                                                    );
-                                                }
-                                                seeded_trie_hints.extend(tail_hints);
-                                            }
-                                            drop(prewarmed_txs);
-                                        }
-                                        // Pre-Amsterdam / P2P sync: speculative tx re-execution.
-                                        // Only enable speculative trie-path warming when the
-                                        // backend has an external read cache (RocksDB); in-memory
-                                        // backends have no disk cache to warm and holding an
-                                        // `InMemoryBackend` snapshot across overlapping writes
-                                        // would trigger full-DB `Arc::make_mut` clones.
-                                        let trie_batch = self.storage.has_read_cache().then(|| {
-                                            SpeculativeTrieBatch::new(
-                                                self.storage.clone(),
-                                                trie_warm_done_for_warmer,
-                                            )
-                                        });
-                                        if let Some(ref batch) = trie_batch
-                                            && ethrex_vm::backends::levm::should_speculative_trie_prefetch()
-                                            && let Some(warmed) = warmed
-                                            && warmed.has_seeded_trie_work(&seeded_trie_hints)
-                                        {
-                                            let (slots, accounts) = warmed
-                                                .collect_seeded_unwarmed_trie_keys(
-                                                    &seeded_trie_hints,
-                                                    block.header.coinbase,
-                                                    batch,
-                                                    &|| cancelled_ref.load(Ordering::Acquire),
-                                                );
-                                            batch.record_and_flush_seeded(slots, accounts);
-                                        } else if let Some(warmed) = warmed {
-                                            warmed.clear_seeded_unwarmed_trie_views();
-                                        }
-                                        let writes_sink: Option<
-                                            &dyn ethrex_vm::backends::levm::WarmWritesSink,
-                                        > = trie_batch
-                                            .as_ref()
-                                            .map(|b| b as &dyn ethrex_vm::backends::levm::WarmWritesSink);
-                                        if let Err(e) = LEVM::warm_block(
-                                            block,
-                                            caching_store,
-                                            vm_type,
-                                            &NativeCrypto,
-                                            cancelled_ref,
-                                            writes_sink,
-                                            warmed,
-                                            discovery,
-                                            Some(warming_done_ref as &dyn Wave1DoneSignal),
-                                            None,
-                                        ) {
-                                            debug!("Block warming failed (non-fatal): {e}");
-                                        }
-                                    }
-                                })) {
-                                    Ok(()) => {
-                                        let end = Instant::now();
-                                        Some((end.saturating_duration_since(start), end))
-                                    }
-                                    Err(payload) => {
-                                        ethrex_vm::backends::levm::dispose_panic_payload(payload);
-                                        if let Err(log_payload) = std::panic::catch_unwind(
-                                            std::panic::AssertUnwindSafe(|| {
-                                                warn!("Warming thread panicked");
-                                            }),
-                                        ) {
-                                            ethrex_vm::backends::levm::dispose_panic_payload(
-                                                log_payload,
-                                            );
-                                        }
-                                        None
-                                    }
-                                }
+                                let _ = reply_tx.send(run_warmer_coord_job(pending_job));
                             })
                             .map_err(|e| {
                                 ChainError::Custom(format!("Failed to spawn warmer thread: {e}"))
-                            })
+                            })?;
+                        Ok(CoordinatorJobHandle {
+                            reply_rx: Some(reply_rx),
+                            busy: None,
+                            fallback_handle: Some(fallback),
+                        })
                     })
                     .transpose()?;
                 #[cfg(feature = "rayon")]
                 if warm_handle.is_none() {
-                    warming_done_ref.signal();
+                    signals.warming_done.signal();
                 }
-                // Guarantee the warmer (including Wave-2 conflict re-warming) is cancelled and
-                // woken if spawning subsequent scoped threads fails, returns early, or panics.
+
+                // Guarantee the warmer (including Wave-2 conflict re-warming) is cancelled and woken
+                // if dispatching the merkleizer fails, execution returns early, or anything panics.
                 struct WarmCancelGuard<'a> {
                     cancelled: &'a AtomicBool,
                     warmed: Option<&'a ethrex_vm::backends::levm::WarmedTxs>,
@@ -4615,7 +5011,7 @@ impl Blockchain {
                     }
                 }
                 let _warm_cancel_guard = WarmCancelGuard {
-                    cancelled: cancelled_ref,
+                    cancelled: &signals.cancelled,
                     warmed,
                 };
 
@@ -4633,129 +5029,91 @@ impl Blockchain {
                     );
                 }
 
-                let max_queue_length_ref = &mut max_queue_length;
-                // Channel is needed whenever the merkleizer takes the streaming
-                // branch OR LEVM falls into the sequential path:
-                // - sequential LEVM (`!bal_parallel_exec_enabled`) sends per-tx
-                //   updates via `send_state_transitions_tx`; errors if Sender is None.
-                // - streaming merkleizer (`!bal_parallel_trie_enabled` or no BAL)
-                //   reads updates from `rx`.
-                // Only the default `bal=Some && parallel_exec && parallel_trie` case, in a
-                // build with `rayon`, can skip both: parallel LEVM doesn't stream when its
-                // Sender is None, and the merkleizer uses the synthesized optimistic map
-                // directly (`merkleizes_synthesized_updates`).
-                let (tx, rx_for_merkle) = if merkleizes_synthesized_updates {
-                    // Paired with the merkleizer's `rx_for_merkle.expect()` below:
-                    // this is the only arm allowed to skip the channel. If a future
-                    // refactor lets another branch reach here with `rx == None`, the
-                    // merkleizer would panic instead of silently dropping updates.
-                    (None, None)
+                // Channel is needed whenever the merkleizer takes the streaming branch OR LEVM falls
+                // into the sequential path (see comment above `merkleizes_synthesized_updates`).
+                let (tx, merkle_work) = if merkleizes_synthesized_updates {
+                    let prepared = optimistic_updates.expect(
+                        "optimistic updates are present when the streaming channel is absent",
+                    );
+                    (None, MerkleCoordWork::SynthesizedBal { prepared })
                 } else {
                     let (tx, rx) = channel();
-                    (Some(tx), Some(rx))
+                    (
+                        Some(tx),
+                        MerkleCoordWork::Streaming {
+                            rx,
+                            streaming_trie_handoff,
+                            signals: Arc::clone(&signals),
+                            collect_witness,
+                        },
+                    )
                 };
 
-                let parent_header_ref = &parent_header; // Avoid moving to thread
-                // Merkleizer returns (list, streaming witness or None on BAL path, resolved storage
-                // roots, prior storage roots of removed/cleared accounts, streamed update batches
-                // for flat state cache, merkle_start, merkle_end, merkle_trie_wait_us).
-                type MerkleResult = Result<
-                    (
-                        AccountUpdatesList,
-                        Option<Vec<AccountUpdate>>,
-                        Vec<(H256, H256)>,
-                        Vec<(Address, H256)>,
-                        Vec<Arc<[AccountUpdate]>>,
-                        Instant,
-                        Instant,
-                        u64,
-                    ),
-                    StoreError,
-                >;
-                #[cfg(feature = "rayon")]
-                let merkle_trie_warm_done = Arc::clone(&trie_warm_done);
-                let merkleize_handle = std::thread::Builder::new()
-                    .name("block_executor_merkleizer".to_string())
-                    .spawn_scoped(s, move || -> MerkleResult {
-                        ethrex_common::utils::seed_inherited_baseline_affinity(inherited_baseline);
+                // Dispatch merkleization job onto the persistent `merkle-coord` thread (falling back
+                // cleanly to a one-shot OS thread on rare concurrent contention, retirement, or
+                // failed baseline restore).
+                let merkleize_handle = {
+                    let job = MerkleCoordJob {
+                        storage: self.storage.clone(),
+                        merkle_pool: Arc::clone(&self.merkle_pool),
+                        account_trie_cold_streak: Arc::clone(&self.account_trie_cold_streak),
+                        perf_logs_enabled: self.options.perf_logs_enabled,
+                        parent_state_root: parent_header.state_root,
+                        parent_trie_ctx,
+                        work: merkle_work,
+                        flat_state_active,
+                        block_cache: Arc::clone(&block_cache),
+                        cache_commit_gen,
                         #[cfg(feature = "rayon")]
-                        let _merkle_trie_warm_guard = TrieWarmDoneGuard(merkle_trie_warm_done);
-                        let merkle_trie_wait_before_us = self
-                            .options
-                            .perf_logs_enabled
-                            .then(ethrex_storage::thread_trie_root_wait_us);
-                        let merkle_start_instant = Instant::now();
-                        // Merkleizer behavior MUST match the channel-creation decision above:
-                        // a channel is created whenever `runs_sequential` or `!optimistic_updates`,
-                        // so `rx_for_merkle` is `None` ONLY when parallel execution runs and
-                        // streams nothing.
-                        let (
-                            account_updates_list,
-                            streaming_witness,
-                            storage_roots,
-                            prior_storage_roots,
-                            flat_write_batches,
-                        ) = match rx_for_merkle {
-                            None => {
-                                let prepared = optimistic_updates.expect(
-                                    "optimistic updates are present when the streaming channel is absent",
-                                );
-                                let (list, storage_roots) = self
-                                    .handle_merkleization_bal_from_updates(
-                                        prepared,
-                                        parent_header_ref,
-                                        Some(parent_trie_ctx),
-                                        flat_state_active,
-                                        block_cache_ref,
-                                        cache_commit_gen,
-                                    )?;
-                                (list, None, storage_roots, Vec::new(), Vec::new())
+                        trie_warm_done: Arc::clone(&trie_warm_done),
+                    };
+                    let pending_job = match PersistentCoordinator::get_or_spawn(
+                        &self.merkle_coord,
+                        "merkle-coord",
+                        run_merkle_coord_job,
+                    ) {
+                        Some(coord) => match coord.try_dispatch(job) {
+                            Ok(handle) => Ok(handle),
+                            Err(job) => Err(job),
+                        },
+                        None => Err(job),
+                    };
+                    match pending_job {
+                        Ok(handle) => handle,
+                        Err(pending_job) => {
+                            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                            let fallback = std::thread::Builder::new()
+                                .name("block_executor_merkleizer".to_string())
+                                .spawn(move || {
+                                    ethrex_common::utils::seed_inherited_baseline_affinity(
+                                        inherited_baseline,
+                                    );
+                                    let _ = reply_tx.send(run_merkle_coord_job(pending_job));
+                                })
+                                .map_err(|e| {
+                                    ChainError::Custom(format!(
+                                        "Failed to spawn merkleizer thread: {e}"
+                                    ))
+                                })?;
+                            CoordinatorJobHandle {
+                                reply_rx: Some(reply_rx),
+                                busy: None,
+                                fallback_handle: Some(fallback),
                             }
-                            Some(rx) => self.handle_merkleization_with_handoff(
-                                rx,
-                                parent_header_ref,
-                                Some(parent_trie_ctx),
-                                streaming_trie_handoff,
-                                queue_length_ref,
-                                max_queue_length_ref,
-                                collect_witness,
-                                warming_done_ref,
-                                flat_state_active,
-                                block_cache_ref,
-                                cache_commit_gen,
-                            )?,
-                        };
-                        let merkle_end_instant = Instant::now();
-                        let merkle_trie_wait_us =
-                            merkle_trie_wait_before_us.map_or(0, |before| {
-                                ethrex_storage::thread_trie_root_wait_us().saturating_sub(before)
-                            });
-                        Ok((
-                            account_updates_list,
-                            streaming_witness,
-                            storage_roots,
-                            prior_storage_roots,
-                            flat_write_batches,
-                            merkle_start_instant,
-                            merkle_end_instant,
-                            merkle_trie_wait_us,
-                        ))
-                    })
-                    .map_err(|e| {
-                        ChainError::Custom(format!("Failed to spawn merkleizer thread: {e}"))
-                    })?;
+                        }
+                    }
+                };
 
                 // Run canonical block execution directly inline on the `block_executor` thread
                 // instead of spawning a fresh OS thread and immediately blocking on `.join()`.
-                // Keeps L1/L2 CPU caches and jemalloc thread caches warm across blocks and
-                // eliminates one `clone(2)` + stack mmap + scheduler wakeup per block, while
-                // preserving the per-block panic boundary so a panic cannot kill the worker.
+                // `tx` is moved into this `catch_unwind` closure so it is ALWAYS dropped before
+                // `merkleize_handle.join()` (even on error or panic), closing the streaming channel.
                 let core0_isolation = core0_isolation.take();
                 let execution_result: Result<_, ChainError> =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut core0_session = core0_isolation;
                         let _exec_cancel_guard = WarmCancelGuard {
-                            cancelled: cancelled_ref,
+                            cancelled: &signals.cancelled,
                             warmed,
                         };
                         // Cheap Arc pointer bump: `execute_block_pipeline` takes
@@ -4764,11 +5122,8 @@ impl Blockchain {
                         let header_bal = bal.clone();
                         // Pin sequential Core-0 block execution to its reserved physical core
                         // (or allowed Intel hybrid P-cores when `< 3` fast physical cores exist),
-                        // after warmer & merkleizer threads are already spawned so they do not
+                        // after warmer & merkleizer coordinators are initialized so they do not
                         // inherit the narrower affinity mask. Restored on drop.
-                        // Ensure the process-wide `receipts-hasher` thread is initialized with
-                        // the default affinity mask before narrowing this thread, only when
-                        // sequential execution will actually use it (>= 16 txs).
                         #[cfg(feature = "rayon")]
                         if runs_sequential && block.body.transactions.len() >= 16 {
                             ethrex_vm::backends::levm::init_receipts_hasher();
@@ -4788,7 +5143,7 @@ impl Blockchain {
                         let result = vm.execute_block_pipeline(
                             block,
                             tx,
-                            queue_length_ref,
+                            &signals.queue_length,
                             bal,
                             bal_parallel_exec_enabled,
                             warmed,
@@ -4875,29 +5230,18 @@ impl Blockchain {
                         ethrex_vm::backends::levm::dispose_panic_payload(payload);
                         Err(ChainError::Custom("execution thread panicked".to_string()))
                     });
-                let merkleization_result = merkleize_handle.join().unwrap_or_else(|payload| {
-                    ethrex_vm::backends::levm::dispose_panic_payload(payload);
+                let merkleization_result = merkleize_handle.join().unwrap_or_else(|| {
                     Err(StoreError::Custom(
                         "merkleization thread panicked".to_string(),
                     ))
                 });
                 #[cfg(feature = "rayon")]
                 trie_warm_done.store(true, Ordering::Release);
+                // Cancel warmer explicitly before waiting so Wave-2 exits promptly even if execution
+                // skipped `_exec_cancel_guard` or failed early.
+                drop(_warm_cancel_guard);
                 #[cfg(feature = "rayon")]
-                let warmer_timing = warm_handle.and_then(|handle| match handle.join() {
-                    Ok(timing) => timing,
-                    Err(payload) => {
-                        ethrex_vm::backends::levm::dispose_panic_payload(payload);
-                        if let Err(log_payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                warn!("Warming thread panicked");
-                            }))
-                        {
-                            ethrex_vm::backends::levm::dispose_panic_payload(log_payload);
-                        }
-                        None
-                    }
-                });
+                let warmer_timing = warm_handle.and_then(|handle| handle.join().flatten());
                 #[cfg(feature = "rayon")]
                 if let Some(warmed) = warmed {
                     warmed.finish_cold_classifier();
@@ -4907,14 +5251,15 @@ impl Blockchain {
                 #[cfg(not(feature = "rayon"))]
                 let warmer_timing = None;
                 Ok((execution_result, merkleization_result, warmer_timing))
-            },
-        )?;
+            })()?;
         // Release all backing database, snapshot, and flat-state handles synchronously on this
         // thread BEFORE propagating execution/merkleization errors, and offload only the owned
-        // pure-memory maps to the bounded background drop queue.
-        #[cfg(not(feature = "rayon"))]
+        // pure-memory maps to the bounded background drop queue. Both `merkle-coord` and
+        // `warmer-coord` have already dropped their `Arc` clones before signaling completion, so
+        // `Arc::try_unwrap` on `warmed_owned` and `block_cache` succeeds cleanly.
         drop(caching_store);
         drop(flat_view);
+        let warmed_owned = warmed_owned.and_then(|arc| Arc::try_unwrap(arc).ok());
         if let Some(queue) = drop_queue() {
             teardown_pipeline_caches(vm, original_store, block_cache, warmed_owned, queue);
         } else {
@@ -4932,6 +5277,7 @@ impl Blockchain {
             storage_roots,
             prior_storage_roots,
             flat_write_batches,
+            max_queue_length,
             merkle_start_instant,
             merkle_end_instant,
             merkle_trie_wait_us,
@@ -5013,12 +5359,7 @@ impl Blockchain {
         )
     }
 
-    #[instrument(
-        level = "trace",
-        name = "Trie update",
-        skip_all,
-        fields(namespace = "block_execution")
-    )]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_with_handoff(
         &self,
@@ -5087,20 +5428,36 @@ impl Blockchain {
         )
     }
 
+    #[cfg(test)]
     #[inline]
     fn batch_account_trie_prefetch_enabled(&self) -> bool {
-        self.account_trie_cold_streak.load(Ordering::Relaxed) > 0
+        Self::batch_account_trie_prefetch_enabled_atomic(&self.account_trie_cold_streak)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn update_account_trie_cold_streak(&self, cold_shards: u32) {
+        Self::update_account_trie_cold_streak_atomic(&self.account_trie_cold_streak, cold_shards);
     }
 
     #[inline]
-    fn update_account_trie_cold_streak(&self, cold_shards: u32) {
+    fn batch_account_trie_prefetch_enabled_atomic(
+        cold_streak: &std::sync::atomic::AtomicU8,
+    ) -> bool {
+        cold_streak.load(Ordering::Relaxed) > 0
+    }
+
+    #[inline]
+    fn update_account_trie_cold_streak_atomic(
+        cold_streak: &std::sync::atomic::AtomicU8,
+        cold_shards: u32,
+    ) {
         if cold_shards >= ACCOUNT_TRIE_COLD_MIN_SHARDS {
-            self.account_trie_cold_streak
-                .store(ACCOUNT_TRIE_COLD_STREAK_MAX, Ordering::Relaxed);
+            cold_streak.store(ACCOUNT_TRIE_COLD_STREAK_MAX, Ordering::Relaxed);
         } else {
-            let mut cur = self.account_trie_cold_streak.load(Ordering::Relaxed);
+            let mut cur = cold_streak.load(Ordering::Relaxed);
             while cur > 0 {
-                match self.account_trie_cold_streak.compare_exchange_weak(
+                match cold_streak.compare_exchange_weak(
                     cur,
                     cur - 1,
                     Ordering::Relaxed,
@@ -5113,6 +5470,7 @@ impl Blockchain {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn handle_merkleization_inner_with_handoff(
         &self,
@@ -5127,16 +5485,60 @@ impl Blockchain {
         report_storage_roots: bool,
         block_cache: &CachingDatabase,
         cache_commit_gen: u64,
+        test_counters: Option<&SubtrieTestCounters>,
+        budgets_override: Option<MerkleWorkerBudgets>,
+    ) -> Result<StreamingMerkleOutput, StoreError> {
+        Self::run_merkleization_with_handoff(
+            &self.storage,
+            self.merkle_pool(),
+            self.account_trie_cold_streak.as_ref(),
+            rx,
+            parent_header.state_root,
+            preopened_ctx,
+            prewarmed_trie_nodes,
+            queue_length,
+            max_queue_length,
+            collect_witness,
+            warming_done,
+            report_storage_roots,
+            block_cache,
+            cache_commit_gen,
+            test_counters,
+            budgets_override,
+        )
+    }
+
+    #[instrument(
+        level = "trace",
+        name = "Trie update",
+        skip_all,
+        fields(namespace = "block_execution")
+    )]
+    #[allow(clippy::too_many_arguments)]
+    fn run_merkleization_with_handoff(
+        storage: &Store,
+        merkle_pool: &rayon::ThreadPool,
+        account_trie_cold_streak: &std::sync::atomic::AtomicU8,
+        rx: Receiver<Vec<AccountUpdate>>,
+        parent_state_root: H256,
+        preopened_ctx: Option<TrieReadContext>,
+        prewarmed_trie_nodes: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
+        queue_length: &AtomicUsize,
+        max_queue_length: &mut usize,
+        collect_witness: bool,
+        warming_done: &WarmingSignal,
+        report_storage_roots: bool,
+        block_cache: &CachingDatabase,
+        cache_commit_gen: u64,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
         #[cfg(test)] budgets_override: Option<MerkleWorkerBudgets>,
     ) -> Result<StreamingMerkleOutput, StoreError> {
-        let parent_state_root = parent_header.state_root;
         let trie_ctx = match preopened_ctx {
             Some(ctx) => {
                 debug_assert_eq!(ctx.state_root(), parent_state_root);
                 ctx
             }
-            None => self.storage.open_trie_read_context(parent_state_root)?,
+            None => storage.open_trie_read_context(parent_state_root)?,
         };
         let active_handoff = (!collect_witness && !trie_ctx.overlay_serves())
             .then_some(prewarmed_trie_nodes)
@@ -5150,13 +5552,14 @@ impl Blockchain {
         // and post-execution drain: keeps 16 logical nibble shards while never oversubscribing
         // low-core hosts (e.g. 6-thread SIGMA) or deadlocking on small pools (down to 1 thread).
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
-        let pool_threads = self.merkle_pool().current_num_threads();
+        let pool_threads = merkle_pool.current_num_threads();
         #[cfg(test)]
         let budgets = budgets_override
             .unwrap_or_else(|| MerkleWorkerBudgets::for_host(fast_cpus, pool_threads));
         #[cfg(not(test))]
         let budgets = MerkleWorkerBudgets::for_host(fast_cpus, pool_threads);
-        let batch_account_trie_prefetch = self.batch_account_trie_prefetch_enabled();
+        let batch_account_trie_prefetch =
+            Self::batch_account_trie_prefetch_enabled_atomic(account_trie_cold_streak);
         let scheduler = Arc::new(MerkleScheduler::new_with_handoff(
             trie_ctx.clone(),
             active_handoff,
@@ -5169,11 +5572,17 @@ impl Blockchain {
         let scheduler_ref = scheduler.as_ref();
         let num_workers = budgets.drain;
 
+        // Yield off Core 0 (and its SMT sibling) while streaming updates during sequential
+        // execution so a persistent futex-woken `merkle-coord` never collides with Core 0 on the
+        // waker's CPU, then restore full host affinity immediately before entering drain.
+        let mut coord_pin = ethrex_common::utils::WorkerCore0YieldGuard::new_merkle();
+        coord_pin.sync(true);
+
         // Run workers + coordination on the persistent pool.
         // Workers are spawned as pool tasks; the coordination logic (dispatching messages,
         // collecting results) runs on the calling thread via `in_place_scope`, so it executes
         // concurrently with the pool tasks without consuming a registered `io_uring` pool thread.
-        let result = self.merkle_pool().in_place_scope(|s| {
+        let result = merkle_pool.in_place_scope(|s| {
             // Ensure any early error return or panic on the coordinator immediately wakes and
             // stops all pool workers BEFORE `in_place_scope` joins them.
             struct SchedulerAbortGuard<'a>(&'a MerkleScheduler);
@@ -5565,10 +5974,10 @@ impl Blockchain {
                 return Err(err);
             }
 
-            // Execution has finished streaming updates: step the scheduler up to its host-sized
-            // drain budget and enqueue `FinishRouting` and `CollectState` for all 16 logical
-            // shards. Storage-less accounts are appended directly on the coordinator below so
-            // account-only blocks never enqueue unbounded worker batches.
+            // Execution has finished streaming updates: restore full host affinity on the
+            // coordinator and step the scheduler up to its host-sized drain budget, enqueueing
+            // `FinishRouting` and `CollectState` for all 16 logical shards.
+            coord_pin.sync(false);
             scheduler_ref.enter_drain();
 
             for i in 0..16u8 {
@@ -5706,13 +6115,60 @@ impl Blockchain {
         // offloading pure-memory shard bookkeeping + any spilled garbage to `DROP_QUEUE`.
         let (teardown, cold_shards) = scheduler.take_teardown_garbage();
         if result.is_ok() {
-            self.update_account_trie_cold_streak(cold_shards);
+            Self::update_account_trie_cold_streak_atomic(account_trie_cold_streak, cold_shards);
         }
         drop(scheduler);
         if let Some(queue) = drop_queue() {
             queue.defer_merkle_teardown(teardown);
         }
         result
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_merkleization_bal_from_updates(
+        &self,
+        prepared: SeededHashMap<Address, BalSynthesisItem>,
+        parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
+        report_storage_roots: bool,
+        block_cache: &CachingDatabase,
+        cache_commit_gen: u64,
+    ) -> Result<(AccountUpdatesList, Vec<(H256, H256)>), StoreError> {
+        self.handle_merkleization_bal_from_updates_inner(
+            prepared,
+            parent_header,
+            preopened_ctx,
+            report_storage_roots,
+            block_cache,
+            cache_commit_gen,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_merkleization_bal_from_updates_inner(
+        &self,
+        prepared: SeededHashMap<Address, BalSynthesisItem>,
+        parent_header: &BlockHeader,
+        preopened_ctx: Option<TrieReadContext>,
+        report_storage_roots: bool,
+        block_cache: &CachingDatabase,
+        cache_commit_gen: u64,
+        test_counters: Option<&BalCacheTestCounters>,
+    ) -> Result<(AccountUpdatesList, Vec<(H256, H256)>), StoreError> {
+        Self::run_merkleization_bal_from_updates(
+            &self.storage,
+            self.merkle_pool(),
+            prepared,
+            parent_header.state_root,
+            preopened_ctx,
+            report_storage_roots,
+            block_cache,
+            cache_commit_gen,
+            test_counters,
+        )
     }
 
     /// Validation path synthesizes `BalSynthesisItem`s from the input BAL pre-execution and
@@ -5731,32 +6187,11 @@ impl Blockchain {
         fields(namespace = "block_execution")
     )]
     #[allow(clippy::too_many_arguments)]
-    fn handle_merkleization_bal_from_updates(
-        &self,
+    fn run_merkleization_bal_from_updates(
+        storage: &Store,
+        merkle_pool: &rayon::ThreadPool,
         prepared: SeededHashMap<Address, BalSynthesisItem>,
-        parent_header: &BlockHeader,
-        preopened_ctx: Option<TrieReadContext>,
-        report_storage_roots: bool,
-        block_cache: &CachingDatabase,
-        cache_commit_gen: u64,
-    ) -> Result<(AccountUpdatesList, Vec<(H256, H256)>), StoreError> {
-        self.handle_merkleization_bal_from_updates_inner(
-            prepared,
-            parent_header,
-            preopened_ctx,
-            report_storage_roots,
-            block_cache,
-            cache_commit_gen,
-            #[cfg(test)]
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_merkleization_bal_from_updates_inner(
-        &self,
-        prepared: SeededHashMap<Address, BalSynthesisItem>,
-        parent_header: &BlockHeader,
+        parent_state_root: H256,
         preopened_ctx: Option<TrieReadContext>,
         report_storage_roots: bool,
         block_cache: &CachingDatabase,
@@ -5769,13 +6204,12 @@ impl Blockchain {
         // being handled by Stage B. When hot_indices is empty the Stage B path
         // is unchanged.
         const STORAGE_SHARD_THRESHOLD: usize = 2048;
-        let parent_state_root = parent_header.state_root;
         let trie_ctx = match preopened_ctx {
             Some(ctx) => {
                 debug_assert_eq!(ctx.state_root(), parent_state_root);
                 ctx
             }
-            None => self.storage.open_trie_read_context(parent_state_root)?,
+            None => storage.open_trie_read_context(parent_state_root)?,
         };
 
         // Batch-hash addresses via SIMD Keccak-256. Bytecode updates are collected in
@@ -5848,7 +6282,7 @@ impl Blockchain {
             let accounts_ref = &accounts;
             let trie_ctx_ref = &trie_ctx;
             let bin_results: Vec<Vec<(usize, H256, Vec<TrieNode>)>> =
-                self.merkle_pool().install(|| {
+                merkle_pool.install(|| {
                     active_bins
                         .into_par_iter()
                         .map(
@@ -6052,7 +6486,7 @@ impl Blockchain {
         let shard_results: Vec<BalShardResult> = {
             use rayon::prelude::*;
             let trie_ctx_ref = &trie_ctx;
-            self.merkle_pool().install(|| {
+            merkle_pool.install(|| {
                 shards
                     .into_par_iter()
                     .enumerate()
@@ -7293,7 +7727,11 @@ impl Blockchain {
 
         // Keep a copy of the input BAL Arc for the post-execution BAL store call below.
         // `execute_block_pipeline` takes ownership; this clone is a cheap pointer bump.
+        // Wrap `block` in `Arc<Block>` so the persistent `warmer-coord` thread can borrow it
+        // without cloning `Block`, then recover owned `Block` via `Arc::try_unwrap` before
+        // `store_block_with_depth_and_parent_root` once `execute_block_pipeline` joins the warmer.
         let input_bal = bal.clone();
+        let block = Arc::new(block);
         let (
             res,
             account_updates_list,
@@ -7327,7 +7765,9 @@ impl Blockchain {
 
         // Validate the computed state root and re-check parent extendability BEFORE generating or
         // persisting any witness/BAL artifacts so neither an invalid block nor a block whose parent
-        // detached mid-flight can ever publish cached artifacts into storage.
+        // detached mid-flight (including layer eviction without a commit-generation advance) can
+        // ever publish cached artifacts into storage. `can_extend_state_root` takes a snapshot-free
+        // in-memory fast path under a cached even generation.
         validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
         if !self.storage.can_extend_state_root(parent_state_root)? {
             return Err(ChainError::ParentStateNotFound);
@@ -7392,6 +7832,7 @@ impl Blockchain {
             warn!("Failed to store block access list for block {block_hash}: {err}");
         }
 
+        let block = Arc::try_unwrap(block).unwrap_or_else(|arc| (*arc).clone());
         let result = self.store_block_with_depth_and_parent_root(
             block,
             account_updates_list,
@@ -23435,5 +23876,127 @@ mod fcu_pool_maintenance_tests {
         );
         assert_eq!(batched_root, unbatched_root);
         assert_eq!(batched_nodes, unbatched_nodes);
+    }
+
+    #[test]
+    fn persistent_coordinator_reuses_thread_handles_contention_panic_and_drop() {
+        struct TestJob {
+            should_panic: bool,
+            hold: Option<Arc<std::sync::Barrier>>,
+        }
+
+        let cell: OnceLock<PersistentCoordinator<TestJob, Option<std::thread::ThreadId>>> =
+            OnceLock::new();
+        let run = |job: TestJob| {
+            let TestJob { should_panic, hold } = job;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                if let Some(barrier) = hold {
+                    barrier.wait();
+                }
+                assert!(!should_panic, "intentional coordinator panic");
+                std::thread::current().id()
+            }))
+            .ok()
+        };
+
+        let coord = PersistentCoordinator::get_or_spawn(&cell, "test-coord", run)
+            .expect("spawn coordinator");
+
+        // Consecutive jobs reuse the exact same OS thread.
+        let h1 = coord
+            .try_dispatch(TestJob {
+                should_panic: false,
+                hold: None,
+            })
+            .ok()
+            .expect("first dispatch succeeds");
+        let tid1 = h1.join().flatten().expect("tid1");
+
+        let h2 = coord
+            .try_dispatch(TestJob {
+                should_panic: false,
+                hold: None,
+            })
+            .ok()
+            .expect("second dispatch succeeds");
+        let tid2 = h2.join().flatten().expect("tid2");
+        assert_eq!(
+            tid1, tid2,
+            "persistent coordinator must reuse one OS thread"
+        );
+
+        // A panicking job is isolated and the persistent thread remains alive for subsequent jobs.
+        let hp = coord
+            .try_dispatch(TestJob {
+                should_panic: true,
+                hold: None,
+            })
+            .ok()
+            .expect("panic dispatch succeeds");
+        assert_eq!(hp.join(), Some(None));
+
+        let h3 = coord
+            .try_dispatch(TestJob {
+                should_panic: false,
+                hold: None,
+            })
+            .ok()
+            .expect("post-panic dispatch succeeds");
+        let tid3 = h3.join().flatten().expect("tid3");
+        assert_eq!(tid1, tid3, "coordinator thread must survive job panics");
+
+        // While one job holds the coordinator busy, a concurrent dispatch returns `Err(job)` for
+        // one-shot fallback instead of blocking or deadlocking.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let h_hold = coord
+            .try_dispatch(TestJob {
+                should_panic: false,
+                hold: Some(Arc::clone(&barrier)),
+            })
+            .ok()
+            .expect("holding dispatch succeeds");
+
+        let contended = coord.try_dispatch(TestJob {
+            should_panic: false,
+            hold: None,
+        });
+        assert!(
+            contended.is_err(),
+            "concurrent dispatch must signal contention cleanly"
+        );
+        drop(contended);
+
+        barrier.wait();
+        assert_eq!(h_hold.join().flatten(), Some(tid1));
+
+        // Dropping `cell` drops `PersistentCoordinator`, closing the channel and joining cleanly.
+        drop(cell);
+    }
+
+    /// P2 #6: If baseline affinity restoration fails after a job, the persistent coordinator MUST
+    /// retire before signaling completion so the next job immediately receives `Err(job)` (with
+    /// ownership preserved for a fresh baseline-affinity fallback thread) and never runs on a
+    /// narrowed mask.
+    #[test]
+    fn persistent_coordinator_retires_cleanly_on_failed_affinity_restore() {
+        let coord = PersistentCoordinator::spawn_with_restore_check(
+            "test-retire-coord",
+            |val: u64| val + 1,
+            || false,
+        )
+        .expect("spawn coordinator");
+
+        let h1 = coord
+            .try_dispatch(41)
+            .ok()
+            .expect("first job dispatches before restore failure");
+        assert_eq!(h1.join(), Some(42));
+
+        // After the failed restore, the coordinator is retired and returns the owned job intact.
+        match coord.try_dispatch(99) {
+            Ok(_) => panic!("retired coordinator must not accept subsequent jobs"),
+            Err(returned_job) => assert_eq!(returned_job, 99),
+        }
+        drop(coord);
     }
 }
