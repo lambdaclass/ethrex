@@ -77,8 +77,8 @@ pub const BUILDER_EXIT_CONTRACT_ADDRESS: SystemContract = SystemContract {
 // factory deploys the contracts' current initialization code.
 pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
     address: H160([
-        0x00, 0x00, 0x1D, 0x5A, 0x7F, 0xEF, 0xED, 0x30, 0xF9, 0xD0, 0xC8, 0x89, 0xBC, 0x8C, 0x79,
-        0x36, 0xB6, 0xA9, 0x62, 0x58,
+        0x00, 0x00, 0xA0, 0x87, 0xE1, 0x82, 0x01, 0xAD, 0xFA, 0xB5, 0xF0, 0x3B, 0x33, 0xCB, 0x57,
+        0x1F, 0x7E, 0x15, 0x83, 0x44,
     ]),
     name: "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
     active_since_fork: Hegota,
@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(hegota.len(), 9);
         assert!(hegota.iter().any(|contract| {
             contract.name == "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
-                && contract.address == address("00001d5A7FefeD30F9D0C889bC8C7936b6a96258")
+                && contract.address == address("0000A087e18201ADFAb5f03b33Cb571F7E158344")
         }));
         assert!(hegota.iter().any(|contract| {
             contract.name == "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
