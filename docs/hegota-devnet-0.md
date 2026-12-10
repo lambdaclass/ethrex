@@ -20,7 +20,8 @@ Genesis JSON uses `hegotaTime`. Parsing also accepts `hezeTime`, `heze_time`, `b
 | Hegota blob target | `6` |
 | Hegota block blob maximum | `9` |
 | Hegota blob base-fee update fraction | `5,007,716` |
-| Registration predeploy allocations | Nonempty runtime code, nonce `1`, zero balance |
+| Registration predeploy allocations | Validator runtime: `1,297` bytes; builder runtime: `1,275` bytes; nonce `1`; zero balance |
+| Registration predeploy storage | Slot `0`: `2^256 - 2` (`PRE_FORK`) for both contracts |
 
 The EF blockchain runner supports `Bogota` through `BOGOTA_CONFIG` and `AmsterdamToBogotaAtTime15k` through `AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG`. The transition configuration activates Hegota at timestamp `15,000`. The engine fixture parser also maps `Bogota`, `Hegota`, and `Heze` to `Fork::Hegota`.
 
@@ -30,8 +31,8 @@ The EF blockchain runner supports `Bogota` through `BOGOTA_CONFIG` and `Amsterda
 |---|---|---|
 | [EIP-8141](https://github.com/ethereum/EIPs/blob/d44d2fd4/EIPS/eip-8141.md) | EIPs `d44d2fd4`; EELS [`forks/bogota` at `05a99ac9a7`](https://github.com/ethereum/execution-specs/tree/05a99ac9a7/src/ethereum/forks/bogota) | Proof frames, account approval, two-dimensional gas, blob transport, frame receipts, and mempool validation. |
 | [EIP-7851](https://github.com/ethereum/EIPs/blob/2531ce094ea203db1999382143aa12b081b524e1/EIPS/eip-7851.md) | EIPs `2531ce09` | Deferred self-delegation updates and retirement of protocol-level ECDSA authority. |
-| [EIP-8151](https://github.com/ethereum/EIPs/blob/8194528a2ee9a4893a398a5871c470ab0ac3b09a/EIPS/eip-8151.md) | EIPs `8194528a` | Account-code checks and access charging for `ecRecover`, plus mempool signer dependencies. |
-| [EIP-8483](https://github.com/ethereum/EIPs/blob/430e1563bfa9825a9b0d724d15a557196815e255/EIPS/eip-8483.md) | EIPs `430e1563` | Validator and builder registration system calls and request types `0x05` and `0x06`. |
+| [EIP-8151](https://github.com/ethereum/EIPs/blob/4cb5eb97/EIPS/eip-8151.md) | EIPs `4cb5eb97` ([EIPs#12862](https://github.com/ethereum/EIPs/pull/12862)); [EELS#4152](https://github.com/ethereum/execution-specs/pull/4152) at `e7f7cd31bc` | Account-code checks, access charging, transient signature vouching, and mempool signer dependencies. |
+| [EIP-8483](https://github.com/ethereum/EIPs/blob/430e1563bfa9825a9b0d724d15a557196815e255/EIPS/eip-8483.md) | EIPs `430e1563`; predeploys from [EELS#4084 at `167dd231c4`](https://github.com/ethereum/execution-specs/commit/167dd231c4), aligned with [sys-asm#60](https://github.com/ethereum/sys-asm/pull/60) | Validator and builder registration system calls, request types `0x05` and `0x06`, and leanVM `bindings-v0.23.0-beta.2` predeploys. |
 
 ## EIP-8141: Frame Transactions
 
@@ -81,16 +82,16 @@ At Hegota, the `ecRecover` precompile checks the raw code of a successfully reco
 | Recovery outcome | Gas charged by the precompile | Output |
 |---|---:|---|
 | Recovery fails | 3,000 | Empty bytes. |
-| Recovery succeeds; signer is cold | 3,000 + 3,100 = 6,100 | Address or empty bytes after code check. |
-| Recovery succeeds; signer is warm | 3,000 + 200 = 3,200 | Address or empty bytes after code check. |
+| Recovery succeeds; signer is cold | 3,000 + 3,100 = 6,100 | Address or empty bytes after code and, if needed, vouch checks. |
+| Recovery succeeds; signer is warm | 3,000 + 200 = 3,200 | Address or empty bytes after code and, if needed, vouch checks. |
 
-These amounts exclude the caller’s surrounding call and memory charges.
+These amounts exclude the caller’s surrounding call and memory charges. A call forwarding only 3,000 gas runs out of gas whenever recovery succeeds, even if the signer has vouched; a vouch does not waive the code-check fee.
 
 The code-check fee consists of a 3,000-gas cold or 100-gas warm account access, plus a 100-gas code query. ethrex determines warmth before reading the account and charges the entire check before warming, recording, or accessing it.
 
 If the charge cannot be paid, the call halts out of gas and performs no recovered-account access. Failed cryptographic recovery also performs no such access.
 
-After a paid check, ethrex returns the recovered address, left-padded to 32 bytes, only when raw code is:
+After a paid check, ethrex returns the recovered address, left-padded to 32 bytes, without requiring a vouch when raw code is:
 
 ```text
 empty
@@ -102,13 +103,44 @@ or exactly:
 0xef0100 || 20-byte delegate address
 ```
 
-Ordinary contract code, malformed delegation code, and `0xef0101` return `b""`. Rejection returns successful precompile execution with empty output, matching recovery failure.
+Ordinary contract code, malformed delegation code, and `0xef0101` fail the code check. For these accounts, ethrex checks for a vouch for the exact recovery input. Without a vouch, it returns `b""`. Rejection returns successful precompile execution with empty output, matching recovery failure.
 
 A paid account read remains in the BAL if the code check rejects the address or an enclosing scope reverts. Address warming follows revertible execution substate and restores to its entry state on revert.
 
-`VM::check_ecrecover_signer_code` applies the check to both nested and top-level precompile execution. It runs after cryptographic recovery, so cached recovery results do not bypass the state-dependent check.
+`VM::check_ecrecover_signer_code` applies the code and vouch checks to both nested and top-level precompile execution. TCO and non-TCO dispatch use the same checks. They run after cryptographic recovery, including a precompile-cache hit; the cache stores only the recovery result and its base gas cost. The state-dependent checks are repeated after every successful recovery.
 
 Because `ecRecover` reads state, a proof verifier’s pure-context `STATICCALL` to it halts.
+
+### Vouched Signatures (`TSTORE`)
+
+An account whose raw code fails the code check can authorize an individual recovery input through its own transient storage. The EIP-8151 target is [`4cb5eb97`](https://github.com/ethereum/EIPs/blob/4cb5eb97/EIPS/eip-8151.md), with the corresponding execution specification in [EELS#4152 at `e7f7cd31bc`](https://github.com/ethereum/execution-specs/commit/e7f7cd31bc).
+
+The key is derived as follows:
+
+```text
+VOUCH_PREFIX = keccak256("EIP-8151 vouch")
+             = 0x0a49df071b52ad385cf3b868cfb9a22dcb15cf05316eb181a1c94a3b7ef68e19
+
+input = first 128 bytes of calldata, right-padded with zero bytes if shorter
+      = hash[32] || v[32] || r[32] || s[32]
+
+slot = keccak256(VOUCH_PREFIX || input)
+vouched = transient_storage[recovered_address][slot] != 0
+```
+
+The domain string is encoded as its literal UTF-8 bytes, without a terminator. Each input word occupies 32 bytes, including `v`; bytes beyond position 127 are ignored. Short and long calldata therefore use the same normalization as recovery itself. The key binds all four words, so another signature over the same digest needs its own vouch.
+
+Only code executing in the recovered account's context can write that account's slot with `TSTORE`. This includes code executing through delegation or `DELEGATECALL`. A value in another account's transient storage, including a separate caller or delegate target, does not qualify. Any nonzero 256-bit value qualifies; zero withdraws the vouch. Cryptographic recovery must still succeed and identify the account.
+
+The lookup happens only after a failed, fully paid raw-code check. It uses `Substate::get_transient`, without accessing persistent storage. It adds no gas charge, warms no address or storage key, and creates no additional block access list (BAL) record. The ordinary paid account-code read still warms and records the signer. Executing `TSTORE` and computing a key in account code retain their normal opcode costs.
+
+Transient storage starts empty for each transaction and each EIP-8141 frame. A vouch survives successful nested calls within that transaction or frame, but ends at its boundary unless cleared earlier. Reverting a scope restores its earlier transient values, including undoing a vouch or restoring a reverted clear. Both frame execution and validation-prefix simulation clear transient storage between frames. A `VERIFY` frame starts empty and executes statically, so it cannot establish a vouch with `TSTORE`.
+
+While the slot remains nonzero, repeated recoveries of the same input can use it; recovery does not consume it. Account code should validate authorization covering its own address and the complete input before writing the slot, then clear it when the intended use ends.
+
+`VM::ecrecover_input` captures the normalized input before recovery. `VM::ecrecover_vouched` derives the key using the configured `Crypto::keccak256` implementation and reads the recovered account's transient substate. `ECRECOVER_VOUCH_PREFIX` holds the domain separator.
+
+Vouching adds no mempool dependency. Transient storage begins empty, and any vouch established during simulation follows from the transaction and code already tracked. Existing recovered-signer dependencies and limits still apply.
 
 ### Mempool signer dependencies
 
@@ -129,12 +161,31 @@ Post-block revalidation refreshes the dependencies from the new simulation. `Mem
 
 ## EIP-8483: Post-Quantum Registration Requests
 
+The predeploys use leanVM `bindings-v0.23.0-beta.2` runtimes from [sys-asm#60 at `a38d73b`](https://github.com/ethereum/sys-asm/tree/a38d73b), pinned through [EELS#4084 at `167dd231c4`](https://github.com/ethereum/execution-specs/commit/167dd231c4). The addresses and runtime bytes also match [ethereum-genesis-generator#351](https://github.com/ethpandaops/ethereum-genesis-generator/pull/351). This predeploy revision is newer than the EIP-8483 text pinned above.
+
+| Property | Validator registration | Builder registration |
+|---|---:|---:|
+| Runtime bytecode | 1,297 bytes | 1,275 bytes |
+| leanXMSS public key | 36 bytes | 36 bytes |
+| Post-quantum material (`pq_data`) | 68 bytes | 36 bytes |
+| Proof of possession | 1,894 bytes | 1,894 bytes |
+| Registration calldata | 2,010 bytes | 1,978 bytes |
+| Queued record, excluding request type | 136 bytes | 104 bytes |
+
+Both genesis files, `l1-hegota.json` and `l1_native.json`, allocate these runtime bytes at the updated addresses. In `l1-hegota.json`, each predeploy has nonce `1`, zero balance, and storage slot `0` set to the constructor's `PRE_FORK` sentinel:
+
+```text
+0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe
+```
+
+This value is `2^256 - 2`. Until the first system call, registrations pay the provisional fixed fee of `500,000,000,000,000` wei. The first empty-calldata system call resets the excess to zero and enables the dynamic fee. The native genesis retains empty storage for these allocations and therefore starts with zero excess.
+
 After user transactions and the EIP-8282 builder request calls, Hegota executes two registration system calls in order:
 
 | Order | Predeploy | Address | Request type |
 |---|---|---|---|
-| 1 | Validator registration | `0x0000cb477fcdafce22307a89f990bff8f87795aa` | `0x05` |
-| 2 | Builder registration | `0x000018973c6addcd2abdde521f97bc7bc5f4b9a3` | `0x06` |
+| 1 | Validator registration | `0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258` | `0x05` |
+| 2 | Builder registration | `0x00001d225e8c1148b8f9C412a514727f9808ee20` | `0x06` |
 
 Each call uses:
 
@@ -156,6 +207,24 @@ For empty output, the encoded entry contains only its type byte. `compute_reques
 
 The predeploy addresses and request type assignments are provisional Devnet-0 values.
 
+### System contract discovery
+
+For Hegota, `eth_config.current.systemContracts` reports all nine contracts selected by `system_contracts_for_fork(Fork::Hegota)`:
+
+| Contract | Configuration key |
+|---|---|
+| Beacon roots | `BEACON_ROOTS_ADDRESS` |
+| Historical block hashes | `HISTORY_STORAGE_ADDRESS` |
+| Validator deposits | `DEPOSIT_CONTRACT_ADDRESS` |
+| Withdrawal requests | `WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS` |
+| Consolidation requests | `CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS` |
+| Builder deposits | `BUILDER_DEPOSIT_CONTRACT_ADDRESS` |
+| Builder exits | `BUILDER_EXIT_CONTRACT_ADDRESS` |
+| Validator post-quantum registrations | `VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` |
+| Builder post-quantum registrations | `BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` |
+
+The two registration entries use the addresses above. Amsterdam reports the preceding seven contracts.
+
 ## Provisional Devnet-0 Constants
 
 | Constant or assignment | Value | Source |
@@ -169,8 +238,8 @@ The predeploy addresses and request type assignments are provisional Devnet-0 va
 | `FRAME_TX_MAX_VERIFY_STATE_GAS` | `500,000` state gas | `crates/common/types/transaction.rs` |
 | `VALIDATOR_PQ_REGISTRATION_TYPE` | `0x05` | `crates/common/types/requests.rs` |
 | `BUILDER_PQ_REGISTRATION_TYPE` | `0x06` | `crates/common/types/requests.rs` |
-| `VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x0000cb477fcdafce22307a89f990bff8f87795aa` | `crates/vm/system_contracts.rs` |
-| `BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x000018973c6addcd2abdde521f97bc7bc5f4b9a3` | `crates/vm/system_contracts.rs` |
+| `VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258` | `crates/vm/system_contracts.rs` |
+| `BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x00001d225e8c1148b8f9C412a514727f9808ee20` | `crates/vm/system_contracts.rs` |
 | `SYS_CALL_GAS_LIMIT` | `30,000,000` | `crates/vm/levm/src/constants.rs` |
 | `FRAME_TX_MAX_PENDING_PER_SIGNER` | `16` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST` | `4` | `crates/common/types/transaction.rs` |
@@ -192,7 +261,8 @@ Paths are relative to the repository root.
 | Area | File | Symbols or configuration |
 |---|---|---|
 | Fork activation | `crates/common/types/genesis.rs` | `Fork::Hegota`, `ChainConfig::hegota_time`, `is_hegota_activated` |
-| Devnet genesis | `fixtures/genesis/l1-hegota.json` | `hegotaTime`, `blobSchedule.hegota`, registration predeploy allocations |
+| Devnet genesis | `fixtures/genesis/l1-hegota.json` | `hegotaTime`, `blobSchedule.hegota`, registration runtimes and slot-0 `PRE_FORK` sentinel |
+| Native genesis | `fixtures/genesis/l1_native.json` | Updated registration addresses and runtimes |
 | EF blockchain forks | `tooling/ef_tests/blockchain/fork.rs` | `BOGOTA_CONFIG`, `AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG`, `Fork::Bogota`, `Fork::AmsterdamToBogotaAtTime15k` |
 | EF engine fork parsing | `tooling/ef_tests/engine/src/fixture.rs` | Bogota, Hegota, and Heze mapping |
 | EIP-8141 format and policy constants | `crates/common/types/transaction.rs` | `FrameTransaction`, `Frame`, `FrameMode`, `WrappedFrameTransaction`, `FRAME_TX_MAX_VERIFY_GAS`, signer-limit constants |
@@ -206,9 +276,13 @@ Paths are relative to the repository root.
 | Delegation commit | `crates/vm/levm/src/vm.rs` | `VM::commit_pending_delegations` |
 | EIP-3607 sender validation | `crates/vm/levm/src/hooks/default_hook.rs` | `validate_sender` |
 | EIP-8151 execution | `crates/vm/levm/src/vm.rs`; `crates/vm/levm/src/precompiles.rs`; `crates/vm/levm/src/gas_cost.rs` | `VM::check_ecrecover_signer_code`, `ECRECOVER_COST`, `COLD_ACCOUNT_ACCESS_AMSTERDAM`, `WARM_ADDRESS_ACCESS_COST` |
+| EIP-8151 vouching | `crates/vm/levm/src/vm.rs`; `crates/vm/levm/src/opcode_handlers/system.rs` | `ECRECOVER_VOUCH_PREFIX`, `VM::ecrecover_input`, `VM::ecrecover_vouched`, nested precompile checks |
+| Transient storage | `crates/vm/levm/src/vm.rs`; `crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs` | `Substate::get_transient`, `Substate::set_transient`, `Substate::clear_transient_storage`, `OpTStoreHandler` |
+| EIP-8151 vouch tests | `test/tests/levm/eip8151_vouch_tests.rs`; `test/tests/levm/mod.rs` | Normalized inputs, signature binding, gas boundaries, BAL, clearing, rollback, and frame lifetime |
 | Validation observation | `crates/vm/levm/src/validation_observer.rs` | `ValidationObserver`, `RecoveredSigner`, `record_recovered_signer` |
 | Mempool maintenance | `crates/blockchain/blockchain.rs`; `crates/blockchain/mempool.rs` | `revalidate_frame_txs_after_block`, `signer_dependencies`, `SignerDependency`, `update_frame_tx_signer_dependencies`, `remove_ecdsa_signed_txs_of` |
 | EIP-8483 predeploys | `crates/vm/system_contracts.rs` | `HEGOTA_REQUEST_PREDEPLOYS`, validator and builder registration address constants |
+| System contract discovery | `crates/vm/system_contracts.rs`; `crates/networking/rpc/eth/client.rs` | `SYSTEM_CONTRACTS`, `system_contracts_for_fork`, `Config`, `get_config_for_fork`, `eth_config_lists_the_hegota_system_contracts` |
 | EIP-8483 system calls | `crates/vm/backends/levm/mod.rs` | `LEVM::dequeue_pq_registration_requests`, `generic_system_contract_levm`, `extract_system_requests_levm`, `finish_all_requests_levm` |
 | Request encoding and hashing | `crates/common/types/requests.rs` | `Requests::ValidatorPqRegistration`, `Requests::BuilderPqRegistration`, `EncodedRequests`, `compute_requests_hash` |
 | Stateless request scope | `crates/common/types/stateless_ssz.rs` | `ExecutionRequests` |
