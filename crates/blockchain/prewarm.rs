@@ -794,22 +794,24 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         if sweep_should_stop() {
             sweep_state.handle_quiet_window(&should_stop);
         }
-        let can_sweep_trie = blockchain.storage.has_read_cache()
-            && !sweep_should_stop()
-            && prewarmed_trie_nodes.as_ref().is_none_or(|h| !h.is_sealed());
         // Retry previously failed trie-warm keys with finer chunk granularity, exponential
         // backoff, and a hard slot-wide cap so persistent read errors never replay healthy
         // prefixes or repeatedly consume the slot's speculative I/O budget.
-        if can_sweep_trie {
+        if let Some(ref prewarmed_trie_nodes) = prewarmed_trie_nodes
+            && blockchain.storage.has_read_cache()
+            && !sweep_should_stop()
+            && !prewarmed_trie_nodes.is_sealed()
+            && prewarmed_trie_nodes.has_budget()
+        {
             merkle_paths += sweep_state.try_flush_retry(
                 Instant::now(),
                 &should_stop,
                 &sweep_should_stop,
                 |slots, accounts, slot_chunk, acct_chunk, walked_s, walked_a| {
-                    let (nodes, ok) = warm_dirty_trie_nodes_with_rocksdb_fallback(
+                    let (nodes, ok) = warm_dirty_trie_nodes_chunked(
                         &blockchain.storage,
                         parent.state_root,
-                        prewarmed_trie_nodes.as_deref(),
+                        prewarmed_trie_nodes,
                         slots,
                         accounts,
                         slot_chunk,
@@ -817,7 +819,6 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                         walked_s,
                         walked_a,
                         &cancel_flag,
-                        &consumed_flag,
                         sweep_deadline,
                         &sweep_should_stop,
                     );
@@ -915,7 +916,11 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                         .iter()
                         .map(|(mtx, s)| (mtx.transaction(), *s))
                         .collect();
-                    let warm_trie = blockchain.storage.has_read_cache() && !sweep_should_stop();
+                    let warm_trie = blockchain.storage.has_read_cache()
+                        && !sweep_should_stop()
+                        && prewarmed_trie_nodes
+                            .as_ref()
+                            .is_some_and(|h| !h.is_sealed() && h.has_budget());
                     let dirty_sink = blockchain
                         .storage
                         .has_read_cache()
@@ -960,21 +965,24 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                     }
                     // Immediately flush Tier-1 dirty trie keys into `PrewarmedTrieHandoff`
                     // before running Tier-2 overflow so top-fee includable txs always win the
-                    // decoded handoff budget.
+                    // bounded decoded handoff budget. Once the handoff budget is full, stop
+                    // sweeping trie nodes completely to avoid flooding RocksDB with cold reads.
                     if tier_idx == 0
+                        && let Some(ref prewarmed_trie_nodes) = prewarmed_trie_nodes
                         && blockchain.storage.has_read_cache()
                         && !sweep_should_stop()
-                        && prewarmed_trie_nodes.as_ref().is_none_or(|h| !h.is_sealed())
+                        && !prewarmed_trie_nodes.is_sealed()
+                        && prewarmed_trie_nodes.has_budget()
                     {
                         merkle_paths += sweep_state.try_flush_pending(
                             Instant::now(),
                             &should_stop,
                             &sweep_should_stop,
                             |slots, accounts, slot_chunk, acct_chunk, walked_s, walked_a| {
-                                let (nodes, ok) = warm_dirty_trie_nodes_with_rocksdb_fallback(
+                                let (nodes, ok) = warm_dirty_trie_nodes_chunked(
                                     &blockchain.storage,
                                     parent.state_root,
-                                    prewarmed_trie_nodes.as_deref(),
+                                    prewarmed_trie_nodes,
                                     slots,
                                     accounts,
                                     slot_chunk,
@@ -982,7 +990,6 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                                     walked_s,
                                     walked_a,
                                     &cancel_flag,
-                                    &consumed_flag,
                                     sweep_deadline,
                                     &sweep_should_stop,
                                 );
@@ -1012,24 +1019,26 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         // If all newly captured keys were already walked earlier in this slot, mark their weak
         // handles covered immediately without waiting for the sweep cooldown.
         sweep_state.mark_pending_handles_if_empty(&should_stop, &sweep_should_stop);
-        // Flush any newly collected or cooldown-buffered dirty trie keys in one throttled,
-        // cancellable sweep once `min_sweep_interval` has elapsed and while outside the
-        // pre-payload quiet window. Falls back to zero-RAM RocksDB block-cache prefetching
-        // (`ACCOUNT_TRIE_NODES` / `STORAGE_TRIE_NODES`) when `PrewarmedTrieHandoff` is full or
-        // unavailable.
-        if blockchain.storage.has_read_cache()
+        // Flush any newly collected or cooldown-buffered dirty trie keys into the bounded
+        // `PrewarmedTrieHandoff` in one throttled, cancellable sweep once `min_sweep_interval`
+        // has elapsed and while outside the pre-payload quiet window. Once the decoded handoff
+        // budget is exhausted, stop sweeping trie nodes completely instead of issuing unbounded
+        // RocksDB fallback reads that evict hot canonical state from `HyperClockCache`.
+        if let Some(ref prewarmed_trie_nodes) = prewarmed_trie_nodes
+            && blockchain.storage.has_read_cache()
             && !sweep_should_stop()
-            && prewarmed_trie_nodes.as_ref().is_none_or(|h| !h.is_sealed())
+            && !prewarmed_trie_nodes.is_sealed()
+            && prewarmed_trie_nodes.has_budget()
         {
             merkle_paths += sweep_state.try_flush_pending(
                 Instant::now(),
                 &should_stop,
                 &sweep_should_stop,
                 |slots, accounts, slot_chunk, acct_chunk, walked_s, walked_a| {
-                    let (nodes, ok) = warm_dirty_trie_nodes_with_rocksdb_fallback(
+                    let (nodes, ok) = warm_dirty_trie_nodes_chunked(
                         &blockchain.storage,
                         parent.state_root,
-                        prewarmed_trie_nodes.as_deref(),
+                        prewarmed_trie_nodes,
                         slots,
                         accounts,
                         slot_chunk,
@@ -1037,7 +1046,6 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                         walked_s,
                         walked_a,
                         &cancel_flag,
-                        &consumed_flag,
                         sweep_deadline,
                         &sweep_should_stop,
                     );
@@ -1754,7 +1762,7 @@ fn warm_dirty_trie_nodes(
     deadline: Option<Instant>,
     should_stop: &(dyn Fn() -> bool + Sync),
 ) -> (u64, bool) {
-    let (nodes, ok, _budget_exhausted) = warm_dirty_trie_nodes_chunked(
+    warm_dirty_trie_nodes_chunked(
         storage,
         parent_state_root,
         handoff,
@@ -1767,150 +1775,7 @@ fn warm_dirty_trie_nodes(
         cancel_flag,
         deadline,
         should_stop,
-    );
-    (nodes, ok)
-}
-
-/// Warms dirty trie nodes into `handoff` when it has budget, and seamlessly falls back to
-/// zero-RAM RocksDB block-cache prefetch (`ACCOUNT_TRIE_NODES` and `STORAGE_TRIE_NODES` via
-/// `Store::prefetch_trie_nodes_with_depth_ranges_checked_with_sealed`) in bounded chunks for any
-/// remaining unwalked keys once `handoff` reports budget exhaustion or is unavailable (e.g.
-/// permit pool saturated). Honors `cancel_flag`, `consumed_flag` (set on block-import takeover
-/// or slot eviction), `handoff.is_sealed()`, and `deadline` at every chunk and shard boundary.
-#[cfg(feature = "rayon")]
-#[allow(clippy::too_many_arguments)]
-fn warm_dirty_trie_nodes_with_rocksdb_fallback(
-    storage: &ethrex_storage::Store,
-    parent_state_root: H256,
-    handoff: Option<&ethrex_storage::PrewarmedTrieHandoff>,
-    slots: &[(Address, H256)],
-    accounts: &[Address],
-    slot_chunk_size: usize,
-    acct_chunk_size: usize,
-    walked_slots: &mut SeededHashSet<(Address, H256)>,
-    walked_accounts: &mut SeededHashSet<Address>,
-    cancel_flag: &Arc<AtomicBool>,
-    consumed_flag: &Arc<AtomicBool>,
-    deadline: Option<Instant>,
-    should_stop: &(dyn Fn() -> bool + Sync),
-) -> (u64, bool) {
-    let is_stopped = || {
-        should_stop()
-            || consumed_flag.load(Ordering::Acquire)
-            || deadline.is_some_and(|d| Instant::now() >= d)
-    };
-    if is_stopped() {
-        return (0, false);
-    }
-    if handoff.is_some_and(|h| h.is_sealed()) {
-        return (0, true);
-    }
-    if slots.is_empty() && accounts.is_empty() {
-        return (0, true);
-    }
-    let mut total_nodes = 0u64;
-    let mut handoff_ok = true;
-    let mut need_rocksdb_fallback = handoff.is_none();
-    if let Some(h) = handoff {
-        if h.has_budget() {
-            let (admitted, ok, budget_exhausted) = warm_dirty_trie_nodes_chunked(
-                storage,
-                parent_state_root,
-                h,
-                slots,
-                accounts,
-                slot_chunk_size,
-                acct_chunk_size,
-                walked_slots,
-                walked_accounts,
-                cancel_flag,
-                deadline,
-                &is_stopped,
-            );
-            total_nodes = total_nodes.saturating_add(admitted);
-            handoff_ok = ok;
-            need_rocksdb_fallback = (budget_exhausted || !h.has_budget()) && !h.is_sealed();
-        } else {
-            need_rocksdb_fallback = !h.is_sealed();
-        }
-    }
-    if need_rocksdb_fallback && !is_stopped() && handoff.is_none_or(|h| !h.is_sealed()) {
-        let rem_slots: Vec<(Address, H256)> = slots
-            .iter()
-            .copied()
-            .filter(|s| !walked_slots.contains(s))
-            .collect();
-        let rem_accounts: Vec<Address> = accounts
-            .iter()
-            .copied()
-            .filter(|a| !walked_accounts.contains(a))
-            .collect();
-        let slot_step = slot_chunk_size.max(1);
-        let acct_step = acct_chunk_size.max(1);
-        let mut all_chunks_ok = handoff_ok;
-        for chunk in rem_slots.chunks(slot_step) {
-            if is_stopped() || handoff.is_some_and(|h| h.is_sealed()) {
-                return (total_nodes, false);
-            }
-            match storage.prefetch_trie_nodes_with_depth_ranges_checked_with_sealed(
-                chunk,
-                &[],
-                0..=8,
-                0..=8,
-                Some(cancel_flag),
-                Some(consumed_flag),
-                deadline,
-            ) {
-                Ok(outcome) => {
-                    total_nodes = total_nodes.saturating_add(outcome.hits as u64);
-                    if outcome.completed && !is_stopped() && handoff.is_none_or(|h| !h.is_sealed())
-                    {
-                        walked_slots.extend(chunk.iter().copied());
-                    } else {
-                        all_chunks_ok = false;
-                        if is_stopped() || handoff.is_some_and(|h| h.is_sealed()) {
-                            return (total_nodes, false);
-                        }
-                    }
-                }
-                Err(_) => {
-                    all_chunks_ok = false;
-                }
-            }
-        }
-        for chunk in rem_accounts.chunks(acct_step) {
-            if is_stopped() || handoff.is_some_and(|h| h.is_sealed()) {
-                return (total_nodes, false);
-            }
-            match storage.prefetch_trie_nodes_with_depth_ranges_checked_with_sealed(
-                &[],
-                chunk,
-                0..=8,
-                0..=8,
-                Some(cancel_flag),
-                Some(consumed_flag),
-                deadline,
-            ) {
-                Ok(outcome) => {
-                    total_nodes = total_nodes.saturating_add(outcome.hits as u64);
-                    if outcome.completed && !is_stopped() && handoff.is_none_or(|h| !h.is_sealed())
-                    {
-                        walked_accounts.extend(chunk.iter().copied());
-                    } else {
-                        all_chunks_ok = false;
-                        if is_stopped() || handoff.is_some_and(|h| h.is_sealed()) {
-                            return (total_nodes, false);
-                        }
-                    }
-                }
-                Err(_) => {
-                    all_chunks_ok = false;
-                }
-            }
-        }
-        return (total_nodes, all_chunks_ok);
-    }
-    (total_nodes, handoff_ok)
+    )
 }
 
 #[cfg(feature = "rayon")]
@@ -1928,18 +1793,15 @@ fn warm_dirty_trie_nodes_chunked(
     cancel_flag: &Arc<AtomicBool>,
     deadline: Option<Instant>,
     should_stop: &(dyn Fn() -> bool + Sync),
-) -> (u64, bool, bool) {
+) -> (u64, bool) {
     if should_stop() || deadline.is_some_and(|d| Instant::now() >= d) {
-        return (0, false, false);
+        return (0, false);
     }
-    if handoff.is_sealed() {
-        return (0, true, false);
-    }
-    if !handoff.has_budget() {
-        return (0, true, true);
+    if handoff.is_sealed() || !handoff.has_budget() {
+        return (0, true);
     }
     if slots.is_empty() && accounts.is_empty() {
-        return (0, true, false);
+        return (0, true);
     }
     // Run one unified authenticated state-then-storage BFS over one short-lived non-blocking
     // snapshot bind so upper trie levels are visited once and disk misses batch across all
@@ -1963,13 +1825,12 @@ fn warm_dirty_trie_nodes_chunked(
                     walked_slots.insert(slot);
                 }
             }
-            let exhausted = outcome.budget_exhausted || !handoff.has_budget();
-            if exhausted || outcome.sealed {
-                return (admitted_nodes, !should_stop(), exhausted && !outcome.sealed);
+            if outcome.budget_exhausted || outcome.sealed || !handoff.has_budget() {
+                return (admitted_nodes, !should_stop());
             }
-            (admitted_nodes, outcome.completed && !should_stop(), false)
+            (admitted_nodes, outcome.completed && !should_stop())
         }
-        Err(_) => (0, false, false),
+        Err(_) => (0, false),
     }
 }
 
@@ -2068,7 +1929,7 @@ pub fn prewarm_block_for_pgo_training(
             &should_stop,
             &should_stop,
             |slots, accounts, slot_chunk, acct_chunk, walked_s, walked_a| {
-                let (nodes, ok, _exhausted) = warm_dirty_trie_nodes_chunked(
+                let (nodes, ok) = warm_dirty_trie_nodes_chunked(
                     &blockchain.storage,
                     parent.state_root,
                     handoff,
@@ -3191,27 +3052,27 @@ mod tests {
 
     #[cfg(feature = "rayon")]
     #[test]
-    fn warm_dirty_trie_nodes_fallback_respects_seal_and_exhausted_handoff() {
+    fn warm_dirty_trie_nodes_stops_without_rocksdb_fallback_when_budget_exhausted() {
+        use ethrex_common::constants::EMPTY_TRIE_HASH;
         let store = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let consumed = Arc::new(AtomicBool::new(false));
-        let never_stop = || false;
         let slots = vec![
             (Address::from_low_u64_be(1), H256::from_low_u64_be(2)),
             (Address::from_low_u64_be(4), H256::from_low_u64_be(5)),
         ];
         let accounts = vec![Address::from_low_u64_be(3), Address::from_low_u64_be(6)];
 
-        // 1. Sealed handoff returns immediately without walking or prefetching.
+        // 1. Sealed handoff returns immediately without walking or issuing fallback reads.
         let sealed_handoff =
-            ethrex_storage::PrewarmedTrieHandoff::with_limits(H256::from_low_u64_be(1), 4, 4096);
+            ethrex_storage::PrewarmedTrieHandoff::with_limits(*EMPTY_TRIE_HASH, 4, 4096);
         sealed_handoff.seal();
         let mut walked_s = SeededHashSet::default();
         let mut walked_a = SeededHashSet::default();
-        let (nodes, ok) = warm_dirty_trie_nodes_with_rocksdb_fallback(
+        let (nodes, ok) = warm_dirty_trie_nodes_chunked(
             &store,
-            H256::from_low_u64_be(1),
-            Some(&sealed_handoff),
+            *EMPTY_TRIE_HASH,
+            &sealed_handoff,
             &slots,
             &accounts,
             1,
@@ -3219,22 +3080,24 @@ mod tests {
             &mut walked_s,
             &mut walked_a,
             &cancel,
-            &consumed,
             None,
-            &never_stop,
+            &|| consumed.load(Ordering::Acquire),
         );
         assert_eq!(nodes, 0);
         assert!(ok);
         assert!(walked_s.is_empty());
         assert!(walked_a.is_empty());
 
-        // 2. Consumed stop token stops raw fallback immediately even with `handoff == None` and
-        // `cancel == false` (import takeover without RPC ingress cancellation).
-        consumed.store(true, Ordering::Release);
-        let (nodes_c, ok_c) = warm_dirty_trie_nodes_with_rocksdb_fallback(
+        // 2. Exhausted handoff (`!has_budget()`) stops trie sweeping completely with ZERO
+        // RocksDB fallback reads (does not walk remaining slots or accounts and returns `ok = true`
+        // so callers do not schedule futile retries).
+        let exhausted_handoff =
+            ethrex_storage::PrewarmedTrieHandoff::with_limits(*EMPTY_TRIE_HASH, 0, 0);
+        assert!(!exhausted_handoff.has_budget());
+        let (nodes_ex, ok_ex) = warm_dirty_trie_nodes_chunked(
             &store,
-            H256::from_low_u64_be(1),
-            None,
+            *EMPTY_TRIE_HASH,
+            &exhausted_handoff,
             &slots,
             &accounts,
             1,
@@ -3242,34 +3105,52 @@ mod tests {
             &mut walked_s,
             &mut walked_a,
             &cancel,
-            &consumed,
             None,
-            &never_stop,
+            &|| consumed.load(Ordering::Acquire),
+        );
+        assert_eq!(nodes_ex, 0);
+        assert!(ok_ex);
+        assert!(
+            walked_s.is_empty(),
+            "exhausted handoff must not fall back to walking remaining slots"
+        );
+        assert!(
+            walked_a.is_empty(),
+            "exhausted handoff must not fall back to walking remaining accounts"
+        );
+
+        // 3. Consumed takeover stop signal halts bounded handoff sweeps immediately even when
+        // the handoff still has budget and `cancel` has not fired.
+        let budgeted_handoff =
+            ethrex_storage::PrewarmedTrieHandoff::with_limits(*EMPTY_TRIE_HASH, 16, 16_384);
+        assert!(budgeted_handoff.has_budget());
+        consumed.store(true, Ordering::Release);
+        let (nodes_c, ok_c) = warm_dirty_trie_nodes_chunked(
+            &store,
+            *EMPTY_TRIE_HASH,
+            &budgeted_handoff,
+            &slots,
+            &accounts,
+            1,
+            1,
+            &mut walked_s,
+            &mut walked_a,
+            &cancel,
+            None,
+            &|| consumed.load(Ordering::Acquire),
         );
         assert_eq!(nodes_c, 0);
         assert!(!ok_c);
         assert!(walked_s.is_empty());
         assert!(walked_a.is_empty());
-        consumed.store(false, Ordering::Release);
 
-        // 3. Mid-chunk takeover (`consumed` flipped after chunk 1 via `should_stop` / takeover):
-        // chunk 1 is marked walked, while subsequent chunks never execute or mark walked.
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        let consumed_for_cb = Arc::clone(&consumed);
-        let stop_after_first_chunk = || {
-            let n = calls.fetch_add(1, Ordering::Relaxed);
-            // Call 0: entry check; Call 1: fallback entry; Call 2: chunk-0 pre-check;
-            // Call 3: chunk-0 post-check (still false -> chunk 0 recorded walked);
-            // Call 4: chunk-1 pre-check -> flip consumed true so chunk 1 never runs!
-            if n >= 4 {
-                consumed_for_cb.store(true, Ordering::Release);
-            }
-            false
-        };
-        let (_, ok_partial) = warm_dirty_trie_nodes_with_rocksdb_fallback(
+        // 4. With active budget and no stop signal, bounded sweep completes cleanly and records
+        // walked keys.
+        consumed.store(false, Ordering::Release);
+        let (nodes_ok, ok_active) = warm_dirty_trie_nodes_chunked(
             &store,
-            H256::from_low_u64_be(1),
-            None,
+            *EMPTY_TRIE_HASH,
+            &budgeted_handoff,
             &slots,
             &accounts,
             1,
@@ -3277,42 +3158,12 @@ mod tests {
             &mut walked_s,
             &mut walked_a,
             &cancel,
-            &consumed,
             None,
-            &stop_after_first_chunk,
+            &|| consumed.load(Ordering::Acquire),
         );
-        assert!(!ok_partial);
-        assert!(
-            walked_s.contains(&slots[0]),
-            "completed chunk 0 must be marked walked"
-        );
-        assert!(
-            !walked_s.contains(&slots[1]),
-            "chunk 1 must not execute or be marked walked after takeover"
-        );
-        assert!(walked_a.is_empty());
-
-        // 4. Absent handoff (`None`) with `consumed == false` completes all remaining chunks cleanly.
-        consumed.store(false, Ordering::Release);
-        let (nodes_fb, ok_fb) = warm_dirty_trie_nodes_with_rocksdb_fallback(
-            &store,
-            H256::from_low_u64_be(1),
-            None,
-            &slots,
-            &accounts,
-            1,
-            1,
-            &mut walked_s,
-            &mut walked_a,
-            &cancel,
-            &consumed,
-            None,
-            &never_stop,
-        );
-        assert_eq!(nodes_fb, 0);
-        assert!(ok_fb);
-        assert!(walked_s.contains(&slots[1]));
-        assert!(walked_a.contains(&accounts[0]));
-        assert!(walked_a.contains(&accounts[1]));
+        assert_eq!(nodes_ok, 0);
+        assert!(ok_active);
+        assert_eq!(walked_s.len(), slots.len());
+        assert_eq!(walked_a.len(), accounts.len());
     }
 }

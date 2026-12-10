@@ -2863,9 +2863,9 @@ pub(crate) struct PrewarmedEntry {
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_trie_nodes: Option<PublishedTrieHandoff>,
-    /// Takeover/eviction stop guard observed by the inter-slot prewarmer's raw RocksDB trie
-    /// fallback even when `prewarmed_trie_nodes` is `None` or already exhausted. Flipped to
-    /// `true` on block-import takeover and on `Drop` (slot replacement or expiration).
+    /// Takeover/eviction stop guard observed by the inter-slot prewarmer (EVM warming and
+    /// bounded trie-handoff sweeps). Flipped to `true` on block-import takeover and on `Drop`
+    /// (slot replacement or expiration).
     #[cfg(feature = "rayon")]
     pub(crate) consumed: PrewarmConsumedGuard,
 }
@@ -4031,9 +4031,9 @@ impl Blockchain {
         #[cfg(feature = "rayon")]
         let mut prewarmed_trie_nodes: Option<PublishedTrieHandoff> =
             prewarmed.as_mut().and_then(|e| {
-                // Signal takeover immediately so any in-flight raw RocksDB trie fallback in the
-                // background prewarmer stops before starting further shards, even when no decoded
-                // handoff was allocated or its budget was already exhausted.
+                // Signal takeover immediately so any in-flight EVM warming or bounded trie-handoff
+                // sweep in the background prewarmer stops promptly without waiting for RPC ingress
+                // cancellation.
                 e.consumed.mark_consumed();
                 let published = e.prewarmed_trie_nodes.take()?;
                 published.seal();
