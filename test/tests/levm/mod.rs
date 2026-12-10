@@ -23,6 +23,7 @@ mod eip8038_tests;
 mod eip8141_tests;
 mod eip8141_verifier_delegation_tests;
 mod eip8151_tests;
+mod eip8151_vouch_tests;
 mod eip8246_tests;
 mod l2_fee_token_ratio_tests;
 mod l2_fee_token_tests;

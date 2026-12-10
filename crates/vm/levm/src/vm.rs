@@ -56,6 +56,13 @@ pub struct SlotAccess {
     pub original: Option<U256>,
 }
 
+/// `keccak256(b"EIP-8151 vouch")`: the domain separator of the transient storage keys
+/// under which an account vouches for a signature `ecrecover` recovers to it.
+pub const ECRECOVER_VOUCH_PREFIX: [u8; 32] = [
+    0x0a, 0x49, 0xdf, 0x07, 0x1b, 0x52, 0xad, 0x38, 0x5c, 0xf3, 0xb8, 0x68, 0xcf, 0xb9, 0xa2, 0x2d,
+    0xcb, 0x15, 0xcf, 0x05, 0x31, 0x6e, 0xb1, 0x81, 0xa1, 0xc9, 0x4a, 0x3b, 0x7e, 0xf6, 0x8e, 0x19,
+];
+
 /// Addresses accessed by a transaction (EIP-2929). Seeded: contracts choose which
 /// addresses they touch.
 pub type AccessedAddresses = SeededHashSet<Address>;
@@ -3383,7 +3390,7 @@ impl<'a> VM<'a> {
             let precompile_gas_limit = self.current_call_frame.gas_limit;
             let mut gas_remaining = self.current_call_frame.gas_remaining as u64;
             let code_address = self.current_call_frame.code_address;
-            let digest = self.ecrecover_digest(code_address, &self.current_call_frame.calldata)?;
+            let input = self.ecrecover_input(code_address, &self.current_call_frame.calldata)?;
             let result = self
                 .execute_precompile(
                     code_address,
@@ -3394,7 +3401,7 @@ impl<'a> VM<'a> {
                 .and_then(|ctx_result| {
                     self.check_ecrecover_signer_code(
                         code_address,
-                        digest,
+                        input,
                         ctx_result,
                         precompile_gas_limit,
                         &mut gas_remaining,
@@ -4700,12 +4707,19 @@ impl<'a> VM<'a> {
     /// holding only what the calldata determines. An unpaid check halts the call out
     /// of gas and accesses nothing.
     ///
-    /// During mempool simulation, `digest` is the digest the call recovered from, so
-    /// the observer can record the signer it checked (see [`Self::ecrecover_digest`]).
+    /// An account holding other code can still vouch for one signature: its address
+    /// is returned while its own transient storage holds a non-zero value under
+    /// `keccak256(ECRECOVER_VOUCH_PREFIX || input)`, where `input` is the call's four
+    /// words as recovery read them (see [`Self::ecrecover_input`]). Only code running
+    /// as the account can write there. Looking up the vouch costs no gas, warms
+    /// nothing and is no storage access for the block access list.
+    ///
+    /// During mempool simulation the observer records the signer checked, with
+    /// whether the first input word, the digest, is the transaction's signature hash.
     pub(crate) fn check_ecrecover_signer_code(
         &mut self,
         code_address: Address,
-        digest: Option<H256>,
+        input: Option<[u8; 128]>,
         ctx_result: ContextResult,
         gas_limit: u64,
         gas_remaining: &mut u64,
@@ -4745,16 +4759,19 @@ impl<'a> VM<'a> {
             recorder.record_touched_address(signer);
         }
         if self.validation_observer.active {
-            let over_sig_hash = digest.is_some_and(|digest| {
-                self.frame_tx_context
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.sig_hash == digest)
-            });
+            let over_sig_hash = input
+                .and_then(|input| input.get(..32).map(H256::from_slice))
+                .is_some_and(|digest| {
+                    self.frame_tx_context
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.sig_hash == digest)
+                });
             self.validation_observer
                 .record_recovered_signer(signer, over_sig_hash);
         }
         let code = self.db.get_account_code(signer)?.code();
-        let output = if code.is_empty() || ethrex_common::types::is_eip7702_delegation(code) {
+        let permitted = code.is_empty() || ethrex_common::types::is_eip7702_delegation(code);
+        let output = if permitted || self.ecrecover_vouched(signer, input)? {
             ctx_result.output.into_bytes()
         } else {
             Bytes::new()
@@ -4762,25 +4779,43 @@ impl<'a> VM<'a> {
         Self::handle_precompile_result(Ok(output), gas_limit, *gas_remaining)
     }
 
-    /// The digest an `ecrecover` call at `code_address` recovers from (the first word
-    /// of its input, zero-padded), read only while a mempool simulation observes it.
-    pub(crate) fn ecrecover_digest(
+    /// Whether `signer` vouches, in its own transient storage, for the signature in
+    /// the 128-byte `input` (EIP-8151).
+    fn ecrecover_vouched(
+        &self,
+        signer: Address,
+        input: Option<[u8; 128]>,
+    ) -> Result<bool, VMError> {
+        let input = input
+            .ok_or_else(|| InternalError::Custom("ecrecover input was not captured".to_string()))?;
+        let mut preimage = [0u8; 160];
+        let (prefix, words) = preimage.split_at_mut(32);
+        prefix.copy_from_slice(&ECRECOVER_VOUCH_PREFIX);
+        words.copy_from_slice(&input);
+        let key = U256::from_big_endian(&self.crypto.keccak256(&preimage));
+        Ok(!self.substate.get_transient(&signer, &key).is_zero())
+    }
+
+    /// The four words an EIP-8151 `ecrecover` call at `code_address` reads: its call
+    /// data zero-padded or truncated to 128 bytes. Captured from Hegota for calls to
+    /// `ecrecover` only, so every other call pays nothing for it.
+    pub(crate) fn ecrecover_input(
         &self,
         code_address: Address,
         calldata: &CallData,
-    ) -> Result<Option<H256>, VMError> {
-        if !self.validation_observer.active
+    ) -> Result<Option<[u8; 128]>, VMError> {
+        if self.env.config.fork < Fork::Hegota
             || self.effective_precompile_address(code_address) != precompiles::ECRECOVER.address
         {
             return Ok(None);
         }
-        calldata.with_slice(|input| {
-            let mut digest = [0u8; 32];
-            let len = input.len().min(32);
-            if let (Some(to), Some(from)) = (digest.get_mut(..len), input.get(..len)) {
+        calldata.with_slice(|data| {
+            let mut words = [0u8; 128];
+            let len = data.len().min(128);
+            if let (Some(to), Some(from)) = (words.get_mut(..len), data.get(..len)) {
                 to.copy_from_slice(from);
             }
-            Some(H256(digest))
+            Some(words)
         })
     }
 
@@ -6041,6 +6076,15 @@ mod substate_pool_tests {
         sub.commit_backup();
         assert!(sub.transient_journal.is_empty());
         assert_eq!(sub.get_transient(&addr, &key1), U256::from(100u64));
+    }
+
+    #[test]
+    fn the_ecrecover_vouch_prefix_is_the_hash_of_its_domain() {
+        use ethrex_crypto::{Crypto, NativeCrypto};
+        assert_eq!(
+            NativeCrypto.keccak256(b"EIP-8151 vouch"),
+            super::ECRECOVER_VOUCH_PREFIX
+        );
     }
 
     #[test]
