@@ -171,13 +171,6 @@ const STATE_SHARD_PREFETCH_THRESHOLD: usize = 4;
 // clears the gate on each of its shards. Used only on the BAL-less / pre-Amsterdam
 // streaming path.
 const STREAM_STORAGE_PREFETCH_THRESHOLD: usize = 4;
-// Once cold trie latency is observed on a shard (`account_trie_cold.batch_enabled()`),
-// raise the sharded prefetch threshold to 8 while routing waves scale to
-// `STREAM_ROUTING_SLOT_QUANTUM_COLD` (256 slots -> ~16 slots/shard/wave): medium
-// 128-slot cold contracts still clear `ExecWarming` overlap (8 slots/shard) while
-// 2,000-slot mega-contract waves deliver ~16 slots/shard per `prefetch_sorted` call
-// instead of 4-key NVMe round-trips. Warm stores remain unchanged at 4.
-const STREAM_STORAGE_PREFETCH_THRESHOLD_COLD: usize = 8;
 // Mid-routing per-worker, per-trie slot flush threshold for sharded storage tries:
 // large enough that `prefetch_sorted` amortizes RocksDB `multi_get` across the batch,
 // small enough that heavy sharded storage tries overlap trie-node loading/insertion
@@ -215,11 +208,7 @@ const ACCOUNT_TRIE_INBOX_PREFETCH_MIN_BATCH: usize = 2;
 const STREAM_INBOX_MSG_QUANTUM: usize = 32;
 // Bounded storage-slot hashing/routing work per shard claim while routing is still open, so a
 // single giant `ProcessAccount` update yields cleanly across claims while preserving FIFO order.
-// On cold stores (`batch_enabled()`), raise to `STREAM_ROUTING_SLOT_QUANTUM_COLD` (256 slots,
-// ~12 us via 8-way SIMD Keccak -> ~16 slots/shard/wave) so mega-contract bursts coalesce into
-// 16-key `STORAGE_TRIE_NODES` prefetch waves instead of 4-key NVMe round-trips.
 const STREAM_ROUTING_SLOT_QUANTUM: usize = 64;
-const STREAM_ROUTING_SLOT_QUANTUM_COLD: usize = 256;
 // Bounded post-routing slot-application quantum per shard claim during drain, keeping per-claim
 // latency < 100 us while avoiding excessive scheduler mutex yields on 50M+ gas blocks.
 const STREAM_DRAIN_SLOT_QUANTUM: usize = 256;
@@ -4779,14 +4768,9 @@ impl Blockchain {
                         // inherit the narrower affinity mask. Restored on drop.
                         // Ensure the process-wide `receipts-hasher` thread is initialized with
                         // the default affinity mask before narrowing this thread, only when
-                        // sequential execution will actually use it.
+                        // sequential execution will actually use it (>= 16 txs).
                         #[cfg(feature = "rayon")]
-                        if runs_sequential
-                            && ethrex_vm::backends::levm::should_stream_receipts(
-                                block.body.transactions.len(),
-                                block.header.gas_used,
-                            )
-                        {
+                        if runs_sequential && block.body.transactions.len() >= 16 {
                             ethrex_vm::backends::levm::init_receipts_hasher();
                         }
                         let _pcore_pin = core0_session.as_mut().map_or_else(
@@ -5349,7 +5333,6 @@ impl Blockchain {
                             wiped_storages.insert(hashed_address);
                         }
                         let bucket = hashed_address.as_fixed_bytes()[0] >> 4;
-                        let dispatch_quantum = scheduler_ref.dispatch_slot_quantum();
                         if update.removed {
                             has_storage.insert(hashed_address);
                             scheduler_ref.push_request_unnotified(
@@ -5364,28 +5347,58 @@ impl Blockchain {
                                     has_code,
                                 },
                             );
-                        } else if update.added_storage.len() > dispatch_quantum
-                            || update.added_storage.capacity() > dispatch_quantum * 2
+                        } else if update.added_storage.len() > STREAM_ROUTING_SLOT_QUANTUM
+                            || update.added_storage.capacity() > STREAM_ROUTING_SLOT_QUANTUM * 2
                         {
-                            // Split giant or sparse-capacity shared updates into dense chunks
-                            // (`64` warm / `256` cold) on the coordinator thread, waking idle
-                            // workers immediately after the first chunk so hashing/routing/prefetch
-                            // overlap with streaming the remaining chunks and no worker ever scans
-                            // an oversized hash table.
+                            // Split giant or sparse-capacity shared updates into dense
+                            // `STREAM_ROUTING_SLOT_QUANTUM` chunks on the coordinator thread,
+                            // waking idle workers IMMEDIATELY after the first 64 slots so
+                            // hashing/routing/prefetch overlap with streaming the remaining chunks
+                            // and no worker ever scans an oversized hash table.
                             if touched_mask != 0 {
                                 scheduler_ref.notify_urgent_mask(touched_mask);
                                 touched_mask = 0;
                             }
                             has_storage.insert(hashed_address);
-                            scheduler_ref.dispatch_storage_chunks(
+                            let mut iter = update.added_storage.iter().map(|(&k, &v)| (k, v));
+                            let first_chunk: Vec<(H256, U256)> =
+                                iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
+                            scheduler_ref.push_request_unnotified(
                                 bucket,
-                                hashed_address,
-                                parent_state,
-                                update.info.clone(),
-                                update.removed_storage,
-                                has_code,
-                                update.added_storage.iter().map(|(&k, &v)| (k, v)),
+                                WorkerRequest::ProcessAccount {
+                                    prefix: hashed_address,
+                                    parent_state,
+                                    info: update.info.clone(),
+                                    storage: ProcessAccountStorage::Chunk(first_chunk),
+                                    removed: false,
+                                    removed_storage: update.removed_storage,
+                                    has_code,
+                                },
                             );
+                            scheduler_ref.notify_urgent_mask(1u16 << bucket);
+                            loop {
+                                if scheduler_ref.is_shutdown() {
+                                    break;
+                                }
+                                let next_chunk: Vec<(H256, U256)> =
+                                    iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
+                                if next_chunk.is_empty() {
+                                    break;
+                                }
+                                scheduler_ref.push_request_unnotified(
+                                    bucket,
+                                    WorkerRequest::ProcessAccount {
+                                        prefix: hashed_address,
+                                        parent_state: None,
+                                        info: None,
+                                        storage: ProcessAccountStorage::Chunk(next_chunk),
+                                        removed: false,
+                                        removed_storage: false,
+                                        has_code: false,
+                                    },
+                                );
+                                scheduler_ref.notify_urgent_mask(1u16 << bucket);
+                            }
                         } else {
                             let storage = if update.added_storage.is_empty() {
                                 ProcessAccountStorage::Empty
@@ -5453,7 +5466,6 @@ impl Blockchain {
                             wiped_storages.insert(hashed_address);
                         }
                         let bucket = hashed_address.as_fixed_bytes()[0] >> 4;
-                        let dispatch_quantum = scheduler_ref.dispatch_slot_quantum();
                         if update.removed {
                             has_storage.insert(hashed_address);
                             scheduler_ref.push_request_unnotified(
@@ -5468,26 +5480,56 @@ impl Blockchain {
                                     has_code,
                                 },
                             );
-                        } else if update.added_storage.len() > dispatch_quantum
-                            || update.added_storage.capacity() > dispatch_quantum * 2
+                        } else if update.added_storage.len() > STREAM_ROUTING_SLOT_QUANTUM
+                            || update.added_storage.capacity() > STREAM_ROUTING_SLOT_QUANTUM * 2
                         {
-                            // Split giant or sparse-capacity owned updates into dense chunks
-                            // (`64` warm / `256` cold) on the coordinator thread so no worker ever
-                            // scans an arbitrary-capacity hash table.
+                            // Split giant or sparse-capacity owned updates into dense
+                            // `STREAM_ROUTING_SLOT_QUANTUM` chunks on the coordinator thread so
+                            // no worker ever scans an arbitrary-capacity hash table.
                             if touched_mask != 0 {
                                 scheduler_ref.notify_urgent_mask(touched_mask);
                                 touched_mask = 0;
                             }
                             has_storage.insert(hashed_address);
-                            scheduler_ref.dispatch_storage_chunks(
+                            let mut iter = update.added_storage.into_iter();
+                            let first_chunk: Vec<(H256, U256)> =
+                                iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
+                            scheduler_ref.push_request_unnotified(
                                 bucket,
-                                hashed_address,
-                                parent_state,
-                                update.info,
-                                update.removed_storage,
-                                has_code,
-                                update.added_storage.into_iter(),
+                                WorkerRequest::ProcessAccount {
+                                    prefix: hashed_address,
+                                    parent_state,
+                                    info: update.info,
+                                    storage: ProcessAccountStorage::Chunk(first_chunk),
+                                    removed: false,
+                                    removed_storage: update.removed_storage,
+                                    has_code,
+                                },
                             );
+                            scheduler_ref.notify_urgent_mask(1u16 << bucket);
+                            loop {
+                                if scheduler_ref.is_shutdown() {
+                                    break;
+                                }
+                                let next_chunk: Vec<(H256, U256)> =
+                                    iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
+                                if next_chunk.is_empty() {
+                                    break;
+                                }
+                                scheduler_ref.push_request_unnotified(
+                                    bucket,
+                                    WorkerRequest::ProcessAccount {
+                                        prefix: hashed_address,
+                                        parent_state: None,
+                                        info: None,
+                                        storage: ProcessAccountStorage::Chunk(next_chunk),
+                                        removed: false,
+                                        removed_storage: false,
+                                        has_code: false,
+                                    },
+                                );
+                                scheduler_ref.notify_urgent_mask(1u16 << bucket);
+                            }
                         } else {
                             let storage = if update.added_storage.is_empty() {
                                 ProcessAccountStorage::Empty
@@ -10723,10 +10765,6 @@ struct MerkleScheduler {
     /// When this decrements `1 -> 0`, every cross-shard `MerklizeStorage` / `DeleteStorage`
     /// message has already been pushed into its destination inbox.
     unrouted_shards: AtomicUsize,
-    /// Set from `batch_account_trie_prefetch` at block start and flipped `true` once any shard
-    /// observes cold `ACCOUNT_TRIE` latency mid-block so the coordinator emits 256-slot cold
-    /// storage waves (`~16` slots/shard per `MerklizeStorageBatch`) instead of 64-slot warm chunks.
-    cold_routing_mode: AtomicBool,
     shutdown_flag: AtomicBool,
     state: std::sync::Mutex<SchedulerState>,
     /// Condition variable waited on exclusively by Merkle pool workers in `claim_next_shard`.
@@ -10788,7 +10826,6 @@ impl MerkleScheduler {
             }),
             collected: std::array::from_fn(|_| std::sync::Mutex::new(None)),
             unrouted_shards: AtomicUsize::new(16),
-            cold_routing_mode: AtomicBool::new(batch_account_trie_prefetch),
             shutdown_flag: AtomicBool::new(false),
             state: std::sync::Mutex::new(SchedulerState {
                 running_mask: 0,
@@ -10820,75 +10857,6 @@ impl MerkleScheduler {
     #[inline]
     fn is_shutdown(&self) -> bool {
         self.shutdown_flag.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn dispatch_slot_quantum(&self) -> usize {
-        if self.cold_routing_mode.load(Ordering::Relaxed) {
-            STREAM_ROUTING_SLOT_QUANTUM_COLD
-        } else {
-            STREAM_ROUTING_SLOT_QUANTUM
-        }
-    }
-
-    #[inline]
-    fn mark_cold_routing_mode(&self) {
-        if !self.cold_routing_mode.load(Ordering::Relaxed) {
-            self.cold_routing_mode.store(true, Ordering::Relaxed);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_storage_chunks<I>(
-        &self,
-        bucket: u8,
-        prefix: H256,
-        parent_state: Option<AccountState>,
-        info: Option<AccountInfo>,
-        removed_storage: bool,
-        has_code: bool,
-        mut iter: I,
-    ) where
-        I: Iterator<Item = (H256, U256)>,
-    {
-        let first_chunk: Vec<(H256, U256)> =
-            iter.by_ref().take(self.dispatch_slot_quantum()).collect();
-        self.push_request_unnotified(
-            bucket,
-            WorkerRequest::ProcessAccount {
-                prefix,
-                parent_state,
-                info,
-                storage: ProcessAccountStorage::Chunk(first_chunk),
-                removed: false,
-                removed_storage,
-                has_code,
-            },
-        );
-        self.notify_urgent_mask(1u16 << bucket);
-        loop {
-            if self.is_shutdown() {
-                break;
-            }
-            let next_chunk: Vec<(H256, U256)> =
-                iter.by_ref().take(self.dispatch_slot_quantum()).collect();
-            if next_chunk.is_empty() {
-                break;
-            }
-            self.push_request_unnotified(
-                bucket,
-                WorkerRequest::ProcessAccount {
-                    prefix,
-                    parent_state: None,
-                    info: None,
-                    storage: ProcessAccountStorage::Chunk(next_chunk),
-                    removed: false,
-                    removed_storage: false,
-                    has_code: false,
-                },
-            );
-            self.notify_urgent_mask(1u16 << bucket);
-        }
     }
 
     #[inline]
@@ -11484,8 +11452,7 @@ struct PendingSlotRouting {
 /// `MerkleScheduler::shards`.
 ///
 /// Bit layout:
-/// - bit 7 (`0x80`): `batch_enabled` (seeded from `Blockchain::account_trie_cold_streak` and
-///   also armed same-block whenever `record_sample(true)` observes cold `ACCOUNT_TRIE` latency)
+/// - bit 7 (`0x80`): `batch_enabled` (decided once per block from `Blockchain::account_trie_cold_streak`)
 /// - bit 6 (`0x40`): `observed_cold` (set once any successful pure `ACCOUNT_TRIE` op exceeds threshold)
 /// - bits 0..6 (`0x3F`): `samples` (`0..=ACCOUNT_TRIE_COLD_MAX_SAMPLES_PER_SHARD`)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -11526,13 +11493,9 @@ impl AccountTrieColdState {
         let samples = (self.0 & Self::SAMPLES_MASK)
             .saturating_add(1)
             .min(Self::SAMPLES_MASK);
-        let cold_bits = if is_cold {
-            Self::OBSERVED_COLD_BIT | Self::BATCH_ENABLED_BIT
-        } else {
-            0
-        };
+        let cold_bit = if is_cold { Self::OBSERVED_COLD_BIT } else { 0 };
         self.0 =
-            (self.0 & (Self::BATCH_ENABLED_BIT | Self::OBSERVED_COLD_BIT)) | cold_bits | samples;
+            (self.0 & (Self::BATCH_ENABLED_BIT | Self::OBSERVED_COLD_BIT)) | cold_bit | samples;
     }
 }
 
@@ -11743,31 +11706,13 @@ impl ShardState {
         self.dirty_local.remove(prefix);
     }
 
-    #[inline]
-    fn routing_slot_quantum(&self) -> usize {
-        if self.account_trie_cold.batch_enabled() {
-            STREAM_ROUTING_SLOT_QUANTUM_COLD
-        } else {
-            STREAM_ROUTING_SLOT_QUANTUM
-        }
-    }
-
-    #[inline]
-    fn sharded_prefetch_threshold(&self) -> usize {
-        if self.account_trie_cold.batch_enabled() {
-            STREAM_STORAGE_PREFETCH_THRESHOLD_COLD
-        } else {
-            STREAM_STORAGE_PREFETCH_THRESHOLD
-        }
-    }
-
     fn update_sharded_prefetch_pending(&mut self, prefix: H256, unprefetched_len: usize) {
         if unprefetched_len == 0 {
             self.remove_sharded_prefetch_pending(&prefix);
             return;
         }
         self.any_sharded.insert(prefix);
-        if unprefetched_len >= self.sharded_prefetch_threshold() {
+        if unprefetched_len >= STREAM_STORAGE_PREFETCH_THRESHOLD {
             self.ready_sharded.insert(prefix);
         } else {
             self.ready_sharded.remove(&prefix);
@@ -12561,10 +12506,9 @@ impl ShardState {
         // messages so same-account FIFO order (subsequent updates, wipes, `FinishRouting`) is
         // preserved while yielding cleanly between chunks on low-core hosts.
         if self.pending_slot_routing.is_some() {
-            let slot_quantum = self.routing_slot_quantum();
             self.advance_pending_slot_routing(
                 scheduler,
-                slot_quantum,
+                STREAM_ROUTING_SLOT_QUANTUM,
                 #[cfg(test)]
                 test_counters,
             )?;
@@ -12592,12 +12536,6 @@ impl ShardState {
         }
 
         let had_incoming = !self.inbox_carryover.is_empty();
-        let mut batch_enabled = self.account_trie_cold.batch_enabled();
-        let mut slot_quantum = if batch_enabled {
-            STREAM_ROUTING_SLOT_QUANTUM_COLD
-        } else {
-            STREAM_ROUTING_SLOT_QUANTUM
-        };
         let mut msgs_processed = 0usize;
         let mut slots_routed = 0usize;
         let mut did_prefetch = false;
@@ -12607,7 +12545,7 @@ impl ShardState {
             }
             // Peek-before-pop slot budget check: charge BOTH promotion replay slots (for local
             // accounts crossing `STREAM_LOCAL_STORAGE_SHARD_THRESHOLD`) AND incoming
-            // `MerklizeStorage` slots so no claim exceeds `slot_quantum`,
+            // `MerklizeStorage` slots so no claim exceeds `STREAM_ROUTING_SLOT_QUANTUM` (64),
             // including when draining remaining receiver queues after `all_routing_finished`.
             if slots_routed > 0 {
                 let next_slots = match front {
@@ -12633,16 +12571,17 @@ impl ShardState {
                     WorkerRequest::MerklizeStorageBatch { slots, .. } => slots.len(),
                     _ => 0,
                 };
-                if next_slots > 0 && slots_routed + next_slots > slot_quantum {
+                if next_slots > 0 && slots_routed + next_slots > STREAM_ROUTING_SLOT_QUANTUM {
                     break;
                 }
             }
-            let already_prefetched = if batch_enabled && self.inbox_prefetched_len > 0 {
-                self.inbox_prefetched_len -= 1;
-                true
-            } else {
-                false
-            };
+            let already_prefetched =
+                if self.account_trie_cold.batch_enabled() && self.inbox_prefetched_len > 0 {
+                    self.inbox_prefetched_len -= 1;
+                    true
+                } else {
+                    false
+                };
             let msg = self.inbox_carryover.pop_front().expect("checked front");
             let (routed, msg_prefetched) = self.handle_message_inner(
                 msg,
@@ -12652,14 +12591,6 @@ impl ShardState {
                 #[cfg(test)]
                 test_counters,
             )?;
-            if !batch_enabled && self.account_trie_cold.batch_enabled() {
-                batch_enabled = true;
-                slot_quantum = STREAM_ROUTING_SLOT_QUANTUM_COLD;
-                scheduler.mark_cold_routing_mode();
-                if !self.inbox_carryover.is_empty() {
-                    self.prefetch_inbox_account_paths();
-                }
-            }
             msgs_processed += 1;
             slots_routed += routed;
             did_prefetch |= msg_prefetched;
@@ -12671,7 +12602,7 @@ impl ShardState {
                 || !self.pending_worker_drops.is_empty()
                 || did_prefetch
                 || msgs_processed >= STREAM_INBOX_MSG_QUANTUM
-                || slots_routed >= slot_quantum
+                || slots_routed >= STREAM_ROUTING_SLOT_QUANTUM
             {
                 break;
             }
@@ -12924,7 +12855,6 @@ impl ShardState {
             ),
         };
 
-        let sharded_threshold = self.sharded_prefetch_threshold();
         // 1. Strict O(1) pop of up to `sharded_quantum` live sharded storage buffers
         //    (`FifoPrefixSet` maintains zero stale entries).
         let mut sharded_flushed = 0usize;
@@ -12932,14 +12862,14 @@ impl ShardState {
             if scheduler.is_shutdown() {
                 return Ok(());
             }
-            let (next_prefix, from_ready) = if let Some(prefix) = self.ready_sharded.pop_front() {
+            let next_prefix = if let Some(prefix) = self.ready_sharded.pop_front() {
                 self.any_sharded.remove(&prefix);
-                (Some(prefix), true)
+                Some(prefix)
             } else if allow_small_sharded && let Some(prefix) = self.any_sharded.pop_front() {
                 self.ready_sharded.remove(&prefix);
-                (Some(prefix), false)
+                Some(prefix)
             } else {
-                (None, false)
+                None
             };
             let Some(prefix) = next_prefix else {
                 break;
@@ -12947,18 +12877,6 @@ impl ShardState {
             if let Some(buf) = self.storage_buffer.get_mut(&prefix)
                 && !buf.unprefetched_keys.is_empty()
             {
-                if from_ready
-                    && !allow_small_sharded
-                    && buf.unprefetched_keys.len() < sharded_threshold
-                {
-                    // Mid-block cold transition raised the threshold (4 -> 8) after this
-                    // 4..7-key entry entered `ready_sharded`; keep it deferred in `any_sharded`
-                    // until it accumulates `>= sharded_threshold` keys or `allow_small_sharded`
-                    // enables post-warm / drain flushing.
-                    self.any_sharded.insert(prefix);
-                    sharded_flushed += 1;
-                    continue;
-                }
                 prefetch_sharded_buffer(
                     &mut self.storage_tries,
                     &self.trie_ctx,
@@ -13205,8 +13123,7 @@ impl ShardState {
                     } else {
                         0
                     };
-                    let first_chunk_budget = self
-                        .routing_slot_quantum()
+                    let first_chunk_budget = STREAM_ROUTING_SLOT_QUANTUM
                         .saturating_sub(promotion_cost)
                         .max(1);
 
@@ -17952,9 +17869,6 @@ mod tests {
             },
         );
         let mut shard = ShardState::new(shard_idx, trie_ctx.clone(), false);
-        for _ in 0..ACCOUNT_TRIE_COLD_MAX_SAMPLES_PER_SHARD {
-            shard.account_trie_cold.record_sample(false);
-        }
         let outcome = shard
             .step(&scheduler, SchedulerPhase::ExecWarming, None)
             .expect("first bounded step");
@@ -18014,9 +17928,6 @@ mod tests {
             },
         );
         let mut shard_b = ShardState::new(0, trie_ctx.clone(), false);
-        for _ in 0..ACCOUNT_TRIE_COLD_MAX_SAMPLES_PER_SHARD {
-            shard_b.account_trie_cold.record_sample(false);
-        }
         let outcome_b = shard_b
             .step(&scheduler_b, SchedulerPhase::ExecWarming, None)
             .expect("63+64 step");
@@ -23325,7 +23236,7 @@ mod fcu_pool_maintenance_tests {
         // `inbox_prefetched_len` for the remaining carryover entries.
         shard.inbox_carryover.clear();
         let mut big_slots = SeededHashMap::default();
-        for s in 1u64..=(STREAM_ROUTING_SLOT_QUANTUM_COLD as u64 - 14) {
+        for s in 1u64..=50 {
             big_slots.insert(H256::from_low_u64_be(s), U256::from(s));
         }
         let mut big_slots2 = SeededHashMap::default();
@@ -23524,421 +23435,5 @@ mod fcu_pool_maintenance_tests {
         );
         assert_eq!(batched_root, unbatched_root);
         assert_eq!(batched_nodes, unbatched_nodes);
-    }
-
-    #[test]
-    fn account_trie_cold_state_same_block_enable_and_adaptive_cold_thresholds() {
-        assert_eq!(std::mem::size_of::<AccountTrieColdState>(), 1);
-        assert_eq!(std::mem::size_of::<AlignedShard>() % 64, 0);
-
-        // 1. Warm sample keeps batching disabled; first cold sample immediately arms BOTH
-        //    `observed_cold` AND `batch_enabled` on the same shard (fixing the #7884 same-block
-        //    regression after 2 warm blocks decay `account_trie_cold_streak` to 0).
-        let mut cold_state = AccountTrieColdState::new(false);
-        assert!(!cold_state.batch_enabled());
-        assert!(!cold_state.observed_cold());
-        assert!(cold_state.can_sample());
-
-        cold_state.record_sample(false);
-        assert!(!cold_state.batch_enabled());
-        assert!(!cold_state.observed_cold());
-        assert!(cold_state.can_sample());
-
-        cold_state.record_sample(true);
-        assert!(
-            cold_state.observed_cold(),
-            "cold sample must set OBSERVED_COLD_BIT"
-        );
-        assert!(
-            cold_state.batch_enabled(),
-            "cold sample must immediately arm BATCH_ENABLED_BIT on the same shard"
-        );
-        assert!(!cold_state.can_sample());
-
-        // 2. Adaptive cold quantum & prefetch threshold: warm shards remain strictly at
-        //    `STREAM_ROUTING_SLOT_QUANTUM` (64) and `STREAM_STORAGE_PREFETCH_THRESHOLD` (4)
-        //    with zero inbox prefetch overhead; once cold latency is observed same-block,
-        //    `routing_slot_quantum()` raises to 256 (~16 slots/shard/wave),
-        //    `sharded_prefetch_threshold()` raises to 8, and remaining carryover batches cleanly.
-        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
-        let trie_ctx = store
-            .open_trie_read_context(*EMPTY_TRIE_HASH)
-            .expect("trie_ctx");
-
-        let budgets = MerkleWorkerBudgets::for_host(6, 6);
-        let scheduler =
-            MerkleScheduler::new_with_handoff(trie_ctx.clone(), None, budgets, false, false, false);
-        assert_eq!(
-            scheduler.dispatch_slot_quantum(),
-            STREAM_ROUTING_SLOT_QUANTUM
-        );
-
-        let mut shard = ShardState::new_with_handoff(0, trie_ctx.clone(), None, false, false);
-        assert_eq!(shard.routing_slot_quantum(), STREAM_ROUTING_SLOT_QUANTUM);
-        assert_eq!(
-            shard.sharded_prefetch_threshold(),
-            STREAM_STORAGE_PREFETCH_THRESHOLD
-        );
-
-        // Enqueue 5 sharded storage keys while warm (threshold 4 -> enters `ready_sharded`).
-        let warm_sharded_prefix = H256::from_low_u64_be(0xABCD);
-        let mut final_slots = std::collections::BTreeMap::new();
-        let mut unprefetched_keys = Vec::new();
-        for k in 1u64..=5 {
-            let mut key = [0u8; 32];
-            key[24..32].copy_from_slice(&k.to_be_bytes());
-            let h = H256::from(key);
-            final_slots.insert(h, U256::from(k));
-            unprefetched_keys.push(h);
-        }
-        shard.storage_buffer.insert(
-            warm_sharded_prefix,
-            ShardedStorageBuffer {
-                storage_root: *EMPTY_TRIE_HASH,
-                final_slots,
-                unprefetched_keys,
-            },
-        );
-        shard.update_sharded_prefetch_pending(warm_sharded_prefix, 5);
-        assert!(!shard.ready_sharded.is_empty());
-
-        for i in 1u64..=10 {
-            let mut b = [0u8; 32];
-            b[0] = 0x00; // shard 0
-            b[24..32].copy_from_slice(&i.to_be_bytes());
-            shard
-                .inbox_carryover
-                .push_back(WorkerRequest::ProcessAccount {
-                    prefix: H256::from(b),
-                    parent_state: Some(AccountState::default()),
-                    info: Some(AccountInfo {
-                        code_hash: *EMPTY_KECCAK_HASH,
-                        balance: U256::from(i + 1),
-                        nonce: 1,
-                    }),
-                    storage: ProcessAccountStorage::Empty,
-                    removed: false,
-                    removed_storage: false,
-                    has_code: false,
-                });
-        }
-        assert_eq!(shard.inbox_prefetched_len, 0);
-
-        // Simulate mid-block cold transition: arming cold batching upgrades both shard quantum
-        // (64 -> 256) and threshold (4 -> 8), propagates `cold_routing_mode` to the coordinator
-        // dispatcher, and defers the stale 5-key `ready_sharded` entry during `ExecWarming`
-        // (`!allow_small_sharded`) until it reaches >= 8 keys or `ExecPostWarm`.
-        shard.account_trie_cold.record_sample(true);
-        scheduler.mark_cold_routing_mode();
-        assert!(shard.account_trie_cold.batch_enabled());
-        assert_eq!(
-            shard.routing_slot_quantum(),
-            STREAM_ROUTING_SLOT_QUANTUM_COLD
-        );
-        assert_eq!(
-            scheduler.dispatch_slot_quantum(),
-            STREAM_ROUTING_SLOT_QUANTUM_COLD
-        );
-        assert_eq!(
-            shard.sharded_prefetch_threshold(),
-            STREAM_STORAGE_PREFETCH_THRESHOLD_COLD
-        );
-
-        shard
-            .run_background_flush_step(&scheduler, SchedulerPhase::ExecWarming, None)
-            .expect("warming background flush");
-        assert_eq!(
-            shard
-                .storage_buffer
-                .get(&warm_sharded_prefix)
-                .expect("warm_sharded_prefix")
-                .unprefetched_keys
-                .len(),
-            5,
-            "4..7-key entry queued before cold transition must remain deferred during ExecWarming"
-        );
-        assert!(shard.ready_sharded.is_empty());
-        assert!(!shard.any_sharded.is_empty());
-
-        shard
-            .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, None)
-            .expect("post-warm background flush");
-        assert!(
-            shard
-                .storage_buffer
-                .get(&warm_sharded_prefix)
-                .expect("warm_sharded_prefix")
-                .unprefetched_keys
-                .is_empty(),
-            "deferred 5-key entry must flush cleanly once allow_small_sharded is active"
-        );
-
-        shard.prefetch_inbox_account_paths();
-        assert_eq!(
-            shard.inbox_prefetched_len, 10,
-            "once same-block cold batching arms, remaining unseen carryover must batch via prefetch_sorted"
-        );
-        let step_out = shard
-            .step(&scheduler, SchedulerPhase::ExecPostWarm, None)
-            .expect("cold carryover step");
-        assert!(shard.inbox_carryover.is_empty());
-        assert_eq!(shard.inbox_prefetched_len, 0);
-        assert!(!step_out.still_urgent);
-    }
-
-    #[tokio::test]
-    async fn synthetic_1000_accounts_and_2000_slot_mega_contract_burst_coalesces_cleanly() {
-        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
-        let trie_ctx = store
-            .open_trie_read_context(*EMPTY_TRIE_HASH)
-            .expect("trie_ctx");
-
-        let budgets = MerkleWorkerBudgets::for_host(6, 6);
-        assert_eq!(budgets.exec_warming, 1);
-        assert_eq!(budgets.exec_post_warm, 3);
-        assert_eq!(budgets.drain, 6);
-
-        // Synthetic 45-60M burst: 1,000 brand-new accounts + 1 mega-contract with 2,000
-        // dirty storage slots.
-        const NUM_NEW_ACCOUNTS: u64 = 1_000;
-        const NUM_MEGA_SLOTS: u64 = 2_000;
-
-        let mega_addr = Address::from_low_u64_be(0xCAFE_0001);
-        let mega_prefix = keccak(mega_addr);
-        let mega_owner_shard = mega_prefix.as_fixed_bytes()[0] >> 4;
-        let mega_info = AccountInfo {
-            code_hash: *EMPTY_KECCAK_HASH,
-            balance: U256::from(42u64),
-            nonce: 7,
-        };
-        let mega_slots: SeededHashMap<H256, U256> = (1u64..=NUM_MEGA_SLOTS)
-            .map(|s| (H256::from_low_u64_be(s), U256::from(s * 17)))
-            .collect();
-
-        // 1. Exercise the production coordinator dispatcher (`dispatch_storage_chunks`) and verify
-        //    wave counts & destination `MerklizeStorageBatch` coalescing:
-        //    - warm (`cold_armed == false`): 32 chunks of 64 slots -> 32 routing waves
-        //    - cold (`cold_armed == true`):  8 chunks of 256 slots -> 8 routing waves (~16 slots/shard)
-        for (cold_armed, expected_quantum) in [
-            (false, STREAM_ROUTING_SLOT_QUANTUM),
-            (true, STREAM_ROUTING_SLOT_QUANTUM_COLD),
-        ] {
-            let wave_sched = MerkleScheduler::new_with_handoff(
-                trie_ctx.clone(),
-                None,
-                budgets,
-                false,
-                true,
-                cold_armed,
-            );
-            assert_eq!(wave_sched.dispatch_slot_quantum(), expected_quantum);
-            wave_sched.dispatch_storage_chunks(
-                mega_owner_shard,
-                mega_prefix,
-                Some(AccountState::default()),
-                Some(mega_info.clone()),
-                false,
-                false,
-                mega_slots.iter().map(|(&k, &v)| (k, v)),
-            );
-            let mut owner = ShardState::new_with_handoff(
-                mega_owner_shard,
-                trie_ctx.clone(),
-                None,
-                false,
-                cold_armed,
-            );
-            // Exhaust the 4 cold-latency samples as warm on the warm case so OS descheduling
-            // jitter on shared CI hosts cannot spuriously flip `batch_enabled` during the test.
-            if !cold_armed {
-                for _ in 0..ACCOUNT_TRIE_COLD_MAX_SAMPLES_PER_SHARD {
-                    owner.account_trie_cold.record_sample(false);
-                }
-                assert!(!owner.account_trie_cold.can_sample());
-            }
-            let mut waves = 0usize;
-            loop {
-                waves += 1;
-                let _ = owner
-                    .step(&wave_sched, SchedulerPhase::ExecPostWarm, None)
-                    .expect("routing wave step");
-                if owner.pending_slot_routing.is_none()
-                    && owner.inbox_carryover.is_empty()
-                    && wave_sched.inbox_is_empty(mega_owner_shard)
-                {
-                    break;
-                }
-            }
-            let expected_waves = (NUM_MEGA_SLOTS as usize).div_ceil(expected_quantum);
-            assert_eq!(
-                waves, expected_waves,
-                "cold_armed={cold_armed}: expected {expected_waves} waves at quantum {expected_quantum}"
-            );
-
-            // Inspect destination shard inboxes (excluding the owner shard) to verify production
-            // `MerklizeStorageBatch` coalescing per wave.
-            let mut total_batches = 0usize;
-            let mut total_batch_slots = 0usize;
-            let mut max_batch_slots = 0usize;
-            for dest in 0..16u8 {
-                if dest == mega_owner_shard {
-                    continue;
-                }
-                let mut drained = VecDeque::new();
-                while wave_sched.drain_inbox_into(dest, &mut drained, 256) {}
-                for req in drained {
-                    if let WorkerRequest::MerklizeStorageBatch { slots, .. } = req {
-                        total_batches += 1;
-                        total_batch_slots += slots.len();
-                        max_batch_slots = max_batch_slots.max(slots.len());
-                    }
-                }
-            }
-            assert!(total_batch_slots > 0);
-            if cold_armed {
-                assert!(
-                    total_batches <= expected_waves * 15,
-                    "cold 256-slot waves must emit at most 1 batch per peer shard per wave ({total_batches} > {})",
-                    expected_waves * 15
-                );
-                assert!(
-                    max_batch_slots >= 16,
-                    "cold 256-slot waves must deliver ~16-slot batches to peer shards (got max {max_batch_slots})"
-                );
-            } else {
-                assert!(
-                    total_batches > 8 * 15,
-                    "warm 64-slot waves must preserve fine-grained overlap ({total_batches} batches)"
-                );
-            }
-        }
-
-        // 2. Full 16-shard end-to-end execution of 1,000 new accounts + 2,000-slot mega-contract
-        //    under cold batching, verifying exact bit-identical canonical state root vs Trie.
-        let scheduler = Arc::new(MerkleScheduler::new_with_handoff(
-            trie_ctx.clone(),
-            None,
-            budgets,
-            false,
-            true,
-            true,
-        ));
-        let counters = Arc::new(SubtrieTestCounters::default());
-
-        let mut expected_storage_trie = Trie::new_temp();
-        for (&slot_key, &val) in &mega_slots {
-            expected_storage_trie
-                .insert(keccak(slot_key).as_bytes().to_vec(), val.encode_to_vec())
-                .expect("expected storage insert");
-        }
-        let expected_mega_storage_root = expected_storage_trie.hash_no_commit(&NativeCrypto);
-
-        let mut expected_state_trie = Trie::new_temp();
-        expected_state_trie
-            .insert(
-                mega_prefix.as_bytes().to_vec(),
-                AccountState {
-                    nonce: mega_info.nonce,
-                    balance: mega_info.balance,
-                    storage_root: expected_mega_storage_root,
-                    code_hash: mega_info.code_hash,
-                }
-                .encode_to_vec(),
-            )
-            .expect("expected mega account");
-
-        let mut dirty_mask = 1u16 << mega_owner_shard;
-        scheduler.push_request_unnotified(
-            mega_owner_shard,
-            WorkerRequest::ProcessAccount {
-                prefix: mega_prefix,
-                parent_state: Some(AccountState::default()),
-                info: Some(mega_info),
-                storage: ProcessAccountStorage::Owned(mega_slots),
-                removed: false,
-                removed_storage: false,
-                has_code: false,
-            },
-        );
-
-        for i in 1u64..=NUM_NEW_ACCOUNTS {
-            let addr = Address::from_low_u64_be(0x10_0000 + i);
-            let prefix = keccak(addr);
-            let shard_idx = prefix.as_fixed_bytes()[0] >> 4;
-            let info = AccountInfo {
-                code_hash: *EMPTY_KECCAK_HASH,
-                balance: U256::from(1_000 + i),
-                nonce: i,
-            };
-            expected_state_trie
-                .insert(
-                    prefix.as_bytes().to_vec(),
-                    AccountState {
-                        nonce: info.nonce,
-                        balance: info.balance,
-                        storage_root: *EMPTY_TRIE_HASH,
-                        code_hash: info.code_hash,
-                    }
-                    .encode_to_vec(),
-                )
-                .expect("expected new account");
-            scheduler.push_request_unnotified(
-                shard_idx,
-                WorkerRequest::ProcessAccount {
-                    prefix,
-                    parent_state: Some(AccountState::default()),
-                    info: Some(info),
-                    storage: ProcessAccountStorage::Empty,
-                    removed: false,
-                    removed_storage: false,
-                    has_code: false,
-                },
-            );
-            dirty_mask |= 1u16 << shard_idx;
-        }
-        scheduler.notify_urgent_mask(dirty_mask);
-        for shard_idx in 0..16u8 {
-            scheduler.push_request_unnotified(shard_idx, WorkerRequest::FinishRouting);
-            scheduler.push_request_unnotified(shard_idx, WorkerRequest::CollectState);
-        }
-        scheduler.notify_urgent_mask(0xFFFF);
-        scheduler.enter_drain();
-
-        std::thread::scope(|s| {
-            for worker_idx in 0..budgets.drain {
-                let sched_ref = scheduler.as_ref();
-                let counters_ref = Arc::clone(&counters);
-                s.spawn(move || {
-                    run_merkle_worker_loop(
-                        sched_ref,
-                        worker_idx as u8,
-                        Some(counters_ref.as_ref()),
-                    );
-                });
-            }
-            scheduler.wait_until_done();
-        });
-
-        let collected = scheduler.take_collected().expect("take_collected");
-        assert_eq!(collected.len(), 16, "all 16 shards must collect");
-        let mut root_choices: [NodeRef; 16] = std::array::from_fn(|_| NodeRef::default());
-        for mut msg in collected {
-            let idx = msg.index as usize;
-            root_choices[idx] = std::mem::take(&mut msg.subroot.choices[idx]);
-        }
-        let combined_root = BranchNode::new(root_choices);
-        let collapsed = collapse_root_node(&trie_ctx, None, combined_root)
-            .expect("collapse burst root")
-            .expect("non-empty burst root");
-        let mut root_ref = NodeRef::from(collapsed);
-        let mut emitted_nodes = Vec::new();
-        let actual_root = root_ref
-            .commit_sequential(Nibbles::default(), &mut emitted_nodes, &NativeCrypto)
-            .finalize(&NativeCrypto);
-        let expected_root = expected_state_trie.hash_no_commit(&NativeCrypto);
-        assert_eq!(
-            actual_root, expected_root,
-            "1,000 new accounts + 2,000 mega-contract slots must produce bit-identical state root"
-        );
     }
 }
