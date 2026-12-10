@@ -75,6 +75,56 @@ fn next_slot_deadline_unix(parent_timestamp: u64) -> u64 {
         .saturating_sub(stop_before)
 }
 
+/// Gas budget multiplier for the primary (highest-fee) prewarm tier (`1.25x` parent gas limit).
+/// Warming and trie-sweeping this tier before the `1.25x..3x` overflow tier guarantees that
+/// top-fee transactions likely to land in the next block get first claim on `PrewarmedTxMap`
+/// and constrained `PrewarmedTrieHandoff` budgets (`12,288` nodes / `16 MiB` on `<= 32 GiB`
+/// hosts) instead of being crowded out by low-fee tail transactions.
+#[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+const PRIMARY_TIER_GAS_NUMERATOR: u64 = 5;
+#[cfg_attr(not(feature = "rayon"), allow(dead_code))]
+const PRIMARY_TIER_GAS_DENOMINATOR: u64 = 4;
+
+#[cfg(feature = "rayon")]
+type WarmTxGroup = Vec<(MempoolTransaction, Address)>;
+
+/// Splits a fee-ordered, sender-grouped `warm_set` into `(primary, overflow)` at the first
+/// sender-group boundary whose cumulative gas limit reaches `primary_gas_budget`, never
+/// splitting a sender's contiguous nonce chain across tiers.
+#[cfg(feature = "rayon")]
+fn split_warm_set_primary_tier(
+    mut warm_set: WarmTxGroup,
+    primary_gas_budget: u64,
+) -> (WarmTxGroup, WarmTxGroup) {
+    if warm_set.is_empty() || primary_gas_budget == 0 {
+        return (warm_set, Vec::new());
+    }
+    let mut gas_acc: u64 = 0;
+    let mut split_at = warm_set.len();
+    let mut idx = 0usize;
+    while idx < warm_set.len() {
+        let sender = warm_set[idx].1;
+        let mut end = idx + 1;
+        while end < warm_set.len() && warm_set[end].1 == sender {
+            end += 1;
+        }
+        for (mtx, _) in &warm_set[idx..end] {
+            gas_acc = gas_acc.saturating_add(mtx.transaction().gas_limit());
+        }
+        if gas_acc >= primary_gas_budget {
+            split_at = end;
+            break;
+        }
+        idx = end;
+    }
+    if split_at >= warm_set.len() {
+        (warm_set, Vec::new())
+    } else {
+        let overflow = warm_set.split_off(split_at);
+        (warm_set, overflow)
+    }
+}
+
 /// Picks the warm set from a mempool snapshot: sender groups in nonce order,
 /// groups ordered by their head tx's effective tip, accumulating until
 /// `gas_budget` (sum of gas limits) is crossed — the crossing tx is included
@@ -607,6 +657,7 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     let published_handoff =
         crate::try_create_published_trie_handoff(parent.state_root, constrained_memory);
     let prewarmed_trie_nodes = published_handoff.as_ref().map(|p| p.handoff());
+    let consumed_flag = Arc::new(AtomicBool::new(false));
     let (published, displaced) = if let Ok(mut slot) = blockchain.prewarmed.0.lock() {
         if req.cancel.is_cancelled() || unix_now() >= req.deadline_unix {
             (false, None)
@@ -623,6 +674,8 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                 prewarmed_txs: prewarmed_txs.clone(),
                 #[cfg(feature = "rayon")]
                 prewarmed_trie_nodes: published_handoff,
+                #[cfg(feature = "rayon")]
+                consumed: crate::PrewarmConsumedGuard(consumed_flag.clone()),
             });
             (true, prev)
         }
@@ -658,21 +711,30 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // configured to keep.
     let code_budget = blockchain.storage.code_cache_budget_bytes();
     let budget_cache = cache.clone();
-    // Coarse stop check used between passes/ticks (checks deadline & code budget).
+    // Coarse stop check used between passes/ticks (checks cancel, import takeover/eviction,
+    // deadline, and code budget).
+    let consumed_coarse = consumed_flag.clone();
     let should_stop = move || {
-        cancel.is_cancelled() || deadline_reached() || budget_cache.code_bytes() >= code_budget
+        cancel.is_cancelled()
+            || consumed_coarse.load(Ordering::Acquire)
+            || deadline_reached()
+            || budget_cache.code_bytes() >= code_budget
     };
     // Low-overhead stop check passed to LEVM's per-JUMP cancel hook: checks the cancel
-    // flag and code-byte budget on every jump (two relaxed atomic loads, ~1ns) and samples
-    // the slot deadline every 1024 jumps via a thread-local counter so long speculative
-    // transactions still honor both limits promptly without invoking the clock on every jump.
+    // flag, takeover flag, and code-byte budget on every jump (three atomic loads, ~1ns) and
+    // samples the slot deadline every 1024 jumps via a thread-local counter so long speculative
+    // transactions still honor all limits promptly without invoking the clock on every jump.
     thread_local! {
         static VM_JUMP_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
     let cancel_vm = req.cancel.clone();
+    let consumed_vm = consumed_flag.clone();
     let budget_cache_vm = cache.clone();
     let vm_should_stop = move || {
-        if cancel_vm.is_cancelled() || budget_cache_vm.code_bytes() >= code_budget {
+        if cancel_vm.is_cancelled()
+            || consumed_vm.load(Ordering::Relaxed)
+            || budget_cache_vm.code_bytes() >= code_budget
+        {
             return true;
         }
         let tick = VM_JUMP_TICKS.with(|c| {
@@ -714,8 +776,11 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     // being re-admitted by later mempool deltas.
     let mut sweep_state = PrewarmTrieSweepState::new(sweep_policy);
     let cancel_flag = req.cancel.cancel_flag();
-    let sweep_should_stop =
-        || should_stop() || sweep_deadline.is_some_and(|dl| Instant::now() >= dl);
+    let sweep_should_stop = || {
+        should_stop()
+            || consumed_flag.load(Ordering::Acquire)
+            || sweep_deadline.is_some_and(|dl| Instant::now() >= dl)
+    };
     let mut merkle_paths: u64 = 0;
     let mut passes: u32 = 0;
     let mut any_err = false;
@@ -832,58 +897,106 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
             if should_stop() {
                 break;
             }
-            let warm_set = filter_delta_warm_set(selected, &warmed_senders);
-            if !warm_set.is_empty() {
-                // `warm_txs_capturing_with_writes` takes borrowed transactions directly from the
-                // `Arc`, caps concurrency to `max_workers` on the existing global Rayon pool, and
-                // streams each finished unit's dirty accounts/storage slots into `dirty_writes`
-                // without locking `CachingDatabase`.
-                let view: Vec<(&Transaction, Address)> = warm_set
-                    .iter()
-                    .map(|(mtx, s)| (mtx.transaction(), *s))
-                    .collect();
-                let warm_trie = blockchain.storage.has_read_cache() && !sweep_should_stop();
-                let dirty_sink = blockchain
-                    .storage
-                    .has_read_cache()
-                    .then(|| sweep_state.make_pass_sink(warm_trie));
-                let writes_sink: Option<&dyn ethrex_vm::backends::levm::WarmWritesSink> =
-                    dirty_sink
-                        .as_ref()
-                        .map(|s| s as &dyn ethrex_vm::backends::levm::WarmWritesSink);
-                let result = LEVM::warm_txs_capturing_with_writes_and_dirty_hints(
-                    &view,
-                    &header,
-                    cache_dyn.clone(),
-                    VMType::L1,
-                    &NativeCrypto,
-                    &should_stop,
-                    &vm_should_stop,
-                    Some(&prewarmed_txs),
-                    Some(max_workers),
-                    writes_sink,
-                    blockchain.storage.has_read_cache(),
-                );
-                match &result {
-                    Ok(()) if !should_stop() => {
-                        for (mtx, _) in &warm_set {
-                            let tx = mtx.transaction();
-                            let tx_hash = tx.hash(&NativeCrypto);
-                            warmed_union.insert(tx_hash, tx.gas_limit());
+            // Split the full fee-ordered selection into primary (`<= 1.25x` parent gas limit)
+            // and overflow (`1.25x..3x`) tiers BEFORE delta-filtering so unchanged high-fee
+            // senders consume their rightful share of the primary budget on later delta ticks
+            // and overflow senders cannot crowd out changed primary senders.
+            let primary_gas_budget = parent.gas_limit.saturating_mul(PRIMARY_TIER_GAS_NUMERATOR)
+                / PRIMARY_TIER_GAS_DENOMINATOR;
+            let (primary_selected, overflow_selected) =
+                split_warm_set_primary_tier(selected, primary_gas_budget);
+            let primary_tier = filter_delta_warm_set(primary_selected, &warmed_senders);
+            let overflow_tier = filter_delta_warm_set(overflow_selected, &warmed_senders);
+            if !primary_tier.is_empty() || !overflow_tier.is_empty() {
+                for (tier_idx, tier_set) in [primary_tier, overflow_tier].into_iter().enumerate() {
+                    if tier_set.is_empty() || should_stop() {
+                        continue;
+                    }
+                    let view: Vec<(&Transaction, Address)> = tier_set
+                        .iter()
+                        .map(|(mtx, s)| (mtx.transaction(), *s))
+                        .collect();
+                    let warm_trie = blockchain.storage.has_read_cache()
+                        && !sweep_should_stop()
+                        && prewarmed_trie_nodes
+                            .as_ref()
+                            .is_some_and(|h| !h.is_sealed() && h.has_budget());
+                    let dirty_sink = blockchain
+                        .storage
+                        .has_read_cache()
+                        .then(|| sweep_state.make_pass_sink(warm_trie));
+                    let writes_sink: Option<&dyn ethrex_vm::backends::levm::WarmWritesSink> =
+                        dirty_sink
+                            .as_ref()
+                            .map(|s| s as &dyn ethrex_vm::backends::levm::WarmWritesSink);
+                    let result = LEVM::warm_txs_capturing_with_writes_and_dirty_hints(
+                        &view,
+                        &header,
+                        cache_dyn.clone(),
+                        VMType::L1,
+                        &NativeCrypto,
+                        &should_stop,
+                        &vm_should_stop,
+                        Some(&prewarmed_txs),
+                        Some(max_workers),
+                        writes_sink,
+                        blockchain.storage.has_read_cache(),
+                    );
+                    match &result {
+                        Ok(()) if !should_stop() => {
+                            for (mtx, _) in &tier_set {
+                                let tx = mtx.transaction();
+                                let tx_hash = tx.hash(&NativeCrypto);
+                                warmed_union.insert(tx_hash, tx.gas_limit());
+                            }
+                            record_warmed_senders(&tier_set, &mut warmed_senders);
                         }
-                        record_warmed_senders(&warm_set, &mut warmed_senders);
+                        Ok(()) => {}
+                        Err(e) => {
+                            any_err = true;
+                            warn!("Prewarm pass EVM warming failed: {e}");
+                        }
                     }
-                    Ok(()) => {}
-                    Err(e) => {
-                        any_err = true;
-                        warn!("Prewarm pass EVM warming failed: {e}");
+                    passes += 1;
+                    if let Some(dirty_sink) = dirty_sink
+                        && let Some(buf) = dirty_sink.take_keys()
+                    {
+                        sweep_state.ingest_pass_keys(buf, &should_stop, &sweep_should_stop);
                     }
-                }
-                passes += 1;
-                if let Some(dirty_sink) = dirty_sink
-                    && let Some(buf) = dirty_sink.take_keys()
-                {
-                    sweep_state.ingest_pass_keys(buf, &should_stop, &sweep_should_stop);
+                    // Immediately flush Tier-1 dirty trie keys into `PrewarmedTrieHandoff`
+                    // before running Tier-2 overflow so top-fee includable txs always win the
+                    // bounded decoded handoff budget. Once the handoff budget is full, stop
+                    // sweeping trie nodes completely to avoid flooding RocksDB with cold reads.
+                    if tier_idx == 0
+                        && let Some(ref prewarmed_trie_nodes) = prewarmed_trie_nodes
+                        && blockchain.storage.has_read_cache()
+                        && !sweep_should_stop()
+                        && !prewarmed_trie_nodes.is_sealed()
+                        && prewarmed_trie_nodes.has_budget()
+                    {
+                        merkle_paths += sweep_state.try_flush_pending(
+                            Instant::now(),
+                            &should_stop,
+                            &sweep_should_stop,
+                            |slots, accounts, slot_chunk, acct_chunk, walked_s, walked_a| {
+                                let (nodes, ok) = warm_dirty_trie_nodes_chunked(
+                                    &blockchain.storage,
+                                    parent.state_root,
+                                    prewarmed_trie_nodes,
+                                    slots,
+                                    accounts,
+                                    slot_chunk,
+                                    acct_chunk,
+                                    walked_s,
+                                    walked_a,
+                                    &cancel_flag,
+                                    sweep_deadline,
+                                    &sweep_should_stop,
+                                );
+                                (nodes, ok, Instant::now())
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -906,9 +1019,11 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         // If all newly captured keys were already walked earlier in this slot, mark their weak
         // handles covered immediately without waiting for the sweep cooldown.
         sweep_state.mark_pending_handles_if_empty(&should_stop, &sweep_should_stop);
-        // Flush any newly collected or cooldown-buffered dirty trie keys in one throttled,
-        // cancellable sweep once `min_sweep_interval` has elapsed and while outside the
-        // pre-payload quiet window.
+        // Flush any newly collected or cooldown-buffered dirty trie keys into the bounded
+        // `PrewarmedTrieHandoff` in one throttled, cancellable sweep once `min_sweep_interval`
+        // has elapsed and while outside the pre-payload quiet window. Once the decoded handoff
+        // budget is exhausted, stop sweeping trie nodes completely instead of issuing unbounded
+        // RocksDB fallback reads that evict hot canonical state from `HyperClockCache`.
         if let Some(ref prewarmed_trie_nodes) = prewarmed_trie_nodes
             && blockchain.storage.has_read_cache()
             && !sweep_should_stop()
@@ -1710,7 +1825,7 @@ fn warm_dirty_trie_nodes_chunked(
                     walked_slots.insert(slot);
                 }
             }
-            if outcome.budget_exhausted || outcome.sealed {
+            if outcome.budget_exhausted || outcome.sealed || !handoff.has_budget() {
                 return (admitted_nodes, !should_stop());
             }
             (admitted_nodes, outcome.completed && !should_stop())
@@ -1844,6 +1959,7 @@ pub fn prewarm_block_for_pgo_training(
             commit_generation,
             prewarmed_txs,
             prewarmed_trie_nodes: published_handoff,
+            consumed: crate::PrewarmConsumedGuard(Arc::new(AtomicBool::new(false))),
         })
     });
     drop(displaced);
@@ -2837,6 +2953,7 @@ mod tests {
             commit_generation: 0,
             prewarmed_txs: Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new()),
             prewarmed_trie_nodes: None,
+            consumed: crate::PrewarmConsumedGuard(Arc::new(AtomicBool::new(false))),
         };
 
         let slot = PrewarmedCache::default();
@@ -2900,5 +3017,153 @@ mod tests {
         drop(handle);
         assert!(rx.recv().is_err());
         drop(cancel_handle);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn split_warm_set_primary_tier_preserves_sender_chains_and_tip_order() {
+        let (s1, t1a) = make_tx(1, 0, 100, 50, 200_000);
+        let (_, t1b) = make_tx(1, 1, 100, 50, 200_000);
+        let (s2, t2a) = make_tx(2, 0, 100, 30, 300_000);
+        let (_, t2b) = make_tx(2, 1, 100, 30, 300_000);
+        let (s3, t3a) = make_tx(3, 0, 100, 10, 500_000);
+
+        let warm_set = vec![(t1a, s1), (t1b, s1), (t2a, s2), (t2b, s2), (t3a, s3)];
+        // Primary budget = 500_000: s1 (400k) < 500k, adding s2 (600k -> 1_000k >= 500k) keeps
+        // s2's whole contiguous sender chain in primary and routes s3 to overflow.
+        let (primary, overflow) = split_warm_set_primary_tier(warm_set, 500_000);
+        let primary_senders: Vec<Address> = primary.iter().map(|(_, s)| *s).collect();
+        let overflow_senders: Vec<Address> = overflow.iter().map(|(_, s)| *s).collect();
+        assert_eq!(primary_senders, vec![s1, s1, s2, s2]);
+        assert_eq!(overflow_senders, vec![s3]);
+
+        // Splitting BEFORE delta-filtering preserves the primary boundary on later ticks:
+        // when s1 and s2 were already warmed, s3 stays in overflow instead of getting promoted.
+        let mut warmed_senders: SeededHashMap<Address, Vec<H256>> = Default::default();
+        record_warmed_senders(&primary, &mut warmed_senders);
+        let delta_primary = filter_delta_warm_set(primary, &warmed_senders);
+        let delta_overflow = filter_delta_warm_set(overflow, &warmed_senders);
+        assert!(delta_primary.is_empty());
+        assert_eq!(
+            delta_overflow.iter().map(|(_, s)| *s).collect::<Vec<_>>(),
+            vec![s3]
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn warm_dirty_trie_nodes_stops_without_rocksdb_fallback_when_budget_exhausted() {
+        use ethrex_common::constants::EMPTY_TRIE_HASH;
+        let store = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let consumed = Arc::new(AtomicBool::new(false));
+        let slots = vec![
+            (Address::from_low_u64_be(1), H256::from_low_u64_be(2)),
+            (Address::from_low_u64_be(4), H256::from_low_u64_be(5)),
+        ];
+        let accounts = vec![Address::from_low_u64_be(3), Address::from_low_u64_be(6)];
+
+        // 1. Sealed handoff returns immediately without walking or issuing fallback reads.
+        let sealed_handoff =
+            ethrex_storage::PrewarmedTrieHandoff::with_limits(*EMPTY_TRIE_HASH, 4, 4096);
+        sealed_handoff.seal();
+        let mut walked_s = SeededHashSet::default();
+        let mut walked_a = SeededHashSet::default();
+        let (nodes, ok) = warm_dirty_trie_nodes_chunked(
+            &store,
+            *EMPTY_TRIE_HASH,
+            &sealed_handoff,
+            &slots,
+            &accounts,
+            1,
+            1,
+            &mut walked_s,
+            &mut walked_a,
+            &cancel,
+            None,
+            &|| consumed.load(Ordering::Acquire),
+        );
+        assert_eq!(nodes, 0);
+        assert!(ok);
+        assert!(walked_s.is_empty());
+        assert!(walked_a.is_empty());
+
+        // 2. Exhausted handoff (`!has_budget()`) stops trie sweeping completely with ZERO
+        // RocksDB fallback reads (does not walk remaining slots or accounts and returns `ok = true`
+        // so callers do not schedule futile retries).
+        let exhausted_handoff =
+            ethrex_storage::PrewarmedTrieHandoff::with_limits(*EMPTY_TRIE_HASH, 0, 0);
+        assert!(!exhausted_handoff.has_budget());
+        let (nodes_ex, ok_ex) = warm_dirty_trie_nodes_chunked(
+            &store,
+            *EMPTY_TRIE_HASH,
+            &exhausted_handoff,
+            &slots,
+            &accounts,
+            1,
+            1,
+            &mut walked_s,
+            &mut walked_a,
+            &cancel,
+            None,
+            &|| consumed.load(Ordering::Acquire),
+        );
+        assert_eq!(nodes_ex, 0);
+        assert!(ok_ex);
+        assert!(
+            walked_s.is_empty(),
+            "exhausted handoff must not fall back to walking remaining slots"
+        );
+        assert!(
+            walked_a.is_empty(),
+            "exhausted handoff must not fall back to walking remaining accounts"
+        );
+
+        // 3. Consumed takeover stop signal halts bounded handoff sweeps immediately even when
+        // the handoff still has budget and `cancel` has not fired.
+        let budgeted_handoff =
+            ethrex_storage::PrewarmedTrieHandoff::with_limits(*EMPTY_TRIE_HASH, 16, 16_384);
+        assert!(budgeted_handoff.has_budget());
+        consumed.store(true, Ordering::Release);
+        let (nodes_c, ok_c) = warm_dirty_trie_nodes_chunked(
+            &store,
+            *EMPTY_TRIE_HASH,
+            &budgeted_handoff,
+            &slots,
+            &accounts,
+            1,
+            1,
+            &mut walked_s,
+            &mut walked_a,
+            &cancel,
+            None,
+            &|| consumed.load(Ordering::Acquire),
+        );
+        assert_eq!(nodes_c, 0);
+        assert!(!ok_c);
+        assert!(walked_s.is_empty());
+        assert!(walked_a.is_empty());
+
+        // 4. With active budget and no stop signal, bounded sweep completes cleanly and records
+        // walked keys.
+        consumed.store(false, Ordering::Release);
+        let (nodes_ok, ok_active) = warm_dirty_trie_nodes_chunked(
+            &store,
+            *EMPTY_TRIE_HASH,
+            &budgeted_handoff,
+            &slots,
+            &accounts,
+            1,
+            1,
+            &mut walked_s,
+            &mut walked_a,
+            &cancel,
+            None,
+            &|| consumed.load(Ordering::Acquire),
+        );
+        assert_eq!(nodes_ok, 0);
+        assert!(ok_active);
+        assert_eq!(walked_s.len(), slots.len());
+        assert_eq!(walked_a.len(), accounts.len());
     }
 }

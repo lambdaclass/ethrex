@@ -1654,7 +1654,7 @@ impl<'a> VM<'a> {
         if ctx_result.is_success() {
             self.substate.commit_backup();
         } else {
-            self.substate.revert_backup();
+            self.revert_substate_backup();
             if consume_backup {
                 self.restore_cache_state_consuming()?;
             } else {

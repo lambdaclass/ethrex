@@ -398,11 +398,6 @@ impl SpeculativeExpiry {
         }
     }
 
-    #[inline]
-    fn has_expiry(&self) -> bool {
-        self.cancel.is_some() || self.deadline.is_some()
-    }
-
     /// `true` when any stop signal (`cancel`, `sealed`, or `deadline`) is attached so
     /// queue admission and shard-result waits poll with a bounded timeout instead of blocking
     /// indefinitely after handoff sealing.
@@ -8760,7 +8755,33 @@ impl Store {
         cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
         deadline: Option<std::time::Instant>,
     ) -> Result<TrieWarmOutcome, StoreError> {
-        let expiry = SpeculativeExpiry::from_parts(cancel, deadline);
+        self.prefetch_trie_nodes_with_depth_ranges_checked_with_sealed(
+            storage_slots,
+            accounts,
+            storage_depths,
+            account_depths,
+            cancel,
+            None,
+            deadline,
+        )
+    }
+
+    /// Like [`Self::prefetch_trie_nodes_with_depth_ranges_checked`], also honoring an optional
+    /// takeover/seal stop flag (`sealed`) inside shard admission, queue purging, shard start
+    /// checks, and completion accounting so block import takeover stops in-flight speculative
+    /// RocksDB trie prefetches immediately even without RPC ingress cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefetch_trie_nodes_with_depth_ranges_checked_with_sealed(
+        &self,
+        storage_slots: &[(Address, H256)],
+        accounts: &[Address],
+        storage_depths: std::ops::RangeInclusive<usize>,
+        account_depths: std::ops::RangeInclusive<usize>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        sealed: Option<&Arc<std::sync::atomic::AtomicBool>>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<TrieWarmOutcome, StoreError> {
+        let expiry = SpeculativeExpiry::from_parts_with_sealed(cancel, sealed.cloned(), deadline);
         if expiry.is_expired() {
             return Ok(TrieWarmOutcome::default());
         }
@@ -8987,7 +9008,7 @@ impl Store {
         let unavailable = false;
         let queue = (!unavailable).then(shard_queue).flatten();
         let Some(queue) = queue else {
-            if expiry.has_expiry() {
+            if expiry.has_any_stop_signal() {
                 return Ok(TrieWarmOutcome::default());
             }
             let rv = read_view.as_ref();
@@ -22053,6 +22074,256 @@ mod flat_batch_read_tests {
             )
             .unwrap();
         assert_eq!(cancelled, 0);
+    }
+
+    #[test]
+    fn prefetch_trie_nodes_checked_with_sealed_stops_queued_shards_mid_flight() {
+        struct SealOnFirstShardView {
+            inner: Arc<dyn StorageReadView>,
+            sealed: Arc<std::sync::atomic::AtomicBool>,
+            storage_shards: Arc<AtomicUsize>,
+            account_shards: Arc<AtomicUsize>,
+        }
+        impl StorageReadView for SealOnFirstShardView {
+            fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.get(table, key)
+            }
+            fn multi_get(
+                &self,
+                table: &'static str,
+                keys: &[&[u8]],
+            ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+                self.inner.multi_get(table, keys)
+            }
+            fn warm_multi_get_until(
+                &self,
+                table: &'static str,
+                keys: &[&[u8]],
+                should_stop: &(dyn Fn() -> bool + Sync),
+                attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+            ) -> (usize, usize, bool) {
+                if table == STORAGE_TRIE_NODES {
+                    let prev = self.storage_shards.fetch_add(1, Ordering::AcqRel);
+                    if prev == 0 {
+                        // Simulate block-import takeover sealing right after the first shard starts.
+                        self.sealed.store(true, Ordering::Release);
+                    }
+                } else if table == ACCOUNT_TRIE_NODES {
+                    self.account_shards.fetch_add(1, Ordering::AcqRel);
+                }
+                self.inner
+                    .warm_multi_get_until(table, keys, should_stop, attempted_counter)
+            }
+            fn prefix_iterator(
+                &self,
+                table: &'static str,
+                prefix: &[u8],
+            ) -> Result<Box<dyn Iterator<Item = crate::api::PrefixResult> + '_>, StoreError>
+            {
+                self.inner.prefix_iterator(table, prefix)
+            }
+            fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.first_key(table)
+            }
+            fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+                self.inner.last_key(table)
+            }
+        }
+        #[derive(Debug)]
+        struct SealOnFirstShardBackend {
+            inner: Arc<dyn StorageBackend>,
+            sealed: Arc<std::sync::atomic::AtomicBool>,
+            storage_shards: Arc<AtomicUsize>,
+            account_shards: Arc<AtomicUsize>,
+        }
+        impl StorageBackend for SealOnFirstShardBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                Ok(Arc::new(SealOnFirstShardView {
+                    inner: self.inner.begin_read()?,
+                    sealed: Arc::clone(&self.sealed),
+                    storage_shards: Arc::clone(&self.storage_shards),
+                    account_shards: Arc::clone(&self.account_shards),
+                }))
+            }
+            fn begin_write(
+                &self,
+            ) -> Result<Box<dyn crate::api::StorageWriteBatch + 'static>, StoreError> {
+                self.inner.begin_write()
+            }
+            fn begin_locked(
+                &self,
+                table_name: &'static str,
+            ) -> Result<Box<dyn crate::api::StorageLockedView + 'static>, StoreError> {
+                self.inner.begin_locked(table_name)
+            }
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+            fn flush(&self) -> Result<(), StoreError> {
+                self.inner.flush()
+            }
+            fn has_read_cache(&self) -> bool {
+                true
+            }
+        }
+
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let storage_shards = Arc::new(AtomicUsize::new(0));
+        let account_shards = Arc::new(AtomicUsize::new(0));
+        store.backend = Arc::new(SealOnFirstShardBackend {
+            inner: Arc::clone(&store.backend),
+            sealed: Arc::clone(&sealed),
+            storage_shards: Arc::clone(&storage_shards),
+            account_shards: Arc::clone(&account_shards),
+        });
+
+        let slots: Vec<(Address, H256)> = (0u64..1024)
+            .map(|i| {
+                (
+                    Address::from_low_u64_be(i + 1),
+                    H256::from_low_u64_be(i + 1),
+                )
+            })
+            .collect();
+        let accounts: Vec<Address> = (0u64..128)
+            .map(|i| Address::from_low_u64_be(10_000 + i))
+            .collect();
+
+        // Cancel is `None` and deadline is `None`; ONLY `sealed` flips after shard 1 starts.
+        let outcome = store
+            .prefetch_trie_nodes_with_depth_ranges_checked_with_sealed(
+                &slots,
+                &accounts,
+                0..=8,
+                0..=8,
+                None,
+                Some(&sealed),
+                None,
+            )
+            .unwrap();
+        assert!(
+            !outcome.completed,
+            "mid-flight seal must mark prefetch incomplete so caller never marks keys walked"
+        );
+        assert!(
+            sealed.load(Ordering::Acquire),
+            "first storage shard must have triggered seal"
+        );
+        assert_eq!(
+            account_shards.load(Ordering::Acquire),
+            0,
+            "account table shards must never start after storage shard 1 sealed"
+        );
+
+        // Pre-sealed call on a fresh counter backend must start zero shards immediately.
+        let fresh_storage_shards = Arc::new(AtomicUsize::new(0));
+        let fresh_account_shards = Arc::new(AtomicUsize::new(0));
+        let mut pre_sealed_store = Store::new("", EngineType::InMemory).unwrap();
+        pre_sealed_store.backend = Arc::new(SealOnFirstShardBackend {
+            inner: Arc::clone(&pre_sealed_store.backend),
+            sealed: Arc::clone(&sealed),
+            storage_shards: Arc::clone(&fresh_storage_shards),
+            account_shards: Arc::clone(&fresh_account_shards),
+        });
+        let outcome2 = pre_sealed_store
+            .prefetch_trie_nodes_with_depth_ranges_checked_with_sealed(
+                &slots,
+                &accounts,
+                0..=8,
+                0..=8,
+                None,
+                Some(&sealed),
+                None,
+            )
+            .unwrap();
+        assert!(!outcome2.completed);
+        assert_eq!(fresh_storage_shards.load(Ordering::Acquire), 0);
+        assert_eq!(fresh_account_shards.load(Ordering::Acquire), 0);
+
+        // Deterministic ShardQueue test (2 workers => `speculative_worker_limit(2) == 1`):
+        // hold storage shard 0 while shard 1 is queued in the speculative lane, flip `sealed`,
+        // release shard 0, and assert queued shard 1 NEVER enters the backend.
+        let queue = Arc::new(ShardQueue::new_for_test(4, 2));
+        queue.started.store(2, Ordering::Release);
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let q = Arc::clone(&queue);
+                let tx = exit_tx.clone();
+                std::thread::spawn(move || {
+                    serve_shard_reads_inner(&q, false);
+                    let _ = tx.send(());
+                })
+            })
+            .collect();
+        let q_sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let expiry =
+            SpeculativeExpiry::from_parts_with_sealed(None, Some(Arc::clone(&q_sealed)), None);
+        let shard0_entered = Arc::new(std::sync::Barrier::new(2));
+        let shard0_release = Arc::new(std::sync::Barrier::new(2));
+        let shard1_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let q_for_run = Arc::clone(&queue);
+        let e0 = Arc::clone(&shard0_entered);
+        let r0 = Arc::clone(&shard0_release);
+        let s1 = Arc::clone(&shard1_ran);
+        let run_handle = std::thread::spawn(move || {
+            run_shards_on_queue_with_expiry(&q_for_run, 2, 2, false, &expiry, |i| {
+                if i == 0 {
+                    let entered = Arc::clone(&e0);
+                    let release = Arc::clone(&r0);
+                    Box::new(move || {
+                        entered.wait();
+                        release.wait();
+                        0usize
+                    })
+                } else {
+                    let ran = Arc::clone(&s1);
+                    Box::new(move || {
+                        ran.store(true, Ordering::Release);
+                        1usize
+                    })
+                }
+            })
+        });
+        shard0_entered.wait();
+        // Wait deterministically until shard 1 is enqueued in the speculative lane.
+        let wait_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while queue.slots().speculative.is_empty() {
+            assert!(
+                std::time::Instant::now() < wait_dl,
+                "shard 1 was not queued before timeout"
+            );
+            std::thread::yield_now();
+        }
+        q_sealed.store(true, Ordering::Release);
+        shard0_release.wait();
+        let out = run_handle.join().unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(
+            out[1].is_none(),
+            "queued storage shard 1 result must be None after sealed flips true"
+        );
+        {
+            let mut slots_guard = queue.slots();
+            slots_guard.closed = true;
+        }
+        queue.queued.notify_all();
+        for _ in 0..workers.len() {
+            exit_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker exit");
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(
+            !shard1_ran.load(Ordering::Acquire),
+            "queued storage shard 1 must never start after sealed flips true"
+        );
     }
 
     /// Writes `value` for `slot` into the on-disk storage trie of `account` at `storage_root`,

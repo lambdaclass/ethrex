@@ -60,7 +60,7 @@ fn account(
             balance: U256::from(balance),
             nonce,
         },
-        storage,
+        storage: storage.into(),
         has_storage,
         status,
         exists,

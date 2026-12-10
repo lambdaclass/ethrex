@@ -19,6 +19,44 @@ use std::{
 /// [`u64`]s that make up a [`U256`]
 const U64_PER_U256: usize = U256::MAX.0.len();
 
+/// 32-byte-aligned backing storage for the 1024-word (`32 KiB`) EVM stack.
+///
+/// Guarantees every 32-byte [`U256`] slot starts on a 32-byte boundary (never straddling a
+/// 64-byte cache line) under any global allocator, and exposes 32-byte alignment to LLVM.
+#[repr(C, align(32))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlignedStackValues(pub [U256; STACK_LIMIT]);
+
+impl std::ops::Deref for AlignedStackValues {
+    type Target = [U256; STACK_LIMIT];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AlignedStackValues {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl AsRef<[U256]> for AlignedStackValues {
+    #[inline(always)]
+    fn as_ref(&self) -> &[U256] {
+        &self.0
+    }
+}
+
+impl AsMut<[U256]> for AlignedStackValues {
+    #[inline(always)]
+    fn as_mut(&mut self) -> &mut [U256] {
+        &mut self.0
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 /// The EVM uses a stack-based architecture and does not use registers like some other VMs.
 ///
@@ -31,7 +69,7 @@ const U64_PER_U256: usize = U256::MAX.0.len();
 /// [`pop`](Self::pop) methods support working with multiple elements instead of a single one,
 /// reducing the number of checks performed on the stack.
 pub struct Stack {
-    pub values: Box<[U256; STACK_LIMIT]>,
+    pub values: Box<AlignedStackValues>,
     pub(crate) offset: usize,
 }
 
@@ -327,7 +365,7 @@ impl Stack {
 impl Default for Stack {
     fn default() -> Self {
         Self {
-            values: Box::new([U256::zero(); STACK_LIMIT]),
+            values: Box::new(AlignedStackValues([U256::zero(); STACK_LIMIT])),
             offset: STACK_LIMIT,
         }
     }
@@ -462,6 +500,7 @@ impl AccountBackupSnapshot {
 pub struct StateJournalCheckpoint {
     pub accounts_len: usize,
     pub slots_len: usize,
+    pub displaced_storage_len: usize,
     pub codes_len: usize,
     pub bal_checkpoint: Option<BlockAccessListCheckpoint>,
 }
@@ -478,16 +517,22 @@ pub struct StateJournalCheckpoint {
 pub struct StateJournal {
     pub accounts: Vec<(Address, AccountBackupSnapshot)>,
     pub slots: Vec<(Address, H256, U256)>,
+    /// Whole-account storage tables displaced by `SELFDESTRUCT` wipe/clear so
+    /// `rollback` / `undo_last_transaction` restores committed prior-tx slots and
+    /// pre-flush dirty baselines verbatim. Empty on >99.99% of transactions.
+    pub displaced_storage: Vec<(Address, crate::account::AccountStorage)>,
     pub inserted_code_hashes: Vec<H256>,
     /// Minimum index past which duplicate writes to the same key may be elided
     /// without crossing any live checkpoint.
     dedup_floor_accounts: usize,
     dedup_floor_slots: usize,
-    /// Monotonic epoch bumped on every checkpoint/rollback so `slot_dedup` bounds per-frame
-    /// slot journal entries to 1 per distinct slot without clearing on every frame.
-    dedup_epoch: u32,
+    /// Monotonic epoch bumped on every checkpoint/rollback so `SlotEntry::journal_epoch` and
+    /// `slot_dedup` bound per-frame slot journal entries to 1 per distinct slot without clearing
+    /// on every frame. Starts at `1` on tx start and saturates to `0` (disabling elision) on
+    /// `u32::MAX` overflow so a wrapped epoch can never alias an earlier frame in the same tx.
+    pub(crate) dedup_epoch: u32,
     /// Lazily initialized only when a single frame writes more than `LINEAR_DEDUP_LIMIT`
-    /// distinct slots between checkpoints (zero `RandomState` cost for typical frames).
+    /// distinct slots via the non-entry fallback path.
     slot_dedup: Option<SeededHashMap<(Address, H256), u32>>,
 }
 
@@ -501,11 +546,15 @@ impl StateJournal {
 
     #[inline]
     pub fn take_pooled() -> Self {
-        STATE_JOURNAL_POOL
+        let mut sj = STATE_JOURNAL_POOL
             .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
             .ok()
             .flatten()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Fresh tx has a new `tx_epoch`, so all `SlotEntry::journal_epoch` values will be
+        // reset to 0 on `sync_epoch(tx_epoch)` and restarting `dedup_epoch` at 1 is exact.
+        sj.dedup_epoch = 1;
+        sj
     }
 
     #[inline]
@@ -516,6 +565,9 @@ impl StateJournal {
         }
         if self.slots.capacity() > Self::MAX_POOLED_CAP {
             self.slots.shrink_to(256);
+        }
+        if self.displaced_storage.capacity() > 16 {
+            self.displaced_storage = Vec::new();
         }
         if self.inserted_code_hashes.capacity() > Self::MAX_POOLED_CAP {
             self.inserted_code_hashes.shrink_to(64);
@@ -535,13 +587,11 @@ impl StateJournal {
 
     #[inline(always)]
     fn bump_epoch(&mut self) {
-        self.dedup_epoch = self.dedup_epoch.wrapping_add(1);
         if self.dedup_epoch == 0 {
-            self.dedup_epoch = 1;
-            if let Some(map) = self.slot_dedup.as_mut() {
-                map.clear();
-            }
+            // Saturated after u32::MAX checkpoints in one tx; keep 0 (no elision) until `clear()`.
+            return;
         }
+        self.dedup_epoch = self.dedup_epoch.checked_add(1).unwrap_or(0);
     }
 
     #[inline(always)]
@@ -555,6 +605,7 @@ impl StateJournal {
         StateJournalCheckpoint {
             accounts_len: self.accounts.len(),
             slots_len: self.slots.len(),
+            displaced_storage_len: self.displaced_storage.len(),
             codes_len: self.inserted_code_hashes.len(),
             bal_checkpoint,
         }
@@ -596,6 +647,29 @@ impl StateJournal {
         ));
     }
 
+    /// O(1) slot-backup recording using the unified [`crate::account::SlotEntry::journal_epoch`]
+    /// field: avoids linear scans and secondary `slot_dedup` hash probes entirely.
+    ///
+    /// Caller MUST have already synced the entry's `tx_epoch` (`SlotEntry::sync_epoch`) so
+    /// stale `journal_epoch` values from prior transactions were reset to `0`.
+    #[inline(always)]
+    pub fn record_slot_with_entry(
+        &mut self,
+        address: Address,
+        key: H256,
+        current_value: U256,
+        entry_journal_epoch: &mut u32,
+    ) {
+        let epoch = self.dedup_epoch;
+        if epoch != 0 {
+            if *entry_journal_epoch == epoch {
+                return;
+            }
+            *entry_journal_epoch = epoch;
+        }
+        self.slots.push((address, key, current_value));
+    }
+
     #[inline(always)]
     pub fn record_slot(&mut self, address: Address, key: H256, current_value: U256) {
         let floor = self.dedup_floor_slots;
@@ -607,10 +681,7 @@ impl StateJournal {
             {
                 return;
             }
-            if frame_slots.len() == Self::LINEAR_DEDUP_LIMIT {
-                if self.dedup_epoch == 0 {
-                    self.dedup_epoch = 1;
-                }
+            if frame_slots.len() == Self::LINEAR_DEDUP_LIMIT && self.dedup_epoch != 0 {
                 let epoch = self.dedup_epoch;
                 let map = self.slot_dedup.get_or_insert_with(Default::default);
                 for &(a, k, _) in frame_slots {
@@ -621,13 +692,12 @@ impl StateJournal {
             self.slots.push((address, key, current_value));
             return;
         }
-        if self.dedup_epoch == 0 {
-            self.dedup_epoch = 1;
-        }
         let epoch = self.dedup_epoch;
-        let map = self.slot_dedup.get_or_insert_with(Default::default);
-        if map.insert((address, key), epoch) == Some(epoch) {
-            return;
+        if epoch != 0 {
+            let map = self.slot_dedup.get_or_insert_with(Default::default);
+            if map.insert((address, key), epoch) == Some(epoch) {
+                return;
+            }
         }
         self.slots.push((address, key, current_value));
     }
@@ -638,13 +708,30 @@ impl StateJournal {
     }
 
     #[inline]
+    pub fn record_displaced_storage(
+        &mut self,
+        address: Address,
+        storage: crate::account::AccountStorage,
+    ) {
+        if !storage.is_empty() || !storage.dirty_slots.is_empty() {
+            self.displaced_storage.push((address, storage));
+        }
+    }
+
+    #[inline]
     pub fn clear(&mut self) {
         self.accounts.clear();
         self.slots.clear();
+        self.displaced_storage.clear();
         self.inserted_code_hashes.clear();
         self.dedup_floor_accounts = 0;
         self.dedup_floor_slots = 0;
+        // Advance `dedup_epoch` rather than resetting to `1` so a logical `clear()` inside an
+        // existing VM/tx can never alias a `SlotEntry::journal_epoch` stamped earlier in the tx.
         self.bump_epoch();
+        if let Some(map) = self.slot_dedup.as_mut() {
+            map.clear();
+        }
     }
 
     /// Reverts all mutations recorded since `checkpoint` in reverse chronological order.
@@ -666,13 +753,32 @@ impl StateJournal {
                 }
             }
         }
+        for (address, mut storage) in self
+            .displaced_storage
+            .drain(checkpoint.displaced_storage_len..)
+            .rev()
+        {
+            storage.scrub_tx_flags_preserving_dirty();
+            if let Some(current_account) = db.current_accounts_state.get_mut(&address) {
+                let old_dirty = current_account.storage.dirty_slots.len();
+                let new_dirty = storage.dirty_slots.len();
+                current_account.storage = storage;
+                db.pending_dirty_slots = db
+                    .pending_dirty_slots
+                    .saturating_sub(old_dirty)
+                    .saturating_add(new_dirty);
+            }
+        }
         for (address, key, value) in self.slots.drain(checkpoint.slots_len..).rev() {
             let account = db
                 .current_accounts_state
                 .get_mut(&address)
                 .ok_or(InternalError::AccountNotFound)?;
-            account.storage.insert(key, value);
-            db.mark_storage_dirty(address, key);
+            let prev_len = account.storage.dirty_slots.len();
+            account.storage.write_slot(key, value, value);
+            if account.storage.dirty_slots.len() > prev_len {
+                db.pending_dirty_slots = db.pending_dirty_slots.saturating_add(1);
+            }
         }
         for code_hash in self
             .inserted_code_hashes
@@ -720,6 +826,17 @@ impl StateJournal {
                 .entry((address, key))
                 .or_insert(value);
         }
+        for (address, storage) in &self.displaced_storage {
+            if !backup
+                .displaced_account_storage
+                .iter()
+                .any(|(a, _)| a == address)
+            {
+                backup
+                    .displaced_account_storage
+                    .push((*address, storage.clone()));
+            }
+        }
         backup
             .inserted_code_hashes
             .extend_from_slice(&self.inserted_code_hashes);
@@ -733,6 +850,9 @@ pub struct CallFrameBackup {
     /// accounts and slots a frame touches are chosen by contract code.
     pub original_accounts_info: SeededHashMap<Address, LevmAccount>,
     pub original_account_storage_slots: SeededHashMap<(Address, H256), U256>,
+    /// Whole-account storage tables displaced by `SELFDESTRUCT` wipe/clear during the
+    /// transaction, restored before `original_account_storage_slots` in `restore_cache_state`.
+    pub displaced_account_storage: Vec<(Address, crate::account::AccountStorage)>,
     /// BAL checkpoint for EIP-7928 - used to restore state changes on revert
     /// while preserving touched_addresses.
     pub bal_checkpoint: Option<BlockAccessListCheckpoint>,
@@ -766,6 +886,7 @@ impl CallFrameBackup {
     pub fn clear(&mut self) {
         self.original_accounts_info.clear();
         self.original_account_storage_slots.clear();
+        self.displaced_account_storage.clear();
         self.bal_checkpoint = None;
         self.inserted_code_hashes.clear();
     }
@@ -779,6 +900,17 @@ impl CallFrameBackup {
             .extend(other.original_account_storage_slots);
         self.original_accounts_info
             .extend(other.original_accounts_info);
+        for (address, storage) in other.displaced_account_storage {
+            if let Some(slot) = self
+                .displaced_account_storage
+                .iter_mut()
+                .find(|(a, _)| *a == address)
+            {
+                slot.1 = storage;
+            } else {
+                self.displaced_account_storage.push((address, storage));
+            }
+        }
         self.inserted_code_hashes.extend(other.inserted_code_hashes);
         // Don't extend bal_checkpoint - it's specific to each call frame
     }
@@ -801,6 +933,16 @@ impl CallFrameBackup {
             self.original_account_storage_slots
                 .entry(slot_key)
                 .or_insert(value);
+        }
+        for (address, storage) in &other.displaced_account_storage {
+            if !self
+                .displaced_account_storage
+                .iter()
+                .any(|(a, _)| a == address)
+            {
+                self.displaced_account_storage
+                    .push((*address, storage.clone()));
+            }
         }
     }
 }
@@ -1112,5 +1254,27 @@ mod tests {
 
         let nonce = acc.original_accounts_info.get(&addr).map(|a| a.info.nonce);
         assert_eq!(nonce, Some(1));
+    }
+
+    #[test]
+    fn stack_backing_is_32_byte_aligned() {
+        assert_eq!(std::mem::align_of::<AlignedStackValues>(), 32);
+        assert_eq!(
+            std::mem::size_of::<AlignedStackValues>(),
+            STACK_LIMIT.saturating_mul(std::mem::size_of::<U256>())
+        );
+
+        let mut stack = Stack::default();
+        assert_eq!(stack.values.as_ptr().addr() & 31, 0);
+
+        let push_res = stack.push(U256::from(0xdead_beef_u64));
+        assert!(push_res.is_ok());
+
+        let cloned = stack.clone();
+        assert_eq!(cloned.values.as_ptr().addr() & 31, 0);
+        assert_eq!(
+            cloned.peek::<1>().ok().map(|s| s[0]),
+            Some(U256::from(0xdead_beef_u64))
+        );
     }
 }

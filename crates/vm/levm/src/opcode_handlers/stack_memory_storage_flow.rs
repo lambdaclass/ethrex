@@ -18,9 +18,12 @@
 //!   - `JUMPI`
 
 use crate::{
-    account::{AccountStatus, LevmAccount},
+    account::{
+        AccountStatus, LevmAccount, SLOT_FLAG_DIRTY, SLOT_FLAG_HAS_ORIGINAL,
+        SLOT_FLAG_READ_RECORDED, SLOT_FLAG_WARM,
+    },
     constants::WORD_SIZE_IN_BYTES_USIZE,
-    db::gen_db::{AccountSnapshot, GeneralizedDatabase},
+    db::gen_db::AccountSnapshot,
     errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost::{self, SSTORE_DEFAULT_DYNAMIC, SSTORE_STIPEND, STORAGE_CLEAR_REFUND_AMSTERDAM},
     memory::calculate_memory_size,
@@ -264,12 +267,58 @@ impl OpcodeHandler for OpSLoadHandler {
         let storage_slot_key = *vm.current_call_frame.stack.top_mut()?;
         let address = vm.current_call_frame.to;
         let key = u256_to_h256(storage_slot_key);
+        let tx_epoch = vm.tx_epoch;
+        let fork = vm.env.config.fork;
+
+        // Single-lookup fast path for slots already resident in `account.storage.entries`.
+        if let Some(account) = vm.db.current_accounts_state.get_mut(&address)
+            && let Some(entry) = account.storage.entries.get_mut(&key)
+        {
+            let was_warm_entry = entry.is_warm(tx_epoch);
+            let pre_warmed = !was_warm_entry
+                && vm.substate.has_access_list_slots
+                && vm.substate.is_slot_accessed(&address, &key);
+            let was_cold = !was_warm_entry && !pre_warmed;
+
+            vm.current_call_frame
+                .increase_consumed_gas(gas_cost::sload(was_cold, fork)?)?;
+
+            entry.sync_epoch(tx_epoch);
+            entry.flags |= SLOT_FLAG_WARM;
+            if was_cold && !vm.substate.checkpoints.is_empty() {
+                vm.substate
+                    .journal
+                    .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
+            }
+            let value = entry.current;
+            if (entry.flags & SLOT_FLAG_READ_RECORDED) == 0
+                && !vm.db.reads_paused
+                && let Some(reads) = vm.db.tx_reads.as_mut()
+            {
+                reads.slots.entry((address, key)).or_insert(value);
+                entry.flags |= SLOT_FLAG_READ_RECORDED;
+            }
+
+            // Record to BAL AFTER gas check passes per EIP-7928
+            vm.record_storage_slot_to_bal(address, storage_slot_key);
+
+            // EIP-8141 mempool validation-trace: SLOAD restricted to the sender's storage.
+            if vm.validation_observer.active {
+                vm.validation_check_sload(address, key);
+            }
+
+            *vm.current_call_frame.stack.top_mut()? = value;
+            return Ok(OpcodeResult::Continue);
+        }
+
+        // Cold-in-block DB miss: check access list for pre-warming, charge gas BEFORE
+        // hitting the backing store or recording BAL/tx_reads, then populate a warm `SlotEntry`.
+        let pre_warmed =
+            vm.substate.has_access_list_slots && vm.substate.is_slot_accessed(&address, &key);
+        let was_cold = !pre_warmed;
 
         vm.current_call_frame
-            .increase_consumed_gas(gas_cost::sload(
-                vm.substate.add_accessed_slot(address, key),
-                vm.env.config.fork,
-            )?)?;
+            .increase_consumed_gas(gas_cost::sload(was_cold, fork)?)?;
 
         // Record to BAL AFTER gas check passes per EIP-7928
         vm.record_storage_slot_to_bal(address, storage_slot_key);
@@ -279,7 +328,14 @@ impl OpcodeHandler for OpSLoadHandler {
             vm.validation_check_sload(address, key);
         }
 
-        let value = vm.get_storage_value(address, key)?;
+        let value = vm
+            .db
+            .fetch_and_insert_warm_slot(address, key, tx_epoch, None)?;
+        if was_cold && !vm.substate.checkpoints.is_empty() {
+            vm.substate
+                .journal
+                .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
+        }
         *vm.current_call_frame.stack.top_mut()? = value;
 
         Ok(OpcodeResult::Continue)
@@ -306,6 +362,7 @@ impl OpcodeHandler for OpSStoreHandler {
         let [storage_slot_key, value] = *vm.current_call_frame.stack.pop()?;
         let to = vm.current_call_frame.to;
         let key = u256_to_h256(storage_slot_key);
+        let tx_epoch = vm.tx_epoch;
 
         if fork >= Fork::Amsterdam {
             // EIP-8038 prices the cold storage access independently of the 2300
@@ -315,7 +372,7 @@ impl OpcodeHandler for OpSStoreHandler {
             // `max(access_cost, SSTORE_STIPEND + 1)` per EELS `check_gas`
             // (amsterdam/vm/instructions/storage.py::sstore), and only mark the
             // slot accessed / record the BAL read once this gate passes.
-            let is_cold = !vm.substate.is_slot_accessed(&to, &key);
+            let is_cold = !vm.is_storage_slot_accessed(&to, &key);
             let access_cost = if is_cold {
                 gas_cost::cold_storage_access_cost(fork)
             } else {
@@ -329,9 +386,9 @@ impl OpcodeHandler for OpSStoreHandler {
                 .check_gas(access_cost.max(sstore_stipend_floor))?;
         }
 
-        // Single-lookup fast path for resident storage slots: keep the account and slot entry
-        // borrowed via safe field splitting through gas & refund computation, then write `*slot`
-        // in place without repeating the account and storage hash lookups.
+        // Single-lookup fast path for resident storage slots: keep the account and unified
+        // `SlotEntry` borrowed via safe field splitting through gas & refund computation, then
+        // update `*entry` in place without repeating any account, storage, or access-set lookups.
         if !vm.validation_observer.active
             && let Some(account) = vm.db.current_accounts_state.get_mut(&to)
         {
@@ -342,15 +399,49 @@ impl OpcodeHandler for OpSStoreHandler {
                 status,
                 exists,
             } = account;
-            if let Some(slot_mut) = storage.get_mut(&key) {
-                let current_value = *slot_mut;
-                if !vm.db.reads_paused
+            if let Some(entry) = storage.entries.get_mut(&key) {
+                let current_value = entry.current;
+                let was_warm_entry = entry.is_warm(tx_epoch);
+                let pre_warmed = !was_warm_entry
+                    && vm.substate.has_access_list_slots
+                    && vm.substate.is_slot_accessed(&to, &key);
+                let storage_slot_was_cold = !was_warm_entry && !pre_warmed;
+
+                entry.sync_epoch(tx_epoch);
+                if (entry.flags & SLOT_FLAG_WARM) == 0 {
+                    entry.flags |= SLOT_FLAG_WARM;
+                    if storage_slot_was_cold && !vm.substate.checkpoints.is_empty() {
+                        vm.substate
+                            .journal
+                            .push(crate::vm::SubstateJournalEntry::AccessedSlot(to, key));
+                    }
+                }
+                let original_value = if (entry.flags & SLOT_FLAG_HAS_ORIGINAL) != 0 {
+                    vm.substate
+                        .tx_originals
+                        .get(
+                            usize::try_from(entry.original_idx)
+                                .map_err(|_| InternalError::Slicing)?,
+                        )
+                        .copied()
+                        .ok_or(InternalError::Slicing)?
+                } else {
+                    entry.original_idx = vm.substate.record_tx_original(current_value)?;
+                    entry.flags |= SLOT_FLAG_HAS_ORIGINAL;
+                    if !vm.substate.checkpoints.is_empty() {
+                        vm.substate
+                            .journal
+                            .push(crate::vm::SubstateJournalEntry::SlotOriginal(to, key));
+                    }
+                    current_value
+                };
+                if (entry.flags & SLOT_FLAG_READ_RECORDED) == 0
+                    && !vm.db.reads_paused
                     && let Some(reads) = vm.db.tx_reads.as_mut()
                 {
                     reads.slots.entry((to, key)).or_insert(current_value);
+                    entry.flags |= SLOT_FLAG_READ_RECORDED;
                 }
-                let (original_value, storage_slot_was_cold) =
-                    vm.substate.access_slot_for_sstore(to, key, current_value);
 
                 if let Some(recorder) = vm.db.bal_recorder.as_mut() {
                     recorder.record_storage_read(to, storage_slot_key);
@@ -422,7 +513,12 @@ impl OpcodeHandler for OpSStoreHandler {
                             None => return Err(InternalError::Overflow.into()),
                         }
 
-                        vm.state_journal.record_slot(to, key, current_value);
+                        vm.state_journal.record_slot_with_entry(
+                            to,
+                            key,
+                            current_value,
+                            &mut entry.journal_epoch,
+                        );
                         if let Some(recorder) = vm.db.bal_recorder.as_mut() {
                             recorder.capture_pre_storage(to, storage_slot_key, current_value);
                             recorder.record_storage_write(to, storage_slot_key, value);
@@ -464,14 +560,12 @@ impl OpcodeHandler for OpSStoreHandler {
                             *status = AccountStatus::DestroyedModified;
                         }
                         *exists = true;
-                        *slot_mut = value;
-                        GeneralizedDatabase::mark_storage_dirty_parts(
-                            vm.db.track_dirty_storage,
-                            &mut vm.db.dirty_storage_overflowed,
-                            &mut vm.db.dirty_storage,
-                            to,
-                            key,
-                        );
+                        if (entry.flags & SLOT_FLAG_DIRTY) == 0 {
+                            entry.flags |= SLOT_FLAG_DIRTY;
+                            storage.dirty_slots.push((key, current_value));
+                            vm.db.pending_dirty_slots = vm.db.pending_dirty_slots.saturating_add(1);
+                        }
+                        entry.current = value;
                     }
                     return Ok(OpcodeResult::Continue);
                 }

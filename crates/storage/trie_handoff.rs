@@ -139,6 +139,11 @@ pub struct PrewarmedTrieHandoff {
     state_nodes: AtomicUsize,
     storage_nodes: AtomicUsize,
     bytes_used: AtomicUsize,
+    /// Latched once any admission hits `HandoffInsertOutcome::BudgetFull` so `has_budget()`
+    /// stops returning `true` when `bytes_used` sits slightly below `max_bytes` (e.g. `16,383 /
+    /// 16,384 KiB` on constrained hosts), stopping further trie-handoff sweeps cleanly without
+    /// issuing wasted RocksDB reads.
+    budget_exhausted: AtomicBool,
     max_nodes: usize,
     max_bytes: usize,
     /// Lock-free 16,384-bit (2 KiB, k=3 probes) Bloom filter of storage owners that have at
@@ -288,6 +293,7 @@ impl PrewarmedTrieHandoff {
             state_nodes: AtomicUsize::new(0),
             storage_nodes: AtomicUsize::new(0),
             bytes_used: AtomicUsize::new(0),
+            budget_exhausted: AtomicBool::new(false),
             max_nodes,
             max_bytes,
             storage_owner_bloom: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
@@ -453,7 +459,8 @@ impl PrewarmedTrieHandoff {
 
     #[inline]
     pub fn has_budget(&self) -> bool {
-        self.nodes_used.load(Ordering::Relaxed) < self.max_nodes
+        !self.budget_exhausted.load(Ordering::Acquire)
+            && self.nodes_used.load(Ordering::Relaxed) < self.max_nodes
             && self.bytes_used.load(Ordering::Relaxed) < self.max_bytes
     }
 
@@ -478,6 +485,7 @@ impl PrewarmedTrieHandoff {
         let mut cur_nodes = self.nodes_used.load(Ordering::Acquire);
         loop {
             let Some(next) = cur_nodes.checked_add(1).filter(|&n| n <= self.max_nodes) else {
+                self.budget_exhausted.store(true, Ordering::Release);
                 return false;
             };
             match self.nodes_used.compare_exchange_weak(
@@ -497,6 +505,7 @@ impl PrewarmedTrieHandoff {
                 .filter(|&b| b <= self.max_bytes)
             else {
                 self.nodes_used.fetch_sub(1, Ordering::AcqRel);
+                self.budget_exhausted.store(true, Ordering::Release);
                 return false;
             };
             match self.bytes_used.compare_exchange_weak(
@@ -2770,5 +2779,42 @@ mod tests {
         assert_eq!(failed, vec![true]);
         assert_eq!(terminal, vec![false]);
         assert!(out_children.is_empty());
+    }
+
+    #[test]
+    fn budget_exhausted_latch_prevents_has_budget_spin_below_byte_cap() {
+        let leaf = Node::Leaf(ethrex_trie::node::LeafNode::new(
+            Nibbles::from_hex(vec![1, 2, 16]),
+            vec![0xAB; 256],
+        ));
+        let per_entry_heap =
+            PrewarmedTrieHandoff::estimate_node_heap_bytes(&leaf).unwrap() + alloc_size_bound(2);
+        let table_4 = buckets_table_bytes::<Box<[u8]>, (H256, Node)>(4);
+        // Leave `per_entry_heap - 1` slack bytes after inserting 1 node so `bytes_used < max_bytes`
+        // yet a 2nd node cannot fit.
+        let tight_bytes = table_4 + per_entry_heap + (per_entry_heap - 1);
+        let handoff = PrewarmedTrieHandoff::with_limits(H256::from_low_u64_be(99), 64, tight_bytes);
+
+        let (_, auth0) = make_auth_node(&leaf, false);
+        assert_eq!(
+            handoff.insert_node(None, &[0, 0], auth0),
+            HandoffInsertOutcome::Inserted
+        );
+        assert!(handoff.has_budget());
+        assert!(handoff.estimated_bytes() < tight_bytes);
+
+        let (_, auth1) = make_auth_node(&leaf, false);
+        assert_eq!(
+            handoff.insert_node(None, &[0, 1], auth1),
+            HandoffInsertOutcome::BudgetFull
+        );
+        assert!(
+            handoff.estimated_bytes() < tight_bytes,
+            "rejected insert must not inflate bytes_used"
+        );
+        assert!(
+            !handoff.has_budget(),
+            "budget_exhausted latch must flip has_budget() false immediately after BudgetFull"
+        );
     }
 }

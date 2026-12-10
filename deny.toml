@@ -98,6 +98,16 @@ allow-git = [
   "https://github.com/Plonky3/Plonky3.git",
   "https://github.com/axiom-crypto/openvm-kzg.git",
   "https://github.com/lambdaclass/lambdaworks.git",
+  # TEMPORARY FORK (remove once upstreamed or replaced by ethrexdb):
+  # Allows the `[patch.crates-io]` pin for `librocksdb-sys` carrying the minimal upstream
+  # RocksDB 10.4.2 C++20 `io_uring` coroutine hardening patches and minimal header-only
+  # `<coroutine>` shim (seccomp `EPERM` fallback, refcounted mutex-guarded `PosixIOUring`,
+  # `-EINTR` retry, `sqe == nullptr` guard, short-read completion loop, `extern "C"`
+  # termination barrier, and scoped Linux `io-uring` coroutine build). Future engineers/agents upgrading `rocksdb` / `librocksdb-sys` should
+  # check whether these fixes have landed upstream in `facebook/rocksdb` +
+  # `rust-rocksdb/rust-rocksdb` and drop both this entry and the `[patch.crates-io]` pin in
+  # `Cargo.toml` as soon as they have (or once `ethrexdb` owns live state).
+  "https://github.com/lambdaclass/rust-rocksdb.git",
   "https://github.com/openvm-org/openvm.git",
   "https://github.com/yetanotherco/aligned_layer",
 ]

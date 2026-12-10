@@ -139,7 +139,7 @@ fn destroyed_modified_with(slot: H256, value: U256) -> LevmAccount {
             balance: U256::zero(),
             nonce: 1,
         },
-        storage,
+        storage: storage.into(),
         // Trie storage was wiped on destruction; only in-block writes are valid.
         has_storage: false,
         status: AccountStatus::DestroyedModified,

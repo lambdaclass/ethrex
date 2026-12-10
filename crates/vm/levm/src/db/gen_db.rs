@@ -15,8 +15,10 @@ use ethrex_common::types::block_access_list::{
 use ethrex_common::utils::ZERO_U256;
 
 use super::Database;
-use crate::account::AccountStatus;
-use crate::account::LevmAccount;
+use crate::account::{
+    AccountStatus, LevmAccount, SLOT_FLAG_DIRTY, SLOT_FLAG_HAS_ORIGINAL, SLOT_FLAG_READ_RECORDED,
+    SLOT_FLAG_WARM, SlotEntry,
+};
 use crate::call_frame::CallFrameBackup;
 use crate::errors::InternalError;
 use crate::errors::VMError;
@@ -360,7 +362,7 @@ impl DeployedCodeCache {
 /// harvested off-critical-path on the drop thread. Cloning a `GeneralizedDatabase` starts with an
 /// empty pool so sibling clones never duplicate idle buffers.
 #[derive(Default)]
-struct StorageMapPool(Vec<SeededHashMap<H256, U256>>);
+struct StorageMapPool(Vec<SeededHashMap<H256, SlotEntry>>);
 
 impl Clone for StorageMapPool {
     fn clone(&self) -> Self {
@@ -369,7 +371,7 @@ impl Clone for StorageMapPool {
 }
 
 #[inline]
-fn ensure_storage_map(storage: &mut SeededHashMap<H256, U256>, pool: &mut StorageMapPool) {
+fn ensure_storage_map(storage: &mut SeededHashMap<H256, SlotEntry>, pool: &mut StorageMapPool) {
     if storage.capacity() == 0
         && let Some(recycled) = pool.0.pop()
     {
@@ -387,17 +389,13 @@ pub struct GeneralizedDatabase {
     /// `get_state_transitions_tx` flush, keeping per-flush scans O(dirty) while read-only
     /// and previously flushed accounts stay warm in `current_accounts_state`.
     pub(crate) dirty_accounts: Vec<Address>,
-    /// `(address, slot)` pairs written since the last `get_state_transitions_tx` flush so
-    /// streaming diffs inspect only mutated slots and keep read-only slots warm across flushes.
-    /// Auto-compacted and hard-capped at `MAX_DIRTY_STORAGE_LOG` entries so repeated hot-slot
-    /// writes or massive bursts never grow unboundedly.
-    pub(crate) dirty_storage: Vec<(Address, H256)>,
-    /// Set if a single flush window exceeds `MAX_DIRTY_STORAGE_LOG` distinct mutated slots,
-    /// falling back to scanning `new_state_account.storage` for that flush.
-    pub(crate) dirty_storage_overflowed: bool,
-    /// Enables `dirty_storage` logging for callers that use streaming `get_state_transitions_tx`
-    /// flushes. Non-streaming paths (e.g. payload building, speculative warming, parallel BAL)
-    /// leave this disabled so hot-slot writes do not accumulate an unread write log.
+    /// Exact count of distinct dirty storage slots currently pending across all accounts
+    /// since the last `get_state_transitions_tx` / `get_state_transitions` flush.
+    pub(crate) pending_dirty_slots: usize,
+    /// Monotonic transaction epoch stamped onto [`SlotEntry::tx_epoch`] so resetting all
+    /// tx-local warmth/original/read flags between transactions is O(1). Never `0`.
+    pub(crate) tx_epoch: u32,
+    /// Preserved for compatibility with streaming callers (`enable_streaming_dirty_storage`).
     pub(crate) track_dirty_storage: bool,
     /// Shared read-only base state (pre-block snapshot of system-touched addresses for
     /// parallel groups, captured from `initial_accounts_state` after `prepare_block`).
@@ -467,7 +465,6 @@ pub struct DeferredDatabaseCaches {
     current_accounts_state: CacheDB,
     initial_accounts_state: CacheDB,
     dirty_accounts: Vec<Address>,
-    dirty_storage: Vec<(Address, H256)>,
     shared_base: Option<Arc<CacheDB>>,
     codes: SeededHashMap<H256, Code>,
     bal_seeded_code_hashes: SeededHashSet<H256>,
@@ -477,7 +474,7 @@ pub struct DeferredDatabaseCaches {
     current_accounts_peak_cap: usize,
     codes_peak_cap: usize,
     parent_storage_meta_peak_cap: usize,
-    storage_map_pool: Vec<SeededHashMap<H256, U256>>,
+    storage_map_pool: Vec<SeededHashMap<H256, SlotEntry>>,
 }
 
 impl DeferredDatabaseCaches {
@@ -490,11 +487,6 @@ impl DeferredDatabaseCaches {
                 .capacity()
                 .saturating_mul(core::mem::size_of::<Address>()),
         )
-        .checked_add(super::alloc_size_bound(
-            self.dirty_storage
-                .capacity()
-                .saturating_mul(core::mem::size_of::<(Address, H256)>()),
-        ))?
         .checked_add(super::hash_map_table_bytes::<H256, Code>(
             self.codes_peak_cap.max(self.codes.capacity()),
         ))?
@@ -523,7 +515,7 @@ impl DeferredDatabaseCaches {
         .checked_add(super::alloc_size_bound(
             self.storage_map_pool
                 .capacity()
-                .saturating_mul(core::mem::size_of::<SeededHashMap<H256, U256>>()),
+                .saturating_mul(core::mem::size_of::<SeededHashMap<H256, SlotEntry>>()),
         ))?;
         if let Some(base) = self.shared_base.as_deref() {
             total = total
@@ -557,7 +549,9 @@ impl DeferredDatabaseCaches {
             }
         }
         for map in &self.storage_map_pool {
-            total = total.checked_add(super::hash_map_table_bytes::<H256, U256>(map.capacity()))?;
+            total = total.checked_add(super::hash_map_table_bytes::<H256, SlotEntry>(
+                map.capacity(),
+            ))?;
             if total > budget {
                 return None;
             }
@@ -604,7 +598,6 @@ impl DeferredDatabaseCaches {
             mut current_accounts_state,
             mut initial_accounts_state,
             mut dirty_accounts,
-            mut dirty_storage,
             shared_base,
             mut codes,
             mut bal_seeded_code_hashes,
@@ -630,7 +623,7 @@ impl DeferredDatabaseCaches {
                 .min(MAX_POOLED_STORAGE_MAPS),
         );
         let mut harvested_bytes = 0usize;
-        let mut try_harvest = |mut storage: SeededHashMap<H256, U256>| {
+        let mut try_harvest = |mut storage: SeededHashMap<H256, SlotEntry>| {
             // Normalize (`drain()` clears entries and resets hashbrown growth_left) BEFORE
             // inspecting `capacity()` so tombstones never understate the retained allocation.
             let _ = storage.drain();
@@ -641,7 +634,7 @@ impl DeferredDatabaseCaches {
                 drop(storage);
                 return;
             }
-            let table_bytes = super::hash_map_table_bytes::<H256, U256>(cap);
+            let table_bytes = super::hash_map_table_bytes::<H256, SlotEntry>(cap);
             let Some(next_bytes) = harvested_bytes.checked_add(table_bytes) else {
                 drop(storage);
                 return;
@@ -658,10 +651,10 @@ impl DeferredDatabaseCaches {
             try_harvest(map);
         }
         for (_, account) in current_accounts_state.drain() {
-            try_harvest(account.storage);
+            try_harvest(account.storage.into_map());
         }
         for (_, account) in initial_accounts_state.drain() {
-            try_harvest(account.storage);
+            try_harvest(account.storage.into_map());
         }
 
         // Normalize deletion-capable tables (`drain()`) before applying retention caps. If a
@@ -725,19 +718,11 @@ impl DeferredDatabaseCaches {
             dirty_accounts.clear();
             dirty_accounts
         };
-        let dirty_storage = if dirty_storage.capacity() > MAX_RECYCLED_DIRTY_STORAGE_CAP {
-            drop(dirty_storage);
-            Vec::new()
-        } else {
-            dirty_storage.clear();
-            dirty_storage
-        };
 
         let recycled = RecycledDatabaseCaches {
             current_accounts_state,
             initial_accounts_state,
             dirty_accounts,
-            dirty_storage,
             codes,
             bal_seeded_code_hashes,
             code_metadata,
@@ -762,8 +747,6 @@ const MAX_RECYCLED_ACCOUNTS_CAP: usize = 4_096;
 const MAX_RECYCLED_CODES_CAP: usize = 2_048;
 /// Hard capacity ceiling for recycled `dirty_accounts` vector.
 const MAX_RECYCLED_DIRTY_ACCOUNTS_CAP: usize = 1_024;
-/// Hard capacity ceiling for recycled `dirty_storage` vector.
-const MAX_RECYCLED_DIRTY_STORAGE_CAP: usize = 8_192;
 /// Minimum capacity for a `LevmAccount.storage` map to be worth recycling.
 const MIN_POOLED_STORAGE_MAP_CAP: usize = 4;
 /// Maximum capacity for a single recycled `LevmAccount.storage` map (outliers drop normally).
@@ -777,12 +760,11 @@ struct RecycledDatabaseCaches {
     current_accounts_state: CacheDB,
     initial_accounts_state: CacheDB,
     dirty_accounts: Vec<Address>,
-    dirty_storage: Vec<(Address, H256)>,
     codes: SeededHashMap<H256, Code>,
     bal_seeded_code_hashes: SeededHashSet<H256>,
     code_metadata: SeededHashMap<H256, CodeMetadata>,
     parent_storage_meta: SeededHashMap<Address, super::StorageRootHint>,
-    storage_map_pool: Vec<SeededHashMap<H256, U256>>,
+    storage_map_pool: Vec<SeededHashMap<H256, SlotEntry>>,
 }
 
 impl RecycledDatabaseCaches {
@@ -790,7 +772,6 @@ impl RecycledDatabaseCaches {
         self.current_accounts_state.is_empty()
             && self.initial_accounts_state.is_empty()
             && self.dirty_accounts.is_empty()
-            && self.dirty_storage.is_empty()
             && self.codes.is_empty()
             && self.bal_seeded_code_hashes.is_empty()
             && self.code_metadata.is_empty()
@@ -813,8 +794,15 @@ const _: fn() = || {
 fn cache_db_entries_bytes_bounded(db: &CacheDB, budget: usize) -> Option<usize> {
     let mut total = 0usize;
     for account in db.values() {
-        total = total.checked_add(super::hash_map_table_bytes::<H256, U256>(
+        total = total.checked_add(super::hash_map_table_bytes::<H256, SlotEntry>(
             account.storage.capacity(),
+        ))?;
+        total = total.checked_add(super::alloc_size_bound(
+            account
+                .storage
+                .dirty_slots
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(H256, U256)>()),
         ))?;
         if total > budget {
             return None;
@@ -833,8 +821,8 @@ impl GeneralizedDatabase {
             current_accounts_state,
             initial_accounts_state,
             dirty_accounts,
-            dirty_storage,
-            dirty_storage_overflowed: _,
+            pending_dirty_slots: _,
+            tx_epoch: _,
             track_dirty_storage: _,
             shared_base,
             codes,
@@ -874,7 +862,6 @@ impl GeneralizedDatabase {
             current_accounts_state,
             initial_accounts_state,
             dirty_accounts,
-            dirty_storage,
             shared_base,
             codes,
             bal_seeded_code_hashes,
@@ -894,8 +881,8 @@ impl GeneralizedDatabase {
             current_accounts_state: Default::default(),
             initial_accounts_state: Default::default(),
             dirty_accounts: Vec::new(),
-            dirty_storage: Vec::new(),
-            dirty_storage_overflowed: false,
+            pending_dirty_slots: 0,
+            tx_epoch: 1,
             track_dirty_storage: false,
             shared_base: None,
             tx_backup: None,
@@ -920,6 +907,28 @@ impl GeneralizedDatabase {
         }
     }
 
+    /// Advances the monotonic transaction epoch so every [`SlotEntry`] in `current_accounts_state`
+    /// starts cold, un-originaled, and un-read-recorded in O(1) without clearing any maps.
+    #[inline]
+    pub(crate) fn begin_tx(&mut self) -> u32 {
+        self.tx_epoch = self.tx_epoch.wrapping_add(1);
+        if self.tx_epoch == 0 {
+            self.tx_epoch = 1;
+            for acc in self.current_accounts_state.values_mut() {
+                for entry in acc.storage.entries.values_mut() {
+                    entry.tx_epoch = 0;
+                    entry.journal_epoch = 0;
+                    entry.original_idx = 0;
+                    entry.flags &= SLOT_FLAG_DIRTY;
+                }
+            }
+            for acc in self.initial_accounts_state.values_mut() {
+                acc.storage.scrub_tx_metadata();
+            }
+        }
+        self.tx_epoch
+    }
+
     /// Creates a [`GeneralizedDatabase`] reusing pre-cleared, capacity-capped backing tables and
     /// harvested `LevmAccount.storage` maps from the bounded recycler when available, falling back
     /// to [`Self::new`] when empty.
@@ -936,7 +945,6 @@ impl GeneralizedDatabase {
             current_accounts_state,
             initial_accounts_state,
             dirty_accounts,
-            dirty_storage,
             codes,
             bal_seeded_code_hashes,
             code_metadata,
@@ -951,8 +959,8 @@ impl GeneralizedDatabase {
             current_accounts_state,
             initial_accounts_state,
             dirty_accounts,
-            dirty_storage,
-            dirty_storage_overflowed: false,
+            pending_dirty_slots: 0,
+            tx_epoch: 1,
             track_dirty_storage: false,
             shared_base: None,
             tx_backup: None,
@@ -997,8 +1005,8 @@ impl GeneralizedDatabase {
             current_accounts_state: CacheDB::with_capacity_and_hasher(capacity, Default::default()),
             initial_accounts_state: Default::default(),
             dirty_accounts: Vec::new(),
-            dirty_storage: Vec::new(),
-            dirty_storage_overflowed: false,
+            pending_dirty_slots: 0,
+            tx_epoch: 1,
             track_dirty_storage: false,
             shared_base: Some(shared_base),
             tx_backup: None,
@@ -1076,8 +1084,8 @@ impl GeneralizedDatabase {
             current_accounts_state: levm_accounts.clone(),
             initial_accounts_state: levm_accounts,
             dirty_accounts,
-            dirty_storage: Vec::new(),
-            dirty_storage_overflowed: false,
+            pending_dirty_slots: 0,
+            tx_epoch: 1,
             track_dirty_storage: false,
             shared_base: None,
             tx_backup: None,
@@ -1193,10 +1201,12 @@ impl GeneralizedDatabase {
         // never reached. Carrying the storage on the clone keeps those committed slots in
         // `current`, where the `account.storage` hit precedes the early-return.
         if let Some(account) = self.initial_accounts_state.get(&address) {
-            let clone = match account.status {
+            let mut clone = match account.status {
                 AccountStatus::Destroyed | AccountStatus::DestroyedModified => account.clone(),
                 _ => account.clone_without_storage(),
             };
+            // Imported baseline entries must always be tx-neutral (tx_epoch = 0, no tx flags).
+            clone.storage.scrub_tx_metadata();
             if mark_dirty || !clone.is_unmodified() {
                 self.dirty_accounts.push(address);
             }
@@ -1257,20 +1267,24 @@ impl GeneralizedDatabase {
         }
 
         // Check shared_base (read-only pre-block snapshot) before hitting store.
+        // Clone info-only for live accounts so `lazy_bal` prefix writes always take
+        // precedence over `shared_base` storage misses, and scrub tx metadata on any
+        // cloned destroyed-account storage so imported entries never alias `tx_epoch`.
         if let Some(ref base) = self.shared_base
             && let Some(account) = base.get(&address)
         {
-            let account = account.clone();
+            let mut clone = match account.status {
+                AccountStatus::Destroyed | AccountStatus::DestroyedModified => account.clone(),
+                _ => account.clone_without_storage(),
+            };
+            clone.storage.scrub_tx_metadata();
             if !self.skip_initial_tracking {
-                self.initial_accounts_state.insert(address, account.clone());
+                self.initial_accounts_state.insert(address, clone.clone());
             }
-            if mark_dirty || !account.is_unmodified() {
+            if mark_dirty || !clone.is_unmodified() {
                 self.dirty_accounts.push(address);
             }
-            return Ok(self
-                .current_accounts_state
-                .entry(address)
-                .or_insert(account));
+            return Ok(self.current_accounts_state.entry(address).or_insert(clone));
         }
 
         // Store fallback.
@@ -1308,130 +1322,114 @@ impl GeneralizedDatabase {
             .or_insert(account))
     }
 
-    /// Maximum `(address, key)` entries buffered in `dirty_storage` before compacting or
-    /// falling back to a full per-account storage scan for the current flush (~200 KiB cap).
-    const MAX_DIRTY_STORAGE_LOG: usize = 4096;
-
     #[inline]
     pub fn pending_dirty_storage_len(&self) -> usize {
-        if self.dirty_storage_overflowed {
-            Self::MAX_DIRTY_STORAGE_LOG
-        } else {
-            self.dirty_storage.len()
-        }
+        self.pending_dirty_slots
     }
 
-    /// Opts this database into write-only dirty-slot tracking for streaming
-    /// [`Self::get_state_transitions_tx`] flushes. Seeds any already-present non-unmodified
-    /// storage entries so enabling after pre-population remains exact.
+    /// Opts this database into streaming dirty-slot tracking for
+    /// [`Self::get_state_transitions_tx`] flushes.
     pub fn enable_streaming_dirty_storage(&mut self) {
-        if self.track_dirty_storage {
-            return;
-        }
         self.track_dirty_storage = true;
-        self.dirty_storage_overflowed = false;
-        for (&addr, acc) in &self.current_accounts_state {
-            if !acc.is_unmodified() {
-                for &key in acc.storage.keys() {
-                    if self.dirty_storage.len() >= Self::MAX_DIRTY_STORAGE_LOG {
-                        self.dirty_storage.clear();
-                        self.dirty_storage_overflowed = true;
-                        return;
-                    }
-                    self.dirty_storage.push((addr, key));
-                }
-            }
-        }
     }
 
-    /// Records that `(address, key)` was mutated in `current_accounts_state` since the last
-    /// streaming flush so `get_state_transitions_tx` diffs only written slots. Active only when
-    /// streaming dirty-slot tracking has been enabled via [`Self::enable_streaming_dirty_storage`].
-    #[inline(always)]
-    pub(crate) fn mark_storage_dirty_parts(
-        track_dirty_storage: bool,
-        dirty_storage_overflowed: &mut bool,
-        dirty_storage: &mut Vec<(Address, H256)>,
+    /// Writes `new_value` to `(address, key)` in `current_accounts_state`, recording the
+    /// pre-flush baseline into `account.storage.dirty_slots` on the first mutation since
+    /// the last flush and updating `pending_dirty_slots`.
+    #[inline]
+    pub fn write_storage_slot(
+        &mut self,
         address: Address,
         key: H256,
-    ) {
-        if !track_dirty_storage || *dirty_storage_overflowed {
-            return;
+        new_value: U256,
+        baseline: U256,
+    ) -> Result<(), InternalError> {
+        let account = self.get_account_mut(address)?;
+        let prev_len = account.storage.dirty_slots.len();
+        account.storage.write_slot(key, new_value, baseline);
+        if account.storage.dirty_slots.len() > prev_len {
+            self.pending_dirty_slots = self.pending_dirty_slots.saturating_add(1);
         }
-        if dirty_storage.last() == Some(&(address, key)) {
-            return;
-        }
-        if dirty_storage.len() >= Self::MAX_DIRTY_STORAGE_LOG {
-            dirty_storage.sort_unstable();
-            dirty_storage.dedup();
-            // Require reclaiming at least half the log so a flush near capacity cannot repeatedly
-            // compact on every write; otherwise fall back to scanning account storage for this flush.
-            if dirty_storage.len() > Self::MAX_DIRTY_STORAGE_LOG / 2 {
-                dirty_storage.clear();
-                *dirty_storage_overflowed = true;
-                return;
-            }
-        }
-        dirty_storage.push((address, key));
+        Ok(())
     }
 
-    #[inline(always)]
-    pub fn mark_storage_dirty(&mut self, address: Address, key: H256) {
-        Self::mark_storage_dirty_parts(
-            self.track_dirty_storage,
-            &mut self.dirty_storage_overflowed,
-            &mut self.dirty_storage,
-            address,
-            key,
-        );
-    }
-
-    /// Bulk counterpart to [`Self::mark_storage_dirty`] for applying a pre-grouped set of slot
-    /// writes to one account without repeating tracking/overflow checks on every slot.
+    /// Bulk-applies a pre-grouped set of `(key, before, after)` slot writes to one account
+    /// (used by speculative `WarmedTx::apply`), reusing pooled storage maps and maintaining
+    /// per-account deduplicated dirty baselines without touching `initial_accounts_state`.
     #[inline]
-    pub fn mark_storage_dirty_keys<I>(&mut self, address: Address, keys: I)
+    pub fn apply_warmed_slots<I>(&mut self, address: Address, slots: I) -> Result<(), InternalError>
     where
-        I: ExactSizeIterator<Item = H256>,
+        I: ExactSizeIterator<Item = (H256, U256, U256)>,
     {
-        if !self.track_dirty_storage || self.dirty_storage_overflowed {
-            return;
+        let count = slots.len();
+        if count == 0 {
+            return Ok(());
         }
-        let add = keys.len();
-        if add == 0 {
-            return;
-        }
-        if self.dirty_storage.len().saturating_add(add) > Self::MAX_DIRTY_STORAGE_LOG {
-            self.dirty_storage.sort_unstable();
-            self.dirty_storage.dedup();
-            if self.dirty_storage.len() > Self::MAX_DIRTY_STORAGE_LOG / 2
-                || self.dirty_storage.len().saturating_add(add) > Self::MAX_DIRTY_STORAGE_LOG
-            {
-                self.dirty_storage.clear();
-                self.dirty_storage_overflowed = true;
-                return;
+        let account = self.get_account_mut(address)?;
+        let need_pool = account.storage.entries.capacity() == 0;
+        let newly_dirty = if need_pool {
+            let recycled = self.storage_map_pool.0.pop();
+            let acc = self
+                .current_accounts_state
+                .get_mut(&address)
+                .ok_or(InternalError::AccountNotFound)?;
+            if let Some(recycled) = recycled {
+                debug_assert!(recycled.is_empty());
+                acc.storage.entries = recycled;
             }
+            if count > 1 {
+                acc.storage.reserve(count);
+            }
+            let prev_len = acc.storage.dirty_slots.len();
+            for (key, before, after) in slots {
+                acc.storage.write_slot(key, after, before);
+            }
+            acc.storage.dirty_slots.len().saturating_sub(prev_len)
+        } else {
+            if count > 1 {
+                account.storage.reserve(count);
+            }
+            let prev_len = account.storage.dirty_slots.len();
+            for (key, before, after) in slots {
+                account.storage.write_slot(key, after, before);
+            }
+            account.storage.dirty_slots.len().saturating_sub(prev_len)
+        };
+        if newly_dirty > 0 {
+            self.pending_dirty_slots = self.pending_dirty_slots.saturating_add(newly_dirty);
         }
-        self.dirty_storage.reserve(add);
-        for key in keys {
-            self.dirty_storage.push((address, key));
-        }
+        Ok(())
     }
 
     /// Inserts an account directly into `current_accounts_state` while keeping dirty
     /// tracking in sync so [`Self::get_state_transitions_tx`] observes non-unmodified entries.
-    pub fn insert_current_account(&mut self, address: Address, account: LevmAccount) {
-        if !account.is_unmodified() {
-            self.dirty_accounts.push(address);
-            if self.track_dirty_storage && !self.dirty_storage_overflowed {
-                for &key in account.storage.keys() {
-                    self.mark_storage_dirty(address, key);
-                    if self.dirty_storage_overflowed {
-                        break;
-                    }
+    pub fn insert_current_account(&mut self, address: Address, mut account: LevmAccount) {
+        account.storage.scrub_tx_flags_preserving_dirty();
+        if let Some(old) = self.current_accounts_state.get(&address)
+            && (!old.storage.is_empty() || !old.storage.dirty_slots.is_empty())
+        {
+            for (&key, entry) in account.storage.entries.iter_mut() {
+                if (entry.flags & SLOT_FLAG_DIRTY) == 0
+                    && let Some(baseline) = old.storage.pre_flush_value(&key)
+                    && baseline != entry.current
+                {
+                    entry.flags |= SLOT_FLAG_DIRTY;
+                    account.storage.dirty_slots.push((key, baseline));
                 }
             }
         }
-        self.current_accounts_state.insert(address, account);
+        let new_dirty = account.storage.dirty_slots.len();
+        if !account.is_unmodified() {
+            self.dirty_accounts.push(address);
+        }
+        let old_dirty = self
+            .current_accounts_state
+            .insert(address, account)
+            .map_or(0, |old| old.storage.dirty_slots.len());
+        self.pending_dirty_slots = self
+            .pending_dirty_slots
+            .saturating_sub(old_dirty)
+            .saturating_add(new_dirty);
     }
 
     /// Gets reference of an account
@@ -1617,14 +1615,14 @@ impl GeneralizedDatabase {
         if let Some(value) = account.storage.get(&key) {
             return Ok(*value);
         }
-        // If the account was destroyed and then created then we cannot rely on the DB to obtain storage values
-        if account.status == AccountStatus::DestroyedModified {
+        // If the account was destroyed (whether or not recreated) we cannot rely on the DB to
+        // obtain pre-destruction storage values.
+        if matches!(
+            account.status,
+            AccountStatus::Destroyed | AccountStatus::DestroyedModified
+        ) {
             return Ok(U256::zero());
         }
-
-        // The BAL cursor and `initial_accounts_state` are fields other than
-        // `current_accounts_state`, so `account` stays borrowed across both lookups below, and a
-        // hit fills it in without looking it up again.
 
         // Lazy-BAL hook.
         #[cfg(feature = "rayon")]
@@ -1637,44 +1635,130 @@ impl GeneralizedDatabase {
             let &acct_idx = cursor.index.addr_to_idx.get(&address)?;
             seed_one_storage_slot_from_bal(&cursor.bal, &cursor.index, acct_idx, key, max_idx)
         }) {
-            ensure_storage_map(&mut account.storage, &mut self.storage_map_pool);
-            account.storage.insert(key, value);
+            ensure_storage_map(&mut account.storage.entries, &mut self.storage_map_pool);
+            account.storage.entries.insert(key, SlotEntry::new(value));
             return Ok(value);
         }
 
-        // Resolve against `initial_accounts_state` before the store. With the info-only clone in
-        // `load_account`, `current.storage` starts empty on a re-fault, but `initial` holds this
-        // slot's committed in-block value (from the per-flush drain-back) — whereas `self.store`
-        // only has the stale pre-block value (in-block writes go to the merkleizer, never back to
-        // the store). Reading `initial` first returns the committed value and keeps the slot in
-        // `initial` (the diff baseline), so the invariant "every key in `current.storage` is also
-        // in `initial.storage`" is preserved.
+        // Resolve against `initial_accounts_state`, then value-only `shared_base`, before the store.
         if let Some(value) = self
             .initial_accounts_state
             .get(&address)
             .and_then(|initial| initial.storage.get(&key))
             .copied()
+            .or_else(|| {
+                self.shared_base
+                    .as_ref()
+                    .and_then(|base| base.get(&address))
+                    .and_then(|acct| acct.storage.get(&key))
+                    .copied()
+            })
         {
-            ensure_storage_map(&mut account.storage, &mut self.storage_map_pool);
-            account.storage.insert(key, value);
+            ensure_storage_map(&mut account.storage.entries, &mut self.storage_map_pool);
+            account.storage.entries.insert(key, SlotEntry::new(value));
             return Ok(value);
         }
 
         // The store read borrows the whole database, so the account is looked up again after it.
         let value = self.get_value_from_database(address, key)?;
 
-        // Cache-fill only: this is a read-path miss, not a state mutation.
+        // Cache-fill only into `current_accounts_state`: `SlotEntry` + `dirty_slots` tracks
+        // pre-flush baselines in place without duplicating every read slot into
+        // `initial_accounts_state.storage`.
         let account = self
             .current_accounts_state
             .get_mut(&address)
             .ok_or(InternalError::AccountNotFound)?;
-        ensure_storage_map(&mut account.storage, &mut self.storage_map_pool);
-        account.storage.insert(key, value);
+        ensure_storage_map(&mut account.storage.entries, &mut self.storage_map_pool);
+        account.storage.entries.insert(key, SlotEntry::new(value));
 
         Ok(value)
     }
 
-    /// Gets storage slot from Database, storing in initial_accounts_state for efficiency when getting AccountUpdates.
+    /// Loads a storage slot that missed `account.storage.entries` on `SLOAD`/`SSTORE`,
+    /// populating `account.storage.entries` with a warm [`SlotEntry`] in a single map insert.
+    /// Returns the resolved slot value.
+    pub(crate) fn fetch_and_insert_warm_slot(
+        &mut self,
+        address: Address,
+        key: H256,
+        tx_epoch: u32,
+        tx_originals: Option<&mut Vec<U256>>,
+    ) -> Result<U256, InternalError> {
+        let Some(account) = self.current_accounts_state.get_mut(&address) else {
+            return Err(InternalError::AccountNotFound);
+        };
+        let value = if matches!(
+            account.status,
+            AccountStatus::Destroyed | AccountStatus::DestroyedModified
+        ) {
+            U256::zero()
+        } else {
+            // Resolve from lazy_bal -> initial_accounts_state -> shared_base -> store.
+            let mut resolved: Option<U256> = None;
+
+            #[cfg(feature = "rayon")]
+            if let Some(v) = self.lazy_bal.as_ref().and_then(|cursor| {
+                debug_assert!(
+                    cursor.bal_index >= 1,
+                    "LazyBalCursor bal_index must be >= 1"
+                );
+                let max_idx = cursor.bal_index.saturating_sub(1);
+                let &acct_idx = cursor.index.addr_to_idx.get(&address)?;
+                seed_one_storage_slot_from_bal(&cursor.bal, &cursor.index, acct_idx, key, max_idx)
+            }) {
+                resolved = Some(v);
+            }
+
+            if resolved.is_none()
+                && let Some(v) = self
+                    .initial_accounts_state
+                    .get(&address)
+                    .and_then(|initial| initial.storage.get(&key))
+                    .copied()
+                    .or_else(|| {
+                        self.shared_base
+                            .as_ref()
+                            .and_then(|base| base.get(&address))
+                            .and_then(|acct| acct.storage.get(&key))
+                            .copied()
+                    })
+            {
+                resolved = Some(v);
+            }
+
+            match resolved {
+                Some(v) => v,
+                None => self.get_value_from_database(address, key)?,
+            }
+        };
+
+        let mut read_recorded = false;
+        if !self.reads_paused
+            && let Some(reads) = self.tx_reads.as_mut()
+        {
+            reads.slots.entry((address, key)).or_insert(value);
+            read_recorded = true;
+        }
+
+        let mut entry = SlotEntry::new_warm(value, tx_epoch, read_recorded);
+        if let Some(originals) = tx_originals {
+            let idx = u32::try_from(originals.len()).map_err(|_| InternalError::Overflow)?;
+            originals.push(value);
+            entry.original_idx = idx;
+            entry.flags |= SLOT_FLAG_HAS_ORIGINAL;
+        }
+        let account = self
+            .current_accounts_state
+            .get_mut(&address)
+            .ok_or(InternalError::AccountNotFound)?;
+        ensure_storage_map(&mut account.storage.entries, &mut self.storage_map_pool);
+        account.storage.entries.insert(key, entry);
+        Ok(value)
+    }
+
+    /// Reads storage slot value directly from the backing [`Database`], using cached
+    /// parent `(storage_root, hashed_address)` hints when bound to the current store.
     fn get_value_from_database(
         &mut self,
         address: Address,
@@ -1701,22 +1785,6 @@ impl GeneralizedDatabase {
             )?,
             None => self.store.get_storage_value(address, key)?,
         };
-        if self.skip_initial_tracking {
-            return Ok(value);
-        }
-        // Account must already be in initial_accounts_state
-        match self.initial_accounts_state.get_mut(&address) {
-            Some(account) => {
-                ensure_storage_map(&mut account.storage, &mut self.storage_map_pool);
-                account.storage.insert(key, value);
-            }
-            None => {
-                // If we are fetching the storage of an account it means that we previously fetched the account from database before.
-                return Err(InternalError::msg(
-                    "Account not found in InMemoryDB when fetching storage",
-                ));
-            }
-        }
         Ok(value)
     }
 
@@ -1744,7 +1812,7 @@ impl GeneralizedDatabase {
         // beats the repeated growth of starting from `vec![]`.
         let mut account_updates: Vec<AccountUpdate> =
             Vec::with_capacity(self.current_accounts_state.len());
-        for (address, new_state_account) in self.current_accounts_state.iter() {
+        for (address, new_state_account) in self.current_accounts_state.iter_mut() {
             if new_state_account.is_unmodified() {
                 // Skip processing account that we know wasn't mutably accessed during execution
                 continue;
@@ -1810,17 +1878,37 @@ impl GeneralizedDatabase {
             // 2. Storage has been updated if the current value is different from the one before execution.
             let mut added_storage: SeededHashMap<_, _> = Default::default();
 
-            for (key, new_value) in &new_state_account.storage {
-                let old_value = if !was_destroyed {
-                    initial_state_account.storage.get(key).ok_or_else(|| { VMError::from(InternalError::Custom(format!("Failed to get old value from account's initial storage for address: {address:?}. For key: {key:?}")))})?
-                } else {
-                    // There's not an "old value" if the contract was destroyed and re-created.
-                    &ZERO_U256
-                };
-
-                if new_value != old_value {
-                    added_storage.insert(*key, *new_value);
-                    storage_updated = true;
+            if was_destroyed {
+                for (key, new_value) in &new_state_account.storage {
+                    if *new_value != ZERO_U256 {
+                        added_storage.insert(*key, *new_value);
+                        storage_updated = true;
+                    }
+                }
+            } else if !new_state_account.storage.dirty_slots.is_empty()
+                || initial_state_account.storage.is_empty()
+            {
+                // Non-destructive read: `current_accounts_state` is cleared at the end of
+                // `get_state_transitions` once all fallible checks succeed, so an error on a
+                // later account can never lose earlier accounts' baselines on retry.
+                for &(key, baseline) in &new_state_account.storage.dirty_slots {
+                    if let Some(entry) = new_state_account.storage.entries.get(&key)
+                        && entry.current != baseline
+                    {
+                        added_storage.insert(key, entry.current);
+                        storage_updated = true;
+                    }
+                }
+            } else {
+                // Fallback for pre-populated `initial_accounts_state` (e.g. direct test mutations).
+                // Clean store-loaded slots absent from a partial seed are unchanged reads; skip them.
+                for (key, new_value) in &new_state_account.storage {
+                    if let Some(old_value) = initial_state_account.storage.get(key)
+                        && new_value != old_value
+                    {
+                        added_storage.insert(*key, *new_value);
+                        storage_updated = true;
+                    }
                 }
             }
 
@@ -1856,8 +1944,7 @@ impl GeneralizedDatabase {
         self.parent_storage_meta.clear();
         self.parent_storage_meta_store = None;
         self.dirty_accounts.clear();
-        self.dirty_storage.clear();
-        self.dirty_storage_overflowed = false;
+        self.pending_dirty_slots = 0;
         self.codes.clear();
         self.deployed_code_cache.clear();
         self.bal_seeded_code_hashes.clear();
@@ -1867,37 +1954,29 @@ impl GeneralizedDatabase {
 
     pub fn get_state_transitions_tx(&mut self) -> Result<Vec<AccountUpdate>, VMError> {
         if self.dirty_accounts.is_empty() {
-            self.dirty_storage.clear();
-            self.dirty_storage_overflowed = false;
+            self.pending_dirty_slots = 0;
             return Ok(Vec::new());
         }
         let mut dirty_addresses = std::mem::take(&mut self.dirty_accounts);
-        let mut dirty_storage = std::mem::take(&mut self.dirty_storage);
-        let dirty_storage_overflowed = std::mem::replace(&mut self.dirty_storage_overflowed, false);
-        let use_dirty_storage = self.track_dirty_storage && !dirty_storage_overflowed;
-        if use_dirty_storage && !dirty_storage.is_empty() {
-            if dirty_addresses.len() > 1 {
-                dirty_addresses.sort_unstable();
-                dirty_addresses.dedup();
-            }
-            if dirty_storage.len() > 1 {
-                dirty_storage.sort_unstable();
-                dirty_storage.dedup();
-            }
+        self.pending_dirty_slots = 0;
+        if dirty_addresses.len() > 1 {
+            dirty_addresses.sort_unstable();
+            dirty_addresses.dedup();
         }
         let mut account_updates: Vec<AccountUpdate> = Vec::with_capacity(dirty_addresses.len());
-        let mut storage_cursor = 0usize;
 
         for &address in &dirty_addresses {
             let Some(new_state_account) = self.current_accounts_state.get_mut(&address) else {
                 continue;
             };
             if new_state_account.is_unmodified() {
-                // Reverted back to unmodified; keep resident in `current_accounts_state`.
+                // Reverted back to unmodified: drain any dirty flags left by rolled-back writes,
+                // cap retained dirty_slots capacity, and keep the account warm in current cache.
+                new_state_account.storage.drain_dirty_and_cap();
                 continue;
             }
             // Single mutable lookup into the diff baseline avoids a second hash probe when
-            // folding modified info/slots back into `initial_accounts_state` below.
+            // updating account header fields below.
             let initial_state_account =
                 self.initial_accounts_state
                     .get_mut(&address)
@@ -1952,10 +2031,15 @@ impl GeneralizedDatabase {
             let destroyed_this_batch = currently_destroyed && !baseline_destroyed;
             let removed_storage = destroyed_this_batch && initial_state_account.has_storage;
 
-            // 2. Storage has been updated if the current value is different from the one before execution.
+            // 2. Storage has been updated if the current value is different from the pre-flush baseline.
             let mut added_storage: Option<SeededHashMap<H256, U256>> = None;
 
             if destroyed_this_batch || baseline_destroyed {
+                for (key, _) in new_state_account.storage.dirty_slots.drain(..) {
+                    if let Some(entry) = new_state_account.storage.entries.get_mut(&key) {
+                        entry.flags &= !SLOT_FLAG_DIRTY;
+                    }
+                }
                 for (key, new_value) in &new_state_account.storage {
                     let old_value = if destroyed_this_batch {
                         ZERO_U256
@@ -1974,66 +2058,39 @@ impl GeneralizedDatabase {
                         storage_updated = true;
                     }
                 }
-            } else if use_dirty_storage {
-                // Normal non-destroyed account with streaming dirty-slot tracking enabled:
-                // advance the sorted merge cursor (skipping EOAs / slotless accounts in O(1))
-                // and fold differing slots into `initial_state_account.storage` in place.
-                if !new_state_account.storage.is_empty()
-                    && let Some(tail) = dirty_storage.get(storage_cursor..)
-                    && let Some(&(first_addr, _)) = tail.first()
-                {
-                    if first_addr < address {
-                        storage_cursor = storage_cursor.saturating_add(1);
-                        if let Some(rest) = dirty_storage.get(storage_cursor..)
-                            && rest.first().is_some_and(|&(a, _)| a < address)
-                        {
-                            storage_cursor = storage_cursor
-                                .saturating_add(rest.partition_point(|&(a, _)| a < address));
-                        }
-                    }
-                    let start = storage_cursor;
-                    while dirty_storage
-                        .get(storage_cursor)
-                        .is_some_and(|&(a, _)| a == address)
-                    {
-                        storage_cursor = storage_cursor.saturating_add(1);
-                    }
-                    if let Some(slot_slice) = dirty_storage.get(start..storage_cursor) {
-                        for &(_, key) in slot_slice {
-                            let Some(&new_value) = new_state_account.storage.get(&key) else {
-                                continue;
-                            };
-                            let old_value =
-                                initial_state_account.storage.get_mut(&key).ok_or_else(|| {
-                                    VMError::from(InternalError::Custom(format!(
-                                        "Failed to get old value from account's initial storage for address: {address}"
-                                    )))
-                                })?;
-                            if new_value != *old_value {
-                                added_storage
-                                    .get_or_insert_with(SeededHashMap::default)
-                                    .insert(key, new_value);
-                                *old_value = new_value;
-                                storage_updated = true;
+            } else if !new_state_account.storage.dirty_slots.is_empty() {
+                // Fast O(dirty) path: drain per-account deduplicated `(key, baseline)` log
+                // directly without sorting or probing `initial_accounts_state.storage`.
+                let has_initial_storage = !initial_state_account.storage.is_empty();
+                for (key, baseline) in new_state_account.storage.dirty_slots.drain(..) {
+                    if let Some(entry) = new_state_account.storage.entries.get_mut(&key) {
+                        entry.flags &= !SLOT_FLAG_DIRTY;
+                        if entry.current != baseline {
+                            added_storage
+                                .get_or_insert_with(SeededHashMap::default)
+                                .insert(key, entry.current);
+                            if has_initial_storage {
+                                initial_state_account
+                                    .storage
+                                    .entries
+                                    .insert(key, SlotEntry::new(entry.current));
                             }
+                            storage_updated = true;
                         }
                     }
                 }
-            } else {
-                // Non-streaming fallback when `enable_streaming_dirty_storage()` was not called
-                // (or `dirty_storage` overflowed): scan cached slots directly and fold differing
-                // values into `initial_state_account.storage` in place.
+            } else if !initial_state_account.storage.is_empty() {
+                // Fallback when `initial_accounts_state.storage` was pre-populated directly
+                // (e.g. `new_with_account_state` or direct test mutations bypassing `write_slot`).
+                // Clean store-loaded slots absent from a partial seed are unchanged reads; skip them.
                 for (key, new_value) in &new_state_account.storage {
-                    let old_value = initial_state_account.storage.get_mut(key).ok_or_else(|| {
-                        VMError::from(InternalError::Custom(format!(
-                            "Failed to get old value from account's initial storage for address: {address}"
-                        )))
-                    })?;
-                    if *new_value != *old_value {
+                    if let Some(old_entry) = initial_state_account.storage.entries.get_mut(key)
+                        && *new_value != old_entry.current
+                    {
                         added_storage
                             .get_or_insert_with(SeededHashMap::default)
                             .insert(*key, *new_value);
-                        *old_value = *new_value;
+                        old_entry.current = *new_value;
                         storage_updated = true;
                     }
                 }
@@ -2050,33 +2107,24 @@ impl GeneralizedDatabase {
                 }
             }
 
+            // Cap retained per-account `dirty_slots` capacity after spikes.
+            const MAX_RETAINED_DIRTY_SLOTS_CAP: usize = 512;
+            if new_state_account.storage.dirty_slots.capacity() > MAX_RETAINED_DIRTY_SLOTS_CAP {
+                new_state_account.storage.dirty_slots = Vec::new();
+            }
+
             let info = acc_info_updated.then(|| new_state_account.info.clone());
 
             let was_empty = initial_state_account.is_empty();
             let removed = new_state_account.is_empty() && !was_empty;
 
-            // Cap per-account slots retained in `current_accounts_state` across streaming flushes
-            // so wide-scanning contracts do not duplicate large slot maps alongside
-            // `initial_accounts_state` (evicted slots still reload from `initial_accounts_state`
-            // without disk I/O).
-            const MAX_RETAINED_SLOTS_PER_ACCOUNT: usize = 512;
-
             if !removed && !acc_info_updated && !storage_updated && !removed_storage {
-                if !currently_destroyed
-                    && !baseline_destroyed
-                    && new_state_account.has_storage == initial_state_account.has_storage
-                    && new_state_account.exists == initial_state_account.exists
-                {
-                    // When streaming dirty-slot tracking is enabled, keep read-only slots
-                    // resident across flushes up to `MAX_RETAINED_SLOTS_PER_ACCOUNT`; otherwise
-                    // drain them (e.g. L2 fee-token calls clone `vm.db`).
-                    if !self.track_dirty_storage {
-                        new_state_account.storage.clear();
-                    } else if new_state_account.storage.len() > MAX_RETAINED_SLOTS_PER_ACCOUNT {
-                        // Drop the oversized buffer so wide-scanning contracts do not pin
-                        // duplicate map capacity alongside `initial_accounts_state`.
-                        new_state_account.storage = Default::default();
-                    }
+                if !currently_destroyed && !baseline_destroyed {
+                    // Never evict a live account from `current_accounts_state`: its `storage`
+                    // table is the single source of truth for committed writes from earlier txs
+                    // in this block. Simply restore header metadata from `initial_state_account`.
+                    new_state_account.has_storage = initial_state_account.has_storage;
+                    new_state_account.exists = initial_state_account.exists;
                     new_state_account.status = AccountStatus::Unmodified;
                 } else {
                     self.current_accounts_peak_cap = self
@@ -2091,7 +2139,8 @@ impl GeneralizedDatabase {
                 self.current_accounts_peak_cap = self
                     .current_accounts_peak_cap
                     .max(self.current_accounts_state.capacity());
-                if let Some(removed_account) = self.current_accounts_state.remove(&address) {
+                if let Some(mut removed_account) = self.current_accounts_state.remove(&address) {
+                    removed_account.storage.scrub_tx_metadata();
                     if !matches!(
                         removed_account.status,
                         AccountStatus::Destroyed | AccountStatus::DestroyedModified
@@ -2108,21 +2157,14 @@ impl GeneralizedDatabase {
                     }
                 }
             } else {
-                // Modified slots were already folded into `initial_state_account.storage` in
-                // place above; update the baseline header fields and keep `new_state_account`
-                // warm in `current_accounts_state` (capped to `MAX_RETAINED_SLOTS_PER_ACCOUNT`
-                // when streaming, or cleared when non-streaming so L2 DB clones stay lean).
+                // Per-slot baselines were drained above; update baseline header fields and keep
+                // `new_state_account` warm in `current_accounts_state` as the single source of truth.
                 if acc_info_updated {
                     initial_state_account.info = new_state_account.info.clone();
                 }
                 initial_state_account.status = AccountStatus::Unmodified;
                 initial_state_account.has_storage = new_state_account.has_storage;
                 initial_state_account.exists = new_state_account.exists;
-                if !self.track_dirty_storage {
-                    new_state_account.storage.clear();
-                } else if new_state_account.storage.len() > MAX_RETAINED_SLOTS_PER_ACCOUNT {
-                    new_state_account.storage = Default::default();
-                }
                 new_state_account.status = AccountStatus::Unmodified;
             }
 
@@ -2140,10 +2182,6 @@ impl GeneralizedDatabase {
         dirty_addresses.clear();
         if dirty_addresses.capacity() <= 1024 {
             self.dirty_accounts = dirty_addresses;
-        }
-        dirty_storage.clear();
-        if dirty_storage.capacity() <= Self::MAX_DIRTY_STORAGE_LOG {
-            self.dirty_storage = dirty_storage;
         }
 
         Ok(account_updates)
@@ -2328,20 +2366,96 @@ impl<'a> VM<'a> {
         Ok(new_nonce)
     }
 
-    /// SSTORE-specialized storage access path that returns current and original values together.
-    /// This keeps the SSTORE hot path tighter by avoiding extra method-level plumbing.
+    /// SSTORE-specialized storage access path for non-resident slots (or when `validation_observer`
+    /// is active): fetches the slot, marks it warm + captures `original` in [`SlotEntry`] (or
+    /// `Substate::accessed_storage_slots` for uncached `DestroyedModified`), and returns
+    /// `(current_value, original_value, was_cold)`.
     #[inline(always)]
     pub fn access_storage_slot_for_sstore(
         &mut self,
         address: Address,
         key: H256,
     ) -> Result<(U256, U256, bool), InternalError> {
-        // SSTORE pre-image flows transitively through get_storage_value, which consults lazy_bal.
-        let current_value = self.get_storage_value(address, key)?;
-        let (original_value, storage_slot_was_cold) =
+        let tx_epoch = self.tx_epoch;
+        if let Some(account) = self.db.current_accounts_state.get_mut(&address)
+            && let Some(entry) = account.storage.entries.get_mut(&key)
+        {
+            let current_value = entry.current;
+            let was_warm_entry = entry.is_warm(tx_epoch);
+            let was_cold = if was_warm_entry {
+                false
+            } else {
+                let pre_warmed = self.substate.has_access_list_slots
+                    && self
+                        .substate
+                        .accessed_storage_slots
+                        .get(&(address, key))
+                        .is_some_and(|s| s.warm);
+                entry.sync_epoch(tx_epoch);
+                entry.flags |= SLOT_FLAG_WARM;
+                if !pre_warmed {
+                    if !self.substate.checkpoints.is_empty() {
+                        self.substate
+                            .journal
+                            .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            entry.sync_epoch(tx_epoch);
+            let original_value = if (entry.flags & SLOT_FLAG_HAS_ORIGINAL) != 0 {
+                self.substate
+                    .tx_originals
+                    .get(usize::try_from(entry.original_idx).map_err(|_| InternalError::Slicing)?)
+                    .copied()
+                    .ok_or(InternalError::Slicing)?
+            } else {
+                entry.original_idx = self.substate.record_tx_original(current_value)?;
+                entry.flags |= SLOT_FLAG_HAS_ORIGINAL;
+                if !self.substate.checkpoints.is_empty() {
+                    self.substate
+                        .journal
+                        .push(crate::vm::SubstateJournalEntry::SlotOriginal(address, key));
+                }
+                current_value
+            };
+            if (entry.flags & SLOT_FLAG_READ_RECORDED) == 0
+                && !self.db.reads_paused
+                && let Some(reads) = self.db.tx_reads.as_mut()
+            {
+                reads.slots.entry((address, key)).or_insert(current_value);
+                entry.flags |= SLOT_FLAG_READ_RECORDED;
+            }
+            return Ok((current_value, original_value, was_cold));
+        }
+
+        // Slot not yet in `account.storage.entries`: check access list / fallback warmth first.
+        let pre_warmed = self.substate.has_access_list_slots
+            && self
+                .substate
+                .accessed_storage_slots
+                .get(&(address, key))
+                .is_some_and(|s| s.warm);
+        let current_value = self.db.fetch_and_insert_warm_slot(
+            address,
+            key,
+            tx_epoch,
+            Some(&mut self.substate.tx_originals),
+        )?;
+        let was_cold = !pre_warmed;
+        if !self.substate.checkpoints.is_empty() {
+            if was_cold {
+                self.substate
+                    .journal
+                    .push(crate::vm::SubstateJournalEntry::AccessedSlot(address, key));
+            }
             self.substate
-                .access_slot_for_sstore(address, key, current_value);
-        Ok((current_value, original_value, storage_slot_was_cold))
+                .journal
+                .push(crate::vm::SubstateJournalEntry::SlotOriginal(address, key));
+        }
+        Ok((current_value, current_value, was_cold))
     }
 
     /// Records a storage slot read to BAL after gas checks have passed.
@@ -2397,28 +2511,29 @@ impl<'a> VM<'a> {
             touched.slots.push((address, key));
         }
         let account = self.get_account_mut(address)?;
-        if account.storage.capacity() == 0 {
-            if let Some(recycled) = self.db.storage_map_pool.0.pop() {
+        let need_pool = account.storage.entries.capacity() == 0;
+        let newly_dirty = if need_pool {
+            let recycled = self.db.storage_map_pool.0.pop();
+            let acc = self
+                .db
+                .current_accounts_state
+                .get_mut(&address)
+                .ok_or(InternalError::AccountNotFound)?;
+            if let Some(recycled) = recycled {
                 debug_assert!(recycled.is_empty());
-                let acc = self
-                    .db
-                    .current_accounts_state
-                    .get_mut(&address)
-                    .ok_or(InternalError::AccountNotFound)?;
-                acc.storage = recycled;
-                acc.storage.insert(key, new_value);
-            } else {
-                let acc = self
-                    .db
-                    .current_accounts_state
-                    .get_mut(&address)
-                    .ok_or(InternalError::AccountNotFound)?;
-                acc.storage.insert(key, new_value);
+                acc.storage.entries = recycled;
             }
+            let prev_len = acc.storage.dirty_slots.len();
+            acc.storage.write_slot(key, new_value, current_value);
+            acc.storage.dirty_slots.len() > prev_len
         } else {
-            account.storage.insert(key, new_value);
+            let prev_len = account.storage.dirty_slots.len();
+            account.storage.write_slot(key, new_value, current_value);
+            account.storage.dirty_slots.len() > prev_len
+        };
+        if newly_dirty {
+            self.db.pending_dirty_slots = self.db.pending_dirty_slots.saturating_add(1);
         }
-        self.db.mark_storage_dirty(address, key);
         Ok(())
     }
 
@@ -2537,11 +2652,8 @@ mod tx_reads_tests {
         );
 
         // Mutate only `write_key` to 42.
-        db.get_account_mut(holder())
-            .unwrap()
-            .storage
-            .insert(write_key, U256::from(42));
-        db.mark_storage_dirty(holder(), write_key);
+        db.write_storage_slot(holder(), write_key, U256::from(42), U256::from(5))
+            .unwrap();
 
         let updates = db.get_state_transitions_tx().unwrap();
         assert_eq!(updates.len(), 1);
@@ -2559,11 +2671,8 @@ mod tx_reads_tests {
             Some(&U256::from(5))
         );
         // Subsequent write back to original baseline (5) emits the revert diff (42 -> 5).
-        db.get_account_mut(holder())
-            .unwrap()
-            .storage
-            .insert(write_key, U256::from(5));
-        db.mark_storage_dirty(holder(), write_key);
+        db.write_storage_slot(holder(), write_key, U256::from(5), U256::from(42))
+            .unwrap();
         let updates2 = db.get_state_transitions_tx().unwrap();
         assert_eq!(updates2.len(), 1);
         assert_eq!(
@@ -2577,10 +2686,10 @@ mod tx_reads_tests {
         let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
         db.enable_streaming_dirty_storage();
 
-        // Empty flush fast path clears stray dirty_storage and returns empty.
-        db.dirty_storage.push((holder(), H256::from_low_u64_be(1)));
+        // Empty flush fast path resets pending_dirty_slots and returns empty.
+        db.pending_dirty_slots = 1;
         assert!(db.get_state_transitions_tx().unwrap().is_empty());
-        assert!(db.dirty_storage.is_empty());
+        assert_eq!(db.pending_dirty_storage_len(), 0);
 
         let eoa = Address::repeat_byte(0x02);
         let contract = holder();
@@ -2606,18 +2715,15 @@ mod tx_reads_tests {
             eoa_acc.mark_modified();
         }
         db.dirty_accounts.push(eoa);
-        {
-            let c_acc = db.get_account_mut(contract).unwrap();
-            c_acc.storage.insert(slot_a, U256::from(11));
-            c_acc.storage.insert(slot_b, U256::from(22));
-            c_acc.storage.insert(slot_reverted, U256::from(5));
-            c_acc.mark_modified();
-        }
+        db.write_storage_slot(contract, slot_a, U256::from(11), U256::from(5))
+            .unwrap();
+        db.write_storage_slot(contract, slot_b, U256::from(22), U256::from(5))
+            .unwrap();
+        db.write_storage_slot(contract, slot_reverted, U256::from(99), U256::from(5))
+            .unwrap();
+        db.write_storage_slot(contract, slot_reverted, U256::from(5), U256::from(99))
+            .unwrap();
         db.dirty_accounts.push(contract);
-        db.mark_storage_dirty(contract, slot_b);
-        db.mark_storage_dirty(contract, slot_a);
-        db.mark_storage_dirty(contract, slot_reverted);
-        db.mark_storage_dirty(contract, slot_a);
 
         let updates = db.get_state_transitions_tx().unwrap();
         assert_eq!(updates.len(), 2);
@@ -2632,14 +2738,10 @@ mod tx_reads_tests {
 
         // Subsequent flush modifying only `slot_a` to 11 (same as folded baseline) emits nothing;
         // modifying `slot_b` to 33 emits only `slot_b`.
-        {
-            let c_acc = db.get_account_mut(contract).unwrap();
-            c_acc.storage.insert(slot_a, U256::from(11));
-            c_acc.storage.insert(slot_b, U256::from(33));
-            c_acc.mark_modified();
-        }
-        db.mark_storage_dirty(contract, slot_a);
-        db.mark_storage_dirty(contract, slot_b);
+        db.write_storage_slot(contract, slot_a, U256::from(11), U256::from(11))
+            .unwrap();
+        db.write_storage_slot(contract, slot_b, U256::from(33), U256::from(22))
+            .unwrap();
         let updates2 = db.get_state_transitions_tx().unwrap();
         assert_eq!(updates2.len(), 1);
         assert_eq!(updates2[0].added_storage.len(), 1);
@@ -2823,37 +2925,39 @@ mod tx_reads_tests {
     #[test]
     fn pending_dirty_storage_len_normal() {
         let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
-        db.track_dirty_storage = true;
+        db.enable_streaming_dirty_storage();
         assert_eq!(db.pending_dirty_storage_len(), 0);
 
         let addr = holder();
-        db.dirty_storage.push((addr, H256::from_low_u64_be(1)));
-        db.dirty_storage.push((addr, H256::from_low_u64_be(2)));
+        db.write_storage_slot(
+            addr,
+            H256::from_low_u64_be(1),
+            U256::from(10),
+            U256::from(5),
+        )
+        .unwrap();
+        db.write_storage_slot(
+            addr,
+            H256::from_low_u64_be(2),
+            U256::from(20),
+            U256::from(5),
+        )
+        .unwrap();
         assert_eq!(db.pending_dirty_storage_len(), 2);
     }
 
     #[test]
     fn pending_dirty_storage_len_deduplicated() {
         let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
-        db.track_dirty_storage = true;
+        db.enable_streaming_dirty_storage();
 
         let addr = holder();
         let slot = H256::from_low_u64_be(42);
-        db.dirty_storage.push((addr, slot));
-        db.dirty_storage.push((addr, slot));
-        assert_eq!(db.pending_dirty_storage_len(), 2);
-    }
-
-    #[test]
-    fn pending_dirty_storage_len_overflowed() {
-        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
-        db.track_dirty_storage = true;
-        db.dirty_storage_overflowed = true;
-        db.dirty_storage.clear();
-        assert_eq!(
-            db.pending_dirty_storage_len(),
-            GeneralizedDatabase::MAX_DIRTY_STORAGE_LOG
-        );
+        db.write_storage_slot(addr, slot, U256::from(10), U256::from(5))
+            .unwrap();
+        db.write_storage_slot(addr, slot, U256::from(20), U256::from(10))
+            .unwrap();
+        assert_eq!(db.pending_dirty_storage_len(), 1);
     }
 
     static TEST_GEN_DB_RECYCLER_LOCK: Mutex<()> = Mutex::new(());
@@ -2918,7 +3022,7 @@ mod tx_reads_tests {
             assert_eq!(val, U256::from(0xDEAD));
         }
         db1.dirty_accounts.push(addr1);
-        db1.dirty_storage.push((addr1, H256::from_low_u64_be(1)));
+        db1.pending_dirty_slots = 1;
         db1.codes.insert(H256::repeat_byte(0x22), Code::default());
         db1.parent_storage_meta
             .insert(addr1, (H256::repeat_byte(0x33), None));
@@ -2939,7 +3043,7 @@ mod tx_reads_tests {
         assert!(db2.current_accounts_state.is_empty());
         assert!(db2.initial_accounts_state.is_empty());
         assert!(db2.dirty_accounts.is_empty());
-        assert!(db2.dirty_storage.is_empty());
+        assert_eq!(db2.pending_dirty_storage_len(), 0);
         assert!(db2.codes.is_empty());
         assert!(db2.parent_storage_meta.is_empty());
         assert!(db2.parent_storage_meta_store.is_none());
@@ -2978,9 +3082,6 @@ mod tx_reads_tests {
         outlier
             .current_accounts_state
             .reserve(MAX_RECYCLED_ACCOUNTS_CAP.saturating_add(512));
-        outlier
-            .dirty_storage
-            .reserve(MAX_RECYCLED_DIRTY_STORAGE_CAP.saturating_add(512));
         let mut huge_acc = LevmAccount::default();
         huge_acc
             .storage
@@ -2997,11 +3098,6 @@ mod tx_reads_tests {
             reused.current_accounts_state.capacity(),
             0,
             "oversized current_accounts_state must be dropped"
-        );
-        assert_eq!(
-            reused.dirty_storage.capacity(),
-            0,
-            "oversized dirty_storage must be dropped"
         );
         assert!(
             reused.storage_map_pool.0.is_empty(),
