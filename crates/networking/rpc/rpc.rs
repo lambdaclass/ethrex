@@ -75,7 +75,7 @@ use crate::tracing::{
 use crate::types::transaction::SendRawTransactionRequest;
 use crate::utils::{
     BorrowedRpcRequest, CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace,
-    RpcRequest, RpcRequestId, RpcSuccessResponse,
+    RpcRequest, RpcRequestId, RpcSuccessResponse, deserialize_borrowed_params,
 };
 use crate::{admin, net};
 use crate::{eth, mempool};
@@ -100,7 +100,9 @@ use ethrex_storage::Store;
 use futures::StreamExt;
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+    de::{
+        DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer,
+    },
 };
 use serde_json::{Value, value::RawValue};
 use spawned_concurrency::tasks::ActorRef;
@@ -246,26 +248,277 @@ impl<'de> Deserialize<'de> for RpcRequestWrapper {
 
 /// Borrowing counterpart of [`RpcRequestWrapper`] for Auth-RPC so single requests can
 /// avoid copying large parameter payloads (such as `engine_newPayloadV3/V4`) into
-/// intermediate `Box<RawValue>` buffers.
-enum BorrowedRpcRequestWrapper<'a> {
+/// intermediate `Box<RawValue>` buffers, and can stream-deserialize `engine_newPayloadV3`
+/// and `engine_newPayloadV4` parameters in a single JSON pass when `"method"` precedes
+/// `"params"`.
+pub(crate) enum BorrowedRpcRequestWrapper<'a> {
     Single(BorrowedRpcRequest<'a>),
+    PreparsedNewPayload {
+        id: RpcRequestId,
+        method: &'static str,
+        payload: Box<crate::engine::payload::PreparsedNewPayload<'a>>,
+    },
     Multiple(Vec<RpcRequest>),
 }
 
-impl<'de> Deserialize<'de> for BorrowedRpcRequestWrapper<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BorrowedWrapperVisitor;
+/// Deserializes a JSON string as `Cow::Borrowed` when unescaped, falling back to
+/// `Cow::Owned` only when the string contains JSON escape sequences.
+struct BorrowedCowStr<'a>(std::borrow::Cow<'a, str>);
 
-        impl<'de> Visitor<'de> for BorrowedWrapperVisitor {
+impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CowStrVisitor;
+
+        impl<'de> Visitor<'de> for CowStrVisitor {
+            type Value = BorrowedCowStr<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedCowStr(std::borrow::Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(CowStrVisitor)
+    }
+}
+
+struct RawBorrowedParams<'a>(Option<Vec<&'a RawValue>>);
+
+impl<'de> Deserialize<'de> for RawBorrowedParams<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_borrowed_params(deserializer).map(Self)
+    }
+}
+
+struct PreparsedNewPayloadParamsSeed<'a> {
+    is_v4: bool,
+    params_parse_failed: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for PreparsedNewPayloadParamsSeed<'_> {
+    type Value = Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct OptVisitor {
+            is_v4: bool,
+        }
+
+        impl<'de> Visitor<'de> for OptVisitor {
+            type Value = Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("null or an engine_newPayloadV3/V4 params array")
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct SeqPayloadVisitor {
+                    is_v4: bool,
+                }
+
+                impl<'de> Visitor<'de> for SeqPayloadVisitor {
+                    type Value = Box<crate::engine::payload::PreparsedNewPayload<'de>>;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                        if self.is_v4 {
+                            formatter.write_str("a 4-element engine_newPayloadV4 params array")
+                        } else {
+                            formatter.write_str("a 3-element engine_newPayloadV3 params array")
+                        }
+                    }
+
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let expected = if self.is_v4 { 4 } else { 3 };
+                        let payload: crate::types::payload::BorrowedExecutionPayload<'de> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                        let expected_blob_versioned_hashes: Vec<ethrex_common::H256> = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                        let parent_beacon_block_root: ethrex_common::H256 = seq
+                            .next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                        let execution_requests = if self.is_v4 {
+                            let reqs: Vec<ethrex_common::types::requests::EncodedRequests> = seq
+                                .next_element()?
+                                .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+                            Some(reqs)
+                        } else {
+                            None
+                        };
+                        if seq.next_element::<IgnoredAny>()?.is_some() {
+                            return Err(serde::de::Error::invalid_length(expected + 1, &self));
+                        }
+                        Ok(Box::new(crate::engine::payload::PreparsedNewPayload {
+                            is_v4: self.is_v4,
+                            payload,
+                            expected_blob_versioned_hashes,
+                            parent_beacon_block_root,
+                            execution_requests,
+                        }))
+                    }
+                }
+
+                deserializer
+                    .deserialize_seq(SeqPayloadVisitor { is_v4: self.is_v4 })
+                    .map(Some)
+            }
+        }
+
+        deserializer
+            .deserialize_option(OptVisitor { is_v4: self.is_v4 })
+            .inspect_err(|_| {
+                *self.params_parse_failed = true;
+            })
+    }
+}
+
+/// Maximum Auth-RPC request body size eligible for single-pass streaming
+/// `engine_newPayloadV3/V4` parameter parsing before the JSON-RPC envelope and
+/// parameter arity have been validated.
+///
+/// Covers all normal L1 execution payloads (150 KB–2 MB) while routing oversized
+/// bodies through the capped raw `&RawValue` path so a malformed envelope or wrong-arity
+/// oversized request cannot allocate large typed vectors before rejection.
+pub(crate) const MAX_STREAMING_NEW_PAYLOAD_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) struct AuthRpcRequestWrapperSeed<'a> {
+    pub(crate) stream_new_payload: bool,
+    pub(crate) params_parse_failed: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for AuthRpcRequestWrapperSeed<'_> {
+    type Value = BorrowedRpcRequestWrapper<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct BorrowedWrapperVisitor<'a> {
+            stream_new_payload: bool,
+            params_parse_failed: &'a mut bool,
+        }
+
+        impl<'de> Visitor<'de> for BorrowedWrapperVisitor<'_> {
             type Value = BorrowedRpcRequestWrapper<'de>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a JSON-RPC request object or an array of them")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                BorrowedRpcRequest::deserialize(MapAccessDeserializer::new(map))
-                    .map(BorrowedRpcRequestWrapper::Single)
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id: Option<RpcRequestId> = None;
+                let mut jsonrpc: Option<std::borrow::Cow<'de, str>> = None;
+                let mut method: Option<std::borrow::Cow<'de, str>> = None;
+                let mut raw_params: Option<Option<Vec<&'de RawValue>>> = None;
+                let mut preparsed_params: Option<
+                    Option<Box<crate::engine::payload::PreparsedNewPayload<'de>>>,
+                > = None;
+
+                while let Some(BorrowedCowStr(key)) = map.next_key::<BorrowedCowStr<'de>>()? {
+                    match key.as_ref() {
+                        "id" => {
+                            if id.is_some() {
+                                return Err(serde::de::Error::duplicate_field("id"));
+                            }
+                            id = Some(map.next_value()?);
+                        }
+                        "jsonrpc" => {
+                            if jsonrpc.is_some() {
+                                return Err(serde::de::Error::duplicate_field("jsonrpc"));
+                            }
+                            jsonrpc = Some(map.next_value::<BorrowedCowStr<'de>>()?.0);
+                        }
+                        "method" => {
+                            if method.is_some() {
+                                return Err(serde::de::Error::duplicate_field("method"));
+                            }
+                            method = Some(map.next_value::<BorrowedCowStr<'de>>()?.0);
+                        }
+                        "params" => {
+                            if raw_params.is_some() || preparsed_params.is_some() {
+                                return Err(serde::de::Error::duplicate_field("params"));
+                            }
+                            if self.stream_new_payload {
+                                match method.as_deref() {
+                                    Some("engine_newPayloadV3") => {
+                                        preparsed_params = Some(map.next_value_seed(
+                                            PreparsedNewPayloadParamsSeed {
+                                                is_v4: false,
+                                                params_parse_failed: self.params_parse_failed,
+                                            },
+                                        )?);
+                                    }
+                                    Some("engine_newPayloadV4") => {
+                                        preparsed_params = Some(map.next_value_seed(
+                                            PreparsedNewPayloadParamsSeed {
+                                                is_v4: true,
+                                                params_parse_failed: self.params_parse_failed,
+                                            },
+                                        )?);
+                                    }
+                                    _ => {
+                                        raw_params =
+                                            Some(map.next_value::<RawBorrowedParams<'de>>()?.0);
+                                    }
+                                }
+                            } else {
+                                raw_params = Some(map.next_value::<RawBorrowedParams<'de>>()?.0);
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let id = id.ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                let jsonrpc = jsonrpc.ok_or_else(|| serde::de::Error::missing_field("jsonrpc"))?;
+                let method = method.ok_or_else(|| serde::de::Error::missing_field("method"))?;
+
+                if let Some(Some(payload)) = preparsed_params {
+                    let method_static = if payload.is_v4 {
+                        "engine_newPayloadV4"
+                    } else {
+                        "engine_newPayloadV3"
+                    };
+                    return Ok(BorrowedRpcRequestWrapper::PreparsedNewPayload {
+                        id,
+                        method: method_static,
+                        payload,
+                    });
+                }
+
+                Ok(BorrowedRpcRequestWrapper::Single(BorrowedRpcRequest {
+                    id,
+                    jsonrpc,
+                    method,
+                    params: raw_params.flatten(),
+                }))
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
@@ -278,8 +531,58 @@ impl<'de> Deserialize<'de> for BorrowedRpcRequestWrapper<'de> {
             }
         }
 
-        deserializer.deserialize_any(BorrowedWrapperVisitor)
+        deserializer.deserialize_any(BorrowedWrapperVisitor {
+            stream_new_payload: self.stream_new_payload,
+            params_parse_failed: self.params_parse_failed,
+        })
     }
+}
+
+pub(crate) fn parse_authrpc_request_wrapper<'a>(
+    body: &'a str,
+    stream_new_payload: bool,
+    params_parse_failed: &mut bool,
+) -> Result<BorrowedRpcRequestWrapper<'a>, serde_json::Error> {
+    let mut de = serde_json::Deserializer::from_str(body);
+    let wrapper = DeserializeSeed::deserialize(
+        AuthRpcRequestWrapperSeed {
+            stream_new_payload,
+            params_parse_failed,
+        },
+        &mut de,
+    )?;
+    de.end()?;
+    Ok(wrapper)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct StreamingParseCounters {
+    pub(crate) single_pass_hits: std::sync::atomic::AtomicU64,
+    pub(crate) fallback_retries: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static STREAMING_PARSE_COUNTERS: Arc<StreamingParseCounters>;
+}
+
+#[cfg(test)]
+fn record_single_pass_hit() {
+    let _ = STREAMING_PARSE_COUNTERS.try_with(|counters| {
+        counters
+            .single_pass_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+#[cfg(test)]
+fn record_streaming_fallback_retry() {
+    let _ = STREAMING_PARSE_COUNTERS.try_with(|counters| {
+        counters
+            .fallback_retries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
 }
 
 fn slice_range_in_body(body: &str, slice: &str) -> Option<std::ops::Range<usize>> {
@@ -2693,6 +2996,13 @@ pub(crate) async fn handle_authrpc_request(
     }
 
     enum AuthDispatch {
+        PreparsedNewPayload {
+            id: RpcRequestId,
+            method: &'static str,
+            decoded: Result<crate::engine::payload::DecodedNewPayloadV3V4, RpcErr>,
+            detached_permit: tokio::sync::OwnedSemaphorePermit,
+            started_at: std::time::Instant,
+        },
         NewPayload {
             id: RpcRequestId,
             method: &'static str,
@@ -2705,18 +3015,81 @@ pub(crate) async fn handle_authrpc_request(
     }
 
     let dispatch = {
-        let wrapper: BorrowedRpcRequestWrapper<'_> = match serde_json::from_str(&body) {
-            Ok(w) => w,
-            Err(_) => {
-                return Ok(json_http_response(
-                    StatusCode::OK,
-                    null_id_error_bytes(RpcErr::InvalidRequest(
-                        "could not parse JSON-RPC request body".to_string(),
-                    )),
-                ));
-            }
-        };
+        let allow_stream =
+            body_permit.is_some() && body.len() <= MAX_STREAMING_NEW_PAYLOAD_BODY_BYTES;
+        let mut params_parse_failed = false;
+        let wrapper =
+            match parse_authrpc_request_wrapper(&body, allow_stream, &mut params_parse_failed) {
+                Ok(w) => w,
+                // Only retry with the generic capped-raw parser when the specialized
+                // `PreparsedNewPayload` params visitor itself failed (e.g. wrong arity or
+                // malformed engine_newPayloadV3/V4 param), so the handler produces the exact
+                // -32602 error with `req.id`. Envelope syntax/duplicate-key/missing-field
+                // errors fail immediately without re-scanning the body.
+                Err(_) if params_parse_failed => {
+                    #[cfg(test)]
+                    record_streaming_fallback_retry();
+                    let mut unused = false;
+                    match parse_authrpc_request_wrapper(&body, false, &mut unused) {
+                        Ok(w) => w,
+                        Err(_) => {
+                            return Ok(json_http_response(
+                                StatusCode::OK,
+                                null_id_error_bytes(RpcErr::InvalidRequest(
+                                    "could not parse JSON-RPC request body".to_string(),
+                                )),
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Ok(json_http_response(
+                        StatusCode::OK,
+                        null_id_error_bytes(RpcErr::InvalidRequest(
+                            "could not parse JSON-RPC request body".to_string(),
+                        )),
+                    ));
+                }
+            };
         match wrapper {
+            BorrowedRpcRequestWrapper::PreparsedNewPayload {
+                id,
+                method,
+                payload,
+            } => {
+                if let Some(detached_permit) = body_permit.as_ref().and_then(BodyBudgetPermit::take)
+                {
+                    #[cfg(test)]
+                    record_single_pass_hit();
+                    let started_at = std::time::Instant::now();
+                    let decoded = crate::engine::payload::decode_preparsed_new_payload_v3_v4(
+                        *payload,
+                        &service_context,
+                    );
+                    AuthDispatch::PreparsedNewPayload {
+                        id,
+                        method,
+                        decoded,
+                        detached_permit,
+                        started_at,
+                    }
+                } else {
+                    let mut unused = false;
+                    match parse_authrpc_request_wrapper(&body, false, &mut unused) {
+                        Ok(BorrowedRpcRequestWrapper::Single(req)) => {
+                            AuthDispatch::Single(req.into_owned())
+                        }
+                        _ => {
+                            return Ok(json_http_response(
+                                StatusCode::OK,
+                                null_id_error_bytes(RpcErr::InvalidRequest(
+                                    "could not parse JSON-RPC request body".to_string(),
+                                )),
+                            ));
+                        }
+                    }
+                }
+            }
             BorrowedRpcRequestWrapper::Single(req) => {
                 if let Some((method, version)) = match req.method.as_ref() {
                     "engine_newPayloadV3" => Some(("engine_newPayloadV3", RawNewPayload::V3)),
@@ -2762,6 +3135,57 @@ pub(crate) async fn handle_authrpc_request(
         None
     };
 
+    if let AuthDispatch::PreparsedNewPayload {
+        id,
+        method,
+        decoded,
+        detached_permit,
+        started_at,
+    } = dispatch
+    {
+        let raw_res = Box::pin(
+            crate::engine::payload::handle_preparsed_new_payload_v3_v4_raw_json(
+                &id,
+                body,
+                detached_permit,
+                decoded,
+                service_context,
+                ingress_at,
+            ),
+        )
+        .await;
+        ethrex_metrics::rpc::METRICS_RPC_DURATION
+            .with_label_values(&["engine", method])
+            .observe(started_at.elapsed().as_secs_f64());
+        let outcome = match &raw_res {
+            Ok(_) => RpcOutcome::Success,
+            Err(err) => RpcOutcome::Error(get_error_kind(err)),
+        };
+        record_rpc_outcome("engine", method, outcome);
+        let response = match raw_res {
+            Ok(json_bytes) => (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                json_bytes,
+            )
+                .into_response(),
+            Err(err) => json_http_response(
+                StatusCode::OK,
+                response_bytes(&id, Err::<RpcOutput, _>(err)),
+            ),
+        };
+        if ethrex_blockchain::BLOCK_METRICS_ENABLED
+            && let (Some(at), Some(window)) = (ingress_at, ingress_window)
+        {
+            ethrex_metrics::blocks::METRICS_BLOCKS
+                .observe_newpayload_ingress_to_response_ms_in_window(
+                    window,
+                    at.elapsed().as_secs_f64() * 1000.0,
+                );
+        }
+        return Ok(response);
+    }
+
     if let AuthDispatch::NewPayload {
         id,
         method,
@@ -2782,6 +3206,7 @@ pub(crate) async fn handle_authrpc_request(
                         body,
                         param_ranges,
                         detached_permit,
+                        crate::engine::payload::retained_id_bytes(&id),
                         service_context,
                         ingress_at,
                     )),
@@ -2809,7 +3234,7 @@ pub(crate) async fn handle_authrpc_request(
             "engine",
             method,
             Box::pin(crate::engine::payload::handle_new_payload_v3_v4_raw_json(
-                id.clone(),
+                &id,
                 is_v4,
                 body,
                 param_ranges,
@@ -2854,7 +3279,9 @@ pub(crate) async fn handle_authrpc_request(
     let wrapper = match dispatch {
         AuthDispatch::Single(req) => RpcRequestWrapper::Single(req),
         AuthDispatch::Multiple(requests) => RpcRequestWrapper::Multiple(requests),
-        AuthDispatch::NewPayload { .. } => unreachable!(),
+        AuthDispatch::PreparsedNewPayload { .. } | AuthDispatch::NewPayload { .. } => {
+            unreachable!()
+        }
     };
 
     // Reject empty / oversize batches before any dispatch work.

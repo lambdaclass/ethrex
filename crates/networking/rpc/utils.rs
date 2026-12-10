@@ -498,7 +498,7 @@ fn deserialize_params<'de, D: Deserializer<'de>>(
 /// Borrowing counterpart of [`deserialize_params`] for Auth-RPC requests whose body is
 /// still in scope, avoiding copying large parameter payloads (such as `engine_newPayload`)
 /// into intermediate `Box<RawValue>` buffers.
-fn deserialize_borrowed_params<'de, D: Deserializer<'de>>(
+pub(crate) fn deserialize_borrowed_params<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<&'de RawValue>>, D::Error> {
     struct BorrowedParamsVisitor;
