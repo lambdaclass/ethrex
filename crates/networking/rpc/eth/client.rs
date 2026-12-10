@@ -430,6 +430,40 @@ mod tests {
         (context, forkchoice_head)
     }
 
+    /// On a Hegota chain `eth_config` lists the nine system contracts of the fork,
+    /// with EIP-8483's post-quantum registration predeploys at their addresses.
+    #[tokio::test]
+    async fn eth_config_lists_the_hegota_system_contracts() {
+        let genesis: ethrex_common::types::Genesis =
+            serde_json::from_str(include_str!("../../../../fixtures/genesis/l1-hegota.json"))
+                .expect("parse the Hegota genesis");
+        let mut storage = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory)
+            .expect("in-memory store");
+        storage
+            .add_initial_state(genesis)
+            .await
+            .expect("add the genesis state");
+        let context = context_without_p2p(storage);
+
+        let config = Config.handle((*context).clone()).await.expect("eth_config");
+        let contracts = config["current"]["systemContracts"]
+            .as_object()
+            .expect("system contracts");
+        assert_eq!(contracts.len(), 9, "{contracts:?}");
+        for (name, address) in [
+            (
+                "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+                "0x00001d5a7fefed30f9d0c889bc8c7936b6a96258",
+            ),
+            (
+                "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+                "0x00001d225e8c1148b8f9c412a514727f9808ee20",
+            ),
+        ] {
+            assert_eq!(contracts[name], serde_json::json!(address), "{name}");
+        }
+    }
+
     /// The snap-sync pivot reads the forkchoice head under a lock; `eth_syncing` must
     /// answer while it is held instead of failing to read the head.
     #[tokio::test]

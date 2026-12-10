@@ -77,8 +77,8 @@ pub const BUILDER_EXIT_CONTRACT_ADDRESS: SystemContract = SystemContract {
 // factory deploys the contracts' current initialization code.
 pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
     address: H160([
-        0x00, 0x00, 0xCB, 0x47, 0x7F, 0xCD, 0xAF, 0xCE, 0x22, 0x30, 0x7A, 0x89, 0xF9, 0x90, 0xBF,
-        0xF8, 0xF8, 0x77, 0x95, 0xAA,
+        0x00, 0x00, 0x1D, 0x5A, 0x7F, 0xEF, 0xED, 0x30, 0xF9, 0xD0, 0xC8, 0x89, 0xBC, 0x8C, 0x79,
+        0x36, 0xB6, 0xA9, 0x62, 0x58,
     ]),
     name: "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
     active_since_fork: Hegota,
@@ -86,8 +86,8 @@ pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = 
 
 pub const BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
     address: H160([
-        0x00, 0x00, 0x18, 0x97, 0x3C, 0x6A, 0xDD, 0xCD, 0x2A, 0xBD, 0xDE, 0x52, 0x1F, 0x97, 0xBC,
-        0x7B, 0xC5, 0xF4, 0xB9, 0xA3,
+        0x00, 0x00, 0x1D, 0x22, 0x5E, 0x8C, 0x11, 0x48, 0xB8, 0xF9, 0xC4, 0x12, 0xA5, 0x14, 0x72,
+        0x7F, 0x98, 0x08, 0xEE, 0x20,
     ]),
     name: "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
     active_since_fork: Hegota,
@@ -142,3 +142,24 @@ pub const EXPIRY_VERIFIER_RUNTIME_BYTECODE: [u8; 26] = [
     0x60, 0x08, 0x36, 0x14, 0x60, 0x0a, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x5f, 0x35, 0x60, 0xc0, 0x1c,
     0x42, 0x11, 0x60, 0x16, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hegota_adds_the_pq_registration_predeploys_to_the_system_contracts() {
+        let address = |hex: &str| hex.parse::<H160>().expect("an address");
+        assert_eq!(system_contracts_for_fork(Fork::Amsterdam).count(), 7);
+        let hegota: Vec<SystemContract> = system_contracts_for_fork(Fork::Hegota).collect();
+        assert_eq!(hegota.len(), 9);
+        assert!(hegota.iter().any(|contract| {
+            contract.name == "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
+                && contract.address == address("00001d5A7FefeD30F9D0C889bC8C7936b6a96258")
+        }));
+        assert!(hegota.iter().any(|contract| {
+            contract.name == "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
+                && contract.address == address("00001d225e8c1148b8f9C412a514727f9808ee20")
+        }));
+    }
+}
