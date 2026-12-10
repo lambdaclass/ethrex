@@ -278,7 +278,7 @@ RPC options:
           Upper bound on the gas a simulation RPC (eth_call, eth_estimateGas, eth_createAccessList, debug_traceCall) runs with, whatever the request asks for. The memory a call can use grows with its gas, so the cap bounds what one request can make the node allocate. 0 disables the cap.
           
           [env: ETHREX_RPC_GAS_CAP=]
-          [default: 50000000]
+          [default: 200000000]
 
       --ws.enabled
           Enable websocket rpc server. Disabled by default.
@@ -528,7 +528,7 @@ RPC options:
           Upper bound on the gas a simulation RPC (eth_call, eth_estimateGas, eth_createAccessList, debug_traceCall) runs with, whatever the request asks for. The memory a call can use grows with its gas, so the cap bounds what one request can make the node allocate. 0 disables the cap.
           
           [env: ETHREX_RPC_GAS_CAP=]
-          [default: 50000000]
+          [default: 200000000]
 
       --ws.enabled
           Enable websocket rpc server. Disabled by default.

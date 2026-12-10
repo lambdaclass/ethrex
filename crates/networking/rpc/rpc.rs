@@ -504,8 +504,8 @@ impl BlockWorkerChannel {
 }
 
 /// Default `--rpc.gascap`: the gas a simulation RPC may run with. The same value geth
-/// uses, and well above any mainnet block gas limit a single call could be asked to spend.
-pub const DEFAULT_RPC_GAS_CAP: u64 = 50_000_000;
+/// uses.
+pub const DEFAULT_RPC_GAS_CAP: u64 = 200_000_000;
 
 /// This struct contains all the dependencies that RPC handlers need to process requests,
 /// including storage access, blockchain state, P2P networking, and configuration.
