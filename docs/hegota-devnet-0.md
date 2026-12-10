@@ -32,7 +32,7 @@ The EF blockchain runner supports `Bogota` through `BOGOTA_CONFIG` and `Amsterda
 | [EIP-8141](https://github.com/ethereum/EIPs/blob/d44d2fd4/EIPS/eip-8141.md) | EIPs `d44d2fd4`; EELS [`forks/bogota` at `05a99ac9a7`](https://github.com/ethereum/execution-specs/tree/05a99ac9a7/src/ethereum/forks/bogota) | Proof frames, account approval, two-dimensional gas, blob transport, frame receipts, and mempool validation; leanSPHINCS uses `bindings-v0.23.0-beta.3`. |
 | [EIP-7851](https://github.com/ethereum/EIPs/blob/2531ce094ea203db1999382143aa12b081b524e1/EIPS/eip-7851.md) | EIPs `2531ce09` | Deferred self-delegation updates and retirement of protocol-level ECDSA authority. |
 | [EIP-8151](https://github.com/ethereum/EIPs/blob/78597b809ff30dec636687e60885710b3d227972/EIPS/eip-8151.md) | Merged EIPs [`78597b80`](https://github.com/ethereum/EIPs/commit/78597b809ff30dec636687e60885710b3d227972) ([EIPs#12862](https://github.com/ethereum/EIPs/pull/12862)); [EELS#4152](https://github.com/ethereum/execution-specs/pull/4152) at `e7f7cd31bc` | Account-code checks, access charging, transient signature vouching, and mempool signer dependencies. |
-| [EIP-8483](https://github.com/ethereum/EIPs/blob/05c188b0d3a1181b7c2d24331ce8cf2db4089c1a/EIPS/eip-8483.md) | Merged EIPs `05c188b0` ([EIPs#12888](https://github.com/ethereum/EIPs/pull/12888)); predeploys from [EELS#4084 at `167dd231c4`](https://github.com/ethereum/execution-specs/commit/167dd231c4), aligned with [sys-asm#60](https://github.com/ethereum/sys-asm/pull/60) | Validator and builder registration system calls, request types `0x05` and `0x06`, and leanVM `bindings-v0.23.0-beta.2` predeploys; `beta.3` leanXMSS is wire-identical. |
+| [EIP-8483](https://github.com/ethereum/EIPs/blob/d7ef6c98dfa616677c27a98f3c19bbafa4973462/EIPS/eip-8483.md) | [EIPs#12896](https://github.com/ethereum/EIPs/pull/12896) at `d7ef6c98`; merged [consensus-specs#5980](https://github.com/ethereum/consensus-specs/pull/5980); predeploys from [EELS#4084 at `4463bddf34`](https://github.com/ethereum/execution-specs/commit/4463bddf34), aligned with [sys-asm#60 at `fa4dbd67`](https://github.com/ethereum/sys-asm/tree/fa4dbd67) and [ethereum-genesis-generator#353](https://github.com/ethpandaops/ethereum-genesis-generator/pull/353) | Validator and builder registration system calls, request types `0x05` and `0x06`, and leanVM `bindings-v0.23.0-beta.3`-compatible predeploys; validator `pq_data` is 72 bytes, and builder `pq_data` remains 36 bytes. |
 
 ## EIP-8141: Frame Transactions
 
@@ -163,20 +163,24 @@ Post-block revalidation refreshes the dependencies from the new simulation. `Mem
 
 ## EIP-8483: Post-Quantum Registration Requests
 
-The predeploys use leanVM `bindings-v0.23.0-beta.2` runtimes from [sys-asm#60 at `a38d73b`](https://github.com/ethereum/sys-asm/tree/a38d73b), pinned through [EELS#4084 at `167dd231c4`](https://github.com/ethereum/execution-specs/commit/167dd231c4). The addresses and runtime bytes also match [ethereum-genesis-generator#351](https://github.com/ethpandaops/ethereum-genesis-generator/pull/351). The merged EIP-8483 revision [`05c188b0`](https://github.com/ethereum/EIPs/blob/05c188b0d3a1181b7c2d24331ce8cf2db4089c1a/EIPS/eip-8483.md), from [EIPs#12888](https://github.com/ethereum/EIPs/pull/12888), incorporates these predeploys and the 144-bit single-tree leanXMSS format.
+The predeploy runtimes come from [sys-asm#60 at `fa4dbd67`](https://github.com/ethereum/sys-asm/tree/fa4dbd67), pinned through [EELS#4084 at `4463bddf34`](https://github.com/ethereum/execution-specs/commit/4463bddf34). Their addresses and runtime bytes also match [ethereum-genesis-generator#353](https://github.com/ethpandaops/ethereum-genesis-generator/pull/353).
 
-leanXMSS in `bindings-v0.23.0-beta.3` is wire-identical to `beta.2`; its public-key, message, and signature encodings remain compatible with these predeploys.
+The validator format follows merged [consensus-specs#5980](https://github.com/ethereum/consensus-specs/pull/5980) and the EIP-8483 revision in [EIPs#12896 at `d7ef6c98`](https://github.com/ethereum/EIPs/blob/d7ef6c98dfa616677c27a98f3c19bbafa4973462/EIPS/eip-8483.md). Validator `pq_data` contains a 36-byte leanXMSS public key and a 36-byte VRF root, totaling 72 bytes. The execution-layer contract treats the latter 36 bytes as unsigned material reserved for future use.
+
+The validator runtime supports this expanded format for leanVM `bindings-v0.23.0-beta.3`. The leanXMSS public-key, message, and signature encodings remain wire-compatible with `beta.2`. The builder runtime and registration format are unchanged.
 
 | Property | Validator registration | Builder registration |
 |---|---:|---:|
 | Runtime bytecode | 1,297 bytes | 1,275 bytes |
 | leanXMSS public key | 36 bytes | 36 bytes |
-| Post-quantum material (`pq_data`) | 68 bytes | 36 bytes |
+| Post-quantum material (`pq_data`) | 72 bytes (36B leanXMSS pubkey + 36B VRF root) | 36 bytes |
 | Proof of possession | 1,894 bytes | 1,894 bytes |
-| Registration calldata | 2,010 bytes | 1,978 bytes |
-| Queued record, excluding request type | 136 bytes | 104 bytes |
+| Registration calldata | 2,014 bytes | 1,978 bytes |
+| Queued record, excluding request type | 140 bytes | 104 bytes |
 
-Both genesis files, `l1-hegota.json` and `l1_native.json`, allocate these runtime bytes at the updated addresses. In `l1-hegota.json`, each predeploy has nonce `1`, zero balance, and storage slot `0` set to the constructor's `PRE_FORK` sentinel:
+Registration calldata concatenates the 48-byte validator or builder public key, `pq_data`, and the proof of possession. A queued record concatenates the 20-byte source address, the 48-byte public key, and `pq_data`; it excludes the proof of possession.
+
+Both genesis files, `l1-hegota.json` and `l1_native.json`, allocate these runtime bytes at the addresses below. In `l1-hegota.json`, each predeploy has nonce `1`, zero balance, and storage slot `0` set to the constructor's `PRE_FORK` sentinel:
 
 ```text
 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe
@@ -188,7 +192,7 @@ After user transactions and the EIP-8282 builder request calls, Hegota executes 
 
 | Order | Predeploy | Address | Request type |
 |---|---|---|---|
-| 1 | Validator registration | `0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258` | `0x05` |
+| 1 | Validator registration | `0x0000A087E18201ADFAB5F03B33CB571F7E158344` | `0x05` |
 | 2 | Builder registration | `0x00001d225e8c1148b8f9C412a514727f9808ee20` | `0x06` |
 
 Each call uses:
@@ -205,7 +209,7 @@ value:    0
 
 The calls use the dedicated system gas budget without transaction intrinsic gas or user fee settlement. Their gas is excluded from ordinary block transaction gas accounting.
 
-`finish_all_requests_levm` appends `Requests::ValidatorPqRegistration` and `Requests::BuilderPqRegistration` after the builder exit requests. Encoding prefixes the returned bytes with the corresponding request type.
+`finish_all_requests_levm` appends `Requests::ValidatorPqRegistration` and `Requests::BuilderPqRegistration` after the builder exit requests. Request extraction preserves the returned bytes without decoding individual records. Encoding prefixes those bytes with the corresponding request type.
 
 For empty output, the encoded entry contains only its type byte. `compute_requests_hash` excludes entries of length one, so empty registration output makes no contribution to `requests_hash`.
 
@@ -243,7 +247,7 @@ The two registration entries use the addresses above. Amsterdam reports the prec
 | `FRAME_TX_MAX_VERIFY_STATE_GAS` | `500,000` state gas | `crates/common/types/transaction.rs` |
 | `VALIDATOR_PQ_REGISTRATION_TYPE` | `0x05` | `crates/common/types/requests.rs` |
 | `BUILDER_PQ_REGISTRATION_TYPE` | `0x06` | `crates/common/types/requests.rs` |
-| `VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x00001d5A7FefeD30F9D0C889bC8C7936b6a96258` | `crates/vm/system_contracts.rs` |
+| `VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x0000A087E18201ADFAB5F03B33CB571F7E158344` | `crates/vm/system_contracts.rs` |
 | `BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x00001d225e8c1148b8f9C412a514727f9808ee20` | `crates/vm/system_contracts.rs` |
 | `SYS_CALL_GAS_LIMIT` | `30,000,000` | `crates/vm/levm/src/constants.rs` |
 | `FRAME_TX_MAX_PENDING_PER_SIGNER` | `16` | `crates/common/types/transaction.rs` |
