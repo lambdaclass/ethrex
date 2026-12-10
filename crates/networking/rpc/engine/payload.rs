@@ -31,7 +31,7 @@ use crate::types::payload::{
     BorrowedExecutionPayload, BorrowedExecutionPayloadV5, ExecutionPayload, ExecutionPayloadBody,
     ExecutionPayloadBodyV2, ExecutionPayloadResponse, MIN_TRANSACTIONS_FOR_PAYLOAD_POOL,
     PayloadStatus, PayloadStatusSortedKeys, PayloadValidationStatus, TxDecodeError,
-    decode_hex_transactions_with_root,
+    decode_hex_transactions_and_withdrawals_root,
 };
 use crate::utils::RpcErr;
 use crate::utils::{RpcRequest, RpcRequestId, parse_json_hex};
@@ -246,7 +246,7 @@ impl NewPayloadV3Request {
             block,
             claimed_header,
             Some(receiving),
-            &self.expected_blob_versioned_hashes,
+            std::borrow::Cow::Borrowed(&self.expected_blob_versioned_hashes),
             None,
             false,
             ingress_at,
@@ -393,7 +393,7 @@ impl NewPayloadV4Request {
             block,
             claimed_header,
             Some(receiving),
-            &self.expected_blob_versioned_hashes,
+            std::borrow::Cow::Borrowed(&self.expected_blob_versioned_hashes),
             None,
             make_witness,
             ingress_at,
@@ -696,7 +696,7 @@ impl NewPayloadV5Request {
             block,
             claimed_header,
             Some(receiving),
-            &self.expected_blob_versioned_hashes,
+            std::borrow::Cow::Borrowed(&self.expected_blob_versioned_hashes),
             bal,
             make_witness,
             ingress_at,
@@ -876,6 +876,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
     body: String,
     param_ranges: Option<Vec<Range<usize>>>,
     body_permit: tokio::sync::OwnedSemaphorePermit,
+    retained_id_bytes: usize,
     context: RpcApiContext,
     ingress_at: Option<std::time::Instant>,
 ) -> Result<RpcOutput, RpcErr> {
@@ -907,8 +908,11 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
                 let storage = context.storage.clone();
                 tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
             });
-        let Ok((transactions, transactions_root)) =
-            decode_hex_transactions_with_root(&parts.payload.transactions)
+        let Ok((transactions, transactions_root, withdrawals_root)) =
+            decode_hex_transactions_and_withdrawals_root(
+                &parts.payload.transactions,
+                parts.payload.withdrawals.as_deref(),
+            )
         else {
             return Box::pin(new_payload_v5_from_body(
                 &body,
@@ -927,6 +931,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         let block = parts.payload.into_block_with_transactions(
             transactions,
             transactions_root,
+            withdrawals_root,
             Some(parts.parent_beacon_block_root),
             Some(requests_hash),
             Some(parts.block_access_list_hash),
@@ -958,18 +963,22 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
     #[cfg(any(test, feature = "test-utils"))]
     V5_RAW_FAST_PATH_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
+    let payload_range = ranges[0].clone();
+    drop(ranges);
+
     let payload_status = handle_new_payload_v4(
         claimed_hash,
         PayloadBackup::RawJsonSlice {
             body,
-            range: ranges[0].clone(),
+            range: payload_range,
+            retained_id_bytes,
             _body_permit: body_permit,
         },
         context,
         block,
         claimed_header,
         Some(receiving),
-        &expected_blob_versioned_hashes,
+        std::borrow::Cow::Owned(expected_blob_versioned_hashes),
         Some(block_access_list),
         false,
         ingress_at,
@@ -1655,6 +1664,16 @@ async fn validate_ancestors(
     Ok(None)
 }
 
+/// Heap bytes owned by `id` that stay alive while a plain duplicate follower awaits an
+/// in-flight leader's outcome, and therefore must remain charged against
+/// `--authrpc.max-inflight-body-size` after the raw HTTP body is dropped.
+pub(crate) fn retained_id_bytes(id: &RpcRequestId) -> usize {
+    match id {
+        RpcRequestId::Number(_) => 0,
+        RpcRequestId::String(s) => s.capacity(),
+    }
+}
+
 /// Raw or pre-decoded copy of an execution payload kept only for rare cold paths
 /// (recording an invalid block for `debug_getBadBlocks`, or rebuilding a witness if a
 /// follower joined a non-witness execution). On the 99.99% valid path it is simply
@@ -1664,6 +1683,21 @@ enum PayloadBackup {
     RawJsonSlice {
         body: String,
         range: Range<usize>,
+        /// Caller-sized request state (e.g. `RpcRequestId::String`) that survives until
+        /// the HTTP response is written after a plain duplicate follower drops `body`.
+        retained_id_bytes: usize,
+        /// Keeps the HTTP body charged against `--authrpc.max-inflight-body-size` while
+        /// the detached `PayloadExecution` task holds `body` (even if the client disconnects).
+        _body_permit: tokio::sync::OwnedSemaphorePermit,
+    },
+    /// Full Auth-RPC JSON-RPC request body retained by the single-pass streaming
+    /// `engine_newPayloadV3/V4` path. `params[0]` is only re-extracted on the rare
+    /// cold path (invalid block recording or witness follower rebuild).
+    RawRpcBody {
+        body: String,
+        /// Caller-sized request state (e.g. `RpcRequestId::String`) that survives until
+        /// the HTTP response is written after a plain duplicate follower drops `body`.
+        retained_id_bytes: usize,
         /// Keeps the HTTP body charged against `--authrpc.max-inflight-body-size` while
         /// the detached `PayloadExecution` task holds `body` (even if the client disconnects).
         _body_permit: tokio::sync::OwnedSemaphorePermit,
@@ -1673,6 +1707,35 @@ enum PayloadBackup {
 impl PayloadBackup {
     fn from_payload(payload: &ExecutionPayload) -> Self {
         Self::Decoded(Box::new(payload.clone_without_block_access_list()))
+    }
+
+    /// Drops the raw HTTP body for a plain duplicate follower while keeping a permit
+    /// covering any surviving variable-sized request state (`retained_id_bytes`).
+    fn release_for_plain_follower(self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let (retained_id_bytes, mut permit) = match self {
+            Self::Decoded(_) => return None,
+            Self::RawJsonSlice {
+                retained_id_bytes,
+                _body_permit,
+                ..
+            }
+            | Self::RawRpcBody {
+                retained_id_bytes,
+                _body_permit,
+                ..
+            } => (retained_id_bytes, _body_permit),
+        };
+        if retained_id_bytes == 0 {
+            return None;
+        }
+        // Split off `retained_id_bytes` to stay charged until the follower finishes its
+        // response; drop the remaining body permits immediately. If the held permit is
+        // smaller than `retained_id_bytes` (e.g. String capacity slack or a small test
+        // semaphore), retain the whole permit rather than undercharging.
+        match permit.split(retained_id_bytes) {
+            Some(retained) => Some(retained),
+            None => Some(permit),
+        }
     }
 
     fn rebuild_block(
@@ -1696,6 +1759,37 @@ impl PayloadBackup {
                     RpcErr::Internal("raw payload slice out of bounds".to_string())
                 })?;
                 let payload: ExecutionPayload = serde_json::from_str(raw).map_err(|e| {
+                    RpcErr::Internal(format!("failed to reparse payload from raw JSON: {e}"))
+                })?;
+                payload
+                    .into_block(
+                        parent_beacon_block_root,
+                        requests_hash,
+                        block_access_list_hash,
+                    )
+                    .map_err(|e| {
+                        RpcErr::Internal(format!(
+                            "failed to rebuild the block from its payload: {e}"
+                        ))
+                    })
+            }
+            Self::RawRpcBody { body, .. } => {
+                #[derive(Deserialize)]
+                struct ParamsOnly<'a> {
+                    #[serde(borrow)]
+                    params: Option<Vec<&'a RawValue>>,
+                }
+                let parsed: ParamsOnly<'_> = serde_json::from_str(body).map_err(|e| {
+                    RpcErr::Internal(format!("failed to extract payload from raw RPC body: {e}"))
+                })?;
+                let raw = parsed
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.first())
+                    .ok_or_else(|| {
+                        RpcErr::Internal("raw RPC body missing payload param".to_string())
+                    })?;
+                let payload: ExecutionPayload = serde_json::from_str(raw.get()).map_err(|e| {
                     RpcErr::Internal(format!("failed to reparse payload from raw JSON: {e}"))
                 })?;
                 payload
@@ -1746,16 +1840,246 @@ fn validate_borrowed_payload_v3(payload: &BorrowedExecutionPayload<'_>) -> Resul
     Ok(())
 }
 
+/// Single-pass streaming parse output for `engine_newPayloadV3` and
+/// `engine_newPayloadV4` parameters, borrowing transaction hex strings directly from the
+/// incoming HTTP request body.
+#[derive(Debug)]
+pub(crate) struct PreparsedNewPayload<'a> {
+    pub(crate) is_v4: bool,
+    pub(crate) payload: BorrowedExecutionPayload<'a>,
+    pub(crate) expected_blob_versioned_hashes: Vec<H256>,
+    pub(crate) parent_beacon_block_root: H256,
+    pub(crate) execution_requests: Option<Vec<EncodedRequests>>,
+}
+
+/// Returns `true` iff any borrowed transaction string fails the same hex validation as
+/// `ExecutionPayload` (`serde_utils::bytes::deserialize`). Used only on error cold paths
+/// so combined-error responses identify `"payload"` first, matching the owned handler.
+fn has_invalid_tx_hex(transactions: &[std::borrow::Cow<'_, str>]) -> bool {
+    transactions.iter().any(|s| {
+        let stripped = s.as_ref().trim_start_matches("0x").as_bytes();
+        stripped.len() & 1 != 0 || !stripped.iter().all(u8::is_ascii_hexdigit)
+    })
+}
+
+/// Owned payload state produced by [`decode_preparsed_new_payload_v3_v4`] once the borrow
+/// on the raw HTTP request body has ended.
+pub(crate) struct DecodedNewPayloadReady {
+    is_v4: bool,
+    block: Block,
+    claimed_hash: H256,
+    header_lookup: Option<tokio::task::JoinHandle<Result<Option<BlockHeader>, StoreError>>>,
+    expected_blob_versioned_hashes: Vec<H256>,
+    receiving: ReceivingGuard,
+    v3_field_check: Result<(), RpcErr>,
+}
+
+/// Owned output of decoding a [`PreparsedNewPayload`], after the borrow on the raw HTTP
+/// request body has ended.
+pub(crate) enum DecodedNewPayloadV3V4 {
+    Ready(Box<DecodedNewPayloadReady>),
+    /// Transaction RLP decoding failed; reply with `PayloadStatus::INVALID`.
+    InvalidRlp(PayloadStatus),
+}
+
+/// Synchronously validates auxiliary V4 parameters, spawns the overlapped claimed-header
+/// lookup when decoding on `payload_pool`, decodes transactions + tx-root + overlapped
+/// withdrawals-root, and builds the owned [`Block`], ending all borrows into the raw HTTP
+/// body.
+pub(crate) fn decode_preparsed_new_payload_v3_v4(
+    preparsed: PreparsedNewPayload<'_>,
+    context: &RpcApiContext,
+) -> Result<DecodedNewPayloadV3V4, RpcErr> {
+    let PreparsedNewPayload {
+        is_v4,
+        payload: borrowed,
+        expected_blob_versioned_hashes,
+        parent_beacon_block_root,
+        execution_requests,
+    } = preparsed;
+
+    let requests_hash = if let Some(execution_requests) = &execution_requests {
+        if borrowed.block_access_list.is_some() {
+            if has_invalid_tx_hex(&borrowed.transactions) {
+                return Err(RpcErr::WrongParam("payload".to_string()));
+            }
+            return Err(RpcErr::WrongParam(
+                "block_access_list not allowed in engine_newPayloadV4".to_string(),
+            ));
+        }
+        if let Err(err) = validate_execution_requests(execution_requests) {
+            if has_invalid_tx_hex(&borrowed.transactions) {
+                return Err(RpcErr::WrongParam("payload".to_string()));
+            }
+            return Err(err);
+        }
+        Some(compute_requests_hash(execution_requests))
+    } else {
+        None
+    };
+
+    let claimed_hash = borrowed.block_hash;
+    // A forkchoice update for this block waits for this request from here on.
+    let receiving = context
+        .block_worker_channel
+        .in_flight()
+        .begin_receiving(claimed_hash);
+    let block_number = borrowed.block_number;
+    let tx_count = borrowed.transactions.len();
+    let header_lookup = (tx_count >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
+        let storage = context.storage.clone();
+        tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
+    });
+
+    let (transactions, transactions_root, withdrawals_root) =
+        match decode_hex_transactions_and_withdrawals_root(
+            &borrowed.transactions,
+            borrowed.withdrawals.as_deref(),
+        ) {
+            Ok(decoded) => decoded,
+            Err(TxDecodeError::BadHex) => {
+                return Err(RpcErr::WrongParam("payload".to_string()));
+            }
+            Err(TxDecodeError::BadRlp(err)) => {
+                return Ok(DecodedNewPayloadV3V4::InvalidRlp(
+                    PayloadStatus::invalid_with_err(&err.to_string()),
+                ));
+            }
+        };
+
+    debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
+
+    let v3_field_check = validate_borrowed_payload_v3(&borrowed);
+    let block = borrowed.into_block_with_transactions(
+        transactions,
+        transactions_root,
+        withdrawals_root,
+        Some(parent_beacon_block_root),
+        requests_hash,
+        None,
+    );
+
+    Ok(DecodedNewPayloadV3V4::Ready(Box::new(
+        DecodedNewPayloadReady {
+            is_v4,
+            block,
+            claimed_hash,
+            header_lookup,
+            expected_blob_versioned_hashes,
+            receiving,
+            v3_field_check,
+        },
+    )))
+}
+
+async fn finish_decoded_new_payload_v3_v4_raw_json(
+    id: &RpcRequestId,
+    decoded: Result<DecodedNewPayloadV3V4, RpcErr>,
+    backup: PayloadBackup,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+) -> Result<Vec<u8>, RpcErr> {
+    let DecodedNewPayloadReady {
+        is_v4,
+        block,
+        claimed_hash,
+        header_lookup,
+        expected_blob_versioned_hashes,
+        receiving,
+        v3_field_check,
+    } = match decoded? {
+        DecodedNewPayloadV3V4::Ready(ready) => *ready,
+        DecodedNewPayloadV3V4::InvalidRlp(status) => {
+            return serialize_payload_status_raw_json(id, &status);
+        }
+    };
+
+    let lookup = match header_lookup {
+        Some(lookup) => Some(lookup.await.unwrap_or_else(|error| {
+            Err(StoreError::Custom(format!(
+                "Failed to look up the header of block {claimed_hash:#x}: {error}"
+            )))
+        })),
+        None => None,
+    };
+    let claimed_header = ClaimedBlockHeader {
+        claimed_hash,
+        lookup,
+    };
+
+    if is_v4 {
+        let chain_config = context.storage.get_chain_config();
+        if chain_config.is_amsterdam_activated(block.header.timestamp) {
+            return Err(RpcErr::UnsupportedFork(format!(
+                "{:?}",
+                chain_config.get_fork(block.header.timestamp)
+            )));
+        }
+        if !chain_config.is_prague_activated(block.header.timestamp) {
+            return Err(RpcErr::UnsupportedFork(format!(
+                "{:?}",
+                chain_config.get_fork(block.header.timestamp)
+            )));
+        }
+    } else {
+        validate_fork(&block, Fork::Cancun, &context)?;
+    }
+
+    v3_field_check?;
+
+    let status = handle_new_payload_v3(
+        claimed_hash,
+        backup,
+        context,
+        block,
+        claimed_header,
+        Some(receiving),
+        std::borrow::Cow::Owned(expected_blob_versioned_hashes),
+        None,
+        false,
+        ingress_at,
+    )
+    .await?;
+
+    serialize_payload_status_raw_json(id, &status)
+}
+
+/// Completes a single-pass streamed `engine_newPayloadV3`/`V4` request whose parameters
+/// were already decoded by [`decode_preparsed_new_payload_v3_v4`].
+pub(crate) async fn handle_preparsed_new_payload_v3_v4_raw_json(
+    id: &RpcRequestId,
+    body: String,
+    body_permit: tokio::sync::OwnedSemaphorePermit,
+    decoded: Result<DecodedNewPayloadV3V4, RpcErr>,
+    context: RpcApiContext,
+    ingress_at: Option<std::time::Instant>,
+) -> Result<Vec<u8>, RpcErr> {
+    finish_decoded_new_payload_v3_v4_raw_json(
+        id,
+        decoded,
+        PayloadBackup::RawRpcBody {
+            body,
+            retained_id_bytes: retained_id_bytes(id),
+            _body_permit: body_permit,
+        },
+        context,
+        ingress_at,
+    )
+    .await
+}
+
 /// Zero-copy fast path for single `engine_newPayloadV3` and `engine_newPayloadV4` HTTP
-/// requests on Auth-RPC.
+/// requests on Auth-RPC when `"params"` arrived before `"method"`, when the body exceeds
+/// the streaming size cap, or when called from tests directly with raw parameter ranges.
 ///
 /// Borrows transaction hex strings directly from the raw HTTP body, runs SIMD hex decode,
-/// RLP decode, tx-hash seeding, signer-cache probing, and transactions-root leaf hashing
-/// in a single parallel pass on `payload_pool` overlapped with the claimed-header lookup,
-/// keeps `body` as the cold-path backup without copying or re-allocating 300 `Bytes`
-/// transactions, and writes `PayloadStatus` directly into the JSON-RPC response buffer.
+/// RLP decode, tx-hash seeding, signer-cache probing, transactions-root leaf hashing, and
+/// overlapped withdrawals-root hashing in a single parallel pass on `payload_pool`
+/// overlapped with the claimed-header lookup, keeps `body` as the cold-path backup
+/// without copying or re-allocating 300 `Bytes` transactions, and writes `PayloadStatus`
+/// directly into the JSON-RPC response buffer.
 pub(crate) async fn handle_new_payload_v3_v4_raw_json(
-    id: RpcRequestId,
+    id: &RpcRequestId,
     is_v4: bool,
     body: String,
     param_ranges: Option<Vec<Range<usize>>>,
@@ -1772,7 +2096,7 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
     }
 
     let payload_range = ranges[0].clone();
-    let (block, claimed_header, claimed_block_hash, expected_blob_versioned_hashes, receiving) = {
+    let decoded = {
         let payload_str = body
             .get(payload_range.clone())
             .ok_or_else(|| RpcErr::WrongParam("payload".to_string()))?;
@@ -1788,132 +2112,55 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
 
         // Parse and validate cheap auxiliary parameters before spawning the header lookup or
         // running parallel transaction decoding/hashing so malformed requests cannot occupy
-        // `payload_pool`.
+        // `payload_pool`. On any auxiliary parse error, check whether `payload.transactions`
+        // also had invalid hex so combined errors report `"payload"` first, matching the
+        // owned handler's exact parameter precedence.
+        let aux_err = |param: &str| {
+            if has_invalid_tx_hex(&borrowed.transactions) {
+                RpcErr::WrongParam("payload".to_string())
+            } else {
+                RpcErr::WrongParam(param.to_string())
+            }
+        };
         let expected_blob_versioned_hashes: Vec<H256> = serde_json::from_str(blob_hashes_str)
-            .map_err(|_| RpcErr::WrongParam("expected_blob_versioned_hashes".to_string()))?;
+            .map_err(|_| aux_err("expected_blob_versioned_hashes"))?;
         let parent_beacon_block_root: H256 = serde_json::from_str(beacon_root_str)
-            .map_err(|_| RpcErr::WrongParam("parent_beacon_block_root".to_string()))?;
+            .map_err(|_| aux_err("parent_beacon_block_root"))?;
         let execution_requests: Option<Vec<EncodedRequests>> = if is_v4 {
             let reqs_str = body
                 .get(ranges[3].clone())
-                .ok_or_else(|| RpcErr::WrongParam("execution_requests".to_string()))?;
-            Some(
-                serde_json::from_str(reqs_str)
-                    .map_err(|_| RpcErr::WrongParam("execution_requests".to_string()))?,
-            )
+                .ok_or_else(|| aux_err("execution_requests"))?;
+            Some(serde_json::from_str(reqs_str).map_err(|_| aux_err("execution_requests"))?)
         } else {
             None
         };
 
-        let requests_hash = if let Some(execution_requests) = &execution_requests {
-            if borrowed.block_access_list.is_some() {
-                return Err(RpcErr::WrongParam(
-                    "block_access_list not allowed in engine_newPayloadV4".to_string(),
-                ));
-            }
-            validate_execution_requests(execution_requests)?;
-            Some(compute_requests_hash(execution_requests))
-        } else {
-            None
-        };
-
-        let claimed_hash = borrowed.block_hash;
-        // A forkchoice update for this block waits for this request from here on.
-        let receiving = context
-            .block_worker_channel
-            .in_flight()
-            .begin_receiving(claimed_hash);
-        let block_number = borrowed.block_number;
-        let tx_count = borrowed.transactions.len();
-        let lookup = (tx_count >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
-            let storage = context.storage.clone();
-            tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
-        });
-
-        let (transactions, transactions_root) =
-            match decode_hex_transactions_with_root(&borrowed.transactions) {
-                Ok(decoded) => decoded,
-                Err(TxDecodeError::BadHex) => {
-                    return Err(RpcErr::WrongParam("payload".to_string()));
-                }
-                Err(TxDecodeError::BadRlp(err)) => {
-                    let status = PayloadStatus::invalid_with_err(&err.to_string());
-                    return serialize_payload_status_raw_json(&id, &status);
-                }
-            };
-
-        debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
-
-        let v3_field_check = validate_borrowed_payload_v3(&borrowed);
-        let block = borrowed.into_block_with_transactions(
-            transactions,
-            transactions_root,
-            Some(parent_beacon_block_root),
-            requests_hash,
-            None,
-        );
-
-        let lookup = match lookup {
-            Some(lookup) => Some(lookup.await.unwrap_or_else(|error| {
-                Err(StoreError::Custom(format!(
-                    "Failed to look up the header of block {claimed_hash:#x}: {error}"
-                )))
-            })),
-            None => None,
-        };
-        let claimed_header = ClaimedBlockHeader {
-            claimed_hash,
-            lookup,
-        };
-
-        if is_v4 {
-            let chain_config = context.storage.get_chain_config();
-            if chain_config.is_amsterdam_activated(block.header.timestamp) {
-                return Err(RpcErr::UnsupportedFork(format!(
-                    "{:?}",
-                    chain_config.get_fork(block.header.timestamp)
-                )));
-            }
-            if !chain_config.is_prague_activated(block.header.timestamp) {
-                return Err(RpcErr::UnsupportedFork(format!(
-                    "{:?}",
-                    chain_config.get_fork(block.header.timestamp)
-                )));
-            }
-        } else {
-            validate_fork(&block, Fork::Cancun, &context)?;
-        }
-
-        v3_field_check?;
-
-        (
-            block,
-            claimed_header,
-            claimed_hash,
-            expected_blob_versioned_hashes,
-            receiving,
+        decode_preparsed_new_payload_v3_v4(
+            PreparsedNewPayload {
+                is_v4,
+                payload: borrowed,
+                expected_blob_versioned_hashes,
+                parent_beacon_block_root,
+                execution_requests,
+            },
+            &context,
         )
     };
+    drop(ranges);
 
-    let status = handle_new_payload_v3(
-        claimed_block_hash,
+    finish_decoded_new_payload_v3_v4_raw_json(
+        id,
+        decoded,
         PayloadBackup::RawJsonSlice {
             body,
             range: payload_range,
+            retained_id_bytes: retained_id_bytes(id),
             _body_permit: body_permit,
         },
         context,
-        block,
-        claimed_header,
-        Some(receiving),
-        &expected_blob_versioned_hashes,
-        None,
-        false,
         ingress_at,
     )
-    .await?;
-
-    serialize_payload_status_raw_json(&id, &status)
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1975,7 +2222,7 @@ async fn handle_new_payload_v3(
     block: Block,
     claimed_header: ClaimedBlockHeader,
     receiving: Option<ReceivingGuard>,
-    expected_blob_versioned_hashes: &[H256],
+    expected_blob_versioned_hashes: std::borrow::Cow<'_, [H256]>,
     bal: Option<BlockAccessList>,
     make_witness: bool,
     ingress_at: Option<std::time::Instant>,
@@ -1995,6 +2242,9 @@ async fn handle_new_payload_v3(
             "Invalid blob_versioned_hashes",
         ));
     }
+    // Release any caller-owned `Vec<H256>` immediately after validation so a plain
+    // duplicate follower cannot retain uncharged blob-hash memory across `in_flight::wait`.
+    drop(expected_blob_versioned_hashes);
 
     handle_new_payload_v1_v2(
         claimed_block_hash,
@@ -2018,7 +2268,7 @@ async fn handle_new_payload_v4(
     block: Block,
     claimed_header: ClaimedBlockHeader,
     receiving: Option<ReceivingGuard>,
-    expected_blob_versioned_hashes: &[H256],
+    expected_blob_versioned_hashes: std::borrow::Cow<'_, [H256]>,
     bal: Option<BlockAccessList>,
     make_witness: bool,
     ingress_at: Option<std::time::Instant>,
@@ -2414,7 +2664,9 @@ async fn try_execute_payload(
         block.header.block_access_list_hash,
     );
     let in_flight_payloads = context.block_worker_channel.in_flight();
-    let payload_backup = Arc::new(payload_backup);
+    let mut payload_backup = Some(payload_backup);
+    let mut witness_backup: Option<Arc<PayloadBackup>> = None;
+    let mut _follower_retained_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let joined = in_flight_payloads.join_or_start_with_receiving(block_hash, receiving, || {
         // Reserve a classifier slot *before* sending the block to `block_executor` so once
         // Auth-RPC closes its classifier gate on shutdown, no late connection task can
@@ -2444,7 +2696,17 @@ async fn try_execute_payload(
         ))
     });
     let outcome = match joined {
-        Ok(Role::Follower { outcome }) => outcome,
+        Ok(Role::Follower { outcome }) => {
+            if make_witness {
+                witness_backup = payload_backup.take().map(Arc::new);
+            } else if let Some(backup) = payload_backup.take() {
+                // Plain duplicate followers only need the shared execution outcome; release
+                // their raw body backup immediately while retaining any permit covering
+                // surviving variable-sized request state (e.g. a string request ID).
+                _follower_retained_permit = backup.release_for_plain_follower();
+            }
+            outcome
+        }
         Ok(Role::Leader {
             outcome,
             completion,
@@ -2463,10 +2725,19 @@ async fn try_execute_payload(
                 );
             }
             debug!(%block_hash, %block_number, "Executing payload");
+            let Some(backup) = payload_backup.take() else {
+                return Err(RpcErr::Internal(
+                    "missing payload backup for leader execution".to_string(),
+                ));
+            };
+            let leader_backup = Arc::new(backup);
+            if make_witness {
+                witness_backup = Some(Arc::clone(&leader_backup));
+            }
             let execution = PayloadExecution {
                 storage: context.storage.clone(),
                 syncer: syncer.clone(),
-                payload: Arc::clone(&payload_backup),
+                payload: leader_backup,
                 block_hash,
                 block_number,
                 latest_valid_hash,
@@ -2515,7 +2786,12 @@ async fn try_execute_payload(
         // re-execution whose parent state disappeared mid-flight. Both leader and follower retain
         // `Arc<PayloadBackup>`, so even a header-only canonical block can be rebuilt directly from
         // the incoming request.
-        let block = payload_backup.rebuild_block(
+        let Some(witness_backup) = witness_backup.as_ref() else {
+            return Err(RpcErr::Internal(
+                "missing payload backup for witness rebuild".to_string(),
+            ));
+        };
+        let block = witness_backup.rebuild_block(
             parent_beacon_block_root,
             requests_hash,
             block_access_list_hash,
@@ -4000,7 +4276,7 @@ mod tests {
             &ctx,
             child.block_hash,
             handle_new_payload_v3_v4_raw_json(
-                RpcRequestId::Number(7),
+                &RpcRequestId::Number(7),
                 true,
                 body,
                 Some(ranges),
@@ -4040,7 +4316,7 @@ mod tests {
         let (output, update_status) = receiving_until_stashed(
             &ctx,
             child.block_hash,
-            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), ctx.clone(), None),
+            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), 0, ctx.clone(), None),
         )
         .await;
 
@@ -4365,7 +4641,7 @@ mod tests {
         let (output, update_status) = receiving_until_stashed(
             &ctx,
             child.block_hash,
-            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), ctx.clone(), None),
+            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), 0, ctx.clone(), None),
         )
         .await;
 
@@ -4450,7 +4726,7 @@ mod tests {
         assert!(well_formed_new_payload_v5(&body, &ranges, &Arc::default()).is_none());
 
         let answer =
-            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), ctx.clone(), None)
+            handle_new_payload_v5_raw_json(body, Some(ranges), body_permit(), 0, ctx.clone(), None)
                 .await;
 
         assert!(matches!(answer, Err(RpcErr::WrongParam(_))));
@@ -4460,6 +4736,576 @@ mod tests {
                 in_flight::InFlightState::Receiving { .. }
             ),
             "the standard handler must register the request before parsing it"
+        );
+    }
+
+    async fn read_http_json(response: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn make_v3_v4_test_payload(block: &Block) -> Value {
+        serde_json::json!(ExecutionPayload::from_block(block.clone(), None))
+    }
+
+    async fn prague_test_store_and_block(tx_count: usize) -> (Store, Block) {
+        use ethrex_common::types::{Genesis, Withdrawal};
+        let mut genesis = Genesis::default();
+        genesis.config.shanghai_time = Some(0);
+        genesis.config.cancun_time = Some(0);
+        genesis.config.prague_time = Some(0);
+        genesis.config.amsterdam_time = Some(100_000);
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let withdrawals: Vec<Withdrawal> = (0..4u64)
+            .map(|i| Withdrawal {
+                index: i,
+                validator_index: 500 + i,
+                address: ethrex_common::Address::from_low_u64_be(i + 1),
+                amount: 1_000_000_000,
+            })
+            .collect();
+        let transactions: Vec<ethrex_common::types::Transaction> = (0..tx_count)
+            .map(|i| {
+                ethrex_common::types::Transaction::EIP1559Transaction(
+                    ethrex_common::types::EIP1559Transaction {
+                        chain_id: 1,
+                        nonce: i as u64,
+                        max_priority_fee_per_gas: 1,
+                        max_fee_per_gas: 10,
+                        gas_limit: 21_000,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let transactions_root =
+            ethrex_common::types::compute_transactions_root(&transactions, &NativeCrypto);
+        let withdrawals_root =
+            ethrex_common::types::compute_withdrawals_root(&withdrawals, &NativeCrypto);
+        let header = BlockHeader {
+            parent_hash: genesis_header.hash(),
+            ommers_hash: *ethrex_common::constants::DEFAULT_OMMERS_HASH,
+            number: 1,
+            timestamp: 12,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1),
+            transactions_root,
+            withdrawals_root: Some(withdrawals_root),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(H256::zero()),
+            requests_hash: Some(compute_requests_hash(&[])),
+            ..Default::default()
+        };
+        let block = Block::new(
+            header,
+            BlockBody {
+                transactions,
+                ommers: vec![],
+                withdrawals: Some(withdrawals),
+            },
+        );
+        (store, block)
+    }
+
+    /// Single-pass streaming parsing for `engine_newPayloadV3` and `engine_newPayloadV4`:
+    /// - `method` before `params` takes the single-pass fast path (`single_pass_new_payload_hits`)
+    /// - `params` before `method` takes the 2-pass fallback with identical response
+    /// - escaped `"method"` string still takes the single-pass fast path
+    /// - `PayloadBackup::RawRpcBody::rebuild_block` reconstructs the exact same block
+    /// - every malformed-params / bad-JSON / BadHex / BadRlp case preserves exact JSON-RPC
+    ///   error codes, messages, and request `id` compared to the non-streaming path.
+    #[tokio::test]
+    async fn single_pass_streaming_new_payload_v3_v4_fast_path_fallback_and_error_parity() {
+        let counters = Arc::new(crate::rpc::StreamingParseCounters::default());
+        crate::rpc::STREAMING_PARSE_COUNTERS
+            .scope(Arc::clone(&counters), async move {
+                let single_pass_hits = || {
+                    counters
+                        .single_pass_hits
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                };
+                let fallback_retries = || {
+                    counters
+                        .fallback_retries
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                };
+
+                let (store, block) = prague_test_store_and_block(40).await;
+                let ctx = default_context_with_storage(store).await;
+                let payload_json = make_v3_v4_test_payload(&block);
+                let payload_str = serde_json::to_string(&payload_json).unwrap();
+                let beacon_str = serde_json::to_string(&H256::zero()).unwrap();
+
+                let call_authrpc = |body: String, with_permit: bool| {
+                    let ctx = ctx.clone();
+                    async move {
+                        let permit = with_permit
+                            .then(|| crate::rpc::BodyBudgetPermit::holding(body_permit()));
+                        let resp = crate::rpc::handle_authrpc_request(
+                            axum::extract::State(ctx),
+                            body,
+                            permit,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                        read_http_json(resp).await
+                    }
+                };
+
+                // 1. V4 method-before-params -> single-pass fast path hit!
+                let v4_method_first = format!(
+                    r#"{{"jsonrpc":"2.0","id":42,"method":"engine_newPayloadV4","params":[{payload_str},[],{beacon_str},[]]}}"#
+                );
+                let hits_before = single_pass_hits();
+                let resp_fast = call_authrpc(v4_method_first.clone(), true).await;
+                assert_eq!(
+                    single_pass_hits(),
+                    hits_before + 1,
+                    "V4 method-before-params must take the single-pass streaming fast path"
+                );
+
+                // 2. V4 params-before-method on a fresh store -> 2-pass fallback, identical response!
+                let (store_fallback, _) = prague_test_store_and_block(40).await;
+                let ctx_fallback = default_context_with_storage(store_fallback).await;
+                let v4_params_first = format!(
+                    r#"{{"jsonrpc":"2.0","id":42,"params":[{payload_str},[],{beacon_str},[]],"method":"engine_newPayloadV4"}}"#
+                );
+                let hits_before = single_pass_hits();
+                let resp_fallback = read_http_json(
+                    crate::rpc::handle_authrpc_request(
+                        axum::extract::State(ctx_fallback.clone()),
+                        v4_params_first,
+                        Some(crate::rpc::BodyBudgetPermit::holding(body_permit())),
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                )
+                .await;
+                assert_eq!(
+                    single_pass_hits(),
+                    hits_before,
+                    "params-before-method must not increment single-pass counter"
+                );
+                assert_eq!(resp_fast, resp_fallback);
+
+                // 3. V4 escaped method name on a fresh store -> still takes single-pass fast path and matches!
+                let (store_escaped, _) = prague_test_store_and_block(40).await;
+                let ctx_escaped = default_context_with_storage(store_escaped).await;
+                let v4_escaped_method = format!(
+                    r#"{{"jsonrpc":"2.0","id":42,"method":"engine_newPayload\u00564","params":[{payload_str},[],{beacon_str},[]]}}"#
+                );
+                let hits_before = single_pass_hits();
+                let resp_escaped = read_http_json(
+                    crate::rpc::handle_authrpc_request(
+                        axum::extract::State(ctx_escaped.clone()),
+                        v4_escaped_method,
+                        Some(crate::rpc::BodyBudgetPermit::holding(body_permit())),
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                )
+                .await;
+                assert_eq!(single_pass_hits(), hits_before + 1);
+                assert_eq!(resp_fast, resp_escaped);
+
+                // 4. V3 method-before-params vs params-before-method (returns -38005 on Prague,
+                //    proving fork check runs identically after single-pass parse!).
+                let v3_method_first = format!(
+                    r#"{{"jsonrpc":"2.0","id":9,"method":"engine_newPayloadV3","params":[{payload_str},[],{beacon_str}]}}"#
+                );
+                let v3_params_first = format!(
+                    r#"{{"jsonrpc":"2.0","id":9,"params":[{payload_str},[],{beacon_str}],"method":"engine_newPayloadV3"}}"#
+                );
+                let hits_before = single_pass_hits();
+                let v3_fast = call_authrpc(v3_method_first, true).await;
+                assert_eq!(single_pass_hits(), hits_before + 1);
+                let v3_fallback = call_authrpc(v3_params_first, true).await;
+                assert_eq!(v3_fast, v3_fallback);
+                assert_eq!(v3_fast["id"], 9);
+                assert_eq!(v3_fast["error"]["code"], -38005);
+
+                // 5. Cold-path `PayloadBackup::RawRpcBody::rebuild_block` rebuilds the exact Block.
+                let backup = PayloadBackup::RawRpcBody {
+                    body: v4_method_first,
+                    retained_id_bytes: 0,
+                    _body_permit: body_permit(),
+                };
+                let rebuilt = backup
+                    .rebuild_block(Some(H256::zero()), Some(compute_requests_hash(&[])), None)
+                    .unwrap();
+                assert_eq!(rebuilt.hash(), block.hash());
+                assert_eq!(
+                    rebuilt.header.withdrawals_root,
+                    block.header.withdrawals_root
+                );
+                assert_eq!(
+                    rebuilt.body.transactions.len(),
+                    block.body.transactions.len()
+                );
+
+                // 6. Exhaustive error-code / id / message parity between streaming (with_permit=true)
+                //    and standard non-streaming (with_permit=false) across malformed requests!
+                let mut bad_hex_txs = payload_json.clone();
+                bad_hex_txs["transactions"][0] = "0x01ff".into(); // BadRlp first
+                bad_hex_txs["transactions"][1] = "0xzzzz".into(); // BadHex second (must win -> -32602!)
+                let mut bad_rlp_txs = payload_json.clone();
+                bad_rlp_txs["transactions"][0] = "0x01ff".into();
+                let mut bad_gas_payload = payload_json.clone();
+                bad_gas_payload["gasUsed"] = "0xnothex".into();
+
+                let error_cases: Vec<(&str, String)> = vec![
+                    (
+                        "v4 wrong arity (3 params)",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":101,"method":"engine_newPayloadV4","params":[{payload_str},[],{beacon_str}]}}"#
+                        ),
+                    ),
+                    (
+                        "v4 wrong arity (5 params)",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":102,"method":"engine_newPayloadV4","params":[{payload_str},[],{beacon_str},[],1]}}"#
+                        ),
+                    ),
+                    (
+                        "v3 wrong arity (4 params)",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":103,"method":"engine_newPayloadV3","params":[{payload_str},[],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    (
+                        "v4 null params",
+                        r#"{"jsonrpc":"2.0","id":104,"method":"engine_newPayloadV4","params":null}"#
+                            .to_string(),
+                    ),
+                    (
+                        "v4 missing params",
+                        r#"{"jsonrpc":"2.0","id":105,"method":"engine_newPayloadV4"}"#.to_string(),
+                    ),
+                    (
+                        "v4 malformed payload field",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":106,"method":"engine_newPayloadV4","params":[{bad_gas_payload},[],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    (
+                        "v4 malformed blob hashes",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":107,"method":"engine_newPayloadV4","params":[{payload_str},["not-a-hash"],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    (
+                        "v4 malformed beacon root",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":108,"method":"engine_newPayloadV4","params":[{payload_str},[],"0x1234",[]]}}"#
+                        ),
+                    ),
+                    (
+                        "v4 malformed execution_requests",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":109,"method":"engine_newPayloadV4","params":[{payload_str},[],{beacon_str},["0xzz"]]}}"#
+                        ),
+                    ),
+                    (
+                        "v4 BadHex beats BadRlp",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":110,"method":"engine_newPayloadV4","params":[{bad_hex_txs},[],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    (
+                        "v4 BadRlp returns INVALID",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":111,"method":"engine_newPayloadV4","params":[{bad_rlp_txs},[],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    (
+                        "duplicate method key",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":112,"method":"engine_newPayloadV4","method":"engine_newPayloadV4","params":[{payload_str},[],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    (
+                        "missing jsonrpc field",
+                        format!(
+                            r#"{{"id":113,"method":"engine_newPayloadV4","params":[{payload_str},[],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    (
+                        "trailing garbage",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":114,"method":"engine_newPayloadV4","params":[{payload_str},[],{beacon_str},[]]}} trailing"#
+                        ),
+                    ),
+                    (
+                        "missing colon after params key",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":114,"method":"engine_newPayloadV4","params" [{payload_str},[],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    // Combined-error precedence parity: invalid tx hex in `payload` must still
+                    // report `"payload"` even when a later auxiliary parameter or V4 request check
+                    // also fails (matching the owned handler's parameter order).
+                    (
+                        "combined bad tx hex + malformed blob hashes",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":115,"method":"engine_newPayloadV4","params":[{bad_hex_txs},["not-a-hash"],{beacon_str},[]]}}"#
+                        ),
+                    ),
+                    (
+                        "combined bad tx hex + malformed beacon root",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":116,"method":"engine_newPayloadV4","params":[{bad_hex_txs},[],"0x1234",[]]}}"#
+                        ),
+                    ),
+                    (
+                        "combined bad tx hex + malformed execution_requests",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":117,"method":"engine_newPayloadV4","params":[{bad_hex_txs},[],{beacon_str},["0xzz"]]}}"#
+                        ),
+                    ),
+                    (
+                        "combined bad tx hex + unordered execution_requests",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":118,"method":"engine_newPayloadV4","params":[{bad_hex_txs},[],{beacon_str},["0x0101","0x0001"]]}}"#
+                        ),
+                    ),
+                    (
+                        "combined bad tx hex + params-before-method malformed blob hashes",
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":119,"params":[{bad_hex_txs},["not-a-hash"],{beacon_str},[]],"method":"engine_newPayloadV4"}}"#
+                        ),
+                    ),
+                ];
+
+                for (label, body) in error_cases {
+                    let is_envelope_err = matches!(
+                        label,
+                        "duplicate method key"
+                            | "missing jsonrpc field"
+                            | "trailing garbage"
+                            | "missing colon after params key"
+                    );
+                    let retries_before = fallback_retries();
+                    let streamed = call_authrpc(body.clone(), true).await;
+                    if is_envelope_err {
+                        assert_eq!(
+                            fallback_retries(),
+                            retries_before,
+                            "envelope error '{label}' must not trigger a fallback retry"
+                        );
+                    }
+                    let standard = call_authrpc(body, false).await;
+                    assert_eq!(
+                        streamed, standard,
+                        "error parity mismatch for case '{label}': streamed={streamed} vs standard={standard}"
+                    );
+                    if label.starts_with("combined ") {
+                        assert_eq!(streamed["error"]["code"], -32602, "{label}: {streamed}");
+                        assert!(
+                            streamed["error"]["message"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .contains("payload"),
+                            "combined error '{label}' must identify 'payload': {streamed}"
+                        );
+                    }
+                }
+
+                // 7. Oversized body (> MAX_STREAMING_NEW_PAYLOAD_BODY_BYTES) skips single-pass
+                //    streaming without retrying and falls through to the capped raw path cleanly.
+                let padding = " ".repeat(crate::rpc::MAX_STREAMING_NEW_PAYLOAD_BODY_BYTES + 64);
+                let oversized_wrong_arity = format!(
+                    r#"{{"jsonrpc":"2.0","id":200,"method":"engine_newPayloadV4","params":[{payload_str},[],{beacon_str}]{padding}}}"#
+                );
+                let hits_before = single_pass_hits();
+                let retries_before = fallback_retries();
+                let oversized_resp = call_authrpc(oversized_wrong_arity, true).await;
+                assert_eq!(single_pass_hits(), hits_before);
+                assert_eq!(fallback_retries(), retries_before);
+                assert_eq!(oversized_resp["id"], 200);
+                assert_eq!(oversized_resp["error"]["code"], -32602);
+            })
+            .await;
+    }
+
+    /// A plain (non-witness) duplicate `engine_newPayload` follower must drop its
+    /// `PayloadBackup` (and any owned `expected_blob_versioned_hashes` vector) immediately
+    /// upon joining the in-flight leader:
+    /// - For a numeric ID (`77`), the full body permit is released while waiting (tested on
+    ///   both the single-pass streamed path and the `params`-before-`method` raw fallback
+    ///   with a non-empty EIP-4844 blob-versioned-hashes list).
+    /// - For a large `RpcRequestId::String`, the raw body bytes are released immediately
+    ///   while the byte charge covering the surviving string ID stays held in the
+    ///   semaphore until the follower completes and drops its response ID.
+    #[tokio::test]
+    async fn plain_duplicate_follower_releases_body_budget_permit_while_waiting() {
+        let (store, mut block) = prague_test_store_and_block(4).await;
+        // Include a blob transaction with 64 versioned hashes so `expected_blob_versioned_hashes`
+        // is non-empty and must be validated and dropped before `in_flight::wait`.
+        let blob_hashes: Vec<H256> = (0..64u64)
+            .map(|i| {
+                let mut bytes = [0u8; 32];
+                bytes[0] = 0x01;
+                bytes[24..].copy_from_slice(&i.to_be_bytes());
+                H256::from(bytes)
+            })
+            .collect();
+        block
+            .body
+            .transactions
+            .push(ethrex_common::types::Transaction::EIP4844Transaction(
+                ethrex_common::types::EIP4844Transaction {
+                    chain_id: 1,
+                    nonce: 100,
+                    max_priority_fee_per_gas: 1,
+                    max_fee_per_gas: 10,
+                    gas: 21_000,
+                    blob_versioned_hashes: blob_hashes.clone(),
+                    ..Default::default()
+                },
+            ));
+        block.header.transactions_root = ethrex_common::types::compute_transactions_root(
+            &block.body.transactions,
+            &NativeCrypto,
+        );
+        let ctx = default_context_with_storage(store).await;
+        let block_hash = block.hash();
+
+        // Simulate an already-running leader execution in `in_flight`.
+        let in_flight = ctx.block_worker_channel.in_flight();
+        let leader_joined: Role<()> = in_flight
+            .join_or_start(block_hash, || Ok::<(), RpcErr>(()))
+            .unwrap();
+        let Role::Leader { completion, .. } = leader_joined else {
+            panic!("expected leader slot");
+        };
+
+        let payload_json = make_v3_v4_test_payload(&block);
+        let payload_str = serde_json::to_string(&payload_json).unwrap();
+        let blob_hashes_str = serde_json::to_string(&blob_hashes).unwrap();
+        let beacon_str = serde_json::to_string(&H256::zero()).unwrap();
+
+        // Case A: Numeric ID (streamed) -> full body permit released immediately before wait.
+        let body_num = format!(
+            r#"{{"jsonrpc":"2.0","id":77,"method":"engine_newPayloadV4","params":[{payload_str},{blob_hashes_str},{beacon_str},[]]}}"#
+        );
+        let num_budget = body_num.len();
+        let sem_num = Arc::new(tokio::sync::Semaphore::new(num_budget));
+        let permit_num = sem_num
+            .clone()
+            .try_acquire_many_owned(num_budget as u32)
+            .unwrap();
+        assert_eq!(sem_num.available_permits(), 0);
+
+        let mut num_fut = std::pin::pin!(crate::rpc::handle_authrpc_request(
+            axum::extract::State(ctx.clone()),
+            body_num,
+            Some(crate::rpc::BodyBudgetPermit::holding(permit_num)),
+            None,
+        ));
+        assert!(
+            futures::poll!(num_fut.as_mut()).is_pending(),
+            "numeric-ID follower must wait for the in-flight leader"
+        );
+        assert_eq!(
+            sem_num.available_permits(),
+            num_budget,
+            "numeric-ID follower must release full BodyBudgetPermit before waiting on leader"
+        );
+
+        // Case B: Numeric ID (params-before-method raw fallback) -> full body permit released.
+        let body_raw = format!(
+            r#"{{"jsonrpc":"2.0","id":78,"params":[{payload_str},{blob_hashes_str},{beacon_str},[]],"method":"engine_newPayloadV4"}}"#
+        );
+        let raw_budget = body_raw.len();
+        let sem_raw = Arc::new(tokio::sync::Semaphore::new(raw_budget));
+        let permit_raw = sem_raw
+            .clone()
+            .try_acquire_many_owned(raw_budget as u32)
+            .unwrap();
+        assert_eq!(sem_raw.available_permits(), 0);
+
+        let mut raw_fut = std::pin::pin!(crate::rpc::handle_authrpc_request(
+            axum::extract::State(ctx.clone()),
+            body_raw,
+            Some(crate::rpc::BodyBudgetPermit::holding(permit_raw)),
+            None,
+        ));
+        assert!(
+            futures::poll!(raw_fut.as_mut()).is_pending(),
+            "raw-fallback numeric-ID follower must wait for the in-flight leader"
+        );
+        assert_eq!(
+            sem_raw.available_permits(),
+            raw_budget,
+            "raw-fallback numeric-ID follower must release full BodyBudgetPermit before waiting"
+        );
+
+        // Case C: Large string ID -> body bytes are released immediately while the string
+        // ID's byte charge stays held in the semaphore until the follower finishes!
+        let large_id = "x".repeat(4096);
+        let body_str_id = format!(
+            r#"{{"jsonrpc":"2.0","id":"{large_id}","method":"engine_newPayloadV4","params":[{payload_str},{blob_hashes_str},{beacon_str},[]]}}"#
+        );
+        let str_budget = body_str_id.len();
+        assert!(str_budget > large_id.len() + 500);
+        let sem_str = Arc::new(tokio::sync::Semaphore::new(str_budget));
+        let permit_str = sem_str
+            .clone()
+            .try_acquire_many_owned(str_budget as u32)
+            .unwrap();
+        assert_eq!(sem_str.available_permits(), 0);
+
+        let mut str_fut = std::pin::pin!(crate::rpc::handle_authrpc_request(
+            axum::extract::State(ctx.clone()),
+            body_str_id,
+            Some(crate::rpc::BodyBudgetPermit::holding(permit_str)),
+            None,
+        ));
+        assert!(
+            futures::poll!(str_fut.as_mut()).is_pending(),
+            "string-ID follower must wait for the in-flight leader"
+        );
+        let released_while_waiting = sem_str.available_permits();
+        let still_charged_while_waiting = str_budget - released_while_waiting;
+        assert!(
+            released_while_waiting > 0,
+            "string-ID follower must release raw body bytes while waiting"
+        );
+        assert!(
+            still_charged_while_waiting >= large_id.len(),
+            "string-ID follower must keep at least the ID byte charge ({}) while waiting, got {}",
+            large_id.len(),
+            still_charged_while_waiting
+        );
+
+        // Publish leader completion and confirm all followers finish and release everything.
+        completion.publish(Ok(PayloadStatus::valid_with_hash(block_hash)));
+        let resp_num = num_fut.await.unwrap();
+        let json_num = read_http_json(resp_num).await;
+        assert_eq!(json_num["id"], 77);
+        assert_eq!(json_num["result"]["status"], "VALID", "{json_num}");
+
+        let resp_raw = raw_fut.await.unwrap();
+        let json_raw = read_http_json(resp_raw).await;
+        assert_eq!(json_raw["id"], 78);
+        assert_eq!(json_raw["result"]["status"], "VALID", "{json_raw}");
+
+        let resp_str = str_fut.await.unwrap();
+        let json_str = read_http_json(resp_str).await;
+        assert_eq!(json_str["id"], large_id);
+        assert_eq!(json_str["result"]["status"], "VALID", "{json_str}");
+        assert_eq!(
+            sem_str.available_permits(),
+            str_budget,
+            "remaining string-ID permit must be released once follower returns"
         );
     }
 }
