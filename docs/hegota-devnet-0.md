@@ -29,10 +29,10 @@ The EF blockchain runner supports `Bogota` through `BOGOTA_CONFIG` and `Amsterda
 
 | EIP | Pinned specification target | Implemented behavior |
 |---|---|---|
-| [EIP-8141](https://github.com/ethereum/EIPs/blob/d44d2fd4/EIPS/eip-8141.md) | EIPs `d44d2fd4`; EELS [`forks/bogota` at `05a99ac9a7`](https://github.com/ethereum/execution-specs/tree/05a99ac9a7/src/ethereum/forks/bogota) | Proof frames, account approval, two-dimensional gas, blob transport, frame receipts, and mempool validation; leanSPHINCS uses `bindings-v0.23.0-beta.3`. |
-| [EIP-7851](https://github.com/ethereum/EIPs/blob/2531ce094ea203db1999382143aa12b081b524e1/EIPS/eip-7851.md) | EIPs `2531ce09` | Deferred self-delegation updates and retirement of protocol-level ECDSA authority. |
+| [EIP-8141](https://github.com/ethereum/EIPs/blob/d44d2fd4/EIPS/eip-8141.md) | EIPs `d44d2fd4` plus the set-delegate operation of [EIPs#12853](https://github.com/ethereum/EIPs/pull/12853) (`3e077bf4`); EELS [`forks/bogota` at `05a99ac9a7`](https://github.com/ethereum/execution-specs/tree/05a99ac9a7/src/ethereum/forks/bogota) plus [EELS#4161](https://github.com/ethereum/execution-specs/pull/4161) at `1d7f5f6224` | Proof frames, account approval, default-code set-delegate operation, two-dimensional gas, blob transport, frame receipts, and mempool validation; leanSPHINCS uses `bindings-v0.23.0-beta.3`. |
+| [EIP-7851](https://github.com/ethereum/EIPs/blob/3e077bf4a72708a04cf0afeb98eabf66eeabe190/EIPS/eip-7851.md) | Merged EIPs [`3e077bf4`](https://github.com/ethereum/EIPs/blob/3e077bf4a72708a04cf0afeb98eabf66eeabe190/EIPS/eip-7851.md) ([EIPs#12853](https://github.com/ethereum/EIPs/pull/12853)); [EELS#4161](https://github.com/ethereum/execution-specs/pull/4161) at `1d7f5f6224` | Deferred self-delegation updates and retirement of protocol-level ECDSA authority. |
 | [EIP-8151](https://github.com/ethereum/EIPs/blob/78597b809ff30dec636687e60885710b3d227972/EIPS/eip-8151.md) | Merged EIPs [`78597b80`](https://github.com/ethereum/EIPs/commit/78597b809ff30dec636687e60885710b3d227972) ([EIPs#12862](https://github.com/ethereum/EIPs/pull/12862)); [EELS#4152](https://github.com/ethereum/execution-specs/pull/4152) at `e7f7cd31bc` | Account-code checks, access charging, transient signature vouching, and mempool signer dependencies. |
-| [EIP-8483](https://github.com/ethereum/EIPs/blob/d7ef6c98dfa616677c27a98f3c19bbafa4973462/EIPS/eip-8483.md) | [EIPs#12896](https://github.com/ethereum/EIPs/pull/12896) at `d7ef6c98`; merged [consensus-specs#5980](https://github.com/ethereum/consensus-specs/pull/5980); predeploys from [EELS#4084 at `4463bddf34`](https://github.com/ethereum/execution-specs/commit/4463bddf34), aligned with [sys-asm#60 at `fa4dbd67`](https://github.com/ethereum/sys-asm/tree/fa4dbd67) and [ethereum-genesis-generator#353](https://github.com/ethpandaops/ethereum-genesis-generator/pull/353) | Validator and builder registration system calls, request types `0x05` and `0x06`, and leanVM `bindings-v0.23.0-beta.3`-compatible predeploys; validator `pq_data` is 72 bytes, and builder `pq_data` remains 36 bytes. |
+| [EIP-8483](https://github.com/ethereum/EIPs/blob/03b1c726/EIPS/eip-8483.md) | Merged [EIPs#12896](https://github.com/ethereum/EIPs/pull/12896) (`03b1c726`); merged [consensus-specs#5980](https://github.com/ethereum/consensus-specs/pull/5980); merged [EELS#4084](https://github.com/ethereum/execution-specs/pull/4084) (`7feee2ce7c`), aligned with [sys-asm#60 at `fa4dbd67`](https://github.com/ethereum/sys-asm/tree/fa4dbd67) and merged [ethereum-genesis-generator#353](https://github.com/ethpandaops/ethereum-genesis-generator/pull/353); predeploy addresses and bytecodes unchanged | Validator and builder registration system calls, request types `0x05` and `0x06`, and leanVM `bindings-v0.23.0-beta.3`-compatible predeploys; validator `pq_data` is 72 bytes, and builder `pq_data` remains 36 bytes. |
 
 ## EIP-8141: Frame Transactions
 
@@ -52,21 +52,33 @@ See [EIP-8141: Frame Transactions](./eip-8141.md) for encoding, opcode tables, g
 
 ## EIP-7851: Code-Controlled EOA Delegation
 
-`SETSELFDELEGATE`, opcode `0xA7`, costs 9,500 gas. It consumes one stack word, interprets its low 160 bits as a delegate address, and operates on the current execution-context account.
+`SETSELFDELEGATE`, opcode `0xA7`, pops one stack word, interprets its low 160 bits as `delegate_address`, and operates on the current execution-context account.
 
-The account’s raw code must be a 23-byte delegation indicator beginning with `0xef0100` or `0xef0101`. Execution in a static context or an account without such an indicator halts exceptionally.
+Execution halts exceptionally when:
 
-A zero delegate pushes `0` and records no update. A nonzero delegate pushes `1` and records:
+- The call is static (`OpcodeNotAllowedInStaticContext`).
+- The executing account’s raw code is not a 23-byte delegation indicator beginning with `0xef0100` or `0xef0101` (`SelfDelegateWithoutDelegation`).
+- `delegate_address` is the zero address (`SelfDelegateToZeroAddress`).
+
+Every execution charges `SETSELFDELEGATE_ACCESS_GAS`, 100 gas, equal to EIP-8038 `WARM_ACCESS`. It also charges `SETSELFDELEGATE_WRITE_GAS`, 9,000 gas, equal to EIP-8038 `ACCOUNT_WRITE`, when `0xef0101 || delegate_address` differs from the account’s pending delegation indicator, or from its raw code if no update is pending.
+
+Migrating `0xef0100 || X` to `0xef0101 || X` therefore costs 9,100 gas. Re-recording an identical `0xef0101 || X` costs 100 gas. Write gas is never refunded. `delegate_address` is not accessed or warmed.
+
+The instruction records the pending indicator:
 
 ```text
 0xef0101 || delegate_address
 ```
+
+It immediately exits the current call frame successfully with empty return data, like `RETURN(0, 0)`, and pushes nothing onto the stack.
 
 The pending update does not change code visible during the current top-level frame. Code inspection and subsequent calls continue to observe the existing indicator until commit.
 
 `VM::commit_pending_delegations` applies pending updates after successful completion of an ordinary transaction’s top-level frame or an individual EIP-8141 frame. A later update for the same authority replaces an earlier one. The deferred write charges no additional gas.
 
 Reverting calls or frames discard their pending updates. Atomic-batch unroll also restores delegation changes committed by earlier frames in that batch.
+
+An account without code can establish its first ECDSA-disabled delegation through EIP-8141’s default-code set-delegate operation. Its 24-byte data is `0xca5eb5e1 || delegate`, using `SET_DELEGATE_SELECTOR = 0xca5eb5e1` and a 20-byte delegate address. See [Default set-delegate behavior](./eip-8141.md#default-set-delegate-behavior).
 
 From Hegota, `0xef0101` delegates execution like `0xef0100`, while disabling the account’s original ECDSA authority:
 
@@ -163,9 +175,9 @@ Post-block revalidation refreshes the dependencies from the new simulation. `Mem
 
 ## EIP-8483: Post-Quantum Registration Requests
 
-The predeploy runtimes come from [sys-asm#60 at `fa4dbd67`](https://github.com/ethereum/sys-asm/tree/fa4dbd67), pinned through [EELS#4084 at `4463bddf34`](https://github.com/ethereum/execution-specs/commit/4463bddf34). Their addresses and runtime bytes also match [ethereum-genesis-generator#353](https://github.com/ethpandaops/ethereum-genesis-generator/pull/353).
+The predeploy runtimes come from [sys-asm#60 at `fa4dbd67`](https://github.com/ethereum/sys-asm/tree/fa4dbd67), pinned through merged [EELS#4084](https://github.com/ethereum/execution-specs/pull/4084) (`7feee2ce7c`). Their addresses and runtime bytes also match [ethereum-genesis-generator#353](https://github.com/ethpandaops/ethereum-genesis-generator/pull/353).
 
-The validator format follows merged [consensus-specs#5980](https://github.com/ethereum/consensus-specs/pull/5980) and the EIP-8483 revision in [EIPs#12896 at `d7ef6c98`](https://github.com/ethereum/EIPs/blob/d7ef6c98dfa616677c27a98f3c19bbafa4973462/EIPS/eip-8483.md). Validator `pq_data` contains a 36-byte leanXMSS public key and a 36-byte VRF root, totaling 72 bytes. The execution-layer contract treats the latter 36 bytes as unsigned material reserved for future use.
+The validator format follows merged [consensus-specs#5980](https://github.com/ethereum/consensus-specs/pull/5980) and the EIP-8483 revision merged in [EIPs#12896](https://github.com/ethereum/EIPs/pull/12896) ([`03b1c726`](https://github.com/ethereum/EIPs/blob/03b1c726/EIPS/eip-8483.md)). Validator `pq_data` contains a 36-byte leanXMSS public key and a 36-byte VRF root, totaling 72 bytes. The execution-layer contract treats the latter 36 bytes as unsigned material reserved for future use.
 
 The validator runtime supports this expanded format for leanVM `bindings-v0.23.0-beta.3`. The leanXMSS public-key, message, and signature encodings remain wire-compatible with `beta.2`. The builder runtime and registration format are unchanged.
 
@@ -238,7 +250,10 @@ The two registration entries use the addresses above. Amsterdam reports the prec
 | Constant or assignment | Value | Source |
 |---|---|---|
 | `Opcode::SETSELFDELEGATE` | `0xA7` | `crates/vm/levm/src/opcodes.rs` |
-| `gas_cost::SETSELFDELEGATE` | `9,500` | `crates/vm/levm/src/gas_cost.rs` |
+| `gas_cost::SETSELFDELEGATE_ACCESS_GAS` | `100` | `crates/vm/levm/src/gas_cost.rs` |
+| `gas_cost::SETSELFDELEGATE_WRITE_GAS` | `9,000` | `crates/vm/levm/src/gas_cost.rs` |
+| `SET_DELEGATE_SELECTOR` | `0xca5eb5e1` | `crates/common/types/transaction.rs` |
+| `SET_DELEGATE_DATA_LENGTH` | `24` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_SECP256K1_VERIFIER` | `0x00000000000000000000000000000000000081a1` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_P256_VERIFIER` | `0x00000000000000000000000000000000000081a2` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_LEANSPHINCS_VERIFIER` | `0x00000000000000000000000000000000000081a3` | `crates/common/types/transaction.rs` |
@@ -274,15 +289,15 @@ Paths are relative to the repository root.
 | Native genesis | `fixtures/genesis/l1_native.json` | Updated registration addresses and runtimes |
 | EF blockchain forks | `tooling/ef_tests/blockchain/fork.rs` | `BOGOTA_CONFIG`, `AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG`, `Fork::Bogota`, `Fork::AmsterdamToBogotaAtTime15k` |
 | EF engine fork parsing | `tooling/ef_tests/engine/src/fixture.rs` | Bogota, Hegota, and Heze mapping |
-| EIP-8141 format and policy constants | `crates/common/types/transaction.rs` | `FrameTransaction`, `Frame`, `FrameMode`, `WrappedFrameTransaction`, `FRAME_TX_MAX_VERIFY_GAS`, `LEANSPHINCS_VERIFIER_GAS`, signer-limit constants |
+| EIP-8141 format and policy constants | `crates/common/types/transaction.rs` | `FrameTransaction`, `Frame`, `FrameMode`, `WrappedFrameTransaction`, `FRAME_TX_MAX_VERIFY_GAS`, `LEANSPHINCS_VERIFIER_GAS`, `SET_DELEGATE_SELECTOR`, `SET_DELEGATE_DATA_LENGTH`, signer-limit constants |
 | EIP-8141 execution | `crates/vm/levm/src/vm.rs` | `FrameTxContext`, `VM::execute_frame_tx`, `verify_proof_frame_claim` |
-| EIP-8141 instructions | `crates/vm/levm/src/opcode_handlers/frame_tx.rs` | `OpApproveHandler`, `OpHasClaimHandler`, `OpPureStaticCallHandler`, `execute_default_verify` |
+| EIP-8141 instructions | `crates/vm/levm/src/opcode_handlers/frame_tx.rs` | `OpApproveHandler`, `OpHasClaimHandler`, `OpPureStaticCallHandler`, `execute_default_verify`, `execute_default_set_delegate` |
 | Protocol verifiers | `crates/vm/levm/src/protocol_verifiers.rs` | `protocol_verifier_gas`, `verify_protocol_claim`, `LEANSPHINCS_PROOF_LENGTH` |
 | Native leanSPHINCS | `crates/common/crypto/leansphincs.rs`; `crates/common/crypto/Cargo.toml`; `crates/blockchain/Cargo.toml` | `leansphincs_verify`, `LEANSPHINCS_PUBLIC_KEY_SIZE`, `LEANSPHINCS_MESSAGE_SIZE`, `LEANSPHINCS_SIGNATURE_SIZE`, `leansphincs` feature |
 | EIP-7851 indicators | `crates/common/types/account.rs` | `ECDSA_DISABLED_DELEGATION_PREFIX`, `is_ecdsa_disabled_delegation`, `is_delegation_indicator` |
-| EIP-7851 opcode | `crates/vm/levm/src/opcode_handlers/system.rs`; `crates/vm/levm/src/opcodes.rs`; `crates/vm/levm/src/gas_cost.rs` | `OpSetSelfDelegateHandler`, `Opcode::SETSELFDELEGATE`, `SETSELFDELEGATE` gas |
+| EIP-7851 opcode | `crates/vm/levm/src/opcode_handlers/system.rs`; `crates/vm/levm/src/opcodes.rs`; `crates/vm/levm/src/gas_cost.rs`; `crates/vm/levm/src/errors.rs` | `OpSetSelfDelegateHandler`, `Opcode::SETSELFDELEGATE`, `SETSELFDELEGATE_ACCESS_GAS`, `SETSELFDELEGATE_WRITE_GAS`, `ExceptionalHalt::SelfDelegateToZeroAddress` |
 | Delegation execution and authorization | `crates/vm/levm/src/utils.rs` | `code_has_delegation`, `delegated_code`, `follows_delegation`, `VM::eip7702_set_access_code` |
-| Delegation commit | `crates/vm/levm/src/vm.rs` | `VM::commit_pending_delegations` |
+| Delegation commit | `crates/vm/levm/src/vm.rs` | `VM::commit_pending_delegations`, `VM::set_ecdsa_disabled_delegation`, `Substate::pending_delegate` |
 | EIP-3607 sender validation | `crates/vm/levm/src/hooks/default_hook.rs` | `validate_sender` |
 | EIP-8151 execution | `crates/vm/levm/src/vm.rs`; `crates/vm/levm/src/precompiles.rs`; `crates/vm/levm/src/gas_cost.rs` | `VM::check_ecrecover_signer_code`, `ECRECOVER_COST`, `COLD_ACCOUNT_ACCESS_AMSTERDAM`, `WARM_ADDRESS_ACCESS_COST` |
 | EIP-8151 vouching | `crates/vm/levm/src/vm.rs`; `crates/vm/levm/src/opcode_handlers/system.rs` | `ECRECOVER_VOUCH_PREFIX`, `VM::ecrecover_input`, `VM::ecrecover_vouched`, nested precompile checks |
