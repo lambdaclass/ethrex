@@ -449,6 +449,14 @@ pub struct GeneralizedDatabase {
     current_accounts_peak_cap: usize,
     codes_peak_cap: usize,
     parent_storage_meta_peak_cap: usize,
+    /// Set whenever an account is removed from `current_accounts_state` while remaining in
+    /// `initial_accounts_state`, or when `initial_accounts_state` may hold non-empty `storage`
+    /// (e.g. `new_with_account_state`, destroyed/removed-account eviction in
+    /// `get_state_transitions_tx`, or L2 fee-token seeding). When `false`, every key in
+    /// `initial_accounts_state` is guaranteed resident in `current_accounts_state` with empty
+    /// `initial.storage`, so lookups that miss `current_accounts_state` (or miss
+    /// `current.storage`) skip probing `initial_accounts_state` completely.
+    has_evicted_current_accounts: bool,
     /// Pre-cleared, capacity-capped `LevmAccount.storage` maps harvested from a prior block on
     /// the drop thread so contracts avoid cold `0 -> 3 -> 7 -> 14` hash-table growth on first read.
     storage_map_pool: StorageMapPool,
@@ -842,6 +850,7 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap,
             codes_peak_cap,
             parent_storage_meta_peak_cap,
+            has_evicted_current_accounts: _,
             deployed_code_cache,
             storage_map_pool,
         } = self;
@@ -903,6 +912,7 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
+            has_evicted_current_accounts: false,
             storage_map_pool: StorageMapPool::default(),
         }
     }
@@ -981,6 +991,7 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap,
             codes_peak_cap,
             parent_storage_meta_peak_cap,
+            has_evicted_current_accounts: false,
             storage_map_pool: StorageMapPool(storage_map_pool),
         }
     }
@@ -1027,6 +1038,7 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
+            has_evicted_current_accounts: false,
             storage_map_pool: StorageMapPool::default(),
         }
     }
@@ -1079,6 +1091,7 @@ impl GeneralizedDatabase {
             .iter()
             .filter_map(|(&addr, acc)| (!acc.is_unmodified()).then_some(addr))
             .collect();
+        let has_initial_storage = levm_accounts.values().any(|a| !a.storage.is_empty());
         Self {
             store,
             current_accounts_state: levm_accounts.clone(),
@@ -1106,8 +1119,27 @@ impl GeneralizedDatabase {
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
+            has_evicted_current_accounts: has_initial_storage,
             storage_map_pool: StorageMapPool::default(),
         }
+    }
+
+    /// Returns `true` if any account has been evicted from `current_accounts_state` while
+    /// remaining in `initial_accounts_state`, or if `initial_accounts_state` may carry non-empty
+    /// storage maps. When `false`, block-pipeline callers (`WarmedTx::holds` /
+    /// `get_account_mut_with_parent_snapshot`) that miss `current_accounts_state` (or miss
+    /// `current.storage`) can skip probing `initial_accounts_state`.
+    #[inline]
+    pub fn has_evicted_current_accounts(&self) -> bool {
+        self.has_evicted_current_accounts
+            || self.initial_accounts_state.len() > self.current_accounts_state.len()
+    }
+
+    /// Marks `initial_accounts_state` as potentially diverging from `current_accounts_state`
+    /// (for callers outside [`GeneralizedDatabase`] that seed `initial_accounts_state` directly).
+    #[inline]
+    pub fn mark_current_accounts_evicted(&mut self) {
+        self.has_evicted_current_accounts = true;
     }
 
     /// Builds (or reuses from the bounded per-tx/per-block cache) a [`Code`] object for newly
@@ -1279,6 +1311,9 @@ impl GeneralizedDatabase {
             };
             clone.storage.scrub_tx_metadata();
             if !self.skip_initial_tracking {
+                if !clone.storage.is_empty() {
+                    self.has_evicted_current_accounts = true;
+                }
                 self.initial_accounts_state.insert(address, clone.clone());
             }
             if mark_dirty || !clone.is_unmodified() {
@@ -1365,27 +1400,31 @@ impl GeneralizedDatabase {
         if count == 0 {
             return Ok(());
         }
-        let account = self.get_account_mut(address)?;
-        let need_pool = account.storage.entries.capacity() == 0;
-        let newly_dirty = if need_pool {
-            let recycled = self.storage_map_pool.0.pop();
-            let acc = self
-                .current_accounts_state
-                .get_mut(&address)
-                .ok_or(InternalError::AccountNotFound)?;
-            if let Some(recycled) = recycled {
+        // Fast path: 100% of production `WarmedTx::apply` calls already loaded `address` into
+        // `current_accounts_state` during the preceding `self.accounts` loop. Borrowing
+        // `current_accounts_state` and `storage_map_pool` as disjoint fields eliminates both the
+        // redundant 2nd HashMap lookup and any speculative pool pop/push on warm contracts.
+        if self.tx_reads.is_none()
+            && let Some(account) = self.current_accounts_state.get_mut(&address)
+        {
+            if let Some(touched) = self.tx_touched.as_mut()
+                && touched.accounts.last() != Some(&address)
+            {
+                touched.accounts.push(address);
+            }
+            if let Some(tracker) = &mut self.accessed_accounts {
+                tracker.insert(address);
+            }
+            if account.is_unmodified() {
+                self.dirty_accounts.push(address);
+            }
+            account.mark_modified();
+            if account.storage.entries.capacity() == 0
+                && let Some(recycled) = self.storage_map_pool.0.pop()
+            {
                 debug_assert!(recycled.is_empty());
-                acc.storage.entries = recycled;
+                account.storage.entries = recycled;
             }
-            if count > 1 {
-                acc.storage.reserve(count);
-            }
-            let prev_len = acc.storage.dirty_slots.len();
-            for (key, before, after) in slots {
-                acc.storage.write_slot(key, after, before);
-            }
-            acc.storage.dirty_slots.len().saturating_sub(prev_len)
-        } else {
             if count > 1 {
                 account.storage.reserve(count);
             }
@@ -1393,12 +1432,179 @@ impl GeneralizedDatabase {
             for (key, before, after) in slots {
                 account.storage.write_slot(key, after, before);
             }
-            account.storage.dirty_slots.len().saturating_sub(prev_len)
+            let newly_dirty = account.storage.dirty_slots.len().saturating_sub(prev_len);
+            if newly_dirty > 0 {
+                self.pending_dirty_slots = self.pending_dirty_slots.saturating_add(newly_dirty);
+            }
+            return Ok(());
+        }
+
+        // Cold fallback: account not yet resident in `current_accounts_state` (e.g. synthetic
+        // unit tests or `tx_reads` recording).
+        let mut recycled = self.storage_map_pool.0.pop();
+        let account = match self.get_account_mut(address) {
+            Ok(acc) => acc,
+            Err(err) => {
+                if let Some(unused) = recycled {
+                    self.storage_map_pool.0.push(unused);
+                }
+                return Err(err);
+            }
         };
+        if account.storage.entries.capacity() == 0
+            && let Some(map) = recycled.take()
+        {
+            debug_assert!(map.is_empty());
+            account.storage.entries = map;
+        }
+        if count > 1 {
+            account.storage.reserve(count);
+        }
+        let prev_len = account.storage.dirty_slots.len();
+        for (key, before, after) in slots {
+            account.storage.write_slot(key, after, before);
+        }
+        let newly_dirty = account.storage.dirty_slots.len().saturating_sub(prev_len);
+        if let Some(unused) = recycled {
+            self.storage_map_pool.0.push(unused);
+        }
         if newly_dirty > 0 {
             self.pending_dirty_slots = self.pending_dirty_slots.saturating_add(newly_dirty);
         }
         Ok(())
+    }
+
+    /// Applies one warmed account write (`before -> after`) to `address` and returns the
+    /// resulting [`AccountSnapshot`] for optional overlay publishing.
+    ///
+    /// On a `current_accounts_state` hit, applies the balance delta and nonce update in place
+    /// with a single lookup and zero `Entry` insertion codegen. On a miss when `skip_store` is
+    /// true (and neither `tx_reads`, `shared_base`, nor `lazy_bal` is active), seeds both
+    /// `initial_accounts_state` and `current_accounts_state` directly from `before` with zero
+    /// store probes.
+    #[inline]
+    pub fn apply_warmed_account_write(
+        &mut self,
+        address: Address,
+        before: &AccountSnapshot,
+        after: &AccountSnapshot,
+        skip_store: bool,
+    ) -> Result<AccountSnapshot, InternalError> {
+        let apply_delta = |account: &mut LevmAccount| -> Result<AccountSnapshot, InternalError> {
+            let balance = if let Some(inc) = after.info.balance.checked_sub(before.info.balance) {
+                account.info.balance.checked_add(inc)
+            } else if let Some(dec) = before.info.balance.checked_sub(after.info.balance) {
+                account.info.balance.checked_sub(dec)
+            } else {
+                None
+            }
+            .ok_or_else(|| {
+                InternalError::Custom("warmed balance change out of range".to_string())
+            })?;
+            let nonce = if after.info.nonce != before.info.nonce {
+                after.info.nonce
+            } else {
+                account.info.nonce
+            };
+            account.info = AccountInfo {
+                balance,
+                nonce,
+                ..after.info
+            };
+            account.has_storage = after.has_storage;
+            account.exists = after.exists;
+            Ok(AccountSnapshot::of(account))
+        };
+
+        if self.tx_reads.is_none()
+            && let Some(account) = self.current_accounts_state.get_mut(&address)
+        {
+            if let Some(touched) = self.tx_touched.as_mut()
+                && touched.accounts.last() != Some(&address)
+            {
+                touched.accounts.push(address);
+            }
+            if let Some(tracker) = &mut self.accessed_accounts {
+                tracker.insert(address);
+            }
+            if account.is_unmodified() {
+                self.dirty_accounts.push(address);
+            }
+            account.mark_modified();
+            return apply_delta(account);
+        }
+
+        let account = if skip_store {
+            self.get_account_mut_with_parent_snapshot(address, before)?
+        } else {
+            self.get_account_mut(address)?
+        };
+        apply_delta(account)
+    }
+
+    /// Like [`Self::get_account_mut`], but when `address` is absent from both
+    /// `current_accounts_state` and `initial_accounts_state` (and neither `lazy_bal`,
+    /// `shared_base`, nor `tx_reads` is active), seeds both maps directly from the caller's
+    /// verified parent-store `parent_snapshot` with zero store probes and zero shard locks.
+    ///
+    /// Caller MUST guarantee that `parent_snapshot` equals
+    /// `AccountSnapshot::of(&LevmAccount::from(self.store.get_account_state(address)))`
+    /// whenever `address` is absent from `current_accounts_state` and `initial_accounts_state`
+    /// (i.e. `same_parent_store && base_is_parent_store` after `WarmedTx::holds`).
+    #[inline]
+    pub fn get_account_mut_with_parent_snapshot(
+        &mut self,
+        address: Address,
+        parent_snapshot: &AccountSnapshot,
+    ) -> Result<&mut LevmAccount, InternalError> {
+        if self.tx_reads.is_some() || self.shared_base.is_some() || self.lazy_bal.is_some() {
+            return self.get_account_mut(address);
+        }
+        if let Some(touched) = self.tx_touched.as_mut()
+            && touched.accounts.last() != Some(&address)
+        {
+            touched.accounts.push(address);
+        }
+        if let Some(tracker) = &mut self.accessed_accounts {
+            tracker.insert(address);
+        }
+        match self.current_accounts_state.entry(address) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let acc = entry.into_mut();
+                if acc.is_unmodified() {
+                    self.dirty_accounts.push(address);
+                }
+                acc.mark_modified();
+                Ok(acc)
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                if let Some(account) = self.initial_accounts_state.get(&address) {
+                    let mut clone = match account.status {
+                        AccountStatus::Destroyed | AccountStatus::DestroyedModified => {
+                            account.clone()
+                        }
+                        _ => account.clone_without_storage(),
+                    };
+                    clone.storage.scrub_tx_metadata();
+                    self.dirty_accounts.push(address);
+                    clone.mark_modified();
+                    return Ok(vacant.insert(clone));
+                }
+                let mut account = LevmAccount {
+                    info: parent_snapshot.info.clone(),
+                    storage: Default::default(),
+                    status: AccountStatus::Unmodified,
+                    has_storage: parent_snapshot.has_storage,
+                    exists: parent_snapshot.exists,
+                };
+                if !self.skip_initial_tracking {
+                    self.initial_accounts_state.insert(address, account.clone());
+                }
+                self.dirty_accounts.push(address);
+                account.mark_modified();
+                Ok(vacant.insert(account))
+            }
+        }
     }
 
     /// Inserts an account directly into `current_accounts_state` while keeping dirty
@@ -1954,6 +2160,7 @@ impl GeneralizedDatabase {
         }
         self.initial_accounts_state.clear();
         self.current_accounts_state.clear();
+        self.has_evicted_current_accounts = false;
         self.parent_storage_meta.clear();
         self.parent_storage_meta_store = None;
         self.dirty_accounts.clear();
@@ -2075,12 +2282,18 @@ impl GeneralizedDatabase {
                 // Fast O(dirty) path: drain per-account deduplicated `(key, baseline)` log
                 // directly without sorting or probing `initial_accounts_state.storage`.
                 let has_initial_storage = !initial_state_account.storage.is_empty();
+                let initial_cap = new_state_account.storage.dirty_slots.len().min(64);
                 for (key, baseline) in new_state_account.storage.dirty_slots.drain(..) {
                     if let Some(entry) = new_state_account.storage.entries.get_mut(&key) {
                         entry.flags &= !SLOT_FLAG_DIRTY;
                         if entry.current != baseline {
                             added_storage
-                                .get_or_insert_with(SeededHashMap::default)
+                                .get_or_insert_with(|| {
+                                    SeededHashMap::with_capacity_and_hasher(
+                                        initial_cap,
+                                        Default::default(),
+                                    )
+                                })
                                 .insert(key, entry.current);
                             if has_initial_storage {
                                 initial_state_account
@@ -2144,6 +2357,7 @@ impl GeneralizedDatabase {
                         .current_accounts_peak_cap
                         .max(self.current_accounts_state.capacity());
                     self.current_accounts_state.remove(&address);
+                    self.has_evicted_current_accounts = true;
                 }
                 continue;
             }
@@ -2153,6 +2367,7 @@ impl GeneralizedDatabase {
                     .current_accounts_peak_cap
                     .max(self.current_accounts_state.capacity());
                 if let Some(mut removed_account) = self.current_accounts_state.remove(&address) {
+                    self.has_evicted_current_accounts = true;
                     removed_account.storage.scrub_tx_metadata();
                     if !matches!(
                         removed_account.status,

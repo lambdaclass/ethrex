@@ -810,6 +810,7 @@ fn transfer_fee_token(vm: &mut VM<'_>, data: Bytes) -> Result<(), VMError> {
     if !vm.db.initial_accounts_state.contains_key(&fee_token)
         && let Some(initial_state_fee_token) = db_clone.initial_accounts_state.get(&fee_token)
     {
+        vm.db.mark_current_accounts_evicted();
         vm.db
             .initial_accounts_state
             .insert(fee_token, initial_state_fee_token.clone());
