@@ -3,7 +3,7 @@ use std::{fs::File, io::BufReader, path::PathBuf};
 use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions,
-    error::{ChainError, InvalidForkChoice},
+    error::{ChainError, ForkChoiceElement, InvalidForkChoice},
     fork_choice::{apply_fork_choice, apply_fork_choice_with_deep_reorg},
     is_canonical, latest_canonical_block_hash,
     payload::{BuildPayloadArgs, create_payload},
@@ -230,6 +230,134 @@ async fn new_head_ancestor_of_finalized_should_skip() {
     // State must be unchanged after the skip.
     assert_eq!(store.get_finalized_block_number().await.unwrap(), Some(2));
     assert_eq!(store.get_safe_block_number().await.unwrap(), Some(2));
+    assert_eq!(store.get_latest_block_number().unwrap(), 3);
+}
+
+// A head stored without execution (a stashed ACCEPTED payload) cannot be validated yet, so
+// the update answers StateNotReachable (SYNCING over the Engine API) before the finalized
+// block is looked at: an unknown finalized block is an invalid forkchoice state only for a
+// VALID head (execution-apis paris.md, engine_forkchoiceUpdatedV1, points 5 and 9).
+#[tokio::test]
+async fn unexecuted_head_with_unknown_finalized_block_and_zero_safe_block_is_state_not_reachable() {
+    let store = test_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let block_1 = new_block(&store, &genesis_header).await;
+    let hash_1 = block_1.hash();
+    store.add_block(block_1).await.unwrap();
+    store.mark_block_stashed_accepted(hash_1);
+    assert!(
+        store.is_block_stashed_accepted(hash_1),
+        "block 1 must be stored without execution"
+    );
+
+    let result = apply_fork_choice(&store, hash_1, H256::zero(), H256::random(), None).await;
+
+    assert!(
+        matches!(result, Err(InvalidForkChoice::StateNotReachable)),
+        "got: {result:?}"
+    );
+    assert_eq!(store.get_latest_block_number().unwrap(), 0);
+}
+
+// An unknown finalized block cannot belong to the chain of a VALID head, even when the safe
+// block hash is zero (execution-apis paris.md, engine_forkchoiceUpdatedV1, point 5).
+#[tokio::test]
+async fn executed_head_with_unknown_finalized_block_and_zero_safe_block_is_rejected() {
+    let store = test_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let blockchain = Blockchain::default_with_store(store.clone());
+    let block_1 = new_block(&store, &genesis_header).await;
+    let hash_1 = block_1.hash();
+    blockchain.add_block(block_1).unwrap();
+
+    let result = apply_fork_choice(&store, hash_1, H256::zero(), H256::random(), None).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(InvalidForkChoice::ElementNotFound(
+                ForkChoiceElement::Finalized
+            ))
+        ),
+        "got: {result:?}"
+    );
+    assert_eq!(store.get_latest_block_number().unwrap(), 0);
+}
+
+// A head the update executes itself (a stashed ACCEPTED payload whose parent state is at
+// hand) is VALID once executed, so an unknown finalized block is then rejected and the head
+// is not made canonical (execution-apis paris.md, engine_forkchoiceUpdatedV1, point 5).
+#[tokio::test]
+async fn head_executed_by_the_update_with_unknown_finalized_block_and_zero_safe_block_is_rejected()
+{
+    let store = test_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let blockchain = Blockchain::default_with_store(store.clone());
+    let block_1 = new_block(&store, &genesis_header).await;
+    let hash_1 = block_1.hash();
+    store.add_block(block_1).await.unwrap();
+    store.mark_block_stashed_accepted(hash_1);
+    assert!(
+        store.is_block_stashed_accepted(hash_1),
+        "block 1 must be stored without execution"
+    );
+
+    let result =
+        apply_fork_choice_with_deep_reorg(&blockchain, hash_1, H256::zero(), H256::random()).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(InvalidForkChoice::ElementNotFound(
+                ForkChoiceElement::Finalized
+            ))
+        ),
+        "got: {result:?}"
+    );
+    assert_eq!(store.get_latest_block_number().unwrap(), 0);
+
+    // The same update without the unknown finalized block is applied.
+    let head = apply_fork_choice_with_deep_reorg(&blockchain, hash_1, H256::zero(), H256::zero())
+        .await
+        .expect("the head is valid");
+    assert_eq!(head.hash(), hash_1);
+    assert_eq!(store.get_latest_block_number().unwrap(), 1);
+}
+
+// A canonical ancestor of the finalized block is VALID, so an unknown finalized block is
+// rejected rather than the update skipped, as it is when the safe block hash is not zero
+// (execution-apis paris.md, engine_forkchoiceUpdatedV1, point 5).
+#[tokio::test]
+async fn canonical_ancestor_of_finalized_with_unknown_finalized_block_and_zero_safe_block_is_rejected()
+ {
+    let store = test_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let blockchain = Blockchain::default_with_store(store.clone());
+    let block_1 = new_block(&store, &genesis_header).await;
+    let hash_1 = block_1.hash();
+    blockchain.add_block(block_1.clone()).unwrap();
+    let block_2 = new_block(&store, &block_1.header).await;
+    let hash_2 = block_2.hash();
+    blockchain.add_block(block_2.clone()).unwrap();
+    let block_3 = new_block(&store, &block_2.header).await;
+    let hash_3 = block_3.hash();
+    blockchain.add_block(block_3).unwrap();
+    apply_fork_choice(&store, hash_3, hash_2, hash_2, None)
+        .await
+        .unwrap();
+
+    let result = apply_fork_choice(&store, hash_1, H256::zero(), H256::random(), None).await;
+
+    assert!(
+        matches!(
+            result,
+            Err(InvalidForkChoice::ElementNotFound(
+                ForkChoiceElement::Finalized
+            ))
+        ),
+        "got: {result:?}"
+    );
+    assert_eq!(store.get_finalized_block_number().await.unwrap(), Some(2));
     assert_eq!(store.get_latest_block_number().unwrap(), 3);
 }
 
