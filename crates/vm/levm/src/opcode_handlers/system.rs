@@ -1312,10 +1312,14 @@ impl<'a> VM<'a> {
         ];
         for (condition, reason) in checks {
             if condition {
+                // The callTracer reports a frame for these failures only before
+                // Amsterdam. Since Amsterdam (EIP-8037) the CREATE opcode itself makes
+                // these checks, so no frame is entered and none is exited.
+                let trace_frame = self.env.config.fork < Fork::Amsterdam;
                 // Child gas preview for the tracer only; no gas is reserved on this
                 // path (mirrors EELS `push(0); return`).
                 let preview_gas = gas_cost::max_message_call_gas(&self.current_call_frame)?;
-                if self.tracer.active {
+                if trace_frame && self.tracer.active {
                     self.tracer.enter(
                         call_type,
                         deployer,
@@ -1326,7 +1330,9 @@ impl<'a> VM<'a> {
                     )?;
                 }
                 self.current_call_frame.stack.push(FAIL)?;
-                self.tracer.exit_early(0, Some(reason.to_string()))?;
+                if trace_frame {
+                    self.tracer.exit_early(0, Some(reason.to_string()))?;
+                }
                 return Ok(OpcodeResult::Continue);
             }
         }
