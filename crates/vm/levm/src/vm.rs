@@ -1180,6 +1180,11 @@ pub struct VM<'a> {
     /// Cached EIP-7623 / EIP-7976 floor gas from `validate_min_gas_limit`, reused in
     /// `finalize_execution` so calldata isn't re-scanned or cloned.
     pub cached_min_gas_used: Option<u64>,
+    /// Zero-refund gas charge recorded by the settlement hooks, reported as
+    /// [`ExecutionReport::max_used_gas`]. `None` when no settlement ran (system
+    /// calls, privileged L2 transactions, no hooks), where the report falls back
+    /// to the gas used, as nothing was refunded or floored.
+    pub max_used_gas: Option<u64>,
     /// Call tracer for execution tracing.
     pub tracer: LevmCallTracer,
     /// Opcode (EIP-3155) tracer.  Disabled by default; zero overhead when inactive.
@@ -1801,6 +1806,7 @@ impl<'a> VM<'a> {
             tx,
             hooks,
             cached_min_gas_used: None,
+            max_used_gas: None,
             tracer,
             opcode_tracer: LevmOpcodeTracer::disabled(),
             validation_observer: ValidationObserver::disabled(),
@@ -3481,6 +3487,12 @@ impl<'a> VM<'a> {
         let data_and_execution = total_gas_used
             .saturating_sub(applied_refund)
             .saturating_sub(mandatory_gas);
+        // The same settlement with no refund applied.
+        let max_used_gas = mandatory_gas.saturating_add(
+            total_gas_used
+                .saturating_sub(mandatory_gas)
+                .max(frame_tx.calldata_floor_gas()),
+        );
         let total_gas_used =
             mandatory_gas.saturating_add(data_and_execution.max(frame_tx.calldata_floor_gas()));
 
@@ -3614,6 +3626,7 @@ impl<'a> VM<'a> {
             gas_used: total_gas_used,
             gas_spent: total_gas_used,
             gas_refunded: gas_refund,
+            max_used_gas,
             state_gas_used,
             output: Bytes::new(),
             logs: all_logs,
@@ -5921,6 +5934,7 @@ impl<'a> VM<'a> {
             gas_used: ctx_result.gas_used,
             gas_spent: ctx_result.gas_spent,
             gas_refunded: self.substate.refunded_gas,
+            max_used_gas: self.max_used_gas.unwrap_or(ctx_result.gas_used),
             state_gas_used: net_state_gas_used,
             output: std::mem::take(&mut ctx_result.output).into_bytes(),
             logs,
@@ -6286,6 +6300,7 @@ impl<'a> VM<'a> {
             tx,
             hooks: VmHooks::Empty,
             cached_min_gas_used: None,
+            max_used_gas: None,
             tracer: LevmCallTracer::disabled(),
             opcode_tracer: LevmOpcodeTracer::disabled(),
             debug_mode: DebugMode::disabled(),

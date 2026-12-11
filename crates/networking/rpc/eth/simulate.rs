@@ -1014,12 +1014,51 @@ mod integration_tests {
         (code, Value::Object(state))
     }
 
-    /// `maxUsedGas` is the pre-refund figure, so a refunded call must report more of it
-    /// than `gasUsed`, and with the refund hitting the EIP-3529 cap the two are related
-    /// exactly by that cap. This is geth's own `TestRefundCappedAt20Percent` assertion
-    /// (`core/eip8037_test.go`) applied through `eth_simulateV1`, and it pins the
-    /// pre-Amsterdam reconstruction `gas_spent + gas_refunded` -- the report carries no
-    /// pre-refund field before EIP-7778, so that sum is the only route to it.
+    /// `gasUsed` and `maxUsedGas` of the first call of the first simulated block.
+    fn first_call_gas(result: &Value) -> (u64, u64) {
+        let call = &result.as_array().unwrap()[0]["calls"][0];
+        let hex = |v: &Value| {
+            u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+        };
+        (hex(&call["gasUsed"]), hex(&call["maxUsedGas"]))
+    }
+
+    /// One call clearing a single pre-set slot (refund 4,800) with `zero_bytes` zero
+    /// calldata bytes. Before Amsterdam it uses `21_000 + 4 * zero_bytes` intrinsic gas
+    /// plus 5,006 execution gas (two PUSH1 and a cold SSTORE reset) before the refund,
+    /// and its EIP-7623 floor is `21_000 + 10 * zero_bytes`.
+    fn clear_one_slot_with_zero_calldata(zero_bytes: usize) -> Value {
+        let (code, state) = clear_slots(1);
+        let data = format!("0x{}", "00".repeat(zero_bytes));
+        json!([{
+            "blockStateCalls": [{
+                "stateOverrides": { FRESH_A: { "code": code, "state": state } },
+                "calls": [{"from": RICH, "to": FRESH_A, "gas": "0x100000", "input": data}],
+            }],
+        }, "latest"])
+    }
+
+    /// Runs on `fixtures/genesis/l1.json` with Prague and Osaka switched off, so the
+    /// simulated block is Cancun and no EIP-7623 calldata floor applies.
+    async fn simulate_cancun(params: Value) -> Result<Value, RpcErr> {
+        let mut genesis: ethrex_common::types::Genesis =
+            serde_json::from_str(include_str!("../../../../fixtures/genesis/l1.json")).unwrap();
+        genesis.config.prague_time = None;
+        genesis.config.osaka_time = None;
+        let mut storage =
+            ethrex_storage::Store::new("test-store", ethrex_storage::EngineType::InMemory).unwrap();
+        storage.add_initial_state(genesis).await.unwrap();
+        let context = default_context_with_storage(storage).await;
+        let request: RpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "eth_simulateV1", "params": params,
+        }))
+        .unwrap();
+        map_http_requests(&request, context.clone()).await
+    }
+
+    /// `maxUsedGas` is the gas used before refunds when no calldata floor is in play,
+    /// so a refunded call reports more of it than `gasUsed`, and with the refund at the
+    /// EIP-3529 cap the two differ by exactly that cap.
     #[tokio::test]
     async fn max_used_gas_is_the_pre_refund_figure() {
         let (code, state) = clear_slots(3);
@@ -1049,51 +1088,106 @@ mod integration_tests {
         );
     }
 
-    /// The EIP-7623 calldata floor case, where ethrex and geth/reth part company.
-    /// geth reports `max(pre_refund, floor)` (`settleGas`'s `peakUsed`) and reth
-    /// `total_gas_spent().max(floor_gas())`; ethrex reconstructs `gas_spent +
-    /// gas_refunded`, and once the floor binds `gas_spent` is the floor, so the refund
-    /// is added on top of it instead of being absorbed by it.
-    ///
-    /// Pinned rather than fixed: before EIP-7778 the report sets `gas_used ==
-    /// gas_spent`, so the pre-refund figure is not recoverable here at all once the
-    /// floor has replaced it. Closing this needs that figure surfaced on
-    /// `ExecutionReport`. The assertion below is the current behaviour; if it starts
-    /// failing because `maxUsedGas` dropped to the floor, that gap was closed and this
-    /// test should become an equality against `floor`.
+    /// When the EIP-7623 calldata floor exceeds even the gas used before refunds,
+    /// `maxUsedGas` is the floor: a zero-refund settlement charges
+    /// `max(gas_used_before_refund, floor)`, so the refund is not added on top of it.
     #[tokio::test]
-    async fn max_used_gas_over_reports_when_the_calldata_floor_binds() {
-        let (code, state) = clear_slots(1);
-        // 1000 zero calldata bytes: EIP-7623 floor = 21000 + 10 * 1000 tokens = 31000,
-        // which exceeds what this cheap call spends after its refund.
-        let data = format!("0x{}", "00".repeat(1000));
-        let result = simulate(json!([{
+    async fn max_used_gas_is_the_calldata_floor_when_it_exceeds_the_pre_refund_gas() {
+        let result = simulate(clear_one_slot_with_zero_calldata(1_000))
+            .await
+            .unwrap();
+        let (gas_used, max_used) = first_call_gas(&result);
+        const PRE_REFUND: u64 = 21_000 + 4 * 1_000 + 5_006;
+        const FLOOR: u64 = 21_000 + 10 * 1_000;
+        const { assert!(PRE_REFUND < FLOOR) };
+        assert_eq!(gas_used, FLOOR, "the floor replaces the post-refund gas");
+        assert_eq!(max_used, FLOOR, "maxUsedGas is max({PRE_REFUND}, {FLOOR})");
+    }
+
+    /// When the floor sits between the post-refund and the pre-refund gas, it binds
+    /// what the call pays, but `maxUsedGas` is still the larger pre-refund figure.
+    /// Neither the floor nor the floor plus the refund is right here.
+    #[tokio::test]
+    async fn max_used_gas_is_the_pre_refund_gas_when_the_floor_binds_only_after_the_refund() {
+        let result = simulate(clear_one_slot_with_zero_calldata(500))
+            .await
+            .unwrap();
+        let (gas_used, max_used) = first_call_gas(&result);
+        const PRE_REFUND: u64 = 21_000 + 4 * 500 + 5_006;
+        const POST_REFUND: u64 = PRE_REFUND - 4_800;
+        const FLOOR: u64 = 21_000 + 10 * 500;
+        const { assert!(POST_REFUND < FLOOR && FLOOR < PRE_REFUND) };
+        assert_eq!(gas_used, FLOOR, "the floor replaces the post-refund gas");
+        assert_eq!(
+            max_used, PRE_REFUND,
+            "maxUsedGas is max({PRE_REFUND}, {FLOOR})"
+        );
+    }
+
+    /// When the floor binds neither figure, `gasUsed` is the post-refund gas and
+    /// `maxUsedGas` the pre-refund gas, which is `gasUsed` plus the refund.
+    #[tokio::test]
+    async fn max_used_gas_is_the_pre_refund_gas_when_the_floor_does_not_bind() {
+        let result = simulate(clear_one_slot_with_zero_calldata(10))
+            .await
+            .unwrap();
+        let (gas_used, max_used) = first_call_gas(&result);
+        const PRE_REFUND: u64 = 21_000 + 4 * 10 + 5_006;
+        const POST_REFUND: u64 = PRE_REFUND - 4_800;
+        const FLOOR: u64 = 21_000 + 10 * 10;
+        const { assert!(FLOOR < POST_REFUND) };
+        assert_eq!(gas_used, POST_REFUND);
+        assert_eq!(max_used, PRE_REFUND);
+    }
+
+    /// Before Prague there is no calldata floor: the call that the floor binds on
+    /// Osaka pays its post-refund gas, and `maxUsedGas` is its pre-refund gas.
+    #[tokio::test]
+    async fn max_used_gas_has_no_calldata_floor_before_prague() {
+        let result = simulate_cancun(clear_one_slot_with_zero_calldata(1_000))
+            .await
+            .unwrap();
+        let (gas_used, max_used) = first_call_gas(&result);
+        const PRE_REFUND: u64 = 21_000 + 4 * 1_000 + 5_006;
+        assert_eq!(gas_used, PRE_REFUND - 4_800);
+        assert_eq!(max_used, PRE_REFUND);
+    }
+
+    /// On Amsterdam the calldata floor binds the regular gas dimension, but
+    /// `maxUsedGas` is still `max(gas_used_before_refund, floor)` over the whole
+    /// pre-refund gas, state gas included, not the block-accounting figure
+    /// `max(regular, floor) + state`. A call that creates a slot and accrues no refund
+    /// is charged exactly that zero-refund figure, so it equals `gasUsed`.
+    #[tokio::test]
+    async fn amsterdam_max_used_gas_counts_state_gas_once_under_the_calldata_floor() {
+        let data = format!("0x{}", "00".repeat(1_000));
+        let result = simulate_amsterdam(json!([{
             "blockStateCalls": [{
-                "stateOverrides": { FRESH_A: { "code": code, "state": state } },
+                // SSTORE(key=2, value=1): creates a storage slot, so state gas > 0.
+                "stateOverrides": { FRESH_A: { "code": "0x6001600255" } },
                 "calls": [{"from": RICH, "to": FRESH_A, "gas": "0x100000", "input": data}],
             }],
         }, "latest"]))
         .await
         .unwrap();
-        let call = &result.as_array().unwrap()[0]["calls"][0];
-        let hex = |v: &Value| {
-            u64::from_str_radix(v.as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
-        };
-        let (gas_used, max_used) = (hex(&call["gasUsed"]), hex(&call["maxUsedGas"]));
-        const FLOOR: u64 = 21_000 + 10 * 1_000;
-        const SSTORE_CLEAR_REFUND: u64 = 4_800;
-        assert_eq!(
-            gas_used, FLOOR,
-            "the EIP-7623 floor should have replaced the post-refund gas"
+        let (gas_used, max_used) = first_call_gas(&result);
+        // EIP-7976 floor: base 12,000 plus the 3,000 cold recipient access (EIP-2780),
+        // plus 16 gas per floor token at 4 tokens per calldata byte.
+        const FLOOR: u64 = 12_000 + 3_000 + 16 * 4 * 1_000;
+        // EIP-8037: a new storage slot is 64 state bytes at 1,530 gas each.
+        const SLOT_STATE_GAS: u64 = 64 * 1_530;
+        assert!(
+            max_used < FLOOR + SLOT_STATE_GAS,
+            "regular gas is under the floor, so the floor must not be added to the state gas"
         );
-        // This call's pre-refund gas (~30_006) is under the floor, so geth's
-        // `max(pre_refund, floor)` and reth's `total_gas_spent().max(floor_gas())`
-        // both come out at FLOOR. ethrex adds the refund on top of the floor instead.
-        assert_eq!(
-            max_used,
-            FLOOR + SSTORE_CLEAR_REFUND,
-            "known divergence: geth and reth both report {FLOOR} here"
+        // The slot's state gas alone exceeds the floor, so the pre-refund gas that
+        // includes it must too.
+        const { assert!(SLOT_STATE_GAS > FLOOR) };
+        assert!(
+            max_used > SLOT_STATE_GAS,
+            "maxUsedGas must include the state gas"
         );
+        assert_eq!(max_used, gas_used, "no refund accrued");
     }
 
     #[tokio::test]

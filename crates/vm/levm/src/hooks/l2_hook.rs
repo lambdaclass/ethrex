@@ -143,6 +143,13 @@ fn finalize_non_privileged_execution(
         .checked_add(l1_gas)
         .ok_or(InternalError::Overflow)?;
 
+    // The same settlement with no refund; the L1 fee gas stays outside the floor.
+    vm.max_used_gas = Some(
+        default_hook::compute_actual_gas_used(vm, 0, execution_gas_pre_refund)?
+            .checked_add(l1_gas)
+            .ok_or(InternalError::Overflow)?,
+    );
+
     // EIP-7778: pre-refund gas for block accounting
     let total_gas_pre_refund = ctx_result.gas_used;
 
