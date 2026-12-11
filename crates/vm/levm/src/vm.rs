@@ -172,6 +172,10 @@ pub struct Substate {
     /// `reclaim_into_with_substate` reuses its capacity across transactions on bump-allocated
     /// zkVM guests, wrapped in `std::sync::Mutex` so `Substate` preserves `Send + Sync`.
     pub(crate) keccak_scratch: std::sync::Mutex<Vec<u8>>,
+    /// Set by `clear_for_pool` once every field is empty and cleared on any subsequent
+    /// mutation/reuse so `reset_for_reuse` skips the redundant second clear pass on hot
+    /// pooled transactions.
+    clean_in_pool: bool,
 }
 
 const _: fn() = || {
@@ -212,6 +216,7 @@ impl Substate {
             transient_journal: Vec::new(),
             logs: Vec::new(),
             keccak_scratch: std::sync::Mutex::new(Vec::new()),
+            clean_in_pool: false,
         }
     }
 
@@ -247,6 +252,7 @@ impl Substate {
     /// transaction. The recipient slot repeats the sender until [`Self::warm_tx_recipient`]
     /// sets it.
     fn warm_tx_sender_and_coinbase(&mut self, origin: Address, coinbase: Address) {
+        self.clean_in_pool = false;
         let coinbase = if self.fork >= Fork::Shanghai {
             coinbase
         } else {
@@ -260,6 +266,7 @@ impl Substate {
     /// checkpoint. On a `Substate` not built for a transaction, or once a checkpoint is open
     /// (where a revert must be able to undo the access), it uses the accessed set instead.
     pub(crate) fn warm_tx_recipient(&mut self, address: Address) {
+        self.clean_in_pool = false;
         if self.checkpoints.is_empty()
             && let Some([_, _, recipient]) = &mut self.warm_tx_addresses
         {
@@ -277,6 +284,7 @@ impl Substate {
 
     #[inline(always)]
     pub(crate) fn record_tx_original(&mut self, value: U256) -> Result<u32, InternalError> {
+        self.clean_in_pool = false;
         let idx = u32::try_from(self.tx_originals.len()).map_err(|_| InternalError::Overflow)?;
         self.tx_originals.push(value);
         Ok(idx)
@@ -286,6 +294,7 @@ impl Substate {
     /// still accessible.
     #[inline]
     pub fn push_backup(&mut self) {
+        self.clean_in_pool = false;
         self.checkpoints.push(SubstateCheckpoint {
             journal_len: self.journal.len(),
             logs_len: self.logs.len(),
@@ -401,12 +410,22 @@ impl Substate {
     /// Mark an address as selfdestructed and return whether is was already marked.
     #[inline]
     pub fn add_selfdestruct(&mut self, address: Address) -> bool {
+        self.clean_in_pool = false;
         let inserted = self.selfdestruct_set.insert(address);
         if inserted && !self.checkpoints.is_empty() {
             self.journal
                 .push(SubstateJournalEntry::Selfdestruct(address));
         }
         !inserted
+    }
+
+    /// Clears all marked selfdestruct addresses (used on top-level revert in [`VM::execute_fresh`]
+    /// when root-frame substate journaling is elided).
+    #[inline]
+    pub(crate) fn clear_selfdestruct_set(&mut self) {
+        if !self.selfdestruct_set.is_empty() {
+            self.selfdestruct_set.clear();
+        }
     }
 
     /// Return whether an address is already marked as selfdestructed.
@@ -438,6 +457,7 @@ impl Substate {
     /// Mark a storage slot as accessed and return whether the slot was cold.
     #[inline]
     pub fn add_accessed_slot(&mut self, address: Address, key: H256) -> bool {
+        self.clean_in_pool = false;
         self.has_access_list_slots = true;
         let entry = self
             .accessed_storage_slots
@@ -464,6 +484,7 @@ impl Substate {
         key: H256,
         current_value: U256,
     ) -> (U256, bool) {
+        self.clean_in_pool = false;
         self.has_access_list_slots = true;
         let entry = self
             .accessed_storage_slots
@@ -518,6 +539,7 @@ impl Substate {
         if self.is_warm_precompile(&address) || self.is_inline_warm_address(&address) {
             return false;
         }
+        self.clean_in_pool = false;
         let inserted = self.accessed_addresses.insert(address);
         if inserted && !self.checkpoints.is_empty() {
             self.journal
@@ -537,6 +559,7 @@ impl Substate {
     /// Mark an address as a new account and return whether is was already marked.
     #[inline]
     pub fn add_created_account(&mut self, address: Address) -> bool {
+        self.clean_in_pool = false;
         let inserted = self.created_accounts.insert(address);
         if inserted && !self.checkpoints.is_empty() {
             self.journal
@@ -563,6 +586,7 @@ impl Substate {
     /// Set the data associated with a transient storage entry.
     #[inline]
     pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
+        self.clean_in_pool = false;
         let prev = self.transient_storage.insert((*to, *key), value);
         if !self.checkpoints.is_empty() {
             self.transient_journal.push(((*to, *key), prev));
@@ -641,6 +665,7 @@ impl Substate {
     /// Push a log record.
     #[inline]
     pub fn add_log(&mut self, log: Log) {
+        self.clean_in_pool = false;
         self.logs.push(log);
     }
 }
@@ -1047,6 +1072,88 @@ impl TcoSlotCache {
     }
 }
 
+/// Reusable per-thread / per-block VM scratch pools shared across sequential transactions
+/// so block executors reuse stacks, memory, initcode buffers, substate maps, call-frame
+/// backing storage, and state-rollback journals directly by `&mut` without per-tx TLS
+/// `RefCell` lookups or double-clearing.
+pub struct VmScratch {
+    pub stack_pool: Vec<Stack>,
+    pub memory_pool: Vec<Memory>,
+    pub initcode_pool: Vec<InitcodeBuffer>,
+    pub substate_pool: Option<Substate>,
+    pub call_frames_pool: Vec<CallFrame>,
+    pub state_journal_pool: Option<StateJournal>,
+}
+
+impl Default for VmScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VmScratch {
+    /// Creates an empty scratch pool with compact initial vector capacities (avoids reserving
+    /// 1024-entry `stack_pool` buffers up front; p99 call depth is ~10).
+    pub fn new() -> Self {
+        Self {
+            stack_pool: Vec::with_capacity(16),
+            memory_pool: Vec::with_capacity(1),
+            initcode_pool: Vec::new(),
+            substate_pool: None,
+            call_frames_pool: Vec::new(),
+            state_journal_pool: None,
+        }
+    }
+
+    /// Bounds all retained capacities before parking this scratch across blocks so a single
+    /// pathological transaction cannot pin multi-MiB allocations in thread-local storage.
+    #[cold]
+    #[inline(never)]
+    pub fn trim_for_block_pool(
+        &mut self,
+        max_retained_stacks: usize,
+        max_retained_memory_bytes: usize,
+        max_retained_memories: usize,
+        max_retained_initcodes: usize,
+        max_retained_initcode_bytes: usize,
+        max_retained_keccak_scratch_bytes: usize,
+    ) {
+        self.stack_pool.truncate(max_retained_stacks);
+        if self.stack_pool.capacity() > crate::constants::STACK_LIMIT {
+            let mut capped = Vec::with_capacity(max_retained_stacks.max(16));
+            capped.append(&mut self.stack_pool);
+            self.stack_pool = capped;
+        }
+        self.memory_pool
+            .retain(|mem| mem.buffer_capacity() <= max_retained_memory_bytes);
+        self.memory_pool.truncate(max_retained_memories);
+        if self.memory_pool.capacity() > 4 {
+            let mut capped = Vec::with_capacity(max_retained_memories.max(1));
+            capped.append(&mut self.memory_pool);
+            self.memory_pool = capped;
+        }
+        self.initcode_pool
+            .retain(|buf| buf.allocated_bytes() <= max_retained_initcode_bytes);
+        self.initcode_pool.truncate(max_retained_initcodes);
+        if self.initcode_pool.capacity() > 8 {
+            let mut capped = Vec::with_capacity(max_retained_initcodes);
+            capped.append(&mut self.initcode_pool);
+            self.initcode_pool = capped;
+        }
+        if let Some(substate) = self.substate_pool.as_mut() {
+            substate.trim_scratch_for_block_pool(max_retained_keccak_scratch_bytes);
+        }
+        self.call_frames_pool.clear();
+        if self.call_frames_pool.capacity() > crate::call_frame::MAX_POOLED_CALL_FRAMES {
+            self.call_frames_pool
+                .shrink_to(crate::call_frame::MAX_POOLED_CALL_FRAMES);
+        }
+        if let Some(journal) = self.state_journal_pool.as_mut() {
+            journal.clear_and_cap_for_pool();
+        }
+    }
+}
+
 pub struct VM<'a> {
     /// Stack of parent call frames (for nested calls).
     pub call_frames: Vec<CallFrame>,
@@ -1117,6 +1224,11 @@ pub struct VM<'a> {
     /// (no `BackupHook`), where the backup is dead once the cache is restored and can be moved
     /// out instead of cloned.
     pub(crate) preserve_top_level_backup: bool,
+    /// Set only during [`VM::execute_fresh`]'s root-frame execution when root-frame substate
+    /// journaling is elided (`substate.checkpoints` empty): stores the pre-execution
+    /// `substate.refunded_gas` (preserving any EIP-7702 authorization refund) to restore on
+    /// top-level revert. Always `None` during [`VM::execute`].
+    pub(crate) root_revert_refunded_gas: Option<u64>,
     /// EIP-8037: Accumulated state gas for this transaction (Amsterdam+).
     /// Signed: goes negative when inline refunds exceed gross charges in the local frame
     /// (e.g. SSTORE 0→x→0 restoration matching an ancestor's charge).
@@ -1400,6 +1512,8 @@ impl<'a> VM<'a> {
             Stack::default(),
             Memory::default(),
             None,
+            take_pooled_call_frames(),
+            StateJournal::take_pooled(),
         )
     }
 
@@ -1480,6 +1594,8 @@ impl<'a> VM<'a> {
             root_stack,
             root_memory,
             pooled_substate,
+            take_pooled_call_frames(),
+            StateJournal::take_pooled(),
         )?;
         // Adopt the caller's pooled stacks for sub-frames; returned via `reclaim_into`.
         mem::swap(&mut vm.stack_pool, stack_pool);
@@ -1488,6 +1604,74 @@ impl<'a> VM<'a> {
         // guest's bump allocator never reclaims.
         mem::swap(&mut vm.initcode_pool, initcode_pool);
         Ok(vm)
+    }
+
+    /// Like [`VM::new_pooled_with_substate`], drawing every reusable per-tx container
+    /// (`Stack`, `Memory`, `InitcodeBuffer`, `Substate`, `Vec<CallFrame>`, and `StateJournal`)
+    /// directly from `scratch` with zero thread-local `RefCell` lookups.
+    ///
+    /// Pair with [`VM::reclaim_into_scratch`] on both success and error paths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_scratch(
+        env: Environment,
+        db: &'a mut GeneralizedDatabase,
+        tx: &'a Transaction,
+        tracer: LevmCallTracer,
+        vm_type: VMType,
+        crypto: &'a dyn Crypto,
+        stateless_validator: Option<&'a dyn crate::StatelessValidator>,
+        scratch: &mut VmScratch,
+    ) -> Result<Self, VMError> {
+        let mut root_stack = scratch.stack_pool.pop().unwrap_or_default();
+        root_stack.clear();
+        let mut root_memory = scratch.memory_pool.pop().unwrap_or_default();
+        root_memory.reset_for_reuse();
+        let pooled_substate = scratch.substate_pool.take();
+        let mut call_frames = mem::take(&mut scratch.call_frames_pool);
+        call_frames.clear();
+        let mut state_journal = scratch.state_journal_pool.take().unwrap_or_default();
+        state_journal.prepare_for_new_tx();
+        let mut vm = Self::new_with_root_stack(
+            env,
+            db,
+            tx,
+            tracer,
+            vm_type,
+            crypto,
+            stateless_validator,
+            root_stack,
+            root_memory,
+            pooled_substate,
+            call_frames,
+            state_journal,
+        )?;
+        mem::swap(&mut vm.stack_pool, &mut scratch.stack_pool);
+        mem::swap(&mut vm.initcode_pool, &mut scratch.initcode_pool);
+        Ok(vm)
+    }
+
+    /// Returns every reusable per-tx container directly into `scratch` with bounded capacity
+    /// caps and zero thread-local `RefCell` lookups. Must run on both success and error paths.
+    pub fn reclaim_into_scratch(mut self, scratch: &mut VmScratch) {
+        mem::swap(&mut self.stack_pool, &mut scratch.stack_pool);
+        mem::swap(&mut self.initcode_pool, &mut scratch.initcode_pool);
+        self.substate.clear_for_pool();
+        scratch.substate_pool = Some(self.substate);
+        self.state_journal.clear_and_cap_for_pool();
+        scratch.state_journal_pool = Some(self.state_journal);
+        let mut root_stack = self.current_call_frame.stack;
+        root_stack.clear();
+        scratch.stack_pool.push(root_stack);
+        self.call_frames.clear();
+        if self.call_frames.capacity() > crate::call_frame::MAX_POOLED_CALL_FRAMES {
+            self.call_frames
+                .shrink_to(crate::call_frame::MAX_POOLED_CALL_FRAMES);
+        }
+        self.current_call_frame.calldata = CallData::default();
+        let mut root_memory = self.current_call_frame.memory;
+        root_memory.reset_for_reuse();
+        scratch.memory_pool.push(root_memory);
+        scratch.call_frames_pool = self.call_frames;
     }
 
     /// Returns this VM's reusable buffers to the caller's pools so the next transaction reuses
@@ -1563,6 +1747,8 @@ impl<'a> VM<'a> {
         root_stack: Stack,
         root_memory: Memory,
         pooled_substate: Option<Substate>,
+        call_frames: Vec<CallFrame>,
+        state_journal: StateJournal,
     ) -> Result<Self, VMError> {
         db.tx_backup = None; // If BackupHook is enabled, it will contain backup at the end of tx execution.
 
@@ -1607,9 +1793,9 @@ impl<'a> VM<'a> {
 
         let tx_epoch = db.begin_tx();
         let mut vm = Self {
-            call_frames: take_pooled_call_frames(),
+            call_frames,
             substate,
-            state_journal: StateJournal::take_pooled(),
+            state_journal,
             db,
             tx_epoch,
             tx,
@@ -1626,6 +1812,7 @@ impl<'a> VM<'a> {
             cancel_atomic: None,
             speculative: false,
             preserve_top_level_backup,
+            root_revert_refunded_gas: None,
             state_gas_used: 0,
             state_gas_reservoir: 0,
             state_gas_reservoir_initial: 0,
@@ -2327,6 +2514,137 @@ impl<'a> VM<'a> {
             Err(err) => {
                 // Propagate any rollback failure on ordinary `Err` returns rather than silently
                 // leaving partial transaction state behind.
+                let rollback_res = exec_guard.rollback_inner();
+                exec_guard.completed = true;
+                rollback_res?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Executes a freshly constructed, single-use transaction VM (used by block execution pools
+    /// where the caller immediately reclaims or drops `self` after this call returns, and never
+    /// inspects `vm.substate` or `vm.current_call_frame` afterwards).
+    ///
+    /// Compared to [`VM::execute`]:
+    /// - Uses a compact DB/BAL-only abort guard instead of snapshotting root-frame stack,
+    ///   memory, bytecode, sub_return_data, and tracer state that the caller discards on error.
+    /// - For standard L1 non-traced, non-validating, non-frame transactions with no `BackupHook`
+    ///   and no pre-existing substate checkpoints, omits the outer tx-scoped and root-frame
+    ///   `substate.push_backup()` checkpoints so `substate.checkpoints.is_empty()` remains `true`
+    ///   throughout `prepare_execution` and the entire root call frame — eliminating per-SLOAD,
+    ///   per-SSTORE, per-CALL, and per-TSTORE `SubstateJournalEntry` writes in the root frame
+    ///   while preserving exact nested-call substate rollback and exact `refunded_gas` /
+    ///   `selfdestruct_set` / `logs` semantics on top-level revert.
+    pub fn execute_fresh(&mut self) -> Result<ExecutionReport, VMError> {
+        if self.tx.tx_type() == TxType::Frame
+            || !matches!(self.vm_type, VMType::L1)
+            || !matches!(self.hooks, VmHooks::L1)
+            || self.preserve_top_level_backup
+            || self.tracer.active
+            || self.opcode_tracer.active
+            || self.validation_observer.active
+            || self.substate.backup_depth() != 0
+        {
+            return self.execute();
+        }
+
+        struct FreshExecAbortGuard<'a, 'b> {
+            vm: &'a mut VM<'b>,
+            tx_start_checkpoint: Option<StateJournalCheckpoint>,
+            tx_bal_checkpoint: Option<TxCheckpoint>,
+            completed: bool,
+        }
+        impl FreshExecAbortGuard<'_, '_> {
+            #[cold]
+            #[inline(never)]
+            fn rollback_inner(&mut self) -> Result<(), VMError> {
+                self.vm.root_revert_refunded_gas = None;
+                let rollback_res = if let Some(cp) = self.tx_start_checkpoint.take() {
+                    self.vm.state_journal.rollback(cp, self.vm.db)
+                } else {
+                    Ok(())
+                };
+                if let Some(bal_cp) = self.tx_bal_checkpoint.take()
+                    && let Some(recorder) = self.vm.db.bal_recorder.as_mut()
+                {
+                    recorder.tx_restore(bal_cp);
+                }
+                rollback_res
+            }
+        }
+        impl Drop for FreshExecAbortGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let _ = self.rollback_inner();
+                }
+            }
+        }
+
+        let tx_start_checkpoint = self.state_journal.checkpoint(None);
+        let tx_bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.tx_checkpoint());
+        let mut exec_guard = FreshExecAbortGuard {
+            vm: self,
+            tx_start_checkpoint: Some(tx_start_checkpoint),
+            tx_bal_checkpoint,
+            completed: false,
+        };
+
+        let tx_result: Result<ExecutionReport, VMError> = (|| {
+            exec_guard.vm.prepare_execution()?;
+
+            if exec_guard.vm.is_simple_transfer_fast_path() {
+                exec_guard.vm.current_call_frame.journal_checkpoint =
+                    exec_guard.vm.state_journal.checkpoint(None);
+                #[expect(clippy::as_conversions, reason = "gas_remaining is non-negative here")]
+                let gas_used = exec_guard
+                    .vm
+                    .current_call_frame
+                    .gas_limit
+                    .checked_sub(exec_guard.vm.current_call_frame.gas_remaining as u64)
+                    .ok_or(InternalError::Underflow)?;
+                let context_result = ContextResult {
+                    result: TxResult::Success,
+                    gas_used,
+                    gas_spent: gas_used,
+                    output: ReturnData::default(),
+                };
+                return exec_guard.vm.finalize_execution(context_result);
+            }
+
+            exec_guard.vm.current_call_frame.journal_checkpoint =
+                exec_guard.vm.state_journal.checkpoint(
+                    exec_guard
+                        .vm
+                        .db
+                        .bal_recorder
+                        .as_ref()
+                        .map(|r| r.checkpoint()),
+                );
+
+            if !exec_guard.vm.pending_prep_oog
+                && exec_guard.vm.is_create()?
+                && let Some(context_result) = exec_guard.vm.handle_create_transaction()?
+            {
+                return exec_guard.vm.finalize_execution(context_result);
+            }
+
+            // Capture any pre-execution gas refund (e.g. EIP-7702 existing-authority refund)
+            // so a root-frame revert restores it cleanly without needing a root-level substate
+            // checkpoint that would force journaling every root-frame SLOAD/SSTORE/CALL.
+            exec_guard.vm.root_revert_refunded_gas = Some(exec_guard.vm.substate.refunded_gas);
+            let context_result = exec_guard.vm.run_execution()?;
+            exec_guard.vm.root_revert_refunded_gas = None;
+
+            exec_guard.vm.finalize_execution(context_result)
+        })();
+
+        match tx_result {
+            Ok(report) => {
+                exec_guard.completed = true;
+                Ok(report)
+            }
+            Err(err) => {
                 let rollback_res = exec_guard.rollback_inner();
                 exec_guard.completed = true;
                 rollback_res?;
@@ -5829,6 +6147,7 @@ impl Substate {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.clean_in_pool = true;
     }
 
     /// Normalizes hash-table tombstones and bounds all `Substate` buffers before parking a pooled
@@ -5866,7 +6185,24 @@ impl Substate {
 
     /// Resets a pooled `Substate` to the exact initial state produced by [`Substate::initialize`].
     pub(crate) fn reset_for_reuse(&mut self, env: &Environment, tx: &Transaction) {
-        self.clear_for_pool();
+        if !self.clean_in_pool || self.refunded_gas != 0 {
+            self.clear_for_pool();
+        } else {
+            debug_assert!(self.journal.is_empty());
+            debug_assert!(self.checkpoints.is_empty());
+            debug_assert!(self.selfdestruct_set.is_empty());
+            debug_assert!(self.warm_tx_addresses.is_none());
+            debug_assert!(self.accessed_addresses.is_empty());
+            debug_assert!(self.accessed_storage_slots.is_empty());
+            debug_assert!(!self.has_access_list_slots);
+            debug_assert!(self.tx_originals.is_empty());
+            debug_assert!(self.initial_access_list_addresses.is_empty());
+            debug_assert!(self.created_accounts.is_empty());
+            debug_assert!(self.transient_storage.is_empty());
+            debug_assert!(self.transient_journal.is_empty());
+            debug_assert!(self.logs.is_empty());
+        }
+        self.clean_in_pool = false;
         self.fork = env.config.fork;
 
         self.warm_tx_sender_and_coinbase(env.origin, env.coinbase);
@@ -5957,6 +6293,7 @@ impl<'a> VM<'a> {
             initcode_pool: Vec::new(),
             vm_type: VMType::L1,
             preserve_top_level_backup: false,
+            root_revert_refunded_gas: None,
             state_gas_used: 0,
             state_gas_reservoir,
             state_gas_reservoir_initial: state_gas_reservoir,
@@ -7598,6 +7935,315 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                 Some(&U256::from(7u64)),
                 "{fork:?}: undo_last_transaction lost committed storage after selfdestruct"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vm_scratch_reuses_and_bounds_all_pools() -> Result<(), VMError> {
+        let mut db = database();
+        let tx = call_to_recipient();
+        let mut scratch = VmScratch::new();
+
+        let exec_env = |fork: Fork, nonce: u64| {
+            let mut env = environment(fork);
+            env.block_gas_limit = 30_000_000;
+            env.gas_limit = 1_000_000;
+            env.tx_nonce = nonce;
+            env
+        };
+
+        // First tx populates scratch pools on reclaim.
+        let mut vm1 = VM::new_with_scratch(
+            exec_env(Fork::Osaka, 0),
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+            &mut scratch,
+        )?;
+        let rep1 = vm1.execute_fresh()?;
+        assert!(rep1.is_success());
+        vm1.reclaim_into_scratch(&mut scratch);
+
+        assert!(!scratch.stack_pool.is_empty());
+        assert!(!scratch.memory_pool.is_empty());
+        assert!(scratch.substate_pool.is_some());
+        assert!(scratch.state_journal_pool.is_some());
+        assert!(
+            scratch
+                .substate_pool
+                .as_ref()
+                .is_some_and(|s| s.clean_in_pool)
+        );
+
+        // Mutating refunded_gas externally on a clean_in_pool substate must still be cleared on reuse.
+        if let Some(sub) = scratch.substate_pool.as_mut() {
+            sub.refunded_gas = 42_000;
+        }
+        let mut vm2 = VM::new_with_scratch(
+            exec_env(Fork::Osaka, 1),
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+            &mut scratch,
+        )?;
+        assert_eq!(vm2.substate.refunded_gas, 0);
+        let rep2 = vm2.execute_fresh()?;
+        assert!(rep2.is_success());
+        vm2.reclaim_into_scratch(&mut scratch);
+
+        // Bounding must trim oversized call_frames_pool and stack_pool cleanly.
+        scratch.call_frames_pool.reserve(256);
+        for _ in 0..16 {
+            scratch.stack_pool.push(Stack::default());
+        }
+        scratch.trim_for_block_pool(4, 128 * 1024, 1, 2, 64 * 1024, 64 * 1024);
+        assert_eq!(scratch.stack_pool.len(), 4);
+        assert!(scratch.call_frames_pool.capacity() <= 32);
+        Ok(())
+    }
+
+    #[test]
+    fn execute_fresh_matches_execute_across_reverts_subcalls_and_selfdestruct()
+    -> Result<(), VMError> {
+        let one_ether = U256::from(10u64).pow(U256::from(18));
+        let contract = addr(RECIPIENT);
+        let beneficiary = Address::from_low_u64_be(0xBEEF);
+
+        // Contract: SSTORE(0, 0) [refund if nonzero -> 0], LOG0, SELFDESTRUCT(beneficiary),
+        // then REVERT if calldata[0] == 1.
+        // Bytecode:
+        //   PUSH1 0x00; PUSH1 0x00; SSTORE        (clear slot 0 -> accrues gas refund)
+        //   PUSH1 0x00; PUSH1 0x00; LOG0          (emit log)
+        //   PUSH1 0x00; CALLDATALOAD; PUSH1 0x00; BYTE; ISZERO; PUSH1 0x1e; JUMPI
+        //   PUSH1 0x00; PUSH1 0x00; REVERT
+        //   JUMPDEST (0x1e): PUSH2 0xBEEF; SELFDESTRUCT
+        let bytecode: Vec<u8> = vec![
+            0x60, 0x00, 0x60, 0x00, 0x55, // SSTORE(0, 0)
+            0x60, 0x00, 0x60, 0x00, 0xa0, // LOG0
+            0x60, 0x00, 0x35, 0x60, 0x00, 0x1a, 0x15, 0x60, 0x1c,
+            0x57, // if calldata[0]==0 -> 0x1c
+            0x60, 0x00, 0x60, 0x00, 0xfd, // REVERT(0, 0)
+            0x00, 0x00, 0x00, // padding to 0x1c
+            0x5b, // JUMPDEST at 0x1c
+            0x61, 0xbe, 0xef, 0xff, // PUSH2 0xBEEF; SELFDESTRUCT
+        ];
+        let code = Code::from_bytecode(Bytes::from(bytecode), ethrex_crypto::native_crypto());
+
+        let make_db = || {
+            let mut storage = FxHashMap::default();
+            storage.insert(H256::zero(), U256::from(1u64));
+            let accounts: FxHashMap<Address, Account> = [
+                (
+                    addr(ORIGIN),
+                    Account::new(one_ether, Code::default(), 0, FxHashMap::default()),
+                ),
+                (
+                    contract,
+                    Account::new(U256::from(1000u64), code.clone(), 1, storage),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), accounts)
+        };
+
+        for fork in [Fork::Prague, Fork::Osaka, Fork::Amsterdam] {
+            for revert_flag in [0u8, 1u8] {
+                let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+                    to: TxKind::Call(contract),
+                    data: Bytes::from(vec![revert_flag]),
+                    gas_limit: 1_000_000,
+                    ..Default::default()
+                });
+                let mut db_ref = make_db();
+                let mut db_fresh = make_db();
+
+                let mut env_ref = environment(fork);
+                env_ref.block_gas_limit = 30_000_000;
+                env_ref.gas_limit = 1_000_000;
+                let rep_ref = {
+                    let mut vm = VM::new(
+                        env_ref.clone(),
+                        &mut db_ref,
+                        &tx,
+                        LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )?;
+                    vm.execute()?
+                };
+                let mut scratch = VmScratch::new();
+                let rep_fresh = {
+                    let mut vm = VM::new_with_scratch(
+                        env_ref,
+                        &mut db_fresh,
+                        &tx,
+                        LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                        &mut scratch,
+                    )?;
+                    let r = vm.execute_fresh()?;
+                    vm.reclaim_into_scratch(&mut scratch);
+                    r
+                };
+
+                assert_eq!(
+                    rep_fresh.result, rep_ref.result,
+                    "{fork:?} revert={revert_flag}"
+                );
+                assert_eq!(
+                    rep_fresh.gas_used, rep_ref.gas_used,
+                    "{fork:?} revert={revert_flag}"
+                );
+                assert_eq!(
+                    rep_fresh.gas_refunded, rep_ref.gas_refunded,
+                    "{fork:?} revert={revert_flag}"
+                );
+                assert_eq!(
+                    rep_fresh.logs, rep_ref.logs,
+                    "{fork:?} revert={revert_flag}"
+                );
+                assert_eq!(
+                    db_fresh.get_account(contract)?.info.balance,
+                    db_ref.get_account(contract)?.info.balance,
+                    "{fork:?} revert={revert_flag} contract balance"
+                );
+                assert_eq!(
+                    db_fresh.get_account(beneficiary)?.info.balance,
+                    db_ref.get_account(beneficiary)?.info.balance,
+                    "{fork:?} revert={revert_flag} beneficiary balance"
+                );
+                if revert_flag == 1 {
+                    assert!(!rep_fresh.is_success());
+                    assert_eq!(rep_fresh.gas_refunded, 0);
+                    assert!(rep_fresh.logs.is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn call_positive_value_empty_account_elision_preserves_transfers_logs_and_revert()
+    -> Result<(), VMError> {
+        let one_ether = U256::from(10u64).pow(U256::from(18));
+        let caller = addr(RECIPIENT);
+        let empty_eoa = Address::from_low_u64_be(0xCAFE);
+
+        // Contract calls `empty_eoa` with value = 777 wei (CALL), stores return flag in slot 0,
+        // and reverts if calldata[0] == 1.
+        //   PUSH1 0; PUSH1 0; PUSH1 0; PUSH1 0; PUSH2 0x0309; PUSH2 0xCAFE; GAS; CALL
+        //   PUSH1 0; SSTORE
+        //   PUSH1 0; CALLDATALOAD; PUSH1 0; BYTE; ISZERO; PUSH1 0x20; JUMPI
+        //   PUSH1 0; PUSH1 0; REVERT
+        //   JUMPDEST; STOP
+        let bytecode: Vec<u8> = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60,
+            0x00, // retSize, retOff, argsSize, argsOff
+            0x61, 0x03, 0x09, // value = 777
+            0x61, 0xca, 0xfe, // to = 0xCAFE
+            0x5a, // GAS
+            0xf1, // CALL
+            0x60, 0x00, 0x55, // SSTORE(0, success)
+            0x60, 0x00, 0x35, 0x60, 0x00, 0x1a, 0x15, 0x60, 0x22,
+            0x57, // if calldata[0]==0 -> 0x22
+            0x60, 0x00, 0x60, 0x00, 0xfd, // REVERT
+            0x5b, 0x00, // JUMPDEST at 0x22; STOP
+        ];
+        let code = Code::from_bytecode(Bytes::from(bytecode), ethrex_crypto::native_crypto());
+
+        for fork in [Fork::Prague, Fork::Amsterdam] {
+            for revert_parent in [false, true] {
+                let accounts: FxHashMap<Address, Account> = [
+                    (
+                        addr(ORIGIN),
+                        Account::new(one_ether, Code::default(), 0, FxHashMap::default()),
+                    ),
+                    (
+                        caller,
+                        Account::new(U256::from(10_000u64), code.clone(), 1, FxHashMap::default()),
+                    ),
+                ]
+                .into_iter()
+                .collect();
+                let mut db =
+                    GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), accounts);
+                let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+                    to: TxKind::Call(caller),
+                    data: Bytes::from(vec![u8::from(revert_parent)]),
+                    gas_limit: 1_000_000,
+                    ..Default::default()
+                });
+                let mut env = environment(fork);
+                env.block_gas_limit = 30_000_000;
+                env.gas_limit = 1_000_000;
+                let mut scratch = VmScratch::new();
+                let mut vm = VM::new_with_scratch(
+                    env,
+                    &mut db,
+                    &tx,
+                    LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                    &mut scratch,
+                )?;
+                let report = vm.execute_fresh()?;
+                vm.reclaim_into_scratch(&mut scratch);
+
+                if revert_parent {
+                    assert!(!report.is_success(), "{fork:?}");
+                    assert!(report.logs.is_empty(), "{fork:?} reverted tx emits no logs");
+                    assert_eq!(
+                        db.get_account(empty_eoa)?.info.balance,
+                        U256::zero(),
+                        "{fork:?} parent revert must roll back elided positive-value transfer"
+                    );
+                    assert_eq!(
+                        db.get_account(caller)?.info.balance,
+                        U256::from(10_000u64),
+                        "{fork:?} parent revert must restore caller balance"
+                    );
+                } else {
+                    assert!(report.is_success(), "{fork:?}");
+                    assert_eq!(
+                        db.get_account(empty_eoa)?.info.balance,
+                        U256::from(777u64),
+                        "{fork:?} elided positive-value CALL must credit empty recipient"
+                    );
+                    assert_eq!(
+                        db.get_account(caller)?.info.balance,
+                        U256::from(10_000u64 - 777u64),
+                        "{fork:?} elided positive-value CALL must debit caller"
+                    );
+                    assert_eq!(
+                        db.current_accounts_state[&caller]
+                            .storage
+                            .get(&H256::zero()),
+                        Some(&U256::one()),
+                        "{fork:?} elided CALL must push SUCCESS"
+                    );
+                    if fork >= Fork::Amsterdam {
+                        assert_eq!(
+                            report.logs.len(),
+                            1,
+                            "Amsterdam EIP-7708 must still emit Transfer log on elided positive-value CALL"
+                        );
+                    } else {
+                        assert!(report.logs.is_empty(), "{fork:?}");
+                    }
+                }
+            }
         }
         Ok(())
     }

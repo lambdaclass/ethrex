@@ -992,7 +992,7 @@ pub fn set_bytecode_and_code_address(vm: &mut VM<'_>) -> Result<(), VMError> {
         }
 
         let (is_delegation, _eip7702_gas_consumed, code_address, bytecode) =
-            eip7702_get_code(vm.db, &mut vm.substate, to, vm.env.config.fork)?;
+            eip7702_get_code_opt(vm.db, &mut vm.substate, to, vm.env.config.fork)?;
 
         // If EIP-7702 delegation, also record the delegation target (code source) in BAL.
         // Skipped when the atomic prepare region rolled back (`pending_prep_oog`): EELS
@@ -1008,10 +1008,21 @@ pub fn set_bytecode_and_code_address(vm: &mut VM<'_>) -> Result<(), VMError> {
             recorder.record_touched_address(code_address);
         }
 
-        (bytecode, code_address)
+        vm.current_call_frame.code_address = code_address;
+        match bytecode {
+            Some(code) => vm.current_call_frame.set_code(code)?,
+            None => {
+                // Root frame already starts with `Code::default()` (empty); avoid constructing
+                // and dropping another `Code::default()` on every simple ETH transfer.
+                if !vm.current_call_frame.bytecode.is_empty() {
+                    vm.current_call_frame.set_code(Code::default())?;
+                }
+            }
+        }
+        return Ok(());
     };
 
-    // Assign code and code_address to callframe
+    // Assign code and code_address to callframe (CREATE path)
     vm.current_call_frame.code_address = code_address;
     vm.current_call_frame.set_code(bytecode)?;
 

@@ -1468,10 +1468,23 @@ impl GeneralizedDatabase {
     /// Use this only inside of the VM, when we don't surely know if the code is in the cache or not
     /// But e.g. in `get_state_transitions` just do `db.codes.get(code_hash)` because we know for sure code is there.
     pub fn get_code(&mut self, code_hash: H256) -> Result<&Code, InternalError> {
-        match self.codes.entry(code_hash) {
+        Self::get_code_split(&mut self.codes, self.store.as_ref(), code_hash)
+    }
+
+    /// Field-splitting variant of [`Self::get_code`] that borrows only `codes` and `store`,
+    /// allowing callers (e.g. CALL-family handlers) to keep the `&Code` borrow live across
+    /// disjoint `GeneralizedDatabase` / `VM` field accesses and defer `Code::clone()` past
+    /// gas, capacity, depth, and precompile checks with zero extra hash probes.
+    #[inline]
+    pub(crate) fn get_code_split<'a>(
+        codes: &'a mut SeededHashMap<H256, Code>,
+        store: &dyn Database,
+        code_hash: H256,
+    ) -> Result<&'a Code, InternalError> {
+        match codes.entry(code_hash) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let code = self.store.get_account_code(code_hash)?;
+                let code = store.get_account_code(code_hash)?;
                 Ok(entry.insert(code))
             }
         }

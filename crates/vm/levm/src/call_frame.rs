@@ -544,22 +544,34 @@ impl StateJournal {
     const MAX_POOLED_CAP: usize = 4_096;
     const LINEAR_DEDUP_LIMIT: usize = 8;
 
+    /// Resets epoch counter for a brand-new transaction (whose `tx_epoch` is fresh, so every
+    /// `SlotEntry::journal_epoch` resets to 0 on `sync_epoch`).
     #[inline]
-    pub fn take_pooled() -> Self {
-        let mut sj = STATE_JOURNAL_POOL
-            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        // Fresh tx has a new `tx_epoch`, so all `SlotEntry::journal_epoch` values will be
-        // reset to 0 on `sync_epoch(tx_epoch)` and restarting `dedup_epoch` at 1 is exact.
-        sj.dedup_epoch = 1;
-        sj
+    pub fn prepare_for_new_tx(&mut self) {
+        self.dedup_epoch = 1;
     }
 
+    /// Clears all entries and enforces bounded buffer capacities before parking this journal
+    /// in a per-tx or per-block pool.
     #[inline]
-    pub fn return_to_pool(mut self) {
+    pub fn clear_and_cap_for_pool(&mut self) {
         self.clear();
+        if self.accounts.capacity() > Self::MAX_POOLED_CAP
+            || self.slots.capacity() > Self::MAX_POOLED_CAP
+            || self.displaced_storage.capacity() > 16
+            || self.inserted_code_hashes.capacity() > Self::MAX_POOLED_CAP
+            || self
+                .slot_dedup
+                .as_ref()
+                .is_some_and(|m| m.capacity() > Self::MAX_POOLED_CAP)
+        {
+            self.shrink_oversized_buffers();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_oversized_buffers(&mut self) {
         if self.accounts.capacity() > Self::MAX_POOLED_CAP {
             self.accounts.shrink_to(256);
         }
@@ -578,6 +590,24 @@ impl StateJournal {
             map.clear();
             map.shrink_to(256);
         }
+    }
+
+    #[inline]
+    pub fn take_pooled() -> Self {
+        let mut sj = STATE_JOURNAL_POOL
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // Fresh tx has a new `tx_epoch`, so all `SlotEntry::journal_epoch` values will be
+        // reset to 0 on `sync_epoch(tx_epoch)` and restarting `dedup_epoch` at 1 is exact.
+        sj.prepare_for_new_tx();
+        sj
+    }
+
+    #[inline]
+    pub fn return_to_pool(mut self) {
+        self.clear_and_cap_for_pool();
         let _ = STATE_JOURNAL_POOL.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut() {
                 *slot = Some(self);

@@ -19,6 +19,7 @@ use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::constants::EMPTY_TRIE_HASH;
 #[cfg(feature = "rayon")]
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
+use ethrex_common::types::Code;
 #[cfg(feature = "rayon")]
 use ethrex_common::types::TxType;
 use ethrex_common::types::block_access_list::BlockAccessList;
@@ -30,7 +31,6 @@ use ethrex_common::types::block_access_list::{
 };
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{AuthorizationTuple, EIP7702Transaction};
-use ethrex_common::types::{Code, InitcodeBuffer};
 #[cfg(feature = "rayon")]
 use ethrex_common::types::{ReceiptsTrieBuilder, bloom_from_logs};
 #[cfg(feature = "rayon")]
@@ -54,9 +54,8 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_levm::EVMConfig;
 use ethrex_levm::StatelessValidator;
 use ethrex_levm::account::AccountStatus;
-use ethrex_levm::call_frame::Stack;
 use ethrex_levm::constants::{
-    POST_OSAKA_GAS_LIMIT_CAP, STACK_LIMIT, SYS_CALL_GAS_LIMIT, TX_MAX_GAS_LIMIT_AMSTERDAM,
+    POST_OSAKA_GAS_LIMIT_CAP, SYS_CALL_GAS_LIMIT, TX_MAX_GAS_LIMIT_AMSTERDAM,
 };
 #[cfg(not(any(feature = "rayon", test)))]
 use ethrex_levm::db::gen_db::BlockEnvReads;
@@ -71,7 +70,6 @@ use ethrex_levm::db::gen_db::{
 #[cfg(feature = "rayon")]
 use ethrex_levm::db::{Database, gen_db::CacheDB};
 use ethrex_levm::errors::{InternalError, TxValidationError};
-use ethrex_levm::memory::Memory;
 #[cfg(feature = "perf_opcode_timings")]
 use ethrex_levm::timings::{OPCODE_TIMINGS, PRECOMPILES_TIMINGS};
 use ethrex_levm::tracing::LevmCallTracer;
@@ -80,7 +78,7 @@ use ethrex_levm::utils::intrinsic_gas_floor;
 use ethrex_levm::validation_observer::FrameSimViolation;
 #[cfg(feature = "rayon")]
 use ethrex_levm::vm::AtomicPositionCutoff;
-use ethrex_levm::vm::{AtomicCancel, Substate, VMType};
+use ethrex_levm::vm::{AtomicCancel, VMType, VmScratch};
 use ethrex_levm::{
     Environment,
     errors::{ExecutionReport, TxResult, VMError},
@@ -1962,12 +1960,24 @@ impl WarmedTx {
     fn compile_reads(reads: TxReads, sender: Address) -> CompiledReads {
         let sender_nonce = reads.accounts.get(&sender).map(|a| a.info.nonce);
         let mut account_reads = Vec::with_capacity(reads.accounts.len());
+        let has_balances = !reads.balances.is_empty();
+        let has_min_balances = !reads.min_balances.is_empty();
+        let has_max_increases = !reads.max_balance_increases.is_empty();
+        let has_nonces = !reads.nonces.is_empty();
         for (address, before) in reads.accounts {
             let is_sender = address == sender;
-            let exact_balance = reads.balances.contains(&address);
-            let min_balance = reads.min_balances.get(&address).copied();
-            let max_balance_increase = reads.max_balance_increases.get(&address).copied();
-            let exact_nonce = is_sender || reads.nonces.contains(&address);
+            let exact_balance = has_balances && reads.balances.contains(&address);
+            let min_balance = if has_min_balances {
+                reads.min_balances.get(&address).copied()
+            } else {
+                None
+            };
+            let max_balance_increase = if has_max_increases {
+                reads.max_balance_increases.get(&address).copied()
+            } else {
+                None
+            };
+            let exact_nonce = is_sender || (has_nonces && reads.nonces.contains(&address));
             account_reads.push(AccountReadCheck {
                 address,
                 before,
@@ -1978,16 +1988,17 @@ impl WarmedTx {
                 exact_nonce,
             });
         }
-        let mut slots_flat: Vec<((Address, H256), U256)> = reads.slots.into_iter().collect();
-        slots_flat.sort_unstable_by_key(|((addr, _), _)| *addr);
         let mut slot_reads: AccountSlotReads = Vec::new();
-        for ((addr, key), val) in slots_flat {
-            if let Some(last) = slot_reads.last_mut()
-                && last.0 == addr
-            {
-                last.1.push((key, val));
-            } else {
-                slot_reads.push((addr, vec![(key, val)]));
+        if !reads.slots.is_empty() {
+            let mut slots_flat: Vec<((Address, H256), U256)> = reads.slots.into_iter().collect();
+            slots_flat.sort_unstable_by_key(|((addr, _), _)| *addr);
+            for chunk in slots_flat.chunk_by(|a, b| a.0.0 == b.0.0) {
+                let addr = chunk[0].0.0;
+                let mut pairs = Vec::with_capacity(chunk.len());
+                for &((_, key), val) in chunk {
+                    pairs.push((key, val));
+                }
+                slot_reads.push((addr, pairs));
             }
         }
         CompiledReads {
@@ -3835,8 +3846,43 @@ fn spec_slot_shard_idx(address: Address, key: H256) -> usize {
 ///
 /// Consensus invariant: every `WarmedTx` captured after observing any value from this index MUST
 /// set `base_is_parent_store = false`, forcing full canonical `holds()` verification on Core 0.
+/// Number of 64-bit words in [`SpeculativeSlotIndex`]'s lock-free blocked Bloom filter
+/// (`128 * 64 = 8192` bits, 1 KiB inline). Two bits are set inside the same 64-bit word per key
+/// so negative lookups in `latest_before` require only a single atomic load without touching any
+/// shard `RwLock` or hash table.
+#[cfg(feature = "rayon")]
+const SPEC_SLOT_BLOOM_WORDS: usize = 128;
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn spec_slot_bloom_word_mask(address: Address, key: H256) -> (usize, u64) {
+    let a = address.as_bytes();
+    let k = key.as_bytes();
+    let w0 = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+    let w1 = u64::from_le_bytes([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
+    let w2 = u64::from_le_bytes([a[16], a[17], a[18], a[19], k[0], k[1], k[2], k[3]]);
+    let w3 = u64::from_le_bytes([k[24], k[25], k[26], k[27], k[28], k[29], k[30], k[31]]);
+    let mut h = w0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ w1.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ w2.wrapping_mul(0x94d0_49bb_1331_11eb)
+        ^ w3.wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    let word = (h as usize) & (SPEC_SLOT_BLOOM_WORDS - 1);
+    let b1 = ((h >> 7) & 63) as u32;
+    let b2 = ((h >> 13) & 63) as u32;
+    (word, (1u64 << b1) | (1u64 << b2))
+}
+
 #[cfg(feature = "rayon")]
 struct SpeculativeSlotIndex {
+    /// Monotone per-block blocked Bloom filter updated with `Release` before inserting a new key
+    /// into any shard map and queried with `Acquire` before acquiring a shard read lock. Because
+    /// bits are never cleared during a block's lifetime and `bloom_insert` happens-before
+    /// `version.fetch_add(1, Release)`, readers that observed a post-publish `version` have zero
+    /// false negatives.
+    bloom: [AtomicU64; SPEC_SLOT_BLOOM_WORDS],
     shards: [std::sync::RwLock<SpecSlotShard>; SPEC_SLOT_SHARDS],
     live_gens: Vec<std::sync::atomic::AtomicU32>,
     enabled: AtomicBool,
@@ -3862,6 +3908,7 @@ impl Default for SpeculativeSlotIndex {
 impl SpeculativeSlotIndex {
     fn new(transactions: usize) -> Self {
         Self {
+            bloom: std::array::from_fn(|_| AtomicU64::new(0)),
             shards: std::array::from_fn(|_| std::sync::RwLock::new(SpecSlotShard::default())),
             live_gens: (0..transactions)
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -3892,6 +3939,20 @@ impl SpeculativeSlotIndex {
             return 0;
         }
         self.version.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn bloom_insert(&self, address: Address, key: H256) {
+        let (word, mask) = spec_slot_bloom_word_mask(address, key);
+        if (self.bloom[word].load(Ordering::Acquire) & mask) != mask {
+            self.bloom[word].fetch_or(mask, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn bloom_might_contain(&self, address: Address, key: H256) -> bool {
+        let (word, mask) = spec_slot_bloom_word_mask(address, key);
+        (self.bloom[word].load(Ordering::Acquire) & mask) == mask
     }
 
     #[inline]
@@ -4198,6 +4259,7 @@ impl SpeculativeSlotIndex {
                     }
                 }
             } else if self.try_reserve_key_and_entry() {
+                self.bloom_insert(slot.address, slot.key);
                 shard.map.insert(
                     key,
                     SpecSlotBucket::new(SpecSlotEntry {
@@ -4282,6 +4344,7 @@ impl SpeculativeSlotIndex {
         if !self.is_enabled()
             || consumer_pos <= min_tx
             || self.total_entries.load(Ordering::Acquire) == 0
+            || !self.bloom_might_contain(address, key)
         {
             return None;
         }
@@ -6687,33 +6750,13 @@ impl Drop for InFlightGuard<'_> {
 #[cfg(feature = "rayon")]
 type UnhintedSeededView = (Arc<[AccountWrite]>, Arc<[SlotWrite]>, U256);
 
-/// Per-thread reusable per-tx VM scratch pools retained across sequential blocks so Core 0
-/// avoids cold stack/memory/initcode/substate allocation at the start of every block.
-struct BlockExecScratch {
-    stack_pool: Vec<Stack>,
-    memory_pool: Vec<Memory>,
-    initcode_pool: Vec<InitcodeBuffer>,
-    substate_pool: Option<Substate>,
-}
-
-impl BlockExecScratch {
-    fn new() -> Self {
-        Self {
-            stack_pool: Vec::with_capacity(STACK_LIMIT),
-            memory_pool: Vec::with_capacity(1),
-            initcode_pool: Vec::new(),
-            substate_pool: None,
-        }
-    }
-}
-
 thread_local! {
-    static BLOCK_EXEC_SCRATCH: std::cell::RefCell<Option<BlockExecScratch>> =
+    static BLOCK_EXEC_SCRATCH: std::cell::RefCell<Option<VmScratch>> =
         const { std::cell::RefCell::new(None) };
 }
 
 struct BlockExecScratchGuard {
-    scratch: Option<BlockExecScratch>,
+    scratch: Option<VmScratch>,
     max_retained_stacks: usize,
     max_retained_memory_bytes: usize,
 }
@@ -6733,7 +6776,7 @@ impl BlockExecScratchGuard {
             .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
             .ok()
             .flatten()
-            .unwrap_or_else(BlockExecScratch::new);
+            .unwrap_or_default();
         Self {
             scratch: Some(scratch),
             max_retained_stacks,
@@ -6741,8 +6784,8 @@ impl BlockExecScratchGuard {
         }
     }
 
-    fn get_mut(&mut self) -> &mut BlockExecScratch {
-        self.scratch.get_or_insert_with(BlockExecScratch::new)
+    fn get_mut(&mut self) -> &mut VmScratch {
+        self.scratch.get_or_insert_with(VmScratch::new)
     }
 }
 
@@ -6759,34 +6802,14 @@ impl Drop for BlockExecScratchGuard {
         if std::thread::panicking() {
             return;
         }
-        scratch.stack_pool.truncate(self.max_retained_stacks);
-        if scratch.stack_pool.capacity() > STACK_LIMIT {
-            let mut capped = Vec::with_capacity(STACK_LIMIT);
-            capped.append(&mut scratch.stack_pool);
-            scratch.stack_pool = capped;
-        }
-        let max_mem = self.max_retained_memory_bytes;
-        scratch
-            .memory_pool
-            .retain(|mem| mem.buffer_capacity() <= max_mem);
-        scratch.memory_pool.truncate(MAX_RETAINED_MEMORIES);
-        if scratch.memory_pool.capacity() > 4 {
-            let mut capped = Vec::with_capacity(1);
-            capped.append(&mut scratch.memory_pool);
-            scratch.memory_pool = capped;
-        }
-        scratch
-            .initcode_pool
-            .retain(|buf| buf.allocated_bytes() <= MAX_RETAINED_INITCODE_BYTES);
-        scratch.initcode_pool.truncate(MAX_RETAINED_INITCODES);
-        if scratch.initcode_pool.capacity() > 8 {
-            let mut capped = Vec::with_capacity(MAX_RETAINED_INITCODES);
-            capped.append(&mut scratch.initcode_pool);
-            scratch.initcode_pool = capped;
-        }
-        if let Some(substate) = scratch.substate_pool.as_mut() {
-            substate.trim_scratch_for_block_pool(MAX_RETAINED_KECCAK_SCRATCH_BYTES);
-        }
+        scratch.trim_for_block_pool(
+            self.max_retained_stacks,
+            self.max_retained_memory_bytes,
+            MAX_RETAINED_MEMORIES,
+            MAX_RETAINED_INITCODES,
+            MAX_RETAINED_INITCODE_BYTES,
+            MAX_RETAINED_KECCAK_SCRATCH_BYTES,
+        );
         let _ = BLOCK_EXEC_SCRATCH.try_with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut()
                 && slot.is_none()
@@ -11757,12 +11780,10 @@ impl LEVM {
         let chain_id = chain_config.chain_id;
         let base_blob_fee_per_gas =
             get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
-        // Stack, memory, initcode, and substate buffer pools reused across txs (each tx draws from
-        // them and reclaims into them).
-        let mut shared_stack_pool = Vec::with_capacity(STACK_LIMIT);
-        let mut shared_memory_pool = Vec::with_capacity(1);
-        let mut shared_initcode_pool = Vec::new();
-        let mut shared_substate_pool: Option<Substate> = None;
+        // Per-thread VM scratch pools (stacks, memory, initcode, substate, call_frames,
+        // state_journal) reused across transactions and sequential blocks.
+        let mut block_scratch = BlockExecScratchGuard::take();
+        let scratch = block_scratch.get_mut();
 
         let n_txs = block.body.transactions.len();
         let mut receipts = Vec::with_capacity(n_txs);
@@ -11823,10 +11844,7 @@ impl LEVM {
                 db,
                 vm_type,
                 base_blob_fee_per_gas,
-                &mut shared_stack_pool,
-                &mut shared_memory_pool,
-                &mut shared_initcode_pool,
-                &mut shared_substate_pool,
+                scratch,
                 false,
                 false,
                 crypto,
@@ -12334,12 +12352,7 @@ impl LEVM {
             get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
 
         let mut block_scratch = BlockExecScratchGuard::take();
-        let BlockExecScratch {
-            stack_pool: shared_stack_pool,
-            memory_pool: shared_memory_pool,
-            initcode_pool: shared_initcode_pool,
-            substate_pool: shared_substate_pool,
-        } = block_scratch.get_mut();
+        let scratch = block_scratch.get_mut();
 
         let n_txs = block.body.transactions.len();
         let mut receipts = Vec::with_capacity(n_txs);
@@ -12497,10 +12510,7 @@ impl LEVM {
                         db,
                         vm_type,
                         base_blob_fee_per_gas,
-                        shared_stack_pool,
-                        shared_memory_pool,
-                        shared_initcode_pool,
-                        shared_substate_pool,
+                        scratch,
                         false,
                         false,
                         crypto,
@@ -13455,17 +13465,8 @@ impl LEVM {
         let exec_results: Result<Vec<TxExecResult>, EvmError> = tx_order
             .into_par_iter()
             .map_init(
-                || {
-                    (
-                        Vec::with_capacity(8),
-                        Vec::with_capacity(1),
-                        Vec::new(),
-                        None::<Substate>,
-                    )
-                },
-                |(stack_pool, memory_pool, initcode_pool, substate_pool),
-                 tx_idx|
-                 -> Result<TxExecResult, EvmError> {
+                BlockExecScratchGuard::take_worker,
+                |worker_scratch, tx_idx| -> Result<TxExecResult, EvmError> {
                     completed_gas.check(header.gas_limit)?;
                     let (tx, sender) = &txs_with_sender[tx_idx];
                     // Small capacity hint — per-tx DBs materialize only touched accounts via lazy_bal cursor.
@@ -13509,10 +13510,7 @@ impl LEVM {
                         &mut tx_db,
                         vm_type,
                         base_blob_fee_per_gas,
-                        stack_pool,
-                        memory_pool,
-                        initcode_pool,
-                        substate_pool,
+                        worker_scratch.get_mut(),
                         false,
                         false,
                         crypto,
@@ -15158,10 +15156,7 @@ impl LEVM {
                     Option<Arc<SpeculativeForwardDb>>,
                 )>,
                  store_ref: &Arc<dyn Database>,
-                 stack_pool: &mut Vec<Stack>,
-                 memory_pool: &mut Vec<Memory>,
-                 initcode_pool: &mut Vec<InitcodeBuffer>,
-                 substate_pool: &mut Option<Substate>| {
+                 scratch: &mut VmScratch| {
                     let _cont_guard = FinishPrelaunchContOnDrop {
                         cont: continuation,
                         results,
@@ -15245,6 +15240,7 @@ impl LEVM {
                                             view,
                                             Some(results),
                                         ));
+                                        let mut disc_scratch = VmScratch::new();
                                         Self::run_tx_in_block_with_cancel(
                                             unit.txs[0],
                                             unit.sender,
@@ -15252,10 +15248,7 @@ impl LEVM {
                                             &mut db,
                                             vm_type,
                                             base_blob_fee_per_gas,
-                                            &mut Vec::new(),
-                                            &mut Vec::new(),
-                                            &mut Vec::new(),
-                                            &mut None,
+                                            &mut disc_scratch,
                                             true,
                                             true,
                                             crypto,
@@ -15325,82 +15318,213 @@ impl LEVM {
                     };
                     let mut chain_valid = true;
                     let mut rebase_through_tx = 0usize;
-                    let run_batch =
-                        |batch: &[(&Transaction, usize)],
-                         db: &mut GeneralizedDatabase,
-                         tx_in_unit_idx: &mut usize,
-                         chain_valid: &mut bool,
-                         rebase_through_tx: &mut usize,
-                         stack_pool: &mut Vec<Stack>,
-                         memory_pool: &mut Vec<Memory>,
-                         initcode_pool: &mut Vec<InitcodeBuffer>,
-                         substate_pool: &mut Option<Substate>| {
-                            let mut batch_guard = MarkBatchRemainderOnDrop {
-                                batch,
-                                next_idx: 0,
-                                keep_results,
-                                results,
+                    let run_batch = |batch: &[(&Transaction, usize)],
+                                     db: &mut GeneralizedDatabase,
+                                     tx_in_unit_idx: &mut usize,
+                                     chain_valid: &mut bool,
+                                     rebase_through_tx: &mut usize,
+                                     scratch: &mut VmScratch| {
+                        let mut batch_guard = MarkBatchRemainderOnDrop {
+                            batch,
+                            next_idx: 0,
+                            keep_results,
+                            results,
+                        };
+                        for (batch_idx, &(tx, position)) in batch.iter().enumerate() {
+                            if aborted() {
+                                if head_stopped() {
+                                    // Whole block warming stopped; no Wave-2 handoff needed.
+                                    batch_guard.next_idx = batch.len();
+                                }
+                                break;
+                            }
+                            let cur_idx = *tx_in_unit_idx;
+                            *tx_in_unit_idx += 1;
+                            let exec_pos = results.executed.load(Ordering::Relaxed);
+                            if exec_pos > position {
+                                // Core 0 already executed past this tx: mark the chain
+                                // invalid for checked capture, record the skipped tx index so
+                                // `db` rebases onto committed overlay state (and stays armed
+                                // until the overlay has actually flushed through `position + 1`
+                                // rather than clearing while writes are still buffered), and
+                                // advance past `batch_idx`.
+                                batch_guard.next_idx = batch_idx + 1;
+                                *chain_valid = false;
+                                *rebase_through_tx = (*rebase_through_tx).max(position + 1);
+                                continue;
+                            }
+                            let _ = tx.hash(crypto);
+                            let tx_atomic_cancel = if unit_atomic_cancel.cutoff.is_none()
+                                && allow_upfront
+                                && batch_idx + 1 == batch.len()
+                                && ReadAhead::low_core_warm_cutoff_applies(
+                                    false,
+                                    tx.gas_limit(),
+                                    fast_cpus,
+                                ) {
+                                AtomicCancel {
+                                    cutoff: Some(
+                                        results.read_ahead.atomic_position_cutoff(position),
+                                    ),
+                                    ..unit_atomic_cancel
+                                }
+                            } else {
+                                unit_atomic_cancel
                             };
-                            for (batch_idx, &(tx, position)) in batch.iter().enumerate() {
-                                if aborted() {
-                                    if head_stopped() {
-                                        // Whole block warming stopped; no Wave-2 handoff needed.
-                                        batch_guard.next_idx = batch.len();
+                            if !keep_results || !*chain_valid {
+                                if *rebase_through_tx > 0 {
+                                    let (_, cid, published_through) = results.overlay.snapshot();
+                                    if cid > 0 {
+                                        *db = GeneralizedDatabase::new(Arc::new(OverlayDb::new(
+                                            store_ref.clone(),
+                                            results.overlay.clone(),
+                                            cid,
+                                        )));
                                     }
-                                    break;
+                                    if published_through >= *rebase_through_tx {
+                                        *rebase_through_tx = 0;
+                                    }
                                 }
-                                let cur_idx = *tx_in_unit_idx;
-                                *tx_in_unit_idx += 1;
-                                let exec_pos = results.executed.load(Ordering::Relaxed);
-                                if exec_pos > position {
-                                    // Core 0 already executed past this tx: mark the chain
-                                    // invalid for checked capture, record the skipped tx index so
-                                    // `db` rebases onto committed overlay state (and stays armed
-                                    // until the overlay has actually flushed through `position + 1`
-                                    // rather than clearing while writes are still buffered), and
-                                    // advance past `batch_idx`.
-                                    batch_guard.next_idx = batch_idx + 1;
-                                    *chain_valid = false;
-                                    *rebase_through_tx = (*rebase_through_tx).max(position + 1);
-                                    continue;
+                                if keep_results {
+                                    results.mark_needs_overlay_warm(position);
                                 }
-                                let _ = tx.hash(crypto);
-                                let tx_atomic_cancel = if unit_atomic_cancel.cutoff.is_none()
-                                    && allow_upfront
-                                    && batch_idx + 1 == batch.len()
-                                    && ReadAhead::low_core_warm_cutoff_applies(
-                                        false,
+                                batch_guard.next_idx = batch_idx + 1;
+                                let (_unchecked_warming, _wave1_unchecked_watch) =
+                                    ReadAheadWatch::start_wave1_unchecked(
+                                        results,
+                                        position,
                                         tx.gas_limit(),
-                                        fast_cpus,
-                                    ) {
-                                    AtomicCancel {
-                                        cutoff: Some(
-                                            results.read_ahead.atomic_position_cutoff(position),
-                                        ),
-                                        ..unit_atomic_cancel
+                                        discovery,
+                                    );
+                                let _ = Self::run_tx_in_block_with_atomic_cancel(
+                                    tx,
+                                    unit.sender,
+                                    &block.header,
+                                    db,
+                                    vm_type,
+                                    base_blob_fee_per_gas,
+                                    scratch,
+                                    true,
+                                    unit.split || !*chain_valid,
+                                    crypto,
+                                    evm_config,
+                                    chain_id,
+                                    None,
+                                    tx_atomic_cancel,
+                                );
+                                continue;
+                            }
+                            let in_flight =
+                                results.try_begin_in_flight_checked(position, extra_abort_ref);
+                            #[cfg(test)]
+                            if let Some(ref guard) = in_flight
+                                && extra_abort.is_some()
+                                && results.test_hold_prelaunch_pos.load(Ordering::Relaxed)
+                                    == position
+                                && let Some(entry) = results.slots.get(position)
+                            {
+                                let deadline =
+                                    std::time::Instant::now() + std::time::Duration::from_secs(5);
+                                let mut slot =
+                                    entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                                while slot.generation == guard.generation && !head_stopped() {
+                                    let Some(rem) =
+                                        deadline.checked_duration_since(std::time::Instant::now())
+                                    else {
+                                        break;
+                                    };
+                                    let (next_slot, res) = entry
+                                        .cvar
+                                        .wait_timeout(slot, rem)
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    slot = next_slot;
+                                    if res.timed_out() {
+                                        break;
                                     }
-                                } else {
-                                    unit_atomic_cancel
-                                };
-                                if !keep_results || !*chain_valid {
-                                    if *rebase_through_tx > 0 {
-                                        let (_, cid, published_through) =
-                                            results.overlay.snapshot();
-                                        if cid > 0 {
-                                            *db =
-                                                GeneralizedDatabase::new(Arc::new(OverlayDb::new(
-                                                    store_ref.clone(),
-                                                    results.overlay.clone(),
-                                                    cid,
-                                                )));
+                                }
+                            }
+                            if in_flight.is_none()
+                                && extra_abort.is_some_and(|flag| flag.load(Ordering::Acquire))
+                            {
+                                break;
+                            }
+                            let trigger_position = wave1_read_ahead_trigger(
+                                true,
+                                tx.gas_limit(),
+                                in_flight.is_some(),
+                                position,
+                            );
+                            let _wave1_ra_watch =
+                                ReadAheadWatch::start_wave1(results, trigger_position);
+                            let coinbase_before = coinbase_balance(db, block.header.coinbase).ok();
+                            db.tx_reads = Some(TxReads::default());
+                            let result = Self::run_tx_in_block_with_atomic_cancel(
+                                tx,
+                                unit.sender,
+                                &block.header,
+                                db,
+                                vm_type,
+                                base_blob_fee_per_gas,
+                                scratch,
+                                false,
+                                false,
+                                crypto,
+                                evm_config,
+                                chain_id,
+                                None,
+                                tx_atomic_cancel,
+                            );
+                            drop(_wave1_ra_watch);
+                            match result {
+                                Ok(Ok(report)) => {
+                                    if extra_abort.is_some_and(|flag| flag.load(Ordering::Acquire))
+                                    {
+                                        drop(in_flight);
+                                        db.tx_reads = None;
+                                        break;
+                                    }
+                                    let forwarded = prelaunch_spec_db
+                                        .as_ref()
+                                        .is_some_and(|sdb| sdb.forwarded_any());
+                                    let base_is_parent_store =
+                                        !used_overlay && cur_idx == 0 && !forwarded;
+                                    let mut captured = coinbase_before.and_then(|cb| {
+                                        WarmedTx::capture(
+                                            db,
+                                            report,
+                                            unit.sender,
+                                            block.header.coinbase,
+                                            cb,
+                                            base_is_parent_store,
+                                            None,
+                                            crypto,
+                                        )
+                                    });
+                                    if let Some(ref mut w) = captured
+                                        && forwarded
+                                    {
+                                        w.used_spec_forward = true;
+                                        if let Some(ref sdb) = prelaunch_spec_db {
+                                            w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
                                         }
-                                        if published_through >= *rebase_through_tx {
-                                            *rebase_through_tx = 0;
-                                        }
                                     }
-                                    if keep_results {
-                                        results.mark_needs_overlay_warm(position);
+                                    if let Some(guard) = in_flight {
+                                        guard.finish_if_not_aborted(captured, extra_abort_ref);
                                     }
+                                    db.tx_reads = None;
+                                    batch_guard.next_idx = batch_idx + 1;
+                                }
+                                Ok(Err(VMError::TxValidation(err)))
+                                    if matches!(
+                                        err.as_ref(),
+                                        TxValidationError::InsufficientAccountFunds
+                                            | TxValidationError::NonceMismatch { .. }
+                                    ) =>
+                                {
+                                    drop(in_flight);
+                                    results.mark_needs_overlay_warm(position);
+                                    db.tx_reads = None;
+                                    *chain_valid = false;
                                     batch_guard.next_idx = batch_idx + 1;
                                     let (_unchecked_warming, _wave1_unchecked_watch) =
                                         ReadAheadWatch::start_wave1_unchecked(
@@ -15409,6 +15533,11 @@ impl LEVM {
                                             tx.gas_limit(),
                                             discovery,
                                         );
+                                    // Skip both balance and nonce validation on this
+                                    // storage-warming fallback (results are never captured) so
+                                    // transactions whose sender was both funded and nonce-bumped
+                                    // by an earlier tx (e.g. EIP-7702) still warm contract
+                                    // storage.
                                     let _ = Self::run_tx_in_block_with_atomic_cancel(
                                         tx,
                                         unit.sender,
@@ -15416,179 +15545,25 @@ impl LEVM {
                                         db,
                                         vm_type,
                                         base_blob_fee_per_gas,
-                                        stack_pool,
-                                        memory_pool,
-                                        initcode_pool,
-                                        substate_pool,
+                                        scratch,
                                         true,
-                                        unit.split || !*chain_valid,
+                                        true,
                                         crypto,
                                         evm_config,
                                         chain_id,
                                         None,
                                         tx_atomic_cancel,
                                     );
-                                    continue;
                                 }
-                                let in_flight =
-                                    results.try_begin_in_flight_checked(position, extra_abort_ref);
-                                #[cfg(test)]
-                                if let Some(ref guard) = in_flight
-                                    && extra_abort.is_some()
-                                    && results.test_hold_prelaunch_pos.load(Ordering::Relaxed)
-                                        == position
-                                    && let Some(entry) = results.slots.get(position)
-                                {
-                                    let deadline = std::time::Instant::now()
-                                        + std::time::Duration::from_secs(5);
-                                    let mut slot =
-                                        entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                                    while slot.generation == guard.generation && !head_stopped() {
-                                        let Some(rem) = deadline
-                                            .checked_duration_since(std::time::Instant::now())
-                                        else {
-                                            break;
-                                        };
-                                        let (next_slot, res) = entry
-                                            .cvar
-                                            .wait_timeout(slot, rem)
-                                            .unwrap_or_else(PoisonError::into_inner);
-                                        slot = next_slot;
-                                        if res.timed_out() {
-                                            break;
-                                        }
-                                    }
-                                }
-                                if in_flight.is_none()
-                                    && extra_abort.is_some_and(|flag| flag.load(Ordering::Acquire))
-                                {
-                                    break;
-                                }
-                                let trigger_position = wave1_read_ahead_trigger(
-                                    true,
-                                    tx.gas_limit(),
-                                    in_flight.is_some(),
-                                    position,
-                                );
-                                let _wave1_ra_watch =
-                                    ReadAheadWatch::start_wave1(results, trigger_position);
-                                let coinbase_before =
-                                    coinbase_balance(db, block.header.coinbase).ok();
-                                db.tx_reads = Some(TxReads::default());
-                                let result = Self::run_tx_in_block_with_atomic_cancel(
-                                    tx,
-                                    unit.sender,
-                                    &block.header,
-                                    db,
-                                    vm_type,
-                                    base_blob_fee_per_gas,
-                                    stack_pool,
-                                    memory_pool,
-                                    initcode_pool,
-                                    substate_pool,
-                                    false,
-                                    false,
-                                    crypto,
-                                    evm_config,
-                                    chain_id,
-                                    None,
-                                    tx_atomic_cancel,
-                                );
-                                drop(_wave1_ra_watch);
-                                match result {
-                                    Ok(Ok(report)) => {
-                                        if extra_abort
-                                            .is_some_and(|flag| flag.load(Ordering::Acquire))
-                                        {
-                                            drop(in_flight);
-                                            db.tx_reads = None;
-                                            break;
-                                        }
-                                        let forwarded = prelaunch_spec_db
-                                            .as_ref()
-                                            .is_some_and(|sdb| sdb.forwarded_any());
-                                        let base_is_parent_store =
-                                            !used_overlay && cur_idx == 0 && !forwarded;
-                                        let mut captured = coinbase_before.and_then(|cb| {
-                                            WarmedTx::capture(
-                                                db,
-                                                report,
-                                                unit.sender,
-                                                block.header.coinbase,
-                                                cb,
-                                                base_is_parent_store,
-                                                None,
-                                                crypto,
-                                            )
-                                        });
-                                        if let Some(ref mut w) = captured
-                                            && forwarded
-                                        {
-                                            w.used_spec_forward = true;
-                                            if let Some(ref sdb) = prelaunch_spec_db {
-                                                w.spec_forwarded_slots =
-                                                    sdb.snapshot_forwarded_slots();
-                                            }
-                                        }
-                                        if let Some(guard) = in_flight {
-                                            guard.finish_if_not_aborted(captured, extra_abort_ref);
-                                        }
-                                        db.tx_reads = None;
-                                        batch_guard.next_idx = batch_idx + 1;
-                                    }
-                                    Ok(Err(VMError::TxValidation(err)))
-                                        if matches!(
-                                            err.as_ref(),
-                                            TxValidationError::InsufficientAccountFunds
-                                                | TxValidationError::NonceMismatch { .. }
-                                        ) =>
-                                    {
-                                        drop(in_flight);
-                                        results.mark_needs_overlay_warm(position);
-                                        db.tx_reads = None;
-                                        *chain_valid = false;
-                                        batch_guard.next_idx = batch_idx + 1;
-                                        let (_unchecked_warming, _wave1_unchecked_watch) =
-                                            ReadAheadWatch::start_wave1_unchecked(
-                                                results,
-                                                position,
-                                                tx.gas_limit(),
-                                                discovery,
-                                            );
-                                        // Skip both balance and nonce validation on this
-                                        // storage-warming fallback (results are never captured) so
-                                        // transactions whose sender was both funded and nonce-bumped
-                                        // by an earlier tx (e.g. EIP-7702) still warm contract
-                                        // storage.
-                                        let _ = Self::run_tx_in_block_with_atomic_cancel(
-                                            tx,
-                                            unit.sender,
-                                            &block.header,
-                                            db,
-                                            vm_type,
-                                            base_blob_fee_per_gas,
-                                            stack_pool,
-                                            memory_pool,
-                                            initcode_pool,
-                                            substate_pool,
-                                            true,
-                                            true,
-                                            crypto,
-                                            evm_config,
-                                            chain_id,
-                                            None,
-                                            tx_atomic_cancel,
-                                        );
-                                    }
-                                    _ => {
-                                        drop(in_flight);
-                                        db.tx_reads = None;
-                                        *chain_valid = false;
-                                        batch_guard.next_idx = batch_idx + 1;
-                                    }
+                                _ => {
+                                    drop(in_flight);
+                                    db.tx_reads = None;
+                                    *chain_valid = false;
+                                    batch_guard.next_idx = batch_idx + 1;
                                 }
                             }
-                        };
+                        }
+                    };
                     let initial_batch: Vec<(&Transaction, usize)> = unit
                         .txs
                         .iter()
@@ -15601,10 +15576,7 @@ impl LEVM {
                         &mut tx_in_unit_idx,
                         &mut chain_valid,
                         &mut rebase_through_tx,
-                        stack_pool,
-                        memory_pool,
-                        initcode_pool,
-                        substate_pool,
+                        scratch,
                     );
                     if let Some(cont) = continuation {
                         let mut writes_streamed = false;
@@ -15654,10 +15626,7 @@ impl LEVM {
                                 &mut tx_in_unit_idx,
                                 &mut chain_valid,
                                 &mut rebase_through_tx,
-                                stack_pool,
-                                memory_pool,
-                                initcode_pool,
-                                substate_pool,
+                                scratch,
                             );
                         }
                         if writes_streamed {
@@ -15697,12 +15666,7 @@ impl LEVM {
                             let _worker_pin =
                                 ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
                             let mut worker_scratch = BlockExecScratchGuard::take_worker();
-                            let BlockExecScratch {
-                                stack_pool,
-                                memory_pool,
-                                initcode_pool,
-                                substate_pool,
-                            } = worker_scratch.get_mut();
+                            let scratch = worker_scratch.get_mut();
                             loop {
                                 let idx = head_next_ref.fetch_add(1, Ordering::Relaxed);
                                 let Some(unit) = head_units_ref.get(idx) else {
@@ -15719,10 +15683,7 @@ impl LEVM {
                                     None,
                                     None,
                                     &head_store_ref,
-                                    stack_pool,
-                                    memory_pool,
-                                    initcode_pool,
-                                    substate_pool,
+                                    scratch,
                                 );
                             }
                         });
@@ -15806,12 +15767,6 @@ impl LEVM {
                                     let _worker_pin =
                                         ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
                                     let mut worker_scratch = BlockExecScratchGuard::take_worker();
-                                    let BlockExecScratch {
-                                        stack_pool,
-                                        memory_pool,
-                                        initcode_pool,
-                                        substate_pool,
-                                    } = worker_scratch.get_mut();
                                     warm_fn(
                                         &unit,
                                         true,
@@ -15820,10 +15775,7 @@ impl LEVM {
                                         Some(&ctrl.cont),
                                         None,
                                         &head_store_ref,
-                                        stack_pool,
-                                        memory_pool,
-                                        initcode_pool,
-                                        substate_pool,
+                                        worker_scratch.get_mut(),
                                     );
                                     if let Some(writes) = writes
                                         && !head_stopped()
@@ -16021,12 +15973,6 @@ impl LEVM {
                                     let run_suffix = std::panic::AssertUnwindSafe(|| {
                                         let mut worker_scratch =
                                             BlockExecScratchGuard::take_worker();
-                                        let BlockExecScratch {
-                                            stack_pool,
-                                            memory_pool,
-                                            initcode_pool,
-                                            substate_pool,
-                                        } = worker_scratch.get_mut();
                                         warm_fn(
                                             &suffix_unit,
                                             true,
@@ -16035,10 +15981,7 @@ impl LEVM {
                                             None,
                                             Some((warm_db, 1, spec_db)),
                                             &head_store_ref,
-                                            stack_pool,
-                                            memory_pool,
-                                            initcode_pool,
-                                            substate_pool,
+                                            worker_scratch.get_mut(),
                                         );
                                         if let Some(writes) = writes
                                             && !head_stopped()
@@ -16780,12 +16723,7 @@ impl LEVM {
         // Tier-3 in-flight read-ahead: when Core 0 or a heavy warming worker
         // hits repeated cold disk reads, a dedicated read-ahead thread reruns the transaction over
         // the committed overlay to discover and batch-fetch its remaining cold keys in parallel.
-        let read_ahead = |position: usize,
-                          is_wave1: bool,
-                          stack_pool: &mut Vec<Stack>,
-                          memory_pool: &mut Vec<Memory>,
-                          initcode_pool: &mut Vec<InitcodeBuffer>,
-                          substate_pool: &mut Option<Substate>| {
+        let read_ahead = |position: usize, is_wave1: bool, scratch: &mut VmScratch| {
             let Some(results) = results else {
                 return;
             };
@@ -16838,10 +16776,7 @@ impl LEVM {
                     &mut db,
                     vm_type,
                     base_blob_fee_per_gas,
-                    stack_pool,
-                    memory_pool,
-                    initcode_pool,
-                    substate_pool,
+                    scratch,
                     true,
                     true,
                     crypto,
@@ -16896,12 +16831,7 @@ impl LEVM {
         let serve_read_aheads = |results: &WarmedTxs| {
             let mut worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
             let mut worker_scratch = BlockExecScratchGuard::take_worker();
-            let BlockExecScratch {
-                stack_pool,
-                memory_pool,
-                initcode_pool,
-                substate_pool,
-            } = worker_scratch.get_mut();
+            let scratch = worker_scratch.get_mut();
             let read_ahead_state = &results.read_ahead;
             loop {
                 worker_pin.sync(true);
@@ -16921,16 +16851,8 @@ impl LEVM {
                     drop(wave1_guard);
                     continue;
                 }
-                let reading = std::panic::AssertUnwindSafe(|| {
-                    read_ahead(
-                        position,
-                        is_wave1,
-                        stack_pool,
-                        memory_pool,
-                        initcode_pool,
-                        substate_pool,
-                    )
-                });
+                let reading =
+                    std::panic::AssertUnwindSafe(|| read_ahead(position, is_wave1, scratch));
                 if let Err(payload) = std::panic::catch_unwind(reading) {
                     dispose_panic_payload(payload);
                 }
@@ -17051,10 +16973,7 @@ impl LEVM {
             }
         }
         let passed = |unit: &WarmUnit<'_>| results.is_some_and(|results| results.passed(unit));
-        let warm_one = |stack_pool: &mut Vec<Stack>,
-                        memory_pool: &mut Vec<Memory>,
-                        initcode_pool: &mut Vec<InitcodeBuffer>,
-                        substate_pool: &mut Option<Substate>,
+        let warm_one = |scratch: &mut VmScratch,
                         unit: &WarmUnit<'_>,
                         passes: usize,
                         upfront: bool,
@@ -17204,10 +17123,7 @@ impl LEVM {
                             db,
                             vm_type,
                             base_blob_fee_per_gas,
-                            stack_pool,
-                            memory_pool,
-                            initcode_pool,
-                            substate_pool,
+                            scratch,
                             false,
                             disable_nonce_check,
                             crypto,
@@ -17311,10 +17227,7 @@ impl LEVM {
                         db,
                         vm_type,
                         base_blob_fee_per_gas,
-                        stack_pool,
-                        memory_pool,
-                        initcode_pool,
-                        substate_pool,
+                        scratch,
                         true,
                         disable_nonce_check,
                         crypto,
@@ -17345,6 +17258,7 @@ impl LEVM {
                     &mut |view: Arc<DiscoveryDb>, stopped: &(dyn Fn() -> bool + Sync)| {
                         let mut db =
                             GeneralizedDatabase::new(WarmingStore::wrap(view, block_results));
+                        let mut disc_scratch = VmScratch::new();
                         Self::run_tx_in_block_with_cancel(
                             unit.txs[0],
                             unit.sender,
@@ -17352,10 +17266,7 @@ impl LEVM {
                             &mut db,
                             vm_type,
                             base_blob_fee_per_gas,
-                            &mut Vec::new(),
-                            &mut Vec::new(),
-                            &mut Vec::new(),
-                            &mut None,
+                            &mut disc_scratch,
                             true,
                             true,
                             crypto,
@@ -17666,12 +17577,7 @@ impl LEVM {
         let n_txs = txs_with_sender.len();
         let worker = |lane: usize| {
             let mut worker_scratch = BlockExecScratchGuard::take_worker();
-            let BlockExecScratch {
-                stack_pool,
-                memory_pool,
-                initcode_pool,
-                substate_pool,
-            } = worker_scratch.get_mut();
+            let scratch = worker_scratch.get_mut();
             let mut take = |i: usize| {
                 if claimed[i].swap(true, Ordering::Relaxed) {
                     return;
@@ -17714,16 +17620,7 @@ impl LEVM {
                     unit.gas_limit(),
                     is_probe,
                 );
-                warm_one(
-                    stack_pool,
-                    memory_pool,
-                    initcode_pool,
-                    substate_pool,
-                    unit,
-                    passes,
-                    upfront,
-                    is_probe,
-                );
+                warm_one(scratch, unit, passes, upfront, is_probe);
             };
             if lane < heavy_lane_workers {
                 while let Some(&i) = heavy.get(next_heavy.fetch_add(1, Ordering::Relaxed)) {
@@ -17859,12 +17756,7 @@ impl LEVM {
             let mut worker_pin = ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer();
             let store = store.clone();
             let mut worker_scratch = BlockExecScratchGuard::take_worker();
-            let BlockExecScratch {
-                stack_pool,
-                memory_pool,
-                initcode_pool,
-                substate_pool,
-            } = worker_scratch.get_mut();
+            let scratch = worker_scratch.get_mut();
             // Flush any partial Wave-2 trie-warm batch on lane exit (including execution
             // cancellation while merkleization is still draining; `SpeculativeTrieBatch` checks
             // `trie_warm_done` so expired flushes are immediate no-ops).
@@ -18013,10 +17905,7 @@ impl LEVM {
                             &mut db,
                             vm_type,
                             base_blob_fee_per_gas,
-                            stack_pool,
-                            memory_pool,
-                            initcode_pool,
-                            substate_pool,
+                            scratch,
                             false,
                             false,
                             crypto,
@@ -18215,12 +18104,7 @@ impl LEVM {
         };
         let run_worker = || {
             let mut worker_scratch = BlockExecScratchGuard::take_worker();
-            let BlockExecScratch {
-                stack_pool,
-                memory_pool,
-                initcode_pool,
-                substate_pool,
-            } = worker_scratch.get_mut();
+            let scratch = worker_scratch.get_mut();
             loop {
                 if should_stop() {
                     return;
@@ -18260,10 +18144,7 @@ impl LEVM {
                             &mut group_db,
                             vm_type,
                             base_blob_fee_per_gas,
-                            stack_pool,
-                            memory_pool,
-                            initcode_pool,
-                            substate_pool,
+                            scratch,
                             false,
                             false,
                             crypto,
@@ -18353,10 +18234,7 @@ impl LEVM {
                         &mut group_db,
                         vm_type,
                         base_blob_fee_per_gas,
-                        stack_pool,
-                        memory_pool,
-                        initcode_pool,
-                        substate_pool,
+                        scratch,
                         true,
                         unit.split,
                         crypto,
@@ -18700,9 +18578,9 @@ impl LEVM {
         vm.execute().map_err(SimulationTxError::from)
     }
 
-    // Like execute_tx but reuses the caller's pools of stacks, memory and initcode buffers,
-    // which the block executors keep across their txs. Takes the block-invariant
-    // `config`/`chain_id` precomputed once per block (see `setup_env_with_config`).
+    // Like execute_tx but reuses the caller's per-thread VM scratch pools (stacks, memory,
+    // initcode, substate, call_frames, state_journal), which the block executors keep across
+    // their txs. Takes the block-invariant `config`/`chain_id` precomputed once per block.
     #[allow(clippy::too_many_arguments)]
     fn execute_tx_in_block(
         // The transaction to execute.
@@ -18714,10 +18592,7 @@ impl LEVM {
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         base_blob_fee_per_gas: U256,
-        stack_pool: &mut Vec<Stack>,
-        memory_pool: &mut Vec<Memory>,
-        initcode_pool: &mut Vec<InitcodeBuffer>,
-        substate_pool: &mut Option<Substate>,
+        scratch: &mut VmScratch,
         disable_balance_check: bool,
         // Only warming sets this, for a transaction run out of order against the parent state.
         disable_nonce_check: bool,
@@ -18733,10 +18608,7 @@ impl LEVM {
             db,
             vm_type,
             base_blob_fee_per_gas,
-            stack_pool,
-            memory_pool,
-            initcode_pool,
-            substate_pool,
+            scratch,
             disable_balance_check,
             disable_nonce_check,
             crypto,
@@ -18757,10 +18629,7 @@ impl LEVM {
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         base_blob_fee_per_gas: U256,
-        stack_pool: &mut Vec<Stack>,
-        memory_pool: &mut Vec<Memory>,
-        initcode_pool: &mut Vec<InitcodeBuffer>,
-        substate_pool: &mut Option<Substate>,
+        scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
         crypto: &dyn Crypto,
@@ -18775,10 +18644,7 @@ impl LEVM {
             db,
             vm_type,
             base_blob_fee_per_gas,
-            stack_pool,
-            memory_pool,
-            initcode_pool,
-            substate_pool,
+            scratch,
             disable_balance_check,
             disable_nonce_check,
             crypto,
@@ -18797,10 +18663,7 @@ impl LEVM {
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         base_blob_fee_per_gas: U256,
-        stack_pool: &mut Vec<Stack>,
-        memory_pool: &mut Vec<Memory>,
-        initcode_pool: &mut Vec<InitcodeBuffer>,
-        substate_pool: &mut Option<Substate>,
+        scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
         crypto: &dyn Crypto,
@@ -18816,10 +18679,7 @@ impl LEVM {
             db,
             vm_type,
             base_blob_fee_per_gas,
-            stack_pool,
-            memory_pool,
-            initcode_pool,
-            substate_pool,
+            scratch,
             disable_balance_check,
             disable_nonce_check,
             crypto,
@@ -18840,10 +18700,7 @@ impl LEVM {
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         base_blob_fee_per_gas: U256,
-        stack_pool: &mut Vec<Stack>,
-        memory_pool: &mut Vec<Memory>,
-        initcode_pool: &mut Vec<InitcodeBuffer>,
-        substate_pool: &mut Option<Substate>,
+        scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
         crypto: &dyn Crypto,
@@ -18859,10 +18716,7 @@ impl LEVM {
             db,
             vm_type,
             base_blob_fee_per_gas,
-            stack_pool,
-            memory_pool,
-            initcode_pool,
-            substate_pool,
+            scratch,
             disable_balance_check,
             disable_nonce_check,
             crypto,
@@ -18882,10 +18736,7 @@ impl LEVM {
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         base_blob_fee_per_gas: U256,
-        stack_pool: &mut Vec<Stack>,
-        memory_pool: &mut Vec<Memory>,
-        initcode_pool: &mut Vec<InitcodeBuffer>,
-        substate_pool: &mut Option<Substate>,
+        scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
         crypto: &dyn Crypto,
@@ -18906,10 +18757,10 @@ impl LEVM {
         )?;
         env.disable_balance_check = disable_balance_check;
         env.disable_nonce_check = disable_nonce_check;
-        // Draw the root frame's stack, memory, and substate buffers from the shared pools (and
-        // adopt the stacks and initcode buffers for sub-frames), then return them afterwards so
-        // the next tx reuses them instead of allocating per transaction.
-        let mut vm = VM::new_pooled_with_substate(
+        // Draw the root frame's stack, memory, substate, call_frames, and state_journal buffers
+        // directly from the caller's scratch pool, then reclaim them afterwards so the next tx
+        // reuses them with zero per-tx heap allocation or TLS RefCell overhead.
+        let mut vm = VM::new_with_scratch(
             env,
             db,
             tx,
@@ -18917,17 +18768,14 @@ impl LEVM {
             vm_type,
             crypto,
             stateless_validator,
-            stack_pool,
-            memory_pool,
-            initcode_pool,
-            Some(substate_pool),
+            scratch,
         )?;
         vm.cancel_check = cancel_check;
         vm.cancel_atomic = cancel_atomic;
         vm.speculative = cancel_check.is_some() || cancel_atomic.is_some();
-        let result = vm.execute();
-        // Runs on both success and error paths (execute borrowed `vm` mutably but left it intact).
-        vm.reclaim_into_with_substate(stack_pool, memory_pool, initcode_pool, Some(substate_pool));
+        let result = vm.execute_fresh();
+        // Runs on both success and error paths (execute_fresh borrowed `vm` mutably and left it intact).
+        vm.reclaim_into_scratch(scratch);
         Ok(result)
     }
 
@@ -23610,10 +23458,7 @@ mod reuse_tests {
                     &mut canonical_db,
                     VMType::L1,
                     blob_fee,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut None,
+                    &mut VmScratch::new(),
                     false,
                     false,
                     &NativeCrypto,
@@ -23641,10 +23486,7 @@ mod reuse_tests {
                     &mut warm_db,
                     VMType::L1,
                     blob_fee,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut None,
+                    &mut VmScratch::new(),
                     false,
                     false,
                     &NativeCrypto,
@@ -23821,10 +23663,7 @@ mod reuse_tests {
                 &mut warm_db,
                 VMType::L1,
                 blob_fee,
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut None,
+                &mut VmScratch::new(),
                 false,
                 false,
                 &NativeCrypto,
@@ -23865,10 +23704,7 @@ mod reuse_tests {
                 &mut canon_predep_db,
                 VMType::L1,
                 blob_fee,
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut None,
+                &mut VmScratch::new(),
                 false,
                 false,
                 &NativeCrypto,
@@ -23921,10 +23757,7 @@ mod reuse_tests {
                 &mut warm_predep_db,
                 VMType::L1,
                 blob_fee,
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut None,
+                &mut VmScratch::new(),
                 false,
                 false,
                 &NativeCrypto,
@@ -26014,10 +25847,7 @@ mod read_ahead_retry_tests {
                 &mut db,
                 VMType::L1,
                 U256::zero(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut None,
+                &mut VmScratch::new(),
                 true,
                 true,
                 &NativeCrypto,
@@ -26416,10 +26246,7 @@ mod read_ahead_retry_tests {
             &mut db,
             VMType::L1,
             U256::zero(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut None,
+            &mut VmScratch::new(),
             true,
             true,
             &NativeCrypto,
@@ -26472,10 +26299,7 @@ mod read_ahead_retry_tests {
             &mut db,
             VMType::L1,
             U256::zero(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut None,
+            &mut VmScratch::new(),
             true,
             true,
             &NativeCrypto,
@@ -26675,10 +26499,7 @@ mod read_ahead_retry_tests {
                     &mut GeneralizedDatabase::new(view),
                     VMType::L1,
                     U256::zero(),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut None,
+                    &mut VmScratch::new(),
                     true,
                     true,
                     &NativeCrypto,
@@ -26846,10 +26667,7 @@ mod read_ahead_retry_tests {
                 &mut GeneralizedDatabase::new(view),
                 VMType::L1,
                 U256::zero(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut None,
+                &mut VmScratch::new(),
                 true,
                 true,
                 &NativeCrypto,
@@ -27346,10 +27164,7 @@ mod read_ahead_retry_tests {
             &mut db,
             VMType::L1,
             U256::zero(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut None,
+            &mut VmScratch::new(),
             true,
             true,
             &NativeCrypto,
@@ -28330,10 +28145,7 @@ mod read_ahead_retry_tests {
             &mut db,
             VMType::L1,
             U256::zero(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut None,
+            &mut VmScratch::new(),
             false,
             false,
             &NativeCrypto,
@@ -29220,10 +29032,7 @@ mod read_ahead_retry_tests {
                     &mut db_canon,
                     VMType::L1,
                     blob_fee,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut None,
+                    &mut VmScratch::new(),
                     false,
                     false,
                     &NativeCrypto,
@@ -29251,10 +29060,7 @@ mod read_ahead_retry_tests {
                         &mut db_replay,
                         VMType::L1,
                         blob_fee,
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                        &mut None,
+                        &mut VmScratch::new(),
                         false,
                         false,
                         &NativeCrypto,
@@ -30828,6 +30634,8 @@ mod read_ahead_retry_tests {
 mod block_exec_scratch_tests {
     use super::*;
     use ethrex_common::types::{Fork, InitcodeBuffer};
+    use ethrex_levm::call_frame::Stack;
+    use ethrex_levm::memory::Memory;
     use ethrex_levm::vm::{AccessedAddresses, AccessedStorageSlots, Substate};
 
     #[test]
@@ -30901,6 +30709,55 @@ mod block_exec_scratch_tests {
             after_panic.get_mut().stack_pool.is_empty(),
             "panic unwind must leave thread-local scratch clean"
         );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn speculative_slot_index_bloom_has_zero_false_negatives() {
+        let idx = SpeculativeSlotIndex::new(32);
+        let producer = Address::from_low_u64_be(1);
+        let consumer = Address::from_low_u64_be(2);
+        let gen1 = idx.advance_producer_gen(3);
+        let mut writes = Vec::new();
+        for i in 0u64..128 {
+            let addr = Address::from_low_u64_be(0x100 + (i % 17));
+            let key = if i % 2 == 0 {
+                H256::from_low_u64_be(i)
+            } else {
+                H256::repeat_byte((i as u8).wrapping_mul(37).wrapping_add(1))
+            };
+            writes.push(SlotWrite {
+                address: addr,
+                key,
+                before: U256::zero(),
+                after: U256::from(i + 1),
+            });
+        }
+        assert!(idx.publish(3, gen1, producer, &writes, 0, &|| false));
+
+        // Zero false negatives across all 128 published keys.
+        for (i, w) in writes.iter().enumerate() {
+            assert!(
+                idx.bloom_might_contain(w.address, w.key),
+                "bloom false negative at key {i}"
+            );
+            assert_eq!(
+                idx.latest_before(w.address, w.key, 0, 10, consumer),
+                Some(w.after),
+                "latest_before missed published key {i}"
+            );
+        }
+
+        // Retract and re-publish on a new generation -> still zero false negatives.
+        assert!(idx.retract(3, gen1, &writes));
+        let gen2 = idx.advance_producer_gen(4);
+        assert!(idx.publish(4, gen2, producer, &writes[..16], 0, &|| false));
+        for w in &writes[..16] {
+            assert_eq!(
+                idx.latest_before(w.address, w.key, 0, 10, consumer),
+                Some(w.after)
+            );
+        }
     }
 }
 
@@ -31087,10 +30944,7 @@ mod cross_sender_speculative_forwarding_tests {
             &mut db,
             VMType::L1,
             U256::zero(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &mut None,
+            &mut VmScratch::new(),
             false,
             false,
             &crypto,
@@ -31919,10 +31773,7 @@ mod cross_sender_speculative_forwarding_tests {
                 &mut db_canon,
                 VMType::L1,
                 U256::zero(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut Vec::new(),
-                &mut None,
+                &mut VmScratch::new(),
                 false,
                 false,
                 &NativeCrypto,
@@ -31957,10 +31808,7 @@ mod cross_sender_speculative_forwarding_tests {
                         &mut db_replay,
                         VMType::L1,
                         U256::zero(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                        &mut Vec::new(),
-                        &mut None,
+                        &mut VmScratch::new(),
                         false,
                         false,
                         &NativeCrypto,
@@ -31979,10 +31827,7 @@ mod cross_sender_speculative_forwarding_tests {
                     &mut db_replay,
                     VMType::L1,
                     U256::zero(),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut None,
+                    &mut VmScratch::new(),
                     false,
                     false,
                     &NativeCrypto,
