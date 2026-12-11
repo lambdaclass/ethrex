@@ -1153,6 +1153,36 @@ mod integration_tests {
         assert_eq!(max_used, PRE_REFUND);
     }
 
+    /// On Amsterdam the calldata floor binds the regular gas dimension, but
+    /// `maxUsedGas` is still `max(gas_used_before_refund, floor)` over the whole
+    /// pre-refund gas, state gas included, not the block-accounting figure
+    /// `max(regular, floor) + state`. A call that creates a slot and accrues no refund
+    /// is charged exactly that zero-refund figure, so it equals `gasUsed`.
+    #[tokio::test]
+    async fn amsterdam_max_used_gas_counts_state_gas_once_under_the_calldata_floor() {
+        let data = format!("0x{}", "00".repeat(1_000));
+        let result = simulate_amsterdam(json!([{
+            "blockStateCalls": [{
+                // SSTORE(key=2, value=1): creates a storage slot, so state gas > 0.
+                "stateOverrides": { FRESH_A: { "code": "0x6001600255" } },
+                "calls": [{"from": RICH, "to": FRESH_A, "gas": "0x100000", "input": data}],
+            }],
+        }, "latest"]))
+        .await
+        .unwrap();
+        let (gas_used, max_used) = first_call_gas(&result);
+        // EIP-7976 floor: base 12,000 plus the 3,000 cold recipient access (EIP-2780),
+        // plus 16 gas per floor token at 4 tokens per calldata byte.
+        const FLOOR: u64 = 12_000 + 3_000 + 16 * 4 * 1_000;
+        // EIP-8037: a new storage slot is 64 state bytes at 1,530 gas each.
+        const SLOT_STATE_GAS: u64 = 64 * 1_530;
+        assert!(
+            max_used < FLOOR + SLOT_STATE_GAS,
+            "regular gas is under the floor, so the floor must not be added to the state gas"
+        );
+        assert_eq!(max_used, gas_used, "no refund accrued");
+    }
+
     #[tokio::test]
     async fn simple_transfer_with_balance_override() {
         // `ethSimulate-simple.io`: fund a fresh account via stateOverrides,

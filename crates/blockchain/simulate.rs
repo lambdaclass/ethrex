@@ -119,8 +119,7 @@ pub struct SimulatedCallResult {
     pub gas_used: u64,
     /// Gas charged with no refund (`maxUsedGas` in the response): `max(gas used
     /// before refunds, EIP-7623 calldata floor)`, the floor from Prague on. Not an
-    /// in-flight peak, despite the name. Amsterdam reports the block-accounting
-    /// `gas_used` instead.
+    /// in-flight peak, despite the name.
     pub max_used_gas: u64,
     /// Interleaved execution + trace-transfer logs; empty for failed calls.
     pub logs: Vec<Log>,
@@ -876,11 +875,7 @@ impl Blockchain {
                     real_logs.clone(),
                 );
 
-                let max_used_gas = if fork >= Fork::Amsterdam {
-                    report.gas_used
-                } else {
-                    report.max_used_gas
-                };
+                let max_used_gas = report.max_used_gas;
                 let call_result = match &report.result {
                     TxResult::Success => SimulatedCallResult {
                         success: true,
