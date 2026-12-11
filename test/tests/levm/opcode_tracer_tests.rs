@@ -18,11 +18,17 @@ use super::test_db::TestDatabase;
 use bytes::Bytes;
 use ethrex_common::tracing::{StructLoggerEmit, StructLoggerResult};
 use ethrex_common::{
-    Address, U256,
-    types::{Account, BlockHeader, Code, EIP1559Transaction, Transaction, TxKind},
+    Address, H256, U256,
+    types::{
+        Account, AccountState, BlockHeader, ChainConfig, Code, CodeMetadata, EIP1559Transaction,
+        Fork, Transaction, TxKind,
+    },
 };
 use ethrex_crypto::NativeCrypto;
-use ethrex_levm::db::gen_db::GeneralizedDatabase;
+use ethrex_levm::constants::TX_MAX_GAS_LIMIT_AMSTERDAM;
+use ethrex_levm::db::{Database, gen_db::GeneralizedDatabase};
+use ethrex_levm::errors::DatabaseError;
+use ethrex_levm::gas_cost::{STATE_BYTES_PER_STORAGE_SET, cost_per_state_byte};
 use ethrex_levm::tracing::OpcodeTracerConfig;
 use ethrex_levm::vm::VMType;
 use ethrex_vm::backends::levm::LEVM;
@@ -598,4 +604,253 @@ fn opcode_tracer_capped_log_is_a_prefix_when_the_cap_drops_the_faulting_jumpdest
             "{name}: the capped log must be a prefix of the uncapped one",
         );
     }
+}
+
+// ── Gas cost across forks ────────────────────────────────────────────────────
+
+/// [`TestDatabase`] whose chain config activates `fork` from genesis.
+struct ForkDatabase {
+    inner: TestDatabase,
+    fork: Fork,
+}
+
+impl Database for ForkDatabase {
+    fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+        self.inner.get_account_state(address)
+    }
+    fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+        self.inner.get_storage_value(address, key)
+    }
+    fn get_block_hash(&self, block_number: u64) -> Result<H256, DatabaseError> {
+        self.inner.get_block_hash(block_number)
+    }
+    fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+        let osaka = ChainConfig {
+            shanghai_time: Some(0),
+            cancun_time: Some(0),
+            prague_time: Some(0),
+            osaka_time: Some(0),
+            ..ChainConfig::default()
+        };
+        Ok(match self.fork {
+            Fork::Osaka => osaka,
+            Fork::Amsterdam => ChainConfig {
+                amsterdam_time: Some(0),
+                ..osaka
+            },
+            fork => panic!("no chain config for {fork:?}"),
+        })
+    }
+    fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+        self.inner.get_account_code(code_hash)
+    }
+    fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+        self.inner.get_code_metadata(code_hash)
+    }
+}
+
+/// [`trace_to_json_with_gas`] on `fork` (Osaka or Amsterdam), with `contract_balance` wei held by
+/// the contract.
+fn trace_on_fork(fork: Fork, bytecode: Vec<u8>, gas_limit: u64, contract_balance: U256) -> Value {
+    let contract_addr = Address::from_low_u64_be(0xC000);
+    let sender_addr = Address::from_low_u64_be(0x1000);
+
+    let mut accounts = FxHashMap::default();
+    accounts.insert(
+        contract_addr,
+        Account::new(
+            contract_balance,
+            Code::from_bytecode(Bytes::from(bytecode), &NativeCrypto),
+            1,
+            FxHashMap::default(),
+        ),
+    );
+    accounts.insert(
+        sender_addr,
+        Account::new(
+            U256::from(10u64) * U256::from(10u64).pow(U256::from(18)),
+            Code::default(),
+            0,
+            FxHashMap::default(),
+        ),
+    );
+
+    let mut db = GeneralizedDatabase::new(Arc::new(ForkDatabase {
+        inner: TestDatabase { accounts },
+        fork,
+    }));
+    // Amsterdam requires a `slot_number` on L1 block headers.
+    let header = BlockHeader {
+        slot_number: (fork >= Fork::Amsterdam).then_some(0),
+        ..default_header()
+    };
+    let tx = make_tx(contract_addr, sender_addr, gas_limit);
+
+    let result = LEVM::trace_tx_opcodes(
+        &mut db,
+        &header,
+        &tx,
+        OpcodeTracerConfig::default(),
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace should succeed");
+    serde_json::to_value(StructLoggerResult {
+        result: &result,
+        emit: StructLoggerEmit::default(),
+    })
+    .expect("serialize")
+}
+
+/// EIP-8037 state gas for creating a storage slot under [`default_header`]'s gas limit.
+fn storage_set_state_gas() -> u64 {
+    STATE_BYTES_PER_STORAGE_SET * cost_per_state_byte(default_header().gas_limit)
+}
+
+fn step_gas(step: &Value) -> u64 {
+    step["gas"].as_u64().expect("gas")
+}
+
+fn step_gas_cost(step: &Value) -> u64 {
+    step["gasCost"].as_u64().expect("gasCost")
+}
+
+/// Creates storage slot 0x01, then puts it back to zero in the same transaction.
+const CREATE_THEN_RESTORE_SLOT: [u8; 11] = [
+    0x60, 0x2a, 0x60, 0x01, 0x55, // SSTORE slot 0x01 = 0x2a: creates it
+    0x60, 0x00, 0x60, 0x01, 0x55, // SSTORE slot 0x01 = 0x00: restores it
+    0x00, // STOP
+];
+
+/// [`CREATE_THEN_RESTORE_SLOT`] on Amsterdam, with a gas limit under the EIP-7825 cap, so the
+/// transaction has no state-gas reservoir.
+///
+/// Creating the slot charges EIP-8037 state gas, which spills into gas left. Restoring it refunds
+/// that state gas into gas left, so the restoring SSTORE leaves more gas than it found. `gasCost` is
+/// the execution gas each SSTORE charged either way: the state gas never counts.
+#[test]
+fn opcode_tracer_amsterdam_sstore_restoring_a_created_slot_reports_its_execution_gas() {
+    let j = trace_on_fork(
+        Fork::Amsterdam,
+        CREATE_THEN_RESTORE_SLOT.to_vec(),
+        300_000,
+        U256::zero(),
+    );
+    assert_eq!(j["failed"], Value::Bool(false));
+    let steps = j["structLogs"].as_array().expect("structLogs");
+    assert_eq!(steps.len(), 7, "PUSH PUSH SSTORE PUSH PUSH SSTORE STOP");
+    let state_gas = storage_set_state_gas();
+
+    let (create, restore, stop) = (&steps[2], &steps[5], &steps[6]);
+    assert_eq!(create["op"].as_str(), Some("SSTORE"));
+    assert_eq!(restore["op"].as_str(), Some("SSTORE"));
+    assert_eq!(
+        (step_gas_cost(create), step_gas_cost(restore)),
+        (12_100, 100),
+        "creation: cold access (2,100) + storage write (10,000); restore: warm access"
+    );
+    assert_eq!(
+        step_gas(&steps[3]),
+        step_gas(create) - 12_100 - state_gas,
+        "the creation's state gas spills into gas left"
+    );
+    assert_eq!(
+        step_gas(stop),
+        step_gas(restore) - 100 + state_gas,
+        "the restore refills the state gas into gas left"
+    );
+}
+
+/// [`CREATE_THEN_RESTORE_SLOT`] on Amsterdam, with a gas limit above the EIP-7825 cap by one slot's
+/// state gas. The creation draws its state gas from the reservoir and the restore returns it there,
+/// so gas left moves by the execution gas alone.
+#[test]
+fn opcode_tracer_amsterdam_sstore_gas_cost_when_the_reservoir_covers_the_state_gas() {
+    let j = trace_on_fork(
+        Fork::Amsterdam,
+        CREATE_THEN_RESTORE_SLOT.to_vec(),
+        TX_MAX_GAS_LIMIT_AMSTERDAM + storage_set_state_gas(),
+        U256::zero(),
+    );
+    assert_eq!(j["failed"], Value::Bool(false));
+    let steps = j["structLogs"].as_array().expect("structLogs");
+    assert_eq!(steps.len(), 7, "PUSH PUSH SSTORE PUSH PUSH SSTORE STOP");
+
+    let create = &steps[2];
+    assert_eq!(step_gas_cost(create), 12_100);
+    assert_eq!(step_gas(&steps[3]), step_gas(create) - 12_100);
+
+    let (restore, stop) = (&steps[5], &steps[6]);
+    assert_eq!(step_gas_cost(restore), 100);
+    assert_eq!(step_gas(stop), step_gas(restore) - 100);
+}
+
+/// Three SSTOREs to slot 0x01 that refund no state gas: one creates the slot, one updates it while
+/// it is dirty, and one writes the value it already holds. Returns, for each SSTORE, its `gasCost`
+/// and the gas it took from gas left (its `gas` minus the next step's).
+fn sstores_without_refill(fork: Fork) -> Vec<(u64, u64)> {
+    let bytecode = vec![
+        0x60, 0x2a, 0x60, 0x01, 0x55, // SSTORE slot 0x01 = 0x2a: creates it
+        0x60, 0x2b, 0x60, 0x01, 0x55, // SSTORE slot 0x01 = 0x2b: dirty update
+        0x60, 0x2b, 0x60, 0x01, 0x55, // SSTORE slot 0x01 = 0x2b: same value
+        0x00, // STOP
+    ];
+    let j = trace_on_fork(fork, bytecode, 300_000, U256::zero());
+    assert_eq!(j["failed"], Value::Bool(false), "{fork:?}");
+    let steps = j["structLogs"].as_array().expect("structLogs");
+    assert_eq!(steps.len(), 10, "{fork:?}: 3 x (PUSH PUSH SSTORE) + STOP");
+    [2, 5, 8]
+        .into_iter()
+        .map(|index| {
+            assert_eq!(steps[index]["op"].as_str(), Some("SSTORE"), "{fork:?}");
+            (
+                step_gas_cost(&steps[index]),
+                step_gas(&steps[index]) - step_gas(&steps[index + 1]),
+            )
+        })
+        .collect()
+}
+
+/// Before Amsterdam, `gasCost` is everything the SSTORE took from gas left.
+#[test]
+fn opcode_tracer_sstore_gas_cost_without_refill_before_amsterdam() {
+    assert_eq!(
+        sstores_without_refill(Fork::Osaka),
+        vec![(22_100, 22_100), (100, 100), (100, 100)],
+        "cold creation (20,000 + 2,100), dirty update, same value"
+    );
+}
+
+/// On Amsterdam with no reservoir, the creation's state gas spills into gas left on top of its
+/// execution gas, and `gasCost` leaves it out.
+#[test]
+fn opcode_tracer_sstore_gas_cost_without_refill_on_amsterdam() {
+    assert_eq!(
+        sstores_without_refill(Fork::Amsterdam),
+        vec![
+            (12_100, 12_100 + storage_set_state_gas()),
+            (100, 100),
+            (100, 100),
+        ],
+        "cold creation (2,100 + 10,000, plus the state gas), dirty update, same value"
+    );
+}
+
+/// `PUSH2 0xbeef SELFDESTRUCT` on Amsterdam from a contract holding 1 wei, with no reservoir.
+/// Sending value to the empty beneficiary charges EIP-8037 new-account state gas, which spills
+/// into gas left. `gasCost` is the execution gas only: 5,000 base + 3,000 cold account access +
+/// 9,000 account write.
+#[test]
+fn opcode_tracer_amsterdam_selfdestruct_gas_cost_leaves_out_spilled_state_gas() {
+    let j = trace_on_fork(
+        Fork::Amsterdam,
+        vec![0x61, 0xbe, 0xef, 0xff],
+        300_000,
+        U256::one(),
+    );
+    assert_eq!(j["failed"], Value::Bool(false));
+    let steps = j["structLogs"].as_array().expect("structLogs");
+    assert_eq!(steps.len(), 2, "PUSH2 SELFDESTRUCT");
+    assert_eq!(steps[1]["op"].as_str(), Some("SELFDESTRUCT"));
+    assert_eq!(step_gas_cost(&steps[1]), 17_000);
 }
