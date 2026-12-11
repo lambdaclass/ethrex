@@ -124,7 +124,7 @@ pub(crate) fn apply_custody_update(context: &RpcApiContext, custody_columns: Opt
 pub struct ForkChoiceUpdatedV1 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
-    /// Why the `payloadAttributes` parameter was rejected, when it was present but did not
+    /// Why the `payloadAttributes` parameter was rejected, when it was an object that did not
     /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
     /// has been applied (see [`reject_undecoded_payload_attributes`]).
     pub payload_attributes_error: Option<String>,
@@ -199,7 +199,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
 pub struct ForkChoiceUpdatedV2 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
-    /// Why the `payloadAttributes` parameter was rejected, when it was present but did not
+    /// Why the `payloadAttributes` parameter was rejected, when it was an object that did not
     /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
     /// has been applied (see [`reject_undecoded_payload_attributes`]).
     pub payload_attributes_error: Option<String>,
@@ -273,7 +273,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
 pub struct ForkChoiceUpdatedV3 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
-    /// Why the `payloadAttributes` parameter was rejected, when it was present but did not
+    /// Why the `payloadAttributes` parameter was rejected, when it was an object that did not
     /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
     /// has been applied (see [`reject_undecoded_payload_attributes`]).
     pub payload_attributes_error: Option<String>,
@@ -349,7 +349,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
 pub struct ForkChoiceUpdatedV4 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV4>,
-    /// Why the `payloadAttributes` parameter was rejected, when it was present but did not
+    /// Why the `payloadAttributes` parameter was rejected, when it was an object that did not
     /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
     /// has been applied (see [`reject_undecoded_payload_attributes`]).
     pub payload_attributes_error: Option<String>,
@@ -461,12 +461,15 @@ fn parse(
     }
 
     let forkchoice_state: ForkChoiceState = serde_json::from_str(params[0].get())?;
-    let payload_attributes = parse_payload_attributes(params.get(1).map(Box::as_ref));
+    let payload_attributes = parse_payload_attributes(params.get(1).map(Box::as_ref))?;
     Ok((forkchoice_state, payload_attributes))
 }
 
-/// Reads the optional `payloadAttributes` parameter: `Ok(None)` when it is absent or null,
-/// and the reason it was rejected when it is present but does not decode.
+/// Reads the optional `payloadAttributes` parameter, which is an object or null
+/// (execution-apis openrpc schema): `Ok(None)` when it is absent or null, and the reason it
+/// was rejected when it is an object that does not decode. Any other JSON type does not
+/// match the parameter at all, so it is `-32602: Invalid params` (common.md, errors) before
+/// the forkchoice state is looked at.
 ///
 /// The reason is not an error of the request: payload attributes are processed only after
 /// the forkchoice state is applied, and only if its head is VALID (execution-apis
@@ -475,11 +478,21 @@ fn parse(
 /// `payloadAttributes` check). See [`reject_undecoded_payload_attributes`].
 fn parse_payload_attributes<T: serde::de::DeserializeOwned>(
     param: Option<&RawValue>,
-) -> ParsedPayloadAttributes<T> {
-    param.map_or(Ok(None), |param| {
-        serde_json::from_str::<Option<T>>(param.get())
-            .map_err(|error| format!("invalid payload attributes: {error}"))
-    })
+) -> Result<ParsedPayloadAttributes<T>, RpcErr> {
+    let Some(param) = param else {
+        return Ok(Ok(None));
+    };
+    match serde_json::from_str::<Value>(param.get())? {
+        Value::Null => Ok(Ok(None)),
+        // Decoded from the raw text, as the other parameters are.
+        Value::Object(_) => Ok(serde_json::from_str::<T>(param.get())
+            .map(Some)
+            .map_err(|error| format!("invalid payload attributes: {error}"))),
+        // An array too: a struct decodes from one by position.
+        _ => Err(RpcErr::BadParams(
+            "payloadAttributes must be an object or null".to_owned(),
+        )),
+    }
 }
 
 /// Splits [`parse_payload_attributes`]'s result into the attributes and the reason they
@@ -1174,8 +1187,8 @@ pub(crate) fn parse_v4(
     // execution-apis#796: V4 attributes are validated strictly. A present but
     // malformed object (e.g. missing the required targetGasLimit) is rejected
     // after the forkchoice update rather than silently ignored; an absent/null
-    // object yields no attributes.
-    let payload_attributes = parse_payload_attributes(params.get(1).map(Box::as_ref));
+    // object yields no attributes, and any other JSON type is rejected here.
+    let payload_attributes = parse_payload_attributes(params.get(1).map(Box::as_ref))?;
 
     let custody_columns = if params.len() == 3 {
         parse_custody_columns(&params[2])?

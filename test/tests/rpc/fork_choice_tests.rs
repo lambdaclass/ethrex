@@ -11,15 +11,15 @@ use ethrex_common::{
     types::{Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
 };
 use ethrex_rpc::engine::fork_choice::{
-    ForkChoiceUpdatedV2, ForkChoiceUpdatedV3, ForkChoiceUpdatedV4,
+    ForkChoiceUpdatedV1, ForkChoiceUpdatedV2, ForkChoiceUpdatedV3, ForkChoiceUpdatedV4,
 };
 use ethrex_rpc::engine::payload::GetPayloadV5Request;
-use ethrex_rpc::rpc::{RpcHandler, WebSocketConfig};
+use ethrex_rpc::rpc::{RpcApiContext, RpcHandler, WebSocketConfig};
 use ethrex_rpc::subscription_manager::{
     SUBSCRIBER_CHANNEL_CAPACITY, SubscriptionManager, SubscriptionManagerProtocol,
 };
 use ethrex_rpc::test_utils::default_context_with_storage;
-use ethrex_rpc::types::fork_choice::PayloadAttributesV4;
+use ethrex_rpc::types::fork_choice::{PayloadAttributesV3, PayloadAttributesV4};
 use ethrex_rpc::types::payload::ExecutionPayloadResponse;
 use ethrex_rpc::utils::{RpcErr, RpcErrorMetadata, RpcRequest};
 use ethrex_storage::{EngineType, Store};
@@ -737,6 +737,108 @@ async fn fcu_v2_with_parent_beacon_block_root_applies_the_head_then_answers_inva
         block_1.hash(),
         "the forkchoice state must be applied before the attributes are checked"
     );
+}
+
+/// `payloadAttributes` values of a JSON type other than the object or null the parameter
+/// takes (execution-apis openrpc schema, `engine_forkchoiceUpdatedV1` to `V4`).
+fn payload_attributes_of_a_wrong_type() -> [serde_json::Value; 4] {
+    [
+        serde_json::json!(42),
+        serde_json::json!("foo"),
+        serde_json::json!(true),
+        serde_json::json!([]),
+    ]
+}
+
+/// Calls `engine_forkchoiceUpdatedV{version}` with `request`.
+async fn call_forkchoice_updated(
+    version: u8,
+    request: &RpcRequest,
+    context: RpcApiContext,
+) -> Result<serde_json::Value, RpcErr> {
+    match version {
+        1 => ForkChoiceUpdatedV1::call(request, context).await,
+        2 => ForkChoiceUpdatedV2::call(request, context).await,
+        3 => ForkChoiceUpdatedV3::call(request, context).await,
+        _ => ForkChoiceUpdatedV4::call(request, context).await,
+    }
+}
+
+// A `payloadAttributes` parameter that is neither an object nor null does not match the
+// parameter's type, so the request is `-32602: Invalid params` before the forkchoice state
+// is applied (execution-apis common.md, errors).
+#[tokio::test]
+async fn fcu_v3_with_payload_attributes_of_a_wrong_type_is_invalid_params_and_does_not_apply_the_head()
+ {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+    // Serde reads a struct from a JSON array by position, so this array decodes as valid
+    // attributes when the parameter's type is not checked first.
+    let positional_attributes = serde_json::json!([
+        format!("{:#x}", block_1.header.timestamp + 12),
+        format!("{:#x}", H256::zero()),
+        format!("{:#x}", H160::zero()),
+        [],
+        format!("{:#x}", H256::zero()),
+    ]);
+    assert!(
+        serde_json::from_value::<PayloadAttributesV3>(positional_attributes.clone()).is_ok(),
+        "the array must be shaped as the attributes"
+    );
+
+    for attributes in payload_attributes_of_a_wrong_type()
+        .into_iter()
+        .chain([positional_attributes])
+    {
+        let request = fcu_request_with_attributes(
+            "engine_forkchoiceUpdatedV3",
+            block_1.hash(),
+            attributes.clone(),
+        );
+
+        let err = ForkChoiceUpdatedV3::call(&request, context.clone())
+            .await
+            .expect_err("payload attributes of a wrong type must be rejected");
+
+        assert!(matches!(err, RpcErr::BadParams(_)), "{attributes}: {err:?}");
+        assert_eq!(RpcErrorMetadata::from(err).code, -32602, "{attributes}");
+        assert_eq!(
+            store.get_latest_block_number().unwrap(),
+            0,
+            "{attributes}: the forkchoice state must not be applied"
+        );
+    }
+}
+
+// The parameter's type is checked when the request is parsed, by every version, so an
+// unknown head does not turn the request into SYNCING.
+#[tokio::test]
+async fn fcu_with_payload_attributes_of_a_wrong_type_on_an_unknown_head_is_invalid_params() {
+    let context = default_context_with_storage(amsterdam_test_store().await).await;
+
+    for version in 1..=4 {
+        for attributes in payload_attributes_of_a_wrong_type() {
+            let request = fcu_request_with_attributes(
+                &format!("engine_forkchoiceUpdatedV{version}"),
+                H256::random(),
+                attributes.clone(),
+            );
+
+            let err = call_forkchoice_updated(version, &request, context.clone())
+                .await
+                .expect_err("payload attributes of a wrong type must be rejected");
+
+            assert!(
+                matches!(err, RpcErr::BadParams(_)),
+                "V{version} {attributes}: {err:?}"
+            );
+            assert_eq!(
+                RpcErrorMetadata::from(err).code,
+                -32602,
+                "V{version} {attributes}"
+            );
+        }
+    }
 }
 
 // ── eth/72 (EIP-8070) custodyColumns: parse_v4 / parse_custody_columns /
