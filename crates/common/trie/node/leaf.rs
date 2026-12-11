@@ -13,7 +13,7 @@ use crate::{
     node_hash::NodeHash,
 };
 
-use super::{ExtensionNode, Node, ValueOrHash};
+use super::{ExtensionNode, Node, ValueOrHash, external_ref};
 /// Leaf Node of an an Ethereum Compatible Patricia Merkle Trie
 /// Contains the node's hash, value & path
 #[derive(
@@ -149,6 +149,15 @@ impl LeafNode {
             Ok(None)
         } else {
             let match_index = path.count_prefix(&self.partial);
+            // Each path needs a nibble past the shared prefix to pick its slot in the new branch
+            // node. Two keys always have one, as both end with the leaf flag, but the path of an
+            // external node may end inside the leaf's path, and that node would then hold the
+            // leaf as well.
+            if match_index == path.len() || match_index == self.partial.len() {
+                return Err(TrieError::Verify(
+                    "attempt to insert external hash over an existing leaf".to_string(),
+                ));
+            }
             let self_choice_idx = self.partial.at(match_index);
             let new_leaf_choice_idx = path.at(match_index);
             self.partial = self.partial.offset(match_index + 1);
@@ -162,7 +171,7 @@ impl LeafNode {
                     ValueOrHash::Value(value) => {
                         Node::from(LeafNode::new(path.offset(match_index + 1), value)).into()
                     }
-                    ValueOrHash::Hash(hash) => hash.into(),
+                    ValueOrHash::Hash(hash) => external_ref(path.offset(match_index + 1), hash),
                 };
                 BranchNode::new_with_value(choices, mem::take(&mut self.value))
             } else if new_leaf_choice_idx == 16 {
@@ -175,8 +184,11 @@ impl LeafNode {
                     choices,
                     match value {
                         ValueOrHash::Value(value) => value,
-                        // Value in branches don't happen in our use-case.
-                        ValueOrHash::Hash(_) => todo!("handle override case (error?)"),
+                        ValueOrHash::Hash(_) => {
+                            return Err(TrieError::Verify(
+                                "attempt to store external hash as a branch value".to_string(),
+                            ));
+                        }
                     },
                 )
             } else {
@@ -188,7 +200,7 @@ impl LeafNode {
                     ValueOrHash::Value(value) => {
                         Node::from(LeafNode::new(path.offset(match_index + 1), value)).into()
                     }
-                    ValueOrHash::Hash(hash) => hash.into(),
+                    ValueOrHash::Hash(hash) => external_ref(path.offset(match_index + 1), hash),
                 };
                 let child: Node = self.take().into();
                 choices[self_choice_idx] = child.into();
@@ -264,7 +276,8 @@ mod test {
     use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 
     use super::*;
-    use crate::{Trie, pmt_node};
+    use crate::{Trie, node::NodeRef, pmt_node};
+    use ethereum_types::H256;
 
     #[test]
     fn new() {
@@ -472,5 +485,47 @@ mod test {
         )
         .into();
         assert_eq!(Node::decode(&node.encode_to_vec()).unwrap(), node)
+    }
+
+    #[test]
+    fn insert_hash_keeps_the_nibbles_below_the_new_branch() {
+        let mut node = pmt_node! { @(trie)
+            leaf { vec![1,2,16] => vec![0x12, 0x34, 0x56, 0x78] }
+        };
+        let hash = NodeHash::from(H256::repeat_byte(0xAB));
+        let Some(Node::Branch(branch)) = node
+            .insert(Nibbles::from_hex(vec![3, 4, 5]), hash.into())
+            .unwrap()
+        else {
+            panic!("expected a branch node");
+        };
+        // The hashed node lies two nibbles below the slot of the new branch node, so an
+        // extension node covers them
+        let expected: NodeRef = Node::from(ExtensionNode::new(
+            Nibbles::from_hex(vec![4, 5]),
+            hash.into(),
+        ))
+        .into();
+        assert_eq!(branch.choices[3], expected);
+    }
+
+    #[test]
+    fn insert_hash_ending_inside_the_leaf_path_fails() {
+        let hash = NodeHash::from(H256::repeat_byte(0xAB));
+        // The hashed node would hold the leaf as well
+        for path in [vec![], vec![1]] {
+            let mut node = pmt_node! { @(trie)
+                leaf { vec![1,2,16] => vec![0x12, 0x34, 0x56, 0x78] }
+            };
+            assert!(node.insert(Nibbles::from_hex(path), hash.into()).is_err());
+        }
+        // A hash can't be the value of a branch node
+        let mut node = pmt_node! { @(trie)
+            leaf { vec![1,2,16] => vec![0x12, 0x34, 0x56, 0x78] }
+        };
+        assert!(
+            node.insert(Nibbles::from_hex(vec![1, 16]), hash.into())
+                .is_err()
+        );
     }
 }

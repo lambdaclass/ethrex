@@ -1,5 +1,5 @@
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec::Vec};
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
@@ -225,6 +225,13 @@ impl ExtensionNode {
             Extension { prefix, child } -> Extension { prefix[..match], Extension { path[match..] child } } (insert into new extension node)
         */
         let match_index = path.count_prefix(&self.prefix);
+        // An external node at the path of the child would replace it, and one above it would
+        // hold the child as well
+        if match_index == path.len() && matches!(value, ValueOrHash::Hash(_)) {
+            return Err(TrieError::Verify(
+                "attempt to override proof node with external hash".to_string(),
+            ));
+        }
         if match_index == self.prefix.len() {
             let path = path.offset(match_index);
             // Insert into child node
@@ -450,6 +457,7 @@ mod test {
 
     use super::*;
     use crate::{Trie, node::LeafNode, pmt_node};
+    use ethereum_types::H256;
 
     #[test]
     fn new() {
@@ -799,5 +807,26 @@ mod test {
         }
         .into();
         assert_eq!(Node::decode(&node.encode_to_vec()).unwrap(), node)
+    }
+
+    #[test]
+    fn insert_hash_at_or_above_the_extension_child_fails() {
+        let trie = Trie::new_temp();
+        let node = pmt_node! { @(trie)
+            extension { [0, 1], branch {
+                0 => leaf { vec![16] => vec![0x12, 0x34, 0x56, 0x78] },
+                1 => leaf { vec![16] => vec![0x34, 0x56, 0x78, 0x9A] },
+            } }
+        };
+        let hash = NodeHash::from(H256::repeat_byte(0xAB));
+        // At the path of the child, the hash would replace it; above it, the hashed node would
+        // hold the child as well
+        for path in [vec![0, 1], vec![0], vec![]] {
+            assert!(
+                node.clone()
+                    .insert(trie.db.as_ref(), Nibbles::from_hex(path), hash.into())
+                    .is_err()
+            );
+        }
     }
 }
