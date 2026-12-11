@@ -1334,8 +1334,10 @@ impl RpcHandler for GetPayloadBodiesByRangeV1Request {
         }
         let latest_block_number = context.storage.get_latest_block_number()?;
         // NOTE: we truncate the range because the spec says we "MUST NOT return trailing
-        // null values if the request extends past the current latest known block"
-        let last = latest_block_number.min(self.start + self.count - 1);
+        // null values if the request extends past the current latest known block".
+        // `count >= 1` is checked at parse; a range ending past `u64::MAX` saturates, and a
+        // `start` above the latest block leaves an empty range.
+        let last = latest_block_number.min(self.start.saturating_add(self.count - 1));
         let bodies = context.storage.get_block_bodies(self.start, last).await?;
         build_payload_body_response(bodies)
     }
@@ -1468,8 +1470,10 @@ impl RpcHandler for GetPayloadBodiesByRangeV2Request {
         }
         let latest_block_number = context.storage.get_latest_block_number()?;
         // NOTE: we truncate the range because the spec says we "MUST NOT return trailing
-        // null values if the request extends past the current latest known block"
-        let last = latest_block_number.min(self.start + self.count - 1);
+        // null values if the request extends past the current latest known block".
+        // `count >= 1` is checked at parse; a range ending past `u64::MAX` saturates, and a
+        // `start` above the latest block leaves an empty range.
+        let last = latest_block_number.min(self.start.saturating_add(self.count - 1));
 
         // Bulk fetch bodies (like V1)
         let block_bodies = context.storage.get_block_bodies(self.start, last).await?;
@@ -5307,5 +5311,31 @@ mod tests {
             str_budget,
             "remaining string-ID permit must be released once follower returns"
         );
+    }
+
+    /// A range starting at the last block number ends past `u64::MAX`; it is cut at the
+    /// latest known block, which leaves nothing to return and no trailing nulls
+    /// (execution-apis shanghai.md and amsterdam.md, engine_getPayloadBodiesByRange).
+    #[tokio::test]
+    async fn get_payload_bodies_by_range_starting_at_u64_max_returns_no_bodies() {
+        let ctx = default_context_with_storage(genesis_store().await).await;
+        let params = Some(vec![
+            serde_json::json!("0xffffffffffffffff"),
+            serde_json::json!("0x2"),
+        ]);
+
+        let v1 = GetPayloadBodiesByRangeV1Request::parse(&raw_params(&params))
+            .expect("parse")
+            .handle(ctx.clone())
+            .await
+            .expect("handle");
+        assert_eq!(v1, serde_json::json!([]));
+
+        let v2 = GetPayloadBodiesByRangeV2Request::parse(&raw_params(&params))
+            .expect("parse")
+            .handle(ctx.clone())
+            .await
+            .expect("handle");
+        assert_eq!(v2, serde_json::json!([]));
     }
 }
