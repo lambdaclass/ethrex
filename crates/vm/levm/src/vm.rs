@@ -4945,10 +4945,10 @@ impl<'a> VM<'a> {
             }
 
             // Struct-log pre-step capture (compiled out entirely when !TRACED).
-            let gas_before_op = if TRACED {
+            let (gas_before_op, state_gas_spill_before_op) = if TRACED {
                 self.trace_pre_step(opcode, pc_of_current_op)
             } else {
-                0
+                (0, 0)
             };
 
             #[cfg(feature = "perf_opcode_timings")]
@@ -4968,7 +4968,7 @@ impl<'a> VM<'a> {
 
             // Struct-log post-step (compiled out entirely when !TRACED).
             if TRACED {
-                self.trace_post_step(gas_before_op, &error);
+                self.trace_post_step(gas_before_op, state_gas_spill_before_op, &error);
             }
 
             let result = match op_result {
@@ -5195,10 +5195,11 @@ impl<'a> VM<'a> {
 
     /// Struct-log pre-step capture, split out of the interpreter loop and kept
     /// cold + non-inlined so the hot dispatch loop stays small (this code is
-    /// only reached when a struct-log tracer is active). Returns `gas_before`.
+    /// only reached when a struct-log tracer is active). Returns `gas_before` and the
+    /// EIP-8037 `state_gas_spill` before the step, which `trace_post_step` needs.
     #[cold]
     #[inline(never)]
-    fn trace_pre_step(&mut self, opcode: u8, pc_of_current_op: usize) -> u64 {
+    fn trace_pre_step(&mut self, opcode: u8, pc_of_current_op: usize) -> (u64, u64) {
         #[expect(
             clippy::as_conversions,
             reason = "gas_remaining is i64; clamp to 0 before converting to u64"
@@ -5241,14 +5242,19 @@ impl<'a> VM<'a> {
             &return_data,
             storage_kv,
         );
-        gas_before
+        (gas_before, self.state_gas_spill)
     }
 
     /// Struct-log post-step: patch gas_cost, refund-after-op, and error into the
     /// buffered entry. Cold + non-inlined for the same reason as `trace_pre_step`.
     #[cold]
     #[inline(never)]
-    fn trace_post_step(&mut self, gas_before_op: u64, error: &OnceCell<VMError>) {
+    fn trace_post_step(
+        &mut self,
+        gas_before_op: u64,
+        state_gas_spill_before_op: u64,
+        error: &OnceCell<VMError>,
+    ) {
         #[expect(
             clippy::as_conversions,
             reason = "gas_remaining is i64; clamp to 0 before converting to u64"
@@ -5256,11 +5262,22 @@ impl<'a> VM<'a> {
         let gas_after = self.current_call_frame.gas_remaining.max(0) as u64;
         // Prefer the explicit opcode-overhead cost written by CALL/CREATE handlers;
         // fall back to the gas diff for all other opcodes.
+        //
+        // The step reports the execution gas the opcode charged, without EIP-8037 state gas.
+        // State gas can still move gas left during the step: a charge the reservoir cannot
+        // cover spills into gas left, and a refund pays that spill back first, so an SSTORE
+        // restoring a slot created earlier in the transaction leaves more gas than it found.
+        // `state_gas_spill` moves by exactly those amounts, so adding it back on both sides
+        // leaves the execution gas. Before Amsterdam it never moves.
         let gas_cost = self
             .opcode_tracer
             .last_opcode_gas_cost
             .take()
-            .unwrap_or_else(|| gas_before_op.saturating_sub(gas_after));
+            .unwrap_or_else(|| {
+                gas_before_op
+                    .saturating_add(state_gas_spill_before_op)
+                    .saturating_sub(gas_after.saturating_add(self.state_gas_spill))
+            });
         // refund-after-op matches geth's structLogger timing: for SSTORE and
         // (pre-London) SELFDESTRUCT, the refund counter shown is the value
         // *after* the opcode's accounting applied.
