@@ -72,8 +72,11 @@ pub const FRAMEDATACOPY_STATIC: u64 = 3;
 pub const FRAMEDATACOPY_DYNAMIC_BASE: u64 = 3;
 pub const FRAMEPARAM: u64 = 2;
 pub const HASCLAIM: u64 = 3;
-// EIP-7851
-pub const SETSELFDELEGATE: u64 = 9500;
+// EIP-7851: `SETSELFDELEGATE` costs the access on every execution, plus the write
+// when its indicator differs from the account's pending one, or from its code if
+// none is pending. They equal EIP-8038's `WARM_ACCESS` and `ACCOUNT_WRITE`.
+pub const SETSELFDELEGATE_ACCESS_GAS: u64 = WARM_ADDRESS_ACCESS_COST;
+pub const SETSELFDELEGATE_WRITE_GAS: u64 = 9000;
 
 pub fn framedatacopy(
     new_memory_size: usize,

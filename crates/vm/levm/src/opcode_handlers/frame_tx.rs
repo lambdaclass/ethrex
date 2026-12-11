@@ -11,9 +11,12 @@
 //!   - The default code of a `VERIFY` frame whose target has no code: it approves
 //!     on a secp256k1 claim of the target over the canonical signature hash
 //!     (EIP-8141 §"Default code").
+//!   - The set-delegate operation of the default code: on the same claim of the
+//!     sender, it gives a sender without code an EIP-7851 ECDSA-disabled delegation
+//!     (EIP-8141 §"Set-delegate operation").
 
 use crate::{
-    errors::{ExceptionalHalt, OpcodeResult, VMError},
+    errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
     memory::{ReturnData, calculate_memory_size},
     opcode_handlers::{OpcodeHandler, system::OpStaticCallHandler},
@@ -25,7 +28,8 @@ use ethrex_common::{
     Address, H256, U256,
     types::{
         APPROVE_EXECUTION, APPROVE_EXECUTION_AND_PAYMENT, APPROVE_PAYMENT,
-        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode,
+        FRAME_TX_SECP256K1_VERIFIER, Fork, Frame, FrameMode, SET_DELEGATE_DATA_LENGTH,
+        SET_DELEGATE_SELECTOR,
     },
 };
 
@@ -420,15 +424,65 @@ pub fn execute_default_verify(
     if allowed_scope == 0 || !frame.data.is_empty() {
         return Ok(false);
     }
-    let ctx = frame_context(vm)?;
-    let proved = ctx.tx.proves_claim(
-        ctx.sig_hash,
-        H256::from(FRAME_TX_SECP256K1_VERIFIER),
-        H256::from(target),
-        ctx.sig_hash,
-    );
-    if !proved {
+    if !proves_secp256k1_signature(frame_context(vm)?, target) {
         return Ok(false);
     }
     attempt_approval(vm, allowed_scope)
+}
+
+/// Whether the transaction proves `address`'s secp256k1 signature over the
+/// canonical signature hash: the claim `(SECP256K1_VERIFIER, address, sig_hash)`,
+/// as `HASCLAIM` tests it.
+fn proves_secp256k1_signature(ctx: &FrameTxContext, address: Address) -> bool {
+    ctx.tx.proves_claim(
+        ctx.sig_hash,
+        H256::from(FRAME_TX_SECP256K1_VERIFIER),
+        H256::from(address),
+        ctx.sig_hash,
+    )
+}
+
+/// The set-delegate operation of the default code (EIP-8141 §Set-delegate
+/// operation): give `sender`, which has no code, the EIP-7851 ECDSA-disabled
+/// delegation to the address in the frame's data. `gas_left` is the frame's
+/// execution gas after the charge for accessing its target.
+///
+/// Returns `Ok(false)`, a revert, unless the data is the selector followed by a
+/// non-zero 20-byte address and the transaction proves the claim
+/// `(SECP256K1_VERIFIER, sender, sig_hash)`. Otherwise it charges, as state gas,
+/// the sender's creation if it does not exist under EIP-8037, then
+/// `SETSELFDELEGATE_WRITE_GAS` from `gas_left` and, as state gas, the 23-byte
+/// indicator, and writes `0xef0101 || delegate` as the sender's code. An `Err` is
+/// an exceptional halt: a charge that its pool cannot cover. The delegate is not
+/// accessed.
+pub fn execute_default_set_delegate(
+    vm: &mut VM<'_>,
+    frame: &Frame,
+    sender: Address,
+    gas_left: u64,
+) -> Result<bool, VMError> {
+    debug_assert_eq!(frame.execution_mode(), FrameMode::Sender);
+    if frame.data.len() != SET_DELEGATE_DATA_LENGTH {
+        return Ok(false);
+    }
+    let delegate = frame
+        .data
+        .get(SET_DELEGATE_SELECTOR.len()..)
+        .map(Address::from_slice)
+        .ok_or(InternalError::Slicing)?;
+    if delegate.is_zero() || !proves_secp256k1_signature(frame_context(vm)?, sender) {
+        return Ok(false);
+    }
+
+    // EIP-8037 existence rule: the write creates a sender that does not exist,
+    // which happens only when payment is approved in a later frame.
+    if vm.db.get_account(sender)?.is_empty() {
+        vm.increase_state_gas(vm.state_gas_new_account)?;
+    }
+    if gas_left < gas_cost::SETSELFDELEGATE_WRITE_GAS {
+        return Err(ExceptionalHalt::OutOfGas.into());
+    }
+    vm.increase_state_gas(vm.state_gas_auth_base)?;
+    vm.set_ecdsa_disabled_delegation(sender, delegate)?;
+    Ok(true)
 }

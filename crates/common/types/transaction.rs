@@ -3365,6 +3365,14 @@ pub const FRAME_TX_EXPIRY_VERIFIER: Address = ethereum_types::H160(hex_literal::
 /// Required `data` length for an expiry verifier frame (8-byte BE deadline).
 pub const FRAME_TX_EXPIRY_DATA_LENGTH: usize = 8;
 
+/// EIP-8141 `SET_DELEGATE_SELECTOR`: the first four bytes of
+/// `keccak256("setDelegate(address)")`. A `SENDER` frame at a sender without code
+/// whose data starts with it runs the set-delegate operation of the default code.
+pub const SET_DELEGATE_SELECTOR: [u8; 4] = [0xca, 0x5e, 0xb5, 0xe1];
+/// EIP-8141 `SET_DELEGATE_DATA_LENGTH`: a set-delegate frame's data is exactly
+/// the selector followed by the delegate's 20-byte address, not ABI-encoded.
+pub const SET_DELEGATE_DATA_LENGTH: usize = 24;
+
 /// Returns the EXPIRY_VERIFIER `Address` per EIP-8141.
 pub fn frame_tx_expiry_verifier() -> Address {
     FRAME_TX_EXPIRY_VERIFIER

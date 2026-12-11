@@ -554,7 +554,8 @@ fn halt_kind(halt: &ExceptionalHalt, target: Option<&Address>) -> HaltKind {
         // Names of LEVM's own, which exclusions translate where the spec's class is known.
         ExceptionalHalt::VeryLargeNumber
         | ExceptionalHalt::OutOfBounds
-        | ExceptionalHalt::SelfDelegateWithoutDelegation => named(),
+        | ExceptionalHalt::SelfDelegateWithoutDelegation
+        | ExceptionalHalt::SelfDelegateToZeroAddress => named(),
     }
 }
 

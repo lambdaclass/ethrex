@@ -31,10 +31,13 @@ use std::mem;
 
 /// Implementation for the `SETSELFDELEGATE` opcode (EIP-7851).
 ///
-/// Records `0xef0101 || delegate` as the pending code of the executing account,
-/// written when the top-level frame ends without reverting or halting. The
-/// executing account's own code, not the code it runs, must be a delegation
-/// indicator. A zero `delegate` pushes `0` and records nothing.
+/// Records `0xef0101 || delegate` as the pending code of the executing account and
+/// ends the frame, as `RETURN` with no data would, pushing nothing. The pending
+/// code is written when the top-level frame ends without reverting or halting.
+/// The executing account's own code, not the code it runs, must be a delegation
+/// indicator, and `delegate` must not be zero. The instruction costs the access,
+/// plus the write when the new indicator differs from the account's pending one,
+/// or from its code if none is pending. `delegate` is not accessed.
 pub struct OpSetSelfDelegateHandler;
 impl OpcodeHandler for OpSetSelfDelegateHandler {
     #[inline(always)]
@@ -44,23 +47,36 @@ impl OpcodeHandler for OpSetSelfDelegateHandler {
         }
         let [delegate] = *vm.current_call_frame.stack.pop()?;
         let delegate = word_to_address(delegate);
-        vm.current_call_frame
-            .increase_consumed_gas(gas_cost::SETSELFDELEGATE)?;
 
         let authority = vm.current_call_frame.to;
         let fork = vm.env.config.fork;
-        if !code_has_delegation(vm.db.get_account_code(authority)?.code(), fork)? {
+        let code = vm.db.get_account_code(authority)?.code();
+        if !code_has_delegation(code, fork)? {
             return Err(ExceptionalHalt::SelfDelegateWithoutDelegation.into());
         }
-
-        let recorded = !delegate.is_zero();
-        if recorded {
-            vm.substate.add_pending_delegation(authority, delegate);
+        if delegate.is_zero() {
+            return Err(ExceptionalHalt::SelfDelegateToZeroAddress.into());
         }
-        vm.current_call_frame
-            .stack
-            .push(U256::from(u8::from(recorded)))?;
-        Ok(OpcodeResult::Continue)
+
+        // Every failure above halts and consumes the frame's gas, so the access is
+        // charged once, with the write.
+        let unchanged = match vm.substate.pending_delegate(authority) {
+            Some(pending) => pending == delegate,
+            None => {
+                code.strip_prefix(&ethrex_common::types::ECDSA_DISABLED_DELEGATION_PREFIX[..])
+                    == Some(delegate.as_bytes())
+            }
+        };
+        let gas_cost = if unchanged {
+            gas_cost::SETSELFDELEGATE_ACCESS_GAS
+        } else {
+            gas_cost::SETSELFDELEGATE_ACCESS_GAS + gas_cost::SETSELFDELEGATE_WRITE_GAS
+        };
+        vm.current_call_frame.increase_consumed_gas(gas_cost)?;
+
+        vm.substate.add_pending_delegation(authority, delegate);
+        vm.current_call_frame.output = ReturnData::default();
+        Ok(OpcodeResult::Halt)
     }
 }
 

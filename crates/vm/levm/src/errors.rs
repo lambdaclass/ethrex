@@ -103,6 +103,10 @@ pub enum ExceptionalHalt {
     /// EIP-7851: `SETSELFDELEGATE` in an account whose code is not a delegation indicator.
     #[error("Self Delegate Without Delegation")]
     SelfDelegateWithoutDelegation,
+    /// EIP-7851: `SETSELFDELEGATE` naming the zero address as the delegate, which
+    /// would otherwise clear the delegation and restore the ECDSA key.
+    #[error("Self Delegate To Zero Address")]
+    SelfDelegateToZeroAddress,
     #[error("Precompile execution error: {0}")]
     Precompile(#[from] PrecompileError),
 }

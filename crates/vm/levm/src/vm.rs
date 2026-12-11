@@ -153,7 +153,8 @@ pub struct Substate {
     /// EIP-7851 delegations recorded by `SETSELFDELEGATE` as `(authority, delegate)`,
     /// in order; a later entry for an authority replaces an earlier one. Written when
     /// the top-level frame ends without reverting or halting, and dropped with the
-    /// frame that recorded them otherwise.
+    /// frame that recorded them otherwise, which restores each authority's earlier
+    /// pending delegate.
     pending_delegations: Vec<(Address, Address)>,
     /// Reusable scratch buffer for large custom-`Crypto` `KECCAK256` (>128B) and precompile
     /// (>256B) snapshots. Lives on `Substate` so `VM::new_pooled_with_substate` /
@@ -547,6 +548,17 @@ impl Substate {
     #[inline]
     pub(crate) fn add_pending_delegation(&mut self, authority: Address, delegate: Address) {
         self.pending_delegations.push((authority, delegate));
+    }
+
+    /// The delegate of `authority`'s pending EIP-7851 delegation: the one recorded
+    /// last, if any.
+    #[inline]
+    pub(crate) fn pending_delegate(&self, authority: Address) -> Option<Address> {
+        self.pending_delegations
+            .iter()
+            .rev()
+            .find(|(pending_authority, _)| *pending_authority == authority)
+            .map(|(_, delegate)| *delegate)
     }
 
     /// Take every pending EIP-7851 delegation, in the order recorded.
@@ -2281,15 +2293,27 @@ impl<'a> VM<'a> {
             {
                 continue;
             }
-            let code: Bytes = [
-                &ethrex_common::types::ECDSA_DISABLED_DELEGATION_PREFIX[..],
-                delegate.as_bytes(),
-            ]
-            .concat()
-            .into();
-            let code = self.db.build_deployed_code(&code, self.crypto);
-            self.update_account_bytecode(authority, code)?;
+            self.set_ecdsa_disabled_delegation(authority, delegate)?;
         }
+        Ok(())
+    }
+
+    /// EIP-7851: set the code of `authority` to the ECDSA-disabled delegation
+    /// indicator `0xef0101 || delegate`, a journaled write the block access list
+    /// records as a code change.
+    pub(crate) fn set_ecdsa_disabled_delegation(
+        &mut self,
+        authority: Address,
+        delegate: Address,
+    ) -> Result<(), VMError> {
+        let code: Bytes = [
+            &ethrex_common::types::ECDSA_DISABLED_DELEGATION_PREFIX[..],
+            delegate.as_bytes(),
+        ]
+        .concat()
+        .into();
+        let code = self.db.build_deployed_code(&code, self.crypto);
+        self.update_account_bytecode(authority, code)?;
         Ok(())
     }
 
@@ -2917,8 +2941,10 @@ impl<'a> VM<'a> {
     ///
     /// The frame charges its resolved target's access from its own execution
     /// budget, then either runs the default code of a `VERIFY` frame whose target
-    /// has no code, or checks the value it sends, charges the creation of a target
-    /// that receives value and does not exist, resolves a delegation and runs the
+    /// has no code, or checks the value it sends and either runs the set-delegate
+    /// operation of a `SENDER` frame at a sender without code whose data starts
+    /// with `SET_DELEGATE_SELECTOR`, or charges the creation of a target that
+    /// receives value and does not exist, resolves a delegation and runs the
     /// target's code. A failure undoes every state and frame context change the
     /// frame made, its state gas included.
     fn execute_frame(
@@ -2998,6 +3024,35 @@ impl<'a> VM<'a> {
             let caller_balance = self.db.get_account(caller)?.info.balance;
             if frame_value_exceeds_balance(caller_balance, frame.value) {
                 fail_frame!(self, access_cost);
+            }
+        }
+        // EIP-8141 set-delegate operation of the default code. Its value would go
+        // from the sender to itself, which changes no balance, and a sender that
+        // covers a non-zero value exists, so nothing is transferred or charged for it.
+        if mode == FrameMode::Sender
+            && target == sender
+            && target_code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
+            && frame
+                .data
+                .starts_with(&ethrex_common::types::SET_DELEGATE_SELECTOR)
+        {
+            match crate::opcode_handlers::frame_tx::execute_default_set_delegate(
+                self, frame, sender, gas_left,
+            ) {
+                Ok(true) => {
+                    while self.substate.backup_depth() >= backup_depth {
+                        self.substate.commit_backup();
+                    }
+                    return Ok((
+                        true,
+                        access_cost.saturating_add(crate::gas_cost::SETSELFDELEGATE_WRITE_GAS),
+                        Vec::new(),
+                    ));
+                }
+                Ok(false) => fail_frame!(self, access_cost),
+                Err(e) if e.should_propagate() => return Err(e),
+                // A charge its pool could not cover.
+                Err(_) => fail_frame!(self, budget),
             }
         }
         // EIP-2780: a value-carrying frame to an account that does not exist pays
@@ -6173,6 +6228,145 @@ mod substate_pool_tests {
         sub.reset_for_reuse(&env, &tx);
         assert!(sub.transient_journal.is_empty());
         assert_eq!(sub.refunded_gas, 0);
+        Ok(())
+    }
+}
+
+/// EIP-8141 set-delegate operation: the check of the sender's secp256k1 claim.
+/// Under the current rules a sender without code reaches a `SENDER` frame only
+/// through the default code's approval, which requires the same claim, so no
+/// transaction runs this branch; here `execute_frame` runs with execution approved
+/// directly and no proof in the transaction.
+#[cfg(test)]
+mod set_delegate_tests {
+    use super::*;
+    use crate::{
+        EVMConfig,
+        db::Database,
+        errors::DatabaseError,
+        gas_cost::{COLD_ACCOUNT_ACCESS_AMSTERDAM, WARM_ADDRESS_ACCESS_COST},
+    };
+    use ethrex_common::types::{
+        Account, AccountState, ChainConfig, CodeMetadata, FrameTransaction, SET_DELEGATE_SELECTOR,
+    };
+    use std::sync::Arc;
+
+    struct EmptyDb;
+    impl Database for EmptyDb {
+        fn get_account_state(&self, _: Address) -> Result<AccountState, DatabaseError> {
+            Ok(Default::default())
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+            Ok(Default::default())
+        }
+        fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+            Ok(CodeMetadata { length: 0 })
+        }
+    }
+
+    #[test]
+    fn set_delegate_reverts_without_the_senders_claim() -> Result<(), VMError> {
+        let sender = Address::repeat_byte(0x10);
+        let delegate = Address::repeat_byte(0x40);
+        let frame = Frame {
+            mode: u8::from(FrameMode::Sender),
+            flags: 0,
+            target: None,
+            gas_limit: 100_000,
+            state_gas_limit: 100_000,
+            value: U256::zero(),
+            data: [&SET_DELEGATE_SELECTOR[..], delegate.as_bytes()]
+                .concat()
+                .into(),
+        };
+        let tx = FrameTransaction {
+            chain_id: 1,
+            nonce_keys: Vec::new(),
+            nonce: 0,
+            sender,
+            frames: vec![frame.clone()],
+            max_fee: U256::from(10u64).pow(U256::from(18)),
+            max_priority_fee_per_gas: U256::one(),
+            blob_versioned_hashes: Vec::new(),
+            inner_hash: Default::default(),
+            cached_canonical: Default::default(),
+        };
+        let mut accounts = FxHashMap::default();
+        accounts.insert(
+            sender,
+            Account::new(
+                U256::from(10u64).pow(U256::from(18)),
+                Code::default(),
+                0,
+                FxHashMap::default(),
+            ),
+        );
+        let mut db = GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), accounts);
+        let env = Environment {
+            origin: sender,
+            gas_limit: tx.max_gas(),
+            block_gas_limit: 30_000_000,
+            config: EVMConfig::new(Fork::Hegota, EVMConfig::canonical_values(Fork::Hegota)),
+            chain_id: U256::one(),
+            ..Default::default()
+        };
+        let fee_budget = tx
+            .fee_budget(env.base_fee_per_gas, env.base_blob_fee_per_gas)
+            .ok_or(InternalError::Overflow)?;
+        let transaction = Transaction::FrameTransaction(tx.clone());
+        let (success, execution_gas, logs, access_cost, state_gas_left) = {
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &transaction,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )?;
+            vm.frame_tx_context = Some(FrameTxContext {
+                sender_approved: true,
+                payer_address: None,
+                frame_results: Vec::new(),
+                current_frame_index: 0,
+                outstanding_charge_owners: FxHashMap::default(),
+                journal: Vec::new(),
+                sig_hash: tx.compute_sig_hash(),
+                tx: tx.clone(),
+                max_gas: tx.max_gas(),
+                fee_budget,
+            });
+            vm.state_gas_isolated = true;
+            vm.state_gas_reservoir = frame.state_gas_limit;
+            let access_cost = if vm.substate.is_address_accessed(&sender) {
+                WARM_ADDRESS_ACCESS_COST
+            } else {
+                COLD_ACCOUNT_ACCESS_AMSTERDAM
+            };
+            let (success, execution_gas, logs) = vm.execute_frame(&frame, sender)?;
+            (
+                success,
+                execution_gas,
+                logs,
+                access_cost,
+                vm.state_gas_reservoir,
+            )
+        };
+
+        assert!(!success, "the frame reverts");
+        assert_eq!(execution_gas, access_cost, "only the target's access");
+        assert!(logs.is_empty());
+        assert_eq!(state_gas_left, frame.state_gas_limit, "no state gas");
+        assert!(!db.get_account(sender)?.has_code(), "no delegation");
         Ok(())
     }
 }

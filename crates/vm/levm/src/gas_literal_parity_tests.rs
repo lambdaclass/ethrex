@@ -203,12 +203,26 @@ impl Run {
     }
 }
 
-/// Runs `bytecode` as the target's code through `path`.
-fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
-    let code = Code::from_bytecode_unchecked(
+fn code_of(bytecode: &[u8]) -> Code {
+    Code::from_bytecode_unchecked(
         Bytes::copy_from_slice(bytecode),
         H256(ethrex_crypto::keccak::keccak_hash(bytecode)),
-    );
+    )
+}
+
+/// Runs `bytecode` as the target's code through `path`.
+fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
+    run_on(
+        fork,
+        OneContractDb {
+            code: code_of(bytecode),
+        },
+        path,
+    )
+}
+
+/// Runs a call from the sender to the target, whose code `db` provides, through `path`.
+fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
     let sender = Address::from_low_u64_be(SENDER);
     let tx = Transaction::LegacyTransaction(LegacyTransaction {
         nonce: 0,
@@ -230,7 +244,7 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
         ..Default::default()
     };
     env.config.fork = fork;
-    let mut db = GeneralizedDatabase::new(Arc::new(OneContractDb { code }));
+    let mut db = GeneralizedDatabase::new(Arc::new(db));
     let mut vm = VM::new(
         env,
         &mut db,
@@ -1470,4 +1484,132 @@ fn superinstructions_charge_the_sum_of_their_opcodes_on_every_path() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// The account the target delegates to in [`setselfdelegate_charges_the_same_on_every_path`].
+const DELEGATED_TO: u64 = 0x3003;
+
+/// The sender, and a target whose code is the delegation indicator `prefix || DELEGATED_TO`,
+/// with `DELEGATED_TO` holding the code under test: EIP-7851 `SETSELFDELEGATE` runs only in
+/// an account whose own code is a delegation indicator.
+struct DelegatedTargetDb {
+    indicator: Code,
+    code: Code,
+}
+
+impl Database for DelegatedTargetDb {
+    fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+        let (nonce, code_hash) = if addr == Address::from_low_u64_be(SENDER) {
+            (0, *ethrex_common::constants::EMPTY_KECCAK_HASH)
+        } else if addr == Address::from_low_u64_be(TARGET) {
+            (0, self.indicator.hash)
+        } else if addr == Address::from_low_u64_be(DELEGATED_TO) {
+            (1, self.code.hash)
+        } else {
+            return Ok(AccountState::default());
+        };
+        Ok(AccountState {
+            nonce,
+            balance: U256::from(10u64).pow(U256::from(18)),
+            storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+            code_hash,
+        })
+    }
+
+    fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+        Ok(U256::zero())
+    }
+
+    fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+        Ok(H256::zero())
+    }
+
+    fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+        Ok(ChainConfig::default())
+    }
+
+    fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+        Ok([&self.indicator, &self.code]
+            .into_iter()
+            .find(|code| code.hash == code_hash)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+        Ok(CodeMetadata {
+            length: self.get_account_code(code_hash)?.len() as u64,
+        })
+    }
+}
+
+/// EIP-7851 `SETSELFDELEGATE` costs `SETSELFDELEGATE_ACCESS_GAS`, plus
+/// `SETSELFDELEGATE_WRITE_GAS` when `0xef0101 || delegate` differs from the account's code
+/// (nothing is pending in a fresh transaction), then ends the frame with empty output, as
+/// `RETURN(0, 0)` would, on every dispatch path. Pure blocks around it, which
+/// `run_dispatch_fast` fuses, and an `SSTORE` after it must not run.
+#[test]
+fn setselfdelegate_charges_the_same_on_every_path() {
+    const ECDSA_ENABLED: [u8; 3] = [0xef, 0x01, 0x00];
+    const ECDSA_DISABLED: [u8; 3] = [0xef, 0x01, 0x01];
+    let delegated_to = Address::from_low_u64_be(DELEGATED_TO);
+    let other = Address::from_low_u64_be(0x4004);
+    let access = gas_cost::SETSELFDELEGATE_ACCESS_GAS;
+    let access_and_write = access + gas_cost::SETSELFDELEGATE_WRITE_GAS;
+    let cases = [
+        (ECDSA_ENABLED, other, Some(access_and_write)),
+        // Disabling ECDSA for the same delegate changes the indicator.
+        (ECDSA_ENABLED, delegated_to, Some(access_and_write)),
+        (ECDSA_DISABLED, other, Some(access_and_write)),
+        // The indicator the account already holds.
+        (ECDSA_DISABLED, delegated_to, Some(access)),
+        // A zero delegate halts.
+        (ECDSA_ENABLED, Address::zero(), None),
+    ];
+
+    for fork in [Fork::Hegota, Fork::LStar] {
+        for (prefix, delegate, cost) in cases {
+            let code = [
+                // A pure block before the instruction: 3 + 3 + 3 + 2.
+                &[0x60, 0x01, 0x60, 0x02, 0x01, 0x50][..],
+                // PUSH20 delegate; SETSELFDELEGATE
+                &[0x73],
+                delegate.as_bytes(),
+                &[0xA7],
+                // A pure block and an SSTORE after it, which must not run.
+                &[0x60, 0x01, 0x60, 0x02, 0x01, 0x50],
+                &[0x60, 0x01, 0x60, 0x00, 0x55, 0x00],
+            ]
+            .concat();
+            let indicator = [&prefix[..], delegated_to.as_bytes()].concat();
+            let label = format!("{fork:?} {prefix:02x?} -> {delegate:?}");
+
+            let runs: Vec<(Path, Run)> = paths_for(fork)
+                .into_iter()
+                .map(|path| {
+                    let db = DelegatedTargetDb {
+                        indicator: code_of(&indicator),
+                        code: code_of(&code),
+                    };
+                    (path, run_on(fork, db, path))
+                })
+                .collect();
+            let (_, first) = &runs[0];
+            for (path, run) in &runs {
+                assert_eq!(run.effects(), first.effects(), "{label}: {path:?}");
+                assert_eq!(run.state_gas_used, 0, "{label}: {path:?} ran the SSTORE");
+                match cost {
+                    Some(cost) => {
+                        assert_eq!(outcome_of(&run.result), Outcome::Success, "{label}");
+                        assert!(run.result.output.as_slice().is_empty(), "{label}");
+                        assert_eq!(run.consumed, 11 + 3 + cost, "{label}: {path:?}");
+                    }
+                    None => {
+                        assert_eq!(outcome_of(&run.result), Outcome::Halt, "{label}");
+                        assert_eq!(run.gas_left, 0, "{label}: {path:?}");
+                    }
+                }
+            }
+        }
+    }
 }

@@ -303,7 +303,11 @@ fn geth_error_string(err: &VMError) -> String {
             StackOverflow => "stack overflow",
             InvalidOpcode => "invalid opcode",
             // No direct geth analogue; keep LEVM's message.
-            VeryLargeNumber | OutOfBounds | SelfDelegateWithoutDelegation | Precompile(_) => {
+            VeryLargeNumber
+            | OutOfBounds
+            | SelfDelegateWithoutDelegation
+            | SelfDelegateToZeroAddress
+            | Precompile(_) => {
                 return err.to_string();
             }
         },
