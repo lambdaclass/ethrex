@@ -1001,7 +1001,20 @@ async fn forged_payloads_claiming_the_head_hash_leave_nothing_that_holds_up_the_
     assert_eq!(response["result"]["status"], "INVALID", "got {response}");
     assert_nothing_registered(&context, head);
 
-    // Through the raw-body V3 path, with a transaction that is not valid RLP.
+    // Through the raw-body path, with a transaction that is not valid RLP.
+    let mut params = new_payload_v5_params(block.clone(), &built);
+    params[0]["transactions"] = json!(["0x01"]);
+    let response = call_authrpc(
+        &context,
+        auth.clone(),
+        request_body("engine_newPayloadV5", params),
+    )
+    .await;
+    assert_eq!(response["result"]["status"], "INVALID", "got {response}");
+    assert_nothing_registered(&context, head);
+
+    // Through the raw-body V3 path, which rejects the block's fork before it decodes
+    // the transaction that is not valid RLP.
     let mut payload = serde_json::to_value(ExecutionPayload::from_block(block.clone(), None))
         .expect("payload to json");
     payload["transactions"] = json!(["0x01"]);
@@ -1014,7 +1027,7 @@ async fn forged_payloads_claiming_the_head_hash_leave_nothing_that_holds_up_the_
         ),
     )
     .await;
-    assert_eq!(response["result"]["status"], "INVALID", "got {response}");
+    assert_eq!(response["error"]["code"], -38005, "got {response}");
     assert_nothing_registered(&context, head);
 
     // Through the V4 handler, which rejects the block's fork after reading its hash.
