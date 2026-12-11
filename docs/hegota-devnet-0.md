@@ -1,6 +1,6 @@
 # Hegota Devnet-0
 
-`hegota-devnet-0` implements frame transactions, code-controlled delegation, account-code-restricted signature recovery, and post-quantum registration requests in the ethrex execution layer.
+`hegota-devnet-0` with EIP-8148 implements frame transactions, code-controlled delegation, account-code-restricted signature recovery, post-quantum registration requests, and custom validator sweep threshold requests in the ethrex execution layer.
 
 Hegota follows Amsterdam. The implementation uses `Fork::Hegota`; Ethereum execution-specification fixtures identify the corresponding fork as Bogota.
 
@@ -22,6 +22,10 @@ Genesis JSON uses `hegotaTime`. Parsing also accepts `hezeTime`, `heze_time`, `b
 | Hegota blob base-fee update fraction | `5,007,716` |
 | Registration predeploy allocations | Validator runtime: `1,297` bytes; builder runtime: `1,275` bytes; nonce `1`; zero balance |
 | Registration predeploy storage | Slot `0`: `2^256 - 2` (`PRE_FORK`) for both contracts |
+| Set sweep threshold predeploy allocation | Runtime: `544` bytes; nonce `1`; zero balance |
+| Set sweep threshold predeploy storage | Slot `0`: `2^256 - 1` (`0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff`, `EXCESS_INHIBITOR`) |
+
+`fixtures/genesis/l1_native.json` allocates the same set sweep threshold runtime with nonce `1`, zero balance, and empty storage `{}`.
 
 The EF blockchain runner supports `Bogota` through `BOGOTA_CONFIG` and `AmsterdamToBogotaAtTime15k` through `AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG`. The transition configuration activates Hegota at timestamp `15,000`. The engine fixture parser also maps `Bogota`, `Hegota`, and `Heze` to `Fork::Hegota`.
 
@@ -33,6 +37,7 @@ The EF blockchain runner supports `Bogota` through `BOGOTA_CONFIG` and `Amsterda
 | [EIP-7851](https://github.com/ethereum/EIPs/blob/3e077bf4a72708a04cf0afeb98eabf66eeabe190/EIPS/eip-7851.md) | Merged EIPs [`3e077bf4`](https://github.com/ethereum/EIPs/blob/3e077bf4a72708a04cf0afeb98eabf66eeabe190/EIPS/eip-7851.md) ([EIPs#12853](https://github.com/ethereum/EIPs/pull/12853)); [EELS#4161](https://github.com/ethereum/execution-specs/pull/4161) at `1d7f5f6224` | Deferred self-delegation updates and retirement of protocol-level ECDSA authority. |
 | [EIP-8151](https://github.com/ethereum/EIPs/blob/78597b809ff30dec636687e60885710b3d227972/EIPS/eip-8151.md) | Merged EIPs [`78597b80`](https://github.com/ethereum/EIPs/commit/78597b809ff30dec636687e60885710b3d227972) ([EIPs#12862](https://github.com/ethereum/EIPs/pull/12862)); [EELS#4152](https://github.com/ethereum/execution-specs/pull/4152) at `e7f7cd31bc` | Account-code checks, access charging, transient signature vouching, and mempool signer dependencies. |
 | [EIP-8483](https://github.com/ethereum/EIPs/blob/03b1c726/EIPS/eip-8483.md) | Merged [EIPs#12896](https://github.com/ethereum/EIPs/pull/12896) (`03b1c726`); merged [consensus-specs#5980](https://github.com/ethereum/consensus-specs/pull/5980); merged [EELS#4084](https://github.com/ethereum/execution-specs/pull/4084) (`7feee2ce7c`), aligned with [sys-asm#60 at `fa4dbd67`](https://github.com/ethereum/sys-asm/tree/fa4dbd67) and merged [ethereum-genesis-generator#353](https://github.com/ethpandaops/ethereum-genesis-generator/pull/353); predeploy addresses and bytecodes unchanged | Validator and builder registration system calls, request types `0x05` and `0x06`, and leanVM `bindings-v0.23.0-beta.3`-compatible predeploys; validator `pq_data` is 72 bytes, and builder `pq_data` remains 36 bytes. |
+| [EIP-8148](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-8148.md) | EIP-8148 spec (custom sweep threshold for validators); predeploy address, 544-byte runtime, and genesis storage from [ethereum-genesis-generator#337](https://github.com/ethpandaops/ethereum-genesis-generator/pull/337), with devnet enablement in [#357](https://github.com/ethpandaops/ethereum-genesis-generator/pull/357); request type `0x07` coordinated with [nflaig/consensus-specs#41](https://github.com/nflaig/consensus-specs/pull/41) and [consensus-specs specs/_features/eip8148](https://github.com/ethereum/consensus-specs/tree/master/specs/_features/eip8148) | Set sweep threshold system call, request type `0x07`, predeploy at `0x00003560fC19181eD4576a690F3e63271f008148`, and `eth_config` discovery. |
 
 ## EIP-8141: Frame Transactions
 
@@ -227,9 +232,37 @@ For empty output, the encoded entry contains only its type byte. `compute_reques
 
 The predeploy addresses and request type assignments are provisional Devnet-0 values.
 
+## EIP-8148: Custom Sweep Threshold Requests
+
+The set sweep threshold predeploy at `0x00003560fC19181eD4576a690F3e63271f008148` has a 544-byte runtime. Its address, runtime bytes, and genesis storage match [ethereum-genesis-generator#337](https://github.com/ethpandaops/ethereum-genesis-generator/pull/337), with devnet enablement in [#357](https://github.com/ethpandaops/ethereum-genesis-generator/pull/357).
+
+The request type is `0x07` (`SWEEP_THRESHOLD_REQUEST_TYPE`). The EIP text predates EIP-8483 and still lists `0x05`. EIP-8483 uses `0x05` and `0x06`, so the Hegota + EIP-8148 devnet coordinates `0x07` with the consensus layer through [nflaig/consensus-specs#41](https://github.com/nflaig/consensus-specs/pull/41) and [consensus-specs specs/_features/eip8148](https://github.com/ethereum/consensus-specs/tree/master/specs/_features/eip8148).
+
+A user call with exactly 56 bytes of input, `validator_pubkey[48] || threshold_be[8]`, queues a request when `msg.value >= get_fee()`. The threshold is a big-endian `uint64` in Gwei. The call emits a 76-byte `LOG0`: `source_address[20] || validator_pubkey[48] || threshold_be[8]`, where `source_address` is `msg.sender`.
+
+A user call with 0-byte input and value `0` returns the current fee. The fee parameters are `MIN_SET_SWEEP_THRESHOLD_REQUEST_FEE = 1`, `TARGET_SET_SWEEP_THRESHOLD_REQUESTS_PER_BLOCK = 2`, and `SET_SWEEP_THRESHOLD_REQUEST_FEE_UPDATE_FRACTION = 17`. The minimum fee is 1 wei.
+
+Both genesis files allocate the runtime with nonce `1` and zero balance. In `l1-hegota.json`, storage slot `0` is initialized to `EXCESS_INHIBITOR`:
+
+```text
+0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+```
+
+This value is `2^256 - 1`. It blocks user requests and fee queries until the first empty-calldata system call clears the excess to `0`. `l1_native.json` leaves storage empty (`{}`) and therefore starts with zero excess.
+
+On `Fork::Hegota` and later, `extract_system_requests_levm` runs the set sweep threshold system call after the two EIP-8483 registration system calls. It uses `SYSTEM_ADDRESS`, empty calldata, `30_000_000` gas, and value `0`. Its gas is excluded from ordinary block transaction gas accounting.
+
+The runtime dequeues up to `16` requests (`MAX_SET_SWEEP_THRESHOLD_REQUESTS_PER_BLOCK`) and returns concatenated 76-byte SSZ records: `source_address[20] || validator_pubkey[48] || threshold_le[8]`. The returned threshold is little-endian; the input and log retain big-endian encoding.
+
+`LEVM::dequeue_set_sweep_threshold_requests` invokes `generic_system_contract_levm`. Missing predeploy code or a reverting system call invalidates the block. `finish_all_requests_levm` appends `Requests::SetSweepThreshold` after `Requests::BuilderPqRegistration`, preserving the returned bytes without decoding individual records.
+
+For empty output, the encoded entry is the single byte `[0x07]`. `compute_requests_hash` excludes this entry, so empty sweep threshold output makes no contribution to `requests_hash`.
+
+The predeploy address and request type assignment are provisional Devnet-0 values.
+
 ### System contract discovery
 
-For Hegota, `eth_config.current.systemContracts` reports all nine contracts selected by `system_contracts_for_fork(Fork::Hegota)`:
+For Hegota, `eth_config.current.systemContracts` reports all ten contracts selected by `system_contracts_for_fork(Fork::Hegota)`:
 
 | Contract | Configuration key |
 |---|---|
@@ -242,8 +275,9 @@ For Hegota, `eth_config.current.systemContracts` reports all nine contracts sele
 | Builder exits | `BUILDER_EXIT_CONTRACT_ADDRESS` |
 | Validator post-quantum registrations | `VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` |
 | Builder post-quantum registrations | `BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` |
+| Set sweep threshold requests | `SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS` |
 
-The two registration entries use the addresses above. Amsterdam reports the preceding seven contracts.
+The two registration entries and the sweep threshold entry use the addresses above. Amsterdam reports the preceding seven contracts.
 
 ## Provisional Devnet-0 Constants
 
@@ -263,19 +297,21 @@ The two registration entries use the addresses above. Amsterdam reports the prec
 | `FRAME_TX_MAX_VERIFY_STATE_GAS` | `500,000` state gas | `crates/common/types/transaction.rs` |
 | `VALIDATOR_PQ_REGISTRATION_TYPE` | `0x05` | `crates/common/types/requests.rs` |
 | `BUILDER_PQ_REGISTRATION_TYPE` | `0x06` | `crates/common/types/requests.rs` |
+| `SWEEP_THRESHOLD_REQUEST_TYPE` | `0x07` | `crates/common/types/requests.rs` |
 | `VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x0000A087E18201ADFAB5F03B33CB571F7E158344` | `crates/vm/system_contracts.rs` |
 | `BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS` | `0x00001d225e8c1148b8f9C412a514727f9808ee20` | `crates/vm/system_contracts.rs` |
+| `SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS` | `0x00003560fC19181eD4576a690F3e63271f008148` | `crates/vm/system_contracts.rs` |
 | `SYS_CALL_GAS_LIMIT` | `30,000,000` | `crates/vm/levm/src/constants.rs` |
 | `FRAME_TX_MAX_PENDING_PER_SIGNER` | `16` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_MAX_PENDING_PER_SIGNER_OTHER_DIGEST` | `4` | `crates/common/types/transaction.rs` |
 | `FRAME_TX_MAX_PENDING_NONCANONICAL_PAYMASTER` | `1` | `crates/common/types/transaction.rs` |
 
-The verifier addresses, `SETSELFDELEGATE` byte assignment, and registration addresses and types are devnet assignments. Validation budgets and pending limits are mempool policy. EIP-8151 does not prescribe the local values `16` and `4`.
+The verifier addresses, `SETSELFDELEGATE` byte assignment, and registration and sweep threshold addresses and types are devnet assignments. Validation budgets and pending limits are mempool policy. EIP-8151 does not prescribe the local values `16` and `4`.
 
 ## Known Scope Notes & Limitations
 
 - **Native leanSPHINCS:** Verification requires the native-only `leansphincs` Cargo feature. Native blockchain builds enable it; builds without it accept no leanSPHINCS claims.
-- **Stateless SSZ:** `ExecutionRequests` in `crates/common/types/stateless_ssz.rs` contains the five lists through builder exits. Registration lists for types `0x05` and `0x06` are not yet added.
+- **Stateless SSZ:** `ExecutionRequests` in `crates/common/types/stateless_ssz.rs` contains the five lists through builder exits. Hegota request lists for types `0x05`, `0x06`, and `0x07` are not yet added.
 - **Guest execution:** `crates/guest-program-v2` does not yet implement Hegota semantics. Its `fuzz-diff` fork selection rejects Hegota, and its transaction filtering rejects frame transactions.
 - **Canonical paymaster:** The canonical paymaster code hash remains pending upstream specification. ethrex recognizes no canonical paymaster and applies the noncanonical pending limit and validation restrictions.
 
@@ -286,8 +322,8 @@ Paths are relative to the repository root.
 | Area | File | Symbols or configuration |
 |---|---|---|
 | Fork activation | `crates/common/types/genesis.rs` | `Fork::Hegota`, `ChainConfig::hegota_time`, `is_hegota_activated` |
-| Devnet genesis | `fixtures/genesis/l1-hegota.json` | `hegotaTime`, `blobSchedule.hegota`, registration runtimes and slot-0 `PRE_FORK` sentinel |
-| Native genesis | `fixtures/genesis/l1_native.json` | Updated registration addresses and runtimes |
+| Devnet genesis | `fixtures/genesis/l1-hegota.json` | `hegotaTime`, `blobSchedule.hegota`, registration runtimes and slot-0 `PRE_FORK` sentinel; sweep threshold runtime and slot-0 `EXCESS_INHIBITOR` |
+| Native genesis | `fixtures/genesis/l1_native.json` | Updated registration addresses and runtimes; sweep threshold runtime with empty storage |
 | EF blockchain forks | `tooling/ef_tests/blockchain/fork.rs` | `BOGOTA_CONFIG`, `AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG`, `Fork::Bogota`, `Fork::AmsterdamToBogotaAtTime15k` |
 | EF engine fork parsing | `tooling/ef_tests/engine/src/fixture.rs` | Bogota, Hegota, and Heze mapping |
 | EIP-8141 format and policy constants | `crates/common/types/transaction.rs` | `FrameTransaction`, `FrameTransaction::content_bytes`, `Frame`, `FrameMode`, `WrappedFrameTransaction`, `FRAME_TX_FLOOR_GAS_PER_BYTE`, `FRAME_TX_MAX_VERIFY_GAS`, `LEANSPHINCS_VERIFIER_GAS`, `SET_DELEGATE_SELECTOR`, `SET_DELEGATE_DATA_LENGTH`, signer-limit constants |
@@ -307,8 +343,11 @@ Paths are relative to the repository root.
 | Validation observation | `crates/vm/levm/src/validation_observer.rs` | `ValidationObserver`, `RecoveredSigner`, `record_recovered_signer` |
 | Mempool maintenance | `crates/blockchain/blockchain.rs`; `crates/blockchain/mempool.rs` | `revalidate_frame_txs_after_block`, `signer_dependencies`, `SignerDependency`, `update_frame_tx_signer_dependencies`, `remove_ecdsa_signed_txs_of` |
 | EIP-8483 predeploys | `crates/vm/system_contracts.rs` | `HEGOTA_REQUEST_PREDEPLOYS`, validator and builder registration address constants |
+| EIP-8148 predeploy | `crates/vm/system_contracts.rs` | `SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS`, `HEGOTA_REQUEST_PREDEPLOYS` |
 | System contract discovery | `crates/vm/system_contracts.rs`; `crates/networking/rpc/eth/client.rs` | `SYSTEM_CONTRACTS`, `system_contracts_for_fork`, `Config`, `get_config_for_fork`, `eth_config_lists_the_hegota_system_contracts` |
 | EIP-8483 system calls | `crates/vm/backends/levm/mod.rs` | `LEVM::dequeue_pq_registration_requests`, `generic_system_contract_levm`, `extract_system_requests_levm`, `finish_all_requests_levm` |
-| Request encoding and hashing | `crates/common/types/requests.rs` | `Requests::ValidatorPqRegistration`, `Requests::BuilderPqRegistration`, `EncodedRequests`, `compute_requests_hash` |
+| EIP-8148 system call | `crates/vm/backends/levm/mod.rs` | `LEVM::dequeue_set_sweep_threshold_requests`, `generic_system_contract_levm`, `extract_system_requests_levm`, `finish_all_requests_levm` |
+| EIP-8148 tests | `test/tests/levm/requests_eip8148_extraction_tests.rs` | Genesis allocation, fee and queue behavior, threshold byte order, extraction, hashing, fork gating, and failed system calls |
+| Request encoding and hashing | `crates/common/types/requests.rs` | `Requests::ValidatorPqRegistration`, `Requests::BuilderPqRegistration`, `Requests::SetSweepThreshold`, `SWEEP_THRESHOLD_REQUEST_TYPE`, `EncodedRequests`, `compute_requests_hash` |
 | Stateless request scope | `crates/common/types/stateless_ssz.rs` | `ExecutionRequests` |
 | Guest scope | `crates/guest-program-v2/fuzz-diff/src/oracle/levm.rs` | Hegota fork and frame-transaction rejection |

@@ -35,6 +35,7 @@ mod opcode_tracer_tests;
 mod precompile_cache_tests;
 mod precompile_tests;
 mod prestate_tracer_tests;
+mod requests_eip8148_extraction_tests;
 mod requests_eip8282_extraction_tests;
 mod requests_eip8483_extraction_tests;
 mod seeded_hashers_tests;

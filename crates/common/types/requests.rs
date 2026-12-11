@@ -23,6 +23,10 @@ const BUILDER_EXIT_TYPE: u8 = 0x04;
 // are coordinated with the consensus layer.
 const VALIDATOR_PQ_REGISTRATION_TYPE: u8 = 0x05;
 const BUILDER_PQ_REGISTRATION_TYPE: u8 = 0x06;
+// EIP-8148 set sweep threshold request type. The EIP text predates EIP-8483 and
+// still says 0x05; with EIP-8483 holding 0x05 and 0x06, the consensus-specs
+// eip8148 feature sets SWEEP_THRESHOLD_REQUEST_TYPE to 0x07.
+const SWEEP_THRESHOLD_REQUEST_TYPE: u8 = 0x07;
 
 #[derive(Clone, Debug)]
 pub struct EncodedRequests(pub Bytes);
@@ -75,6 +79,7 @@ pub enum Requests {
     BuilderExit(Vec<u8>),
     ValidatorPqRegistration(Vec<u8>),
     BuilderPqRegistration(Vec<u8>),
+    SetSweepThreshold(Vec<u8>),
 }
 
 impl Requests {
@@ -102,6 +107,9 @@ impl Requests {
                     .collect()
             }
             Requests::BuilderPqRegistration(data) => std::iter::once(BUILDER_PQ_REGISTRATION_TYPE)
+                .chain(data.iter().cloned())
+                .collect(),
+            Requests::SetSweepThreshold(data) => std::iter::once(SWEEP_THRESHOLD_REQUEST_TYPE)
                 .chain(data.iter().cloned())
                 .collect(),
         };

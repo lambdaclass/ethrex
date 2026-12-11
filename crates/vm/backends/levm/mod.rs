@@ -9,8 +9,8 @@ use crate::system_contracts::{
     AMSTERDAM_REQUEST_PREDEPLOYS, BEACON_ROOTS_ADDRESS, BUILDER_DEPOSIT_CONTRACT_ADDRESS,
     BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
     CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, HEGOTA_REQUEST_PREDEPLOYS, HISTORY_STORAGE_ADDRESS,
-    PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
-    WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+    PRAGUE_SYSTEM_CONTRACTS, SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS, SYSTEM_ADDRESS,
+    VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
 };
 use crate::{EvmError, ExecutionResult, SimulationTxError};
 use bytes::Bytes;
@@ -16832,6 +16832,40 @@ impl LEVM {
         }
     }
 
+    /// Dequeues the EIP-8148 set sweep threshold requests queued in their
+    /// predeploy, by a system call with empty calldata. Missing code or a failed
+    /// call invalidates the block.
+    pub(crate) fn dequeue_set_sweep_threshold_requests(
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+    ) -> Result<ExecutionReport, EvmError> {
+        if let VMType::L2(_) = vm_type {
+            return Err(EvmError::InvalidEVM(
+                "dequeue_set_sweep_threshold_requests should not be called for L2 VM".to_string(),
+            ));
+        }
+
+        let report = generic_system_contract_levm(
+            block_header,
+            Bytes::new(),
+            db,
+            SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS.address,
+            SYSTEM_ADDRESS,
+            vm_type,
+            crypto,
+        )?;
+
+        match report.result {
+            TxResult::Success => Ok(report),
+            TxResult::Revert(vm_error) => Err(EvmError::SystemContractCallFailed(format!(
+                "REVERT when dequeuing set sweep threshold requests from {:#x} with error: {vm_error:?}. According to EIP-8148, the revert of this system call invalidates the block.",
+                SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS.address,
+            ))),
+        }
+    }
+
     pub fn create_access_list(
         mut tx: GenericTransaction,
         header: &BlockHeader,
@@ -16955,7 +16989,8 @@ pub fn generic_system_contract_levm(
     // https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7002.md#empty-code-failure
     // https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7251.md#empty-code-failure
     // EIP-8282 applies the same empty-code-failure rule to the builder deposit/exit predeploys,
-    // and EIP-8483 to the post-quantum registration predeploys.
+    // EIP-8483 to the post-quantum registration predeploys, and EIP-8148 to the set sweep
+    // threshold predeploy.
     // No extra fork guard is needed here: these predeploy addresses only reach this function via
     // extract_all_requests_levm, which gates them on their fork, so an earlier block never passes
     // one of them to this check.
@@ -17009,6 +17044,8 @@ struct SystemRequestsData {
     amsterdam_builder_data: Option<(Vec<u8>, Vec<u8>)>,
     /// EIP-8483 validator and builder post-quantum registration request data (Hegota+).
     hegota_pq_registration_data: Option<(Vec<u8>, Vec<u8>)>,
+    /// EIP-8148 set sweep threshold request data (Hegota+).
+    hegota_sweep_threshold_data: Option<Vec<u8>>,
 }
 
 /// Runs the DB-mutating Prague/Amsterdam system request calls (`read_withdrawal_requests`,
@@ -17076,11 +17113,22 @@ fn extract_system_requests_levm(
     } else {
         None
     };
+    // EIP-8148: after the EIP-8483 registrations, the set sweep threshold requests.
+    let hegota_sweep_threshold_data = if fork >= Fork::Hegota {
+        Some(
+            LEVM::dequeue_set_sweep_threshold_requests(header, db, vm_type, crypto)?
+                .output
+                .into(),
+        )
+    } else {
+        None
+    };
     Ok(Some(SystemRequestsData {
         withdrawals_data,
         consolidation_data,
         amsterdam_builder_data,
         hegota_pq_registration_data,
+        hegota_sweep_threshold_data,
     }))
 }
 
@@ -17093,7 +17141,7 @@ fn finish_all_requests_levm(
         .ok_or(EvmError::InvalidDepositRequest)?;
     let withdrawals = Requests::from_withdrawals_data(sys.withdrawals_data);
     let consolidation = Requests::from_consolidation_data(sys.consolidation_data);
-    let mut requests = Vec::with_capacity(7);
+    let mut requests = Vec::with_capacity(8);
     requests.push(deposits);
     requests.push(withdrawals);
     requests.push(consolidation);
@@ -17104,6 +17152,9 @@ fn finish_all_requests_levm(
     if let Some((validator_data, builder_data)) = sys.hegota_pq_registration_data {
         requests.push(Requests::ValidatorPqRegistration(validator_data));
         requests.push(Requests::BuilderPqRegistration(builder_data));
+    }
+    if let Some(sweep_threshold_data) = sys.hegota_sweep_threshold_data {
+        requests.push(Requests::SetSweepThreshold(sweep_threshold_data));
     }
     Ok(requests)
 }
@@ -18107,7 +18158,8 @@ mod burned_fees_tests {
                 U256::zero(),
                 Some(stop.clone()),
             )
-            // EIP-8483 (Hegota, so LStar) registration predeploys require non-empty code.
+            // EIP-8483 and EIP-8148 (Hegota, so LStar) request predeploys require
+            // non-empty code.
             .with_account(
                 VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
                 U256::zero(),
@@ -18115,6 +18167,11 @@ mod burned_fees_tests {
             )
             .with_account(
                 BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+                U256::zero(),
+                Some(stop.clone()),
+            )
+            .with_account(
+                SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS.address,
                 U256::zero(),
                 Some(stop),
             );
@@ -18191,7 +18248,8 @@ mod burned_fees_tests {
                 U256::zero(),
                 Some(stop.clone()),
             )
-            // EIP-8483 (Hegota, so LStar) registration predeploys require non-empty code.
+            // EIP-8483 and EIP-8148 (Hegota, so LStar) request predeploys require
+            // non-empty code.
             .with_account(
                 VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
                 U256::zero(),
@@ -18199,6 +18257,11 @@ mod burned_fees_tests {
             )
             .with_account(
                 BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+                U256::zero(),
+                Some(stop.clone()),
+            )
+            .with_account(
+                SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS.address,
                 U256::zero(),
                 Some(stop),
             )

@@ -93,7 +93,19 @@ pub const BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = Sy
     active_since_fork: Hegota,
 };
 
-pub const SYSTEM_CONTRACTS: [SystemContract; 9] = [
+// EIP-8148 set sweep threshold request predeploy. The EIP sets no address
+// yet: this one is provisional, the address of the predeploy in the Hegota
+// devnet genesis.
+pub const SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
+    address: H160([
+        0x00, 0x00, 0x35, 0x60, 0xFC, 0x19, 0x18, 0x1E, 0xD4, 0x57, 0x6A, 0x69, 0x0F, 0x3E, 0x63,
+        0x27, 0x1F, 0x00, 0x81, 0x48,
+    ]),
+    name: "SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS",
+    active_since_fork: Hegota,
+};
+
+pub const SYSTEM_CONTRACTS: [SystemContract; 10] = [
     BEACON_ROOTS_ADDRESS,
     HISTORY_STORAGE_ADDRESS,
     DEPOSIT_CONTRACT_ADDRESS,
@@ -103,6 +115,7 @@ pub const SYSTEM_CONTRACTS: [SystemContract; 9] = [
     BUILDER_EXIT_CONTRACT_ADDRESS,
     VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
     BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
+    SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS,
 ];
 
 pub fn system_contracts_for_fork(fork: Fork) -> impl Iterator<Item = SystemContract> {
@@ -124,11 +137,13 @@ pub const AMSTERDAM_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
     BUILDER_EXIT_CONTRACT_ADDRESS,
 ];
 
-// EIP-8483 request predeploys, active from Hegota, under the same rule: empty
-// code at either address on a Hegota+ block invalidates the block.
-pub const HEGOTA_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
+// EIP-8483 and EIP-8148 request predeploys, active from Hegota, under the same
+// rule: empty code at any of these addresses on a Hegota+ block invalidates the
+// block.
+pub const HEGOTA_REQUEST_PREDEPLOYS: [SystemContract; 3] = [
     VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
     BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
+    SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS,
 ];
 
 // The EIP-8141 expiry verifier is an ordinary contract, created by a keyless
@@ -148,11 +163,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hegota_adds_the_pq_registration_predeploys_to_the_system_contracts() {
+    fn hegota_adds_the_request_predeploys_to_the_system_contracts() {
         let address = |hex: &str| hex.parse::<H160>().expect("an address");
         assert_eq!(system_contracts_for_fork(Fork::Amsterdam).count(), 7);
         let hegota: Vec<SystemContract> = system_contracts_for_fork(Fork::Hegota).collect();
-        assert_eq!(hegota.len(), 9);
+        assert_eq!(hegota.len(), 10);
         assert!(hegota.iter().any(|contract| {
             contract.name == "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
                 && contract.address == address("0000A087e18201ADFAb5f03b33Cb571F7E158344")
@@ -160,6 +175,10 @@ mod tests {
         assert!(hegota.iter().any(|contract| {
             contract.name == "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
                 && contract.address == address("00001d225e8c1148b8f9C412a514727f9808ee20")
+        }));
+        assert!(hegota.iter().any(|contract| {
+            contract.name == "SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS"
+                && contract.address == address("00003560fC19181eD4576a690F3e63271f008148")
         }));
     }
 }

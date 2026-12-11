@@ -23,6 +23,7 @@ use ethrex_vm::backends::levm::extract_all_requests_levm;
 use ethrex_vm::system_contracts::{
     BUILDER_DEPOSIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_ADDRESS,
     BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
+    SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS,
     VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
 };
 use rustc_hash::FxHashMap;
@@ -168,6 +169,10 @@ fn db(hegota_time: Option<u64>, validator_code: &[u8], builder_code: &[u8]) -> G
         .with_account(
             BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
             predeploy(builder_code),
+        )
+        .with_account(
+            SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS.address,
+            predeploy(stop),
         );
     GeneralizedDatabase::new(Arc::new(test_db))
 }
@@ -182,7 +187,7 @@ fn extract(db: &mut GeneralizedDatabase) -> Result<Vec<Requests>, EvmError> {
 fn hegota_appends_pq_registration_requests_after_builder_exits() {
     let requests = extract(&mut db(Some(0), &STOP_BYTECODE, &STOP_BYTECODE)).expect("ok");
 
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 8);
     assert!(matches!(requests[4], Requests::BuilderExit(_)));
     assert!(matches!(requests[5], Requests::ValidatorPqRegistration(_)));
     assert!(matches!(requests[6], Requests::BuilderPqRegistration(_)));
@@ -238,7 +243,7 @@ fn pq_registration_calls_come_from_the_system_address_with_empty_calldata() {
     let requests =
         extract(&mut db(Some(0), &CALL_PROBE_BYTECODE, &CALL_PROBE_BYTECODE)).expect("ok");
 
-    for request in &requests[5..] {
+    for request in &requests[5..7] {
         let (Requests::ValidatorPqRegistration(output) | Requests::BuilderPqRegistration(output)) =
             request
         else {

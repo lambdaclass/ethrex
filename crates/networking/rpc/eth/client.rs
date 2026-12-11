@@ -430,8 +430,9 @@ mod tests {
         (context, forkchoice_head)
     }
 
-    /// On a Hegota chain `eth_config` lists the nine system contracts of the fork,
-    /// with EIP-8483's post-quantum registration predeploys at their addresses.
+    /// On a Hegota chain `eth_config` lists the ten system contracts of the fork,
+    /// with EIP-8483's post-quantum registration predeploys and EIP-8148's set
+    /// sweep threshold predeploy at their addresses.
     #[tokio::test]
     async fn eth_config_lists_the_hegota_system_contracts() {
         let genesis: ethrex_common::types::Genesis =
@@ -449,7 +450,7 @@ mod tests {
         let contracts = config["current"]["systemContracts"]
             .as_object()
             .expect("system contracts");
-        assert_eq!(contracts.len(), 9, "{contracts:?}");
+        assert_eq!(contracts.len(), 10, "{contracts:?}");
         for (name, address) in [
             (
                 "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
@@ -458,6 +459,10 @@ mod tests {
             (
                 "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
                 "0x00001d225e8c1148b8f9c412a514727f9808ee20",
+            ),
+            (
+                "SET_SWEEP_THRESHOLD_REQUEST_PREDEPLOY_ADDRESS",
+                "0x00003560fc19181ed4576a690f3e63271f008148",
             ),
         ] {
             assert_eq!(contracts[name], serde_json::json!(address), "{name}");
