@@ -14,6 +14,7 @@ use std::{fs::File, io::BufReader, path::PathBuf};
 use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain,
+    error::{ForkChoiceElement, InvalidForkChoice},
     fork_choice::apply_fork_choice_with_deep_reorg,
     payload::{BuildPayloadArgs, create_payload},
 };
@@ -203,6 +204,50 @@ async fn reconciliation_journal_entry_reverses_to_pivot_state() {
         "the reconciliation journal entry must reverse disk to the pivot's state; \
          pre-images taken at the old chain's edge reverse to the old chain instead"
     );
+}
+
+/// An unknown finalized block with a zero safe hash is rejected once the deep-reorg apply
+/// has replayed the new head, which makes it VALID (execution-apis paris.md,
+/// engine_forkchoiceUpdatedV1, point 5). The update is not applied, and the rejection
+/// leaves nothing that stops the same update without that block from applying.
+#[tokio::test]
+async fn deep_reorg_with_unknown_finalized_block_and_zero_safe_block_is_rejected() {
+    let (store, _dir) = setup_store().await;
+    let blockchain = Blockchain::default_with_store(store.clone());
+
+    // As in `reconciliation_journal_entry_reverses_to_pivot_state`: chain B's state is
+    // reachable only through the overlay once chain A is canonical.
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let block1 = extend_fork(&store, &blockchain, &genesis_header, PIVOT, 12).await;
+    let pivot_header = block1.last().expect("block 1 built").clone();
+    let chain_b = extend_fork(&store, &blockchain, &pivot_header, CHAIN_LEN, 13).await;
+    let head_b = chain_b.last().expect("chain B non-empty").clone();
+    let (_chain_a, head_a) = chain_a_with_evicted_pivot(&store, &blockchain).await;
+
+    let result =
+        apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::random())
+            .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(InvalidForkChoice::ElementNotFound(
+                ForkChoiceElement::Finalized
+            ))
+        ),
+        "got: {result:?}"
+    );
+    assert_eq!(store.get_latest_block_header().hash(), head_a.hash());
+    assert_eq!(
+        store.get_canonical_block_hash_sync(CHAIN_LEN).unwrap(),
+        Some(head_a.hash())
+    );
+
+    apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::zero())
+        .await
+        .expect("deep reorg onto chain B");
+    assert_eq!(store.get_latest_block_header().hash(), head_b.hash());
+    assert!(store.has_state_root(head_b.state_root).unwrap());
 }
 
 /// A forkchoice update onto an already-canonical head whose state was evicted must make that
