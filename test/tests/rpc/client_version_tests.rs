@@ -47,7 +47,8 @@ async fn test_get_client_version_v1() {
     assert_eq!(client_version["code"], "EX");
     assert_eq!(client_version["name"], "ethrex");
     assert_eq!(client_version["version"], "v0.1.0");
-    assert_eq!(client_version["commit"], "abcd1234");
+    // `commit` is `DATA, 4 bytes`, which is 0x-prefixed hex (execution-apis common.md).
+    assert_eq!(client_version["commit"], "0xabcd1234");
 }
 
 #[tokio::test]
@@ -116,8 +117,8 @@ fn test_from_client_version() {
     assert_eq!(client_version.code, "EX");
     assert_eq!(client_version.name, "ethrex");
     assert_eq!(client_version.version, "v0.1.0");
-    // Commit should be truncated to 8 characters
-    assert_eq!(client_version.commit, "abc12345");
+    // Commit should be the first 4 bytes, as 0x-prefixed DATA
+    assert_eq!(client_version.commit, "0xabc12345");
 }
 
 #[test]
@@ -133,8 +134,42 @@ fn test_from_client_version_full_commit() {
 
     let client_version = ClientVersionV1::from_client_version(&cv);
 
-    // Commit should be truncated to first 8 characters (4 bytes)
-    assert_eq!(client_version.commit, "abc12345");
+    // Commit should be the first 4 bytes, as 0x-prefixed DATA
+    assert_eq!(client_version.commit, "0xabc12345");
+}
+
+fn client_version_with_commit(commit: &str) -> ClientVersionV1 {
+    ClientVersionV1::from_client_version(&ClientVersion::new(
+        "ethrex".to_string(),
+        "0.1.0".to_string(),
+        "main".to_string(),
+        commit.to_string(),
+        "x86_64-apple-darwin".to_string(),
+        "1.70.0".to_string(),
+    ))
+}
+
+#[test]
+fn test_from_client_version_commit_is_lowercase_data_whatever_the_input_prefix_or_case() {
+    assert_eq!(
+        client_version_with_commit("0xABC12345DEF67890").commit,
+        "0xabc12345"
+    );
+    assert_eq!(
+        client_version_with_commit("ABC12345DEF67890").commit,
+        "0xabc12345"
+    );
+}
+
+#[test]
+fn test_from_client_version_commit_without_four_hex_bytes_is_zero() {
+    for commit in ["", "abc123", "unknown-commit", "0x"] {
+        assert_eq!(
+            client_version_with_commit(commit).commit,
+            "0x00000000",
+            "{commit:?}"
+        );
+    }
 }
 
 #[test]
