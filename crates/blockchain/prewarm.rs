@@ -3,16 +3,20 @@
 //! After each imported block, speculatively executes top-of-mempool
 //! transactions against the new head state during the idle inter-slot gap,
 //! refreshing as new transactions arrive until the next block lands or the
-//! slot boundary passes. The warmth reaches the next block three ways: the
+//! slot boundary passes. The warmth reaches the next block four ways: the
 //! decoded per-slot `CachingDatabase` is handed to `execute_block_pipeline`
-//! when the parent state and fork match (see `Blockchain::prewarmed`), the
-//! reads populate the persistent caches underneath (RocksDB block cache,
-//! code cache), and `warm_dirty_trie_nodes_chunked` prepares authenticated,
-//! owned decoded trie nodes for the dirty accounts' and storage slots' trie
-//! paths via `Store::prepare_decoded_trie_handoff` so the merkleizer
-//! consumes decoded nodes directly. Strictly read-only:
-//! speculative execution results are discarded and never reach shared
-//! state, so a wrong prediction costs wasted I/O, never incorrect state.
+//! when the parent state and fork match (see `Blockchain::prewarmed`),
+//! per-transaction speculative execution results are staged in
+//! `PrewarmedTxMap` (reused only after validating the recorded read set,
+//! including balance floors, against the block's actual committed state, and
+//! discarded on any mismatch), the reads
+//! populate the persistent caches underneath (RocksDB block cache, code
+//! cache), and `warm_dirty_trie_nodes_chunked` prepares authenticated, owned
+//! decoded trie nodes for the dirty accounts' and storage slots' trie paths
+//! via `Store::prepare_decoded_trie_handoff` so the merkleizer consumes
+//! decoded nodes directly. Strictly read-only against storage: speculative
+//! writes never mutate persistent or canonical state, so a wrong prediction
+//! costs wasted background CPU/I/O, never incorrect state.
 
 #[cfg(feature = "rayon")]
 use crate::PrewarmedEntry;
@@ -56,14 +60,16 @@ const SLOT_DURATION_SECS: u64 = 12;
 const GAS_BUDGET_MULTIPLIER: u64 = 3;
 
 /// Stop warming this many seconds before the next slot boundary on hybrid/low-core
-/// hosts (`effective_fast_cpus() <= 12`) so the CPU exits sustained PL1/thermal load,
-/// refills turbo headroom, and finishes before `engine_newPayload` arrives.
-const PREWARM_STOP_BEFORE_SLOT_SECS_NUC: u64 = 1;
+/// hosts (`effective_fast_cpus() <= 12`). Set to `0` to match larger servers:
+/// `prewarm_pool_threads` is already bounded (`2` threads on 6-core hosts), the slot
+/// boundary (`parent_timestamp + 12s`) precedes typical block arrival (~1–2s into the
+/// slot), and `BlockWorkerChannel::send` cancels any in-flight pass upon payload enqueue.
+const PREWARM_STOP_BEFORE_SLOT_SECS_NUC: u64 = 0;
 
-/// Warming deadline for the child slot. On hybrid/low-core hosts (`<= 12` fast CPUs)
-/// stops 1s before the slot boundary to preserve PL2 turbo headroom; on larger servers
-/// stops at the slot boundary (`parent_timestamp + SLOT_DURATION_SECS`) so prewarming
-/// is finished before the block arrives (~1–2s into the slot).
+/// Warming deadline for the child slot (`parent_timestamp + SLOT_DURATION_SECS` on all
+/// hosts when `PREWARM_STOP_BEFORE_SLOT_SECS_NUC == 0`) so prewarming covers late-slot
+/// mempool arrivals while still finishing before the block arrives (~1–2s into the slot)
+/// and cancelling on payload enqueue via `BlockWorkerChannel::send`.
 fn next_slot_deadline_unix(parent_timestamp: u64) -> u64 {
     let stop_before = if ethrex_common::utils::effective_fast_cpus() <= 12 {
         PREWARM_STOP_BEFORE_SLOT_SECS_NUC
@@ -78,8 +84,8 @@ fn next_slot_deadline_unix(parent_timestamp: u64) -> u64 {
 /// Gas budget multiplier for the primary (highest-fee) prewarm tier (`1.25x` parent gas limit).
 /// Warming and trie-sweeping this tier before the `1.25x..3x` overflow tier guarantees that
 /// top-fee transactions likely to land in the next block get first claim on `PrewarmedTxMap`
-/// and constrained `PrewarmedTrieHandoff` budgets (`12,288` nodes / `16 MiB` on `<= 32 GiB`
-/// hosts) instead of being crowded out by low-fee tail transactions.
+/// and `PrewarmedTrieHandoff` budgets (`24,576` nodes / `40 MiB`) instead of being crowded
+/// out by low-fee tail transactions.
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
 const PRIMARY_TIER_GAS_NUMERATOR: u64 = 5;
 #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
@@ -2045,14 +2051,10 @@ mod tests {
 
     #[test]
     fn deadline_stops_at_or_before_slot_boundary() {
-        let stop_before = if ethrex_common::utils::effective_fast_cpus() <= 12 {
-            PREWARM_STOP_BEFORE_SLOT_SECS_NUC
-        } else {
-            0
-        };
+        assert_eq!(PREWARM_STOP_BEFORE_SLOT_SECS_NUC, 0);
         assert_eq!(
             next_slot_deadline_unix(1_700_000_000),
-            1_700_000_000 + SLOT_DURATION_SECS - stop_before
+            1_700_000_000 + SLOT_DURATION_SECS
         );
     }
 

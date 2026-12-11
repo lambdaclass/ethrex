@@ -36,11 +36,13 @@ pub const MAX_PREWARM_HANDOFF_NODES: usize = 24_576;
 pub const MAX_PREWARM_HANDOFF_BYTES: usize = 40 * 1024 * 1024;
 
 /// Constrained-RAM (`<= 32 GiB`) per-slot cap on admitted decoded trie nodes.
-pub const CONSTRAINED_PREWARM_HANDOFF_NODES: usize = 12_288;
+/// Kept at the full 24,576-node / 40 MiB budget (+24 MiB over the previous 16 MiB cap, <0.1% of
+/// 32 GiB RAM) so 32 GiB hosts do not truncate inter-slot trie warming prematurely.
+pub const CONSTRAINED_PREWARM_HANDOFF_NODES: usize = MAX_PREWARM_HANDOFF_NODES;
 
 /// Constrained-RAM (`<= 32 GiB`) per-slot cap on estimated heap bytes retained by admitted
 /// decoded trie nodes.
-pub const CONSTRAINED_PREWARM_HANDOFF_BYTES: usize = 16 * 1024 * 1024;
+pub const CONSTRAINED_PREWARM_HANDOFF_BYTES: usize = MAX_PREWARM_HANDOFF_BYTES;
 
 /// Maximum nibble depth of an unprefixed Ethereum MPT node key (`0..=64` nibbles; flat-KV
 /// leaf keys of length 65/131 and leaf terminator `16` / separator `17` are never admitted).
@@ -140,9 +142,9 @@ pub struct PrewarmedTrieHandoff {
     storage_nodes: AtomicUsize,
     bytes_used: AtomicUsize,
     /// Latched once any admission hits `HandoffInsertOutcome::BudgetFull` so `has_budget()`
-    /// stops returning `true` when `bytes_used` sits slightly below `max_bytes` (e.g. `16,383 /
-    /// 16,384 KiB` on constrained hosts), stopping further trie-handoff sweeps cleanly without
-    /// issuing wasted RocksDB reads.
+    /// stops returning `true` when `bytes_used` sits slightly below `max_bytes` (e.g. `40,959 /
+    /// 40,960 KiB`), stopping further trie-handoff sweeps cleanly without issuing wasted RocksDB
+    /// reads.
     budget_exhausted: AtomicBool,
     max_nodes: usize,
     max_bytes: usize,
@@ -2869,5 +2871,18 @@ mod tests {
             !handoff.has_budget(),
             "budget_exhausted latch must flip has_budget() false immediately after BudgetFull"
         );
+    }
+
+    #[test]
+    fn constrained_host_handoff_uses_full_slot_budget() {
+        let root = H256::from_low_u64_be(42);
+        let constrained = PrewarmedTrieHandoff::for_host(root, true);
+        let unconstrained = PrewarmedTrieHandoff::for_host(root, false);
+        assert_eq!(CONSTRAINED_PREWARM_HANDOFF_NODES, 24_576);
+        assert_eq!(CONSTRAINED_PREWARM_HANDOFF_BYTES, 40 * 1024 * 1024);
+        assert_eq!(constrained.max_nodes, CONSTRAINED_PREWARM_HANDOFF_NODES);
+        assert_eq!(constrained.max_bytes, CONSTRAINED_PREWARM_HANDOFF_BYTES);
+        assert_eq!(constrained.max_nodes, unconstrained.max_nodes);
+        assert_eq!(constrained.max_bytes, unconstrained.max_bytes);
     }
 }

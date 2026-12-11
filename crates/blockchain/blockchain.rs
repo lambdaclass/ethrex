@@ -10950,16 +10950,17 @@ struct MerkleWorkerBudgets {
 impl MerkleWorkerBudgets {
     fn for_host(fast_cpus: usize, pool_threads: usize) -> Self {
         let drain = fast_cpus.min(pool_threads).clamp(1, 16);
-        let exec_post_warm = if fast_cpus <= 8 {
+        let exec_post_warm = if fast_cpus <= 4 {
             (fast_cpus / 2).clamp(1, drain)
         } else {
             fast_cpus.saturating_sub(2).clamp(1, drain)
         };
-        let exec_warming = if fast_cpus <= 6 {
-            1.min(exec_post_warm)
-        } else {
-            (fast_cpus / 2).clamp(2, 10).min(exec_post_warm)
-        };
+        let exec_warming = match fast_cpus {
+            0..=4 => 1,
+            5..=6 => 2,
+            _ => (fast_cpus / 2).clamp(2, 10),
+        }
+        .min(exec_post_warm);
         Self {
             exec_warming,
             exec_post_warm,
@@ -11059,7 +11060,7 @@ impl Wave1DoneSignal for WarmingSignal {
 fn pick_shard(candidates: u16, preferred: u8, rr_cursor: u8, use_affinity: bool) -> u8 {
     debug_assert_ne!(candidates, 0);
     // Only prefer a worker's home shard when all 16 shards can run simultaneously (`budget == 16`),
-    // where starvation is impossible. Under any tighter budget (e.g. SIGMA's 1-worker warming or
+    // where starvation is impossible. Under any tighter budget (e.g. SIGMA's 2-worker warming or
     // 6-worker drain), strict round-robin prevents a busy shard from starving peers.
     if use_affinity && preferred < 16 && (candidates & (1u16 << preferred)) != 0 {
         return preferred;
@@ -16506,7 +16507,7 @@ mod tests {
             let counters = Arc::new(SubtrieTestCounters::default());
             let warming_done = WarmingSignal::new(false);
             let budgets = MerkleWorkerBudgets::for_host(6, 6);
-            assert_eq!(budgets.exec_warming, 1);
+            assert_eq!(budgets.exec_warming, 2);
             let scheduler = Arc::new(MerkleScheduler::new(
                 trie_ctx.clone(),
                 budgets,
@@ -16988,11 +16989,35 @@ mod tests {
             }
         );
         assert_eq!(
-            MerkleWorkerBudgets::for_host(6, 6),
+            MerkleWorkerBudgets::for_host(4, 4),
             MerkleWorkerBudgets {
                 exec_warming: 1,
+                exec_post_warm: 2,
+                drain: 4,
+            }
+        );
+        assert_eq!(
+            MerkleWorkerBudgets::for_host(5, 5),
+            MerkleWorkerBudgets {
+                exec_warming: 2,
                 exec_post_warm: 3,
+                drain: 5,
+            }
+        );
+        assert_eq!(
+            MerkleWorkerBudgets::for_host(6, 6),
+            MerkleWorkerBudgets {
+                exec_warming: 2,
+                exec_post_warm: 4,
                 drain: 6,
+            }
+        );
+        assert_eq!(
+            MerkleWorkerBudgets::for_host(8, 8),
+            MerkleWorkerBudgets {
+                exec_warming: 4,
+                exec_post_warm: 6,
+                drain: 8,
             }
         );
         assert_eq!(
@@ -17011,6 +17036,16 @@ mod tests {
                 drain: 16,
             }
         );
+        let mut prev = MerkleWorkerBudgets::for_host(1, 16);
+        for cpus in 2..=32 {
+            let cur = MerkleWorkerBudgets::for_host(cpus, 16);
+            assert!(cur.exec_warming <= cur.exec_post_warm);
+            assert!(cur.exec_post_warm <= cur.drain);
+            assert!(cur.exec_warming >= prev.exec_warming);
+            assert!(cur.exec_post_warm >= prev.exec_post_warm);
+            assert!(cur.drain >= prev.drain);
+            prev = cur;
+        }
 
         for (label, num_threads, budgets) in [
             (
@@ -17026,8 +17061,8 @@ mod tests {
                 "sigma_6t",
                 6usize,
                 MerkleWorkerBudgets {
-                    exec_warming: 1,
-                    exec_post_warm: 3,
+                    exec_warming: 2,
+                    exec_post_warm: 4,
                     drain: 6,
                 },
             ),
@@ -22565,8 +22600,8 @@ mod fcu_pool_maintenance_tests {
         assert_eq!(
             budgets,
             MerkleWorkerBudgets {
-                exec_warming: 1,
-                exec_post_warm: 3,
+                exec_warming: 2,
+                exec_post_warm: 4,
                 drain: 6,
             }
         );
@@ -22600,21 +22635,21 @@ mod fcu_pool_maintenance_tests {
         {
             let sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
             let mut st = sched.state.lock().unwrap();
-            st.sleeping_workers = 5;
+            st.sleeping_workers = 6;
             st.urgent_mask = 0xFFFF;
-            // ExecWarming budget = 1: wakes exactly 1, second call deduplicated by `pending_wakes`.
-            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(1));
-            assert_eq!(st.pending_wakes, 1);
+            // ExecWarming budget = 2: wakes exactly 2, second call deduplicated by `pending_wakes`.
+            assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(2));
+            assert_eq!(st.pending_wakes, 2);
             assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
-            // Promote to ExecPostWarm (budget = 3): wakes exactly 2 more (not `All`).
+            // Promote to ExecPostWarm (budget = 4): wakes exactly 2 more (not `All`).
             st.phase = SchedulerPhase::ExecPostWarm;
             assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::One(2));
-            assert_eq!(st.pending_wakes, 3);
+            assert_eq!(st.pending_wakes, 4);
             assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
             // Promote to Drain (budget = 6) with 2 unnotified sleepers left: wakes all 2 in 1 `All`.
             st.phase = SchedulerPhase::Drain;
             assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::All);
-            assert_eq!(st.pending_wakes, 5);
+            assert_eq!(st.pending_wakes, 6);
             assert_eq!(sched.plan_worker_wakes(&mut st), WorkerWakePlan::None);
         }
 
@@ -22677,15 +22712,15 @@ mod fcu_pool_maintenance_tests {
             "all 6 workers and coordinator parked",
         );
 
-        // ExecWarming (budget = 1): notify 8 urgent shards -> wakes EXACTLY 1 worker.
+        // ExecWarming (budget = 2): notify 8 urgent shards -> wakes EXACTLY 2 workers.
         sched.notify_urgent_mask(0x00FF);
         wait_for(
-            &|| active_at_gate.load(Ordering::Acquire) == 1,
-            "1 worker active in ExecWarming",
+            &|| active_at_gate.load(Ordering::Acquire) == 2,
+            "2 workers active in ExecWarming",
         );
         assert_eq!(
             sched.test_worker_notify_one_calls.load(Ordering::Acquire),
-            1
+            2
         );
         assert_eq!(
             sched.test_worker_notify_all_calls.load(Ordering::Acquire),
@@ -22698,41 +22733,41 @@ mod fcu_pool_maintenance_tests {
             0
         );
 
-        // At budget (1/1): 50 urgent bursts MUST emit ZERO additional wakeups!
+        // At budget (2/2): 50 urgent bursts MUST emit ZERO additional wakeups!
         for _ in 0..50 {
             sched.notify_urgent_mask(0xFFFF);
         }
         assert_eq!(
             sched.test_worker_notify_one_calls.load(Ordering::Acquire),
-            1
+            2
         );
         assert_eq!(
             sched.test_worker_notify_all_calls.load(Ordering::Acquire),
             0
         );
 
-        // Promote ExecWarming (1) -> ExecPostWarm (3): wakes EXACTLY 2 more workers via `notify_one`.
+        // Promote ExecWarming (2) -> ExecPostWarm (4): wakes EXACTLY 2 more workers via `notify_one`.
         sched.notify_warming_done();
         wait_for(
-            &|| active_at_gate.load(Ordering::Acquire) == 3,
-            "3 workers active in ExecPostWarm",
+            &|| active_at_gate.load(Ordering::Acquire) == 4,
+            "4 workers active in ExecPostWarm",
         );
         assert_eq!(
             sched.test_worker_notify_one_calls.load(Ordering::Acquire),
-            3
+            4
         );
         assert_eq!(
             sched.test_worker_notify_all_calls.load(Ordering::Acquire),
             0
         );
 
-        // At ExecPostWarm budget (3/3): 50 urgent bursts MUST emit ZERO additional wakeups!
+        // At ExecPostWarm budget (4/4): 50 urgent bursts MUST emit ZERO additional wakeups!
         for _ in 0..50 {
             sched.notify_urgent_mask(0xFFFF);
         }
         assert_eq!(
             sched.test_worker_notify_one_calls.load(Ordering::Acquire),
-            3
+            4
         );
         assert_eq!(
             sched.test_worker_notify_all_calls.load(Ordering::Acquire),
@@ -22740,7 +22775,7 @@ mod fcu_pool_maintenance_tests {
         );
         assert!(!coord_done.load(Ordering::Acquire));
 
-        // Promote ExecPostWarm (3) -> Drain (6): wakes all 3 remaining sleepers via 1 `notify_all`.
+        // Promote ExecPostWarm (4) -> Drain (6): wakes all 2 remaining sleepers via 1 `notify_all`.
         sched.enter_drain();
         wait_for(
             &|| active_at_gate.load(Ordering::Acquire) == 6,
@@ -22748,7 +22783,7 @@ mod fcu_pool_maintenance_tests {
         );
         assert_eq!(
             sched.test_worker_notify_one_calls.load(Ordering::Acquire),
-            3
+            4
         );
         assert_eq!(
             sched.test_worker_notify_all_calls.load(Ordering::Acquire),
