@@ -518,7 +518,8 @@ async fn fcu_v4_rejects_target_gas_limit_absent() {
     );
 }
 
-// V4 attributes for a pre-Amsterdam timestamp are still rejected outright.
+// V4 attributes for a pre-Amsterdam timestamp are answered with `-38005: Unsupported
+// fork` (execution-apis amsterdam.md, engine_forkchoiceUpdatedV4, check 1.2).
 #[tokio::test]
 async fn fcu_v4_rejects_pre_amsterdam_timestamp() {
     // execution-api.json has no amsterdamTime, so the chain is pre-Amsterdam.
@@ -531,10 +532,8 @@ async fn fcu_v4_rejects_pre_amsterdam_timestamp() {
         .await
         .expect_err("FCU V4 must reject pre-Amsterdam attributes");
 
-    assert!(
-        matches!(err, RpcErr::InvalidPayloadAttributes(_)),
-        "got: {err:?}"
-    );
+    assert!(matches!(err, RpcErr::UnsupportedFork(_)), "got: {err:?}");
+    assert_eq!(RpcErrorMetadata::from(err).code, -38005);
 }
 
 // At the Amsterdam activation timestamp, engine_forkchoiceUpdatedV3 must reject

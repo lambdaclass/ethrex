@@ -1112,13 +1112,9 @@ fn validate_attributes_v4(
     head_block: &BlockHeader,
     context: &RpcApiContext,
 ) -> Result<(), RpcErr> {
-    // Similar validation to V3
+    // Same order as V3: the structure (-38003), then the fork (-38005), as
+    // execution-apis amsterdam.md (engine_forkchoiceUpdatedV4, checks 1.1 and 1.2) lists them.
     let chain_config = context.storage.get_chain_config();
-    if !chain_config.is_amsterdam_activated(attributes.timestamp) {
-        return Err(RpcErr::InvalidPayloadAttributes(
-            "V4 payload attributes used for pre-Amsterdam timestamp".to_string(),
-        ));
-    }
     if attributes.withdrawals.is_none() {
         return Err(RpcErr::InvalidPayloadAttributes(
             "V4 payload attributes missing withdrawals".to_string(),
@@ -1127,6 +1123,11 @@ fn validate_attributes_v4(
     if attributes.parent_beacon_block_root.is_none() {
         return Err(RpcErr::InvalidPayloadAttributes(
             "V4 payload attributes missing parent_beacon_block_root".to_string(),
+        ));
+    }
+    if !chain_config.is_amsterdam_activated(attributes.timestamp) {
+        return Err(RpcErr::UnsupportedFork(
+            "forkChoiceV4 used to build pre-Amsterdam payload".to_string(),
         ));
     }
     // execution-apis#796: target_gas_limit is required on V4 and enforced at
