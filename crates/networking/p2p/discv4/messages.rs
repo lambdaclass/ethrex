@@ -17,6 +17,9 @@ use secp256k1::{
 };
 use std::{convert::Into, io::ErrorKind};
 
+/// The maximum size of any discv4 packet, in bytes.
+pub const MAX_PACKET_SIZE: usize = 1280;
+
 #[derive(Debug, thiserror::Error)]
 pub enum PacketDecodeErr {
     #[error("RLP decoding error")]
@@ -55,7 +58,7 @@ impl Packet {
         let signature_len = 65;
         let header_size = hash_len + signature_len; // 97
 
-        if encoded_packet.len() < header_size + 1 {
+        if encoded_packet.len() < header_size + 1 || encoded_packet.len() > MAX_PACKET_SIZE {
             return Err(PacketDecodeErr::InvalidSize);
         };
 
@@ -532,5 +535,46 @@ impl RLPEncode for ENRResponseMessage {
             .encode_field(&self.request_hash)
             .encode_field(&self.node_record)
             .finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv6Addr};
+
+    fn neighbors_packet(node_count: usize) -> Vec<u8> {
+        let signer = SecretKey::from_slice(&[1; 32]).unwrap();
+        let nodes = (0..node_count)
+            .map(|i| {
+                Node::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i as u16 + 1)),
+                    30303,
+                    30303,
+                    H512::repeat_byte(i as u8 + 1),
+                )
+            })
+            .collect();
+        let message = Message::Neighbors(NeighborsMessage::new(nodes, u64::from(u32::MAX)));
+        let mut buf = vec![];
+        message.encode_with_header(&mut buf, &signer);
+        buf
+    }
+
+    #[test]
+    fn packet_of_at_most_1280_bytes_is_decoded() {
+        let packet = neighbors_packet(12);
+        assert!(packet.len() <= MAX_PACKET_SIZE);
+        assert!(Packet::decode(&packet).is_ok());
+    }
+
+    #[test]
+    fn packet_over_1280_bytes_is_rejected() {
+        let packet = neighbors_packet(13);
+        assert!(packet.len() > MAX_PACKET_SIZE);
+        assert!(matches!(
+            Packet::decode(&packet),
+            Err(PacketDecodeErr::InvalidSize)
+        ));
     }
 }
