@@ -2768,11 +2768,14 @@ pub fn validate_batch(wrapper: &RpcRequestWrapper) -> Option<Value> {
 /// The error for a batch whose `eth_getProof` calls ask for more storage keys in total
 /// than one call may. Each call is held to the cap on its own, but a batch runs every
 /// call and keeps every response, so without this one batch of individually valid calls
-/// could still ask for hundreds of thousands of proofs.
+/// could still ask for hundreds of thousands of proofs. A call over the cap on its own
+/// is left out of the total: its parser refuses it with -32602 and its own id before
+/// any trie work, so it costs the batch nothing.
 pub(crate) fn batch_proof_keys_error(requests: &[RpcRequest]) -> Option<RpcErr> {
     let keys = requests
         .iter()
         .map(eth::account::proof_storage_key_count)
+        .filter(|&keys| keys <= eth::account::MAX_PROOF_STORAGE_KEYS)
         .fold(0usize, usize::saturating_add);
     (keys > eth::account::MAX_PROOF_STORAGE_KEYS).then(|| {
         RpcErr::LimitExceeded(format!(
@@ -4736,6 +4739,42 @@ mod tests {
 
         let at_cap: RpcRequestWrapper = serde_json::from_str(&proof_batch(&[half, half])).unwrap();
         assert!(validate_batch(&at_cap).is_none());
+    }
+
+    /// A call over the per-call cap is left to its own parser, so it does not count
+    /// towards the batch total; the calls within the cap are still held to it together.
+    #[test]
+    fn batch_key_total_leaves_out_get_proofs_over_the_cap_on_their_own() {
+        use crate::eth::account::MAX_PROOF_STORAGE_KEYS;
+        let half = MAX_PROOF_STORAGE_KEYS / 2;
+        let alone: RpcRequestWrapper =
+            serde_json::from_str(&proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1])).unwrap();
+        assert!(validate_batch(&alone).is_none());
+
+        let within: RpcRequestWrapper =
+            serde_json::from_str(&proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1, half, half])).unwrap();
+        assert!(validate_batch(&within).is_none());
+
+        let over: RpcRequestWrapper =
+            serde_json::from_str(&proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1, half + 1, half]))
+                .unwrap();
+        let error = validate_batch(&over).expect("over the cap in total");
+        assert_eq!(error["error"]["code"], -32005, "{error}");
+    }
+
+    /// A one-call batch over the per-call cap gets the same -32602 as the call on its
+    /// own, answered under the call's id.
+    #[tokio::test]
+    async fn http_batch_of_one_get_proof_over_the_key_cap_gets_invalid_params() {
+        use crate::eth::account::MAX_PROOF_STORAGE_KEYS;
+        let storage = Store::new("temp.db", EngineType::InMemory).expect("in-memory store");
+        let context = default_context_with_storage(storage).await;
+        let body = proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1]);
+        let response = crate::test_utils::call_http(&context, body).await;
+        let responses = response.as_array().expect("a batch gets an array");
+        assert_eq!(responses.len(), 1, "{response}");
+        assert_eq!(responses[0]["id"], 0, "{response}");
+        assert_eq!(responses[0]["error"]["code"], -32602, "{response}");
     }
 
     #[tokio::test]
