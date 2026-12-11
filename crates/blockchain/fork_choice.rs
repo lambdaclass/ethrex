@@ -144,6 +144,19 @@ async fn apply_fork_choice_with_hook(
         check_order(&finalized_res, &safe_res, ForkChoiceElement::Finalized)?;
     }
 
+    // With a zero safe hash the order check above is skipped, but an unknown finalized
+    // block still cannot belong to the head's chain (execution-apis paris.md,
+    // engine_forkchoiceUpdatedV1, point 5). A known one is checked for connection below.
+    if !finalized_hash.is_zero()
+        && safe_hash.is_zero()
+        && finalized_res.is_none()
+        && head_res.is_some()
+    {
+        return Err(InvalidForkChoice::ElementNotFound(
+            ForkChoiceElement::Finalized,
+        ));
+    }
+
     let Some(head) = head_res else {
         return Err(InvalidForkChoice::Syncing);
     };

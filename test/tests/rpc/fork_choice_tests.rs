@@ -587,6 +587,44 @@ async fn forkchoice_updated_v3_rejects_amsterdam_payload_attributes() {
     assert!(matches!(err, ethrex_rpc::utils::RpcErr::UnsupportedFork(_)));
 }
 
+/// A store holding the genesis block and a block 1 built on it that is not canonical yet.
+async fn store_with_unapplied_block_1() -> (Store, Block) {
+    let store = test_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let block_1 = new_block(&store, &genesis_header).await;
+    Blockchain::default_with_store(store.clone())
+        .add_block(block_1.clone())
+        .unwrap();
+    (store, block_1)
+}
+
+// An unknown finalized block cannot belong to the chain of a VALID head, whether or not
+// the safe block hash is zero: `-38002: Invalid forkchoice state` (execution-apis
+// paris.md, engine_forkchoiceUpdatedV1, point 5).
+#[tokio::test]
+async fn fcu_with_unknown_finalized_block_and_zero_safe_block_is_invalid_forkchoice_state() {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+
+    let err = ForkChoiceUpdatedV3::call(
+        &fcu_v3_request(block_1.hash(), H256::zero(), H256::random()),
+        context.clone(),
+    )
+    .await
+    .expect_err("an unknown finalized block must be rejected");
+
+    assert!(
+        matches!(err, RpcErr::InvalidForkChoiceState(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(RpcErrorMetadata::from(err).code, -38002);
+    assert_eq!(
+        store.get_latest_block_number().unwrap(),
+        0,
+        "an invalid forkchoice state must not be applied"
+    );
+}
+
 // ── eth/72 (EIP-8070) custodyColumns: parse_v4 / parse_custody_columns /
 // apply_custody_update ───────────────────────────────────────────────────────
 //
