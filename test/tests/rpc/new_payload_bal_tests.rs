@@ -18,6 +18,21 @@ async fn fresh_context() -> TestContext {
     default_context_with_storage(store).await
 }
 
+/// A context on the `l1-bal.json` genesis, which activates Amsterdam at timestamp 0.
+async fn amsterdam_context() -> TestContext {
+    let genesis = ethrex_common::types::Genesis::try_from(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../fixtures/genesis/l1-bal.json"
+    )))
+    .expect("load l1-bal genesis");
+    let mut store = Store::new("test", EngineType::InMemory).expect("store");
+    store
+        .add_initial_state(genesis)
+        .await
+        .expect("add genesis state");
+    default_context_with_storage(store).await
+}
+
 /// Build the 4-element engine_newPayloadV5 params with the given `blockAccessList`
 /// JSON value spliced into an otherwise well-formed payload object.
 fn v5_params(bal: Option<Value>) -> Option<Vec<Value>> {
@@ -47,11 +62,18 @@ fn v5_params(bal: Option<Value>) -> Option<Vec<Value>> {
 
 /// amsterdam.md newPayloadV5 spec 3: a `blockAccessList` that is well-formed DATA but
 /// not a valid RLP encoding of the BAL MUST produce
-/// `{status: INVALID, latestValidHash: null}` — a payload status, not -32602.
+/// `{status: INVALID, latestValidHash: null}` — a payload status, not -32602. The fork
+/// (spec 1) and the other payload fields are checked first, so the payload is otherwise
+/// a complete Amsterdam one.
 #[tokio::test]
 async fn undecodable_bal_returns_invalid_status_not_an_error() {
     // 0xde opens a 30-byte RLP list but only 3 bytes follow: valid DATA, invalid RLP.
-    let params = v5_params(Some(json!("0xdeadbeef")));
+    let mut params = v5_params(Some(json!("0xdeadbeef")));
+    let payload = &mut params.as_mut().expect("params")[0];
+    payload["withdrawals"] = json!([]);
+    payload["blobGasUsed"] = json!("0x0");
+    payload["excessBlobGas"] = json!("0x0");
+    payload["slotNumber"] = json!("0x0");
 
     let request = NewPayloadV5Request::parse(&raw_params(&params)).expect("parse must not fail");
     assert!(
@@ -59,7 +81,7 @@ async fn undecodable_bal_returns_invalid_status_not_an_error() {
         "the BAL must be flagged undecodable"
     );
 
-    let ctx = fresh_context().await;
+    let ctx = amsterdam_context().await;
     let response = request
         .handle(ctx.clone())
         .await
