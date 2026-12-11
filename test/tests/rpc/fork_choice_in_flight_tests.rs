@@ -1014,10 +1014,15 @@ async fn forged_payloads_claiming_the_head_hash_leave_nothing_that_holds_up_the_
     assert_nothing_registered(&context, head);
 
     // Through the raw-body V3 path, which rejects the block's fork before it decodes
-    // the transaction that is not valid RLP.
+    // the transaction that is not valid RLP. Without its slotNumber, which V3 checks
+    // for before the fork, the payload has the fields V3 takes.
     let mut payload = serde_json::to_value(ExecutionPayload::from_block(block.clone(), None))
         .expect("payload to json");
     payload["transactions"] = json!(["0x01"]);
+    payload
+        .as_object_mut()
+        .expect("payload object")
+        .remove("slotNumber");
     let response = call_authrpc(
         &context,
         auth,
@@ -1030,9 +1035,12 @@ async fn forged_payloads_claiming_the_head_hash_leave_nothing_that_holds_up_the_
     assert_eq!(response["error"]["code"], -38005, "got {response}");
     assert_nothing_registered(&context, head);
 
-    // Through the V4 handler, which rejects the block's fork after reading its hash.
+    // Through the V4 handler, which rejects the block's fork, again without the
+    // slotNumber it checks for first.
+    let mut payload = ExecutionPayload::from_block(block.clone(), None);
+    payload.slot_number = None;
     let wrong_version = NewPayloadV4Request {
-        payload: ExecutionPayload::from_block(block.clone(), None),
+        payload,
         expected_blob_versioned_hashes: Vec::new(),
         parent_beacon_block_root: H256::zero(),
         execution_requests: Vec::new(),

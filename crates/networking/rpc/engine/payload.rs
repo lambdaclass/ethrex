@@ -224,11 +224,11 @@ impl NewPayloadV3Request {
         context: RpcApiContext,
         ingress_at: Option<std::time::Instant>,
     ) -> Result<Value, RpcErr> {
-        // The fork and the payload fields are checked before the transactions are decoded:
-        // an INVALID status answers only a payload that passed them (execution-apis
-        // cancun.md, engine_newPayloadV3, points 1 and 2).
-        validate_fork(self.payload.timestamp, Fork::Cancun, &context)?;
+        // The payload fields, then the fork, are checked before the transactions are
+        // decoded: an INVALID status answers only a payload that passed them (execution-apis
+        // cancun.md, engine_newPayloadV3, points 1 and 2, in that order).
         validate_execution_payload_v3(&self.payload)?;
+        validate_fork(self.payload.timestamp, Fork::Cancun, &context)?;
         // A forkchoice update for this block waits for this request from here on.
         let receiving = context
             .block_worker_channel
@@ -344,11 +344,11 @@ impl NewPayloadV4Request {
         // validate the received requests
         validate_execution_requests(&self.execution_requests)?;
 
-        // The fork and the payload fields are checked before the transactions are decoded,
-        // as in engine_newPayloadV3.
-        check_new_payload_v4_fork(self.payload.timestamp, &context)?;
+        // The payload fields, then the fork, are checked before the transactions are
+        // decoded, as in engine_newPayloadV3.
         // We use v3 since the execution payload remains the same.
         validate_execution_payload_v3(&self.payload)?;
+        check_new_payload_v4_fork(self.payload.timestamp, &context)?;
 
         // A pre-Amsterdam header that carries block_access_list_hash produces a
         // block_hash that won't match the one ethrex reconstructs (the field is
@@ -1957,15 +1957,16 @@ pub(crate) fn decode_preparsed_new_payload_v3_v4(
         None
     };
 
-    // The fork and the payload fields are checked before the transactions are decoded,
+    // The payload fields, then the fork, are checked before the transactions are decoded,
     // as the standard handlers do. Transactions that are not hex fail the standard
     // handler's parse first, so they are reported as `"payload"` here too.
-    let pre_decode_checks = if is_v4 {
-        check_new_payload_v4_fork(borrowed.timestamp, context)
-    } else {
-        validate_fork(borrowed.timestamp, Fork::Cancun, context)
-    }
-    .and_then(|()| validate_borrowed_payload_v3(&borrowed));
+    let pre_decode_checks = validate_borrowed_payload_v3(&borrowed).and_then(|()| {
+        if is_v4 {
+            check_new_payload_v4_fork(borrowed.timestamp, context)
+        } else {
+            validate_fork(borrowed.timestamp, Fork::Cancun, context)
+        }
+    });
     if let Err(err) = pre_decode_checks {
         if has_invalid_tx_hex(&borrowed.transactions) {
             return Err(RpcErr::WrongParam("payload".to_string()));
@@ -5500,5 +5501,77 @@ mod tests {
         )
         .await;
         assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+
+    /// newPayload V3 and V4 check the payload fields (-32602) before the fork (-38005), so
+    /// a payload for an unsupported fork that misses a required field is answered -32602,
+    /// by the standard handler and on the raw-body path alike (execution-apis cancun.md,
+    /// engine_newPayloadV3, points 1 and 2, which prague.md keeps for
+    /// engine_newPayloadV4).
+    #[tokio::test]
+    async fn new_payload_v3_v4_answer_a_missing_field_before_an_unsupported_fork() {
+        let counters = Arc::new(crate::rpc::StreamingParseCounters::default());
+        crate::rpc::STREAMING_PARSE_COUNTERS
+            .scope(Arc::clone(&counters), async move {
+                let single_pass_hits = || {
+                    counters
+                        .single_pass_hits
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                };
+                let payload = serde_json::json!(ExecutionPayload {
+                    timestamp: 12,
+                    ..v4_payload()
+                });
+                let blob_hashes = serde_json::json!(Vec::<H256>::new());
+                let beacon_root = serde_json::json!(H256::zero());
+                let no_requests = serde_json::json!(Vec::<EncodedRequests>::new());
+                // V3 is the wrong version on a chain at Osaka, and V4 on one at Amsterdam.
+                let cases = [
+                    ("engine_newPayloadV3", Vec::new(), false),
+                    ("engine_newPayloadV4", vec![no_requests], true),
+                ];
+
+                for (method, requests, amsterdam) in cases {
+                    let params_with = |payload: Value| {
+                        [payload, blob_hashes.clone(), beacon_root.clone()]
+                            .into_iter()
+                            .chain(requests.clone())
+                            .collect::<Vec<_>>()
+                    };
+
+                    // With every field present, the fork is what fails.
+                    let response = engine_response_on_both_paths(
+                        method,
+                        &params_with(payload.clone()),
+                        amsterdam,
+                    )
+                    .await;
+                    assert_eq!(response["error"]["code"], -38005, "{method}: {response}");
+
+                    for field in ["withdrawals", "blobGasUsed", "excessBlobGas"] {
+                        let mut incomplete = payload.clone();
+                        incomplete.as_object_mut().unwrap().remove(field);
+                        let hits_before = single_pass_hits();
+
+                        let response = engine_response_on_both_paths(
+                            method,
+                            &params_with(incomplete),
+                            amsterdam,
+                        )
+                        .await;
+
+                        assert_eq!(
+                            single_pass_hits(),
+                            hits_before + 1,
+                            "{method} without {field} must take the raw-body path"
+                        );
+                        assert_eq!(
+                            response["error"]["code"], -32602,
+                            "{method} without {field}: {response}"
+                        );
+                    }
+                }
+            })
+            .await;
     }
 }
