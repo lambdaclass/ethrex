@@ -78,16 +78,25 @@ impl ForkId {
         let (block_number_based_forks, timestamp_based_forks) =
             chain_config.gather_forks(genesis_header);
 
-        // Determine whether to compare the remote fork_next using a block number or a timestamp.
-        let head = if head_timestamp >= TIMESTAMP_THRESHOLD {
-            head_timestamp
-        } else {
-            latest_block_number
-        };
-
         if remote.fork_hash == self.fork_hash {
-            // validation rule #1
-            if remote.fork_next <= head && remote.fork_next != 0 {
+            // validation rule #1: compare the remote FORK_NEXT with the local head of the
+            // local fork phase. Forks by block all precede forks by timestamp (EIP-6122), so
+            // while a fork by block is still ahead (or no fork by timestamp is scheduled) the
+            // head is the block number, and a FORK_NEXT above the threshold is a timestamp.
+            // Once every fork by block has passed, the head is the timestamp, and a FORK_NEXT
+            // by block number is passed as well.
+            let in_block_phase = timestamp_based_forks.is_empty()
+                || block_number_based_forks
+                    .iter()
+                    .any(|&fork| latest_block_number < fork);
+            let passed = if in_block_phase {
+                remote.fork_next <= latest_block_number
+                    || (remote.fork_next > TIMESTAMP_THRESHOLD
+                        && remote.fork_next <= head_timestamp)
+            } else {
+                remote.fork_next <= head_timestamp
+            };
+            if remote.fork_next != 0 && passed {
                 debug!("Future fork already passed locally.");
                 return false;
             }
@@ -589,6 +598,76 @@ mod tests {
         );
         assert!(!result_a);
         assert!(!result_b);
+    }
+
+    #[test]
+    fn block_fork_next_compared_with_head_number() {
+        let (genesis, genesis_header) = get_sepolia_genesis();
+        let genesis_time = genesis_header.timestamp;
+        let test_cases: Vec<TestCase> = vec![
+            // Local and remote at genesis, the next fork at block 1735371: not passed yet.
+            TestCase {
+                head: 0,
+                time: genesis_time,
+                fork_id: ForkId {
+                    fork_hash: H32::from_str("0xfe3366e7").unwrap(),
+                    fork_next: 1735371,
+                },
+                is_valid: true,
+            },
+            // Local at block 1000, the remote announces a fork at block 100: passed locally.
+            TestCase {
+                head: 1000,
+                time: genesis_time + 12_000,
+                fork_id: ForkId {
+                    fork_hash: H32::from_str("0xfe3366e7").unwrap(),
+                    fork_next: 100,
+                },
+                is_valid: false,
+            },
+        ];
+        assert_test_cases(test_cases, genesis.config, genesis_header);
+    }
+
+    #[test]
+    fn fork_next_compared_with_head_timestamp_after_block_forks() {
+        let (genesis, genesis_header) = get_sepolia_genesis();
+        // Local past every fork by block (the last at 1735371) and at Shanghai (1677557088):
+        // the comparison head is the timestamp.
+        let test_cases: Vec<TestCase> = vec![
+            // The remote announces a fork at block 2000000: passed locally, since every
+            // fork by block precedes the forks by timestamp.
+            TestCase {
+                head: 1735372,
+                time: 1677557088,
+                fork_id: ForkId {
+                    fork_hash: H32::from_str("0xf7f9bc08").unwrap(),
+                    fork_next: 2_000_000,
+                },
+                is_valid: false,
+            },
+            // The remote announces a fork at a timestamp already passed locally.
+            TestCase {
+                head: 1735372,
+                time: 1677557089,
+                fork_id: ForkId {
+                    fork_hash: H32::from_str("0xf7f9bc08").unwrap(),
+                    fork_next: 1677557089,
+                },
+                is_valid: false,
+            },
+            // The remote announces a fork at a future timestamp: not passed yet.
+            TestCase {
+                head: 1735372,
+                time: 1677557088,
+                fork_id: ForkId {
+                    fork_hash: H32::from_str("0xf7f9bc08").unwrap(),
+                    fork_next: 1_800_000_000,
+                },
+                is_valid: true,
+            },
+        ];
+        assert_test_cases(test_cases, genesis.config, genesis_header);
     }
 
     #[test]
