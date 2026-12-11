@@ -114,7 +114,9 @@ fn invalid_issued_at_claim(token_data: TokenData<Claims>) -> Result<bool, Authen
         .duration_since(UNIX_EPOCH)
         .map_err(|_| AuthenticationError::InvalidIssuedAtClaim)?
         .as_secs();
-    Ok((now as i64 - token_data.claims.iat as i64).abs() > 60)
+    // Unsigned distance: any `iat` a token carries, up to u64::MAX, compares without
+    // overflowing or wrapping.
+    Ok(now.abs_diff(token_data.claims.iat as u64) > 60)
 }
 
 #[cfg(test)]
@@ -257,5 +259,29 @@ mod tests {
         .unwrap();
         let res_future = JwtVerifier::new(&secret).validate(&token_future);
         assert!(res_future.is_ok());
+    }
+
+    #[test]
+    fn test_iat_two_to_the_63_seconds_ahead_fails() {
+        // `iat - now` is 2^63, one past i64::MAX. Signed arithmetic on it overflows, or
+        // wraps to i64::MIN, whose `abs()` is still negative and fits the 60-second window.
+        let secret = Bytes::from("my_secret_key");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let faulty_claims = Claims {
+            iat: now.wrapping_add(1 << 63) as usize,
+            id: None,
+            clv: None,
+        };
+        let token = encode(
+            &Header::default(),
+            &faulty_claims,
+            &EncodingKey::from_secret(&secret),
+        )
+        .unwrap();
+        let res = JwtVerifier::new(&secret).validate(&token);
+        assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
     }
 }
