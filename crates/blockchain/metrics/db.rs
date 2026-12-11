@@ -20,6 +20,7 @@ pub struct MetricsDB {
     cf_live_data_bytes: IntGaugeVec,
     cf_num_keys: IntGaugeVec,
     cf_num_files: IntGaugeVec,
+    cf_l0_files: IntGaugeVec,
     cf_blob_bytes: IntGaugeVec,
     cf_pending_compaction_bytes: IntGaugeVec,
     cf_memtable_bytes: IntGaugeVec,
@@ -83,6 +84,12 @@ impl MetricsDB {
                 &["cf"]
             )
             .expect("Failed to create ethrex_db_cf_num_files"),
+            cf_l0_files: register_int_gauge_vec!(
+                "ethrex_db_cf_l0_files",
+                "Live level-0 SST file count per column family",
+                &["cf"]
+            )
+            .expect("Failed to create ethrex_db_cf_l0_files"),
             cf_blob_bytes: register_int_gauge_vec!(
                 "ethrex_db_cf_blob_bytes",
                 "Live blob file bytes per column family (account_codes uses blobs)",
@@ -155,6 +162,7 @@ impl MetricsDB {
         live_data_bytes: u64,
         num_keys: u64,
         num_files: u64,
+        l0_files: u64,
         blob_bytes: u64,
         pending_compaction_bytes: u64,
         memtable_bytes: u64,
@@ -171,6 +179,7 @@ impl MetricsDB {
             .set(live_data_bytes as i64);
         self.cf_num_keys.with_label_values(l).set(num_keys as i64);
         self.cf_num_files.with_label_values(l).set(num_files as i64);
+        self.cf_l0_files.with_label_values(l).set(l0_files as i64);
         self.cf_blob_bytes
             .with_label_values(l)
             .set(blob_bytes as i64);

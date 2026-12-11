@@ -38,8 +38,10 @@ pub struct CfStats {
     pub live_data_bytes: u64,
     /// Estimated number of keys.
     pub num_keys: u64,
-    /// Live SST file count.
+    /// Live SST file count across all levels.
     pub num_files: u64,
+    /// Live SST file count at level 0 (overlapping uncompacted SSTs).
+    pub l0_files: u64,
     /// Live blob file bytes (only ACCOUNT_CODES uses blobs).
     pub blob_bytes: u64,
     /// Estimated pending compaction bytes (write-debt indicator).
