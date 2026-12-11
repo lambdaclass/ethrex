@@ -409,14 +409,14 @@ impl NodeRef {
         }
     }
 
-    /// Like [`get_node_mut`](Self::get_node_mut), but computes the DB lookup `Nibbles` path
-    /// lazily only when this `NodeRef` is a `NodeRef::Hash(NodeHash::Hashed(_))`.
-    /// Avoids heap-allocating `path.current()` on every in-memory `NodeRef::Node` hit.
+    /// Zero-allocation slice counterpart to [`get_node_mut`](Self::get_node_mut): resolves a
+    /// `NodeRef::Hash(NodeHash::Hashed(_))` directly from `path: &[u8]` without allocating a
+    /// temporary `Nibbles`.
     #[inline]
-    pub(crate) fn get_node_mut_lazy(
+    pub(crate) fn get_node_mut_slice(
         &mut self,
         db: &dyn TrieDB,
-        path_fn: impl FnOnce() -> Nibbles,
+        path: &[u8],
     ) -> Result<Option<&mut Node>, TrieError> {
         match self {
             NodeRef::Node(node, _) => Ok(Some(Arc::make_mut(node))),
@@ -431,8 +431,7 @@ impl NodeRef {
             }
             NodeRef::Hash(NodeHash::Hashed(expected)) => {
                 let expected = *expected;
-                let path = path_fn();
-                let Some(node) = db.get_decoded_expected(path.as_ref(), expected)? else {
+                let Some(node) = db.get_decoded_expected(path, expected)? else {
                     return Ok(None);
                 };
                 *self = NodeRef::Node(Arc::new(node), OnceLock::from(NodeHash::Hashed(expected)));
@@ -862,10 +861,16 @@ impl NodeRef {
             total += depth_counts[d];
         }
         let mut cursors = offsets;
-        let mut ordered: Vec<Option<(Nibbles, &Node, &OnceLock<NodeHash>)>> =
-            alloc::vec![None; total];
-        for (depth, node_path, node, hash_lock) in collected {
-            ordered[cursors[depth]] = Some((node_path, node, hash_lock));
+        let mut stack_order = [0usize; 64];
+        let mut heap_order = Vec::new();
+        let order: &mut [usize] = if total <= stack_order.len() {
+            &mut stack_order[..total]
+        } else {
+            heap_order.resize(total, 0);
+            &mut heap_order[..total]
+        };
+        for (idx, &(depth, _, _, _)) in collected.iter().enumerate() {
+            order[cursors[depth]] = idx;
             cursors[depth] += 1;
         }
 
@@ -873,26 +878,25 @@ impl NodeRef {
         for d in (0..=max_depth).rev() {
             let start_idx = offsets[d];
             let end_idx = start_idx + depth_counts[d];
-            let level = &mut ordered[start_idx..end_idx];
-            for chunk in level.chunks_mut(8) {
+            let level = &order[start_idx..end_idx];
+            for chunk in level.chunks(8) {
                 let mut encoded: [Vec<u8>; 8] = Default::default();
                 let mut batch_indices = [0usize; 8];
                 let mut batch_locks: [Option<&OnceLock<NodeHash>>; 8] = [None; 8];
                 let mut batch_len = 0usize;
 
-                for (j, slot) in chunk.iter().enumerate() {
-                    if let Some((_, node, hash_lock)) = slot {
-                        let mut buf = Vec::new();
-                        node.encode_into_vec(&mut buf);
-                        if buf.len() < 32 {
-                            let _ = hash_lock.set(NodeHash::from_slice(&buf));
-                        } else {
-                            batch_indices[batch_len] = j;
-                            batch_locks[batch_len] = Some(hash_lock);
-                            batch_len += 1;
-                        }
-                        encoded[j] = buf;
+                for (j, &cidx) in chunk.iter().enumerate() {
+                    let (_, _, node, hash_lock) = &collected[cidx];
+                    let mut buf = Vec::new();
+                    node.encode_into_vec(&mut buf);
+                    if buf.len() < 32 {
+                        let _ = hash_lock.set(NodeHash::from_slice(&buf));
+                    } else {
+                        batch_indices[batch_len] = j;
+                        batch_locks[batch_len] = Some(hash_lock);
+                        batch_len += 1;
                     }
+                    encoded[j] = buf;
                 }
 
                 if batch_len == 1 {
@@ -919,13 +923,13 @@ impl NodeRef {
                     }
                 }
 
-                for (j, slot) in chunk.iter_mut().enumerate() {
-                    if let Some((node_path, node, _)) = slot.take() {
-                        if let Node::Leaf(leaf) = node {
-                            acc.push((node_path.concat(&leaf.partial), leaf.value.clone()));
-                        }
-                        acc.push((node_path, core::mem::take(&mut encoded[j])));
+                for (j, &cidx) in chunk.iter().enumerate() {
+                    let (_, node_path, node, _) = &mut collected[cidx];
+                    let node_path = core::mem::take(node_path);
+                    if let Node::Leaf(leaf) = *node {
+                        acc.push((node_path.concat(&leaf.partial), leaf.value.clone()));
                     }
+                    acc.push((node_path, core::mem::take(&mut encoded[j])));
                 }
             }
         }
@@ -1040,8 +1044,6 @@ impl NodeRef {
 
         let mut collected: Vec<(usize, usize, Nibbles, &Node, &OnceLock<NodeHash>)> =
             Vec::with_capacity(budget.min(64));
-        let mut scratch: Vec<(usize, Nibbles, &Node, &OnceLock<NodeHash>)> =
-            Vec::with_capacity(budget.min(64));
         let mut collect_rem = budget;
         let mut depth_counts = [0usize; 67];
         let mut max_depth = 0usize;
@@ -1053,22 +1055,90 @@ impl NodeRef {
             if !root_ref.is_dirty() {
                 continue;
             }
-            scratch.clear();
-            let _ =
-                root_ref.collect_dirty_budgeted(0, path.clone(), &mut collect_rem, &mut scratch);
-            for (depth, node_path, node, hash_lock) in scratch.drain(..) {
-                if depth > max_depth {
-                    max_depth = depth;
-                }
-                if depth < depth_counts.len() {
-                    depth_counts[depth] += 1;
-                }
-                collected.push((trie_idx, depth, node_path, node, hash_lock));
-            }
+            let _ = root_ref.collect_dirty_budgeted_indexed(
+                trie_idx,
+                0,
+                path.clone(),
+                &mut collect_rem,
+                &mut max_depth,
+                &mut depth_counts,
+                &mut collected,
+            );
         }
         let committed = collected.len();
         Self::commit_many_collected_simd(collected, max_depth, &depth_counts, accs, crypto);
         committed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_dirty_budgeted_indexed<'a>(
+        &'a self,
+        trie_idx: usize,
+        depth: usize,
+        node_path: Nibbles,
+        remaining: &mut usize,
+        max_depth: &mut usize,
+        depth_counts: &mut [usize; 67],
+        out: &mut Vec<(usize, usize, Nibbles, &'a Node, &'a OnceLock<NodeHash>)>,
+    ) -> bool {
+        let NodeRef::Node(arc, hash) = self else {
+            return true;
+        };
+        if hash.get().is_some() {
+            return true;
+        }
+        if *remaining == 0 {
+            return false;
+        }
+        let mut all_children_done = true;
+        match arc.as_ref() {
+            Node::Branch(branch) => {
+                for (choice, child) in branch.choices.iter().enumerate() {
+                    if matches!(child, NodeRef::Node(_, ch) if ch.get().is_none())
+                        && (*remaining == 0
+                            || !child.collect_dirty_budgeted_indexed(
+                                trie_idx,
+                                depth + 1,
+                                node_path.append_new(choice as u8),
+                                remaining,
+                                max_depth,
+                                depth_counts,
+                                out,
+                            ))
+                    {
+                        all_children_done = false;
+                        break;
+                    }
+                }
+            }
+            Node::Extension(ext) => {
+                if matches!(&ext.child, NodeRef::Node(_, ch) if ch.get().is_none()) {
+                    all_children_done = ext.child.collect_dirty_budgeted_indexed(
+                        trie_idx,
+                        depth + 1,
+                        node_path.concat(&ext.prefix),
+                        remaining,
+                        max_depth,
+                        depth_counts,
+                        out,
+                    );
+                }
+            }
+            Node::Leaf(_) => {}
+        }
+        if all_children_done && *remaining > 0 {
+            *remaining -= 1;
+            if depth > *max_depth {
+                *max_depth = depth;
+            }
+            if depth < depth_counts.len() {
+                depth_counts[depth] += 1;
+            }
+            out.push((trie_idx, depth, node_path, arc.as_ref(), hash));
+            true
+        } else {
+            false
+        }
     }
 
     fn commit_many_collected_simd(
@@ -1105,39 +1175,40 @@ impl NodeRef {
             total += depth_counts[d];
         }
         let mut cursors = offsets;
-        let mut ordered: Vec<Option<OrderedCommitNode<'_>>> = alloc::vec![None; total];
-        for (trie_idx, depth, node_path, node, hash_lock) in collected {
-            ordered[cursors[depth]] = Some(OrderedCommitNode {
-                trie_idx,
-                path: node_path,
-                node,
-                hash_lock,
-            });
+        let mut stack_order = [0usize; 64];
+        let mut heap_order = Vec::new();
+        let order: &mut [usize] = if total <= stack_order.len() {
+            &mut stack_order[..total]
+        } else {
+            heap_order.resize(total, 0);
+            &mut heap_order[..total]
+        };
+        for (idx, &(_, depth, _, _, _)) in collected.iter().enumerate() {
+            order[cursors[depth]] = idx;
             cursors[depth] += 1;
         }
 
         for d in (0..=max_depth).rev() {
             let start_idx = offsets[d];
             let end_idx = start_idx + depth_counts[d];
-            let level = &mut ordered[start_idx..end_idx];
-            for chunk in level.chunks_mut(8) {
+            let level = &order[start_idx..end_idx];
+            for chunk in level.chunks(8) {
                 let mut encoded: [Vec<u8>; 8] = Default::default();
                 let mut computed_hashes: [Option<NodeHash>; 8] = [None; 8];
                 let mut batch_indices = [0usize; 8];
                 let mut batch_len = 0usize;
 
-                for (j, slot) in chunk.iter().enumerate() {
-                    if let Some(entry) = slot {
-                        let mut buf = Vec::new();
-                        entry.node.encode_into_vec(&mut buf);
-                        if buf.len() < 32 {
-                            computed_hashes[j] = Some(NodeHash::from_slice(&buf));
-                        } else {
-                            batch_indices[batch_len] = j;
-                            batch_len += 1;
-                        }
-                        encoded[j] = buf;
+                for (j, &cidx) in chunk.iter().enumerate() {
+                    let (_, _, _, node, _) = &collected[cidx];
+                    let mut buf = Vec::new();
+                    node.encode_into_vec(&mut buf);
+                    if buf.len() < 32 {
+                        computed_hashes[j] = Some(NodeHash::from_slice(&buf));
+                    } else {
+                        batch_indices[batch_len] = j;
+                        batch_len += 1;
                     }
+                    encoded[j] = buf;
                 }
 
                 if batch_len == 1 {
@@ -1162,16 +1233,16 @@ impl NodeRef {
 
                 // Append records before publishing cached hashes so a caught panic in `crypto`
                 // above can never leave a node cached with an unpopulated accumulator.
-                for (j, slot) in chunk.iter_mut().enumerate() {
-                    if let Some(entry) = slot.take() {
-                        let acc = &mut accs[entry.trie_idx];
-                        if let Node::Leaf(leaf) = entry.node {
-                            acc.push((entry.path.concat(&leaf.partial), leaf.value.clone()));
-                        }
-                        acc.push((entry.path, core::mem::take(&mut encoded[j])));
-                        if let Some(hash) = computed_hashes[j] {
-                            let _ = entry.hash_lock.set(hash);
-                        }
+                for (j, &cidx) in chunk.iter().enumerate() {
+                    let (trie_idx, _, node_path, node, hash_lock) = &mut collected[cidx];
+                    let node_path = core::mem::take(node_path);
+                    let acc = &mut accs[*trie_idx];
+                    if let Node::Leaf(leaf) = *node {
+                        acc.push((node_path.concat(&leaf.partial), leaf.value.clone()));
+                    }
+                    acc.push((node_path, core::mem::take(&mut encoded[j])));
+                    if let Some(hash) = computed_hashes[j] {
+                        let _ = hash_lock.set(hash);
                     }
                 }
             }
@@ -1317,7 +1388,8 @@ impl NodeRef {
             return;
         }
 
-        // Counting-sort nodes by depth into one contiguous buffer (deepest levels first).
+        // Counting-sort node indices by depth (deepest levels first) using a stack buffer
+        // for common small subtrees (<= 64 dirty nodes) with a heap fallback for larger ones.
         let mut offsets = [0usize; 67];
         let mut total = 0usize;
         for d in (0..=max_depth).rev() {
@@ -1325,10 +1397,16 @@ impl NodeRef {
             total += depth_counts[d];
         }
         let mut cursors = offsets;
-        let mut ordered: Vec<(&Node, &OnceLock<NodeHash>)> =
-            alloc::vec![(root_node.as_ref(), root_hash); total];
-        for (depth, node, hash) in collected {
-            ordered[cursors[depth]] = (node, hash);
+        let mut stack_order = [0usize; 64];
+        let mut heap_order = Vec::new();
+        let order: &mut [usize] = if total <= stack_order.len() {
+            &mut stack_order[..total]
+        } else {
+            heap_order.resize(total, 0);
+            &mut heap_order[..total]
+        };
+        for (idx, &(depth, _, _)) in collected.iter().enumerate() {
+            order[cursors[depth]] = idx;
             cursors[depth] += 1;
         }
 
@@ -1336,14 +1414,15 @@ impl NodeRef {
         for d in (0..=max_depth).rev() {
             let start_idx = offsets[d];
             let end_idx = start_idx + depth_counts[d];
-            let level = &ordered[start_idx..end_idx];
+            let level = &order[start_idx..end_idx];
             for chunk in level.chunks(8) {
                 buf.clear();
                 let mut hash_ranges = [(0usize, 0usize); 8];
                 let mut hash_targets: [Option<&OnceLock<NodeHash>>; 8] = [None; 8];
                 let mut batch_len = 0usize;
 
-                for &(node, hash_lock) in chunk {
+                for &cidx in chunk {
+                    let (_, node, hash_lock) = collected[cidx];
                     let start = buf.len();
                     node.encode_into_vec(buf);
                     let end = buf.len();
@@ -1694,15 +1773,6 @@ impl Node {
         encoded.push(self.encode_to_vec());
         Ok(())
     }
-}
-
-/// Depth-ordered entry tracked by [`NodeRef::commit_many_sequential`].
-#[derive(Clone)]
-struct OrderedCommitNode<'a> {
-    trie_idx: usize,
-    path: Nibbles,
-    node: &'a Node,
-    hash_lock: &'a OnceLock<NodeHash>,
 }
 
 /// Used as return type for `Node` remove operations that may resolve into either:

@@ -372,57 +372,50 @@ impl TrieDB for BackendTrieDB {
         if keys.is_empty() {
             return Vec::new();
         }
-        let prefixed_keys: Vec<Vec<u8>> = if self.address_prefix.is_some() {
-            keys.iter().map(|k| self.make_key(k.clone())).collect()
-        } else {
-            Vec::new()
-        };
-
-        let mut node_indices = Vec::new();
-        let mut node_refs: Vec<&[u8]> = Vec::new();
-        let mut fkv_indices = Vec::new();
-        let mut fkv_refs: Vec<&[u8]> = Vec::new();
-        if self.address_prefix.is_some() {
-            for (idx, key) in prefixed_keys.iter().enumerate() {
-                let (is_leaf, _) = classify_trie_key(key.len());
-                if is_leaf {
-                    fkv_indices.push(idx);
-                    fkv_refs.push(key.as_slice());
-                } else {
-                    node_indices.push(idx);
-                    node_refs.push(key.as_slice());
-                }
+        if keys.len() <= 64 {
+            let mut stack_slices: [&[u8]; 64] = [&[]; 64];
+            for (dst, key) in stack_slices[..keys.len()].iter_mut().zip(keys) {
+                *dst = key.as_ref();
             }
+            self.multi_get_decoded_slices(&stack_slices[..keys.len()])
         } else {
-            for (idx, key) in keys.iter().enumerate() {
-                let slice = key.as_ref();
-                let (is_leaf, _) = classify_trie_key(slice.len());
-                if is_leaf {
-                    fkv_indices.push(idx);
-                    fkv_refs.push(slice);
-                } else {
-                    node_indices.push(idx);
-                    node_refs.push(slice);
+            let slices: Vec<&[u8]> = keys.iter().map(Nibbles::as_ref).collect();
+            self.multi_get_decoded_slices(&slices)
+        }
+    }
+
+    fn multi_get_decoded_slices(&self, keys: &[&[u8]]) -> Vec<Result<Option<Node>, TrieError>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+
+        #[inline]
+        fn decode_slice(res: Result<Option<&[u8]>, StoreError>) -> Result<Option<Node>, TrieError> {
+            match res {
+                Ok(Some(rlp)) if !rlp.is_empty() => {
+                    Node::decode(rlp).map(Some).map_err(TrieError::RLPDecode)
                 }
+                Ok(_) => Ok(None),
+                Err(e) => Err(TrieError::DbError(anyhow::anyhow!(
+                    "Failed to get from database: {}",
+                    e
+                ))),
             }
         }
 
-        let decode_slice =
-            |res: Result<Option<&[u8]>, StoreError>| -> Result<Option<Node>, TrieError> {
-                match res {
-                    Ok(Some(rlp)) if !rlp.is_empty() => {
-                        Node::decode(rlp).map(Some).map_err(TrieError::RLPDecode)
-                    }
-                    Ok(_) => Ok(None),
-                    Err(e) => Err(TrieError::DbError(anyhow::anyhow!(
-                        "Failed to get from database: {}",
-                        e
-                    ))),
-                }
-            };
+        let len = keys.len();
+        let mut results: Vec<Result<Option<Node>, TrieError>> =
+            (0..len).map(|_| Ok(None)).collect();
+        let words = len.div_ceil(64);
+        let mut stack_seen = [0u64; 4];
+        let mut heap_seen = Vec::new();
+        let seen: &mut [u64] = if words <= stack_seen.len() {
+            &mut stack_seen[..words]
+        } else {
+            heap_seen.resize(words, 0);
+            &mut heap_seen
+        };
 
-        let mut results: Vec<Option<Result<Option<Node>, TrieError>>> =
-            (0..keys.len()).map(|_| None).collect();
         let mut collect_table = |table: &'static str, indices: Option<&[usize]>, refs: &[&[u8]]| {
             if refs.is_empty() {
                 return;
@@ -438,13 +431,16 @@ impl TrieDB for BackendTrieDB {
                         out_of_bounds_pos.get_or_insert(pos);
                         return;
                     };
-                    if results[idx].is_some() {
-                        results[idx] = Some(Err(TrieError::DbError(anyhow::anyhow!(
+                    let word = idx >> 6;
+                    let bit = 1u64 << (idx & 63);
+                    if (seen[word] & bit) != 0 {
+                        results[idx] = Err(TrieError::DbError(anyhow::anyhow!(
                             "Storage backend emitted duplicate multi_get_pinned_with result \
                                  for table {table} index {pos}"
-                        ))));
+                        )));
                     } else {
-                        results[idx] = Some(decode_slice(res));
+                        seen[word] |= bit;
+                        results[idx] = decode_slice(res);
                     }
                 });
             if let Some(bad_pos) = out_of_bounds_pos {
@@ -458,38 +454,108 @@ impl TrieDB for BackendTrieDB {
                 match indices {
                     Some(map) => {
                         for &idx in map {
-                            results[idx] = Some(mark_err());
+                            seen[idx >> 6] |= 1u64 << (idx & 63);
+                            results[idx] = mark_err();
                         }
                     }
                     None => {
-                        for slot in &mut results {
-                            *slot = Some(mark_err());
+                        for idx in 0..results.len() {
+                            seen[idx >> 6] |= 1u64 << (idx & 63);
+                            results[idx] = mark_err();
                         }
                     }
                 }
             }
         };
 
-        if fkv_refs.is_empty() {
-            collect_table(self.nodes_table, None, &node_refs);
-        } else if node_refs.is_empty() {
-            collect_table(self.fkv_table, None, &fkv_refs);
+        if let Some(prefix) = self.address_prefix {
+            let head = account_leaf_key(&prefix);
+            let total_bytes: usize = keys.iter().map(|k| 66 + k.len()).sum();
+            let mut arena = Vec::with_capacity(total_bytes);
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(len);
+            let mut any_leaf = false;
+            let mut any_node = false;
+            for &key in keys {
+                let start = arena.len();
+                arena.extend_from_slice(&head);
+                arena.push(17);
+                arena.extend_from_slice(key);
+                let end = arena.len();
+                ranges.push((start, end));
+                let (is_leaf, _) = classify_trie_key(end - start);
+                if is_leaf {
+                    any_leaf = true;
+                } else {
+                    any_node = true;
+                }
+            }
+            if !any_leaf {
+                let refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &arena[s..e]).collect();
+                collect_table(self.nodes_table, None, &refs);
+            } else if !any_node {
+                let refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &arena[s..e]).collect();
+                collect_table(self.fkv_table, None, &refs);
+            } else {
+                let mut node_indices = Vec::new();
+                let mut node_refs = Vec::new();
+                let mut fkv_indices = Vec::new();
+                let mut fkv_refs = Vec::new();
+                for (idx, &(s, e)) in ranges.iter().enumerate() {
+                    let slice = &arena[s..e];
+                    if classify_trie_key(slice.len()).0 {
+                        fkv_indices.push(idx);
+                        fkv_refs.push(slice);
+                    } else {
+                        node_indices.push(idx);
+                        node_refs.push(slice);
+                    }
+                }
+                collect_table(self.nodes_table, Some(&node_indices), &node_refs);
+                collect_table(self.fkv_table, Some(&fkv_indices), &fkv_refs);
+            }
         } else {
-            collect_table(self.nodes_table, Some(&node_indices), &node_refs);
-            collect_table(self.fkv_table, Some(&fkv_indices), &fkv_refs);
+            let mut any_leaf = false;
+            let mut any_node = false;
+            for &key in keys {
+                if classify_trie_key(key.len()).0 {
+                    any_leaf = true;
+                } else {
+                    any_node = true;
+                }
+            }
+            if !any_leaf {
+                collect_table(self.nodes_table, None, keys);
+            } else if !any_node {
+                collect_table(self.fkv_table, None, keys);
+            } else {
+                let mut node_indices = Vec::new();
+                let mut node_refs = Vec::new();
+                let mut fkv_indices = Vec::new();
+                let mut fkv_refs = Vec::new();
+                for (idx, &slice) in keys.iter().enumerate() {
+                    if classify_trie_key(slice.len()).0 {
+                        fkv_indices.push(idx);
+                        fkv_refs.push(slice);
+                    } else {
+                        node_indices.push(idx);
+                        node_refs.push(slice);
+                    }
+                }
+                collect_table(self.nodes_table, Some(&node_indices), &node_refs);
+                collect_table(self.fkv_table, Some(&fkv_indices), &fkv_refs);
+            }
+        }
+
+        // Verify every index was delivered by the backend (exact contract check).
+        for idx in 0..len {
+            if (seen[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                results[idx] = Err(TrieError::DbError(anyhow::anyhow!(
+                    "Storage backend omitted multi_get_pinned_with result for index {idx}"
+                )));
+            }
         }
 
         results
-            .into_iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                r.unwrap_or_else(|| {
-                    Err(TrieError::DbError(anyhow::anyhow!(
-                        "Storage backend omitted multi_get_pinned_with result for index {idx}"
-                    )))
-                })
-            })
-            .collect()
     }
 
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
