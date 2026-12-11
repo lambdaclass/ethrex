@@ -1943,11 +1943,11 @@ mod tests {
         );
     }
 
-    /// `--rpc.gascap` defaults to geth's 50M and accepts 0 to disable the cap.
+    /// `--rpc.gascap` defaults to geth's 200M and accepts 0 to disable the cap.
     #[test]
-    fn rpc_gascap_defaults_to_50m_and_accepts_zero() {
+    fn rpc_gascap_defaults_to_200m_and_accepts_zero() {
         let cli = CLI::parse_from(["ethrex"]);
-        assert_eq!(cli.opts.rpc_gas_cap, 50_000_000);
+        assert_eq!(cli.opts.rpc_gas_cap, 200_000_000);
         let cli = CLI::parse_from(["ethrex", "--rpc.gascap", "0"]);
         assert_eq!(cli.opts.rpc_gas_cap, 0);
     }
