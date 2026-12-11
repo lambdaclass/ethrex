@@ -14,20 +14,173 @@
 use crate::{
     call_frame::CallFrame,
     constants::{AMSTERDAM_INIT_CODE_MAX_SIZE, FAIL, INIT_CODE_MAX_SIZE, SUCCESS},
+    db::{Database, gen_db::GeneralizedDatabase},
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, TxResult, VMError},
     gas_cost,
     memory::{self, CallData, ReturnData, calculate_memory_size},
     opcode_handlers::OpcodeHandler,
+    precompiles,
     utils::{address_to_word, word_to_address, *},
-    vm::VM,
+    vm::{Substate, VM},
 };
 use bytes::Bytes;
-use ethrex_common::{Address, U256, evm::calculate_create_address, types::Fork};
+use ethrex_common::seeded_hash::SeededHashMap;
+use ethrex_common::{Address, H256, U256, evm::calculate_create_address, types::Fork};
 use ethrex_common::{
     tracing::CallType,
-    types::{Code, InitcodeBuffer},
+    types::{Code, InitcodeBuffer, block_access_list::BlockAccessListRecorder},
 };
 use std::mem;
+
+type PeekCodeRef<'db> = (Option<&'db Code>, Option<(Address, u64)>);
+
+/// Fast inline check for whether a bytecode slice could be an EIP-7702 delegation indicator
+/// (`0xef0100 || 20-byte address`, always exactly 23 bytes). 99.9%+ of contract code has
+/// `len != 23`, turning the hot-path check into a single integer comparison.
+#[inline(always)]
+fn code_might_be_delegation(bytes: &[u8]) -> bool {
+    const DELEGATION_LEN: usize = 23;
+    bytes.len() == DELEGATION_LEN && bytes.starts_with(&crate::constants::SET_CODE_DELEGATION_BYTES)
+}
+
+/// Cold path for EIP-7702 delegation indicator parsing (returns `(None, Some((auth, cost)))`
+/// without cloning the 23-byte delegation indicator).
+#[cold]
+#[inline(never)]
+fn peek_delegation_cold<'db>(
+    code: &'db Code,
+    substate: &Substate,
+    fork: Fork,
+) -> Result<PeekCodeRef<'db>, VMError> {
+    if !code_has_delegation(code.code())? {
+        return Ok(((!code.is_empty()).then_some(code), None));
+    }
+    let auth_address = get_authorized_address_from_code(code.code())?;
+    let access_cost = if substate.is_address_accessed(&auth_address) {
+        gas_cost::WARM_ADDRESS_ACCESS_COST
+    } else {
+        gas_cost::cold_account_access_cost(fork)
+    };
+    Ok((None, Some((auth_address, access_cost))))
+}
+
+/// Cold path for uncached CALL target code loading from `store` into `db.codes`.
+#[cold]
+#[inline(never)]
+fn peek_code_vacant_cold<'db>(
+    entry: std::collections::hash_map::VacantEntry<'db, H256, Code>,
+    store: &dyn Database,
+    substate: &Substate,
+    fork: Fork,
+) -> Result<PeekCodeRef<'db>, VMError> {
+    let code = store.get_account_code(*entry.key())?;
+    let code_ref = entry.insert(code);
+    if !code_might_be_delegation(code_ref.code()) {
+        return Ok(((!code_ref.is_empty()).then_some(code_ref), None));
+    }
+    peek_delegation_cold(code_ref, substate, fork)
+}
+
+/// Peeks a CALL-family target's code by borrowing only `db.codes` (zero `Code::clone()`, single
+/// hash probe).
+///
+/// The common case (cached, non-delegated contract code) resolves inline via a single
+/// `codes.entry` occupied hit + 1-instruction length check (`len != 23`); store misses and
+/// EIP-7702 delegations branch to shared `#[cold] #[inline(never)]` slow paths in `.text.unlikely`.
+#[inline(always)]
+fn peek_code_ref_split<'db>(
+    codes: &'db mut SeededHashMap<H256, Code>,
+    store: &dyn Database,
+    substate: &Substate,
+    fork: Fork,
+    code_hash: Option<H256>,
+) -> Result<PeekCodeRef<'db>, VMError> {
+    let Some(code_hash) = code_hash else {
+        return Ok((None, None));
+    };
+    match codes.entry(code_hash) {
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            let code = entry.into_mut();
+            if !code_might_be_delegation(code.code()) {
+                return Ok(((!code.is_empty()).then_some(code), None));
+            }
+            peek_delegation_cold(code, substate, fork)
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            peek_code_vacant_cold(entry, store, substate, fork)
+        }
+    }
+}
+
+/// Cold EIP-7702 delegation target resolution shared by all four CALL-family handlers so the
+/// delegation check, account load, and delegate code load live once in `.text.unlikely`.
+/// Returns `Some(code_hash)` (already loaded into `db.codes`) when the delegate has non-empty
+/// bytecode, releasing `&mut db` so the caller keeps only a disjoint borrow of `db.codes`.
+#[cold]
+#[inline(never)]
+fn resolve_call_delegation_split(
+    db: &mut GeneralizedDatabase,
+    current_call_frame: &CallFrame,
+    substate: &mut Substate,
+    static_cost: u64,
+    auth_address: Address,
+    access_cost: u64,
+) -> Result<Option<H256>, VMError> {
+    let total_cost = static_cost
+        .checked_add(access_cost)
+        .ok_or(ExceptionalHalt::OutOfGas)?;
+    if let Err(err) = current_call_frame.check_gas(total_cost) {
+        db.observe_cold_check(auth_address);
+        return Err(err.into());
+    }
+    substate.add_accessed_address(auth_address);
+    let auth_code_hash = {
+        let auth_acc = db.get_account(auth_address)?;
+        auth_acc.has_code().then_some(auth_acc.info.code_hash)
+    };
+    match auth_code_hash {
+        Some(ch) => {
+            let code = GeneralizedDatabase::get_code_split(&mut db.codes, db.store.as_ref(), ch)?;
+            Ok((!code.is_empty()).then_some(ch))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Cold Amsterdam+ BAL touch recorder shared by all four CALL-family handlers. Callers gate on
+/// `vm.db.bal_recorder.is_some()` so pre-Amsterdam blocks pay a single predicted-not-taken branch.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "out-of-line disjoint-borrow helper for CALL-family handlers"
+)]
+fn record_bal_call_touch_split(
+    bal_recorder: Option<&mut BlockAccessListRecorder>,
+    gas_remaining: i64,
+    target: Address,
+    code_address: Address,
+    is_delegation_7702: bool,
+    eip7702_gas_consumed: u64,
+    basic_cost: u64,
+    create_cost: u64,
+) {
+    let Some(recorder) = bal_recorder else {
+        return;
+    };
+    if gas_remaining >= i64::try_from(basic_cost).unwrap_or(i64::MAX) {
+        recorder.record_touched_address(target);
+
+        if is_delegation_7702 {
+            let delegation_check = basic_cost
+                .saturating_add(create_cost)
+                .saturating_add(eip7702_gas_consumed);
+            if gas_remaining >= i64::try_from(delegation_check).unwrap_or(i64::MAX) {
+                recorder.record_touched_address(code_address);
+            }
+        }
+    }
+}
 
 pub struct OpCallHandler;
 impl OpcodeHandler for OpCallHandler {
@@ -72,42 +225,44 @@ impl OpcodeHandler for OpCallHandler {
         // EIP-7702 delegation detection. Zero-value CALLs skip the emptiness check (matching
         // EELS' gating of `is_account_alive` on `value != 0`), while still loading `callee`
         // to inspect its code for delegation.
-        let account = vm.db.get_account(callee)?;
-        let address_is_empty = if value.is_zero() {
-            false
-        } else {
-            account.is_empty()
-        };
-        // Detect a 7702 delegation without reading the delegate account: per
-        // EELS the delegate access cost is gas-checked first, so an OOG must
-        // not leak the delegate read into execution witnesses (EIP-8025).
-        let (callee_code, delegation) = if !account.has_code() {
-            (None, None)
-        } else {
-            let code_hash = account.info.code_hash;
-            let bytecode = vm.db.get_code(code_hash)?.clone();
-            if !code_has_delegation(bytecode.code())? {
-                (Some(bytecode), None)
+        let (address_is_empty, callee_code_hash) = {
+            let account = vm.db.get_account(callee)?;
+            let is_empty = if value.is_zero() {
+                false
             } else {
-                let auth_address = get_authorized_address_from_code(bytecode.code())?;
-                let access_cost = if vm.substate.is_address_accessed(&auth_address) {
-                    gas_cost::WARM_ADDRESS_ACCESS_COST
-                } else {
-                    gas_cost::cold_account_access_cost(vm.env.config.fork)
-                };
-                (Some(bytecode), Some((auth_address, access_cost)))
-            }
+                account.is_empty()
+            };
+            (
+                is_empty,
+                account.has_code().then_some(account.info.code_hash),
+            )
         };
+        let fork = vm.env.config.fork;
+
+        // Detect a 7702 delegation without cloning `Code` or reading the delegate account:
+        // per EELS the delegate access cost is gas-checked first, so an OOG must not leak
+        // the delegate read into execution witnesses (EIP-8025).
+        let (mut target_code_ref, delegation) = peek_code_ref_split(
+            &mut vm.db.codes,
+            vm.db.store.as_ref(),
+            &vm.substate,
+            fork,
+            callee_code_hash,
+        )?;
         let is_delegation_7702 = delegation.is_some();
         let (eip7702_gas_consumed, code_address) = match delegation {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
             None => (0, callee),
         };
 
-        // EIP-8141 mempool validation-trace: the CALL target must be an existing
-        // account or precompile and not EIP-7702-delegated (sender exempt).
+        // EIP-8141 mempool validation-trace (cold path): release `&Code` before `&mut vm`.
         if vm.validation_observer.active {
+            let had_target_code = target_code_ref.is_some();
+            target_code_ref = None;
             vm.validation_check_call_target(callee, is_delegation_7702)?;
+            if had_target_code && let Some(ch) = callee_code_hash {
+                target_code_ref = vm.db.codes.get(&ch);
+            }
         }
 
         let create_cost = if address_is_empty {
@@ -118,32 +273,35 @@ impl OpcodeHandler for OpCallHandler {
 
         // BAL touches the target before the delegation gas check, so a failed
         // delegate-access check still leaves the target recorded.
-        vm.record_bal_call_touch(
-            callee,
-            code_address,
-            is_delegation_7702,
-            eip7702_gas_consumed,
-            static_cost,
-            create_cost,
-        );
+        if vm.db.bal_recorder.is_some() {
+            record_bal_call_touch_split(
+                vm.db.bal_recorder.as_mut(),
+                vm.current_call_frame.gas_remaining,
+                callee,
+                code_address,
+                is_delegation_7702,
+                eip7702_gas_consumed,
+                static_cost,
+                create_cost,
+            );
+        }
 
         // `create_cost` is EIP-8037 state gas (charged via `increase_state_gas`
         // below) and must not appear in the regular-gas check.
-        let bytecode = if let Some((auth_address, access_cost)) = delegation {
-            let total_cost = static_cost
-                .checked_add(access_cost)
-                .ok_or(ExceptionalHalt::OutOfGas)?;
-            if let Err(err) = vm.current_call_frame.check_gas(total_cost) {
-                vm.db.observe_cold_check(auth_address);
-                return Err(err.into());
-            }
-            vm.substate.add_accessed_address(auth_address);
-            Some(vm.db.get_account_code(auth_address)?.clone())
+        let mut bytecode_ref: Option<&Code> = if let Some((auth_address, access_cost)) = delegation
+        {
+            let delegate_hash = resolve_call_delegation_split(
+                vm.db,
+                &vm.current_call_frame,
+                &mut vm.substate,
+                static_cost,
+                auth_address,
+                access_cost,
+            )?;
+            delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
-            callee_code
+            target_code_ref
         };
-
-        let fork = vm.env.config.fork;
 
         // Compute gas_left after eip7702 consumption (without modifying gas_remaining yet).
         #[expect(clippy::as_conversions, reason = "safe")]
@@ -205,8 +363,11 @@ impl OpcodeHandler for OpCallHandler {
                 .ok_or(ExceptionalHalt::OutOfGas)?,
         )?;
 
-        // Then charge state gas for new account creation.
+        // Then charge state gas for new account creation. An empty account has no code, so
+        // `bytecode_ref` is always `None` when `needs_state_gas` is true.
         if needs_state_gas {
+            debug_assert!(bytecode_ref.is_none());
+            bytecode_ref = None;
             vm.increase_state_gas(vm.state_gas_new_account)?;
         }
 
@@ -236,6 +397,28 @@ impl OpcodeHandler for OpCallHandler {
             gas_limit,
             &data,
         )?;
+
+        // Defer `Code::clone()` past all gas/capacity/depth/precompile/OutOfFund checks with
+        // zero extra `db.codes` hash probes.
+        let skip_code_clone = vm.current_call_frame.depth >= 1024
+            || (!is_delegation_7702
+                && precompiles::is_precompile_with_moves(
+                    &code_address,
+                    fork,
+                    vm.vm_type,
+                    vm.db.precompile_moves.as_deref(),
+                ))
+            || (!value.is_zero()
+                && vm
+                    .db
+                    .current_accounts_state
+                    .get(&vm.current_call_frame.to)
+                    .is_some_and(|acc| acc.info.balance < value));
+        let bytecode = if skip_code_clone {
+            None
+        } else {
+            bytecode_ref.cloned()
+        };
 
         // Generic call.
         vm.generic_call(
@@ -291,11 +474,21 @@ impl OpcodeHandler for OpCallCodeHandler {
         if address_was_cold {
             vm.substate.add_accessed_address(address);
         }
-        // Detect a 7702 delegation without reading the delegate account: per
-        // EELS the delegate access cost is gas-checked first, so an OOG must
-        // not leak the delegate read into execution witnesses (EIP-8025).
-        let (target_code, delegation) =
-            eip7702_peek_delegation(vm.db, &vm.substate, address, vm.env.config.fork)?;
+        let target_code_hash = {
+            let account = vm.db.get_account(address)?;
+            account.has_code().then_some(account.info.code_hash)
+        };
+        let fork = vm.env.config.fork;
+        // Detect a 7702 delegation without cloning `Code` or reading the delegate account:
+        // per EELS the delegate access cost is gas-checked first, so an OOG must not leak
+        // the delegate read into execution witnesses (EIP-8025).
+        let (mut target_code_ref, delegation) = peek_code_ref_split(
+            &mut vm.db.codes,
+            vm.db.store.as_ref(),
+            &vm.substate,
+            fork,
+            target_code_hash,
+        )?;
         let is_delegation_7702 = delegation.is_some();
         let (eip7702_gas_consumed, code_address) = match delegation {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
@@ -306,31 +499,40 @@ impl OpcodeHandler for OpCallCodeHandler {
         // itself is banned in non-deploy prefix frames; this also guards the
         // deploy-frame case).
         if vm.validation_observer.active {
+            let had_target_code = target_code_ref.is_some();
+            target_code_ref = None;
             vm.validation_check_call_target(address, is_delegation_7702)?;
+            if had_target_code && let Some(ch) = target_code_hash {
+                target_code_ref = vm.db.codes.get(&ch);
+            }
         }
 
         // BAL touches the target before the delegation gas check.
-        vm.record_bal_call_touch(
-            address,
-            code_address,
-            is_delegation_7702,
-            eip7702_gas_consumed,
-            static_cost,
-            0,
-        );
+        if vm.db.bal_recorder.is_some() {
+            record_bal_call_touch_split(
+                vm.db.bal_recorder.as_mut(),
+                vm.current_call_frame.gas_remaining,
+                address,
+                code_address,
+                is_delegation_7702,
+                eip7702_gas_consumed,
+                static_cost,
+                0,
+            );
+        }
 
-        let bytecode = if let Some((auth_address, access_cost)) = delegation {
-            let total_cost = static_cost
-                .checked_add(access_cost)
-                .ok_or(ExceptionalHalt::OutOfGas)?;
-            if let Err(err) = vm.current_call_frame.check_gas(total_cost) {
-                vm.db.observe_cold_check(auth_address);
-                return Err(err.into());
-            }
-            vm.substate.add_accessed_address(auth_address);
-            Some(vm.db.get_account_code(auth_address)?.clone())
+        let bytecode_ref: Option<&Code> = if let Some((auth_address, access_cost)) = delegation {
+            let delegate_hash = resolve_call_delegation_split(
+                vm.db,
+                &vm.current_call_frame,
+                &mut vm.substate,
+                static_cost,
+                auth_address,
+                access_cost,
+            )?;
+            delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
-            target_code
+            target_code_ref
         };
 
         #[expect(clippy::as_conversions, reason = "safe")]
@@ -379,6 +581,26 @@ impl OpcodeHandler for OpCallCodeHandler {
             &data,
         )?;
 
+        let skip_code_clone = vm.current_call_frame.depth >= 1024
+            || (!is_delegation_7702
+                && precompiles::is_precompile_with_moves(
+                    &code_address,
+                    fork,
+                    vm.vm_type,
+                    vm.db.precompile_moves.as_deref(),
+                ))
+            || (!value.is_zero()
+                && vm
+                    .db
+                    .current_accounts_state
+                    .get(&vm.current_call_frame.to)
+                    .is_some_and(|acc| acc.info.balance < value));
+        let bytecode = if skip_code_clone {
+            None
+        } else {
+            bytecode_ref.cloned()
+        };
+
         // Generic call.
         vm.generic_call(
             gas_limit,
@@ -421,11 +643,21 @@ impl OpcodeHandler for OpDelegateCallHandler {
         if address_was_cold {
             vm.substate.add_accessed_address(address);
         }
-        // Detect a 7702 delegation without reading the delegate account: per
-        // EELS the delegate access cost is gas-checked first, so an OOG must
-        // not leak the delegate read into execution witnesses (EIP-8025).
-        let (target_code, delegation) =
-            eip7702_peek_delegation(vm.db, &vm.substate, address, vm.env.config.fork)?;
+        let target_code_hash = {
+            let account = vm.db.get_account(address)?;
+            account.has_code().then_some(account.info.code_hash)
+        };
+        let fork = vm.env.config.fork;
+        // Detect a 7702 delegation without cloning `Code` or reading the delegate account:
+        // per EELS the delegate access cost is gas-checked first, so an OOG must not leak
+        // the delegate read into execution witnesses (EIP-8025).
+        let (mut target_code_ref, delegation) = peek_code_ref_split(
+            &mut vm.db.codes,
+            vm.db.store.as_ref(),
+            &vm.substate,
+            fork,
+            target_code_hash,
+        )?;
         let is_delegation_7702 = delegation.is_some();
         let (eip7702_gas_consumed, code_address) = match delegation {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
@@ -435,31 +667,40 @@ impl OpcodeHandler for OpDelegateCallHandler {
         // EIP-8141 mempool validation-trace: the call target must be an existing
         // account or precompile and not EIP-7702-delegated (sender exempt).
         if vm.validation_observer.active {
+            let had_target_code = target_code_ref.is_some();
+            target_code_ref = None;
             vm.validation_check_call_target(address, is_delegation_7702)?;
+            if had_target_code && let Some(ch) = target_code_hash {
+                target_code_ref = vm.db.codes.get(&ch);
+            }
         }
 
         // BAL touches the target before the delegation gas check.
-        vm.record_bal_call_touch(
-            address,
-            code_address,
-            is_delegation_7702,
-            eip7702_gas_consumed,
-            static_cost,
-            0,
-        );
+        if vm.db.bal_recorder.is_some() {
+            record_bal_call_touch_split(
+                vm.db.bal_recorder.as_mut(),
+                vm.current_call_frame.gas_remaining,
+                address,
+                code_address,
+                is_delegation_7702,
+                eip7702_gas_consumed,
+                static_cost,
+                0,
+            );
+        }
 
-        let bytecode = if let Some((auth_address, access_cost)) = delegation {
-            let total_cost = static_cost
-                .checked_add(access_cost)
-                .ok_or(ExceptionalHalt::OutOfGas)?;
-            if let Err(err) = vm.current_call_frame.check_gas(total_cost) {
-                vm.db.observe_cold_check(auth_address);
-                return Err(err.into());
-            }
-            vm.substate.add_accessed_address(auth_address);
-            Some(vm.db.get_account_code(auth_address)?.clone())
+        let bytecode_ref: Option<&Code> = if let Some((auth_address, access_cost)) = delegation {
+            let delegate_hash = resolve_call_delegation_split(
+                vm.db,
+                &vm.current_call_frame,
+                &mut vm.substate,
+                static_cost,
+                auth_address,
+                access_cost,
+            )?;
+            delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
-            target_code
+            target_code_ref
         };
 
         #[expect(clippy::as_conversions, reason = "safe")]
@@ -504,6 +745,20 @@ impl OpcodeHandler for OpDelegateCallHandler {
             &data,
         )?;
 
+        let skip_code_clone = vm.current_call_frame.depth >= 1024
+            || (!is_delegation_7702
+                && precompiles::is_precompile_with_moves(
+                    &code_address,
+                    fork,
+                    vm.vm_type,
+                    vm.db.precompile_moves.as_deref(),
+                ));
+        let bytecode = if skip_code_clone {
+            None
+        } else {
+            bytecode_ref.cloned()
+        };
+
         // Generic call.
         vm.generic_call(
             gas_limit,
@@ -546,11 +801,21 @@ impl OpcodeHandler for OpStaticCallHandler {
         if address_was_cold {
             vm.substate.add_accessed_address(address);
         }
-        // Detect a 7702 delegation without reading the delegate account: per
-        // EELS the delegate access cost is gas-checked first, so an OOG must
-        // not leak the delegate read into execution witnesses (EIP-8025).
-        let (target_code, delegation) =
-            eip7702_peek_delegation(vm.db, &vm.substate, address, vm.env.config.fork)?;
+        let target_code_hash = {
+            let account = vm.db.get_account(address)?;
+            account.has_code().then_some(account.info.code_hash)
+        };
+        let fork = vm.env.config.fork;
+        // Detect a 7702 delegation without cloning `Code` or reading the delegate account:
+        // per EELS the delegate access cost is gas-checked first, so an OOG must not leak
+        // the delegate read into execution witnesses (EIP-8025).
+        let (mut target_code_ref, delegation) = peek_code_ref_split(
+            &mut vm.db.codes,
+            vm.db.store.as_ref(),
+            &vm.substate,
+            fork,
+            target_code_hash,
+        )?;
         let is_delegation_7702 = delegation.is_some();
         let (eip7702_gas_consumed, code_address) = match delegation {
             Some((auth_address, access_cost)) => (access_cost, auth_address),
@@ -560,31 +825,40 @@ impl OpcodeHandler for OpStaticCallHandler {
         // EIP-8141 mempool validation-trace: the call target must be an existing
         // account or precompile and not EIP-7702-delegated (sender exempt).
         if vm.validation_observer.active {
+            let had_target_code = target_code_ref.is_some();
+            target_code_ref = None;
             vm.validation_check_call_target(address, is_delegation_7702)?;
+            if had_target_code && let Some(ch) = target_code_hash {
+                target_code_ref = vm.db.codes.get(&ch);
+            }
         }
 
         // BAL touches the target before the delegation gas check.
-        vm.record_bal_call_touch(
-            address,
-            code_address,
-            is_delegation_7702,
-            eip7702_gas_consumed,
-            static_cost,
-            0,
-        );
+        if vm.db.bal_recorder.is_some() {
+            record_bal_call_touch_split(
+                vm.db.bal_recorder.as_mut(),
+                vm.current_call_frame.gas_remaining,
+                address,
+                code_address,
+                is_delegation_7702,
+                eip7702_gas_consumed,
+                static_cost,
+                0,
+            );
+        }
 
-        let bytecode = if let Some((auth_address, access_cost)) = delegation {
-            let total_cost = static_cost
-                .checked_add(access_cost)
-                .ok_or(ExceptionalHalt::OutOfGas)?;
-            if let Err(err) = vm.current_call_frame.check_gas(total_cost) {
-                vm.db.observe_cold_check(auth_address);
-                return Err(err.into());
-            }
-            vm.substate.add_accessed_address(auth_address);
-            Some(vm.db.get_account_code(auth_address)?.clone())
+        let bytecode_ref: Option<&Code> = if let Some((auth_address, access_cost)) = delegation {
+            let delegate_hash = resolve_call_delegation_split(
+                vm.db,
+                &vm.current_call_frame,
+                &mut vm.substate,
+                static_cost,
+                auth_address,
+                access_cost,
+            )?;
+            delegate_hash.and_then(|ch| vm.db.codes.get(&ch))
         } else {
-            target_code
+            target_code_ref
         };
 
         #[expect(clippy::as_conversions, reason = "safe")]
@@ -626,6 +900,20 @@ impl OpcodeHandler for OpStaticCallHandler {
             gas_limit,
             &data,
         )?;
+
+        let skip_code_clone = vm.current_call_frame.depth >= 1024
+            || (!is_delegation_7702
+                && precompiles::is_precompile_with_moves(
+                    &address,
+                    fork,
+                    vm.vm_type,
+                    vm.db.precompile_moves.as_deref(),
+                ));
+        let bytecode = if skip_code_clone {
+            None
+        } else {
+            bytecode_ref.cloned()
+        };
 
         // Generic call.
         vm.generic_call(
@@ -1215,36 +1503,6 @@ impl<'a> VM<'a> {
         Ok((new_memory_size_u64, address_was_cold, static_cost))
     }
 
-    /// Record BAL touched addresses for CALL-family opcodes per EIP-7928.
-    /// Gated on intermediate gas checks matching the EELS reference.
-    fn record_bal_call_touch(
-        &mut self,
-        target: Address,
-        code_address: Address,
-        is_delegation_7702: bool,
-        eip7702_gas_consumed: u64,
-        basic_cost: u64,
-        create_cost: u64,
-    ) {
-        let Some(recorder) = self.db.bal_recorder.as_mut() else {
-            return;
-        };
-        let gas_remaining = self.current_call_frame.gas_remaining;
-
-        if gas_remaining >= i64::try_from(basic_cost).unwrap_or(i64::MAX) {
-            recorder.record_touched_address(target);
-
-            if is_delegation_7702 {
-                let delegation_check = basic_cost
-                    .saturating_add(create_cost)
-                    .saturating_add(eip7702_gas_consumed);
-                if gas_remaining >= i64::try_from(delegation_check).unwrap_or(i64::MAX) {
-                    recorder.record_touched_address(code_address);
-                }
-            }
-        }
-    }
-
     /// This (should) be the only function where gas is used as a
     /// U256. This is because we have to use the values that are
     /// pushed to the stack.
@@ -1570,21 +1828,30 @@ impl<'a> VM<'a> {
                 }
             }
         } else if bytecode.as_ref().is_none_or(Code::is_empty)
-            && (!should_transfer_value || value.is_zero())
-            && !new_account_charged
+            && ((!should_transfer_value && value.is_zero())
+                || (should_transfer_value && code_address == to && callcode_target.is_none()))
             && !self.tracer.active
             && !self.opcode_tracer.active
             && !self.validation_observer.active
         {
-            // Narrow frame elision: a zero-value (or non-transferring) call to empty non-precompile
-            // bytecode immediately succeeds with 0 gas used and empty return data, skipping frame
-            // allocation, stack/memory plumbing, journal/substate checkpoints, and interpreter entry.
+            // Narrow frame elision: a call to empty non-precompile bytecode immediately executes
+            // STOP with 0 gas used and empty return data, skipping CallFrame allocation, stack/
+            // memory plumbing, journal/substate checkpoints, and interpreter re-entry.
+            // Covers zero-value calls and direct positive-value ETH transfers (`CALL` to a
+            // non-delegated empty EOA, where `sender_balance >= value` was already checked above).
             let returned_gas = i64::try_from(gas_limit).map_err(|_| InternalError::Overflow)?;
-            self.current_call_frame.gas_remaining = self
+            let new_gas_remaining = self
                 .current_call_frame
                 .gas_remaining
                 .checked_add(returned_gas)
                 .ok_or(InternalError::Overflow)?;
+            if self.current_call_frame.stack.len() >= crate::constants::STACK_LIMIT {
+                return Err(ExceptionalHalt::StackOverflow.into());
+            }
+            if should_transfer_value && !value.is_zero() {
+                self.elide_value_transfer_call(msg_sender, to, callcode_target, value)?;
+            }
+            self.current_call_frame.gas_remaining = new_gas_remaining;
             self.current_call_frame.stack.push(SUCCESS)?;
             if self.env.config.fork >= Fork::Amsterdam {
                 self.repay_state_gas_spill()?;
@@ -1639,6 +1906,25 @@ impl<'a> VM<'a> {
         Ok(OpcodeResult::Continue)
     }
 
+    #[inline(never)]
+    fn elide_value_transfer_call(
+        &mut self,
+        msg_sender: Address,
+        to: Address,
+        callcode_target: Option<Address>,
+        value: U256,
+    ) -> Result<(), VMError> {
+        let transfer_cp = self
+            .state_journal
+            .checkpoint(self.db.bal_recorder.as_ref().map(|r| r.checkpoint()));
+        if let Err(err) = self.transfer(msg_sender, to, value) {
+            let _ = self.state_journal.rollback(transfer_cp, self.db);
+            return Err(err.into());
+        }
+        self.add_call_eth_transfer_logs(msg_sender, to, callcode_target, value);
+        Ok(())
+    }
+
     /// Pop backup from stack and restore substate and cache if transaction reverted.
     ///
     /// `consume_backup` lets the caller move the frame's backup out (no clone) on the
@@ -1654,7 +1940,12 @@ impl<'a> VM<'a> {
         if ctx_result.is_success() {
             self.substate.commit_backup();
         } else {
-            self.revert_substate_backup();
+            if self.substate.backup_depth() > 0 {
+                self.revert_substate_backup();
+            } else if let Some(saved_refund) = self.root_revert_refunded_gas {
+                self.substate.refunded_gas = saved_refund;
+                self.substate.clear_selfdestruct_set();
+            }
             if consume_backup {
                 self.restore_cache_state_consuming()?;
             } else {
