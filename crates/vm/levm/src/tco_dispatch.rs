@@ -174,6 +174,35 @@ macro_rules! jump_valid_dest {
         $stack_end:expr,
         $table:expr
     ) => {{
+        jump_valid_dest!(
+            $cancel_mode,
+            $vm,
+            $code_ptr,
+            $cur_ip,
+            $dest,
+            $pre_gas,
+            $jump_cost,
+            $pre_sp,
+            $post_sp,
+            $stack_end,
+            $table,
+            {}
+        )
+    }};
+    (
+        $cancel_mode:expr,
+        $vm:expr,
+        $code_ptr:expr,
+        $cur_ip:expr,
+        $dest:expr,
+        $pre_gas:expr,
+        $jump_cost:expr,
+        $pre_sp:expr,
+        $post_sp:expr,
+        $stack_end:expr,
+        $table:expr,
+        $on_commit:block
+    ) => {{
         let pre_gas: i64 = $pre_gas;
         if $cancel_mode == CANCEL_CALLBACK {
             if pre_gas >= $jump_cost {
@@ -188,6 +217,7 @@ macro_rules! jump_valid_dest {
                         $vm, $code_ptr, $cur_ip, pre_gas, $pre_sp, $stack_end, $table,
                     )
                 }
+                $on_commit
                 let gas_after_dest = pre_gas - ($jump_cost + 1);
                 let after_dest_ip = $code_ptr.add(($dest).wrapping_add(1));
                 if gas_after_dest >= 0 {
@@ -224,6 +254,7 @@ macro_rules! jump_valid_dest {
                             $vm, $code_ptr, $cur_ip, pre_gas, $pre_sp, $stack_end, $table,
                         )
                     }
+                    $on_commit
                     let countdown = addr_of_mut!((*$vm).tco_cache.progress_countdown);
                     let rem = (*countdown).wrapping_sub(1);
                     *countdown = rem;
@@ -238,6 +269,8 @@ macro_rules! jump_valid_dest {
                             $table,
                         )
                     }
+                } else {
+                    $on_commit
                 }
                 if gas_after_dest >= 0 {
                     dispatch_next!(
@@ -266,6 +299,7 @@ macro_rules! jump_valid_dest {
         } else {
             let gas_after_dest = pre_gas - ($jump_cost + 1);
             if gas_after_dest >= 0 {
+                $on_commit
                 dispatch_next!(
                     $vm,
                     $code_ptr,
@@ -643,7 +677,8 @@ macro_rules! def_binop_u256 {
 /// Expensive binary op (division/modulo) that checkpoints gas before computing so underfunded
 /// calls never run heavy math while in gas debt.
 macro_rules! def_binop_u256_checked_gas {
-    ($name:ident, $gas:expr, |$lhs:ident, $rhs:ident| $body:block) => {
+    ($(#[$attr:meta])* $name:ident, $gas:expr, |$lhs:ident, $rhs:ident| $body:block) => {
+        $(#[$attr])*
         extern "rust-preserve-none" fn $name(
             vm: *mut VM<'_>,
             code_ptr: *const u8,
@@ -681,43 +716,53 @@ def_binop_u256!(op_sub, gas_cost::SUB as i64, |lhs, rhs| {
 def_binop_u256_checked_gas!(op_div, gas_cost::DIV as i64, |lhs, rhs| {
     *rhs = u256_div::div(lhs, *rhs);
 });
-def_binop_u256_checked_gas!(op_sdiv, gas_cost::SDIV as i64, |lhs, slot| {
-    let mut a = lhs;
-    let mut b = *slot;
-    let mut sign = false;
-    if a.bit(255) {
-        a = sub_u256(U256::zero(), a);
-        sign = !sign;
+def_binop_u256_checked_gas!(
+    #[cold]
+    op_sdiv,
+    gas_cost::SDIV as i64,
+    |lhs, slot| {
+        let mut a = lhs;
+        let mut b = *slot;
+        let mut sign = false;
+        if a.bit(255) {
+            a = sub_u256(U256::zero(), a);
+            sign = !sign;
+        }
+        if b.bit(255) {
+            b = sub_u256(U256::zero(), b);
+            sign = !sign;
+        }
+        let mut res = u256_div::div(a, b);
+        if sign {
+            res = sub_u256(U256::zero(), res);
+        }
+        *slot = res;
     }
-    if b.bit(255) {
-        b = sub_u256(U256::zero(), b);
-        sign = !sign;
-    }
-    let mut res = u256_div::div(a, b);
-    if sign {
-        res = sub_u256(U256::zero(), res);
-    }
-    *slot = res;
-});
+);
 def_binop_u256_checked_gas!(op_mod, gas_cost::MOD as i64, |lhs, rhs| {
     *rhs = u256_div::rem(lhs, *rhs);
 });
-def_binop_u256_checked_gas!(op_smod, gas_cost::SMOD as i64, |lhs, slot| {
-    let mut a = lhs;
-    let mut b = *slot;
-    let sign = a.bit(255);
-    if sign {
-        a = add_u256(!a, U256::one());
+def_binop_u256_checked_gas!(
+    #[cold]
+    op_smod,
+    gas_cost::SMOD as i64,
+    |lhs, slot| {
+        let mut a = lhs;
+        let mut b = *slot;
+        let sign = a.bit(255);
+        if sign {
+            a = add_u256(!a, U256::one());
+        }
+        if b.bit(255) {
+            b = add_u256(!b, U256::one());
+        }
+        let mut res = u256_div::rem(a, b);
+        if sign {
+            res = add_u256(!res, U256::one());
+        }
+        *slot = res;
     }
-    if b.bit(255) {
-        b = add_u256(!b, U256::one());
-    }
-    let mut res = u256_div::rem(a, b);
-    if sign {
-        res = add_u256(!res, U256::one());
-    }
-    *slot = res;
-});
+);
 def_binop_u256!(op_signextend, gas_cost::SIGNEXTEND as i64, |index, slot| {
     slot.0 = sign_extend(index.0, slot.0);
 });
@@ -883,6 +928,7 @@ def_binop_u256!(op_sar, gas_cost::SAR as i64, |shift_amount, slot| {
     store_u256(slot, res);
 });
 
+#[cold]
 extern "rust-preserve-none" fn op_addmod(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -908,6 +954,7 @@ extern "rust-preserve-none" fn op_addmod(
     }
 }
 
+#[cold]
 extern "rust-preserve-none" fn op_mulmod(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1463,7 +1510,8 @@ extern "rust-preserve-none" fn op_blobbasefee(
 // Stack / Memory / Copy / Control-Flow Handlers
 // ============================================================================
 
-extern "rust-preserve-none" fn op_pop(
+#[cfg_attr(target_arch = "x86_64", rustc_align(64))]
+extern "rust-preserve-none" fn op_pop<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -1472,16 +1520,86 @@ extern "rust-preserve-none" fn op_pop(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
+    const { assert!(BYTECODE_PADDING > 32) };
     if sp_bytes < 0 {
         unsafe {
-            dispatch_next!(
+            let next_op = *ip;
+            match next_op {
+                // POP + POP (+ JUMP)
+                0x50 if sp_bytes < -WORD_BYTES => {
+                    if CANCEL_MODE != CANCEL_CALLBACK
+                        && *ip.add(1) == 0x56
+                        && sp_bytes < -(2 * WORD_BYTES)
+                    {
+                        let dest_u256 = *slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES);
+                        if (dest_u256.0[1] | dest_u256.0[2] | dest_u256.0[3]) == 0
+                            && dest_u256.0[0] <= u64::from(u32::MAX)
+                        {
+                            let dest = dest_u256.0[0] as usize;
+                            if (*addr_of!((*vm).current_call_frame.bytecode))
+                                .is_valid_jumpdest(dest)
+                            {
+                                jump_valid_dest!(
+                                    CANCEL_MODE,
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    dest,
+                                    gas_rem,
+                                    12,
+                                    sp_bytes,
+                                    sp_bytes + 3 * WORD_BYTES,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                        }
+                    }
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(1),
+                        gas_rem - 4,
+                        sp_bytes + 2 * WORD_BYTES,
+                        stack_end,
+                        table
+                    )
+                }
+                // POP + JUMP
+                0x56 if CANCEL_MODE != CANCEL_CALLBACK && sp_bytes < -WORD_BYTES => {
+                    let dest_u256 = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                    if (dest_u256.0[1] | dest_u256.0[2] | dest_u256.0[3]) == 0
+                        && dest_u256.0[0] <= u64::from(u32::MAX)
+                    {
+                        let dest = dest_u256.0[0] as usize;
+                        if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
+                            jump_valid_dest!(
+                                CANCEL_MODE,
+                                vm,
+                                code_ptr,
+                                ip,
+                                dest,
+                                gas_rem,
+                                10,
+                                sp_bytes,
+                                sp_bytes + 2 * WORD_BYTES,
+                                stack_end,
+                                table
+                            )
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let next_handler = *table.add(usize::from(next_op));
+            become (next_handler.0)(
                 vm,
                 code_ptr,
-                ip,
+                ip.add(1),
                 gas_rem - 2,
                 sp_bytes + WORD_BYTES,
                 stack_end,
-                table
+                table,
             )
         }
     } else {
@@ -1844,6 +1962,7 @@ extern "rust-preserve-none" fn op_calldatacopy(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cold]
 extern "rust-preserve-none" fn op_codecopy(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -1899,6 +2018,7 @@ extern "rust-preserve-none" fn op_codecopy(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cold]
 extern "rust-preserve-none" fn op_returndatacopy(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
@@ -2261,6 +2381,96 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                         )
                     }
                 }
+                // PUSH1 + ADD (in-place limb0 add with carry propagation; peak +1 checked above)
+                0x01 if sp_bytes < 0 => {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    let (l0, c0) = top.0.0[0].overflowing_add(imm as u64);
+                    top.0.0[0] = l0;
+                    if c0 {
+                        let (l1, c1) = top.0.0[1].overflowing_add(1);
+                        top.0.0[1] = l1;
+                        if c1 {
+                            let (l2, c2) = top.0.0[2].overflowing_add(1);
+                            top.0.0[2] = l2;
+                            if c2 {
+                                top.0.0[3] = top.0.0[3].wrapping_add(1);
+                            }
+                        }
+                    }
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH1 + DUP2 (peak +2; avoids store-to-load stall on pushed imm)
+                0x81 if sp_bytes < 0 && sp_bytes > -(STACK_BYTES - WORD_BYTES) => {
+                    let old_top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    store_u64(
+                        &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES).cast::<AlignedWord>(),
+                        imm as u64,
+                    );
+                    let new_sp = sp_bytes - 2 * WORD_BYTES;
+                    *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = old_top;
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        new_sp,
+                        stack_end,
+                        table
+                    )
+                }
+                // PUSH1 + PUSH1, plus Solidity 0.8+ bitmask idiom:
+                // `PUSH1 1; PUSH1 1; PUSH1 k; SHL; SUB; AND` (`top &= (1 << k) - 1`, 6 ops -> 1).
+                0x60 if sp_bytes > -(STACK_BYTES - WORD_BYTES) => {
+                    if imm == 1
+                        && *ip.add(2) == 1
+                        && *ip.add(3) == 0x60
+                        && *ip.add(5) == 0x1B
+                        && *ip.add(6) == 0x03
+                        && *ip.add(7) == 0x16
+                        && sp_bytes < 0
+                        && sp_bytes > -(STACK_BYTES - 2 * WORD_BYTES)
+                    {
+                        let k = *ip.add(4);
+                        let mask = shift_left(&U256::one(), k).overflowing_sub(U256::one()).0;
+                        let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                        *top = AlignedWord(top.0 & mask);
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(8),
+                            gas_rem - 18,
+                            sp_bytes,
+                            stack_end,
+                            table
+                        )
+                    }
+                    if !matches!(*ip.add(3), 0x01 | 0x51 | 0x52 | 0x56 | 0x57 | 0x81) {
+                        let b = u64::from(*ip.add(2));
+                        store_u64(
+                            &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES).cast::<AlignedWord>(),
+                            imm as u64,
+                        );
+                        let new_sp = sp_bytes - 2 * WORD_BYTES;
+                        store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), b);
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(3),
+                            gas_rem - 6,
+                            new_sp,
+                            stack_end,
+                            table
+                        )
+                    }
+                }
                 _ => {}
             }
             let new_sp = sp_bytes - WORD_BYTES;
@@ -2388,6 +2598,34 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
+            if N == 20 {
+                let raw = ip.cast::<[u8; 20]>().read_unaligned();
+                let val = u256_from_20_be(&raw);
+                // PUSH20 + AND (Solidity address mask `uint160(x)`).
+                if sp_bytes < 0 && *ip.add(20) == 0x16 {
+                    let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    *top = AlignedWord(top.0 & val);
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(21),
+                        gas_rem - 6,
+                        sp_bytes,
+                        stack_end,
+                        table
+                    )
+                }
+                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = AlignedWord(val);
+                dispatch_next!(
+                    vm,
+                    code_ptr,
+                    ip.add(20),
+                    gas_rem - 3,
+                    new_sp,
+                    stack_end,
+                    table
+                )
+            }
             let slot = &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>();
             if N <= 8 {
                 let mut v = 0u64;
@@ -2419,7 +2657,7 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
 }
 
 #[cfg_attr(target_arch = "x86_64", rustc_align(64))]
-extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
+extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -2428,14 +2666,73 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
+    const { assert!(BYTECODE_PADDING > 32) };
     let depth_bytes = (DEPTH as isize) * WORD_BYTES;
     if sp_bytes > -STACK_BYTES && sp_bytes < -depth_bytes {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
+            if DEPTH == 0 {
+                let next_op = *ip;
+                // Superinstruction: DUP1 + PUSH4 <sel> + EQ + PUSH2 <dest> + JUMPI
+                // (Solidity ABI function selector dispatch: 5 ops -> 1, zero stack writes).
+                if CANCEL_MODE != CANCEL_CALLBACK
+                    && next_op == 0x63
+                    && sp_bytes > -(STACK_BYTES - WORD_BYTES)
+                    && *ip.add(5) == 0x14
+                    && *ip.add(6) == 0x61
+                    && *ip.add(9) == 0x57
+                {
+                    let top = (&*slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>()).0;
+                    let sel =
+                        u32::from_be_bytes([*ip.add(1), *ip.add(2), *ip.add(3), *ip.add(4)]) as u64;
+                    if (top.0[1] | top.0[2] | top.0[3]) != 0 || top.0[0] != sel {
+                        let new_gas = gas_rem - 22;
+                        if new_gas >= 0 {
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip.add(10),
+                                new_gas,
+                                sp_bytes,
+                                stack_end,
+                                table
+                            )
+                        }
+                        bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                    }
+                    let dest = ((*ip.add(7) as usize) << 8) | (*ip.add(8) as usize);
+                    if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
+                        jump_valid_dest!(
+                            CANCEL_MODE,
+                            vm,
+                            code_ptr,
+                            ip,
+                            dest,
+                            gas_rem,
+                            22,
+                            sp_bytes,
+                            sp_bytes,
+                            stack_end,
+                            table
+                        )
+                    }
+                }
+                let val = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
+                let next_handler = *table.add(usize::from(next_op));
+                become (next_handler.0)(
+                    vm,
+                    code_ptr,
+                    ip.add(1),
+                    gas_rem - 3,
+                    new_sp,
+                    stack_end,
+                    table,
+                )
+            }
             if DEPTH == 1 {
                 let next_op = *ip;
-                // DUP2 + SWAP1 fusion: transforms [top, second, ...] into [top, second, second, ...]
-                // in one dispatch without a store-to-load forwarding stall on the pushed slot.
+                // DUP2 + SWAP1 fusion
                 if next_op == 0x90 {
                     let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
                     let second = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
@@ -2474,7 +2771,7 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize>(
 }
 
 #[cfg_attr(target_arch = "x86_64", rustc_align(64))]
-extern "rust-preserve-none" fn op_swap1(
+extern "rust-preserve-none" fn op_swap1<const CANCEL_MODE: u8>(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -2483,23 +2780,102 @@ extern "rust-preserve-none" fn op_swap1(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
+    const { assert!(BYTECODE_PADDING > 32) };
     if sp_bytes < -WORD_BYTES {
         unsafe {
             let next_op = *ip;
-            // SWAP1 + POP fusion (avoids writing the discarded slot and saves one dispatch).
-            if next_op == 0x50 {
-                let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
-                let new_sp = sp_bytes + WORD_BYTES;
-                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = top;
-                dispatch_next!(
-                    vm,
-                    code_ptr,
-                    ip.add(1),
-                    gas_rem - 5,
-                    new_sp,
-                    stack_end,
-                    table
-                )
+            match next_op {
+                // SWAP1 + POP (+ JUMP)
+                0x50 => {
+                    if CANCEL_MODE != CANCEL_CALLBACK && *ip.add(1) == 0x56 {
+                        let dest_u256 = *slot_ptr(stack_end, sp_bytes);
+                        if (dest_u256.0[1] | dest_u256.0[2] | dest_u256.0[3]) == 0
+                            && dest_u256.0[0] <= u64::from(u32::MAX)
+                        {
+                            let dest = dest_u256.0[0] as usize;
+                            if (*addr_of!((*vm).current_call_frame.bytecode))
+                                .is_valid_jumpdest(dest)
+                            {
+                                jump_valid_dest!(
+                                    CANCEL_MODE,
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    dest,
+                                    gas_rem,
+                                    13,
+                                    sp_bytes,
+                                    sp_bytes + 2 * WORD_BYTES,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                        }
+                    }
+                    let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                    let new_sp = sp_bytes + WORD_BYTES;
+                    *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = top;
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(1),
+                        gas_rem - 5,
+                        new_sp,
+                        stack_end,
+                        table
+                    )
+                }
+                // SWAP1 + JUMP (Solidity internal function return with value)
+                0x56 if CANCEL_MODE != CANCEL_CALLBACK => {
+                    let dest_u256 = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                    if (dest_u256.0[1] | dest_u256.0[2] | dest_u256.0[3]) == 0
+                        && dest_u256.0[0] <= u64::from(u32::MAX)
+                    {
+                        let dest = dest_u256.0[0] as usize;
+                        if (*addr_of!((*vm).current_call_frame.bytecode)).is_valid_jumpdest(dest) {
+                            jump_valid_dest!(
+                                CANCEL_MODE,
+                                vm,
+                                code_ptr,
+                                ip,
+                                dest,
+                                gas_rem,
+                                11,
+                                sp_bytes,
+                                sp_bytes + WORD_BYTES,
+                                stack_end,
+                                table,
+                                {
+                                    let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                                    *slot_ptr(stack_end, sp_bytes + WORD_BYTES)
+                                        .cast::<AlignedWord>() = top;
+                                }
+                            )
+                        }
+                    }
+                }
+                // SWAP1 + PUSH1
+                0x60 if sp_bytes > -STACK_BYTES => {
+                    swap_aligned_slots!(
+                        slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(),
+                        slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>()
+                    );
+                    let new_sp = sp_bytes - WORD_BYTES;
+                    store_u64(
+                        &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+                        u64::from(*ip.add(1)),
+                    );
+                    dispatch_next!(
+                        vm,
+                        code_ptr,
+                        ip.add(2),
+                        gas_rem - 6,
+                        new_sp,
+                        stack_end,
+                        table
+                    )
+                }
+                _ => {}
             }
             swap_aligned_slots!(
                 slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(),
@@ -2531,9 +2907,74 @@ extern "rust-preserve-none" fn op_swap<const DEPTH: usize>(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
+    const { assert!(BYTECODE_PADDING > 32) };
     let depth_bytes = (DEPTH as isize) * WORD_BYTES;
     if sp_bytes < -depth_bytes {
         unsafe {
+            if DEPTH == 2 {
+                let next_op = *ip;
+                match next_op {
+                    // SWAP2 + POP (+ POP): [a, b, c, ...] -> [b, a, ...] or [a, ...]
+                    0x50 => {
+                        let a = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                        *slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES).cast::<AlignedWord>() = a;
+                        if *ip.add(1) == 0x50 {
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip.add(2),
+                                gas_rem - 7,
+                                sp_bytes + 2 * WORD_BYTES,
+                                stack_end,
+                                table
+                            )
+                        }
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(1),
+                            gas_rem - 5,
+                            sp_bytes + WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
+                    // SWAP2 + SWAP1: 3-way rotate [a, b, c, ...] -> [b, c, a, ...]
+                    0x90 => {
+                        let a = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+                        let b = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
+                        let c =
+                            *slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES).cast::<AlignedWord>();
+                        *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>() = b;
+                        *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>() = c;
+                        *slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES).cast::<AlignedWord>() = a;
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip.add(1),
+                            gas_rem - 6,
+                            sp_bytes,
+                            stack_end,
+                            table
+                        )
+                    }
+                    _ => {}
+                }
+                swap_aligned_slots!(
+                    slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(),
+                    slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES).cast::<AlignedWord>()
+                );
+                let next_handler = *table.add(usize::from(next_op));
+                become (next_handler.0)(
+                    vm,
+                    code_ptr,
+                    ip.add(1),
+                    gas_rem - 3,
+                    sp_bytes,
+                    stack_end,
+                    table,
+                )
+            }
             swap_aligned_slots!(
                 slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(),
                 slot_ptr(stack_end, sp_bytes + depth_bytes).cast::<AlignedWord>()
@@ -3229,7 +3670,7 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
         t[0x4A] = TcoHandler(op_blobbasefee);
     }
 
-    t[0x50] = TcoHandler(op_pop);
+    t[0x50] = TcoHandler(op_pop::<CANCEL_MODE>);
     t[0x51] = TcoHandler(op_mload);
     t[0x52] = TcoHandler(op_mstore);
     t[0x53] = TcoHandler(op_mstore8);
@@ -3281,24 +3722,24 @@ const fn build_table<const FORK_TIER: u8, const CANCEL_MODE: u8>() -> [TcoHandle
     t[0x7E] = TcoHandler(op_push::<31>);
     t[0x7F] = TcoHandler(op_push::<32>);
 
-    t[0x80] = TcoHandler(op_dup::<0>);
-    t[0x81] = TcoHandler(op_dup::<1>);
-    t[0x82] = TcoHandler(op_dup::<2>);
-    t[0x83] = TcoHandler(op_dup::<3>);
-    t[0x84] = TcoHandler(op_dup::<4>);
-    t[0x85] = TcoHandler(op_dup::<5>);
-    t[0x86] = TcoHandler(op_dup::<6>);
-    t[0x87] = TcoHandler(op_dup::<7>);
-    t[0x88] = TcoHandler(op_dup::<8>);
-    t[0x89] = TcoHandler(op_dup::<9>);
-    t[0x8A] = TcoHandler(op_dup::<10>);
-    t[0x8B] = TcoHandler(op_dup::<11>);
-    t[0x8C] = TcoHandler(op_dup::<12>);
-    t[0x8D] = TcoHandler(op_dup::<13>);
-    t[0x8E] = TcoHandler(op_dup::<14>);
-    t[0x8F] = TcoHandler(op_dup::<15>);
+    t[0x80] = TcoHandler(op_dup::<0, CANCEL_MODE>);
+    t[0x81] = TcoHandler(op_dup::<1, CANCEL_NONE>);
+    t[0x82] = TcoHandler(op_dup::<2, CANCEL_NONE>);
+    t[0x83] = TcoHandler(op_dup::<3, CANCEL_NONE>);
+    t[0x84] = TcoHandler(op_dup::<4, CANCEL_NONE>);
+    t[0x85] = TcoHandler(op_dup::<5, CANCEL_NONE>);
+    t[0x86] = TcoHandler(op_dup::<6, CANCEL_NONE>);
+    t[0x87] = TcoHandler(op_dup::<7, CANCEL_NONE>);
+    t[0x88] = TcoHandler(op_dup::<8, CANCEL_NONE>);
+    t[0x89] = TcoHandler(op_dup::<9, CANCEL_NONE>);
+    t[0x8A] = TcoHandler(op_dup::<10, CANCEL_NONE>);
+    t[0x8B] = TcoHandler(op_dup::<11, CANCEL_NONE>);
+    t[0x8C] = TcoHandler(op_dup::<12, CANCEL_NONE>);
+    t[0x8D] = TcoHandler(op_dup::<13, CANCEL_NONE>);
+    t[0x8E] = TcoHandler(op_dup::<14, CANCEL_NONE>);
+    t[0x8F] = TcoHandler(op_dup::<15, CANCEL_NONE>);
 
-    t[0x90] = TcoHandler(op_swap1);
+    t[0x90] = TcoHandler(op_swap1::<CANCEL_MODE>);
     t[0x91] = TcoHandler(op_swap::<2>);
     t[0x92] = TcoHandler(op_swap::<3>);
     t[0x93] = TcoHandler(op_swap::<4>);
@@ -8892,5 +9333,608 @@ mod tests {
         assert_eq!(tco.output.len(), 32);
         assert_eq!(tco.output, canonical.output);
         assert_eq!(tco.gas_used, canonical.gas_used);
+    }
+
+    #[test]
+    fn tco_w16_superinstructions_exhaustive_differential_and_edge_cases() {
+        use crate::vm::AtomicCancel;
+        use std::sync::atomic::AtomicBool;
+
+        let sender = Address::from_low_u64_be(0x1111);
+        let target = Address::from_low_u64_be(0x2222);
+
+        let run_case = |bc: &[u8], gas_limit: u64, fork: Fork, traced: bool, callback: bool| {
+            let code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(bc),
+                H256(ethrex_crypto::keccak::keccak_hash(bc)),
+            );
+            let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                sender,
+                contracts: vec![(target, code)],
+            }));
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 0,
+                max_fee_per_gas: 1,
+                gas_limit,
+                to: TxKind::Call(target),
+                value: U256::zero(),
+                data: Bytes::new(),
+                ..Default::default()
+            });
+            let mut env = Environment {
+                origin: sender,
+                gas_limit,
+                block_gas_limit: 30_000_000,
+                block_number: 22_000_123,
+                chain_id: U256::from(1),
+                base_fee_per_gas: U256::from(15_000_000_000u64),
+                tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
+                gas_price: U256::from(17_000_000_000u64),
+                ..Default::default()
+            };
+            env.config.fork = fork;
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            if traced {
+                vm.opcode_tracer.active = true;
+                vm.opcode_tracer.cfg.disable_storage = true;
+            }
+            let never_cancel = || false;
+            if callback {
+                vm.cancel_check = Some(&never_cancel);
+            }
+            vm.execute().unwrap()
+        };
+
+        // 1. All 15 new Wave-16 superinstructions: normal path, taken/untaken branches, high-limb
+        //    mismatch on ABI selector, full 4-limb carry wraparound on PUSH1+ADD, all bitwidths on
+        //    Solidity 0.8+ 6-op mask (`PUSH1 1; PUSH1 1; PUSH1 k; SHL; SUB; AND`), valid & invalid
+        //    dynamic jump targets, and arbitrary 20-byte PUSH20+AND masks.
+        let mut programs: Vec<(&str, Vec<u8>)> = vec![
+            // DUP1 + PUSH4 + EQ + PUSH2 + JUMPI: match (verifies top selector preserved!)
+            (
+                "dup1_push4_eq_push2_jumpi_match",
+                vec![
+                    0x63, 0xA9, 0x05, 0x9C, 0xBB, // PUSH4 0xa9059cbb
+                    0x80, 0x63, 0xA9, 0x05, 0x9C, 0xBB, 0x14, 0x61, 0x00, 0x11, 0x57, // 5..16
+                    0xFE, // 16
+                    0x5B, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3, // 17: return top
+                ],
+            ),
+            // DUP1 + PUSH4 + EQ + PUSH2 + JUMPI: mismatch with high limb set `(1 << 64) | sel`
+            (
+                "dup1_push4_eq_push2_jumpi_high_limb_mismatch",
+                vec![
+                    0x68, 0x01, 0x00, 0x00, 0x00, 0x00, 0xA9, 0x05, 0x9C, 0xBB, // (1<<64)|sel
+                    0x80, 0x63, 0xA9, 0x05, 0x9C, 0xBB, 0x14, 0x61, 0x00, 0x16,
+                    0x57, // 10..21
+                    0x00, // 21: fallthrough STOP
+                    0x5B, 0xFE, // 22: must not jump here
+                ],
+            ),
+            // DUP1 + PUSH4 + EQ + PUSH2 + JUMPI: matching selector but invalid jumpdest!
+            (
+                "dup1_push4_eq_push2_jumpi_invalid_dest",
+                vec![
+                    0x63, 0x12, 0x34, 0x56, 0x78, 0x80, 0x63, 0x12, 0x34, 0x56, 0x78, 0x14, 0x61,
+                    0x00, 0x10, 0x57, 0x00, // 16: STOP, not JUMPDEST!
+                ],
+            ),
+            // POP + POP + JUMP (valid & invalid dest)
+            (
+                "pop_pop_jump_valid",
+                vec![
+                    0x60, 0x09, 0x60, 0xAA, 0x60, 0xBB, 0x50, 0x50, 0x56, 0x5B, 0x60, 0x77, 0x60,
+                    0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+                ],
+            ),
+            (
+                "pop_pop_jump_invalid",
+                vec![0x60, 0x09, 0x60, 0xAA, 0x60, 0xBB, 0x50, 0x50, 0x56, 0x00],
+            ),
+            // POP + JUMP (valid & invalid dest)
+            (
+                "pop_jump_valid",
+                vec![0x60, 0x07, 0x60, 0xAA, 0x50, 0x56, 0xFE, 0x5B, 0x00],
+            ),
+            (
+                "pop_jump_invalid",
+                vec![0x60, 0x06, 0x60, 0xAA, 0x50, 0x56, 0x00],
+            ),
+            // SWAP1 + POP + JUMP (valid & invalid dest)
+            (
+                "swap1_pop_jump_valid",
+                vec![
+                    0x60, 0x33, // preserved below
+                    0x60, 0xAA, // discarded
+                    0x60, 0x0A, // dest = 10
+                    0x90, 0x50, 0x56, // SWAP1; POP; JUMP
+                    0xFE, // 9
+                    0x5B, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3, // 10: return 0x33
+                ],
+            ),
+            (
+                "swap1_pop_jump_invalid",
+                vec![0x60, 0xAA, 0x60, 0x07, 0x90, 0x50, 0x56, 0x00],
+            ),
+            // SWAP1 + JUMP (valid & invalid dest)
+            (
+                "swap1_jump_valid",
+                vec![
+                    0x60, 0x07, 0x60, 0x99, 0x90, 0x56, 0xFE, 0x5B, 0x60, 0x00, 0x52, 0x60, 0x20,
+                    0x60, 0x00, 0xF3,
+                ],
+            ),
+            (
+                "swap1_jump_invalid",
+                vec![0x60, 0x06, 0x60, 0x99, 0x90, 0x56, 0x00],
+            ),
+            // Combined pure stack/ALU fusions: PUSH1+ADD (4-limb wraparound), PUSH1+DUP2,
+            // PUSH1+PUSH1 (including non-stealing before PUSH1+MLOAD), SWAP1+PUSH1,
+            // SWAP2+POP+POP, SWAP2+POP, SWAP2+SWAP1, POP+POP, PUSH20+AND.
+            ("pure_stack_alu_combo", {
+                let mut v = Vec::new();
+                // U256::MAX + 5 -> 4 (4-limb carry wraparound via PUSH1+ADD)
+                v.push(0x7F);
+                v.extend_from_slice(&[0xFF; 32]);
+                v.extend_from_slice(&[0x60, 0x05, 0x01]); // PUSH1 5; ADD -> 4
+                // (1<<64)-1 + 1 -> 1<<64 (limb0 -> limb1 carry)
+                v.push(0x67);
+                v.extend_from_slice(&[0xFF; 8]);
+                v.extend_from_slice(&[0x60, 0x01, 0x01]); // PUSH1 1; ADD
+                // PUSH1+DUP2
+                v.extend_from_slice(&[0x60, 0x42, 0x81]);
+                // SWAP1+PUSH1
+                v.extend_from_slice(&[0x90, 0x60, 0x17]);
+                // SWAP2+SWAP1
+                v.extend_from_slice(&[0x91, 0x90]);
+                // PUSH1+PUSH1 (followed by ADD on next pair -> verify non-stealing too)
+                v.extend_from_slice(&[0x60, 0x11, 0x60, 0x22, 0x01]); // 0x11 + 0x22
+                v.extend_from_slice(&[0x60, 0x0A, 0x60, 0x0B, 0x18]); // PUSH1+PUSH1; XOR
+                // SWAP2+POP+POP
+                v.extend_from_slice(&[0x91, 0x50, 0x50]);
+                // SWAP2+POP
+                v.extend_from_slice(&[0x60, 0x03, 0x60, 0x04, 0x91, 0x50]);
+                // POP+POP
+                v.extend_from_slice(&[0x60, 0x05, 0x60, 0x06, 0x50, 0x50]);
+                // Fold all 6 remaining items ([4, 1<<64, 0x42, 0x17, 0x04, 0x03]) down to 1 word
+                // so the 4-limb wraparound (`4`) and limb0->limb1 carry (`1<<64`) are both mixed
+                // into the returned word (alternating ADD/XOR prevents cancellation).
+                v.extend_from_slice(&[0x01, 0x18, 0x01, 0x18, 0x01]);
+                // PUSH20 + AND with non-0xFF mixed 20-byte mask
+                v.push(0x7F);
+                v.extend_from_slice(&[0xAB; 32]);
+                v.push(0x73);
+                v.extend_from_slice(&[
+                    0x0F, 0xFF, 0xF0, 0xAA, 0x55, 0xFF, 0x00, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x9A,
+                    0xBC, 0xDE, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF,
+                ]);
+                v.push(0x16); // PUSH20 + AND
+                v.push(0x18); // XOR with accumulated value (depth 2 -> 1)
+                v.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE(0, folded)
+                // Also store a standalone 4-limb wraparound word (`(U256::MAX - 2) + 5 == 2`) in
+                // [0x20..0x40] so carry wraparound is directly returned alongside the folded word.
+                v.push(0x7F);
+                v.extend_from_slice(&[0xFF; 31]);
+                v.push(0xFD);
+                v.extend_from_slice(&[0x60, 0x05, 0x01]); // PUSH1 5; ADD -> 2
+                v.extend_from_slice(&[0x60, 0x20, 0x52]); // MSTORE(0x20, 2)
+                v.extend_from_slice(&[0x60, 0x40, 0x60, 0x00, 0xF3]); // RETURN(0, 64)
+                v
+            }),
+        ];
+
+        // Add Solidity 0.8+ 6-op mask (`PUSH1 1; PUSH1 1; PUSH1 k; SHL; SUB; AND`) for every
+        // critical bit-width boundary: k = 0, 1, 8, 32, 64, 128, 160, 255.
+        for k in [0u8, 1, 8, 32, 64, 128, 160, 255] {
+            let mut v = Vec::new();
+            v.push(0x7F);
+            v.extend_from_slice(&[0xDE; 32]);
+            v.extend_from_slice(&[0x60, 0x01, 0x60, 0x01, 0x60, k, 0x1B, 0x03, 0x16]);
+            v.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3]);
+            programs.push(("solc08_bitmask6", v));
+        }
+
+        for (name, bc) in &programs {
+            // Multi-fork + tracing + CANCEL_CALLBACK differential parity.
+            for fork in [
+                Fork::Shanghai,
+                Fork::Cancun,
+                Fork::Prague,
+                Fork::Osaka,
+                Fork::Amsterdam,
+            ] {
+                let tco = run_case(bc, 200_000, fork, false, false);
+                let canon = run_case(bc, 200_000, fork, true, false);
+                let cb = run_case(bc, 200_000, fork, false, true);
+                assert_eq!(tco.result, canon.result, "{name} ({fork:?}) result");
+                assert_eq!(tco.output, canon.output, "{name} ({fork:?}) output");
+                assert_eq!(tco.gas_used, canon.gas_used, "{name} ({fork:?}) gas");
+                assert_eq!(cb.result, canon.result, "{name} ({fork:?}) cb result");
+                assert_eq!(cb.output, canon.output, "{name} ({fork:?}) cb output");
+                assert_eq!(cb.gas_used, canon.gas_used, "{name} ({fork:?}) cb gas");
+            }
+
+            // Explicit low-gas sweep (`intrinsic + 0..=35`) covering OOG before/inside
+            // invalid-jump and straight-line fixtures (where invalid jump burns all remaining gas,
+            // so `full.gas_used - 28` alone would miss the fusion boundary!), plus tight-gas
+            // boundary sweep around exact `full.gas_used`.
+            let full = run_case(bc, 200_000, Fork::Osaka, true, false);
+            if *name == "pure_stack_alu_combo" {
+                assert_eq!(full.output.len(), 64);
+                assert_eq!(
+                    U256::from_big_endian(&full.output[32..64]),
+                    U256::from(2),
+                    "4-limb wraparound word must be directly observed in output[32..64]"
+                );
+            }
+            let lo = full.gas_used.saturating_sub(28).max(21_000);
+            let hi = full.gas_used.saturating_add(2);
+            for g in (21_000..=21_035).chain(lo.max(21_036)..=hi) {
+                let tco = run_case(bc, g, Fork::Osaka, false, false);
+                let canon = run_case(bc, g, Fork::Osaka, true, false);
+                assert_eq!(tco.result, canon.result, "{name} gas={g} result");
+                assert_eq!(tco.output, canon.output, "{name} gas={g} output");
+                assert_eq!(tco.gas_used, canon.gas_used, "{name} gas={g} gas");
+            }
+        }
+
+        // 2. Stack boundary sweep (underflow at 0/1/2 + overflow at 1021/1022/1023/1024).
+        let suffixes: &[(&str, Vec<u8>)] = &[
+            ("push1_add", vec![0x60, 0x01, 0x01, 0x00]),
+            ("push1_dup2", vec![0x60, 0x01, 0x81, 0x00]),
+            ("push1_push1", vec![0x60, 0x01, 0x60, 0x02, 0x00]),
+            (
+                "solc08_bitmask6",
+                vec![0x60, 0x01, 0x60, 0x01, 0x60, 0xA0, 0x1B, 0x03, 0x16, 0x00],
+            ),
+            ("swap1_push1", vec![0x90, 0x60, 0x01, 0x00]),
+            ("swap1_jump", vec![0x90, 0x56, 0x00]),
+            ("swap1_pop_jump", vec![0x90, 0x50, 0x56, 0x00]),
+            ("swap2_pop", vec![0x91, 0x50, 0x00]),
+            ("swap2_pop_pop", vec![0x91, 0x50, 0x50, 0x00]),
+            ("swap2_swap1", vec![0x91, 0x90, 0x00]),
+            ("pop_pop", vec![0x50, 0x50, 0x00]),
+            ("pop_jump", vec![0x50, 0x56, 0x00]),
+            ("pop_pop_jump", vec![0x50, 0x50, 0x56, 0x00]),
+            ("push20_and", {
+                let mut v = vec![0x73];
+                v.extend_from_slice(&[0xFF; 20]);
+                v.extend_from_slice(&[0x16, 0x00]);
+                v
+            }),
+            (
+                "dup1_push4_eq_push2_jumpi",
+                vec![
+                    0x80, 0x63, 0x00, 0x00, 0x00, 0x00, 0x14, 0x61, 0x00, 0x00, 0x57, 0x00,
+                ],
+            ),
+        ];
+        for depth in [0usize, 1, 2, 3, 1021, 1022, 1023, 1024] {
+            for (name, suffix) in suffixes {
+                let mut bc = vec![0x5F; depth];
+                let target_pc = bc.len() + suffix.len();
+                bc.extend_from_slice(suffix);
+                bc.push(0x5B);
+                bc.push(0x00);
+                if *name == "dup1_push4_eq_push2_jumpi" {
+                    let len = bc.len();
+                    bc[len - 6] = ((target_pc >> 8) & 0xFF) as u8;
+                    bc[len - 5] = (target_pc & 0xFF) as u8;
+                }
+                let tco = run_case(&bc, 500_000, Fork::Osaka, false, false);
+                let canon = run_case(&bc, 500_000, Fork::Osaka, true, false);
+                assert_eq!(tco.result, canon.result, "{name} depth={depth} result");
+                assert_eq!(tco.gas_used, canon.gas_used, "{name} depth={depth} gas");
+            }
+        }
+
+        // 3. CANCEL_ATOMIC and CANCEL_CALLBACK cancel & clean resume on all 5 fused jump arms:
+        //    SWAP1+JUMP, SWAP1+POP+JUMP, POP+POP+JUMP, POP+JUMP, and DUP1+PUSH4+EQ+PUSH2+JUMPI
+        //    (verifying pre-fusion PC, saved gas, stack depth, callback poll firing, and exact
+        //    resumed output + gas parity vs canonical unfused execution).
+        struct CancelCase {
+            name: &'static str,
+            bc: Vec<u8>,
+            // CANCEL_ATOMIC checkpoint (stops at fusion entry before any fused ops mutate state).
+            expected_pc: usize,
+            expected_prefix_gas: i64,
+            expected_stack_depth: usize,
+            // CANCEL_CALLBACK checkpoint (disables jump fusions so poll fires at JUMP/JUMPI).
+            expected_cb_pc: usize,
+            expected_cb_prefix_gas: i64,
+            expected_cb_stack_depth: usize,
+            expected_val: u64,
+        }
+        let cancel_cases = [
+            CancelCase {
+                name: "swap1_jump",
+                bc: vec![
+                    0x60, 0x08, // 0..2: dest = 8 (3 gas)
+                    0x60, 0x42, // 2..4: val = 0x42 (3 gas)
+                    0x90, 0x56, // 4..6: SWAP1 (3 gas); JUMP
+                    0x00, 0x00, // 6..8
+                    0x5B, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+                ],
+                expected_pc: 4,
+                expected_prefix_gas: 6,
+                expected_stack_depth: 2,
+                expected_cb_pc: 5,
+                expected_cb_prefix_gas: 9,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x42,
+            },
+            CancelCase {
+                name: "swap1_pop_jump",
+                bc: vec![
+                    0x60, 0x55, // 0..2: preserved val = 0x55 (3 gas)
+                    0x60, 0xAA, // 2..4: discarded (3 gas)
+                    0x60, 0x0A, // 4..6: dest = 10 (3 gas)
+                    0x90, 0x50, 0x56, // 6..9: SWAP1 (3) + POP (2); JUMP
+                    0x00, // 9
+                    0x5B, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+                ],
+                expected_pc: 6,
+                expected_prefix_gas: 9,
+                expected_stack_depth: 3,
+                expected_cb_pc: 8,
+                expected_cb_prefix_gas: 14,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x55,
+            },
+            CancelCase {
+                name: "pop_pop_jump",
+                bc: vec![
+                    0x60, 0x66, // 0..2: preserved val (3 gas)
+                    0x60, 0x0C, // 2..4: dest = 12 (3 gas)
+                    0x60, 0xAA, // 4..6: dead1 (3 gas)
+                    0x60, 0xBB, // 6..8: dead2 (3 gas)
+                    0x50, 0x50, 0x56, // 8..11: POP (2) + POP (2); JUMP
+                    0x00, // 11
+                    0x5B, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+                ],
+                expected_pc: 8,
+                expected_prefix_gas: 12,
+                expected_stack_depth: 4,
+                expected_cb_pc: 10,
+                expected_cb_prefix_gas: 16,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x66,
+            },
+            CancelCase {
+                name: "pop_jump",
+                bc: vec![
+                    0x60, 0x88, // 0..2: preserved val = 0x88 (3 gas)
+                    0x60, 0x0A, // 2..4: dest = 10 (3 gas)
+                    0x60, 0xAA, // 4..6: dead (3 gas)
+                    0x50, 0x56, // 6..8: POP (2); JUMP
+                    0x00, 0x00, // 8..10
+                    0x5B, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+                ],
+                expected_pc: 6,
+                expected_prefix_gas: 9,
+                expected_stack_depth: 3,
+                expected_cb_pc: 7,
+                expected_cb_prefix_gas: 11,
+                expected_cb_stack_depth: 2,
+                expected_val: 0x88,
+            },
+            CancelCase {
+                name: "dup1_push4_eq_push2_jumpi",
+                bc: vec![
+                    0x63, 0x00, 0x00, 0x00, 0x77, // 0..5: sel = 0x77 (3 gas)
+                    0x80, 0x63, 0x00, 0x00, 0x00, 0x77, 0x14, 0x61, 0x00, 0x11, 0x57, // 5..16
+                    0x00, // 16
+                    0x5B, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3, // 17
+                ],
+                expected_pc: 5,
+                expected_prefix_gas: 3,
+                expected_stack_depth: 1,
+                expected_cb_pc: 15,
+                expected_cb_prefix_gas: 15,
+                expected_cb_stack_depth: 3,
+                expected_val: 0x77,
+            },
+        ];
+        for CancelCase {
+            name,
+            bc,
+            expected_pc,
+            expected_prefix_gas,
+            expected_stack_depth,
+            expected_cb_pc,
+            expected_cb_prefix_gas,
+            expected_cb_stack_depth,
+            expected_val,
+        } in &cancel_cases
+        {
+            let code = Code::from_bytecode_unchecked(
+                Bytes::copy_from_slice(bc),
+                H256(ethrex_crypto::keccak::keccak_hash(bc)),
+            );
+            let make_tx = || {
+                Transaction::EIP1559Transaction(EIP1559Transaction {
+                    chain_id: 1,
+                    nonce: 0,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 1,
+                    gas_limit: 100_000,
+                    to: TxKind::Call(target),
+                    value: U256::zero(),
+                    data: Bytes::new(),
+                    ..Default::default()
+                })
+            };
+            let make_env = || {
+                let mut env = Environment {
+                    origin: sender,
+                    gas_limit: 100_000,
+                    block_gas_limit: 30_000_000,
+                    block_number: 22_000_123,
+                    chain_id: U256::from(1),
+                    base_fee_per_gas: U256::from(15_000_000_000u64),
+                    tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
+                    gas_price: U256::from(17_000_000_000u64),
+                    ..Default::default()
+                };
+                env.config.fork = Fork::Osaka;
+                env
+            };
+
+            // Canonical reference `ContextResult` (exact result, output, and gas_used).
+            let canonical = {
+                let mut db_ref = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code.clone())],
+                }));
+                let tx_ref = make_tx();
+                let mut vm_ref = VM::new(
+                    make_env(),
+                    &mut db_ref,
+                    &tx_ref,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm_ref.opcode_tracer.active = true;
+                vm_ref.opcode_tracer.cfg.disable_storage = true;
+                vm_ref.prepare_execution().unwrap();
+                vm_ref.run_execution().unwrap()
+            };
+
+            // 3a. CANCEL_ATOMIC: cancel at fusion entry, check PC + saved gas + stack depth,
+            //     then clear flag and verify exact resumed result/output/gas_used vs canonical.
+            {
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code.clone())],
+                }));
+                let tx = make_tx();
+                let flag = AtomicBool::new(true);
+                let mut vm = VM::new(
+                    make_env(),
+                    &mut db,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm.cancel_atomic = Some(AtomicCancel::from_flag(&flag));
+                vm.prepare_execution().unwrap();
+                let initial_gas = vm.current_call_frame.gas_remaining;
+                let err = vm.run_dispatch_tco().unwrap_err();
+                assert!(
+                    format!("{err:?}").contains("execution cancelled"),
+                    "{name} (atomic): expected cancelled"
+                );
+                assert_eq!(
+                    vm.current_call_frame.pc, *expected_pc,
+                    "{name} (atomic): must stop at pre-fusion PC"
+                );
+                assert_eq!(
+                    vm.current_call_frame.gas_remaining,
+                    initial_gas - *expected_prefix_gas,
+                    "{name} (atomic): saved gas must reflect only preceding ops"
+                );
+                assert_eq!(
+                    vm.current_call_frame.stack.len(),
+                    *expected_stack_depth,
+                    "{name} (atomic): saved stack depth must be unmutated"
+                );
+                flag.store(false, Ordering::Relaxed);
+                let resumed = vm.run_dispatch_tco().unwrap();
+                assert!(resumed.is_success(), "{name} (atomic): resume must succeed");
+                assert_eq!(
+                    U256::from_big_endian(&resumed.output),
+                    U256::from(*expected_val),
+                    "{name} (atomic): resumed output mismatch"
+                );
+                assert_eq!(
+                    resumed, canonical,
+                    "{name} (atomic): resumed ContextResult (incl. gas_used) must match canonical"
+                );
+            }
+
+            // 3b. CANCEL_CALLBACK returning `true`: verify callback poll actually fires on the
+            //     fused jump arm, preserves pre-fusion PC/gas/stack, and resumes cleanly.
+            {
+                let mut db = GeneralizedDatabase::new(Arc::new(MultiContractDb {
+                    sender,
+                    contracts: vec![(target, code)],
+                }));
+                let tx = make_tx();
+                let polls = std::sync::atomic::AtomicUsize::new(0);
+                let cancel_cb = || {
+                    polls.fetch_add(1, Ordering::Relaxed);
+                    true
+                };
+                let mut vm = VM::new(
+                    make_env(),
+                    &mut db,
+                    &tx,
+                    crate::tracing::LevmCallTracer::disabled(),
+                    VMType::L1,
+                    ethrex_crypto::native_crypto(),
+                    None,
+                )
+                .unwrap();
+                vm.cancel_check = Some(&cancel_cb);
+                vm.prepare_execution().unwrap();
+                let initial_gas = vm.current_call_frame.gas_remaining;
+                let err = vm.run_dispatch_tco().unwrap_err();
+                assert!(
+                    format!("{err:?}").contains("execution cancelled"),
+                    "{name} (callback): expected cancelled"
+                );
+                assert_eq!(
+                    polls.load(Ordering::Relaxed),
+                    1,
+                    "{name} (callback): cancel callback must fire once at the jump boundary"
+                );
+                assert_eq!(
+                    vm.current_call_frame.pc, *expected_cb_pc,
+                    "{name} (callback): must stop at exact JUMP/JUMPI PC"
+                );
+                assert_eq!(
+                    vm.current_call_frame.gas_remaining,
+                    initial_gas - *expected_cb_prefix_gas,
+                    "{name} (callback): saved gas must reflect ops before JUMP/JUMPI"
+                );
+                assert_eq!(
+                    vm.current_call_frame.stack.len(),
+                    *expected_cb_stack_depth,
+                    "{name} (callback): saved stack depth at JUMP/JUMPI mismatch"
+                );
+                vm.cancel_check = None;
+                let resumed = vm.run_dispatch_tco().unwrap();
+                assert!(
+                    resumed.is_success(),
+                    "{name} (callback): resume must succeed"
+                );
+                assert_eq!(
+                    U256::from_big_endian(&resumed.output),
+                    U256::from(*expected_val),
+                    "{name} (callback): resumed output mismatch"
+                );
+                assert_eq!(
+                    resumed, canonical,
+                    "{name} (callback): resumed ContextResult (incl. gas_used) must match canonical"
+                );
+            }
+        }
     }
 }

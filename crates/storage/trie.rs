@@ -4,6 +4,7 @@ use crate::api::tables::{
 use crate::api::{StorageBackend, StorageLockedView, StorageReadView};
 use crate::error::StoreError;
 use crate::layering::{account_leaf_key, apply_prefix};
+use crate::store::TrieCommits;
 use ethrex_common::H256;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_trie::{Nibbles, Node, TrieDB, error::TrieError};
@@ -29,6 +30,10 @@ pub struct BackendTrieDB {
     /// `new_for_storages_trie_only_with_view` so callers can verify membership strictly
     /// against the cryptographic storage trie rooted at `storage_root`.
     flatkeyvalue_enabled: bool,
+    /// Optional commit tracker notified around direct `ACCOUNT_TRIE_NODES` writes (e.g. snap
+    /// sync / state healing via `Store::open_direct_state_trie`) so cached `disk_state_root`
+    /// never goes stale.
+    trie_commits: Option<Arc<TrieCommits>>,
 }
 
 impl BackendTrieDB {
@@ -56,7 +61,15 @@ impl BackendTrieDB {
             fkv_table: ACCOUNT_FLATKEYVALUE,
             address_prefix: None,
             flatkeyvalue_enabled: true,
+            trie_commits: None,
         })
+    }
+
+    /// Attach a [`TrieCommits`] tracker so direct `ACCOUNT_TRIE_NODES` writes invalidate the
+    /// cached `disk_state_root` and serialize against concurrent snapshot binds.
+    pub(crate) fn with_trie_commits(mut self, trie_commits: Arc<TrieCommits>) -> Self {
+        self.trie_commits = Some(trie_commits);
+        self
     }
 
     /// Create a new BackendTrieDB for the storage tries
@@ -83,6 +96,7 @@ impl BackendTrieDB {
             fkv_table: STORAGE_FLATKEYVALUE,
             address_prefix: None,
             flatkeyvalue_enabled: true,
+            trie_commits: None,
         })
     }
 
@@ -101,6 +115,7 @@ impl BackendTrieDB {
             fkv_table: STORAGE_FLATKEYVALUE,
             address_prefix: None,
             flatkeyvalue_enabled: false,
+            trie_commits: None,
         }
     }
 
@@ -130,6 +145,7 @@ impl BackendTrieDB {
             fkv_table: STORAGE_FLATKEYVALUE,
             address_prefix: Some(address_prefix),
             flatkeyvalue_enabled: true,
+            trie_commits: None,
         })
     }
 
@@ -477,6 +493,10 @@ impl TrieDB for BackendTrieDB {
     }
 
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+        let _committing = (self.nodes_table == ACCOUNT_TRIE_NODES)
+            .then_some(self.trie_commits.as_deref())
+            .flatten()
+            .map(TrieCommits::begin_disk_write);
         let mut tx = self.db.begin_write().map_err(|e| {
             TrieError::DbError(anyhow::anyhow!("Failed to begin write transaction: {}", e))
         })?;
