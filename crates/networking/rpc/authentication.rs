@@ -265,23 +265,31 @@ mod tests {
     fn test_iat_two_to_the_63_seconds_ahead_fails() {
         // `iat - now` is 2^63, one past i64::MAX. Signed arithmetic on it overflows, or
         // wraps to i64::MIN, whose `abs()` is still negative and fits the 60-second window.
+        // The claim is a `u64` here, so the token carries this exact `iat` on any target.
+        #[derive(Serialize)]
+        struct TestClaims {
+            iat: u64,
+        }
         let secret = Bytes::from("my_secret_key");
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let faulty_claims = Claims {
-            iat: now.wrapping_add(1 << 63) as usize,
-            id: None,
-            clv: None,
-        };
+        let iat = now.wrapping_add(1 << 63);
         let token = encode(
             &Header::default(),
-            &faulty_claims,
+            &TestClaims { iat },
             &EncodingKey::from_secret(&secret),
         )
         .unwrap();
         let res = JwtVerifier::new(&secret).validate(&token);
-        assert_eq!(res.unwrap_err(), AuthenticationError::InvalidIssuedAtClaim);
+        // `Claims::iat` is a `usize`: where it cannot hold this `iat`, the token does not
+        // decode, and it is rejected all the same.
+        let expected = if usize::try_from(iat).is_ok() {
+            AuthenticationError::InvalidIssuedAtClaim
+        } else {
+            AuthenticationError::TokenDecodingError
+        };
+        assert_eq!(res.unwrap_err(), expected);
     }
 }
