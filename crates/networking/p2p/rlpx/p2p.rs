@@ -199,9 +199,12 @@ impl RLPxMessage for HelloMessage {
         let decoder = Decoder::new(msg_data)?;
         let (protocol_version, decoder): (u64, _) = decoder.decode_field("protocolVersion")?;
 
-        if protocol_version != SUPPORTED_P2P_CAPABILITY_VERSION as u64 {
+        // Implementations must ignore any difference in protocol version, so a higher version
+        // is accepted and the session runs at ours. A version below 5 runs without Snappy
+        // compression (EIP-706), which this implementation does not support.
+        if protocol_version < SUPPORTED_P2P_CAPABILITY_VERSION as u64 {
             return Err(RLPDecodeError::IncompatibleProtocol(format!(
-                "Received message is encoded in p2p version {} when negotiated p2p version was {} ",
+                "Received p2p version {} is below the supported p2p version {}",
                 protocol_version, SUPPORTED_P2P_CAPABILITY_VERSION
             )));
         }
@@ -492,5 +495,47 @@ mod decode_tests {
         extra[0] += 1;
         extra.push(0x01);
         assert!(Capability::decode(&extra).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hello_tests {
+    use super::*;
+    use secp256k1::{SECP256K1, SecretKey};
+
+    /// The Hello message data with the given `protocolVersion` and the fields of `hello`.
+    fn encode_hello_with_version(hello: &HelloMessage, protocol_version: u64) -> Vec<u8> {
+        let mut buf = vec![];
+        Encoder::new(&mut buf)
+            .encode_field(&protocol_version)
+            .encode_field(&hello.client_id)
+            .encode_field(&hello.capabilities)
+            .encode_field(&0u8)
+            .encode_field(&decompress_pubkey(&hello.node_id))
+            .finish();
+        buf
+    }
+
+    fn hello() -> HelloMessage {
+        let key = SecretKey::from_slice(&[1; 32]).unwrap();
+        HelloMessage::new(
+            vec![Capability::eth(68)],
+            PublicKey::from_secret_key(SECP256K1, &key),
+            "test".to_string(),
+        )
+    }
+
+    #[test]
+    fn hello_with_a_higher_p2p_version_is_accepted() {
+        let hello = hello();
+        let decoded = HelloMessage::decode(&encode_hello_with_version(&hello, 6)).unwrap();
+        assert_eq!(decoded.node_id, hello.node_id);
+        assert_eq!(decoded.capabilities, hello.capabilities);
+    }
+
+    #[test]
+    fn hello_with_a_p2p_version_below_5_is_rejected() {
+        let hello = hello();
+        assert!(HelloMessage::decode(&encode_hello_with_version(&hello, 4)).is_err());
     }
 }
