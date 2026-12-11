@@ -927,6 +927,15 @@ impl PrewarmedTrieHandoff {
         keys: &[(Nibbles, H256)],
         destructive: bool,
     ) -> Option<Vec<Option<Node>>> {
+        self.take_or_clone_batch_inner(owner, keys, destructive)
+    }
+
+    fn take_or_clone_batch_inner<P: AsRef<[u8]>>(
+        &self,
+        owner: Option<H256>,
+        keys: &[(P, H256)],
+        destructive: bool,
+    ) -> Option<Vec<Option<Node>>> {
         if keys.is_empty() {
             return None;
         }
@@ -995,11 +1004,11 @@ impl PrewarmedTrieHandoff {
         out
     }
 
-    fn take_or_clone_single_bucket(
+    fn take_or_clone_single_bucket<P: AsRef<[u8]>>(
         &self,
         owner: Option<H256>,
         bucket: usize,
-        keys: &[(Nibbles, H256)],
+        keys: &[(P, H256)],
         destructive: bool,
         out: &mut Option<Vec<Option<Node>>>,
     ) {
@@ -1165,11 +1174,11 @@ impl PrewarmedTrieHandoff {
         }
     }
 
-    fn take_or_clone_bucket_filtered(
+    fn take_or_clone_bucket_filtered<P: AsRef<[u8]>>(
         &self,
         owner: Option<H256>,
         bucket: usize,
-        keys: &[(Nibbles, H256)],
+        keys: &[(P, H256)],
         destructive: bool,
         out: &mut Option<Vec<Option<Node>>>,
     ) {
@@ -1373,6 +1382,11 @@ impl TrieDB for HandoffTrieDB {
     }
 
     #[inline]
+    fn multi_get_decoded_slices(&self, keys: &[&[u8]]) -> Vec<Result<Option<Node>, TrieError>> {
+        self.inner.multi_get_decoded_slices(keys)
+    }
+
+    #[inline]
     fn wants_expected_hashes(&self) -> bool {
         true
     }
@@ -1399,58 +1413,97 @@ impl TrieDB for HandoffTrieDB {
         if keys.is_empty() {
             return Vec::new();
         }
+        if keys.len() <= 64 {
+            let mut stack_keys: [(&[u8], H256); 64] = [(&[], H256::zero()); 64];
+            for (dst, (k, h)) in stack_keys[..keys.len()].iter_mut().zip(keys) {
+                *dst = (k.as_ref(), *h);
+            }
+            self.multi_get_decoded_expected_slices(&stack_keys[..keys.len()])
+        } else {
+            let slice_keys: Vec<(&[u8], H256)> =
+                keys.iter().map(|(k, h)| (k.as_ref(), *h)).collect();
+            self.multi_get_decoded_expected_slices(&slice_keys)
+        }
+    }
+
+    fn multi_get_decoded_expected_slices(
+        &self,
+        keys: &[(&[u8], H256)],
+    ) -> Vec<Result<Option<Node>, TrieError>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
         let Some(hits) = self
             .handoff
-            .take_or_clone_batch(self.owner, keys, self.destructive)
+            .take_or_clone_batch_inner(self.owner, keys, self.destructive)
         else {
             // Fast direct fallback when zero keys matched: avoids hits/miss-indices/results
-            // intermediate allocations.
-            let raw_keys: Vec<Nibbles> = keys.iter().map(|(k, _)| k.clone()).collect();
-            return self.inner.multi_get_decoded(&raw_keys);
+            // intermediate allocations and clones zero `Nibbles`.
+            let db_results = if keys.len() <= 64 {
+                let mut stack_slices: [&[u8]; 64] = [&[]; 64];
+                for (dst, &(k, _)) in stack_slices[..keys.len()].iter_mut().zip(keys) {
+                    *dst = k;
+                }
+                self.inner
+                    .multi_get_decoded_slices(&stack_slices[..keys.len()])
+            } else {
+                let raw_keys: Vec<&[u8]> = keys.iter().map(|&(k, _)| k).collect();
+                self.inner.multi_get_decoded_slices(&raw_keys)
+            };
+            if db_results.len() != keys.len() {
+                let got = db_results.len();
+                let expected = keys.len();
+                return (0..expected)
+                    .map(|_| {
+                        Err(TrieError::DbError(anyhow::anyhow!(
+                            "TrieWrapper::multi_get_decoded returned {got} results for {expected} keys"
+                        )))
+                    })
+                    .collect();
+            }
+            return db_results;
         };
 
         let mut miss_indices = Vec::new();
-        let mut miss_keys = Vec::new();
-        for (idx, hit) in hits.iter().enumerate() {
-            if hit.is_none() {
-                miss_indices.push(idx);
-                miss_keys.push(keys[idx].0.clone());
+        let mut results: Vec<Result<Option<Node>, TrieError>> = Vec::with_capacity(keys.len());
+        for (idx, hit) in hits.into_iter().enumerate() {
+            match hit {
+                Some(node) => results.push(Ok(Some(node))),
+                None => {
+                    miss_indices.push(idx);
+                    results.push(Ok(None));
+                }
             }
         }
 
-        let mut results: Vec<Option<Result<Option<Node>, TrieError>>> = hits
-            .into_iter()
-            .map(|opt| opt.map(|node| Ok(Some(node))))
-            .collect();
-
-        if !miss_keys.is_empty() {
-            let miss_count = miss_keys.len();
-            let db_results = self.inner.multi_get_decoded(&miss_keys);
+        let miss_count = miss_indices.len();
+        if miss_count > 0 {
+            let db_results = if miss_count <= 64 {
+                let mut stack_slices: [&[u8]; 64] = [&[]; 64];
+                for (dst, &idx) in stack_slices[..miss_count].iter_mut().zip(&miss_indices) {
+                    *dst = keys[idx].0;
+                }
+                self.inner
+                    .multi_get_decoded_slices(&stack_slices[..miss_count])
+            } else {
+                let miss_keys: Vec<&[u8]> = miss_indices.iter().map(|&idx| keys[idx].0).collect();
+                self.inner.multi_get_decoded_slices(&miss_keys)
+            };
             if db_results.len() != miss_count {
                 let got = db_results.len();
                 for idx in miss_indices {
-                    results[idx] = Some(Err(TrieError::DbError(anyhow::anyhow!(
+                    results[idx] = Err(TrieError::DbError(anyhow::anyhow!(
                         "TrieWrapper::multi_get_decoded returned {got} results for {miss_count} keys"
-                    ))));
+                    )));
                 }
             } else {
                 for (idx, decoded) in miss_indices.into_iter().zip(db_results) {
-                    results[idx] = Some(decoded);
+                    results[idx] = decoded;
                 }
             }
         }
 
         results
-            .into_iter()
-            .enumerate()
-            .map(|(idx, r)| {
-                r.unwrap_or_else(|| {
-                    Err(TrieError::DbError(anyhow::anyhow!(
-                        "HandoffTrieDB::multi_get_decoded_expected missing result for index {idx}"
-                    )))
-                })
-            })
-            .collect()
     }
 
     fn put_batch(&self, key_values: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
@@ -2787,15 +2840,16 @@ mod tests {
             Nibbles::from_hex(vec![1, 2, 16]),
             vec![0xAB; 256],
         ));
-        let per_entry_heap =
-            PrewarmedTrieHandoff::estimate_node_heap_bytes(&leaf).unwrap() + alloc_size_bound(2);
+        let (_, auth0) = make_auth_node(&leaf, false);
+        let (_, auth1) = make_auth_node(&leaf, false);
+        let per_entry_heap = PrewarmedTrieHandoff::estimate_node_heap_bytes(auth0.node()).unwrap()
+            + alloc_size_bound(2);
         let table_4 = buckets_table_bytes::<Box<[u8]>, (H256, Node)>(4);
         // Leave `per_entry_heap - 1` slack bytes after inserting 1 node so `bytes_used < max_bytes`
         // yet a 2nd node cannot fit.
         let tight_bytes = table_4 + per_entry_heap + (per_entry_heap - 1);
         let handoff = PrewarmedTrieHandoff::with_limits(H256::from_low_u64_be(99), 64, tight_bytes);
 
-        let (_, auth0) = make_auth_node(&leaf, false);
         assert_eq!(
             handoff.insert_node(None, &[0, 0], auth0),
             HandoffInsertOutcome::Inserted
@@ -2803,7 +2857,6 @@ mod tests {
         assert!(handoff.has_budget());
         assert!(handoff.estimated_bytes() < tight_bytes);
 
-        let (_, auth1) = make_auth_node(&leaf, false);
         assert_eq!(
             handoff.insert_node(None, &[0, 1], auth1),
             HandoffInsertOutcome::BudgetFull

@@ -76,8 +76,8 @@ impl BranchNode {
                     Node::decode(hash.as_ref())?.get_slice(db, full_path, next_pos)
                 }
                 NodeRef::Hash(_) => {
-                    let cur = Nibbles::from_hex(full_path[..next_pos].to_vec());
-                    let Some(rlp) = db.get(cur.clone())?.filter(|r| !r.is_empty()) else {
+                    let Some(child) = db.get_decoded(&full_path[..next_pos])? else {
+                        let cur = Nibbles::from_slice(&full_path[..next_pos]);
                         return Err(TrieError::InconsistentTree(Box::new(
                             InconsistentTreeError::NodeNotFoundOnBranchNode(
                                 child_ref
@@ -88,7 +88,7 @@ impl BranchNode {
                             ),
                         )));
                     };
-                    Node::decode(&rlp)?.get_slice(db, full_path, next_pos)
+                    child.get_slice(db, full_path, next_pos)
                 }
             }
         } else {
@@ -110,13 +110,12 @@ impl BranchNode {
             match (&mut self.choices[choice], value) {
                 (choice_ref, ValueOrHash::Value(value)) if !choice_ref.is_valid() => {
                     let new_leaf =
-                        LeafNode::new(Nibbles::from_hex(full_path[next_pos..].to_vec()), value);
+                        LeafNode::new(Nibbles::from_slice(&full_path[next_pos..]), value);
                     *choice_ref = Node::from(new_leaf).into()
                 }
                 (choice_ref, ValueOrHash::Value(value)) => {
-                    let Some(choice_node) = choice_ref.get_node_mut_lazy(db, || {
-                        Nibbles::from_hex(full_path[..next_pos].to_vec())
-                    })?
+                    let Some(choice_node) =
+                        choice_ref.get_node_mut_slice(db, &full_path[..next_pos])?
                     else {
                         return Err(TrieError::InconsistentTree(Box::new(
                             InconsistentTreeError::NodeNotFoundOnBranchNode(
@@ -124,7 +123,7 @@ impl BranchNode {
                                     .compute_hash(&NativeCrypto)
                                     .finalize(&NativeCrypto),
                                 self.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
-                                Nibbles::from_hex(full_path[..next_pos].to_vec()),
+                                Nibbles::from_slice(&full_path[..next_pos]),
                             ),
                         )));
                     };
@@ -139,9 +138,8 @@ impl BranchNode {
                             "attempt to override proof node with external hash".to_string(),
                         ));
                     } else {
-                        let Some(choice_node) = choice_ref.get_node_mut_lazy(db, || {
-                            Nibbles::from_hex(full_path[..next_pos].to_vec())
-                        })?
+                        let Some(choice_node) =
+                            choice_ref.get_node_mut_slice(db, &full_path[..next_pos])?
                         else {
                             return Err(TrieError::InconsistentTree(Box::new(
                                 InconsistentTreeError::NodeNotFoundOnBranchNode(
@@ -149,7 +147,7 @@ impl BranchNode {
                                         .compute_hash(&NativeCrypto)
                                         .finalize(&NativeCrypto),
                                     self.compute_hash(&NativeCrypto).finalize(&NativeCrypto),
-                                    Nibbles::from_hex(full_path[..next_pos].to_vec()),
+                                    Nibbles::from_slice(&full_path[..next_pos]),
                                 ),
                             )));
                         };
