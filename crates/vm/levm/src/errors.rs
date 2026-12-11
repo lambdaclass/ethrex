@@ -294,6 +294,11 @@ pub struct ExecutionReport {
     /// Post-EIP-7778: gas_used - refunds (capped).
     pub gas_spent: u64,
     pub gas_refunded: u64,
+    /// Gas the transaction is charged when no refund applies: the gas used
+    /// before refunds, raised to the EIP-7623 calldata floor from Prague on.
+    /// This is `maxUsedGas` in `eth_simulateV1`. Block accounting, receipts
+    /// and fee payment never read it.
+    pub max_used_gas: u64,
     /// EIP-8037: State gas portion of gas_used (Amsterdam+).
     /// Block gas_used = max(sum(regular_gas), sum(state_gas)).
     pub state_gas_used: u64,

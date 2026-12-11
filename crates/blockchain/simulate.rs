@@ -117,13 +117,10 @@ pub struct SimulatedCallResult {
     pub return_data: Bytes,
     /// Post-refund gas, what the caller pays (`gasUsed` in the response).
     pub gas_used: u64,
-    /// Pre-refund gas (`maxUsedGas` in the response). geth (`settleGas`'s
-    /// `peakUsed`) and reth both report `max(pre-refund gas, EIP-7623 calldata
-    /// floor)` -- the name is misleading, neither tracks an in-flight peak. This
-    /// omits the floor term, so it agrees with both unless the floor binds, where
-    /// it over-reports by up to the refund. Amsterdam folds the floor into
-    /// `gas_used` already; pre-Amsterdam the report carries no pre-refund figure
-    /// (`gas_used == gas_spent`), so closing it needs one surfaced.
+    /// Gas charged with no refund (`maxUsedGas` in the response): `max(gas used
+    /// before refunds, EIP-7623 calldata floor)`, the floor from Prague on. Not an
+    /// in-flight peak, despite the name. Amsterdam reports the block-accounting
+    /// `gas_used` instead.
     pub max_used_gas: u64,
     /// Interleaved execution + trace-transfer logs; empty for failed calls.
     pub logs: Vec<Log>,
@@ -879,12 +876,10 @@ impl Blockchain {
                     real_logs.clone(),
                 );
 
-                // Pre-EIP-7778 `gas_used` is already post-refund, so the
-                // pre-refund figure is reconstructed from the refund counter.
                 let max_used_gas = if fork >= Fork::Amsterdam {
                     report.gas_used
                 } else {
-                    report.gas_spent + report.gas_refunded
+                    report.max_used_gas
                 };
                 let call_result = match &report.result {
                     TxResult::Success => SimulatedCallResult {

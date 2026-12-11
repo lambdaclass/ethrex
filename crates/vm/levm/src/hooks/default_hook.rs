@@ -358,6 +358,9 @@ impl Hook for DefaultHook {
             // User pays only the effective regular (post-floor); coinbase gets the
             // same; remainder returns to sender.
             ctx_result.gas_spent = effective_regular;
+            // Nothing is refunded on a collision, so the charge is also the
+            // zero-refund figure.
+            vm.max_used_gas = Some(effective_regular);
             pay_coinbase(vm, effective_regular)?;
             let gas_to_return = gas_limit
                 .checked_sub(effective_regular)
@@ -384,6 +387,10 @@ impl Hook for DefaultHook {
         // regular/state gas split.
         let gas_refunded: u64 = compute_gas_refunded(vm, ctx_result)?;
         let gas_spent = compute_actual_gas_used(vm, gas_refunded, gas_used_pre_refund)?;
+        // The same settlement with no refund: `max(gas_used_before_refund,
+        // calldata_floor)`. Once the floor binds, `gas_spent` is the floor, so
+        // adding the refund back to it would overshoot this figure.
+        vm.max_used_gas = Some(compute_actual_gas_used(vm, 0, gas_used_pre_refund)?);
 
         refund_sender(vm, ctx_result, gas_refunded, gas_spent)?;
 
