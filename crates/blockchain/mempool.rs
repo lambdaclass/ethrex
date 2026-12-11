@@ -1832,6 +1832,39 @@ impl Mempool {
             .collect())
     }
 
+    /// The transactions of `hashes` that are in the pool, in their order.
+    pub fn pooled_txs(&self, hashes: &[H256]) -> Result<Vec<H256>, StoreError> {
+        let inner = self.read()?;
+        Ok(hashes
+            .iter()
+            .filter(|hash| inner.transaction_pool.contains_key(*hash))
+            .copied()
+            .collect())
+    }
+
+    /// The peers tracked as announcers of `hashes` (see `reserve_unknown_hashes`), each with the
+    /// hashes among `hashes` it announced: the peer a transaction is in flight from and its
+    /// fallback announcers.
+    pub fn tracked_announcers(
+        &self,
+        hashes: &[H256],
+    ) -> Result<Vec<(H256, Vec<H256>)>, StoreError> {
+        let inner = self.read()?;
+        let mut by_peer: SeededHashMap<H256, Vec<H256>> = SeededHashMap::default();
+        for hash in hashes {
+            let requested_from = inner.in_flight_txs.get(hash).copied();
+            let alternates = inner
+                .alternates
+                .get(hash)
+                .into_iter()
+                .flat_map(|(alternates, _)| alternates.iter().map(|alternate| alternate.peer_id));
+            for peer in requested_from.into_iter().chain(alternates) {
+                by_peer.entry(peer).or_default().push(*hash);
+            }
+        }
+        Ok(by_peer.into_iter().collect())
+    }
+
     /// How many announced hashes the mempool currently tracks for `peer`,
     /// out of `MAX_ANNOUNCED_HASHES_PER_PEER`.
     pub fn announced_hashes_tracked_for(&self, peer: H256) -> Result<usize, StoreError> {
