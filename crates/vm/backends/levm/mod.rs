@@ -1037,13 +1037,15 @@ struct AccountReadCheck {
     exact_nonce: bool,
 }
 
-/// Pre-compiled per-account write entry carrying the before balance/nonce so `apply()` needs
-/// zero map lookups into read sets.
+/// Pre-compiled per-account write entry indexing its pre-tx snapshot in `WarmedTx::account_reads`
+/// so `apply()` needs zero map lookups into read sets, zero store probes on untouched accounts
+/// when `same_parent_store && base_is_parent_store` holds, and zero duplicate snapshot storage
+/// (104 B vs 144 B with inline before balance/nonce).
 #[derive(Clone)]
 struct AccountWrite {
     address: Address,
-    before_balance: U256,
-    before_nonce: u64,
+    /// Index into `WarmedTx::account_reads` holding this account's pre-tx [`AccountSnapshot`].
+    read_idx: u32,
     after: AccountSnapshot,
 }
 
@@ -1057,9 +1059,60 @@ struct SlotWrite {
     after: U256,
 }
 
-/// Storage reads grouped by account address so `holds()` probes `db.current_accounts_state`
-/// once per contract instead of once per slot.
-type AccountSlotReads = Vec<(Address, Vec<(H256, U256)>)>;
+/// Flat storage reads grouped by account address so `holds()` probes `db.current_accounts_state`
+/// once per contract without per-contract inner `Vec` heap allocations.
+#[derive(Default)]
+struct AccountSlotReads {
+    /// `(address, start_idx, len)` slices into [`Self::slots`].
+    contracts: Vec<(Address, u32, u32)>,
+    /// Contiguous `(key, before_value)` pairs across all read contracts.
+    slots: Vec<(H256, U256)>,
+}
+
+impl AccountSlotReads {
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (Address, &[(H256, U256)])> {
+        self.contracts.iter().map(|&(addr, start, len)| {
+            let start = start as usize;
+            let end = start + len as usize;
+            (addr, &self.slots[start..end])
+        })
+    }
+
+    #[inline]
+    fn contains_address(&self, address: Address) -> bool {
+        self.contracts.iter().any(|&(a, _, _)| a == address)
+    }
+
+    #[cfg(feature = "rayon")]
+    #[inline]
+    fn heap_bytes_approx(&self) -> usize {
+        self.contracts
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Address, u32, u32)>())
+            .saturating_add(
+                self.slots
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(H256, U256)>()),
+            )
+    }
+
+    #[cfg(feature = "rayon")]
+    #[inline]
+    fn heap_bytes_bound(&self) -> Option<usize> {
+        use ethrex_levm::db::alloc_size_bound;
+        alloc_size_bound(
+            self.contracts
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(Address, u32, u32)>()),
+        )
+        .checked_add(alloc_size_bound(
+            self.slots
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(H256, U256)>()),
+        ))
+    }
+}
 
 /// Pre-compiled read sets produced by [`WarmedTx::compile_reads`].
 #[cfg(any(feature = "rayon", test))]
@@ -1110,6 +1163,8 @@ const OVERLAY_MAX_DEFERRED_SLOTS: usize = 128;
 /// Block header environment under which a pre-slot mempool transaction was speculatively warmed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrewarmHeaderEnv {
+    pub parent_hash: H256,
+    pub fork: Fork,
     pub number: u64,
     pub timestamp: u64,
     pub gas_limit: u64,
@@ -1122,8 +1177,10 @@ pub struct PrewarmHeaderEnv {
 }
 
 impl PrewarmHeaderEnv {
-    pub fn from_header(header: &BlockHeader, base_blob_fee_per_gas: U256) -> Self {
+    pub fn from_header(header: &BlockHeader, base_blob_fee_per_gas: U256, fork: Fork) -> Self {
         Self {
+            parent_hash: header.parent_hash,
+            fork,
             number: header.number,
             timestamp: header.timestamp,
             gas_limit: header.gas_limit,
@@ -1909,6 +1966,7 @@ pub struct WarmedTx {
     logs_bloom: Option<Bloom>,
     report: ExecutionReport,
     #[cfg(test)]
+    #[allow(dead_code)]
     test_drop_hook: Option<TestDropHook>,
 }
 
@@ -1988,19 +2046,26 @@ impl WarmedTx {
                 exact_nonce,
             });
         }
-        let mut slot_reads: AccountSlotReads = Vec::new();
-        if !reads.slots.is_empty() {
+        let slot_reads = if reads.slots.is_empty() {
+            AccountSlotReads::default()
+        } else {
             let mut slots_flat: Vec<((Address, H256), U256)> = reads.slots.into_iter().collect();
             slots_flat.sort_unstable_by_key(|((addr, _), _)| *addr);
+            let mut contracts = Vec::new();
+            let mut slots = Vec::with_capacity(slots_flat.len());
             for chunk in slots_flat.chunk_by(|a, b| a.0.0 == b.0.0) {
                 let addr = chunk[0].0.0;
-                let mut pairs = Vec::with_capacity(chunk.len());
+                let start = u32::try_from(slots.len())
+                    .expect("single transaction cannot read more than u32::MAX storage slots");
+                let len = u32::try_from(chunk.len())
+                    .expect("single contract cannot read more than u32::MAX storage slots");
                 for &((_, key), val) in chunk {
-                    pairs.push((key, val));
+                    slots.push((key, val));
                 }
-                slot_reads.push((addr, pairs));
+                contracts.push((addr, start, len));
             }
-        }
+            AccountSlotReads { contracts, slots }
+        };
         CompiledReads {
             sender_nonce,
             account_reads,
@@ -2103,14 +2168,24 @@ impl WarmedTx {
                 Some((before.has_storage, before.info.nonce == 0, recorded_max_inc));
         }
         reads.accounts.remove(&coinbase);
+        if reads.accounts.len() > u32::MAX as usize || reads.slots.len() > u32::MAX as usize {
+            return None;
+        }
+        let CompiledReads {
+            sender_nonce,
+            mut account_reads,
+            slot_reads,
+        } = Self::compile_reads(reads, sender);
         let mut accounts = Vec::new();
         let mut codes = Vec::new();
         let mut clean_ephemeral_destroyed: SeededHashSet<Address> = SeededHashSet::default();
-        for (idx, (address, before)) in reads.accounts.iter().enumerate() {
-            if idx & 63 == 0 && should_stop() {
+        for (read_idx, read) in account_reads.iter_mut().enumerate() {
+            if read_idx & 63 == 0 && should_stop() {
                 return None;
             }
-            let after = db.current_accounts_state.get(address)?;
+            let address = read.address;
+            let before = &read.before;
+            let after = db.current_accounts_state.get(&address)?;
             if destroyed(&before.status) {
                 return None;
             }
@@ -2124,7 +2199,7 @@ impl WarmedTx {
                 // non-existence check with zero writes is consensus-equivalent. Note: EIP-8246
                 // (Amsterdam+) marks destroyed accounts `DestroyedModified` and preserves balance,
                 // so `after.status == AccountStatus::Destroyed` rejects it safely.
-                if *address != sender
+                if address != sender
                     && !before.exists
                     && before.info == ethrex_common::types::AccountInfo::default()
                     && !before.has_storage
@@ -2134,7 +2209,12 @@ impl WarmedTx {
                     && !after.has_storage
                     && after.storage.is_empty()
                 {
-                    clean_ephemeral_destroyed.insert(*address);
+                    // Force exact balance & nonce checks on every clean ephemeral destroyed
+                    // address so `holds()` and `is_stale_unified()` strictly require
+                    // non-existence + zero pre-state.
+                    read.exact_balance = true;
+                    read.exact_nonce = true;
+                    clean_ephemeral_destroyed.insert(address);
                     continue;
                 }
                 return None;
@@ -2146,41 +2226,46 @@ impl WarmedTx {
             if after.info.code_hash != before.info.code_hash {
                 codes.push(db.codes.get(&after.info.code_hash)?.clone());
             }
+            let read_idx = u32::try_from(read_idx).ok()?;
             accounts.push(AccountWrite {
-                address: *address,
-                before_balance: before.info.balance,
-                before_nonce: before.info.nonce,
+                address,
+                read_idx,
                 after,
             });
         }
-        // Force exact balance & nonce checks on every clean ephemeral destroyed address so
-        // `holds()` and `is_stale_with_log()` strictly require non-existence + zero pre-state.
-        for &addr in &clean_ephemeral_destroyed {
-            reads.balances.insert(addr);
-            reads.nonces.insert(addr);
-        }
         let mut slots = Vec::new();
-        for (idx, (&(address, key), &before)) in reads.slots.iter().enumerate() {
-            if idx & 63 == 0 && should_stop() {
+        let mut slot_step = 0usize;
+        for (address, read_slots) in slot_reads.iter() {
+            if slot_step & 63 == 0 && should_stop() {
                 return None;
             }
             if clean_ephemeral_destroyed.contains(&address) {
                 // An account that did not exist before this tx must have zero pre-tx storage;
                 // emit zero writes after `delete_self_destruct_accounts` wipes `after.storage`
                 // while keeping `(address, key) -> 0` in `slot_reads` as a read guard.
-                if !before.is_zero() {
-                    return None;
+                for &(_, before) in read_slots {
+                    if !before.is_zero() {
+                        return None;
+                    }
+                    slot_step += 1;
                 }
                 continue;
             }
-            let after = *db.current_accounts_state.get(&address)?.storage.get(&key)?;
-            if after != before {
-                slots.push(SlotWrite {
-                    address,
-                    key,
-                    before,
-                    after,
-                });
+            let after_storage = &db.current_accounts_state.get(&address)?.storage;
+            for &(key, before) in read_slots {
+                if slot_step & 63 == 0 && should_stop() {
+                    return None;
+                }
+                slot_step += 1;
+                let after = *after_storage.get(&key)?;
+                if after != before {
+                    slots.push(SlotWrite {
+                        address,
+                        key,
+                        before,
+                        after,
+                    });
+                }
             }
         }
         if should_stop() {
@@ -2202,11 +2287,6 @@ impl WarmedTx {
                     max_balance_increase: recorded_max_inc.max(coinbase_credit),
                 }
             });
-        let CompiledReads {
-            sender_nonce,
-            account_reads,
-            slot_reads,
-        } = Self::compile_reads(reads, sender);
         let logs_bloom = Some(bloom_from_logs(&report.logs, crypto));
         // Block replay never reads `report.output`; drop it before storing to bound memory.
         let mut report = report;
@@ -2474,12 +2554,9 @@ impl WarmedTx {
             + 32
             + self.cold_checked_addresses.capacity() * std::mem::size_of::<Address>()
             + self.spec_forwarded_slots.capacity() * std::mem::size_of::<(Address, H256)>()
-            + self.slot_reads.capacity() * std::mem::size_of::<(Address, Vec<(H256, U256)>)>()
+            + self.slot_reads.heap_bytes_approx()
             + self.codes.capacity() * std::mem::size_of::<Code>()
             + self.report.output.len();
-        for (_, slots) in &self.slot_reads {
-            bytes = bytes.saturating_add(slots.capacity() * std::mem::size_of::<(H256, U256)>());
-        }
         for code in &self.codes {
             bytes = bytes.saturating_add(code.size());
         }
@@ -2504,11 +2581,14 @@ impl WarmedTx {
         header: &BlockHeader,
         base_blob_fee_per_gas: U256,
         tx: &Transaction,
+        fork: Option<Fork>,
     ) -> bool {
         let Some(env) = self.prewarm_env else {
             return true;
         };
-        if header.number != env.number
+        if header.parent_hash != env.parent_hash
+            || fork.is_some_and(|f| f != env.fork)
+            || header.number != env.number
             || header.base_fee_per_gas != env.base_fee_per_gas
             || header.excess_blob_gas != env.excess_blob_gas
             || base_blob_fee_per_gas != env.base_blob_fee_per_gas
@@ -2532,7 +2612,7 @@ impl WarmedTx {
                     .account_reads
                     .iter()
                     .any(|r| r.address == header.coinbase)
-                || self.slot_reads.iter().any(|(a, _)| *a == header.coinbase)
+                || self.slot_reads.contains_address(header.coinbase)
                 || self.cold_checked_addresses.contains(&header.coinbase))
         {
             return false;
@@ -2544,6 +2624,7 @@ impl WarmedTx {
     /// same result. Strictly read-only on `db`: never pollutes `current_accounts_state` or
     /// `initial_accounts_state` with read-only accounts/slots, and skips `db.store` probes
     /// entirely for untouched contracts when the warmer ran on the exact same parent `store`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn holds(
         &self,
         db: &GeneralizedDatabase,
@@ -2552,24 +2633,77 @@ impl WarmedTx {
         base_blob_fee_per_gas: U256,
         same_parent_store: bool,
     ) -> Result<bool, EvmError> {
+        self.holds_inner(
+            db,
+            tx,
+            header,
+            base_blob_fee_per_gas,
+            same_parent_store,
+            false,
+        )
+    }
+
+    /// Latches `db.mark_current_accounts_evicted()` once at block entry whenever
+    /// `initial_accounts_state` could already diverge from `current_accounts_state` (including
+    /// when `initial_accounts_state.len() > current_accounts_state.len()`, an initial-only key,
+    /// or non-empty `initial.storage`), so later account loads that equalize map lengths cannot
+    /// drop the guard before [`Self::holds_inner`] runs with `skip_initial_on_miss = true`.
+    fn latch_initial_accounts_divergence(db: &mut GeneralizedDatabase) {
+        if db.has_evicted_current_accounts()
+            || db.initial_accounts_state.iter().any(|(addr, init)| {
+                !init.storage.is_empty() || !db.current_accounts_state.contains_key(addr)
+            })
+        {
+            db.mark_current_accounts_evicted();
+        }
+    }
+
+    /// Block-pipeline variant of [`Self::holds`] that skips redundant `initial_accounts_state`
+    /// probes when `skip_initial_on_miss` is `true` and `!db.has_evicted_current_accounts()`.
+    ///
+    /// Callers MUST have verified at block entry that every key in `db.initial_accounts_state`
+    /// is resident in `db.current_accounts_state` with empty `initial.storage` before passing
+    /// `skip_initial_on_miss = true`.
+    fn holds_inner(
+        &self,
+        db: &GeneralizedDatabase,
+        tx: &Transaction,
+        header: &BlockHeader,
+        base_blob_fee_per_gas: U256,
+        same_parent_store: bool,
+        skip_initial_on_miss: bool,
+    ) -> Result<bool, EvmError> {
         let coinbase = header.coinbase;
+        // Never replay warmed captures against overlay-backed DBs (`shared_base` / `lazy_bal`),
+        // where ordinary execution resolves cold reads through the overlay before `db.store`.
+        if db.shared_base.is_some() || db.lazy_bal.is_some() {
+            return Ok(false);
+        }
         // The warmer ran it with the nonce check off.
         if self.sender_nonce != Some(tx.nonce()) {
             return Ok(false);
         }
-        if !self.prewarm_env_compatible(header, base_blob_fee_per_gas, tx) {
+        if !self.prewarm_env_compatible(header, base_blob_fee_per_gas, tx, None) {
             return Ok(false);
         }
+        let check_initial = !skip_initial_on_miss || db.has_evicted_current_accounts();
         if let Some(env) = self.prewarm_env
             && coinbase != env.coinbase
         {
             // Verify live coinbase state when crediting a different builder than prewarmed:
             // must not be destroyed, must not overflow balance, and if credit is 0 must already
             // exist so EIP-161 empty-account touch semantics cannot diverge.
-            let cached = db
-                .current_accounts_state
-                .get(&coinbase)
-                .or_else(|| db.initial_accounts_state.get(&coinbase));
+            let cached = db.current_accounts_state.get(&coinbase).or_else(|| {
+                if check_initial {
+                    db.initial_accounts_state.get(&coinbase)
+                } else {
+                    debug_assert!(
+                        !db.initial_accounts_state.contains_key(&coinbase),
+                        "initial_accounts_state contains coinbase while current_accounts_state missed and has_evicted_current_accounts is false"
+                    );
+                    None
+                }
+            });
             let (exists, balance, destroyed) = if let Some(cb) = cached {
                 (
                     cb.exists,
@@ -2606,8 +2740,8 @@ impl WarmedTx {
 
         // Check storage slots first: ~95% of conflicts are storage-slot conflicts, so checking
         // them before account reads rejects conflicts immediately with minimal lookups.
-        for (address, slots) in &self.slot_reads {
-            let cur = db.current_accounts_state.get(address);
+        for (address, slots) in self.slot_reads.iter() {
+            let cur = db.current_accounts_state.get(&address);
             if let Some(cur_acct) = cur {
                 let cur_destroyed = matches!(
                     cur_acct.status,
@@ -2624,20 +2758,30 @@ impl WarmedTx {
                             return Ok(false);
                         }
                     } else {
-                        let init = *init_cached
-                            .get_or_insert_with(|| db.initial_accounts_state.get(address));
+                        let init = if check_initial {
+                            *init_cached
+                                .get_or_insert_with(|| db.initial_accounts_state.get(&address))
+                        } else {
+                            debug_assert!(
+                                db.initial_accounts_state
+                                    .get(&address)
+                                    .is_none_or(|a| a.storage.is_empty()),
+                                "initial_accounts_state[{address:?}].storage non-empty while has_evicted_current_accounts is false"
+                            );
+                            None
+                        };
                         if let Some(&val) = init.and_then(|a| a.storage.get(&key)) {
                             if val != before {
                                 return Ok(false);
                             }
-                        } else if !skip_store
-                            && db.store.get_storage_value(*address, key)? != before
+                        } else if !skip_store && db.store.get_storage_value(address, key)? != before
                         {
                             return Ok(false);
                         }
                     }
                 }
-            } else if let Some(init_acct) = db.initial_accounts_state.get(address) {
+            } else if check_initial && let Some(init_acct) = db.initial_accounts_state.get(&address)
+            {
                 let init_destroyed = matches!(
                     init_acct.status,
                     AccountStatus::Destroyed | AccountStatus::DestroyedModified
@@ -2651,24 +2795,38 @@ impl WarmedTx {
                         if !before.is_zero() {
                             return Ok(false);
                         }
-                    } else if !skip_store && db.store.get_storage_value(*address, key)? != before {
+                    } else if !skip_store && db.store.get_storage_value(address, key)? != before {
                         return Ok(false);
                     }
                 }
-            } else if !skip_store {
-                for &(key, before) in slots {
-                    if db.store.get_storage_value(*address, key)? != before {
-                        return Ok(false);
+            } else {
+                debug_assert!(
+                    check_initial || !db.initial_accounts_state.contains_key(&address),
+                    "initial_accounts_state contains {address:?} while current_accounts_state missed and has_evicted_current_accounts is false"
+                );
+                if !skip_store {
+                    for &(key, before) in slots {
+                        if db.store.get_storage_value(address, key)? != before {
+                            return Ok(false);
+                        }
                     }
                 }
             }
         }
 
         for read in &self.account_reads {
-            let cached = db
-                .current_accounts_state
-                .get(&read.address)
-                .or_else(|| db.initial_accounts_state.get(&read.address));
+            let cached = db.current_accounts_state.get(&read.address).or_else(|| {
+                if check_initial {
+                    db.initial_accounts_state.get(&read.address)
+                } else {
+                    debug_assert!(
+                        !db.initial_accounts_state.contains_key(&read.address),
+                        "initial_accounts_state contains {:?} while current_accounts_state missed and has_evicted_current_accounts is false",
+                        read.address
+                    );
+                    None
+                }
+            });
             if let Some(account) = cached {
                 let destroyed = matches!(
                     account.status,
@@ -2701,10 +2859,17 @@ impl WarmedTx {
         }
 
         if let Some(check) = self.coinbase_touch {
-            let cached = db
-                .current_accounts_state
-                .get(&coinbase)
-                .or_else(|| db.initial_accounts_state.get(&coinbase));
+            let cached = db.current_accounts_state.get(&coinbase).or_else(|| {
+                if check_initial {
+                    db.initial_accounts_state.get(&coinbase)
+                } else {
+                    debug_assert!(
+                        !db.initial_accounts_state.contains_key(&coinbase),
+                        "initial_accounts_state contains coinbase while current_accounts_state missed and has_evicted_current_accounts is false"
+                    );
+                    None
+                }
+            });
             let (code_hash, exists, balance, nonce, has_storage, destroyed) =
                 if let Some(cb) = cached {
                     (
@@ -2785,9 +2950,9 @@ impl WarmedTx {
         let mut stale_effective = false;
         let mut masked_committed = false;
 
-        for (address, slots) in &self.slot_reads {
+        for (address, slots) in self.slot_reads.iter() {
             let cleared = if check_clears {
-                log.latest_clear(*address, cur_cid)
+                log.latest_clear(address, cur_cid)
             } else {
                 None
             };
@@ -2800,7 +2965,7 @@ impl WarmedTx {
                 if cleared.is_none()
                     && has_spec
                     && let Some(spec_val) = spec_index.latest_before(
-                        *address,
+                        address,
                         key,
                         committed_through,
                         consumer_pos,
@@ -2811,7 +2976,7 @@ impl WarmedTx {
                         stale_effective = true;
                     }
                     if cur_cid > 0
-                        && let Some((_, committed_val)) = log.latest_slot(*address, key, cur_cid)
+                        && let Some((_, committed_val)) = log.latest_slot(address, key, cur_cid)
                         && committed_val != before
                     {
                         masked_committed = true;
@@ -2823,13 +2988,13 @@ impl WarmedTx {
                 let was_forwarded = self.used_spec_forward
                     && self
                         .spec_forwarded_slots
-                        .binary_search(&(*address, key))
+                        .binary_search(&(address, key))
                         .is_ok();
                 if !check_committed && !was_forwarded {
                     continue;
                 }
                 let committed_opt = if cur_cid > 0 {
-                    log.latest_slot(*address, key, cur_cid)
+                    log.latest_slot(address, key, cur_cid)
                 } else {
                     None
                 };
@@ -2904,49 +3069,35 @@ impl WarmedTx {
         self,
         db: &mut GeneralizedDatabase,
         coinbase: Address,
+        same_parent_store: bool,
         #[cfg(feature = "rayon")] overlay: Option<OverlayPublishBuf<'_>>,
         #[cfg(not(feature = "rayon"))] _overlay: Option<&()>,
     ) -> Result<(ExecutionReport, Option<Bloom>), EvmError> {
         #[cfg(feature = "rayon")]
         let mut overlay_state = overlay;
+        let skip_store = same_parent_store
+            && self.base_is_parent_store
+            && db.shared_base.is_none()
+            && db.lazy_bal.is_none()
+            && db.tx_reads.is_none();
         for write in self.accounts.iter() {
             let address = write.address;
-            let before = write.before_balance;
-            let before_nonce = write.before_nonce;
-            let after = &write.after;
-            let account = db.get_account_mut(address)?;
-            // The transaction's change to the balance, on top of the balance execution has.
-            let balance = if after.info.balance >= before {
-                account
-                    .info
-                    .balance
-                    .checked_add(after.info.balance - before)
-            } else {
-                account
-                    .info
-                    .balance
-                    .checked_sub(before - after.info.balance)
-            }
-            .ok_or_else(|| EvmError::Custom("warmed balance change out of range".to_string()))?;
-            // Preserve the account's current nonce when this transaction did not modify it
-            // (e.g. crediting a hot wallet that also sent an earlier tx in the same block).
-            let nonce = if after.info.nonce != before_nonce {
-                after.info.nonce
-            } else {
-                account.info.nonce
-            };
-            account.info = ethrex_common::types::AccountInfo {
-                balance,
-                nonce,
-                ..after.info
-            };
-            account.has_storage = after.has_storage;
-            account.exists = after.exists;
+            let before = &self
+                .account_reads
+                .get(write.read_idx as usize)
+                .filter(|r| r.address == address)
+                .ok_or_else(|| {
+                    EvmError::Custom("warmed account write missing read snapshot".to_string())
+                })?
+                .before;
+            let post = db.apply_warmed_account_write(address, before, &write.after, skip_store)?;
             #[cfg(feature = "rayon")]
             if let Some(buf) = overlay_state.as_mut() {
                 buf.pending_accounts
-                    .push((address, OverlayAccount::of(account)));
+                    .push((address, OverlayAccount::of_snapshot(&post)));
             }
+            #[cfg(not(feature = "rayon"))]
+            let _ = post;
         }
         let mut i = 0;
         while i < self.slots.len() {
@@ -3054,6 +3205,106 @@ impl WarmedTx {
     }
 }
 
+#[cfg(feature = "rayon")]
+impl WarmedTx {
+    fn estimated_entries_bytes_bounded(&self, total: &mut usize, budget: usize) -> Option<()> {
+        use ethrex_levm::db::{alloc_size_bound, bytes_heap_bytes, code_heap_bytes};
+
+        *total = total
+            .checked_add(alloc_size_bound(
+                self.account_reads
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<AccountReadCheck>()),
+            ))?
+            .checked_add(self.slot_reads.heap_bytes_bound()?)?
+            .checked_add(alloc_size_bound(
+                self.accounts
+                    .len()
+                    .saturating_mul(core::mem::size_of::<AccountWrite>())
+                    .saturating_add(2 * core::mem::size_of::<usize>()),
+            ))?
+            .checked_add(alloc_size_bound(
+                self.slots
+                    .len()
+                    .saturating_mul(core::mem::size_of::<SlotWrite>())
+                    .saturating_add(2 * core::mem::size_of::<usize>()),
+            ))?
+            .checked_add(alloc_size_bound(
+                self.codes
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<Code>()),
+            ))?
+            .checked_add(alloc_size_bound(
+                self.cold_checked_addresses
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<Address>()),
+            ))?
+            .checked_add(alloc_size_bound(
+                self.spec_forwarded_slots
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<(Address, H256)>()),
+            ))?
+            .checked_add(bytes_heap_bytes(&self.report.output))?
+            .checked_add(alloc_size_bound(
+                self.report
+                    .logs
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<ethrex_common::types::Log>()),
+            ))?;
+        if *total > budget {
+            return None;
+        }
+        for code in &self.codes {
+            *total = total.checked_add(code_heap_bytes(code))?;
+            if *total > budget {
+                return None;
+            }
+        }
+        for log in &self.report.logs {
+            *total = total
+                .checked_add(alloc_size_bound(
+                    log.topics
+                        .capacity()
+                        .saturating_mul(core::mem::size_of::<H256>()),
+                ))?
+                .checked_add(bytes_heap_bytes(&log.data))?;
+            if *total > budget {
+                return None;
+            }
+        }
+        if let Some(frames) = &self.report.frame_results {
+            *total = total.checked_add(alloc_size_bound(frames.capacity().saturating_mul(
+                core::mem::size_of::<(u8, u64, Vec<ethrex_common::types::Log>)>(),
+            )))?;
+            if *total > budget {
+                return None;
+            }
+            for (_, _, logs) in frames {
+                *total = total.checked_add(alloc_size_bound(
+                    logs.capacity()
+                        .saturating_mul(core::mem::size_of::<ethrex_common::types::Log>()),
+                ))?;
+                if *total > budget {
+                    return None;
+                }
+                for log in logs {
+                    *total = total
+                        .checked_add(alloc_size_bound(
+                            log.topics
+                                .capacity()
+                                .saturating_mul(core::mem::size_of::<H256>()),
+                        ))?
+                        .checked_add(bytes_heap_bytes(&log.data))?;
+                    if *total > budget {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
 /// Compact account state stored in [`CommittedOverlay`] for torn-free Wave-2 re-warming.
 #[cfg(feature = "rayon")]
 #[derive(Clone, Copy)]
@@ -3068,6 +3319,21 @@ struct OverlayAccount {
 
 #[cfg(feature = "rayon")]
 impl OverlayAccount {
+    #[inline]
+    fn of_snapshot(snapshot: &AccountSnapshot) -> Self {
+        Self {
+            nonce: snapshot.info.nonce,
+            balance: snapshot.info.balance,
+            code_hash: snapshot.info.code_hash,
+            has_storage: snapshot.has_storage,
+            exists: snapshot.exists,
+            destroyed: matches!(
+                snapshot.status,
+                AccountStatus::Destroyed | AccountStatus::DestroyedModified
+            ),
+        }
+    }
+
     #[inline]
     fn of(account: &ethrex_levm::account::LevmAccount) -> Self {
         Self {
@@ -6882,10 +7148,12 @@ pub struct WarmedTxs {
     /// cross-sender forwarding between warmer workers.
     #[cfg(feature = "rayon")]
     spec_index: Arc<SpeculativeSlotIndex>,
-    /// Pointer identity of the parent `store` the warmer ran against, so `holds()` can prove
-    /// `db.store` is the exact same immutable parent store before skipping store probes.
+    /// ABA-free weak identity of the parent `store` the warmer ran against, so `holds()` and
+    /// `apply()` can prove `db.store` is the exact same live immutable parent store before
+    /// skipping store probes. Cleared synchronously in [`Self::finish_cold_classifier`] before
+    /// `WarmedTxs` is handed to `DropQueue` so no weak database handles cross into deferred drop.
     #[cfg(feature = "rayon")]
-    parent_store: std::sync::OnceLock<usize>,
+    parent_store: Mutex<Option<std::sync::Weak<dyn Database>>>,
     /// Reading ahead of execution for transactions Core 0 runs itself (see [`ReadAhead`]).
     #[cfg(feature = "rayon")]
     read_ahead: Arc<ReadAhead>,
@@ -6980,7 +7248,7 @@ impl WarmedTxs {
             #[cfg(feature = "rayon")]
             spec_index: Arc::new(SpeculativeSlotIndex::new(n_slots)),
             #[cfg(feature = "rayon")]
-            parent_store: std::sync::OnceLock::new(),
+            parent_store: Mutex::new(None),
             #[cfg(test)]
             test_prelaunch_limit_override: AtomicUsize::new(0),
             #[cfg(test)]
@@ -7103,6 +7371,12 @@ impl WarmedTxs {
     /// any deferred cache-hit votes or mode transitions are applied.
     #[cfg(feature = "rayon")]
     pub fn finish_cold_classifier(&self) {
+        // Release the weak parent-store identity handle synchronously on the caller's thread
+        // before `WarmedTxs` can be handed off to `DropQueue`.
+        *self
+            .parent_store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         // Always release any unconsumed prewarmed write views synchronously after the warmer
         // thread has joined (for example if the warmer panicked before draining them), so
         // `WarmedTxs` never carries stale `Arc<[AccountWrite]>` / `Arc<[SlotWrite]>` slices
@@ -7221,123 +7495,12 @@ impl WarmedTxs {
         let mut total = 0usize;
         #[cfg(feature = "rayon")]
         {
-            use ethrex_levm::db::{alloc_size_bound, bytes_heap_bytes, code_heap_bytes};
+            use ethrex_levm::db::{alloc_size_bound, code_heap_bytes};
 
             for entry in &self.slots {
                 let slot = entry.slot.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(tx) = &slot.tx {
-                    total = total
-                        .checked_add(alloc_size_bound(
-                            tx.account_reads
-                                .capacity()
-                                .saturating_mul(core::mem::size_of::<AccountReadCheck>()),
-                        ))?
-                        .checked_add(alloc_size_bound(
-                            tx.slot_reads
-                                .capacity()
-                                .saturating_mul(
-                                    core::mem::size_of::<(Address, Vec<(H256, U256)>)>(),
-                                ),
-                        ))?
-                        .checked_add(alloc_size_bound(
-                            tx.accounts
-                                .len()
-                                .saturating_mul(core::mem::size_of::<AccountWrite>())
-                                .saturating_add(2 * core::mem::size_of::<usize>()),
-                        ))?
-                        .checked_add(alloc_size_bound(
-                            tx.slots
-                                .len()
-                                .saturating_mul(core::mem::size_of::<SlotWrite>())
-                                .saturating_add(2 * core::mem::size_of::<usize>()),
-                        ))?
-                        .checked_add(alloc_size_bound(
-                            tx.codes
-                                .capacity()
-                                .saturating_mul(core::mem::size_of::<Code>()),
-                        ))?
-                        .checked_add(alloc_size_bound(
-                            tx.cold_checked_addresses
-                                .capacity()
-                                .saturating_mul(core::mem::size_of::<Address>()),
-                        ))?
-                        .checked_add(alloc_size_bound(
-                            tx.spec_forwarded_slots
-                                .capacity()
-                                .saturating_mul(core::mem::size_of::<(Address, H256)>()),
-                        ))?
-                        .checked_add(bytes_heap_bytes(&tx.report.output))?
-                        .checked_add(alloc_size_bound(
-                            tx.report
-                                .logs
-                                .capacity()
-                                .saturating_mul(core::mem::size_of::<ethrex_common::types::Log>()),
-                        ))?;
-                    if total > budget {
-                        return None;
-                    }
-                    for (_, slots) in &tx.slot_reads {
-                        total = total.checked_add(alloc_size_bound(
-                            slots
-                                .capacity()
-                                .saturating_mul(core::mem::size_of::<(H256, U256)>()),
-                        ))?;
-                        if total > budget {
-                            return None;
-                        }
-                    }
-                    for code in &tx.codes {
-                        total = total.checked_add(code_heap_bytes(code))?;
-                        if total > budget {
-                            return None;
-                        }
-                    }
-                    for log in &tx.report.logs {
-                        total = total
-                            .checked_add(alloc_size_bound(
-                                log.topics
-                                    .capacity()
-                                    .saturating_mul(core::mem::size_of::<H256>()),
-                            ))?
-                            .checked_add(bytes_heap_bytes(&log.data))?;
-                        if total > budget {
-                            return None;
-                        }
-                    }
-                    if let Some(frames) = &tx.report.frame_results {
-                        total = total.checked_add(alloc_size_bound(
-                            frames.capacity().saturating_mul(core::mem::size_of::<(
-                                u8,
-                                u64,
-                                Vec<ethrex_common::types::Log>,
-                            )>()),
-                        ))?;
-                        if total > budget {
-                            return None;
-                        }
-                        for (_, _, logs) in frames {
-                            total = total.checked_add(alloc_size_bound(
-                                logs.capacity().saturating_mul(core::mem::size_of::<
-                                    ethrex_common::types::Log,
-                                >()),
-                            ))?;
-                            if total > budget {
-                                return None;
-                            }
-                            for log in logs {
-                                total = total
-                                    .checked_add(alloc_size_bound(
-                                        log.topics
-                                            .capacity()
-                                            .saturating_mul(core::mem::size_of::<H256>()),
-                                    ))?
-                                    .checked_add(bytes_heap_bytes(&log.data))?;
-                                if total > budget {
-                                    return None;
-                                }
-                            }
-                        }
-                    }
+                    tx.estimated_entries_bytes_bounded(&mut total, budget)?;
                 }
             }
             let log = self
@@ -7446,14 +7609,23 @@ impl WarmedTxs {
 
     #[cfg(feature = "rayon")]
     pub fn set_parent_store(&self, store: &Arc<dyn Database>) {
-        let _ = self
+        let mut guard = self
             .parent_store
-            .set(Arc::as_ptr(store).cast::<()>().addr());
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(Arc::downgrade(store));
+        }
     }
 
     #[cfg(feature = "rayon")]
     fn matches_parent_store(&self, store: &Arc<dyn Database>) -> bool {
-        self.parent_store.get().copied() == Some(Arc::as_ptr(store).cast::<()>().addr())
+        self.parent_store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|parent| Arc::ptr_eq(&parent, store))
     }
 
     /// Seeds transaction slots from pre-slot mempool-warmed results whose header environment is
@@ -7675,7 +7847,12 @@ impl WarmedTxs {
             if tx.cached_sender().is_none() {
                 tx.seed_sender_from_global_cache_verified(crypto);
             }
-            if !warmed.prewarm_env_compatible(header, base_blob_fee_per_gas, tx) {
+            if !warmed.prewarm_env_compatible(
+                header,
+                base_blob_fee_per_gas,
+                tx,
+                Some(evm_config.fork),
+            ) {
                 return None;
             }
             let entry = self.slots.get(pos)?;
@@ -12378,6 +12555,15 @@ impl LEVM {
         let same_parent_store = warmed.is_some_and(|w| w.matches_parent_store(&db.store));
         #[cfg(not(feature = "rayon"))]
         let same_parent_store = false;
+        // Verify once at block entry (typically 2 system-contract entries from `prepare_block`)
+        // that `initial_accounts_state` has no externally injected initial-only keys or storage
+        // before trusting `!db.has_evicted_current_accounts()` to skip `initial_accounts_state`
+        // probes inside `WarmedTx::holds`. If `has_evicted_current_accounts()` is already true
+        // (including solely because `initial_accounts_state.len() > current_accounts_state.len()`),
+        // latch the persistent flag so later account loads equalizing map lengths cannot clear it.
+        if warmed.is_some() {
+            WarmedTx::latch_initial_accounts_divergence(db);
+        }
         #[cfg(feature = "rayon")]
         let mut touched_buf = TxTouched {
             accounts: Vec::with_capacity(16),
@@ -12456,13 +12642,17 @@ impl LEVM {
             let warmed_tx = reusable.and_then(|warmed| warmed.take_canonical(tx_idx));
             let (report, precomputed_bloom) = match warmed_tx {
                 Some(warmed_tx)
-                    if warmed_tx.holds(
-                        db,
-                        tx,
-                        &block.header,
-                        base_blob_fee_per_gas,
-                        same_parent_store,
-                    )? =>
+                    if warmed_tx
+                        .prewarm_env
+                        .is_none_or(|env| env.fork == evm_config.fork)
+                        && warmed_tx.holds_inner(
+                            db,
+                            tx,
+                            &block.header,
+                            base_blob_fee_per_gas,
+                            same_parent_store,
+                            true,
+                        )? =>
                 {
                     reused_txs += 1;
                     #[cfg(feature = "rayon")]
@@ -12481,7 +12671,7 @@ impl LEVM {
                             });
                     #[cfg(not(feature = "rayon"))]
                     let overlay_arg: Option<&()> = None;
-                    warmed_tx.apply(db, block.header.coinbase, overlay_arg)?
+                    warmed_tx.apply(db, block.header.coinbase, same_parent_store, overlay_arg)?
                 }
                 _rejected => {
                     // Atomically retire any live producer generation AND permanently close
@@ -18090,7 +18280,7 @@ impl LEVM {
         let base_blob_fee_per_gas = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_config)?;
         let captured = captured.filter(|_| crypto.is_native_crypto());
         let prewarm_env = (evm_config.fork < Fork::Amsterdam && matches!(vm_type, VMType::L1))
-            .then(|| PrewarmHeaderEnv::from_header(header, base_blob_fee_per_gas));
+            .then(|| PrewarmHeaderEnv::from_header(header, base_blob_fee_per_gas, evm_config.fork));
 
         let next = AtomicUsize::new(0);
         let rayon_threads = rayon::current_num_threads();
@@ -21412,6 +21602,10 @@ mod reuse_tests {
             account_reads,
             slot_reads,
         } = WarmedTx::compile_reads(reads, sender());
+        let sender_read_idx = account_reads
+            .iter()
+            .position(|r| r.address == sender())
+            .unwrap_or(0) as u32;
         WarmedTx {
             sender: sender(),
             sender_nonce,
@@ -21419,8 +21613,7 @@ mod reuse_tests {
             slot_reads,
             accounts: Arc::from([AccountWrite {
                 address: sender(),
-                before_balance: U256::from(100),
-                before_nonce: 4,
+                read_idx: sender_read_idx,
                 after: snapshot(5, 90),
             }]),
             slots: Arc::from([SlotWrite {
@@ -21488,7 +21681,7 @@ mod reuse_tests {
         header: &BlockHeader,
         same_parent_store: bool,
     ) -> bool {
-        w.holds(db, tx, header, U256::one(), same_parent_store)
+        w.holds_inner(db, tx, header, U256::one(), same_parent_store, true)
             .unwrap()
     }
 
@@ -21559,11 +21752,15 @@ mod reuse_tests {
             db.get_account(pool()).unwrap().clone()
         });
         credited.info.balance = U256::from(130);
+        let pool_read_idx = warmed
+            .account_reads
+            .iter()
+            .position(|r| r.address == pool())
+            .unwrap() as u32;
         let mut accts = warmed.accounts.to_vec();
         accts.push(AccountWrite {
             address: pool(),
-            before_balance: U256::from(100),
-            before_nonce: 4,
+            read_idx: pool_read_idx,
             after: credited,
         });
         warmed.accounts = accts.into();
@@ -21571,7 +21768,7 @@ mod reuse_tests {
         db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
 
         assert!(holds_check(&warmed, &db, &tx(4), &h, false));
-        warmed.apply(&mut db, coinbase(), None).unwrap();
+        warmed.apply(&mut db, coinbase(), false, None).unwrap();
         assert_eq!(
             db.current_accounts_state[&pool()].info.balance,
             U256::from(530)
@@ -21623,18 +21820,22 @@ mod reuse_tests {
         let mut w = warmed();
         let mut credited = snapshot(4, 130);
         credited.info.nonce = 4;
+        let pool_read_idx = w
+            .account_reads
+            .iter()
+            .position(|r| r.address == pool())
+            .unwrap() as u32;
         let mut accts = w.accounts.to_vec();
         accts.push(AccountWrite {
             address: pool(),
-            before_balance: U256::from(100),
-            before_nonce: 4,
+            read_idx: pool_read_idx,
             after: credited,
         });
         w.accounts = accts.into();
         let mut db = with_pool_nonce(5);
         db.get_account_mut(pool()).unwrap().info.balance = U256::from(500);
         assert!(holds_check(&w, &db, &tx(4), &h, false));
-        w.apply(&mut db, coinbase(), None).unwrap();
+        w.apply(&mut db, coinbase(), false, None).unwrap();
         let pool_after = &db.current_accounts_state[&pool()];
         assert_eq!(pool_after.info.nonce, 5);
         assert_eq!(pool_after.info.balance, U256::from(530));
@@ -21646,7 +21847,7 @@ mod reuse_tests {
         let mut db = db();
         let warmed = warmed();
         assert!(holds_check(&warmed, &db, &tx(4), &h, false));
-        let (report, _) = warmed.apply(&mut db, coinbase(), None).unwrap();
+        let (report, _) = warmed.apply(&mut db, coinbase(), false, None).unwrap();
 
         assert_eq!(report.gas_used, 21_000);
         let sender_after = &db.current_accounts_state[&sender()];
@@ -21687,7 +21888,7 @@ mod reuse_tests {
         d.get_account_mut(sender()).unwrap().info.balance = U256::from(250);
         d.get_account_mut(pool()).unwrap().info.balance = U256::from(75);
         assert!(holds_check(&w, &d, &tx(4), &h, false));
-        w.apply(&mut d, coinbase(), None).unwrap();
+        w.apply(&mut d, coinbase(), false, None).unwrap();
         assert_eq!(
             d.current_accounts_state[&sender()].info.balance,
             U256::from(240)
@@ -21777,7 +21978,9 @@ mod reuse_tests {
         let mut exec_db = db();
         exec_db.get_account_mut(coinbase()).unwrap().info.balance = U256::from(500);
         assert!(holds_check(&captured, &exec_db, &tx(4), &h, false));
-        captured.apply(&mut exec_db, coinbase(), None).unwrap();
+        captured
+            .apply(&mut exec_db, coinbase(), false, None)
+            .unwrap();
         assert_eq!(
             exec_db.current_accounts_state[&coinbase()].info.balance,
             U256::from(515)
@@ -21853,7 +22056,7 @@ mod reuse_tests {
 
         // Applying after read-only `holds()` still populates `initial_accounts_state` baselines
         // so `get_state_transitions_tx()` emits exact diffs without error.
-        w.apply(&mut db, coinbase(), None).unwrap();
+        w.apply(&mut db, coinbase(), true, None).unwrap();
         let updates = db.get_state_transitions_tx().unwrap();
         let pool_update = updates.iter().find(|u| u.address == pool()).unwrap();
         assert_eq!(pool_update.added_storage.get(&key()), Some(&U256::from(6)));
@@ -21869,12 +22072,323 @@ mod reuse_tests {
 
     #[cfg(feature = "rayon")]
     #[test]
+    fn zero_store_probe_apply_seeds_accounts_and_slots_with_exact_baselines() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingStore {
+            non_coinbase_acct_reads: AtomicUsize,
+            slot_reads: AtomicUsize,
+            empty_addr: Address,
+        }
+        impl Database for CountingStore {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                if addr != coinbase() {
+                    self.non_coinbase_acct_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                if addr == self.empty_addr {
+                    return Ok(AccountState::default());
+                }
+                Store.get_account_state(addr)
+            }
+            fn get_storage_value(&self, a: Address, k: H256) -> Result<U256, DatabaseError> {
+                self.slot_reads.fetch_add(1, Ordering::Relaxed);
+                Store.get_storage_value(a, k)
+            }
+            fn get_block_hash(&self, n: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(n)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Store.get_chain_config()
+            }
+            fn get_account_code(&self, h: H256) -> Result<Code, DatabaseError> {
+                Store.get_account_code(h)
+            }
+            fn get_code_metadata(&self, h: H256) -> Result<CodeMetadata, DatabaseError> {
+                Store.get_code_metadata(h)
+            }
+        }
+
+        let empty_addr = Address::repeat_byte(0xee);
+        let store = Arc::new(CountingStore {
+            non_coinbase_acct_reads: AtomicUsize::new(0),
+            slot_reads: AtomicUsize::new(0),
+            empty_addr,
+        });
+
+        // 1. Capture a tx that modifies sender, writes a storage slot on `pool()`, and performs
+        //    an EIP-161 empty-account touch on `empty_addr` (0 value, remains empty -> pruned).
+        let mut warm_db = GeneralizedDatabase::new(store.clone());
+        let cb_before = coinbase_balance(&mut warm_db, coinbase()).unwrap();
+        warm_db.tx_reads = Some(TxReads::default());
+        {
+            let s = warm_db.get_account_mut(sender()).unwrap();
+            s.info.nonce = 5;
+            s.info.balance = U256::from(90);
+            let p = warm_db.get_account_mut(pool()).unwrap();
+            p.storage.write_slot(key(), U256::from(6), U256::from(5));
+            // Touch non-existent empty account (flips status Unmodified -> Modified, exists false -> true).
+            let _e = warm_db.get_account_mut(empty_addr).unwrap();
+            warm_db.get_account_mut(coinbase()).unwrap().info.balance = U256::from(103);
+        }
+        // Record the slot read explicitly so `capture` includes `(pool(), key())`.
+        warm_db
+            .tx_reads
+            .as_mut()
+            .unwrap()
+            .slots
+            .insert((pool(), key()), U256::from(5));
+        let captured = WarmedTx::capture(
+            &mut warm_db,
+            warmed().report,
+            sender(),
+            coinbase(),
+            cb_before,
+            true,
+            None,
+            &NativeCrypto,
+        )
+        .expect("capture should succeed");
+
+        // Reset counters before replay.
+        store.non_coinbase_acct_reads.store(0, Ordering::Relaxed);
+        store.slot_reads.store(0, Ordering::Relaxed);
+
+        let h = header();
+        let mut replay_db = GeneralizedDatabase::new(store.clone());
+        assert!(!replay_db.has_evicted_current_accounts());
+        assert!(holds_check(&captured, &replay_db, &tx(4), &h, true));
+        assert_eq!(store.non_coinbase_acct_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), 0);
+
+        let _ = captured
+            .apply(&mut replay_db, coinbase(), true, None)
+            .unwrap();
+        // Zero non-coinbase account store probes and zero slot store probes across both `holds` and `apply`!
+        assert_eq!(store.non_coinbase_acct_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), 0);
+
+        // Verify `initial_accounts_state` baselines match canonical store pre-state exactly,
+        // including EIP-161 `exists == false` on `empty_addr`.
+        assert_eq!(
+            replay_db.initial_accounts_state[&sender()].info.balance,
+            U256::from(100)
+        );
+        assert_eq!(replay_db.initial_accounts_state[&sender()].info.nonce, 4);
+        assert_eq!(
+            replay_db.initial_accounts_state[&sender()].status,
+            AccountStatus::Unmodified
+        );
+        assert!(!replay_db.initial_accounts_state[&empty_addr].exists);
+        assert!(replay_db.initial_accounts_state[&empty_addr].is_empty());
+
+        let replay_updates = replay_db.get_state_transitions_tx().unwrap();
+        let canonical_updates = warm_db.get_state_transitions_tx().unwrap();
+        // EIP-161 empty-account touch must emit NO AccountUpdate and restore `exists == false`.
+        assert!(
+            replay_updates.iter().all(|u| u.address != empty_addr),
+            "EIP-161 empty-account touch must not emit an AccountUpdate"
+        );
+        assert!(!replay_db.current_accounts_state[&empty_addr].exists);
+        assert_eq!(replay_updates.len(), canonical_updates.len());
+        for cu in &canonical_updates {
+            let ru = replay_updates
+                .iter()
+                .find(|u| u.address == cu.address)
+                .expect("matching update");
+            assert_eq!(ru.removed, cu.removed);
+            assert_eq!(ru.info, cu.info);
+            assert_eq!(ru.added_storage, cu.added_storage);
+            assert_eq!(ru.removed_storage, cu.removed_storage);
+        }
+        // Normal flush must NOT evict live accounts or set `has_evicted_current_accounts`.
+        assert!(!replay_db.has_evicted_current_accounts());
+    }
+
+    #[test]
+    fn has_evicted_current_accounts_tracks_selfdestruct_evictions_in_holds_and_apply() {
+        let h = header();
+        let mut d = db();
+        assert!(!d.has_evicted_current_accounts());
+
+        // Normal account modification + flush keeps `has_evicted_current_accounts == false`.
+        d.get_account_mut(sender()).unwrap().info.balance = U256::from(99);
+        let _ = d.get_state_transitions_tx().unwrap();
+        assert!(!d.has_evicted_current_accounts());
+
+        // Destroy `pool()` and flush -> `pool()` is evicted from `current_accounts_state`
+        // while remaining `Destroyed` in `initial_accounts_state`.
+        {
+            let p = d.get_account_mut(pool()).unwrap();
+            p.info = AccountInfo::default();
+            p.has_storage = false;
+            p.exists = false;
+            p.mark_destroyed();
+        }
+        let _ = d.get_state_transitions_tx().unwrap();
+        assert!(d.has_evicted_current_accounts());
+        assert!(!d.current_accounts_state.contains_key(&pool()));
+        assert!(d.initial_accounts_state.contains_key(&pool()));
+
+        // A `WarmedTx` expecting `pool()` untouched MUST observe the evicted `Destroyed`
+        // entry in `initial_accounts_state` and return `holds() == false`!
+        let mut w = warmed();
+        w.base_is_parent_store = true;
+        assert!(!holds_check(&w, &d, &tx(4), &h, true));
+
+        // `get_account_mut_with_parent_snapshot` must also resolve `pool()` from
+        // `initial_accounts_state` (preserving `DestroyedModified`) rather than the parent snapshot.
+        let reloaded = d
+            .get_account_mut_with_parent_snapshot(pool(), &snapshot(4, 100))
+            .unwrap();
+        assert_eq!(reloaded.status, AccountStatus::DestroyedModified);
+        assert_eq!(reloaded.info.balance, U256::zero());
+    }
+
+    #[test]
+    fn block_entry_guard_latches_initial_only_seeded_storage_across_later_loads() {
+        let h = header();
+        let mut d = db();
+
+        // Externally seed `pool()` directly into `initial_accounts_state` with non-empty storage
+        // while `current_accounts_state` is empty (so `initial.len() > current.len()`, making
+        // `has_evicted_current_accounts()` true without the persistent flag set yet).
+        let mut seeded = db().get_account(pool()).unwrap().clone();
+        seeded.storage.insert(key(), U256::from(999));
+        d.initial_accounts_state.insert(pool(), seeded);
+        assert!(d.has_evicted_current_accounts());
+
+        // Block-entry guard MUST latch the persistent eviction flag even though
+        // `has_evicted_current_accounts()` was already true via map-length inequality.
+        WarmedTx::latch_initial_accounts_divergence(&mut d);
+
+        // An earlier tx loads `pool()` into `current_accounts_state` (without loading `key()`),
+        // equalizing `initial_accounts_state.len() == current_accounts_state.len()`.
+        let _ = d.get_account(pool()).unwrap();
+        assert_eq!(
+            d.initial_accounts_state.len(),
+            d.current_accounts_state.len()
+        );
+        assert!(d.has_evicted_current_accounts());
+
+        // `holds_inner(..., skip_initial_on_miss = true)` MUST still inspect
+        // `initial_accounts_state[pool()].storage` and reject the stale parent-store value `5`.
+        let mut w = warmed();
+        w.base_is_parent_store = true;
+        assert!(!holds_check(&w, &d, &tx(4), &h, true));
+    }
+
+    #[test]
+    fn flat_account_slot_reads_groups_multiple_contracts_contiguously() {
+        let addr_a = Address::repeat_byte(0x11);
+        let addr_b = Address::repeat_byte(0x22);
+        let addr_c = Address::repeat_byte(0x33);
+        let k1 = H256::from_low_u64_be(1);
+        let k2 = H256::from_low_u64_be(2);
+        let k3 = H256::from_low_u64_be(3);
+
+        let mut reads = base_reads();
+        reads.slots.clear();
+        reads.slots.insert((addr_b, k1), U256::from(10));
+        reads.slots.insert((addr_a, k1), U256::from(20));
+        reads.slots.insert((addr_b, k2), U256::from(30));
+        reads.slots.insert((addr_c, k3), U256::from(40));
+        reads.slots.insert((addr_a, k2), U256::from(50));
+
+        let compiled = WarmedTx::compile_reads(reads, sender());
+        assert_eq!(compiled.slot_reads.contracts.len(), 3);
+        assert_eq!(compiled.slot_reads.slots.len(), 5);
+        assert!(compiled.slot_reads.contains_address(addr_a));
+        assert!(compiled.slot_reads.contains_address(addr_b));
+        assert!(compiled.slot_reads.contains_address(addr_c));
+        assert!(
+            !compiled
+                .slot_reads
+                .contains_address(Address::repeat_byte(0x44))
+        );
+
+        let mut collected: Vec<(Address, Vec<(H256, U256)>)> = compiled
+            .slot_reads
+            .iter()
+            .map(|(a, s)| {
+                let mut v = s.to_vec();
+                v.sort_by_key(|(k, _)| *k);
+                (a, v)
+            })
+            .collect();
+        collected.sort_by_key(|(a, _)| *a);
+        assert_eq!(
+            collected,
+            vec![
+                (addr_a, vec![(k1, U256::from(20)), (k2, U256::from(50))]),
+                (addr_b, vec![(k1, U256::from(10)), (k2, U256::from(30))]),
+                (addr_c, vec![(k3, U256::from(40))]),
+            ]
+        );
+        #[cfg(feature = "rayon")]
+        assert!(compiled.slot_reads.heap_bytes_bound().unwrap() > 0);
+        assert!(
+            std::mem::size_of::<AccountWrite>() <= 112,
+            "AccountWrite must stay compact via read_idx (got {} bytes)",
+            std::mem::size_of::<AccountWrite>()
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn prewarm_env_rejects_sibling_parent_hash_and_fork_mismatch() {
+        let mut hdr = header();
+        hdr.parent_hash = H256::repeat_byte(0x11);
+        let blob_fee = U256::one();
+        let mut w = warmed();
+        w.prewarm_env = Some(PrewarmHeaderEnv::from_header(&hdr, blob_fee, Fork::Prague));
+
+        // Exact parent_hash and fork pass.
+        assert!(w.prewarm_env_compatible(&hdr, blob_fee, &tx(4), Some(Fork::Prague)));
+        assert!(w.holds(&db(), &tx(4), &hdr, blob_fee, true).unwrap());
+
+        // Fork mismatch fails.
+        assert!(!w.prewarm_env_compatible(&hdr, blob_fee, &tx(4), Some(Fork::Osaka)));
+
+        // Sibling parent_hash fails both `prewarm_env_compatible` and `holds`.
+        let mut sibling = hdr.clone();
+        sibling.parent_hash = H256::repeat_byte(0x22);
+        assert!(!w.prewarm_env_compatible(&sibling, blob_fee, &tx(4), Some(Fork::Prague)));
+        assert!(!w.holds(&db(), &tx(4), &sibling, blob_fee, true).unwrap());
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn parent_store_weak_identity_is_aba_free_and_cleared_on_finish() {
+        let store1: Arc<dyn Database> = Arc::new(Store);
+        let warmed_txs = WarmedTxs::new(1);
+        warmed_txs.set_parent_store(&store1);
+        assert!(warmed_txs.matches_parent_store(&store1));
+
+        let store2: Arc<dyn Database> = Arc::new(Store);
+        assert!(!warmed_txs.matches_parent_store(&store2));
+
+        // Dropping `store1` invalidates the weak reference cleanly (ABA-free).
+        drop(store1);
+        let store3: Arc<dyn Database> = Arc::new(Store);
+        assert!(!warmed_txs.matches_parent_store(&store3));
+
+        // `finish_cold_classifier` clears the weak handle synchronously before DropQueue handoff.
+        let store4: Arc<dyn Database> = Arc::new(Store);
+        let warmed_txs2 = WarmedTxs::new(1);
+        warmed_txs2.set_parent_store(&store4);
+        assert!(warmed_txs2.matches_parent_store(&store4));
+        warmed_txs2.finish_cold_classifier();
+        assert!(!warmed_txs2.matches_parent_store(&store4));
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
     fn prewarm_warmed_tx_soundness_guards_env_and_eip3651_coinbase() {
         let prewarm_header = header();
         let chain_config = ChainConfig::default();
         let evm_cfg = EVMConfig::new_from_chain_config(&chain_config, &prewarm_header);
         let blob_fee = get_base_fee_per_blob_gas(prewarm_header.excess_blob_gas, &evm_cfg).unwrap();
-        let env = PrewarmHeaderEnv::from_header(&prewarm_header, blob_fee);
+        let env = PrewarmHeaderEnv::from_header(&prewarm_header, blob_fee, evm_cfg.fork);
         let new_builder = Address::repeat_byte(9);
 
         let make_prewarmed = |env_reads: BlockEnvReads| {
@@ -21892,7 +22406,7 @@ mod reuse_tests {
         let w = make_prewarmed(BlockEnvReads::default());
         let mut d = db();
         assert!(w.holds(&d, &tx(4), &real_header, blob_fee, false).unwrap());
-        w.apply(&mut d, new_builder, None).unwrap();
+        w.apply(&mut d, new_builder, false, None).unwrap();
         assert_eq!(
             d.current_accounts_state[&new_builder].info.balance,
             U256::from(103)
@@ -22933,7 +23447,8 @@ mod reuse_tests {
             let hdr = header();
             let evm_cfg = EVMConfig::new_from_chain_config(&cfg, &hdr);
             let blob_fee = get_base_fee_per_blob_gas(hdr.excess_blob_gas, &evm_cfg).unwrap();
-            hintless_tx.prewarm_env = Some(PrewarmHeaderEnv::from_header(&hdr, blob_fee));
+            hintless_tx.prewarm_env =
+                Some(PrewarmHeaderEnv::from_header(&hdr, blob_fee, evm_cfg.fork));
             let tx_obj = tx(0);
             let tx_h = tx_obj.hash(&NativeCrypto);
             let dropped_hint = fallback_map.insert_returning_dirty(tx_h, hintless_tx, true);
@@ -23636,7 +24151,7 @@ mod reuse_tests {
                 }
 
                 let (replay_report, _) = warmed_tx
-                    .apply(&mut replay_db, coinbase_addr, None)
+                    .apply(&mut replay_db, coinbase_addr, true, None)
                     .unwrap();
                 let replay_updates =
                     normalize_updates(replay_db.get_state_transitions_tx().unwrap());
@@ -23790,7 +24305,9 @@ mod reuse_tests {
                     w.holds(&replay_predep_db, &tx_predep, &hdr, blob_fee, true)
                         .unwrap()
                 );
-                let (rep_replay, _) = w.apply(&mut replay_predep_db, coinbase_addr, None).unwrap();
+                let (rep_replay, _) = w
+                    .apply(&mut replay_predep_db, coinbase_addr, true, None)
+                    .unwrap();
                 assert_eq!(rep_replay.result, canon_predep_rep.result);
                 assert_eq!(rep_replay.gas_used, canon_predep_rep.gas_used);
                 assert_eq!(rep_replay.gas_refunded, canon_predep_rep.gas_refunded);
@@ -28189,7 +28706,7 @@ mod read_ahead_retry_tests {
         assert_eq!(stat(&stats.wave1_store_reads), 0);
         let rewarmed = results.take_now(position).unwrap();
         assert!(rewarmed.slot_reads.iter().any(|(address, slots)| {
-            *address == REQUIRES_LOOP && slots.contains(&(committed_slot, U256::from(6)))
+            address == REQUIRES_LOOP && slots.contains(&(committed_slot, U256::from(6)))
         }));
     }
 
@@ -29046,7 +29563,7 @@ mod read_ahead_retry_tests {
                         .unwrap()
                 {
                     let (rep, _) = w
-                        .apply(&mut db_replay, block.header.coinbase, None)
+                        .apply(&mut db_replay, block.header.coinbase, true, None)
                         .unwrap();
                     assert_eq!(rep.gas_used, canon_rep.gas_used);
                     assert_eq!(rep.result, canon_rep.result);
@@ -29267,7 +29784,7 @@ mod read_ahead_retry_tests {
             sender: Address::zero(),
             sender_nonce: Some(0),
             account_reads: Vec::new(),
-            slot_reads: Vec::new(),
+            slot_reads: AccountSlotReads::default(),
             accounts: Arc::from([]),
             slots: Arc::from([]),
             codes: Vec::new(),
@@ -29949,7 +30466,7 @@ mod read_ahead_retry_tests {
             .unwrap()
             .storage
             .insert(slot_key, U256::from(9));
-        let prewarm_env = PrewarmHeaderEnv::from_header(&header(), U256::one());
+        let prewarm_env = PrewarmHeaderEnv::from_header(&header(), U256::one(), Fork::Prague);
         let w = WarmedTx::capture(
             &mut db2,
             ExecutionReport {
@@ -30592,7 +31109,7 @@ mod read_ahead_retry_tests {
         assert_eq!(warmed2.slots.len(), 8);
         assert!(warmed2.slots.capacity() >= 32);
         assert_eq!(warmed2.executed.load(Ordering::Relaxed), 0);
-        assert!(warmed2.parent_store.get().is_none());
+        assert!(warmed2.parent_store.lock().unwrap().is_none());
         let log = warmed2
             .overlay
             .log
@@ -31047,14 +31564,14 @@ mod cross_sender_speculative_forwarding_tests {
                 .holds(&canon_db, &tx_p, &header, U256::zero(), true)
                 .unwrap()
         );
-        let _ = p_taken.apply(&mut canon_db, coinbase, None).unwrap();
+        let _ = p_taken.apply(&mut canon_db, coinbase, true, None).unwrap();
         assert!(
             cap_c
                 .holds(&canon_db, &tx_c, &header, U256::zero(), true)
                 .unwrap(),
             "forwarded capture must pass full canonical holds() once producer commits matching value"
         );
-        let _ = cap_c.apply(&mut canon_db, coinbase, None).unwrap();
+        let _ = cap_c.apply(&mut canon_db, coinbase, true, None).unwrap();
         assert_eq!(
             canon_db.current_accounts_state[&contract].storage[&H256::zero()],
             U256::from(7)
@@ -31796,7 +32313,7 @@ mod cross_sender_speculative_forwarding_tests {
                     if was_fwd {
                         applied_forwarded += 1;
                     }
-                    let (rep, _) = w.apply(&mut db_replay, coinbase, None).unwrap();
+                    let (rep, _) = w.apply(&mut db_replay, coinbase, true, None).unwrap();
                     assert_eq!(rep.gas_used, canon_rep.gas_used);
                     assert_eq!(rep.result, canon_rep.result);
                 } else {
