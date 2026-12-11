@@ -851,7 +851,14 @@ pub const GET_BLOBS_V1_REQUEST_MAX_SIZE: usize =
 /// Shim over the crate-private `engine::fork_choice::parse_v4`.
 pub fn parse_v4(
     params: &Option<Vec<Value>>,
-) -> Result<(ForkChoiceState, Option<PayloadAttributesV4>, Option<u128>), RpcErr> {
+) -> Result<
+    (
+        ForkChoiceState,
+        crate::engine::fork_choice::ParsedPayloadAttributes<PayloadAttributesV4>,
+        Option<u128>,
+    ),
+    RpcErr,
+> {
     crate::engine::fork_choice::parse_v4(&raw_params(params))
 }
 

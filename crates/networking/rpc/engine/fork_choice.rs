@@ -124,14 +124,21 @@ pub(crate) fn apply_custody_update(context: &RpcApiContext, custody_columns: Opt
 pub struct ForkChoiceUpdatedV1 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
+    /// Why the `payloadAttributes` parameter was rejected, when it was present but did not
+    /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
+    /// has been applied (see [`reject_undecoded_payload_attributes`]).
+    pub payload_attributes_error: Option<String>,
 }
 
 impl RpcHandler for ForkChoiceUpdatedV1 {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        let (fork_choice_state, payload_attributes) = parse(params, false)?;
+        let (fork_choice_state, payload_attributes) = parse(params)?;
+        let (payload_attributes, payload_attributes_error) =
+            split_payload_attributes(payload_attributes);
         Ok(ForkChoiceUpdatedV1 {
             fork_choice_state,
             payload_attributes,
+            payload_attributes_error,
         })
     }
 
@@ -154,9 +161,11 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
             self.payload_attributes.is_some(),
         )
         .await?;
+        reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
+            reject_parent_beacon_block_root(attributes)?;
             let chain_config = context.storage.get_chain_config();
             if chain_config.is_cancun_activated(attributes.timestamp) {
                 return Err(RpcErr::UnsupportedFork(
@@ -190,14 +199,21 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
 pub struct ForkChoiceUpdatedV2 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
+    /// Why the `payloadAttributes` parameter was rejected, when it was present but did not
+    /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
+    /// has been applied (see [`reject_undecoded_payload_attributes`]).
+    pub payload_attributes_error: Option<String>,
 }
 
 impl RpcHandler for ForkChoiceUpdatedV2 {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        let (fork_choice_state, payload_attributes) = parse(params, false)?;
+        let (fork_choice_state, payload_attributes) = parse(params)?;
+        let (payload_attributes, payload_attributes_error) =
+            split_payload_attributes(payload_attributes);
         Ok(ForkChoiceUpdatedV2 {
             fork_choice_state,
             payload_attributes,
+            payload_attributes_error,
         })
     }
 
@@ -220,9 +236,11 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             self.payload_attributes.is_some(),
         )
         .await?;
+        reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
+            reject_parent_beacon_block_root(attributes)?;
             let chain_config = context.storage.get_chain_config();
             if chain_config.is_cancun_activated(attributes.timestamp) {
                 return Err(RpcErr::UnsupportedFork(
@@ -255,6 +273,10 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
 pub struct ForkChoiceUpdatedV3 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
+    /// Why the `payloadAttributes` parameter was rejected, when it was present but did not
+    /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
+    /// has been applied (see [`reject_undecoded_payload_attributes`]).
+    pub payload_attributes_error: Option<String>,
 }
 
 impl From<ForkChoiceUpdatedV3> for RpcRequest {
@@ -271,10 +293,13 @@ impl From<ForkChoiceUpdatedV3> for RpcRequest {
 
 impl RpcHandler for ForkChoiceUpdatedV3 {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        let (fork_choice_state, payload_attributes) = parse(params, true)?;
+        let (fork_choice_state, payload_attributes) = parse(params)?;
+        let (payload_attributes, payload_attributes_error) =
+            split_payload_attributes(payload_attributes);
         Ok(ForkChoiceUpdatedV3 {
             fork_choice_state,
             payload_attributes,
+            payload_attributes_error,
         })
     }
 
@@ -297,6 +322,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
             self.payload_attributes.is_some(),
         )
         .await?;
+        reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
@@ -323,6 +349,10 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
 pub struct ForkChoiceUpdatedV4 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV4>,
+    /// Why the `payloadAttributes` parameter was rejected, when it was present but did not
+    /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
+    /// has been applied (see [`reject_undecoded_payload_attributes`]).
+    pub payload_attributes_error: Option<String>,
     /// Optional custody column bitmask from the 3rd Engine API parameter.
     /// `None` means the param was absent or null; `Some(mask)` triggers a
     /// custody column update in the mempool.
@@ -350,9 +380,12 @@ impl From<ForkChoiceUpdatedV4> for RpcRequest {
 impl RpcHandler for ForkChoiceUpdatedV4 {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
         let (fork_choice_state, payload_attributes, custody_columns) = parse_v4(params)?;
+        let (payload_attributes, payload_attributes_error) =
+            split_payload_attributes(payload_attributes);
         Ok(ForkChoiceUpdatedV4 {
             fork_choice_state,
             payload_attributes,
+            payload_attributes_error,
             custody_columns,
         })
     }
@@ -380,6 +413,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
             self.payload_attributes.is_some(),
         )
         .await?;
+        reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
@@ -406,10 +440,18 @@ fn response_value(response: ForkChoiceResponseSortedKeys) -> Result<Value, RpcEr
     serde_json::to_value(response.0).map_err(|error| RpcErr::Internal(error.to_string()))
 }
 
+/// The `payloadAttributes` parameter as read by [`parse_payload_attributes`].
+pub type ParsedPayloadAttributes<T> = Result<Option<T>, String>;
+
 fn parse(
     params: &Option<Vec<Box<RawValue>>>,
-    is_v3: bool,
-) -> Result<(ForkChoiceState, Option<PayloadAttributesV3>), RpcErr> {
+) -> Result<
+    (
+        ForkChoiceState,
+        ParsedPayloadAttributes<PayloadAttributesV3>,
+    ),
+    RpcErr,
+> {
     let params = params
         .as_ref()
         .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
@@ -419,28 +461,63 @@ fn parse(
     }
 
     let forkchoice_state: ForkChoiceState = serde_json::from_str(params[0].get())?;
-    let mut payload_attributes: Option<PayloadAttributesV3> = None;
-    if params.len() == 2 {
-        // if there is an error when parsing (or the parameter is missing), set to None
-        payload_attributes =
-            match serde_json::from_str::<Option<PayloadAttributesV3>>(params[1].get()) {
-                Ok(attributes) => attributes,
-                Err(error) => {
-                    warn!("Could not parse payload attributes {}", error);
-                    None
-                }
-            };
-    }
+    let payload_attributes = parse_payload_attributes(params.get(1).map(Box::as_ref));
+    Ok((forkchoice_state, payload_attributes))
+}
 
-    if payload_attributes
-        .as_ref()
-        .is_some_and(|attr| !is_v3 && attr.parent_beacon_block_root.is_some())
-    {
+/// Reads the optional `payloadAttributes` parameter: `Ok(None)` when it is absent or null,
+/// and the reason it was rejected when it is present but does not decode.
+///
+/// The reason is not an error of the request: payload attributes are processed only after
+/// the forkchoice state is applied, and only if its head is VALID (execution-apis
+/// paris.md, engine_forkchoiceUpdatedV1, point 8), where a structure mismatch is
+/// `-38003: Invalid payload attributes` (cancun.md and amsterdam.md, the first
+/// `payloadAttributes` check). See [`reject_undecoded_payload_attributes`].
+fn parse_payload_attributes<T: serde::de::DeserializeOwned>(
+    param: Option<&RawValue>,
+) -> ParsedPayloadAttributes<T> {
+    param.map_or(Ok(None), |param| {
+        serde_json::from_str::<Option<T>>(param.get())
+            .map_err(|error| format!("invalid payload attributes: {error}"))
+    })
+}
+
+/// Splits [`parse_payload_attributes`]'s result into the attributes and the reason they
+/// were rejected.
+fn split_payload_attributes<T>(
+    attributes: ParsedPayloadAttributes<T>,
+) -> (Option<T>, Option<String>) {
+    match attributes {
+        Ok(attributes) => (attributes, None),
+        Err(error) => (None, Some(error)),
+    }
+}
+
+/// Answers a `payloadAttributes` parameter that did not decode with `-38003: Invalid
+/// payload attributes`, once the forkchoice update has applied a VALID head (`new_head`).
+/// The forkchoice state is not rolled back (execution-apis paris.md,
+/// engine_forkchoiceUpdatedV1, point 8). An update that answered anything else, such as
+/// SYNCING, is left as it is.
+fn reject_undecoded_payload_attributes(
+    new_head: &Option<NewHead>,
+    payload_attributes_error: &Option<String>,
+) -> Result<(), RpcErr> {
+    match (new_head, payload_attributes_error) {
+        (Some(_), Some(error)) => Err(RpcErr::InvalidPayloadAttributes(error.clone())),
+        _ => Ok(()),
+    }
+}
+
+/// `parentBeaconBlockRoot` is not a field of the payload attributes
+/// `engine_forkchoiceUpdatedV1` and `V2` take (execution-apis paris.md and shanghai.md),
+/// so attributes carrying it are `-38003: Invalid payload attributes`.
+fn reject_parent_beacon_block_root(attributes: &PayloadAttributesV3) -> Result<(), RpcErr> {
+    if attributes.parent_beacon_block_root.is_some() {
         return Err(RpcErr::InvalidPayloadAttributes(
             "Attribute parent_beacon_block_root is non-null".to_string(),
         ));
     }
-    Ok((forkchoice_state, payload_attributes))
+    Ok(())
 }
 
 /// How long a forkchoice update may wait before it applies: first for the updates that
@@ -1076,7 +1153,14 @@ async fn build_payload(
 
 pub(crate) fn parse_v4(
     params: &Option<Vec<Box<RawValue>>>,
-) -> Result<(ForkChoiceState, Option<PayloadAttributesV4>, Option<u128>), RpcErr> {
+) -> Result<
+    (
+        ForkChoiceState,
+        ParsedPayloadAttributes<PayloadAttributesV4>,
+        Option<u128>,
+    ),
+    RpcErr,
+> {
     let params = params
         .as_ref()
         .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
@@ -1089,14 +1173,9 @@ pub(crate) fn parse_v4(
 
     // execution-apis#796: V4 attributes are validated strictly. A present but
     // malformed object (e.g. missing the required targetGasLimit) is rejected
-    // rather than silently ignored; an absent/null object yields no attributes.
-    let payload_attributes = if params.len() >= 2 {
-        serde_json::from_str::<Option<PayloadAttributesV4>>(params[1].get()).map_err(|error| {
-            RpcErr::InvalidPayloadAttributes(format!("invalid V4 payload attributes: {error}"))
-        })?
-    } else {
-        None
-    };
+    // after the forkchoice update rather than silently ignored; an absent/null
+    // object yields no attributes.
+    let payload_attributes = parse_payload_attributes(params.get(1).map(Box::as_ref));
 
     let custody_columns = if params.len() == 3 {
         parse_custody_columns(&params[2])?

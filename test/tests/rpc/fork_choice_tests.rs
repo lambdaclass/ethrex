@@ -10,7 +10,9 @@ use ethrex_common::{
     H160, H256,
     types::{Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
 };
-use ethrex_rpc::engine::fork_choice::{ForkChoiceUpdatedV3, ForkChoiceUpdatedV4};
+use ethrex_rpc::engine::fork_choice::{
+    ForkChoiceUpdatedV2, ForkChoiceUpdatedV3, ForkChoiceUpdatedV4,
+};
 use ethrex_rpc::engine::payload::GetPayloadV5Request;
 use ethrex_rpc::rpc::{RpcHandler, WebSocketConfig};
 use ethrex_rpc::subscription_manager::{
@@ -586,6 +588,29 @@ async fn forkchoice_updated_v3_rejects_amsterdam_payload_attributes() {
     assert!(matches!(err, ethrex_rpc::utils::RpcErr::UnsupportedFork(_)));
 }
 
+/// `method` with `forkchoiceState` = (`head`, zero safe, zero finalized) and
+/// `payload_attributes` as the second parameter, verbatim.
+fn fcu_request_with_attributes(
+    method: &str,
+    head: H256,
+    payload_attributes: serde_json::Value,
+) -> RpcRequest {
+    serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": [
+            {
+                "headBlockHash": format!("{head:#x}"),
+                "safeBlockHash": format!("{:#x}", H256::zero()),
+                "finalizedBlockHash": format!("{:#x}", H256::zero()),
+            },
+            payload_attributes,
+        ],
+    }))
+    .expect("valid FCU request")
+}
+
 /// A store holding the genesis block and a block 1 built on it that is not canonical yet.
 async fn store_with_unapplied_block_1() -> (Store, Block) {
     let store = test_store().await;
@@ -621,6 +646,96 @@ async fn fcu_with_unknown_finalized_block_and_zero_safe_block_is_invalid_forkcho
         store.get_latest_block_number().unwrap(),
         0,
         "an invalid forkchoice state must not be applied"
+    );
+}
+
+// Payload attributes are processed only after the forkchoice state is applied, and a
+// failure there does not roll it back (execution-apis paris.md,
+// engine_forkchoiceUpdatedV1, point 8). Attributes that do not match the structure
+// are answered with `-38003: Invalid payload attributes` (cancun.md,
+// engine_forkchoiceUpdatedV3, check 2.1), not ignored.
+#[tokio::test]
+async fn fcu_v3_with_malformed_payload_attributes_applies_the_head_then_answers_invalid_payload_attributes()
+ {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+    let request = fcu_request_with_attributes(
+        "engine_forkchoiceUpdatedV3",
+        block_1.hash(),
+        serde_json::json!({ "timestamp": "not a quantity" }),
+    );
+
+    let err = ForkChoiceUpdatedV3::call(&request, context.clone())
+        .await
+        .expect_err("malformed payload attributes must be rejected");
+
+    assert!(
+        matches!(err, RpcErr::InvalidPayloadAttributes(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(RpcErrorMetadata::from(err).code, -38003);
+    assert_eq!(
+        store.get_latest_block_header().hash(),
+        block_1.hash(),
+        "the forkchoice state must be applied before the attributes are checked"
+    );
+}
+
+// Attributes are not checked at all unless the head is VALID: an unknown head answers
+// SYNCING whatever the attributes hold (execution-apis paris.md,
+// engine_forkchoiceUpdatedV1, point 8).
+#[tokio::test]
+async fn fcu_v4_with_malformed_payload_attributes_on_an_unknown_head_answers_syncing() {
+    let store = amsterdam_test_store().await;
+    let context = default_context_with_storage(store).await;
+    let request = fcu_request_with_attributes(
+        "engine_forkchoiceUpdatedV4",
+        H256::random(),
+        serde_json::json!({ "timestamp": "not a quantity" }),
+    );
+
+    let response = ForkChoiceUpdatedV4::call(&request, context.clone())
+        .await
+        .expect("an unknown head answers SYNCING");
+
+    assert_eq!(response["payloadStatus"]["status"], "SYNCING", "{response}");
+    assert!(response["payloadId"].is_null(), "{response}");
+}
+
+// `parentBeaconBlockRoot` does not belong to the attributes `engine_forkchoiceUpdatedV2`
+// takes, so it is answered with `-38003: Invalid payload attributes` (execution-apis
+// shanghai.md, engine_forkchoiceUpdatedV2), after the forkchoice state is applied
+// (paris.md, engine_forkchoiceUpdatedV1, point 8).
+#[tokio::test]
+async fn fcu_v2_with_parent_beacon_block_root_applies_the_head_then_answers_invalid_payload_attributes()
+ {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+    let request = fcu_request_with_attributes(
+        "engine_forkchoiceUpdatedV2",
+        block_1.hash(),
+        serde_json::json!({
+            "timestamp": format!("{:#x}", block_1.header.timestamp + 12),
+            "prevRandao": format!("{:#x}", H256::zero()),
+            "suggestedFeeRecipient": format!("{:#x}", H160::zero()),
+            "withdrawals": [],
+            "parentBeaconBlockRoot": format!("{:#x}", H256::zero()),
+        }),
+    );
+
+    let err = ForkChoiceUpdatedV2::call(&request, context.clone())
+        .await
+        .expect_err("a parent beacon block root must be rejected");
+
+    assert!(
+        matches!(err, RpcErr::InvalidPayloadAttributes(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(RpcErrorMetadata::from(err).code, -38003);
+    assert_eq!(
+        store.get_latest_block_header().hash(),
+        block_1.hash(),
+        "the forkchoice state must be applied before the attributes are checked"
     );
 }
 
