@@ -1180,6 +1180,13 @@ mod integration_tests {
             max_used < FLOOR + SLOT_STATE_GAS,
             "regular gas is under the floor, so the floor must not be added to the state gas"
         );
+        // The slot's state gas alone exceeds the floor, so the pre-refund gas that
+        // includes it must too.
+        const { assert!(SLOT_STATE_GAS > FLOOR) };
+        assert!(
+            max_used > SLOT_STATE_GAS,
+            "maxUsedGas must include the state gas"
+        );
         assert_eq!(max_used, gas_used, "no refund accrued");
     }
 
