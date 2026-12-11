@@ -5077,7 +5077,7 @@ mod tests {
             Bytes::new(),
             crate::test_utils::example_shared_local_node(),
             crate::test_utils::dummy_sync_manager().await,
-            crate::test_utils::dummy_peer_handler(storage.clone()).await,
+            crate::test_utils::dummy_peer_handler().await,
             ClientVersion::new(
                 "ethrex".to_string(),
                 "0.1.0".to_string(),

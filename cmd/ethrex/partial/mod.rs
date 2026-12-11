@@ -174,8 +174,7 @@ impl PartialCommand {
             node: local_node.clone(),
             record,
         });
-        let peer_table =
-            PeerTableServer::spawn(local_node.node_id(), opts.target_peers, store.clone());
+        let peer_table = PeerTableServer::spawn(opts.target_peers);
         let tracker = TaskTracker::new();
         let cancel = CancellationToken::new();
         let p2p_context = P2PContext::new(
@@ -192,7 +191,8 @@ impl PartialCommand {
             opts.lookup_interval,
         )?;
         let initiator = RLPxInitiator::spawn(p2p_context.clone());
-        let peer_handler = PeerHandler::new(peer_table.clone(), initiator);
+        let peer_handler =
+            PeerHandler::new(peer_table.clone(), initiator, p2p_context.discovery.clone());
         init_network(
             &opts,
             &network,

@@ -409,7 +409,7 @@ mod tests {
         Arc<tokio::sync::Mutex<H256>>,
     ) {
         let storage = setup_store().await;
-        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        let peer_handler = dummy_peer_handler().await;
         let forkchoice_head = peer_handler.latest_fcu_head.clone();
         let mut context = context_without_p2p(storage.clone());
         let syncer = SyncManager::new(
@@ -460,7 +460,7 @@ mod tests {
     async fn serialized_sync_status_matches_the_value() {
         let (syncing, _) = context_with_syncer().await;
         let storage = setup_store().await;
-        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        let peer_handler = dummy_peer_handler().await;
         *peer_handler.latest_fcu_head.lock().await = storage.get_latest_block_header().hash();
         let mut synced = context_without_p2p(storage.clone());
         let syncer = SyncManager::new(
@@ -529,7 +529,7 @@ mod tests {
     #[tokio::test]
     async fn a_synced_node_at_its_head_answers_false_from_memory() {
         let storage = setup_store().await;
-        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        let peer_handler = dummy_peer_handler().await;
         let head = storage.get_latest_block_header();
         *peer_handler.latest_fcu_head.lock().await = head.hash();
         let mut context = context_without_p2p(storage.clone());
@@ -564,7 +564,7 @@ mod tests {
     /// A context whose syncer's forkchoice target is `target`, as a restarted node's is
     /// (zero) or a node's that synced once and then followed the chain (an old block).
     async fn context_with_target(storage: &Store, target: H256) -> crate::test_utils::TestContext {
-        let peer_handler = dummy_peer_handler(storage.clone()).await;
+        let peer_handler = dummy_peer_handler().await;
         *peer_handler.latest_fcu_head.lock().await = target;
         let mut context = context_without_p2p(storage.clone());
         let syncer = SyncManager::new(
