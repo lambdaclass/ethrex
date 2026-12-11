@@ -457,6 +457,41 @@ fn trace_call_calls_log_index_is_block_absolute() {
     assert_eq!((logs[1].index, logs[1].position), (6, 0));
 }
 
+/// A log's `index` and `position` are hex quantities on the wire, like `gas` and
+/// `gasUsed`. Two `LOG0`s traced with base 10 must serialize as `"0xa"` and `"0xb"`.
+#[test]
+fn trace_call_calls_serializes_log_index_and_position_as_hex() {
+    // PUSH1 0 PUSH1 0 LOG0  (x2)  STOP
+    let bytecode = vec![
+        0x60, 0x00, 0x60, 0x00, 0xa0, // LOG0
+        0x60, 0x00, 0x60, 0x00, 0xa0, // LOG0
+        0x00, // STOP
+    ];
+    let mut db = db_with_contract(bytecode);
+    let header = default_header();
+    let tx = call_tx();
+
+    let trace = LEVM::trace_call_calls(
+        &mut db,
+        &header,
+        &tx,
+        false,
+        /* with_log */ true,
+        /* log_index_base */ 10,
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace_call_calls should succeed");
+
+    let json = serde_json::to_value(&trace[0]).expect("serialize");
+    let logs = json["logs"].as_array().expect("logs is an array");
+    assert_eq!(logs.len(), 2, "both LOG0s captured");
+    assert_eq!(logs[0]["index"], "0xa");
+    assert_eq!(logs[0]["position"], "0x0");
+    assert_eq!(logs[1]["index"], "0xb");
+    assert_eq!(logs[1]["position"], "0x0");
+}
+
 /// `CALLDATASIZE; PUSH1 child; JUMPI; CALL(self, 1 byte); POP; LOG0; STOP;
 /// child: JUMPDEST; LOG0; <child_tail>`. The root call (empty calldata) calls the
 /// contract itself with one byte of calldata, which takes the child branch and emits
