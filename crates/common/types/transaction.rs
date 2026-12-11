@@ -3315,24 +3315,16 @@ pub const PROOF_CLAIM_LENGTH: usize = 64;
 pub const FRAME_TX_SECP256K1_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
     "00000000000000000000000000000000000081a1"
 ));
-/// EIP-8141 `P256_VERIFIER` (see [`FRAME_TX_SECP256K1_VERIFIER`]).
-pub const FRAME_TX_P256_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
-    "00000000000000000000000000000000000081a2"
-));
 /// EIP-8141 `LEANSPHINCS_VERIFIER` (see [`FRAME_TX_SECP256K1_VERIFIER`]).
 pub const FRAME_TX_LEANSPHINCS_VERIFIER: Address = ethereum_types::H160(hex_literal::hex!(
     "00000000000000000000000000000000000081a3"
 ));
-/// The protocol verifiers, in address order.
-pub const FRAME_TX_PROTOCOL_VERIFIERS: [Address; 3] = [
-    FRAME_TX_SECP256K1_VERIFIER,
-    FRAME_TX_P256_VERIFIER,
-    FRAME_TX_LEANSPHINCS_VERIFIER,
-];
+/// The protocol verifiers, in address order: `SECP256K1_VERIFIER` and
+/// `LEANSPHINCS_VERIFIER`.
+pub const FRAME_TX_PROTOCOL_VERIFIERS: [Address; 2] =
+    [FRAME_TX_SECP256K1_VERIFIER, FRAME_TX_LEANSPHINCS_VERIFIER];
 /// Gas the `SECP256K1_VERIFIER` protocol verifier costs on every input.
 pub const SECP256K1_VERIFIER_GAS: u64 = 3000;
-/// Gas the `P256_VERIFIER` protocol verifier costs on every input.
-pub const P256_VERIFIER_GAS: u64 = 6900;
 /// Gas the `LEANSPHINCS_VERIFIER` protocol verifier costs on every input.
 pub const LEANSPHINCS_VERIFIER_GAS: u64 = 21_200;
 /// EIP-8141 §Mempool `MAX_VERIFY_GAS`: the maximum gas a public-mempool node

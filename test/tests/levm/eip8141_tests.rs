@@ -3207,12 +3207,12 @@ fn leansphincs_proof(secret: &[u8; 32], msg: &[u8; 32]) -> (H256, Vec<u8>) {
     (H256(ethrex_crypto::keccak::keccak_hash(pk)), proof)
 }
 
-/// The three claim-only protocol verifiers EIP-8141 defines, evaluated directly:
+/// The two claim-only protocol verifiers EIP-8141 defines, evaluated directly:
 /// the input they take, the claims they hold and their gas costs.
 mod protocol_verifier_tests {
     use ethrex_common::types::{
-        FRAME_TX_LEANSPHINCS_VERIFIER, FRAME_TX_P256_VERIFIER, FRAME_TX_SECP256K1_VERIFIER, Fork,
-        LEANSPHINCS_VERIFIER_GAS, P256_VERIFIER_GAS, SECP256K1_VERIFIER_GAS,
+        FRAME_TX_LEANSPHINCS_VERIFIER, FRAME_TX_SECP256K1_VERIFIER, Fork, LEANSPHINCS_VERIFIER_GAS,
+        SECP256K1_VERIFIER_GAS,
     };
     use ethrex_common::{Address, H256};
     use ethrex_levm::precompiles::is_precompile;
@@ -3220,7 +3220,6 @@ mod protocol_verifier_tests {
     use ethrex_levm::vm::VMType;
 
     const SECP256K1: Address = FRAME_TX_SECP256K1_VERIFIER;
-    const P256: Address = FRAME_TX_P256_VERIFIER;
     const LEANSPHINCS: Address = FRAME_TX_LEANSPHINCS_VERIFIER;
 
     fn holds(verifier: Address, input: &[u8]) -> bool {
@@ -3249,25 +3248,6 @@ mod protocol_verifier_tests {
         (signer, input)
     }
 
-    /// A P-256 key and the verifier input `key || msg || r || s || qx || qy` for
-    /// its signature of `msg`, with `s` normalized to the low half.
-    fn p256_claim(msg: [u8; 32]) -> Vec<u8> {
-        use p256::ecdsa::SigningKey;
-        use p256::ecdsa::signature::hazmat::PrehashSigner;
-        let signing_key = SigningKey::from_bytes(&[0x37; 32].into()).unwrap();
-        let encoded = signing_key.verifying_key().to_encoded_point(false);
-        let public_key = &encoded.as_bytes()[1..65];
-        let signature: p256::ecdsa::Signature = signing_key.sign_prehash(&msg).unwrap();
-        let signature = signature.normalize_s().unwrap_or(signature);
-        let public_key_hash = ethrex_crypto::keccak::keccak_hash(public_key);
-
-        let mut input = address_key(Address::from_slice(&public_key_hash[12..])).to_vec();
-        input.extend_from_slice(&msg);
-        input.extend_from_slice(&signature.to_bytes());
-        input.extend_from_slice(public_key);
-        input
-    }
-
     /// A leanSPHINCS key and the verifier input `key || msg || pk || signature`.
     fn leansphincs_claim(msg: [u8; 32]) -> Vec<u8> {
         let (key, proof) = super::leansphincs_proof(&[0x51u8; 32], &msg);
@@ -3279,14 +3259,13 @@ mod protocol_verifier_tests {
 
     #[test]
     fn protocol_verifiers_are_not_precompiles() {
-        for verifier in [SECP256K1, P256, LEANSPHINCS] {
+        for verifier in [SECP256K1, LEANSPHINCS] {
             assert!(!is_precompile(&verifier, Fork::Hegota, VMType::L1));
         }
         assert_eq!(
             protocol_verifier_gas(&SECP256K1),
             Some(SECP256K1_VERIFIER_GAS)
         );
-        assert_eq!(protocol_verifier_gas(&P256), Some(P256_VERIFIER_GAS));
         assert_eq!(
             protocol_verifier_gas(&LEANSPHINCS),
             Some(LEANSPHINCS_VERIFIER_GAS)
@@ -3359,43 +3338,6 @@ mod protocol_verifier_tests {
         high_s[97..129].copy_from_slice(&(n - s).to_big_endian());
         high_s[64] ^= 1;
         assert!(!holds(SECP256K1, &high_s));
-    }
-
-    #[test]
-    fn p256_verifier_accepts_the_key_that_signed_the_message() {
-        let input = p256_claim([0x22; 32]);
-        assert_eq!(input.len(), 192);
-        assert!(holds(P256, &input));
-    }
-
-    #[test]
-    fn p256_verifier_rejects_what_does_not_prove_the_claim() {
-        let input = p256_claim([0x22; 32]);
-
-        // The key is the address of the public key the proof carries.
-        let mut other_key = input.clone();
-        other_key[31] ^= 1;
-        assert!(!holds(P256, &other_key));
-        let mut other_msg = input.clone();
-        other_msg[63] ^= 1;
-        assert!(!holds(P256, &other_msg));
-        let mut tampered = input.clone();
-        tampered[64] ^= 1;
-        assert!(!holds(P256, &tampered));
-
-        // The high-s form, which `P256VERIFY` itself accepts.
-        const SECP256R1_N: [u8; 32] = [
-            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2,
-            0xfc, 0x63, 0x25, 0x51,
-        ];
-        let n = ethrex_common::U256::from_big_endian(&SECP256R1_N);
-        let s = ethrex_common::U256::from_big_endian(&input[96..128]);
-        let mut high_s = input.clone();
-        high_s[96..128].copy_from_slice(&(n - s).to_big_endian());
-        assert!(!holds(P256, &high_s));
-
-        assert!(!holds(P256, &input[..191]));
     }
 
     #[test]
@@ -4200,9 +4142,7 @@ mod proof_frame_tests {
 /// `(SECP256K1_VERIFIER, account, sig_hash)`.
 mod default_code_claim_tests {
     use super::*;
-    use ethrex_common::types::{
-        FRAME_TX_P256_VERIFIER, FRAME_TX_SECP256K1_VERIFIER, SECP256K1_VERIFIER_GAS,
-    };
+    use ethrex_common::types::{FRAME_TX_SECP256K1_VERIFIER, SECP256K1_VERIFIER_GAS};
     use k256::ecdsa::SigningKey;
 
     /// A signing key plus the address it authenticates.
@@ -4366,8 +4306,6 @@ mod default_code_claim_tests {
             ),
             "got {result:?}"
         );
-        // The P-256 verifier is a different verifier too.
-        assert_ne!(FRAME_TX_P256_VERIFIER, FRAME_TX_SECP256K1_VERIFIER);
     }
 
     #[test]
