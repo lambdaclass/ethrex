@@ -189,6 +189,12 @@ fn sanitize_blocks(
         if number - base.number > MAX_SIMULATE_BLOCKS {
             return Err(SimulationError::TooManyBlocks);
         }
+        // Every block simulated here is post-merge, where the difficulty is always 0.
+        if spec.overrides.difficulty.is_some() {
+            return Err(SimulationError::InvalidParams(format!(
+                "block {number}: difficulty override is not allowed after the merge"
+            )));
+        }
         // Fill the gap with empty blocks.
         for gap_number in (prev_number + 1)..number {
             let timestamp = prev_timestamp + SIMULATED_BLOCK_TIME;
@@ -1134,6 +1140,19 @@ mod tests {
         assert!(matches!(err, SimulationError::TooManyBlocks));
         // Exactly 256 above the base is allowed.
         assert!(sanitize_blocks(&base, vec![spec_with(Some(100 + 256), None)]).is_ok());
+    }
+
+    #[test]
+    fn sanitize_rejects_a_difficulty_override() {
+        let base = base_header(100, 1000);
+        let mut spec = spec_with(None, None);
+        spec.overrides.difficulty = Some(U256::one());
+        let err = sanitize_blocks(&base, vec![spec]).unwrap_err();
+        assert!(matches!(
+            err,
+            SimulationError::InvalidParams(ref message)
+                if message == "block 101: difficulty override is not allowed after the merge"
+        ));
     }
 
     #[test]
