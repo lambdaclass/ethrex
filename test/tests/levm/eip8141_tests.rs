@@ -4493,15 +4493,15 @@ fn storage_refund_from_a_later_frame_reduces_reported_gas() {
 
 /// EIP-8141 `max_gas = max(standard_gas_limit, calldata_floor_gas)`. A frame
 /// transaction whose data floor exceeds what it declared for execution reserves
-/// the floor; it is not rejected. Both quantities carry the mandatory costs, so
-/// the floor wins exactly when the EIP-7623 token charge exceeds the declared
-/// data cost plus frame gas.
+/// the floor; it is not rejected. Both quantities carry the intrinsic cost, so
+/// the floor wins when 64 gas per encoded frame byte exceeds the per-frame cost,
+/// the data cost and the frame gas together.
 #[test]
 fn max_gas_reserves_the_calldata_floor_instead_of_rejecting() {
     use ethrex_common::types::Frame;
 
     // A frame carrying a large payload but almost no execution gas: the floor
-    // (64 per byte) dominates the data cost (16 at most) plus the frame gas.
+    // (64 per encoded byte) dominates the data cost (16 at most) plus the frame gas.
     let mut tx = frame_tx_with_frames(vec![Frame {
         mode: u8::from(FrameMode::Verify),
         flags: 0x03,
@@ -4568,6 +4568,107 @@ fn a_floor_bound_frame_transaction_is_charged_the_floor() {
         report.gas_refunded, 0,
         "the floor leaves no frame gas to report as refunded"
     );
+}
+
+/// The intrinsic cost plus `FLOOR_GAS_PER_BYTE` for every byte of every frame as
+/// encoded, computed from the encodings rather than through the transaction.
+fn floor_over_encoded_frames(tx: &FrameTransaction) -> u64 {
+    use ethrex_common::types::{FRAME_TX_FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST};
+    use ethrex_rlp::encode::RLPEncode;
+
+    let content_bytes: usize = tx.frames.iter().map(|f| f.encode_to_vec().len()).sum();
+    FRAME_TX_INTRINSIC_COST + FRAME_TX_FLOOR_GAS_PER_BYTE * content_bytes as u64
+}
+
+/// A self-verify frame with a small execution budget and no state budget, so the
+/// frames after it decide whether the floor binds.
+fn small_self_verify_frame() -> Frame {
+    Frame {
+        mode: u8::from(FrameMode::Verify),
+        flags: 0x03,
+        target: Some(FUNDED_SENDER),
+        gas_limit: 10_000,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::new(),
+    }
+}
+
+/// Frames without data still pay for their encoded bytes: forty SENDER frames with
+/// no data and no gas halt at their entry access, costing the per-frame cost alone
+/// on the standard side, so the floor over their encoding is what is charged.
+#[test]
+fn frames_with_empty_data_settle_at_the_floor_of_their_encoding() {
+    let callee = Address::from_low_u64_be(0xCA11);
+    let mut frames = vec![small_self_verify_frame()];
+    frames.extend((0..40).map(|_| Frame {
+        state_gas_limit: 0,
+        ..sender_frame(callee, U256::zero(), 0)
+    }));
+    let tx = frame_tx_with_frames(frames);
+    let floor = floor_over_encoded_frames(&tx);
+    assert_eq!(tx.data_cost(), 0);
+    assert_eq!(tx.calldata_floor_total(), floor);
+    assert!(
+        floor > tx.standard_gas_limit(),
+        "the frames' encoding alone must make the floor bind"
+    );
+
+    let (result, _db) = run_frame_tx(
+        &[(
+            FUNDED_SENDER,
+            AUTO_SEED_SENDER_BALANCE,
+            0,
+            Bytes::from(APPROVE_BOTH_CODE.to_vec()),
+        )],
+        tx,
+    );
+    let report = result.expect("valid: the self-verify frame approves execution and payment");
+    assert_eq!(report.gas_used, floor);
+    assert_eq!(report.gas_spent, floor);
+}
+
+/// `TX_VALUE_COST` prices work on the standard side only: a floor-bound transfer to
+/// another account is charged the floor over its encoded frames, not the floor
+/// plus the value cost.
+#[test]
+fn a_floor_bound_value_transfer_is_charged_the_floor_without_the_value_cost() {
+    use ethrex_common::types::TX_VALUE_COST;
+
+    // The recipient holds a balance, so the transfer creates no account.
+    let recipient = Address::from_low_u64_be(0xBEEF);
+    let tx = frame_tx_with_frames(vec![
+        small_self_verify_frame(),
+        Frame {
+            state_gas_limit: 0,
+            data: Bytes::from(vec![0u8; 2_048]),
+            ..sender_frame(recipient, U256::one(), 30_000)
+        },
+    ]);
+    let floor = floor_over_encoded_frames(&tx);
+    assert_eq!(tx.value_transfer_gas(), TX_VALUE_COST);
+    assert_eq!(tx.calldata_floor_total(), floor);
+    assert!(
+        floor > tx.standard_gas_limit(),
+        "the floor must bind for this to test the settlement"
+    );
+
+    let (result, db) = run_frame_tx(
+        &[
+            (
+                FUNDED_SENDER,
+                AUTO_SEED_SENDER_BALANCE,
+                0,
+                Bytes::from(APPROVE_BOTH_CODE.to_vec()),
+            ),
+            (recipient, U256::one(), 0, Bytes::new()),
+        ],
+        tx,
+    );
+    let report = result.expect("valid: the self-verify frame approves execution and payment");
+    assert_eq!(balance_of(&db, recipient), U256::from(2));
+    assert_eq!(report.gas_used, floor);
+    assert_eq!(report.gas_spent, floor);
 }
 
 // ==================== atomic batch unroll / EIP-7928 BAL ====================

@@ -8189,12 +8189,16 @@ impl Blockchain {
         // execution-gas dimension and `tx.gas` as a whole is capped at
         // TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM instead. Mirrors levm's `default_hook`,
         // so the pool does not accept a transaction execution would reject.
+        // A frame transaction never runs that hook: EIP-8141 caps only its
+        // execution reservation (checked with the static constraints above) and
+        // leaves its state budgets to the block's state gas, so its `max_gas`
+        // has no cap of its own.
         let total_gas_cap = if fork >= Fork::Amsterdam {
             TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM
         } else {
             POST_OSAKA_GAS_LIMIT_CAP
         };
-        if fork >= Fork::Osaka && tx.gas_limit() > total_gas_cap {
+        if fork >= Fork::Osaka && !is_frame_tx && tx.gas_limit() > total_gas_cap {
             // https://eips.ethereum.org/EIPS/eip-7825, https://eips.ethereum.org/EIPS/eip-8037
             return Err(MempoolError::TxMaxGasLimitExceededError(
                 tx.hash(&NativeCrypto),
@@ -8202,8 +8206,16 @@ impl Blockchain {
             ));
         }
 
-        // Check gas limit is less than header's gas limit
-        if header.gas_limit < tx.gas_limit() {
+        // Check gas limit is less than header's gas limit. A frame transaction
+        // reserves its execution and state budgets each against its own
+        // dimension, so each must fit an empty block on its own; its `max_gas`
+        // sums both and reaches neither dimension in full.
+        let exceeds_block_gas_limit = if is_frame_tx {
+            ethrex_vm::check_2d_gas_allowance(tx, 0, 0, header.gas_limit).is_err()
+        } else {
+            header.gas_limit < tx.gas_limit()
+        };
+        if exceeds_block_gas_limit {
             return Err(MempoolError::TxGasLimitExceededError);
         }
 

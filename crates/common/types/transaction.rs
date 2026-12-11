@@ -3152,6 +3152,24 @@ impl RLPEncode for Frame {
             .encode_field(&self.data)
             .finish();
     }
+
+    /// The length of `encode`'s output from the fields' own lengths, so the
+    /// calldata floor and the list headers that sum frame lengths never encode a
+    /// frame's data to measure it.
+    fn length(&self) -> usize {
+        // An address target encodes as a 20-byte string, no target as RLP null.
+        let target_len = match self.target {
+            Some(address) => address.length(),
+            None => 1,
+        };
+        let payload_len = (self.mode as u64).length()
+            + (self.flags as u64).length()
+            + target_len
+            + (self.gas_limit, self.state_gas_limit).length()
+            + self.value.length()
+            + self.data.length();
+        ethrex_rlp::encode::list_length(payload_len)
+    }
 }
 
 impl RLPDecode for Frame {
@@ -3275,11 +3293,13 @@ pub const FRAME_TX_ENTRY_POINT_U64: u64 = 0xaa;
 pub const FRAME_TX_MAX_FRAMES: usize = 64;
 /// Maximum number of blobs a single frame transaction may carry (EIP-7594).
 pub const FRAME_TX_MAX_BLOB_COUNT: usize = 6;
-/// EIP-7623 `STANDARD_TOKEN_COST`, and the EIP-7976 floor per token. Frame
-/// transactions exist only from Hegota onward, which is after Amsterdam, so the
-/// raised EIP-7976 floor always applies and neither needs a fork parameter.
-const FRAME_TX_STANDARD_TOKEN_COST: u64 = 4;
+/// EIP-7976 `TOTAL_COST_FLOOR_PER_TOKEN`. Frame transactions exist only from
+/// Hegota onward, which is after Amsterdam, so the raised EIP-7976 floor always
+/// applies and needs no fork parameter.
 const FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN: u64 = 16;
+/// EIP-8141 `FLOOR_GAS_PER_BYTE`: the floor price of one non-zero calldata byte
+/// (4 tokens), charged on every byte of every encoded frame.
+pub const FRAME_TX_FLOOR_GAS_PER_BYTE: u64 = FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN * 4;
 /// EIP-7825 `TX_MAX_GAS_LIMIT`: the cap on a frame transaction's execution
 /// dimension, its intrinsic cost plus the frames' execution budgets, and on its
 /// calldata floor.
@@ -3550,28 +3570,19 @@ impl FrameTransaction {
             .saturating_add(self.elided_proof_len().saturating_mul(16))
     }
 
-    /// EIP-7976 token count over the frame data, used for the calldata floor:
-    /// every byte counts `STANDARD_TOKEN_COST` tokens.
-    pub fn calldata_tokens(&self) -> u64 {
+    /// EIP-8141 `content_bytes`: the length of every frame's RLP encoding as the
+    /// transaction payload carries it, proof bytes included. Blob versioned hashes
+    /// are not frame bytes, so they are not counted.
+    pub fn content_bytes(&self) -> u64 {
         self.frames
             .iter()
-            .fold(0u64, |acc, frame| {
-                acc.saturating_add(frame.data.len() as u64)
-            })
-            .saturating_mul(FRAME_TX_STANDARD_TOKEN_COST)
+            .fold(0u64, |acc, frame| acc.saturating_add(frame.length() as u64))
     }
 
-    /// The EIP-7976 calldata floor over the frame data: the least the frame data
-    /// may cost, whatever execution actually consumes.
-    pub fn calldata_floor_gas(&self) -> u64 {
-        self.calldata_tokens()
-            .saturating_mul(FRAME_TX_TOTAL_COST_FLOOR_PER_TOKEN)
-    }
-
-    /// The mandatory costs, always charged in full: the intrinsic cost, the
-    /// per-frame cost and value transfers. They are the terms EIP-8141's
-    /// `frame_tx_intrinsic_gas` and `calldata_floor_gas` share, so each is charged
-    /// once on either side.
+    /// The data-independent part of `frame_tx_intrinsic_gas`: the intrinsic cost,
+    /// the per-frame cost and value transfers. The calldata floor shares only the
+    /// intrinsic cost, since the per-frame and value transfer costs price work,
+    /// not bytes.
     pub fn mandatory_gas(&self) -> u64 {
         FRAME_TX_INTRINSIC_COST
             .saturating_add((self.frames.len() as u64).saturating_mul(FRAME_TX_PER_FRAME_COST))
@@ -3622,11 +3633,14 @@ impl FrameTransaction {
             .fold(0u64, |acc, f| acc.saturating_add(f.gas_limit))
     }
 
-    /// EIP-8141 `calldata_floor_gas`: the mandatory costs plus the EIP-7976
-    /// floor over every byte of frame data.
+    /// EIP-8141 `calldata_floor_gas`: the intrinsic cost plus `FLOOR_GAS_PER_BYTE`
+    /// for every encoded frame byte, the least the transaction pays for its
+    /// execution dimension whatever execution consumes.
     pub fn calldata_floor_total(&self) -> u64 {
-        self.mandatory_gas()
-            .saturating_add(self.calldata_floor_gas())
+        FRAME_TX_INTRINSIC_COST.saturating_add(
+            self.content_bytes()
+                .saturating_mul(FRAME_TX_FLOOR_GAS_PER_BYTE),
+        )
     }
 
     /// EIP-8141 execution reservation: `max(frame_tx_intrinsic_gas +
@@ -7718,11 +7732,14 @@ mod tests {
         let claim_cost = (12 + 32 + 18) * 4 + 2 * 16;
         assert_eq!(ones.data_cost(), without_proof_frame + claim_cost + 65 * 16);
 
-        // The floor counts every byte once, the proof's included.
+        // The floor counts every byte of the encoded proof frame, its proof
+        // included: a 2-byte list prefix over mode, flags, the 21-byte target, the
+        // 5-byte limits list, value and the 2-byte prefixed 129-byte data.
         assert_eq!(
-            ones.calldata_tokens(),
-            make_test_frame_tx().calldata_tokens() + (64 + 65) * 4
+            ones.content_bytes(),
+            make_test_frame_tx().content_bytes() + 2 + 1 + 1 + 21 + 5 + 1 + 2 + 129
         );
+        assert_eq!(zeros.calldata_floor_total(), ones.calldata_floor_total());
     }
 
     #[test]

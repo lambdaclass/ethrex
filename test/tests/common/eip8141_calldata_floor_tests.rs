@@ -1,0 +1,420 @@
+//! EIP-8141 calldata floor over encoded frames.
+//!
+//! `calldata_floor_gas = FRAME_TX_INTRINSIC_COST + FLOOR_GAS_PER_BYTE * content_bytes`,
+//! where `content_bytes` sums the RLP encoding of every frame. The per-frame and
+//! value transfer costs stay on the standard side only.
+
+use bytes::Bytes;
+use ethrex_common::types::{
+    FRAME_TX_FLOOR_GAS_PER_BYTE, FRAME_TX_INTRINSIC_COST, FRAME_TX_MAX_GAS_LIMIT,
+    FRAME_TX_PER_FRAME_COST, FRAME_TX_SECP256K1_VERIFIER, Frame, FrameMode, FrameTransaction,
+    TX_VALUE_COST,
+};
+use ethrex_common::{Address, H256, U256};
+use ethrex_rlp::decode::RLPDecode;
+use ethrex_rlp::encode::RLPEncode;
+
+// ---------------------------------------------------------------------------
+// An RLP length oracle written from the RLP specification, independent of the
+// encoder under test.
+// ---------------------------------------------------------------------------
+
+/// Length of the prefix of a list, or of a string that does not encode as itself.
+fn prefix_len(payload_len: usize) -> usize {
+    if payload_len <= 55 {
+        1
+    } else {
+        let width = (usize::BITS - payload_len.leading_zeros()).div_ceil(8);
+        1 + width as usize
+    }
+}
+
+fn string_len(len: usize, first_byte: Option<u8>) -> usize {
+    match (len, first_byte) {
+        (1, Some(byte)) if byte < 0x80 => 1,
+        _ => prefix_len(len) + len,
+    }
+}
+
+fn bytes_len(bytes: &[u8]) -> usize {
+    string_len(bytes.len(), bytes.first().copied())
+}
+
+fn integer_len(value: U256) -> usize {
+    let be = value.to_big_endian();
+    let first = be.iter().position(|byte| *byte != 0).unwrap_or(be.len());
+    bytes_len(&be[first..])
+}
+
+fn list_len(payload_len: usize) -> usize {
+    prefix_len(payload_len) + payload_len
+}
+
+/// The encoded length of `[mode, flags, target, [execution, state], value, data]`.
+fn expected_frame_len(frame: &Frame) -> usize {
+    let target = if frame.target.is_some() { 21 } else { 1 };
+    let limits =
+        list_len(integer_len(frame.gas_limit.into()) + integer_len(frame.state_gas_limit.into()));
+    list_len(
+        integer_len(frame.mode.into())
+            + integer_len(frame.flags.into())
+            + target
+            + limits
+            + integer_len(frame.value)
+            + bytes_len(&frame.data),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+const SENDER: Address = Address::repeat_byte(0xAB);
+
+/// A DEFAULT frame with no target, no gas, no value and no data. Its fields other
+/// than `data` take 7 bytes: one each for mode, flags, target and value, and three
+/// for the limits list.
+fn empty_default_frame() -> Frame {
+    Frame {
+        mode: FrameMode::Default as u8,
+        flags: 0,
+        target: None,
+        gas_limit: 0,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::new(),
+    }
+}
+
+/// The non-data fields of `empty_default_frame`.
+const EMPTY_FRAME_FIELDS_LEN: usize = 7;
+
+fn frame_with_data(data: Vec<u8>) -> Frame {
+    Frame {
+        data: Bytes::from(data),
+        ..empty_default_frame()
+    }
+}
+
+fn self_verify_frame() -> Frame {
+    Frame {
+        mode: FrameMode::Verify as u8,
+        flags: 0x03,
+        target: Some(SENDER),
+        gas_limit: 10_000,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::new(),
+    }
+}
+
+fn sender_frame(target: Address, value: U256) -> Frame {
+    Frame {
+        mode: FrameMode::Sender as u8,
+        flags: 0,
+        target: Some(target),
+        gas_limit: 0,
+        state_gas_limit: 0,
+        value,
+        data: Bytes::new(),
+    }
+}
+
+/// A secp256k1 proof frame: the 64-byte claim followed by `proof_len` bytes.
+fn proof_frame(proof_len: usize) -> Frame {
+    let mut data = H256::from(SENDER).as_bytes().to_vec();
+    data.extend_from_slice(&[0u8; 32]);
+    data.extend(std::iter::repeat_n(0x5A, proof_len));
+    Frame {
+        mode: FrameMode::Proof as u8,
+        flags: 0,
+        target: Some(FRAME_TX_SECP256K1_VERIFIER),
+        gas_limit: 3_100,
+        state_gas_limit: 0,
+        value: U256::zero(),
+        data: Bytes::from(data),
+    }
+}
+
+fn tx_with_frames(frames: Vec<Frame>) -> FrameTransaction {
+    FrameTransaction {
+        chain_id: 1,
+        nonce: 0,
+        sender: SENDER,
+        frames,
+        max_fee: U256::from(10u64).pow(U256::from(18u64)),
+        max_priority_fee_per_gas: U256::one(),
+        ..Default::default()
+    }
+}
+
+/// The floor from its definition, over the frames' actual encodings.
+fn floor_by_definition(tx: &FrameTransaction) -> u64 {
+    let content_bytes: usize = tx.frames.iter().map(|f| f.encode_to_vec().len()).sum();
+    FRAME_TX_INTRINSIC_COST + FRAME_TX_FLOOR_GAS_PER_BYTE * content_bytes as u64
+}
+
+/// The longest run of `0x01` bytes whose frame payload, with the other fields of
+/// `empty_default_frame`, is exactly `payload_len` bytes.
+fn data_len_for_frame_payload(payload_len: usize) -> usize {
+    (2..payload_len)
+        .rev()
+        .find(|len| EMPTY_FRAME_FIELDS_LEN + string_len(*len, Some(0x01)) == payload_len)
+        .expect("a data length fills the payload")
+}
+
+// ---------------------------------------------------------------------------
+// Encoded frame length
+// ---------------------------------------------------------------------------
+
+#[test]
+fn floor_gas_per_byte_is_the_floor_price_of_a_non_zero_byte() {
+    // TOTAL_COST_FLOOR_PER_TOKEN (16) times the 4 tokens of a non-zero byte.
+    assert_eq!(FRAME_TX_FLOOR_GAS_PER_BYTE, 64);
+}
+
+#[test]
+fn frame_length_is_its_encoded_length_at_every_rlp_edge() {
+    let mut frames = Vec::new();
+
+    // Data on both sides of every string prefix edge, and the single bytes that
+    // encode as themselves or behind a prefix.
+    for len in [0, 2, 55, 56, 255, 256, 65_535, 65_536] {
+        frames.push(frame_with_data(vec![0x01; len]));
+    }
+    for byte in [0x00, 0x7f, 0x80, 0xff] {
+        frames.push(frame_with_data(vec![byte]));
+    }
+
+    // The frame's own list payload on both sides of every list prefix edge.
+    for payload_len in [55, 56, 255, 256, 65_535, 65_536] {
+        let frame = frame_with_data(vec![0x01; data_len_for_frame_payload(payload_len)]);
+        assert_eq!(
+            frame.encode_to_vec().len(),
+            prefix_len(payload_len) + payload_len,
+            "frame payload of {payload_len} bytes"
+        );
+        frames.push(frame);
+    }
+
+    // Integers on both sides of every width edge, in each integer field.
+    let integer_edges: [u64; 8] = [0, 0x7f, 0x80, 0xff, 0x100, 0xffff, 0x1_0000, u64::MAX];
+    for value in integer_edges {
+        frames.push(Frame {
+            gas_limit: value,
+            ..empty_default_frame()
+        });
+        frames.push(Frame {
+            state_gas_limit: value,
+            ..empty_default_frame()
+        });
+        frames.push(Frame {
+            value: U256::from(value),
+            ..sender_frame(SENDER, U256::zero())
+        });
+    }
+    frames.push(sender_frame(SENDER, U256::one() << 255));
+    frames.push(sender_frame(SENDER, U256::MAX));
+
+    // Every mode, the flags in use, and a frame with and without a target.
+    for mode in [FrameMode::Default, FrameMode::Verify, FrameMode::Sender] {
+        for flags in [0x00, 0x03, 0x04] {
+            frames.push(Frame {
+                mode: mode as u8,
+                flags,
+                target: Some(Address::from_low_u64_be(0x100)),
+                ..empty_default_frame()
+            });
+        }
+    }
+
+    // Proof frames carry their proof in full: a secp256k1 signature, a
+    // leanSPHINCS-sized one, and data on both sides of the 255/256 prefix edge.
+    frames.push(proof_frame(65));
+    frames.push(proof_frame(5_646));
+    frames.push(proof_frame(255 - 64));
+    frames.push(proof_frame(256 - 64));
+
+    for frame in &frames {
+        let encoded = frame.encode_to_vec();
+        assert_eq!(frame.length(), encoded.len(), "{frame:?}");
+        assert_eq!(expected_frame_len(frame), encoded.len(), "{frame:?}");
+        assert_eq!(&Frame::decode(&encoded).expect("decodes"), frame);
+    }
+}
+
+#[test]
+fn a_sender_frame_with_a_full_word_value_encodes_to_62_bytes() {
+    // EIP-8141 §Floor over frames: a SENDER frame with empty data, `tx.sender` as
+    // explicit target and a 32-byte value encodes to 62 bytes.
+    let frame = sender_frame(SENDER, U256::MAX);
+    assert_eq!(frame.encode_to_vec().len(), 62);
+    let tx = tx_with_frames(vec![frame]);
+    assert_eq!(tx.content_bytes(), 62);
+    assert_eq!(tx.calldata_floor_total(), FRAME_TX_INTRINSIC_COST + 62 * 64);
+}
+
+// ---------------------------------------------------------------------------
+// Calldata floor
+// ---------------------------------------------------------------------------
+
+#[test]
+fn calldata_floor_is_the_intrinsic_cost_plus_every_encoded_frame_byte() {
+    let tx = tx_with_frames(vec![
+        proof_frame(65),
+        self_verify_frame(),
+        sender_frame(Address::from_low_u64_be(0x100), U256::from(1_000)),
+        frame_with_data(vec![0x00; 56]),
+        frame_with_data(vec![0x80]),
+    ]);
+    let content_bytes: usize = tx.frames.iter().map(|f| f.encode_to_vec().len()).sum();
+    assert_eq!(tx.content_bytes(), content_bytes as u64);
+    assert_eq!(tx.calldata_floor_total(), floor_by_definition(&tx));
+}
+
+#[test]
+fn blob_versioned_hashes_are_not_priced_at_the_floor() {
+    let without = tx_with_frames(vec![self_verify_frame(), frame_with_data(vec![0x01; 100])]);
+    let mut with = without.clone();
+    with.blob_versioned_hashes = vec![H256::repeat_byte(0x01); 6];
+    assert_eq!(with.content_bytes(), without.content_bytes());
+    assert_eq!(with.calldata_floor_total(), without.calldata_floor_total());
+}
+
+#[test]
+fn frames_with_empty_data_reach_the_floor_through_their_encoding() {
+    // EIP-8141 §Floor over frames: frames with no data still cost their encoded
+    // bytes. 63 SENDER frames paying the sender a full word, behind the frame that
+    // approves them, have no data cost at all.
+    let mut frames = vec![self_verify_frame()];
+    frames.extend((0..63).map(|_| sender_frame(SENDER, U256::MAX)));
+    let tx = tx_with_frames(frames);
+    assert!(tx.validate_static_constraints().is_ok());
+
+    assert_eq!(tx.data_cost(), 0);
+    let verify_len = self_verify_frame().encode_to_vec().len() as u64;
+    assert_eq!(tx.content_bytes(), verify_len + 63 * 62);
+    assert_eq!(tx.calldata_floor_total(), floor_by_definition(&tx));
+    assert!(tx.calldata_floor_total() > tx.standard_gas_limit());
+    assert_eq!(tx.max_gas(), tx.calldata_floor_total());
+}
+
+#[test]
+fn the_floor_leaves_out_the_value_transfer_cost() {
+    // Both frames have a 20-byte target and the same value, so they encode to the
+    // same length: only the transfer to another account owes TX_VALUE_COST, and
+    // only on the standard side.
+    let paying_other = tx_with_frames(vec![sender_frame(
+        Address::from_low_u64_be(0x100),
+        U256::one(),
+    )]);
+    let paying_sender = tx_with_frames(vec![sender_frame(SENDER, U256::one())]);
+    assert_eq!(paying_other.content_bytes(), paying_sender.content_bytes());
+
+    assert_eq!(paying_other.value_transfer_gas(), TX_VALUE_COST);
+    assert_eq!(
+        paying_other.intrinsic_gas() - paying_sender.intrinsic_gas(),
+        TX_VALUE_COST
+    );
+    assert_eq!(
+        paying_other.calldata_floor_total(),
+        paying_sender.calldata_floor_total()
+    );
+    assert_eq!(
+        paying_other.calldata_floor_total(),
+        FRAME_TX_INTRINSIC_COST + FRAME_TX_FLOOR_GAS_PER_BYTE * paying_other.content_bytes()
+    );
+}
+
+#[test]
+fn the_floor_leaves_out_the_per_frame_cost() {
+    // An empty DEFAULT frame encodes to 9 bytes: each one adds 9 bytes at the floor
+    // and FRAME_TX_PER_FRAME_COST on the standard side.
+    assert_eq!(empty_default_frame().encode_to_vec().len(), 9);
+    for count in 1..=3u64 {
+        let tx = tx_with_frames(vec![empty_default_frame(); count as usize]);
+        assert_eq!(
+            tx.calldata_floor_total(),
+            FRAME_TX_INTRINSIC_COST + count * 9 * FRAME_TX_FLOOR_GAS_PER_BYTE
+        );
+        assert_eq!(
+            tx.intrinsic_gas(),
+            FRAME_TX_INTRINSIC_COST + count * FRAME_TX_PER_FRAME_COST
+        );
+    }
+}
+
+#[test]
+fn max_gas_adds_the_state_budgets_to_a_binding_floor() {
+    // 1,000 zero bytes in a frame with only a state budget: the 1,016-byte frame
+    // floors at 77,024, under the standard limit of 516,475, but `max_gas` adds the
+    // state budget to the floor as well.
+    let tx = tx_with_frames(vec![Frame {
+        state_gas_limit: 500_000,
+        ..frame_with_data(vec![0x00; 1_000])
+    }]);
+    assert_eq!(tx.content_bytes(), 1_016);
+    assert_eq!(tx.calldata_floor_total(), 77_024);
+    assert_eq!(tx.standard_gas_limit(), 516_475);
+    assert_eq!(tx.max_gas(), 577_024);
+}
+
+#[test]
+fn the_fee_budget_covers_max_gas_over_a_binding_floor() {
+    let mut exact = tx_with_frames(vec![Frame {
+        state_gas_limit: 500_000,
+        ..frame_with_data(vec![0x00; 1_000])
+    }]);
+    assert_eq!(exact.max_gas(), 577_024);
+    let base_fee = U256::from(7u64);
+    let required = U256::from(577_024u64) * base_fee;
+
+    exact.max_fee = required;
+    exact.max_priority_fee_per_gas = U256::zero();
+    let budget = exact
+        .fee_budget(base_fee, U256::zero())
+        .expect("max_fee covers max_gas at the base fee");
+    assert_eq!(budget.max_cost, required);
+
+    let mut short = exact;
+    short.max_fee = required - 1;
+    assert!(short.fee_budget(base_fee, U256::zero()).is_none());
+}
+
+#[test]
+fn the_transaction_cap_bounds_the_floor_at_its_byte_boundary() {
+    // EIP-7825 caps the execution reservation, which the floor binds here: one
+    // frame of zero bytes costs 4 gas per byte on the standard side and 64 at the
+    // floor. 261,956 encoded bytes floor at 16,777,184, under 2**24; one more byte
+    // floors at 16,777,248, over it.
+    let max_bytes =
+        (FRAME_TX_MAX_GAS_LIMIT - FRAME_TX_INTRINSIC_COST) / FRAME_TX_FLOOR_GAS_PER_BYTE;
+    assert_eq!(max_bytes, 261_956);
+
+    let tx_of_content_bytes = |content_bytes: u64| {
+        let data_len = (0..content_bytes as usize)
+            .rev()
+            .find(|len| {
+                expected_frame_len(&frame_with_data(vec![0x00; *len])) as u64 == content_bytes
+            })
+            .expect("a data length encodes to that many bytes");
+        let tx = tx_with_frames(vec![frame_with_data(vec![0x00; data_len])]);
+        assert_eq!(tx.content_bytes(), content_bytes);
+        tx
+    };
+
+    let at_cap = tx_of_content_bytes(max_bytes);
+    assert_eq!(at_cap.calldata_floor_total(), 16_777_184);
+    assert_eq!(
+        at_cap.execution_reservation(),
+        at_cap.calldata_floor_total()
+    );
+    assert!(at_cap.validate_static_constraints().is_ok());
+
+    let over_cap = tx_of_content_bytes(max_bytes + 1);
+    assert_eq!(over_cap.calldata_floor_total(), 16_777_248);
+    let err = over_cap
+        .validate_static_constraints()
+        .expect_err("the floor exceeds TX_MAX_GAS_LIMIT");
+    assert!(err.contains("exceeds TX_MAX_GAS_LIMIT"), "{err}");
+}

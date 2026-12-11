@@ -13,7 +13,7 @@ use ethrex_blockchain::mempool::{
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions, DEFAULT_BLOB_PRICE_BUMP_PERCENT, DEFAULT_PRICE_BUMP_PERCENT,
 };
-use ethrex_common::constants::POST_OSAKA_GAS_LIMIT_CAP;
+use ethrex_common::constants::{POST_OSAKA_GAS_LIMIT_CAP, TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM};
 use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_crypto::NativeCrypto;
 
@@ -629,6 +629,14 @@ fn approve_code(scope: u8) -> Bytes {
 /// `minimal_valid_frame_tx` sender is seeded with APPROVE(3) code so its
 /// `self_verify` prefix simulation establishes a payer and is admitted.
 async fn setup_hegota_store() -> Store {
+    setup_hegota_store_with_gas_limit(HEGOTA_GENESIS_GAS_LIMIT).await
+}
+
+/// The genesis gas limit of [`setup_hegota_store`].
+const HEGOTA_GENESIS_GAS_LIMIT: u64 = 100_000_000;
+
+/// [`setup_hegota_store`] with the given genesis gas limit.
+async fn setup_hegota_store_with_gas_limit(gas_limit: u64) -> Store {
     let genesis = Genesis {
         config: ChainConfig {
             chain_id: 0,
@@ -636,7 +644,7 @@ async fn setup_hegota_store() -> Store {
             hegota_time: Some(0),
             ..Default::default()
         },
-        gas_limit: 100_000_000,
+        gas_limit,
         alloc: [(
             Address::from_low_u64_be(FRAME_TX_SELF_SENDER),
             GenesisAccount {
@@ -689,11 +697,11 @@ fn minimal_valid_frame_tx() -> FrameTransaction {
     }
 }
 
-/// Raise the first frame's gas limit so the transaction reserves its EIP-7623
+/// Raise the first frame's gas limit so the transaction reserves its EIP-8141
 /// calldata floor. The minimal fixture carries no data, so tests that add frame
 /// data or proof frames need the extra headroom to stay otherwise-valid.
 fn reserve_calldata_floor(tx: &mut FrameTransaction) {
-    let floor = tx.calldata_floor_gas();
+    let floor = tx.calldata_floor_total();
     if let Some(frame) = tx.frames.first_mut() {
         frame.gas_limit = frame.gas_limit.max(floor);
     }
@@ -899,7 +907,7 @@ async fn mempool_rejects_oversized_frame_data() {
     // for frame txs, but the frames' payloads count toward the canonical
     // encoding that MAX_TX_SIZE bounds. The payload rides a trailing SENDER
     // frame, as a real transaction's would: the validation prefix stays inside
-    // MAX_VERIFY_GAS while that frame reserves the EIP-7623 calldata floor.
+    // MAX_VERIFY_GAS while that frame reserves the EIP-8141 calldata floor.
     let payload = Bytes::from(vec![0u8; MAX_TX_SIZE]);
     frame_tx.frames.push(Frame {
         mode: FrameMode::Sender as u8,
@@ -910,7 +918,7 @@ async fn mempool_rejects_oversized_frame_data() {
         value: U256::zero(),
         data: payload,
     });
-    let floor = frame_tx.calldata_floor_gas();
+    let floor = frame_tx.calldata_floor_total();
     frame_tx.frames[1].gas_limit = floor;
 
     let tx = Transaction::FrameTransaction(frame_tx);
@@ -920,6 +928,77 @@ async fn mempool_rejects_oversized_frame_data() {
         matches!(result, Err(MempoolError::TxSizeExceeded { .. })),
         "got {result:?}"
     );
+}
+
+/// [`minimal_valid_frame_tx`] whose frames hold `total_state_gas` of state gas in
+/// all: the rest of it rides a trailing SENDER frame, outside the validation
+/// prefix and its state gas cap.
+fn frame_tx_with_total_state_gas(total_state_gas: u64) -> FrameTransaction {
+    let mut frame_tx = minimal_valid_frame_tx();
+    let prefix_state_gas = frame_tx.total_frame_state_gas();
+    frame_tx.frames.push(Frame {
+        mode: FrameMode::Sender as u8,
+        flags: 0x00,
+        target: Some(Address::from_low_u64_be(0xCAFE)),
+        gas_limit: 0,
+        state_gas_limit: total_state_gas - prefix_state_gas,
+        value: U256::zero(),
+        data: Bytes::new(),
+    });
+    frame_tx
+}
+
+#[tokio::test]
+async fn mempool_admits_a_frame_tx_whose_dimensions_fit_the_block_though_its_max_gas_does_not() {
+    let store = setup_hegota_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+
+    // EIP-8141 + EIP-8037: the execution reservation and the state budgets each
+    // fit the block gas limit; only their sum, `max_gas`, exceeds it.
+    let frame_tx = frame_tx_with_total_state_gas(HEGOTA_GENESIS_GAS_LIMIT);
+    assert!(frame_tx.execution_reservation() <= HEGOTA_GENESIS_GAS_LIMIT);
+    assert!(frame_tx.max_gas() > HEGOTA_GENESIS_GAS_LIMIT);
+
+    let tx = Transaction::FrameTransaction(frame_tx);
+    let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
+    let result = validation.await;
+    assert!(result.is_ok(), "got {result:?}");
+}
+
+#[tokio::test]
+async fn mempool_rejects_a_frame_tx_whose_state_budgets_exceed_the_block_gas_limit() {
+    let store = setup_hegota_store().await;
+    let blockchain = Blockchain::default_with_store(store);
+
+    let frame_tx = frame_tx_with_total_state_gas(HEGOTA_GENESIS_GAS_LIMIT + 1);
+    assert!(frame_tx.execution_reservation() <= HEGOTA_GENESIS_GAS_LIMIT);
+
+    let tx = Transaction::FrameTransaction(frame_tx);
+    let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
+    let result = validation.await;
+    assert!(
+        matches!(result, Err(MempoolError::TxGasLimitExceededError)),
+        "got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn mempool_admits_a_frame_tx_whose_max_gas_exceeds_the_total_gas_cap() {
+    // A block whose gas limit is above TX_MAX_TOTAL_GAS_LIMIT, so only the cap
+    // could turn the transaction away.
+    let gas_limit = 1u64 << 33;
+    let store = setup_hegota_store_with_gas_limit(gas_limit).await;
+    let blockchain = Blockchain::default_with_store(store);
+
+    // EIP-8141 caps a frame transaction's execution reservation alone; its state
+    // budgets are bounded by the block's state gas, not by the total gas cap.
+    let frame_tx = frame_tx_with_total_state_gas(gas_limit);
+    assert!(frame_tx.max_gas() > TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM);
+
+    let tx = Transaction::FrameTransaction(frame_tx);
+    let validation = blockchain.validate_transaction(&tx, tx.sender(&NativeCrypto).unwrap());
+    let result = validation.await;
+    assert!(result.is_ok(), "got {result:?}");
 }
 
 #[tokio::test]

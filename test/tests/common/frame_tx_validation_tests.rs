@@ -661,9 +661,6 @@ fn data_cost_covers_frame_and_proof_data() {
         secp256k1_proof_frame(Address::from_low_u64_be(1), &[0xAA, 0x00]),
     );
     assert_eq!(tx.data_cost(), 12 + 32 + 140 + 128 + 16 + 16);
-    // Floor tokens are unweighted: 71 bytes * 4 tokens * 16 gas.
-    assert_eq!(tx.calldata_tokens(), 71 * 4);
-    assert_eq!(tx.calldata_floor_gas(), 71 * 64);
 }
 
 #[test]
