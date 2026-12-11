@@ -447,11 +447,13 @@ impl OpcodeHandler for OpReturnDataCopyHandler {
                 len,
             )?)?;
 
-        #[expect(
-            clippy::arithmetic_side_effects,
-            reason = "src_offset and len are validated by memory expansion"
-        )]
-        if src_offset + len > vm.current_call_frame.sub_return_data.len() {
+        // Memory expansion bounds `dst_offset + len`, not `src_offset + len`: with both
+        // up to `u32::MAX`, the sum overflows a 32-bit `usize`, so an overflow is out of
+        // bounds too.
+        if src_offset
+            .checked_add(len)
+            .is_none_or(|end| end > vm.current_call_frame.sub_return_data.len())
+        {
             return Err(ExceptionalHalt::OutOfBounds.into());
         }
 
@@ -476,5 +478,133 @@ impl OpcodeHandler for OpReturnDataCopyHandler {
         }
 
         Ok(OpcodeResult::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::as_conversions)]
+
+    use crate::{
+        Environment,
+        db::{Database, gen_db::GeneralizedDatabase},
+        errors::{DatabaseError, ExceptionalHalt, TxResult, VMError},
+        tracing::LevmCallTracer,
+        vm::{VM, VMType},
+    };
+    use bytes::Bytes;
+    use ethrex_common::{
+        Address, H256, U256,
+        types::{
+            AccountState, ChainConfig, Code, CodeMetadata, EIP1559Transaction, Fork, Transaction,
+            TxKind,
+        },
+    };
+    use std::sync::Arc;
+
+    const SENDER: u64 = 0x1001;
+    const TARGET: u64 = 0x2002;
+
+    struct OneContractDb {
+        code: Code,
+    }
+
+    impl Database for OneContractDb {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            if address == Address::from_low_u64_be(SENDER) {
+                return Ok(AccountState {
+                    balance: U256::from(10u64).pow(U256::from(18)),
+                    ..Default::default()
+                });
+            }
+            if address == Address::from_low_u64_be(TARGET) {
+                return Ok(AccountState {
+                    nonce: 1,
+                    code_hash: self.code.hash,
+                    ..Default::default()
+                });
+            }
+            Ok(AccountState::default())
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(ChainConfig::default())
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            if code_hash == self.code.hash {
+                return Ok(self.code.clone());
+            }
+            Ok(Code::default())
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            let length = if code_hash == self.code.hash {
+                self.code.len() as u64
+            } else {
+                0
+            };
+            Ok(CodeMetadata { length })
+        }
+    }
+
+    /// Runs `bytecode` as the code of the called account and returns the outcome.
+    fn run(bytecode: &[u8]) -> TxResult {
+        let gas_limit = 100_000;
+        let mut db = GeneralizedDatabase::new(Arc::new(OneContractDb {
+            code: Code::from_bytecode(
+                Bytes::copy_from_slice(bytecode),
+                ethrex_crypto::native_crypto(),
+            ),
+        }));
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            max_fee_per_gas: 1,
+            gas_limit,
+            to: TxKind::Call(Address::from_low_u64_be(TARGET)),
+            ..Default::default()
+        });
+        let mut env = Environment {
+            origin: Address::from_low_u64_be(SENDER),
+            gas_limit,
+            block_gas_limit: 30_000_000,
+            chain_id: U256::from(1),
+            base_fee_per_gas: U256::from(1),
+            tx_max_fee_per_gas: Some(U256::from(1)),
+            gas_price: U256::from(1),
+            ..Default::default()
+        };
+        env.config.fork = Fork::Prague;
+        let mut vm = VM::new(
+            env,
+            &mut db,
+            &tx,
+            LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .expect("the transaction is valid");
+        vm.execute().expect("the transaction executes").result
+    }
+
+    /// `execution-specs` (`vm/instructions/environment.py`, `returndatacopy`) checks
+    /// `Uint(return_data_start_position) + Uint(size) > ulen(evm.return_data)` in
+    /// arbitrary precision. The largest offset the interpreter accepts, `u32::MAX`,
+    /// plus a one-byte copy overflows a 32-bit `usize` (as in 32-bit zkVM guests),
+    /// so the bound must hold without wrapping on every target.
+    #[test]
+    fn returndatacopy_past_return_data_at_max_offset_halts_out_of_bounds() {
+        // PUSH1 1 (size), PUSH4 0xffffffff (offset in return data), PUSH0 (memory offset),
+        // RETURNDATACOPY, STOP. The return data is empty: no call was made.
+        let bytecode = [0x60, 0x01, 0x63, 0xff, 0xff, 0xff, 0xff, 0x5f, 0x3e, 0x00];
+
+        assert_eq!(
+            run(&bytecode),
+            TxResult::Revert(VMError::ExceptionalHalt(ExceptionalHalt::OutOfBounds))
+        );
     }
 }
