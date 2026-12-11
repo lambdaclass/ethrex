@@ -578,9 +578,8 @@ fn validation_error_code(error: &TxValidationError) -> i32 {
         | TxValidationError::Type4TxPreFork
         | TxValidationError::Type4TxAuthorizationListIsEmpty
         | TxValidationError::Type4TxContractCreation => -32602,
-        // The spec's table has no code for the rest (an explicit gas above the EIP-7825
-        // cap, say), and geth answers them from `txValidationError`'s default, which is
-        // also an internal error.
+        // The spec's table has no code for the rest, and geth answers them from
+        // `txValidationError`'s default, which is also an internal error.
         _ => -32603,
     }
 }

@@ -18,7 +18,7 @@ use ethrex_common::{
     Address, H256, U256,
     constants::{
         DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, EMPTY_TRIE_HASH, GAS_PER_BLOB,
-        TX_MAX_GAS_LIMIT_AMSTERDAM,
+        POST_OSAKA_GAS_LIMIT_CAP, TX_MAX_GAS_LIMIT_AMSTERDAM,
     },
     types::{
         AccountInfo, AccountUpdate, Block, BlockBody, BlockHeader, ChainConfig, EIP1559Transaction,
@@ -35,7 +35,6 @@ use ethrex_storage::{StateView, Store, hash_address, hash_key};
 use ethrex_trie::Trie;
 use ethrex_vm::{
     SimTxConfig, SimulationTxError, TRACE_TRANSFER_ADDRESS, TxResult, TxValidationError,
-    backends::levm::get_max_allowed_gas_limit,
 };
 use thiserror::Error;
 
@@ -579,6 +578,47 @@ impl BlockGasTally {
     }
 }
 
+/// Gas limit of a call, and whether the request-wide cap clamped it.
+///
+/// EIP-7825 bounds the gas limit of a transaction from Osaka until Amsterdam. With
+/// `validation` the bound applies as in a block: a higher `gas` is an invalid
+/// transaction and an omitted `gas` defaults to at most the bound. Without it the call
+/// runs like `eth_call`. The bound is checked before the request-wide cap, which could
+/// lower a `gas` above the bound to one below it.
+fn sim_gas_limit(
+    call_gas: Option<u64>,
+    block_gas_limit: u64,
+    fork: Fork,
+    gas_tally: &BlockGasTally,
+    budget_remaining: u64,
+) -> Result<(u64, bool), SimulationError> {
+    let tx_gas_cap = (gas_tally.validation && fork >= Fork::Osaka && fork < Fork::Amsterdam)
+        .then_some(POST_OSAKA_GAS_LIMIT_CAP);
+    let remaining_block_gas = gas_tally.remaining(block_gas_limit, fork);
+    match call_gas {
+        Some(gas) => {
+            if let Some(cap) = tx_gas_cap
+                && gas > cap
+            {
+                return Err(SimulationError::InvalidParams(format!(
+                    "transaction gas limit too high (cap: {cap}, tx: {gas})"
+                )));
+            }
+            if !gas_tally.allows(gas, block_gas_limit, fork) {
+                return Err(SimulationError::BlockGasLimitReached {
+                    requested: gas,
+                    remaining: remaining_block_gas,
+                });
+            }
+            Ok((gas.min(budget_remaining), gas > budget_remaining))
+        }
+        None => {
+            let auto = tx_gas_cap.map_or(remaining_block_gas, |cap| remaining_block_gas.min(cap));
+            Ok((auto.min(budget_remaining), auto > budget_remaining))
+        }
+    }
+}
+
 /// `gas_capped` marks calls whose gas was clamped by the request-wide cap.
 fn build_sim_transaction(
     call: &GenericTransaction,
@@ -608,22 +648,13 @@ fn build_sim_transaction(
         Some(nonce) => nonce,
         None => evm.get_account_nonce(sender).map_err(internal)?,
     };
-    let remaining_block_gas = gas_tally.remaining(header.gas_limit, fork);
-    let (gas_limit, gas_capped) = match call.gas {
-        Some(gas) => {
-            if !gas_tally.allows(gas, header.gas_limit, fork) {
-                return Err(SimulationError::BlockGasLimitReached {
-                    requested: gas,
-                    remaining: remaining_block_gas,
-                });
-            }
-            (gas.min(budget_remaining), gas > budget_remaining)
-        }
-        None => {
-            let auto = remaining_block_gas.min(get_max_allowed_gas_limit(header.gas_limit, fork));
-            (auto.min(budget_remaining), auto > budget_remaining)
-        }
-    };
+    let (gas_limit, gas_capped) = sim_gas_limit(
+        call.gas,
+        header.gas_limit,
+        fork,
+        gas_tally,
+        budget_remaining,
+    )?;
 
     let access_list = call
         .access_list
@@ -1215,6 +1246,69 @@ mod tests {
         };
         assert!(strict.allows(gas_limit, gas_limit, Fork::Amsterdam));
         assert!(!relaxed.allows(gas_limit, gas_limit, Fork::Amsterdam));
+    }
+
+    #[test]
+    fn osaka_tx_gas_cap_depends_on_validation() {
+        let block_gas_limit = 30_000_000;
+        let budget = 50_000_000;
+        let strict = BlockGasTally {
+            total: 0,
+            regular: 0,
+            state: 0,
+            validation: true,
+        };
+        let relaxed = BlockGasTally {
+            validation: false,
+            ..strict
+        };
+        let cap = POST_OSAKA_GAS_LIMIT_CAP;
+        let gas = |call_gas, fork, tally: &BlockGasTally, budget| {
+            sim_gas_limit(call_gas, block_gas_limit, fork, tally, budget)
+        };
+
+        assert_eq!(
+            gas(None, Fork::Osaka, &strict, budget).unwrap(),
+            (cap, false)
+        );
+        assert_eq!(
+            gas(Some(cap), Fork::Osaka, &strict, budget).unwrap(),
+            (cap, false)
+        );
+        for budget in [budget, cap] {
+            assert!(matches!(
+                gas(Some(cap + 1), Fork::Osaka, &strict, budget),
+                Err(SimulationError::InvalidParams(_))
+            ));
+        }
+        let used = BlockGasTally {
+            total: block_gas_limit - 1_000_000,
+            ..strict
+        };
+        assert_eq!(
+            gas(None, Fork::Osaka, &used, budget).unwrap(),
+            (1_000_000, false)
+        );
+
+        assert_eq!(
+            gas(None, Fork::Osaka, &relaxed, budget).unwrap(),
+            (block_gas_limit, false)
+        );
+        assert_eq!(
+            gas(Some(cap + 1), Fork::Osaka, &relaxed, budget).unwrap(),
+            (cap + 1, false)
+        );
+
+        for tally in [&strict, &relaxed] {
+            assert_eq!(
+                gas(Some(cap + 1), Fork::Prague, tally, budget).unwrap(),
+                (cap + 1, false)
+            );
+            assert_eq!(
+                gas(Some(cap + 1), Fork::Amsterdam, tally, budget).unwrap(),
+                (cap + 1, false)
+            );
+        }
     }
 
     #[test]
