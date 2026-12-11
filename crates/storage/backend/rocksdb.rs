@@ -2944,14 +2944,17 @@ impl RocksDBBackend {
         // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.
         opts.set_max_background_jobs((cpus / 2).clamp(2, 8) as i32);
 
-        // Lower IO (`IOPRIO_CLASS_IDLE`) and CPU (`nice +19`) priority on RocksDB's `LOW`
-        // background compaction thread pool once the DB opens successfully, so multi-second
-        // compactions yield to foreground `newPayload` bursts while still using idle cycles
-        // between bursts. The `HIGH` memtable-flush pool keeps normal priority so flushes stay
-        // responsive. Because automatic L0→L1 compaction also runs on `LOW`, operators on
-        // continuously saturated write-heavy hosts can opt out at process startup via
+        // Lower CPU (`nice +19`) priority on RocksDB's `LOW` background compaction thread pool
+        // once the DB opens successfully, so multi-second compactions yield CPU quanta to
+        // foreground `newPayload` bursts while still using idle cycles between bursts.
+        // We intentionally do NOT set `IOPRIO_CLASS_IDLE` (`lower_thread_pool_io_priority`):
+        // automatic L0→base compaction also runs on `LOW`, and on hosts where `MempoolPrewarmer`
+        // issues continuous normal-priority I/O across the 12s slot (`stop_before = 0`), Linux's
+        // I/O scheduler starves `IOPRIO_CLASS_IDLE`, allowing overlapping L0 SSTs to pile up over
+        // multi-hour uptime. The `HIGH` memtable-flush pool keeps normal priority so flushes stay
+        // responsive. Operators can opt out at process startup via
         // `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY=0`. `Env::new()` wraps RocksDB's process-wide
-        // default `Env` singleton (`Env::Default()`); deferring the priority setters until after
+        // default `Env` singleton (`Env::Default()`); deferring the priority setter until after
         // `open_cf_descriptors` succeeds ensures a failed open never lowers the shared `LOW`
         // pool's priority settings.
         let low_compaction_priority = parse_low_compaction_priority(
@@ -2973,18 +2976,10 @@ impl RocksDBBackend {
         // reader/writer threads onto RocksDB's background thread pool to prevent P95/P99 stalls.
         opts.set_avoid_unnecessary_blocking_io(true);
 
-        opts.set_level_zero_file_num_compaction_trigger(2);
-        opts.set_level_zero_slowdown_writes_trigger(10);
-        opts.set_level_zero_stop_writes_trigger(16);
-        opts.set_target_file_size_base(512 * 1024 * 1024); // 512MB
-        opts.set_max_bytes_for_level_base(2 * 1024 * 1024 * 1024); // 2GB L1
-        opts.set_max_bytes_for_level_multiplier(10.0);
-        opts.set_level_compaction_dynamic_level_bytes(true);
-
+        // DB-wide write-buffer budget across all column families. Per-CF memtable, L0 trigger,
+        // and dynamic base-level sizing are configured on each CF's own `Options` below because
+        // `open_cf_descriptors` reads only `DBOptions` from `&opts`.
         opts.set_db_write_buffer_size(1024 * 1024 * 1024); // 1GB
-        opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
-        opts.set_max_write_buffer_number(4);
-        opts.set_min_write_buffer_number_to_merge(2);
 
         opts.set_wal_recovery_mode(rocksdb::DBRecoveryMode::PointInTime);
         opts.set_max_total_wal_size(2 * 1024 * 1024 * 1024); // 2GB
@@ -3120,8 +3115,8 @@ impl RocksDBBackend {
         // upper levels) and Standard128 Ribbon on the bottommost level L6
         // (`(ROCKSDB_NUM_LEVELS - 1) as i32`, which holds ~90–94% of mainnet state/trie bytes
         // under `level_compaction_dynamic_level_bytes = true`). Whenever L6 is the current
-        // dynamic base level (e.g. a fresh or shrunken CF with L6 <= 256 MiB and no upper levels),
-        // L0 drain compacts directly to L6 and builds Ribbon; once L6 exceeds 256 MiB and upper
+        // dynamic base level (e.g. a fresh or shrunken CF with L6 <= 2 GiB and no upper levels),
+        // L0 drain compacts directly to L6 and builds Ribbon; once L6 exceeds 2 GiB and upper
         // levels open, L0 drain runs exclusively on Bloom. Ribbon trims L6 filter memory by ~28%
         // for the same 10-bit Bloom FP rate, freeing space in the bounded HyperClockCache without
         // slowing steady-state L0 drain. Only newly compacted L6 SSTs use Ribbon; mixed
@@ -3225,9 +3220,21 @@ impl RocksDBBackend {
                     block_opts.set_block_size(16 * 1024); // 16KB
                 }
                 ACCOUNT_TRIE_NODES | STORAGE_TRIE_NODES => {
-                    cf_opts.set_write_buffer_size(512 * 1024 * 1024); // 512MB
+                    // Keep active SkipList memtables compact (128 MiB, flush immediately at 1
+                    // immutable memtable) and compact L0 eagerly at 2 overlapping files into a
+                    // 2 GiB dynamic base level, while preserving generous slowdown/stop headroom
+                    // (20/36 L0 files, 6 write buffers) for bulk import and upgrades from older
+                    // datadirs. Previously 512 MiB × merge=2 + L0 trigger=4 + default 256 MiB
+                    // base level let 4 overlapping full-keyspace L0 SSTs pile up over 4–6 hours
+                    // of live mainnet uptime and immediately overflow the 256 MiB base level on
+                    // every L0→base compaction, triggering cascading L3→L4→L5 storms.
+                    cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(6);
-                    cf_opts.set_min_write_buffer_number_to_merge(2);
+                    cf_opts.set_min_write_buffer_number_to_merge(1);
+                    cf_opts.set_level_zero_file_num_compaction_trigger(2);
+                    cf_opts.set_max_bytes_for_level_base(2 * 1024 * 1024 * 1024); // 2GB
+                    cf_opts.set_max_bytes_for_level_multiplier(10.0);
+                    cf_opts.set_level_compaction_dynamic_level_bytes(true);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
                     // Memtable bloom over whole keys (2% of the write buffer): a point lookup
                     // for a key the memtable does not hold skips its skip-list search. Without
@@ -3246,9 +3253,15 @@ impl RocksDBBackend {
                     configure_state_filter(&mut block_opts);
                 }
                 ACCOUNT_FLATKEYVALUE | STORAGE_FLATKEYVALUE => {
-                    cf_opts.set_write_buffer_size(512 * 1024 * 1024); // 512MB
+                    // Match the compact memtable, eager L0 trigger=2, and 2 GiB dynamic base level
+                    // used for state trie CFs above so multi-hour live uptime stays flat.
+                    cf_opts.set_write_buffer_size(128 * 1024 * 1024); // 128MB
                     cf_opts.set_max_write_buffer_number(6);
-                    cf_opts.set_min_write_buffer_number_to_merge(2);
+                    cf_opts.set_min_write_buffer_number_to_merge(1);
+                    cf_opts.set_level_zero_file_num_compaction_trigger(2);
+                    cf_opts.set_max_bytes_for_level_base(2 * 1024 * 1024 * 1024); // 2GB
+                    cf_opts.set_max_bytes_for_level_multiplier(10.0);
+                    cf_opts.set_level_compaction_dynamic_level_bytes(true);
                     cf_opts.set_target_file_size_base(256 * 1024 * 1024); // 256MB
                     // Memtable bloom over whole keys (2% of the write buffer): a point lookup
                     // for a key the memtable does not hold skips its skip-list search. Without
@@ -3326,8 +3339,39 @@ impl RocksDBBackend {
         #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
         probe_io_uring_runtime();
 
+        // When `use_direct_io_for_flush_and_compaction = true`, memtable flushes bypass the OS
+        // page cache and leave newly flushed hot L0 SSTs completely cold. Enable
+        // `prepopulate_block_cache = kFlushOnly` on the 4 hot execution-state CFs in direct-I/O
+        // mode so freshly flushed hot trie nodes and flat state stay warm in `HyperClockCache`
+        // without polluting the OS page cache during multi-GB background compactions. On buffered
+        // filesystems (`direct_compaction == false`), flushed L0 blocks already land in the OS
+        // page cache, so we avoid redundant hot-cache churn.
+        if direct_compaction {
+            for cf_name in [
+                ACCOUNT_TRIE_NODES,
+                STORAGE_TRIE_NODES,
+                ACCOUNT_FLATKEYVALUE,
+                STORAGE_FLATKEYVALUE,
+            ] {
+                if let Some(cf) = db.cf_handle(cf_name)
+                    && let Err(e) = db.set_options_cf(
+                        &cf,
+                        &[(
+                            "block_based_table_factory",
+                            "{prepopulate_block_cache=kFlushOnly;}",
+                        )],
+                    )
+                {
+                    warn!(
+                        cf = cf_name,
+                        error = %e,
+                        "Failed to enable prepopulate_block_cache=kFlushOnly on state CF"
+                    );
+                }
+            }
+        }
+
         if let Some(mut env) = low_priority_env {
-            env.lower_thread_pool_io_priority();
             env.lower_thread_pool_cpu_priority();
         }
 
@@ -3591,17 +3635,21 @@ impl StorageBackend for RocksDBBackend {
                     .flatten()
                     .unwrap_or(0)
             };
-            let num_files = ROCKSDB_NUM_FILES_AT_LEVEL_PROPS
-                .iter()
-                .map(|prop| {
-                    self.db
-                        .property_value_cf(cf.as_cf(), prop)
-                        .ok()
-                        .flatten()
-                        .and_then(|val| val.parse::<u64>().ok())
-                        .unwrap_or(0)
-                })
-                .sum();
+            let mut l0_files = 0u64;
+            let mut num_files = 0u64;
+            for (lvl, prop) in ROCKSDB_NUM_FILES_AT_LEVEL_PROPS.iter().enumerate() {
+                let count = self
+                    .db
+                    .property_value_cf(cf.as_cf(), prop)
+                    .ok()
+                    .flatten()
+                    .and_then(|val| val.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if lvl == 0 {
+                    l0_files = count;
+                }
+                num_files = num_files.saturating_add(count);
+            }
             cfs.push(CfStats {
                 name: name.to_string(),
                 live_sst_bytes: cf_int("rocksdb.live-sst-files-size"),
@@ -3609,6 +3657,7 @@ impl StorageBackend for RocksDBBackend {
                 live_data_bytes: cf_int("rocksdb.estimate-live-data-size"),
                 num_keys: cf_int("rocksdb.estimate-num-keys"),
                 num_files,
+                l0_files,
                 blob_bytes: cf_int("rocksdb.live-blob-file-size"),
                 pending_compaction_bytes: cf_int("rocksdb.estimate-pending-compaction-bytes"),
                 memtable_bytes: cf_int("rocksdb.size-all-mem-tables"),
@@ -8514,6 +8563,15 @@ pub(crate) mod tests {
                 "L0 flush must keep FastLocalBloom (bloom_before_level=6)"
             );
 
+            // Disable automatic L0 compaction while this fixture creates a second L0 flush and
+            // then manually compacts only the 0x80.. range to L6 (avoiding a race against
+            // `level0_file_num_compaction_trigger = 2`).
+            backend
+                .db
+                .raw_db()
+                .set_options_cf(&cf, &[("disable_auto_compactions", "true")])
+                .unwrap();
+
             let mut tx2 = backend.begin_write().unwrap();
             for i in (1..new_count).step_by(2) {
                 tx2.put(
@@ -9679,5 +9737,193 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Guards the 4 hot execution-state CFs against multi-hour L0 pileup and cold O_DIRECT flush
+    /// cliffs:
+    /// 1. `prepopulate_block_cache=kFlushOnly` warms `HyperClockCache` inline during `flush_cf`
+    ///    while preserving 8 KiB blocks, `index_block_restart_interval=8`, and the filter policy.
+    /// 2. `db_stats()` reports `l0_files` matching `rocksdb.num-files-at-level0`.
+    /// 3. `level_zero_file_num_compaction_trigger = 2` drains 2 overlapping L0 SSTs automatically
+    ///    into the `2 GiB` dynamic base level (`max_bytes_for_level_base = 2147483648`).
+    #[test]
+    fn state_cfs_apply_eager_l0_trigger_2gb_base_and_flush_prepopulate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = RocksDBBackend::open_with_stats_for_test(dir.path(), 64 * 1024 * 1024)
+            .expect("open with statistics");
+
+        // Verify persisted OPTIONS file records our per-CF overrides (not dead DB-level defaults).
+        let options_file = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("OPTIONS-"))
+            })
+            .max()
+            .expect("RocksDB OPTIONS file present");
+        let options_text = std::fs::read_to_string(&options_file).expect("read OPTIONS");
+        let direct_io = ethrex_common::utils::supports_direct_io(dir.path());
+        for cf_name in [
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+        ] {
+            let header = format!("[CFOptions \"{cf_name}\"]");
+            let section_start = options_text
+                .find(&header)
+                .unwrap_or_else(|| panic!("missing {header} in {}", options_file.display()));
+            let section = &options_text[section_start..];
+            let section_end = section[header.len()..]
+                .find("\n[CFOptions ")
+                .map_or(section.len(), |idx| header.len() + idx);
+            let cf_block = &section[..section_end];
+            assert!(
+                cf_block.contains("write_buffer_size=134217728"),
+                "{cf_name}: expected 128 MiB write_buffer_size\n{cf_block}"
+            );
+            assert!(
+                cf_block.contains("min_write_buffer_number_to_merge=1"),
+                "{cf_name}: expected min_write_buffer_number_to_merge=1\n{cf_block}"
+            );
+            assert!(
+                cf_block.contains("level0_file_num_compaction_trigger=2"),
+                "{cf_name}: expected level0_file_num_compaction_trigger=2\n{cf_block}"
+            );
+            assert!(
+                cf_block.contains("max_bytes_for_level_base=2147483648"),
+                "{cf_name}: expected 2 GiB max_bytes_for_level_base\n{cf_block}"
+            );
+            if direct_io {
+                assert!(
+                    cf_block.contains("prepopulate_block_cache=kFlushOnly"),
+                    "{cf_name}: expected prepopulate_block_cache=kFlushOnly\n{cf_block}"
+                );
+            }
+            assert!(
+                cf_block.contains("block_size=8192"),
+                "{cf_name}: expected 8 KiB block_size preserved after set_options_cf\n{cf_block}"
+            );
+            assert!(
+                cf_block.contains("index_block_restart_interval=8"),
+                "{cf_name}: expected index_block_restart_interval=8 preserved\n{cf_block}"
+            );
+        }
+
+        // 1. Flush a first batch into STORAGE_FLATKEYVALUE: block cache usage must grow during
+        //    flush (prepopulate_block_cache=kFlushOnly), subsequent reads must hit cache with zero
+        //    block-cache misses, and db_stats().l0_files must equal 1.
+        let usage_before = backend
+            .db_stats()
+            .expect("stats before")
+            .block_cache_usage_bytes;
+        let make_key = |i: u32| {
+            let mut k = [0u8; 64];
+            k[..4].copy_from_slice(&i.to_be_bytes());
+            k
+        };
+        {
+            let mut wb = backend.begin_write().expect("begin_write 1");
+            let batch: Vec<(Vec<u8>, Vec<u8>)> = (0u32..512)
+                .map(|i| (make_key(i).to_vec(), vec![0xAA; 128]))
+                .collect();
+            wb.put_batch(STORAGE_FLATKEYVALUE, batch)
+                .expect("put_batch 1");
+            wb.commit().expect("commit 1");
+        }
+        let cf = backend
+            .db
+            .cf_handle_fast(STORAGE_FLATKEYVALUE)
+            .expect("cf handle");
+        backend.db.flush_cf(cf.as_cf()).expect("flush 1");
+
+        let stats_after_flush1 = backend.db_stats().expect("stats after flush 1");
+        if direct_io {
+            assert!(
+                stats_after_flush1.block_cache_usage_bytes > usage_before,
+                "kFlushOnly must prepopulate HyperClockCache during flush (before={usage_before}, after={})",
+                stats_after_flush1.block_cache_usage_bytes
+            );
+        }
+        let sfkv_stats = stats_after_flush1
+            .cfs
+            .iter()
+            .find(|c| c.name == STORAGE_FLATKEYVALUE)
+            .expect("sfkv stats");
+        assert_eq!(
+            sfkv_stats.l0_files, 1,
+            "expected 1 L0 file after first flush"
+        );
+
+        let misses_before_reads = stats_after_flush1.block_cache_misses;
+        let hits_before_reads = stats_after_flush1.block_cache_hits;
+        let view = backend.begin_read().expect("begin_read");
+        for i in (0u32..512).step_by(8) {
+            assert_eq!(
+                view.get(STORAGE_FLATKEYVALUE, &make_key(i)).expect("get"),
+                Some(vec![0xAA; 128])
+            );
+        }
+        let stats_after_reads = backend.db_stats().expect("stats after reads");
+        if direct_io {
+            assert!(
+                stats_after_reads.block_cache_hits > hits_before_reads,
+                "reads after kFlushOnly flush must hit prepopulated HyperClockCache"
+            );
+            assert_eq!(
+                stats_after_reads.block_cache_misses, misses_before_reads,
+                "reads after kFlushOnly flush must incur zero block-cache misses"
+            );
+        }
+
+        // 2. Flush a second overlapping batch: L0 reaches trigger=2 and auto-compacts back to 0.
+        {
+            let mut wb = backend.begin_write().expect("begin_write 2");
+            let batch: Vec<(Vec<u8>, Vec<u8>)> = (0u32..512)
+                .map(|i| (make_key(i).to_vec(), vec![0xBB; 128]))
+                .collect();
+            wb.put_batch(STORAGE_FLATKEYVALUE, batch)
+                .expect("put_batch 2");
+            wb.commit().expect("commit 2");
+        }
+        backend.db.flush_cf(cf.as_cf()).expect("flush 2");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let l0 = backend
+                .db_stats()
+                .expect("stats poll")
+                .cfs
+                .into_iter()
+                .find(|c| c.name == STORAGE_FLATKEYVALUE)
+                .expect("sfkv")
+                .l0_files;
+            if l0 == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "L0 did not auto-compact at level0_file_num_compaction_trigger=2 (still l0_files={l0})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        // Verify post-compaction reads return the latest overwritten values.
+        let view2 = backend.begin_read().expect("begin_read 2");
+        assert_eq!(
+            view2
+                .get(STORAGE_FLATKEYVALUE, &make_key(0))
+                .expect("get 0"),
+            Some(vec![0xBB; 128])
+        );
+        assert_eq!(
+            view2
+                .get(STORAGE_FLATKEYVALUE, &make_key(511))
+                .expect("get 511"),
+            Some(vec![0xBB; 128])
+        );
     }
 }
