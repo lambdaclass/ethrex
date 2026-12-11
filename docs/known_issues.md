@@ -85,15 +85,19 @@ The gate on the single-threaded `unsync_cell::OnceCell` moved from
 `all(feature = "zisk", target_arch = "riscv64")` when the `eip-8025` feature was removed.
 
 The guest ELFs were previously built `--features "<zkvm>-build-elf,ci"`, which never enabled
-`eip-8025`, so they compiled the atomic `once_cell` variant. `bin/zisk/Cargo.toml` does enable
-`ethrex-common/zisk`, so **the ZisK guest now compiles the `unsafe impl Sync` cell instead**.
+`eip-8025`, so they compiled the atomic `once_cell` variant. The L2 ZisK guest's
+`crates/guest-program/bin/zisk/Cargo.toml` does enable `ethrex-common/zisk`, so **that ZisK guest
+now compiles the `unsafe impl Sync` cell instead**.
 That changes the ELF bytes and therefore the program hash and verification key.
 
 This is intended (the guest is single-threaded, so the unsync cell is sound and cheaper), but it
 is a VK change rather than a no-op refactor, and the diffstat presents it as a file rename
 (`eip8025_cell.rs` → `unsync_cell.rs`). Anyone pinning a ZisK VK across this change must
 re-register it. The `stateless-validator` crate now forwards `ethrex-common/zisk` from its own
-`zisk` feature so the two ZisK guests do not disagree on the cell type.
+`zisk` feature, so that the two ZisK guests this applied to, the L2 guest and the former
+`stateless-validator/bin/zisk`, did not disagree on the cell type. The released ZisK stateless
+guest is now `crates/guest-program-v2/bin/zisk`, which does not depend on `ethrex-common`, so this
+gate does not reach it.
 
 ---
 

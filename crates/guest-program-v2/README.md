@@ -65,7 +65,7 @@ The ZisK ELF links only **three external crates directly**: `ziskos` and `zisk-d
 
 ### Run the host tests
 
-The library workspace needs **Rust 1.95 or newer** and pins **1.97.1** in `rust-toolchain.toml`. Run Cargo from this directory so it uses that toolchain:
+The library workspace needs **Rust 1.95 or newer** and pins **nightly-2026-11-30** in `rust-toolchain.toml`. Run Cargo from this directory so it uses that toolchain:
 
 ```bash
 cd crates/guest-program-v2

@@ -69,9 +69,6 @@ jobs:
           - name: stateless-sp1
             manifest: crates/guest-program/stateless-validator/bin/sp1/Cargo.toml
             config: crates/guest-program/deny.toml
-          - name: stateless-zisk
-            manifest: crates/guest-program/stateless-validator/bin/zisk/Cargo.toml
-            config: crates/guest-program/deny.toml
           - name: stateless-openvm
             manifest: crates/guest-program/stateless-validator/bin/openvm/Cargo.toml
             config: crates/guest-program/deny.toml

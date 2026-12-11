@@ -28,6 +28,7 @@ jobs:
       run_tests: ${{ steps.finish.outputs.run_tests }}
       storage_changed: ${{ steps.filter.outputs.storage }}
       flat_state_cache_changed: ${{ steps.filter.outputs.flat_state_cache }}
+      guest_program_v2_changed: ${{ steps.filter.outputs.guest_program_v2 }}
     steps:
       - uses: actions/checkout@v6.1.0
       - uses: $/.github/actions/detect-changes
@@ -53,6 +54,9 @@ jobs:
               - 'tooling/ef_tests/.fixtures_url'
               - 'tooling/Cargo.lock'
               - 'Cargo.lock'
+              - '.github/workflows/pr-main_l1.yaml'
+            guest_program_v2:
+              - 'crates/guest-program-v2/**'
               - '.github/workflows/pr-main_l1.yaml'
       - name: finish
         id: finish
@@ -287,6 +291,50 @@ jobs:
       # every instruction and transaction type LEVM runs), the kept crashers, and the quick run.
       - name: Run fuzz-diff's tests and the quick differential run
         run: cargo test --release -p fuzz-diff -- --nocapture
+
+  # guest-program-v2 is its own workspace, outside the root one, so the Test job never runs its
+  # host tests, and tag_release builds the released ZisK guest from it. fuzz-diff is left out:
+  # difffuzz-levm runs it, with the execution spec its tests need.
+  guest-program-v2-tests:
+    name: guest-program-v2 host tests
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || needs.detect-changes.outputs.guest_program_v2_changed == 'true') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: crates/guest-program-v2
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Read the workspace's toolchain
+        id: toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+          if [ -z "$channel" ] || [[ $channel == *$'\n'* ]]; then
+            echo "::error::crates/guest-program-v2/rust-toolchain.toml does not name exactly one channel"
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Add Rust Cache
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: crates/guest-program-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run the host tests
+        run: cargo test --locked --release --workspace --exclude fuzz-diff
 
   # The Test job runs the blockchain EF tests on an in-memory store, whose flat state
   # cache budget is zero, so blocks never go through the cache a node keeps across
@@ -639,7 +687,7 @@ jobs:
     # "Test" is a required check, don't change the name
     name: Test
     runs-on: ubuntu-26.04
-    needs: [detect-changes, test]
+    needs: [detect-changes, test, guest-program-v2-tests]
     # Make sure this job runs even if the previous jobs failed or were skipped
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && always() }}
     steps:
@@ -649,6 +697,17 @@ jobs:
             echo "Job Test failed"
             exit 1
           fi
+
+          # This job runs only once detect-changes has succeeded, so a skipped
+          # guest-program-v2-tests can only come from its own gate: a merge queue
+          # run, or a pull request that does not touch crates/guest-program-v2.
+          case "${{ needs.guest-program-v2-tests.result }}" in
+            success|skipped) ;;
+            *)
+              echo "guest-program-v2 host tests did not succeed"
+              exit 1
+              ;;
+          esac
 
   check-cargo-locks:
     name: Check Cargo.lock
