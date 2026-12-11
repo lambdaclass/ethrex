@@ -125,6 +125,14 @@ impl NewPayloadV2Request {
         ingress_at: Option<std::time::Instant>,
     ) -> Result<Value, RpcErr> {
         let chain_config = &context.storage.get_chain_config();
+        // execution-apis cancun.md, "Update the methods of previous forks": -38005 for a
+        // payload at or after the Cancun timestamp, which engine_newPayloadV3 onwards serve.
+        if chain_config.is_cancun_activated(self.payload.timestamp) {
+            return Err(RpcErr::UnsupportedFork(format!(
+                "{:?}",
+                chain_config.get_fork(self.payload.timestamp)
+            )));
+        }
         if chain_config.is_shanghai_activated(self.payload.timestamp) {
             validate_execution_payload_v2(&self.payload)?;
         } else {
@@ -5337,5 +5345,34 @@ mod tests {
             .await
             .expect("handle");
         assert_eq!(v2, serde_json::json!([]));
+    }
+
+    /// `engine_newPayloadV2` serves payloads before Cancun only: from the Cancun timestamp
+    /// on it answers `-38005: Unsupported fork` (execution-apis cancun.md, "Update the
+    /// methods of previous forks"), whether the payload has the V2 shape or the V3 one.
+    #[tokio::test]
+    async fn new_payload_v2_rejects_cancun_timestamps_with_unsupported_fork() {
+        // execution-api.json activates Cancun at timestamp 0.
+        let ctx = default_context_with_storage(genesis_store().await).await;
+        let v2_shape = ExecutionPayload {
+            timestamp: 12,
+            blob_gas_used: None,
+            excess_blob_gas: None,
+            ..v4_payload()
+        };
+        let v3_shape = ExecutionPayload {
+            timestamp: 12,
+            ..v4_payload()
+        };
+
+        for payload in [v2_shape, v3_shape] {
+            let params = Some(vec![serde_json::json!(payload)]);
+            let err = NewPayloadV2Request::parse(&raw_params(&params))
+                .expect("parse")
+                .handle(ctx.clone())
+                .await
+                .expect_err("a Cancun payload is not a V2 concern");
+            assert!(matches!(err, RpcErr::UnsupportedFork(_)), "{err:?}");
+        }
     }
 }
