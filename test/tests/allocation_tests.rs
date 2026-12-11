@@ -394,15 +394,38 @@ async fn a_block_does_not_copy_its_call_arguments() {
     let signer: Signer = LocalSigner::new(secret).into();
     let few = block_of_calls(2, &signer).await;
     let many = block_of_calls(4, &signer).await;
+    let sender = signer.address();
 
-    let per_transaction = (bytes_allocated_executing(&many, signer.address())
-        - bytes_allocated_executing(&few, signer.address()))
-        / 2;
+    // Prime one-time process-global lazy initializers and this thread's `BLOCK_EXEC_SCRATCH`
+    // pool before measuring marginal per-transaction allocations, so neither one-time setup
+    // nor cross-block scratch reuse skews the `many - few` difference.
+    let _ = bytes_allocated_executing(&few, sender);
+
+    let warm_many = bytes_allocated_executing(&many, sender);
+    let warm_few = bytes_allocated_executing(&few, sender);
+    let warm_per_transaction = (warm_many - warm_few) / 2;
 
     // Each transaction passes 64 KiB of arguments to its call, which reads them in place in
     // the caller's memory: all a transaction allocates comes to less than one copy of them.
     assert!(
-        per_transaction < usize::from(BLOCK_CALL_ARGS),
-        "each transaction allocated {per_transaction} bytes"
+        warm_per_transaction < usize::from(BLOCK_CALL_ARGS),
+        "each warm-thread transaction allocated {warm_per_transaction} bytes \
+         (warm_many={warm_many}, warm_few={warm_few})"
+    );
+
+    // Also verify cold-thread single-block execution (matching a zkVM guest starting with an
+    // empty thread-local scratch pool) does not copy call arguments per transaction.
+    let cold_many = std::thread::spawn(move || bytes_allocated_executing(&many, sender))
+        .join()
+        .expect("many thread panicked");
+    let cold_few = std::thread::spawn(move || bytes_allocated_executing(&few, sender))
+        .join()
+        .expect("few thread panicked");
+    let cold_per_transaction = (cold_many - cold_few) / 2;
+
+    assert!(
+        cold_per_transaction < usize::from(BLOCK_CALL_ARGS),
+        "each cold-thread transaction allocated {cold_per_transaction} bytes \
+         (cold_many={cold_many}, cold_few={cold_few})"
     );
 }
