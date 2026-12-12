@@ -704,11 +704,98 @@ impl Trie {
                     break;
                 };
                 let root_mut = Arc::make_mut(root_arc);
-                install_prefetch_targets(root_mut, 0, paths, &mut results)?;
+                let mut installed = 0usize;
+                install_prefetch_targets(root_mut, 0, paths, &mut results, &mut installed)?;
+                if installed == 0 {
+                    break;
+                }
             }
 
             Ok(())
         })
+    }
+
+    /// Appends all unresolved `(path_start, path_end, expected_hash)` BFS frontier targets
+    /// along `sorted_paths` (which must be sorted in ascending lexicographic order) into
+    /// `path_arena` and `out_ranges`, using `cur_path` as scratch space.
+    ///
+    /// If `self.root` is still an unresolved `NodeRef::Hash(NodeHash::Hashed(expected))`,
+    /// emits a single empty root path `""` with `expected`. If `self.root` is empty/inline or
+    /// `sorted_paths` is empty, emits nothing.
+    ///
+    /// Pairs with [`Trie::install_prefetch_nodes`] to support cross-trie level-batched BFS
+    /// prefetching across multiple tries in a single storage `multi_get` per level.
+    pub fn collect_prefetch_targets_into(
+        &self,
+        sorted_paths: &[Nibbles],
+        cur_path: &mut Vec<u8>,
+        path_arena: &mut Vec<u8>,
+        out_ranges: &mut Vec<(usize, usize, H256)>,
+    ) {
+        if sorted_paths.is_empty() {
+            return;
+        }
+        match &self.root {
+            NodeRef::Hash(NodeHash::Hashed(expected)) => {
+                let pos = path_arena.len();
+                out_ranges.push((pos, pos, *expected));
+            }
+            NodeRef::Node(root_node, _) => {
+                cur_path.clear();
+                collect_prefetch_targets_expected(
+                    root_node,
+                    sorted_paths,
+                    cur_path,
+                    path_arena,
+                    out_ranges,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Installs `nodes` (in the exact order emitted by [`Trie::collect_prefetch_targets_into`]
+    /// for the same `sorted_paths`) hash-preservingly into `self`.
+    ///
+    /// Callers MUST authenticate every `Some(node)` against the `expected_hash` emitted by
+    /// [`Trie::collect_prefetch_targets_into`] before passing it here, because each installed
+    /// node populates `OnceLock::from(hash)` directly without re-hashing.
+    ///
+    /// Returns `Ok(true)` if at least one `NodeRef::Hash` was resolved into a `NodeRef::Node`
+    /// (meaning another BFS level may expose deeper unresolved children), or `Ok(false)` if no
+    /// node was installed (e.g. every fetched target was `None`/absent on disk or `nodes` was
+    /// empty).
+    pub fn install_prefetch_nodes(
+        &mut self,
+        sorted_paths: &[Nibbles],
+        mut nodes: impl ExactSizeIterator<Item = Result<Option<Node>, TrieError>>,
+    ) -> Result<bool, TrieError> {
+        if sorted_paths.is_empty() || nodes.len() == 0 {
+            return Ok(false);
+        }
+        match &mut self.root {
+            NodeRef::Hash(hash @ NodeHash::Hashed(_)) => {
+                let hash = *hash;
+                let decoded = nodes.next().ok_or_else(|| {
+                    TrieError::DbError(anyhow::anyhow!(
+                        "install_prefetch_nodes: missing root result"
+                    ))
+                })??;
+                if let Some(decoded) = decoded {
+                    self.root = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            NodeRef::Node(root_arc, _) => {
+                let root_mut = Arc::make_mut(root_arc);
+                let mut installed = 0usize;
+                install_prefetch_targets(root_mut, 0, sorted_paths, &mut nodes, &mut installed)?;
+                Ok(installed > 0)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Remove a value from the trie given its RLP-encoded path.
@@ -1595,23 +1682,28 @@ enum PrefetchResults {
     Batch(alloc::vec::IntoIter<Result<Option<Node>, TrieError>>),
 }
 
-impl PrefetchResults {
-    #[inline]
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Single(opt) => opt.is_none(),
-            Self::Batch(iter) => iter.len() == 0,
-        }
-    }
+impl Iterator for PrefetchResults {
+    type Item = Result<Option<Node>, TrieError>;
 
     #[inline]
-    fn next(&mut self) -> Option<Result<Option<Node>, TrieError>> {
+    fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Single(opt) => opt.take(),
             Self::Batch(iter) => iter.next(),
         }
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = match self {
+            Self::Single(opt) => usize::from(opt.is_some()),
+            Self::Batch(iter) => iter.len(),
+        };
+        (len, Some(len))
+    }
 }
+
+impl ExactSizeIterator for PrefetchResults {}
 
 /// Immutable BFS-boundary scan used by [`Trie::prefetch_sorted`]: given an
 /// already-resolved node and the sorted slice of keys routed to it, records every
@@ -1770,19 +1862,23 @@ fn collect_prefetch_targets_expected(
 /// hash-preservingly, exactly as `NodeRef::get_node_mut` installs a single
 /// resolved node. On a `None`/empty result the ref is left untouched (absent
 /// path); the subsequent `insert` will create it.
-fn install_prefetch_targets(
+fn install_prefetch_targets<I>(
     node: &mut Node,
     depth: usize,
     sorted_paths: &[Nibbles],
-    results: &mut PrefetchResults,
-) -> Result<(), TrieError> {
-    if results.is_empty() {
+    results: &mut I,
+    installed: &mut usize,
+) -> Result<(), TrieError>
+where
+    I: ExactSizeIterator<Item = Result<Option<Node>, TrieError>>,
+{
+    if results.len() == 0 {
         return Ok(());
     }
     match node {
         Node::Branch(branch) => {
             let mut idx = sorted_paths.partition_point(|n| n.as_ref().len() <= depth);
-            while idx < sorted_paths.len() && !results.is_empty() {
+            while idx < sorted_paths.len() && results.len() > 0 {
                 let nibble = sorted_paths[idx].as_ref()[depth];
                 let mut end = idx + 1;
                 while end < sorted_paths.len() && sorted_paths[end].as_ref()[depth] == nibble {
@@ -1800,6 +1896,7 @@ fn install_prefetch_targets(
                             })??;
                             if let Some(decoded) = decoded {
                                 *slot = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
+                                *installed += 1;
                             }
                         }
                         NodeRef::Node(child, _) => {
@@ -1809,6 +1906,7 @@ fn install_prefetch_targets(
                                 depth + 1,
                                 &sorted_paths[idx..end],
                                 results,
+                                installed,
                             )?;
                         }
                         _ => {}
@@ -1834,11 +1932,12 @@ fn install_prefetch_targets(
                     })??;
                     if let Some(decoded) = decoded {
                         *slot = NodeRef::Node(Arc::new(decoded), OnceLock::from(hash));
+                        *installed += 1;
                     }
                 }
                 NodeRef::Node(child, _) => {
                     let child_mut = Arc::make_mut(child);
-                    install_prefetch_targets(child_mut, next_depth, matched, results)?;
+                    install_prefetch_targets(child_mut, next_depth, matched, results, installed)?;
                 }
                 _ => {}
             }
