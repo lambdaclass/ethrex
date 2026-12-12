@@ -440,7 +440,7 @@ impl PooledTransactions72 {
                 // Blobs are elided in eth/72; store commitments+proofs.
                 // Full KZG validation deferred until blobs are fetched via GetCells.
                 if let Err(e) = blockchain
-                    .add_blob_transaction_to_pool(itx.tx, itx.blobs_bundle)
+                    .add_elided_blob_transaction_to_pool(itx.tx, itx.blobs_bundle)
                     .await
                 {
                     if matches!(e, MempoolError::BlobsBundleError(_)) {
@@ -490,6 +490,7 @@ impl PooledTransactions72 {
             blockchain,
             is_l2_mode,
             is_requested,
+            true,
             limiter,
             cancel,
         )

@@ -251,9 +251,11 @@ impl BlobsBundle {
     }
 
     /// Structural validation for eth/72 elided bundles: blobs are omitted while
-    /// commitments and cell proofs are present. Skips the empty-blob check and
-    /// KZG proof verification (proofs are verified once cells are fetched via
-    /// `GetCells`). The commitment list defines the blob count.
+    /// commitments and cell proofs are present. Skips KZG proof verification
+    /// (proofs are verified once cells are fetched via `GetCells`), so a bundle
+    /// that does carry blobs is rejected: it must go through [`Self::validate`].
+    /// The commitment list defines the blob count, held to the same limits as
+    /// [`Self::validate_cheap`], including the per-transaction cap from Osaka.
     #[cfg(feature = "c-kzg")]
     pub fn validate_elided(
         &self,
@@ -263,7 +265,7 @@ impl BlobsBundle {
         use super::CELLS_PER_EXT_BLOB;
 
         if !self.blobs.is_empty() {
-            return Err(BlobsBundleError::BlobsBundleWrongLen);
+            return Err(BlobsBundleError::UnexpectedBlobs);
         }
 
         let blob_count = self.commitments.len();
@@ -486,6 +488,8 @@ pub enum BlobsBundleError {
     MaxBlobsExceeded,
     #[error("Invalid blob version for the current fork")]
     InvalidBlobVersionForFork,
+    #[error("Blob bundle carries blobs where they must be elided")]
+    UnexpectedBlobs,
     #[cfg(feature = "c-kzg")]
     #[error("KZG related error: {0}")]
     Kzg(#[from] ethrex_crypto::kzg::KzgError),
@@ -983,7 +987,7 @@ mod tests {
         // Non-empty blobs must fail validate_elided
         assert!(matches!(
             full.validate_elided(&tx, crate::types::Fork::Osaka),
-            Err(crate::types::BlobsBundleError::BlobsBundleWrongLen)
+            Err(crate::types::BlobsBundleError::UnexpectedBlobs)
         ));
 
         // Version != 1 must fail validate_elided

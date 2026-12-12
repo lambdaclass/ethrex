@@ -282,6 +282,16 @@ pub enum KzgVerifyRunError {
     Join(#[from] tokio::task::JoinError),
 }
 
+/// The form a blob transaction's sidecar must take on the channel it arrived through.
+#[cfg(feature = "c-kzg")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobSidecarForm {
+    /// The blobs with their commitments and proofs, all verified before admission.
+    WithBlobs,
+    /// Commitments and cell proofs without the blobs (eth/72, EIP-8070).
+    Elided,
+}
+
 #[cfg(feature = "c-kzg")]
 impl KzgVerifyLimiter {
     pub(crate) fn new(active_permits: usize, max_pending: usize) -> Self {
@@ -11075,21 +11085,48 @@ impl Blockchain {
 
     /// Add a blob transaction and its blobs bundle to the mempool checking that the transaction is valid.
     ///
-    /// This is the P2P entry point: the transaction's hash is queued for
-    /// broadcast to peers regardless of `BlockchainOptions::private_mempool`.
-    /// For the local-RPC path that honors `private_mempool`, use
-    /// [`Self::add_local_blob_transaction_to_pool`].
+    /// This is the P2P entry point for a full sidecar (eth/68 to eth/71 `PooledTransactions`):
+    /// the bundle must carry its blobs, whose KZG proofs are verified, so an elided bundle is
+    /// rejected. The transaction's hash is queued for broadcast to peers regardless of
+    /// `BlockchainOptions::private_mempool`. For the local-RPC path that honors
+    /// `private_mempool`, use [`Self::add_local_blob_transaction_to_pool`]; for an eth/72
+    /// bundle without blobs, use [`Self::add_elided_blob_transaction_to_pool`].
     #[cfg(feature = "c-kzg")]
     pub async fn add_blob_transaction_to_pool(
         &self,
         transaction: EIP4844Transaction,
         blobs_bundle: BlobsBundle,
     ) -> Result<H256, MempoolError> {
-        self.add_blob_transaction_to_pool_inner(transaction, blobs_bundle, true)
-            .await
+        self.add_blob_transaction_to_pool_inner(
+            transaction,
+            blobs_bundle,
+            BlobSidecarForm::WithBlobs,
+            true,
+        )
+        .await
     }
 
-    /// Local-RPC counterpart of [`Self::add_blob_transaction_to_pool`].
+    /// The eth/72 (EIP-8070) P2P entry point: the bundle must omit its blobs and carry only
+    /// commitments and cell proofs, which are structurally checked, KZG verification waiting
+    /// until the cells are fetched. A bundle that carries blobs is rejected. Like
+    /// [`Self::add_blob_transaction_to_pool`], the hash is queued for broadcast.
+    #[cfg(feature = "c-kzg")]
+    pub async fn add_elided_blob_transaction_to_pool(
+        &self,
+        transaction: EIP4844Transaction,
+        blobs_bundle: BlobsBundle,
+    ) -> Result<H256, MempoolError> {
+        self.add_blob_transaction_to_pool_inner(
+            transaction,
+            blobs_bundle,
+            BlobSidecarForm::Elided,
+            true,
+        )
+        .await
+    }
+
+    /// Local-RPC counterpart of [`Self::add_blob_transaction_to_pool`]: the bundle must carry
+    /// its blobs, whose KZG proofs are verified.
     /// When `BlockchainOptions::private_mempool` is `true`, the transaction
     /// is added to the mempool but is NOT queued for P2P broadcast — it
     /// stays available only for blocks built locally.
@@ -11100,8 +11137,13 @@ impl Blockchain {
         blobs_bundle: BlobsBundle,
     ) -> Result<H256, MempoolError> {
         let broadcast = !self.options.private_mempool;
-        self.add_blob_transaction_to_pool_inner(transaction, blobs_bundle, broadcast)
-            .await
+        self.add_blob_transaction_to_pool_inner(
+            transaction,
+            blobs_bundle,
+            BlobSidecarForm::WithBlobs,
+            broadcast,
+        )
+        .await
     }
 
     #[cfg(feature = "c-kzg")]
@@ -11109,6 +11151,7 @@ impl Blockchain {
         &self,
         transaction: EIP4844Transaction,
         blobs_bundle: BlobsBundle,
+        form: BlobSidecarForm,
         broadcast: bool,
     ) -> Result<H256, MempoolError> {
         let fork = self.current_fork()?;
@@ -11142,9 +11185,11 @@ impl Blockchain {
         // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
         // burst of blob txs cannot saturate all CPU cores.
         let blobs_bundle = if let Transaction::EIP4844Transaction(transaction) = &transaction {
-            // eth/72 elided bundles carry commitments + cell proofs but no blobs;
-            // full KZG verification is deferred until cells are fetched via GetCells.
-            if blobs_bundle.blobs.is_empty() && !blobs_bundle.commitments.is_empty() {
+            // The ingress channel, not the bundle's shape, decides the form: only eth/72
+            // elides blobs (commitments + cell proofs, KZG verification deferred until the
+            // cells are fetched via GetCells). Every other channel must deliver the blobs,
+            // so an elided bundle there fails `validate_cheap` and never skips KZG.
+            if form == BlobSidecarForm::Elided {
                 blobs_bundle.validate_elided(transaction, fork)?;
                 blobs_bundle
             } else {
