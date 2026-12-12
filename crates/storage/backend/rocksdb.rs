@@ -3251,6 +3251,13 @@ impl RocksDBBackend {
                     block_opts.set_block_size(8 * 1024); // 8KB
                     block_opts.set_index_block_restart_interval(8);
                     configure_state_filter(&mut block_opts);
+                    // Live validation, prewarming, and `eth_getProof` trie walks follow
+                    // parent-authenticated `NodeRef::Hash` pointers, so lookups against
+                    // `ACCOUNT_TRIE_NODES` and `STORAGE_TRIE_NODES` are positive hits. Dropping
+                    // the bottommost level's filter reclaims ~90% of trie filter RAM inside
+                    // `HyperClockCache` (~0.85-1.70 GiB on mainnet) without hurting hit rate,
+                    // matching `ACCOUNT_CODES`.
+                    cf_opts.set_optimize_filters_for_hits(true);
                 }
                 ACCOUNT_FLATKEYVALUE | STORAGE_FLATKEYVALUE => {
                     // Match the compact memtable, eager L0 trigger=2, and 2 GiB dynamic base level

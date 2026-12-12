@@ -398,6 +398,8 @@ enum DeferredDropPayload {
     TrieNodes(Box<ethrex_trie::DeferredTrieNodes>),
     MerkleWorkerGarbage(Box<PendingWorkerDrop>),
     MerkleTeardown(Vec<DeferredMerkleShard>),
+    #[cfg(feature = "rayon")]
+    SpeculativeTrieHandoff(Arc<ethrex_storage::PrewarmedTrieHandoff>),
     #[cfg(test)]
     Test(Box<dyn Send>),
 }
@@ -571,6 +573,8 @@ fn run_drop_worker(inner: Arc<DropQueueInner>) {
             DeferredDropPayload::TrieNodes(nodes) => drop_panic_safe(nodes),
             DeferredDropPayload::MerkleWorkerGarbage(item) => drop_panic_safe(item),
             DeferredDropPayload::MerkleTeardown(shards) => drop_panic_safe(shards),
+            #[cfg(feature = "rayon")]
+            DeferredDropPayload::SpeculativeTrieHandoff(handoff) => drop_panic_safe(handoff),
             #[cfg(test)]
             DeferredDropPayload::Test(test_payload) => drop_panic_safe(test_payload),
         };
@@ -853,6 +857,27 @@ impl DropQueue {
             true,
             bal_synthesis_accounts_estimated_bytes_bounded,
             DeferredDropPayload::BalSynthesisAccounts,
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    fn defer_speculative_trie_handoff(&self, handoff: Arc<ethrex_storage::PrewarmedTrieHandoff>) {
+        if handoff.is_empty() || Arc::strong_count(&handoff) > 1 {
+            return;
+        }
+        self.defer_estimated_payload(
+            handoff,
+            0,
+            true,
+            |h, limit| {
+                let est = h
+                    .nodes_used()
+                    .saturating_mul(2048)
+                    .min(MAX_SPECULATIVE_TRIE_HANDOFF_BYTES)
+                    .max(1);
+                (est <= limit).then_some(est)
+            },
+            DeferredDropPayload::SpeculativeTrieHandoff,
         );
     }
 
@@ -1160,6 +1185,20 @@ fn defer_drop_bal_synthesis_accounts(accounts: Vec<(Address, H256, BalSynthesisI
 fn defer_drop_root(root: NodeRef) {
     if let Some(queue) = drop_queue() {
         queue.defer_root(root);
+    }
+}
+
+/// Offloads dropping an ephemeral speculative [`PrewarmedTrieHandoff`] to `drop_queue()` when
+/// this is the last strong reference and it admitted nodes, keeping map teardown off `warmer-coord`
+/// (which the payload thread joins) and off queue-pruning submitting threads.
+#[cfg(feature = "rayon")]
+#[inline]
+fn defer_drop_speculative_trie_handoff(handoff: Arc<ethrex_storage::PrewarmedTrieHandoff>) {
+    if handoff.is_empty() || Arc::strong_count(&handoff) > 1 {
+        return;
+    }
+    if let Some(queue) = drop_queue() {
+        queue.defer_speculative_trie_handoff(handoff);
     }
 }
 
@@ -1882,6 +1921,7 @@ fn run_merkle_coord_job(job: MerkleCoordJob) -> MerkleCoordOutput {
 #[cfg(feature = "rayon")]
 struct WarmerCoordJob {
     storage: Store,
+    parent_state_root: H256,
     block: Arc<Block>,
     caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase>,
     vm_type: ethrex_vm::backends::VMType,
@@ -1905,6 +1945,7 @@ struct WarmerCoordJob {
 fn run_warmer_coord_job(job: WarmerCoordJob) -> Option<(Duration, Instant)> {
     let WarmerCoordJob {
         storage,
+        parent_state_root,
         block,
         caching_store,
         vm_type,
@@ -2006,7 +2047,7 @@ fn run_warmer_coord_job(job: WarmerCoordJob) -> Option<(Duration, Instant)> {
             }
             let trie_batch = storage
                 .has_read_cache()
-                .then(|| SpeculativeTrieBatch::new(storage, trie_warm_done));
+                .then(|| SpeculativeTrieBatch::new(storage, parent_state_root, trie_warm_done));
             if let Some(ref batch) = trie_batch
                 && ethrex_vm::backends::levm::should_speculative_trie_prefetch()
                 && let Some(warmed) = warmed_ref
@@ -3038,13 +3079,14 @@ impl std::fmt::Debug for FcuPoolMaintenance {
     }
 }
 
-/// Shallowest and deepest trie levels read when prefetching the paths of a block's speculative
-/// writes (`3..=8` for both storage and account tries: skips the globally/frequently hot top 3
-/// levels while preserving depths `6..=8` for large mainnet contracts like USDT/USDC/WETH).
+/// Per-block memory ceiling for the ephemeral [`PrewarmedTrieHandoff`] used by in-block
+/// authenticated trie prefetchers (`SpeculativeTrieBatch` and `dispatch_trie_warm_job`).
+/// Bounded strictly below the inter-slot prewarmer cap so off-critical-path drop cost stays
+/// negligible while deduplicating shared upper trie branches across coalesced flush chunks.
 #[cfg(feature = "rayon")]
-const SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH: usize = 3;
+const MAX_SPECULATIVE_TRIE_HANDOFF_NODES: usize = 8_192;
 #[cfg(feature = "rayon")]
-const SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH: usize = 8;
+const MAX_SPECULATIVE_TRIE_HANDOFF_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum deduplicated storage slots queued for speculative trie-path prefetch per block.
 #[cfg(feature = "rayon")]
@@ -3065,10 +3107,9 @@ const SPECULATIVE_TRIE_CHUNK_ACCOUNTS: usize = 32;
 #[cfg(feature = "rayon")]
 fn dispatch_trie_warm_job(
     storage: Store,
+    parent_state_root: H256,
     slots: Vec<(Address, H256)>,
     accounts: Vec<Address>,
-    storage_depths: std::ops::RangeInclusive<usize>,
-    account_depths: std::ops::RangeInclusive<usize>,
     trie_warm_done: Arc<AtomicBool>,
 ) -> bool {
     if slots.is_empty() && accounts.is_empty() {
@@ -3079,12 +3120,18 @@ fn dispatch_trie_warm_job(
         if trie_warm_done.load(Ordering::Acquire) {
             return;
         }
-        let _ = storage.prefetch_trie_nodes_with_depth_ranges(
+        let handoff = ethrex_storage::PrewarmedTrieHandoff::with_limits(
+            parent_state_root,
+            MAX_SPECULATIVE_TRIE_HANDOFF_NODES,
+            MAX_SPECULATIVE_TRIE_HANDOFF_BYTES,
+        );
+        let _ = storage.prepare_decoded_trie_handoff(
+            parent_state_root,
+            &handoff,
             &slots,
             &accounts,
-            storage_depths,
-            account_depths,
             Some(&trie_warm_done),
+            None,
         );
     })
 }
@@ -3164,16 +3211,33 @@ struct SpeculativeTrieBatch {
     state: Arc<std::sync::Mutex<SpeculativeTrieBatchState>>,
     budget: Arc<SpeculativeTrieBatchBudget>,
     storage: Store,
+    parent_state_root: H256,
+    handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
     trie_warm_done: Arc<AtomicBool>,
 }
 
 #[cfg(feature = "rayon")]
+impl Drop for SpeculativeTrieBatch {
+    fn drop(&mut self) {
+        if let Some(handoff) = self.handoff.take() {
+            defer_drop_speculative_trie_handoff(handoff);
+        }
+    }
+}
+
+#[cfg(feature = "rayon")]
 impl SpeculativeTrieBatch {
-    fn new(storage: Store, trie_warm_done: Arc<AtomicBool>) -> Self {
+    fn new(storage: Store, parent_state_root: H256, trie_warm_done: Arc<AtomicBool>) -> Self {
         Self {
             state: Arc::new(std::sync::Mutex::new(SpeculativeTrieBatchState::default())),
             budget: Arc::new(SpeculativeTrieBatchBudget::new()),
             storage,
+            parent_state_root,
+            handoff: Some(Arc::new(ethrex_storage::PrewarmedTrieHandoff::with_limits(
+                parent_state_root,
+                MAX_SPECULATIVE_TRIE_HANDOFF_NODES,
+                MAX_SPECULATIVE_TRIE_HANDOFF_BYTES,
+            ))),
             trie_warm_done,
         }
     }
@@ -3266,6 +3330,19 @@ impl SpeculativeTrieBatch {
         let shared_fallback = Arc::clone(&self.state);
         let budget = Arc::clone(&self.budget);
         let storage = self.storage.clone();
+        let parent_state_root = self.parent_state_root;
+        struct DeferredHandoffGuard(Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>);
+        impl Drop for DeferredHandoffGuard {
+            fn drop(&mut self) {
+                if let Some(handoff) = self.0.take() {
+                    defer_drop_speculative_trie_handoff(handoff);
+                }
+            }
+        }
+        let Some(handoff) = self.handoff.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let handoff_guard = DeferredHandoffGuard(Some(handoff));
         let trie_warm_done = Arc::clone(&self.trie_warm_done);
         let expired = Arc::clone(&self.trie_warm_done);
         let enqueued =
@@ -3315,13 +3392,16 @@ impl SpeculativeTrieBatch {
                             std::mem::take(&mut state.pending_accounts),
                         )
                     };
-                    let _ = storage.prefetch_trie_nodes_with_depth_ranges(
-                        &flush_slots,
-                        &flush_accounts,
-                        SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
-                        SPECULATIVE_TRIE_PREFETCH_MIN_DEPTH..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
-                        Some(&trie_warm_done),
-                    );
+                    if let Some(handoff) = handoff_guard.0.as_ref() {
+                        let _ = storage.prepare_decoded_trie_handoff(
+                            parent_state_root,
+                            handoff,
+                            &flush_slots,
+                            &flush_accounts,
+                            Some(&trie_warm_done),
+                            None,
+                        );
+                    }
                 }
             });
         if !enqueued && let Ok(mut state) = shared_fallback.lock() {
@@ -3343,7 +3423,9 @@ impl ethrex_vm::backends::levm::WarmWritesSink for SpeculativeTrieBatch {
     }
 
     fn remaining_budget(&self) -> (usize, usize) {
-        if self.trie_warm_done.load(Ordering::Relaxed) {
+        if self.trie_warm_done.load(Ordering::Relaxed)
+            || self.handoff.as_ref().is_none_or(|h| !h.has_budget())
+        {
             return (0, 0);
         }
         (
@@ -4943,6 +5025,7 @@ impl Blockchain {
                     .then(|| -> Result<CoordinatorJobHandle<'_, Option<(Duration, Instant)>>, ChainError> {
                         let job = WarmerCoordJob {
                             storage: self.storage.clone(),
+                            parent_state_root: parent_header.state_root,
                             block: Arc::clone(block),
                             caching_store: Arc::clone(&caching_store),
                             vm_type: vm.vm_type,
@@ -5021,10 +5104,9 @@ impl Blockchain {
                 if let Some((slots, accounts)) = trie_prefetch_input {
                     let _ = dispatch_trie_warm_job(
                         self.storage.clone(),
+                        parent_header.state_root,
                         slots,
                         accounts,
-                        0..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
-                        0..=SPECULATIVE_TRIE_PREFETCH_MAX_DEPTH,
                         trie_warm_done.clone(),
                     );
                 }
@@ -21004,7 +21086,11 @@ mod reorg_guard_tests {
     fn speculative_trie_batch_dedups_caps_flushes_and_honors_cancel() {
         let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
         let done = Arc::new(AtomicBool::new(false));
-        let batch = SpeculativeTrieBatch::new(store, done.clone());
+        let batch = SpeculativeTrieBatch::new(
+            store,
+            *ethrex_common::constants::EMPTY_TRIE_HASH,
+            done.clone(),
+        );
 
         let addr = Address::from_low_u64_be(0x5555);
         let slot_a = H256::from_low_u64_be(1);
@@ -21071,6 +21157,7 @@ mod reorg_guard_tests {
         // Once cancelled (`trie_warm_done = true`), further records are ignored immediately.
         let done_batch = SpeculativeTrieBatch::new(
             Store::new("", ethrex_storage::EngineType::InMemory).unwrap(),
+            *ethrex_common::constants::EMPTY_TRIE_HASH,
             Arc::new(AtomicBool::new(true)),
         );
         done_batch.record(vec![(addr, slot_a)], vec![addr]);
