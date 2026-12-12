@@ -70,6 +70,12 @@ pub const SLOT_END_ADMISSION_MARGIN: Duration = Duration::from_secs(1);
 /// overdue live L1 slots.
 const SYNTHETIC_TIMESTAMP_THRESHOLD: Duration = Duration::from_secs(600);
 
+/// Bytes of the EIP-7934 block size limit kept free while filling a payload, for what the
+/// block only gains when it is finalized: the gas and blob gas used, the block access list
+/// hash and burned fees in the header, and longer RLP list prefixes. Those take under 100
+/// bytes; the rest is margin for future header fields.
+const BLOCK_RLP_SIZE_RESERVE: u64 = 1024;
+
 /// Monotonic per-registration identity so an evicted or stale worker can never
 /// overwrite or remove a re-created entry that shares the same `payload_id`.
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
@@ -739,6 +745,8 @@ pub struct PayloadBuildContext {
     pub store: Store,
     pub vm: Evm,
     pub account_updates: Vec<AccountUpdate>,
+    /// Upper bound on the RLP size of the finished block: the empty payload, the
+    /// transactions included so far and [`BLOCK_RLP_SIZE_RESERVE`].
     pub payload_size: u64,
     /// Block Access List for EIP-7928
     pub block_access_list: Option<BlockAccessList>,
@@ -799,7 +807,7 @@ impl PayloadBuildContext {
         } else {
             0
         };
-        let payload_size = payload.length() as u64;
+        let payload_size = payload.length() as u64 + BLOCK_RLP_SIZE_RESERVE;
         Ok(PayloadBuildContext {
             remaining_gas: payload.header.gas_limit,
             cumulative_gas_spent: 0,
@@ -2967,19 +2975,23 @@ impl Blockchain {
                 continue;
             }
 
-            // Check adding a transaction wouldn't exceed the Osaka block size limit of 10 MiB
-            // if inclusion of the transaction puts the block size over the size limit
-            // we don't add any more txs to the payload.
-            let potential_rlp_block_size =
-                context.payload_size + head_tx.encode_canonical_len() as u64;
+            // Check adding a transaction wouldn't exceed the Osaka block size limit (EIP-7934).
+            // `length` is the size inside the block body, where a typed transaction is wrapped
+            // in an RLP string, so it is larger than the canonical encoding.
+            let potential_rlp_block_size = context.payload_size + head_tx.tx.length() as u64;
             if context
                 .chain_config()
                 .is_osaka_activated(context.payload.header.timestamp)
                 && potential_rlp_block_size > MAX_RLP_BLOCK_SIZE
             {
-                break;
+                debug!(
+                    "Skipping transaction: {}, no block space left",
+                    head_tx.tx.hash(&NativeCrypto)
+                );
+                // Skip all txs from this account; a smaller one from another may still fit.
+                txs.pop();
+                continue;
             }
-            context.payload_size = potential_rlp_block_size;
 
             // TODO: maybe fetch hash too when filtering mempool so we don't have to compute it here (we can do this in the same refactor as adding timestamp)
             let tx_hash = head_tx.tx.hash(&NativeCrypto);
@@ -3038,7 +3050,11 @@ impl Blockchain {
             let is_frame = head_tx.tx_type() == TxType::Frame;
 
             match self.apply_tx_to_payload_inner(head_tx, context, evict_from_mempool) {
-                Ok(()) => txs.shift()?,
+                Ok(()) => {
+                    // Charged only now: a rejected transaction takes no space in the block.
+                    context.payload_size = potential_rlp_block_size;
+                    txs.shift()?
+                }
                 Err(e) => {
                     // Route cooperative cancellation / deadline expiry around the
                     // transaction-invalid/eviction path.
@@ -6540,5 +6556,224 @@ mod payload_lifecycle_tests {
                 .cancel_and_drain_payload_builds_with_tracker(&tracker, Duration::from_secs(2))
                 .await
         );
+    }
+}
+
+/// Tests for the EIP-7934 block size budget in `fill_transactions`.
+#[cfg(test)]
+mod block_size_limit_tests {
+    use super::*;
+    use ethrex_common::types::{
+        EIP1559Transaction, ELASTICITY_MULTIPLIER, Genesis, GenesisAccount, TxKind,
+    };
+    use ethrex_storage::EngineType;
+    use std::path::Path;
+
+    /// Enough gas for the block size to be the only limit the builder can reach.
+    const BLOCK_GAS_LIMIT: u64 = 1_000_000_000;
+    /// About the largest calldata the mempool accepts (`MAX_TX_SIZE` is 128 KiB).
+    const LARGE_CALLDATA: usize = 127 * 1024;
+    const HIGH_TIP: u64 = 100;
+    const LOW_TIP: u64 = 1;
+
+    /// A transaction with `calldata_len` zero bytes. Its signature is synthetic, so every
+    /// distinct transaction recovers to a different sender.
+    fn tx(chain_id: u64, nonce: u64, tip: u64, calldata_len: usize, salt: u64) -> Transaction {
+        Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id,
+            nonce,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: 1_000_000_000_000,
+            // Covers the Amsterdam calldata floor (EIP-7976), 64 gas per byte.
+            gas_limit: 10_000_000,
+            to: TxKind::Call(Address::from_low_u64_be(0xdead)),
+            value: U256::from(salt),
+            data: vec![0; calldata_len].into(),
+            signature_r: U256::one(),
+            signature_s: U256::one(),
+            ..Default::default()
+        })
+    }
+
+    /// Builds a payload at `fork` on a chain that funds the sender of every transaction in
+    /// `make_txs(chain_id, empty_block_len)`, with those transactions in the mempool.
+    async fn build(
+        fork: Fork,
+        make_txs: impl Fn(u64, usize) -> Vec<Transaction>,
+    ) -> (Vec<Transaction>, Block) {
+        let path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let mut genesis = Genesis::try_from(path).expect("load genesis");
+        genesis.gas_limit = BLOCK_GAS_LIMIT;
+        genesis.config.osaka_time = (fork >= Fork::Osaka).then_some(0);
+        genesis.config.amsterdam_time = (fork >= Fork::Amsterdam).then_some(0);
+        genesis.slot_number = (fork >= Fork::Amsterdam).then_some(0);
+        let chain_id = genesis.config.chain_id;
+
+        let template = |genesis_hash, store: &Store| {
+            let args = BuildPayloadArgs {
+                parent: genesis_hash,
+                timestamp: 100,
+                fee_recipient: Address::from_low_u64_be(0xfeed),
+                random: H256::zero(),
+                withdrawals: Some(vec![]),
+                beacon_root: Some(H256::zero()),
+                slot_number: (fork >= Fork::Amsterdam).then_some(1),
+                version: if fork >= Fork::Amsterdam { 4 } else { 3 },
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: BLOCK_GAS_LIMIT,
+            };
+            create_payload(&args, store, Bytes::new()).expect("create payload")
+        };
+
+        // The allocation does not change the length of the empty block.
+        let empty_block_len = {
+            let mut store = Store::new("", EngineType::InMemory).expect("create store");
+            store
+                .add_initial_state(genesis.clone())
+                .await
+                .expect("add genesis");
+            let parent = store.get_block_header(0).expect("read").expect("genesis");
+            template(parent.hash(), &store).length()
+        };
+        let txs = make_txs(chain_id, empty_block_len);
+        let senders: Vec<Address> = txs
+            .iter()
+            .map(|tx| tx.sender(&NativeCrypto).expect("recover sender"))
+            .collect();
+        for sender in &senders {
+            genesis.alloc.insert(
+                *sender,
+                GenesisAccount {
+                    code: Bytes::new(),
+                    storage: BTreeMap::new(),
+                    balance: U256::from(10).pow(20.into()),
+                    nonce: 0,
+                },
+            );
+        }
+
+        let mut store = Store::new("", EngineType::InMemory).expect("create store");
+        store.add_initial_state(genesis).await.expect("add genesis");
+        let parent = store.get_block_header(0).expect("read").expect("genesis");
+        let blockchain = Blockchain::default_with_store(store.clone());
+        for (tx, sender) in txs.iter().zip(senders) {
+            blockchain
+                .mempool
+                .add_transaction(
+                    tx.hash(&NativeCrypto),
+                    sender,
+                    MempoolTransaction::new(tx.clone(), sender),
+                    None,
+                    None,
+                )
+                .expect("add tx to mempool");
+        }
+        let payload = blockchain
+            .build_payload(template(parent.hash(), &store))
+            .expect("build payload")
+            .payload;
+        (txs, payload)
+    }
+
+    fn contains(block: &Block, tx: &Transaction) -> bool {
+        let hash = tx.hash(&NativeCrypto);
+        block
+            .body
+            .transactions
+            .iter()
+            .any(|included| included.hash(&NativeCrypto) == hash)
+    }
+
+    /// Transactions that fail execution take no space in the block, so however many the
+    /// mempool holds they must not use up the size budget of the ones that can be included.
+    #[tokio::test]
+    async fn rejected_transactions_do_not_use_block_space() {
+        let (txs, block) = build(Fork::Osaka, |chain_id, _| {
+            // Nonce gap: the account nonce is 0.
+            let mut txs: Vec<_> = (0..70)
+                .map(|salt| tx(chain_id, 1, HIGH_TIP, LARGE_CALLDATA, salt))
+                .collect();
+            // Large too, so it does not fit in what is left if the others are counted.
+            txs.push(tx(chain_id, 0, LOW_TIP, LARGE_CALLDATA, 0));
+            txs
+        })
+        .await;
+
+        let (valid, gapped) = txs.split_last().expect("txs");
+        let gapped_size: usize = gapped.iter().map(|tx| tx.length()).sum();
+        assert!(
+            gapped_size as u64 > MAX_RLP_BLOCK_SIZE,
+            "the rejected transactions must exceed the limit on their own"
+        );
+        assert!(
+            contains(&block, valid),
+            "the valid transaction was left out"
+        );
+        assert_eq!(block.body.transactions.len(), 1);
+    }
+
+    /// A transaction too large for the space left is skipped, not the end of the block.
+    #[tokio::test]
+    async fn smaller_transaction_is_included_after_an_oversized_one() {
+        let (txs, block) = build(Fork::Osaka, |chain_id, _| {
+            let mut txs: Vec<_> = (0..70)
+                .map(|salt| tx(chain_id, 0, HIGH_TIP, LARGE_CALLDATA, salt))
+                .collect();
+            txs.push(tx(chain_id, 0, LOW_TIP, 0, 0));
+            txs
+        })
+        .await;
+
+        let (small, large) = txs.split_last().expect("txs");
+        assert!(
+            large.iter().any(|tx| !contains(&block, tx)),
+            "the large transactions must not all fit"
+        );
+        assert!(
+            contains(&block, small),
+            "the small transaction was left out"
+        );
+        assert!(block.length() as u64 <= MAX_RLP_BLOCK_SIZE);
+    }
+
+    /// The limit applies to the RLP of the finished block, which is larger than the empty
+    /// block plus the canonical encodings. Transactions that reach the limit exactly by that
+    /// count do not all fit, and including them makes a block every client rejects.
+    #[tokio::test]
+    async fn finished_block_stays_within_the_size_limit() {
+        for fork in [Fork::Osaka, Fork::Amsterdam] {
+            let (txs, block) = build(fork, |chain_id, empty_block_len| {
+                let mut txs: Vec<_> = (0..64)
+                    .map(|salt| tx(chain_id, 0, HIGH_TIP, LARGE_CALLDATA, salt))
+                    .collect();
+                let used = empty_block_len
+                    + txs
+                        .iter()
+                        .map(Transaction::encode_canonical_len)
+                        .sum::<usize>();
+                let left = MAX_RLP_BLOCK_SIZE as usize - used;
+                // The calldata that makes the last transaction exactly `left` bytes long.
+                let overhead = tx(chain_id, 0, LOW_TIP, left, 0).encode_canonical_len() - left;
+                let last = tx(chain_id, 0, LOW_TIP, left - overhead, 0);
+                assert_eq!(last.encode_canonical_len(), left);
+                txs.push(last);
+                txs
+            })
+            .await;
+
+            let block_size = block.length() as u64;
+            assert!(
+                block_size <= MAX_RLP_BLOCK_SIZE,
+                "{fork:?}: built a block of {block_size} bytes, over {MAX_RLP_BLOCK_SIZE}"
+            );
+            assert_eq!(
+                block.body.transactions.len(),
+                txs.len() - 1,
+                "{fork:?}: only the last transaction does not fit"
+            );
+        }
     }
 }
