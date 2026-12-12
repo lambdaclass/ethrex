@@ -437,17 +437,18 @@ pub(crate) struct FeeHistoryBlockEntry {
     pub(crate) base_fee_per_blob_gas: U256,
     pub(crate) gas_used_ratio: f64,
     pub(crate) blob_gas_used_ratio: f64,
-    /// The effective priority fees of the block's transactions, sorted, once a fee history
-    /// with rewards has read the block's body.
-    pub(crate) sorted_priority_fees: Option<Arc<[u64]>>,
+    /// Each of the block's transactions as its effective priority fee per gas and the gas
+    /// its receipt records, sorted by fee, once a fee history with rewards has read the
+    /// block's body and receipts.
+    pub(crate) sorted_tips: Option<Arc<[(U256, u64)]>>,
 }
 
 impl FeeHistoryBlockEntry {
     fn weight(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(
-            self.sorted_priority_fees
+            self.sorted_tips
                 .as_ref()
-                .map_or(0, |fees| fees.len() * std::mem::size_of::<u64>()),
+                .map_or(0, |tips| tips.len() * std::mem::size_of::<(U256, u64)>()),
         )
     }
 }
@@ -1533,32 +1534,27 @@ mod tests {
         assert_eq!(cache.cached_transaction(&b, 0).unwrap(), "b0");
         assert!(cache.cached_transaction(&b, 1).is_none());
 
-        let entry = |base_fee_per_gas, fees: Option<Vec<u64>>| {
+        let entry = |base_fee_per_gas, tips: Option<Vec<(U256, u64)>>| {
             Arc::new(FeeHistoryBlockEntry {
                 base_fee_per_gas,
                 base_fee_per_blob_gas: U256::from(base_fee_per_gas),
                 gas_used_ratio: 0.5,
                 blob_gas_used_ratio: 0.25,
-                sorted_priority_fees: fees.map(Arc::from),
+                sorted_tips: tips.map(Arc::from),
             })
         };
+        let tip = |fee: u64| (U256::from(fee), 21_000);
         cache.insert_fee_history(a, entry(1, None));
-        cache.insert_fee_history(b, entry(2, Some(vec![1, 2, 3])));
-        assert!(
-            cache
-                .cached_fee_history(&a)
-                .unwrap()
-                .sorted_priority_fees
-                .is_none()
-        );
-        cache.insert_fee_history(a, entry(1, Some(vec![4])));
+        cache.insert_fee_history(b, entry(2, Some(vec![tip(1), tip(2), tip(3)])));
+        assert!(cache.cached_fee_history(&a).unwrap().sorted_tips.is_none());
+        cache.insert_fee_history(a, entry(1, Some(vec![tip(4)])));
         let upgraded = cache.cached_fee_history(&a).unwrap();
-        assert_eq!(upgraded.sorted_priority_fees.as_deref(), Some(&[4][..]));
+        assert_eq!(upgraded.sorted_tips.as_deref(), Some(&[tip(4)][..]));
         assert_eq!(cache.cached_fee_history(&b).unwrap().base_fee_per_gas, 2);
-        // An entry is charged for its fees.
+        // An entry is charged for its tips.
         assert_eq!(
-            entry(0, Some(vec![0; 10])).weight(),
-            entry(0, None).weight() + 10 * std::mem::size_of::<u64>()
+            entry(0, Some(vec![tip(0); 10])).weight(),
+            entry(0, None).weight() + 10 * std::mem::size_of::<(U256, u64)>()
         );
     }
 

@@ -8,8 +8,8 @@ use ethrex_common::{
     constants::GAS_PER_BLOB,
     types::{
         BlockHash, BlockHeader, BlockNumber, ChainConfig, ELASTICITY_MULTIPLIER, Fork,
-        ForkBlobSchedule, Transaction, calc_excess_blob_gas, calculate_base_fee_per_blob_gas,
-        calculate_base_fee_per_gas,
+        ForkBlobSchedule, Receipt, Transaction, calc_excess_blob_gas,
+        calculate_base_fee_per_blob_gas, calculate_base_fee_per_gas,
     },
 };
 use serde::Serialize;
@@ -18,7 +18,7 @@ use tracing::debug;
 
 use crate::{
     cache::{FeeHistoryBlockEntry, RpcResultCache, map_each_in_order},
-    eth::block::{get_block_body, pruned_history, run_build},
+    eth::block::{ensure_receipts_retained, get_block_body, pruned_history, run_build},
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler},
     types::block_identifier::BlockIdentifier,
@@ -43,7 +43,7 @@ const PARALLEL_FILL_MIN_BLOCKS: usize = 16;
 pub struct FeeHistoryRequest {
     pub block_count: u64,
     pub newest_block: BlockIdentifier,
-    pub reward_percentiles: Vec<f32>,
+    pub reward_percentiles: Vec<f64>,
 }
 
 #[derive(Serialize, Default, Clone, Debug)]
@@ -54,7 +54,9 @@ pub struct FeeHistoryResponse {
     pub base_fee_per_blob_gas: Vec<String>,
     pub gas_used_ratio: Vec<f64>,
     pub blob_gas_used_ratio: Vec<f64>,
-    pub reward: Vec<Vec<String>>,
+    /// Left out when no reward percentile is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reward: Option<Vec<Vec<String>>>,
 }
 
 // Implemented by reading:
@@ -66,9 +68,10 @@ impl RpcHandler for FeeHistoryRequest {
         let params = params
             .as_ref()
             .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
-        if params.len() != 3 {
+        // `rewardPercentiles` is optional: absent or `null`, no reward is requested.
+        if !(2..=3).contains(&params.len()) {
             return Err(RpcErr::BadParams(format!(
-                "Expected 3 params, got {}",
+                "Expected 2 or 3 params, got {}",
                 params.len()
             )));
         };
@@ -79,7 +82,12 @@ impl RpcHandler for FeeHistoryRequest {
                 "Too large block_count parameter".to_owned(),
             ));
         }
-        let rp: Vec<f32> = serde_json::from_str(params[2].get())?;
+        let rp: Vec<f64> = match params.get(2) {
+            Some(percentiles) => {
+                serde_json::from_str::<Option<Vec<f64>>>(percentiles.get())?.unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
         // NOTE: This check is offspec
         if rp.len() > MAX_PERCENTILE_ARRAY_LEN {
             return Err(RpcErr::BadParams(format!(
@@ -121,10 +129,10 @@ impl FeeHistoryRequest {
     /// The request's fee history, handed to `finish`.
     ///
     /// Each block's fields are kept by its hash (see [`crate::cache`]), its rewards' sorted
-    /// fees too once asked for. A short history all of whose blocks are kept is answered in
+    /// tips too once asked for. A short history all of whose blocks are kept is answered in
     /// place. Any other history of more than one block, or with rewards, is read, computed
-    /// and finished on a blocking thread once a build permit is free, so its header and
-    /// body reads, its sorts and its serialization stay off the async workers; there the
+    /// and finished on a blocking thread once a build permit is free, so its header, body
+    /// and receipt reads, its sorts and its serialization stay off the async workers; there the
     /// entries missing are built, in parallel when many are, and kept.
     async fn fee_history<T: Send + 'static>(
         &self,
@@ -138,7 +146,10 @@ impl FeeHistoryRequest {
         );
 
         if self.block_count == 0 {
-            return finish(FeeHistoryResponse::default());
+            return finish(FeeHistoryResponse {
+                oldest_block: "0x0".to_owned(),
+                ..Default::default()
+            });
         }
 
         let (start_block, end_block) = get_range(
@@ -169,16 +180,25 @@ impl FeeHistoryRequest {
                 reward_percentiles: self.reward_percentiles.clone(),
                 gas_ceil: context.gas_ceil,
             };
-            let missing_body =
+            let missing =
                 match run_build(context, inline, move || Ok(fill.run()?.map(finish))).await? {
                     Ok(output) => return output,
                     Err(block_number) => block_number,
                 };
             // Read as `get_block_body` reads a body it cannot find: pruned history is an
             // error, and backfill may have stored it since, which a second scan then sees.
-            if retried || get_block_body(storage, missing_body).await?.is_none() {
+            if get_block_body(storage, missing).await?.is_none() {
                 return Err(RpcErr::Internal(format!(
-                    "Could not get body for block {missing_body}"
+                    "Could not get body for block {missing}"
+                )));
+            }
+            // With its body stored, the block lacks the receipts the rewards weigh by: pruned
+            // history at or below the earliest block, a snap pivot stored without them, as
+            // the receipt methods report it, and missing data above it.
+            if retried {
+                ensure_receipts_retained(storage, missing).await?;
+                return Err(RpcErr::Internal(format!(
+                    "Could not get receipts for block {missing}"
                 )));
             }
             retried = true;
@@ -187,14 +207,14 @@ impl FeeHistoryRequest {
 }
 
 /// The fee history of blocks `start_block..=end_block` if every block's entry is kept, with
-/// its sorted fees when `reward_percentiles` asks for rewards, and the history is short
+/// its sorted tips when `reward_percentiles` asks for rewards, and the history is short
 /// enough to answer in place; `None` otherwise, for the full computation to answer.
 fn in_place_fee_history(
     storage: &Store,
     cache: &RpcResultCache,
     start_block: BlockNumber,
     end_block: BlockNumber,
-    reward_percentiles: &[f32],
+    reward_percentiles: &[f64],
     gas_ceil: u64,
 ) -> Result<Option<FeeHistoryResponse>, RpcErr> {
     let block_count = end_block - start_block + 1;
@@ -211,7 +231,7 @@ fn in_place_fee_history(
         };
         let Some(entry) = cache
             .cached_fee_history(&hash)
-            .filter(|entry| !need_rewards || entry.sorted_priority_fees.is_some())
+            .filter(|entry| !need_rewards || entry.sorted_tips.is_some())
         else {
             return Ok(None);
         };
@@ -243,14 +263,14 @@ struct FeeHistoryFill {
     cache: Arc<RpcResultCache>,
     start_block: BlockNumber,
     end_block: BlockNumber,
-    reward_percentiles: Vec<f32>,
+    reward_percentiles: Vec<f64>,
     gas_ceil: u64,
 }
 
 impl FeeHistoryFill {
     /// The fee history of blocks `start_block..=end_block`, or the first block whose body
-    /// the rewards need and the store does not hold, as [`FeeHistoryScan::run`] gives
-    /// them. Each block's entry is taken from the cache when kept, with its sorted fees if
+    /// or receipts the rewards need and the store does not hold, as [`FeeHistoryScan::run`]
+    /// gives them. Each block's entry is taken from the cache when kept, with its sorted tips if
     /// rewards are asked for, and otherwise read, on the build pool when many are, and
     /// kept. Reads the store on the calling thread, so call from a blocking context.
     fn run(self) -> Result<Result<FeeHistoryResponse, BlockNumber>, RpcErr> {
@@ -270,7 +290,7 @@ impl FeeHistoryFill {
             let hash = storage.get_canonical_block_hash_sync(block_number)?;
             let kept = hash
                 .and_then(|hash| cache.cached_fee_history(&hash))
-                .filter(|entry| !need_rewards || entry.sorted_priority_fees.is_some());
+                .filter(|entry| !need_rewards || entry.sorted_tips.is_some());
             if kept.is_none() {
                 missing.push((block_number, hash));
             }
@@ -328,8 +348,8 @@ fn missing_header(block_number: BlockNumber) -> RpcErr {
 }
 
 /// The fee history entry of block `block_number`, whose canonical hash is `hash`, read from
-/// its header and, when `need_rewards`, from its body, with its hash; or the block's number
-/// when its body is needed and not stored.
+/// its header and, when `need_rewards`, from its body and receipts, with its hash; or the
+/// block's number when its body or receipts are needed and not stored.
 fn fee_history_entry(
     storage: &Store,
     config: &ChainConfig,
@@ -352,11 +372,19 @@ fn fee_history_entry(
     };
     let blob_schedule = blob_schedule_opt.unwrap_or_default();
     let base_fee_per_gas = header.base_fee_per_gas.unwrap_or_default();
-    let sorted_priority_fees = if need_rewards {
+    let sorted_tips = if need_rewards {
         let Some(body) = storage.get_block_body_by_hash_sync(hash)? else {
             return Ok(Err(block_number));
         };
-        Some(sorted_priority_fees(&body.transactions, base_fee_per_gas).into())
+        let receipts = if body.transactions.is_empty() {
+            Vec::new()
+        } else {
+            storage.get_receipts_for_block_sync(&hash)?
+        };
+        let Some(tips) = sorted_tips(&body.transactions, &receipts, base_fee_per_gas) else {
+            return Ok(Err(block_number));
+        };
+        Some(tips.into())
     } else {
         None
     };
@@ -370,7 +398,7 @@ fn fee_history_entry(
             ),
             gas_used_ratio: header.gas_used as f64 / header.gas_limit as f64,
             blob_gas_used_ratio,
-            sorted_priority_fees,
+            sorted_tips,
         },
     )))
 }
@@ -382,7 +410,7 @@ fn fee_history_response(
     oldest_block: BlockNumber,
     entries: &[Arc<FeeHistoryBlockEntry>],
     end_header: &BlockHeader,
-    reward_percentiles: &[f32],
+    reward_percentiles: &[f64],
     gas_ceil: u64,
 ) -> Result<FeeHistoryResponse, RpcErr> {
     let blob_schedule = config
@@ -393,20 +421,18 @@ fn fee_history_response(
         project_next_block_base_fee_values(end_header, blob_schedule, fork, gas_ceil)?;
     let u64_to_hex_str = |x: u64| format!("0x{x:x}");
     let u256_to_hex_str = |x: U256| format!("{x:#x}");
-    let reward = if reward_percentiles.is_empty() {
-        Vec::new()
-    } else {
+    let reward = (!reward_percentiles.is_empty()).then(|| {
         entries
             .iter()
             .map(|entry| {
-                let fees = entry.sorted_priority_fees.as_deref().unwrap_or_default();
-                percentiles_of(fees, reward_percentiles)
+                let tips = entry.sorted_tips.as_deref().unwrap_or_default();
+                percentiles_of(tips, reward_percentiles)
                     .into_iter()
-                    .map(u64_to_hex_str)
+                    .map(u256_to_hex_str)
                     .collect()
             })
             .collect()
-    };
+    });
     Ok(FeeHistoryResponse {
         oldest_block: u64_to_hex_str(oldest_block),
         base_fee_per_gas: entries
@@ -430,46 +456,71 @@ fn fee_history_response(
     })
 }
 
-/// The effective priority fees of `transactions` in a block whose base fee is
-/// `base_fee_per_gas`, sorted.
-fn sorted_priority_fees(transactions: &[Transaction], base_fee_per_gas: u64) -> Vec<u64> {
-    let mut fees: Vec<u64> = transactions
+/// Each of `transactions`, in a block whose base fee is `base_fee_per_gas`, as its effective
+/// priority fee per gas, the price it pays per gas less the base fee for every type, with
+/// the gas its receipt records (the growth of the cumulative gas used), sorted by fee.
+/// `None` when `receipts` does not hold one receipt per transaction.
+fn sorted_tips(
+    transactions: &[Transaction],
+    receipts: &[Receipt],
+    base_fee_per_gas: u64,
+) -> Option<Vec<(U256, u64)>> {
+    if receipts.len() != transactions.len() {
+        return None;
+    }
+    let mut cumulative_gas_used = 0;
+    let mut tips: Vec<(U256, u64)> = transactions
         .iter()
-        .map(|transaction| match transaction {
-            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => 0,
-            Transaction::EIP1559Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::EIP4844Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::EIP7702Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::PrivilegedL2Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::FeeTokenTransaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::FrameTransaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+        .zip(receipts)
+        .map(|(transaction, receipt)| {
+            let gas_used = receipt
+                .cumulative_gas_used
+                .saturating_sub(cumulative_gas_used);
+            cumulative_gas_used = receipt.cumulative_gas_used;
+            // A fee cap below the base fee, which no included transaction has, pays no tip.
+            let tip = transaction
+                .effective_gas_tip(Some(base_fee_per_gas))
+                .unwrap_or_default();
+            (tip, gas_used)
         })
         .collect();
-    fees.sort();
-    fees
+    tips.sort_by_key(|&(tip, _)| tip);
+    Some(tips)
 }
 
-/// The fee at each of `percentiles` among the `sorted` fees of a block, `0` for a block
-/// without transactions.
-fn percentiles_of(sorted: &[u64], percentiles: &[f32]) -> Vec<u64> {
-    let t_len = sorted.len() as f32;
+/// The tip at each of `percentiles` of a block whose transactions are `sorted` by tip, each
+/// with its gas used: the tip of the first transaction at which the gas used so far reaches
+/// the percentile of the gas all of them used, or of the last one when none before it does.
+/// The gas used so far is compared against the `f64` threshold
+/// `(total_gas_used as f64 * percentile) / 100.0`, multiplied before dividing: `0.1` of
+/// 21,000,000 gas is exactly 21,000 that way.
+/// `0` for a block without transactions.
+fn percentiles_of(sorted: &[(U256, u64)], percentiles: &[f64]) -> Vec<U256> {
+    let Some(last) = sorted.len().checked_sub(1) else {
+        return vec![U256::zero(); percentiles.len()];
+    };
+    let total_gas_used = sorted.iter().fold(0_u64, |total, &(_, gas_used)| {
+        total.saturating_add(gas_used)
+    });
+    // One walk serves increasing percentiles, as the request has them; a lower one, which
+    // only a request built in place can hold, starts over.
+    let mut index = 0;
+    let mut gas_used_so_far = sorted[0].1;
+    let mut previous = f64::NEG_INFINITY;
     percentiles
         .iter()
-        .map(|x: &f32| {
-            let i = (x * t_len / 100_f32) as usize;
-            sorted.get(i).copied().unwrap_or_default()
+        .map(|&percentile| {
+            if percentile < previous {
+                index = 0;
+                gas_used_so_far = sorted[0].1;
+            }
+            previous = percentile;
+            let threshold = (total_gas_used as f64 * percentile) / 100.0;
+            while (gas_used_so_far as f64) < threshold && index < last {
+                index += 1;
+                gas_used_so_far = gas_used_so_far.saturating_add(sorted[index].1);
+            }
+            sorted[index].0
         })
         .collect()
 }
@@ -482,14 +533,15 @@ struct FeeHistoryScan {
     config: ChainConfig,
     start_block: BlockNumber,
     end_block: BlockNumber,
-    reward_percentiles: Vec<f32>,
+    reward_percentiles: Vec<f64>,
     gas_ceil: u64,
 }
 
 #[cfg(test)]
 impl FeeHistoryScan {
     /// The fee history of blocks `start_block..=end_block`, or the first block whose body
-    /// the rewards need and the store does not hold. Reads the store on the calling thread.
+    /// or receipts the rewards need and the store does not hold. Reads the store on the
+    /// calling thread.
     fn run(self) -> Result<Result<FeeHistoryResponse, BlockNumber>, RpcErr> {
         let Self {
             storage,
@@ -505,7 +557,7 @@ impl FeeHistoryScan {
         let mut base_fee_per_blob_gas = vec![U256::zero(); block_count + 1];
         let mut gas_used_ratio = vec![0_f64; block_count];
         let mut blob_gas_used_ratio = vec![0_f64; block_count];
-        let mut reward = Vec::<Vec<u64>>::with_capacity(block_count);
+        let mut reward = Vec::<Vec<U256>>::with_capacity(block_count);
 
         for block_number in start_block..=end_block {
             let idx: usize = (block_number - start_block) as usize;
@@ -543,18 +595,22 @@ impl FeeHistoryScan {
                 (base_fee_per_gas[idx + 1], base_fee_per_blob_gas[idx + 1]) =
                     project_next_block_base_fee_values(&header, blob_schedule, fork, gas_ceil)?;
             }
-            // Only the rewards need the block's transactions, so its body is read
+            // Only the rewards need the block's transactions and receipts, so they are read
             // only when percentiles are requested.
             if !reward_percentiles.is_empty() {
-                let body = match storage.get_canonical_block_hash_sync(block_number)? {
-                    Some(block_hash) => storage.get_block_body_by_hash_sync(block_hash)?,
-                    None => None,
-                };
-                let Some(body) = body else {
+                let Some(block_hash) = storage.get_canonical_block_hash_sync(block_number)? else {
                     return Ok(Err(block_number));
                 };
+                let Some(body) = storage.get_block_body_by_hash_sync(block_hash)? else {
+                    return Ok(Err(block_number));
+                };
+                let receipts = storage.get_receipts_for_block_sync(&block_hash)?;
+                if receipts.len() != body.transactions.len() {
+                    return Ok(Err(block_number));
+                }
                 reward.push(calculate_percentiles_for_block(
                     Block::new(header, body),
+                    &receipts,
                     &reward_percentiles,
                 ));
             }
@@ -571,10 +627,12 @@ impl FeeHistoryScan {
                 .collect(),
             gas_used_ratio,
             blob_gas_used_ratio,
-            reward: reward
-                .into_iter()
-                .map(|v| v.into_iter().map(u64_to_hex_str).collect())
-                .collect(),
+            reward: (!reward_percentiles.is_empty()).then(|| {
+                reward
+                    .into_iter()
+                    .map(|v| v.into_iter().map(u256_to_hex_str).collect())
+                    .collect()
+            }),
         }))
     }
 }
@@ -638,44 +696,46 @@ async fn get_range(
     Ok((start_block_num, finish_block_num))
 }
 
+/// The rewards of `block`, whose receipts are `receipts`, at `percentiles`, computed one
+/// percentile at a time: each transaction's tip is its fee cap less the base fee, capped by
+/// its tip cap, weighted by the gas its receipt records; a percentile takes the tip of the
+/// first transaction, in increasing tip order, at which the gas so far reaches that share
+/// of the receipts' total, or the last tip.
 #[cfg(test)]
-fn calculate_percentiles_for_block(block: Block, percentiles: &[f32]) -> Vec<u64> {
-    let base_fee_per_gas = block.header.base_fee_per_gas.unwrap_or_default();
-    let mut effective_priority_fees: Vec<u64> = block
+fn calculate_percentiles_for_block(
+    block: Block,
+    receipts: &[Receipt],
+    percentiles: &[f64],
+) -> Vec<U256> {
+    let base_fee_per_gas = U256::from(block.header.base_fee_per_gas.unwrap_or_default());
+    let mut previous_cumulative = 0;
+    let mut tips: Vec<(U256, u64)> = block
         .body
         .transactions
-        .into_iter()
-        .map(|t: Transaction| match t {
-            Transaction::LegacyTransaction(_) | Transaction::EIP2930Transaction(_) => 0,
-            Transaction::EIP1559Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::EIP4844Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::EIP7702Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::PrivilegedL2Transaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::FeeTokenTransaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
-            Transaction::FrameTransaction(t) => t
-                .max_priority_fee_per_gas
-                .min(t.max_fee_per_gas.saturating_sub(base_fee_per_gas)),
+        .iter()
+        .zip(receipts)
+        .map(|(transaction, receipt)| {
+            let gas_used = receipt.cumulative_gas_used - previous_cumulative;
+            previous_cumulative = receipt.cumulative_gas_used;
+            let above_base_fee = transaction.gas_fee_cap().saturating_sub(base_fee_per_gas);
+            (above_base_fee.min(transaction.gas_tip_cap()), gas_used)
         })
         .collect();
-
-    effective_priority_fees.sort();
-    let t_len = effective_priority_fees.len() as f32;
+    tips.sort_by_key(|&(tip, _)| tip);
+    let total: u64 = tips.iter().map(|&(_, gas_used)| gas_used).sum();
 
     percentiles
         .iter()
-        .map(|x: &f32| {
-            let i = (x * t_len / 100_f32) as usize;
-            effective_priority_fees.get(i).cloned().unwrap_or_default()
+        .map(|&percentile| {
+            let share = total as f64 * percentile / 100.0;
+            let mut so_far = 0;
+            for (position, &(tip, gas_used)) in tips.iter().enumerate() {
+                so_far += gas_used;
+                if so_far as f64 >= share || position + 1 == tips.len() {
+                    return tip;
+                }
+            }
+            U256::zero()
         })
         .collect()
 }
@@ -684,9 +744,40 @@ fn calculate_percentiles_for_block(block: Block, percentiles: &[f32]) -> Vec<u64
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::test_utils::{add_eip1559_tx_blocks, default_context_with_storage, setup_store};
+    use crate::test_utils::{
+        add_eip1559_tx_blocks, default_context_with_storage, raw_params, setup_store,
+    };
+    use ethrex_common::types::BlockBody;
 
-    async fn fee_history(context: &RpcApiContext, reward_percentiles: Vec<f32>) -> Value {
+    /// Receipts for `transactions`, the transaction at each index using `gas_used(index)`.
+    fn receipts_for(transactions: &[Transaction], gas_used: impl Fn(usize) -> u64) -> Vec<Receipt> {
+        let mut cumulative_gas_used = 0;
+        transactions
+            .iter()
+            .enumerate()
+            .map(|(index, transaction)| {
+                cumulative_gas_used += gas_used(index);
+                Receipt::new(transaction.tx_type(), true, cumulative_gas_used, vec![])
+            })
+            .collect()
+    }
+
+    /// Stores receipts for the canonical blocks `numbers`, each transaction using 21000 gas.
+    async fn store_plain_receipts(storage: &Store, numbers: std::ops::RangeInclusive<u64>) {
+        for number in numbers {
+            let hash = storage
+                .get_canonical_block_hash_sync(number)
+                .unwrap()
+                .unwrap();
+            let body = storage.get_block_body(number).await.unwrap().unwrap();
+            storage
+                .add_receipts(hash, receipts_for(&body.transactions, |_| 21_000))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn fee_history(context: &RpcApiContext, reward_percentiles: Vec<f64>) -> Value {
         FeeHistoryRequest {
             block_count: 5,
             newest_block: BlockIdentifier::Number(5),
@@ -703,6 +794,7 @@ mod tests {
     async fn rewards_only_add_the_reward_field() {
         let storage = setup_store().await;
         add_eip1559_tx_blocks(&storage, 5, 10).await;
+        store_plain_receipts(&storage, 1..=5).await;
         let context = default_context_with_storage(storage).await;
 
         let without_rewards = fee_history(&context, vec![]).await;
@@ -721,14 +813,9 @@ mod tests {
                 .iter()
                 .all(|block| block.as_array().unwrap().len() == 2)
         );
-        let mut without_rewards = without_rewards;
-        assert_eq!(
-            without_rewards
-                .as_object_mut()
-                .unwrap()
-                .remove("reward")
-                .unwrap(),
-            serde_json::json!([])
+        assert!(
+            without_rewards.get("reward").is_none(),
+            "no reward is requested, so the field is left out: {without_rewards}"
         );
         assert_eq!(without_rewards, with_rewards);
         assert_eq!(without_rewards["gasUsedRatio"].as_array().unwrap().len(), 5);
@@ -741,6 +828,7 @@ mod tests {
     async fn fee_history_matches_the_stored_blocks() {
         let storage = setup_store().await;
         add_eip1559_tx_blocks(&storage, 5, 10).await;
+        store_plain_receipts(&storage, 1..=5).await;
         let context = default_context_with_storage(storage.clone()).await;
         let percentiles = vec![10.0, 50.0, 90.0];
         for (block_count, reward_percentiles) in [
@@ -773,8 +861,13 @@ mod tests {
                 );
                 if !reward_percentiles.is_empty() {
                     let body = storage.get_block_body(number).await.unwrap().unwrap();
+                    let receipts = storage
+                        .get_receipts_for_block(&header.hash())
+                        .await
+                        .unwrap();
                     let rewards: Vec<String> = calculate_percentiles_for_block(
                         Block::new(header, body),
+                        &receipts,
                         &reward_percentiles,
                     )
                     .into_iter()
@@ -818,6 +911,14 @@ mod tests {
         }
     }
 
+    /// The receipts of `varied_transactions(number, tag)`, each transaction using a gas that
+    /// varies with its block and index, so the rewards weigh them differently.
+    fn varied_receipts(number: u64, tag: u8) -> Vec<Receipt> {
+        receipts_for(&varied_transactions(number, tag), |index| {
+            21_000 + (number * 7_919 + index as u64 * 104_729 + u64::from(tag) * 31) % 400_000
+        })
+    }
+
     /// The transactions of a block at `number`: none for some, legacy ones and EIP-1559
     /// ones with fees above and below the base fee for the others.
     fn varied_transactions(number: u64, tag: u8) -> Vec<Transaction> {
@@ -848,7 +949,6 @@ mod tests {
         tag: u8,
         headers_only: &[u64],
     ) -> Vec<(u64, BlockHash)> {
-        use ethrex_common::types::BlockBody;
         let mut canonical = Vec::new();
         for number in numbers {
             let block = Block::new(
@@ -859,11 +959,16 @@ mod tests {
                     withdrawals: Default::default(),
                 },
             );
-            canonical.push((number, block.hash()));
+            let hash = block.hash();
+            canonical.push((number, hash));
             if headers_only.contains(&number) {
                 storage.add_block_headers(vec![block.header]).await.unwrap();
             } else {
                 storage.add_block(block).await.unwrap();
+                storage
+                    .add_receipts(hash, varied_receipts(number, tag))
+                    .await
+                    .unwrap();
             }
         }
         let (head_number, head_hash) = *canonical.last().unwrap();
@@ -880,7 +985,7 @@ mod tests {
         context: &RpcApiContext,
         block_count: u64,
         newest: u64,
-        reward_percentiles: &[f32],
+        reward_percentiles: &[f64],
     ) -> Vec<u8> {
         let storage = &context.storage;
         let (start_block, end_block) = get_range(
@@ -910,7 +1015,7 @@ mod tests {
         context: &RpcApiContext,
         block_count: u64,
         newest: u64,
-        reward_percentiles: &[f32],
+        reward_percentiles: &[f64],
     ) -> Result<Vec<u8>, RpcErr> {
         let request = FeeHistoryRequest {
             block_count,
@@ -924,7 +1029,7 @@ mod tests {
     }
 
     /// The entries kept for blocks `from..=to`: how many there are, and how many of them
-    /// hold their sorted fees.
+    /// hold their sorted tips.
     fn kept_entries(context: &RpcApiContext, from: u64, to: u64) -> (usize, usize) {
         (from..=to).fold((0, 0), |(kept, with_fees), number| {
             let hash = context
@@ -935,7 +1040,7 @@ mod tests {
             match context.result_cache.cached_fee_history(&hash) {
                 Some(entry) => (
                     kept + 1,
-                    with_fees + usize::from(entry.sorted_priority_fees.is_some()),
+                    with_fees + usize::from(entry.sorted_tips.is_some()),
                 ),
                 None => (kept, with_fees),
             }
@@ -952,7 +1057,7 @@ mod tests {
         let storage = setup_store().await;
         store_fee_blocks(&storage, 1..=40, 0, &[]).await;
         let context = default_context_with_storage(storage).await;
-        let percentiles: Vec<f32> = vec![0.0, 10.0, 25.5, 50.0, 90.0, 99.9, 100.0];
+        let percentiles: Vec<f64> = vec![0.0, 10.0, 25.5, 50.0, 90.0, 99.9, 100.0];
 
         // Cold, 40 blocks missing at once, without rewards: kept without fees.
         assert_eq!(kept_entries(&context, 1, 40), (0, 0));
@@ -1008,7 +1113,7 @@ mod tests {
             );
         }
         // Too many reward values to answer in place, still answered from the entries.
-        let many: Vec<f32> = (0..100).map(|p| p as f32).collect();
+        let many: Vec<f64> = (0..100_u32).map(f64::from).collect();
         assert!(
             in_place_fee_history(
                 &context.storage,
@@ -1091,10 +1196,303 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            context
+                .storage
+                .add_receipts(hash, varied_receipts(number, 0))
+                .await
+                .unwrap();
         }
         assert_eq!(
             served(&context, 30, 30, &percentiles).await.unwrap(),
             uncached(&context, 30, 30, &percentiles).await
+        );
+    }
+
+    /// Stores `transactions` as canonical block `number`, with base fee `base_fee_per_gas`
+    /// and receipts where the transaction at each index used `gas_used[index]`; its receipts
+    /// are left out when `gas_used` is `None`.
+    async fn store_block(
+        storage: &Store,
+        number: u64,
+        base_fee_per_gas: u64,
+        transactions: Vec<Transaction>,
+        gas_used: Option<&[u64]>,
+    ) {
+        let block = Block::new(
+            BlockHeader {
+                number,
+                timestamp: number * 12,
+                base_fee_per_gas: Some(base_fee_per_gas),
+                gas_limit: 30_000_000,
+                gas_used: gas_used.map_or(0, |gas_used| gas_used.iter().sum()),
+                ..Default::default()
+            },
+            BlockBody {
+                transactions,
+                ommers: Default::default(),
+                withdrawals: Default::default(),
+            },
+        );
+        let hash = block.hash();
+        let receipts =
+            gas_used.map(|gas_used| receipts_for(&block.body.transactions, |i| gas_used[i]));
+        storage.add_block(block).await.unwrap();
+        if let Some(receipts) = receipts {
+            storage.add_receipts(hash, receipts).await.unwrap();
+        }
+        storage
+            .forkchoice_update(vec![], number, hash, None, None)
+            .await
+            .unwrap();
+    }
+
+    /// An EIP-1559 transaction paying `tip` above `base_fee_per_gas`.
+    fn tipping(base_fee_per_gas: u64, tip: u64) -> Transaction {
+        use ethrex_common::types::EIP1559Transaction;
+        Transaction::EIP1559Transaction(EIP1559Transaction {
+            max_fee_per_gas: base_fee_per_gas + tip,
+            max_priority_fee_per_gas: tip,
+            ..Default::default()
+        })
+    }
+
+    /// The `reward` the served fee history of `block_count` blocks up to `newest` holds.
+    async fn rewards(
+        context: &RpcApiContext,
+        block_count: u64,
+        newest: u64,
+        reward_percentiles: &[f64],
+    ) -> Value {
+        let raw = served(context, block_count, newest, reward_percentiles)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Value>(&raw).unwrap()["reward"].clone()
+    }
+
+    /// A legacy or EIP-2930 transaction SHALL report its gas price less the base fee as its
+    /// priority fee, as every other type reports its own, not 0, exactly even above `u64`.
+    #[tokio::test]
+    async fn every_transaction_type_pays_its_price_above_the_base_fee() {
+        use ethrex_common::types::{EIP2930Transaction, LegacyTransaction};
+        let storage = setup_store().await;
+        let huge_price = U256::from(u64::MAX) * 4;
+        store_block(
+            &storage,
+            1,
+            1_000,
+            vec![
+                Transaction::LegacyTransaction(LegacyTransaction {
+                    gas_price: U256::from(1_500),
+                    ..Default::default()
+                }),
+                Transaction::EIP2930Transaction(EIP2930Transaction {
+                    gas_price: U256::from(3_000),
+                    ..Default::default()
+                }),
+                tipping(1_000, 100),
+                Transaction::LegacyTransaction(LegacyTransaction {
+                    gas_price: huge_price,
+                    nonce: 1,
+                    ..Default::default()
+                }),
+            ],
+            Some(&[21_000; 4]),
+        )
+        .await;
+        let context = default_context_with_storage(storage).await;
+
+        // Tips in order: 100 (EIP-1559), 500 (legacy), 2000 (EIP-2930), the huge legacy one,
+        // each a quarter of the gas.
+        assert_eq!(
+            rewards(&context, 1, 1, &[0.0, 25.0, 50.0, 75.0, 100.0]).await,
+            serde_json::json!([[
+                "0x64",
+                "0x64",
+                "0x1f4",
+                "0x7d0",
+                format!("{:#x}", huge_price - 1_000)
+            ]])
+        );
+    }
+
+    /// The rewards SHALL be weighted by the gas each transaction's receipt records, not by
+    /// transaction count: one large transaction with a low tip holds most of the block's gas,
+    /// so it answers the median. `100` SHALL give the highest tip, never `0`.
+    #[tokio::test]
+    async fn rewards_are_weighted_by_the_gas_each_transaction_used() {
+        let storage = setup_store().await;
+        store_block(
+            &storage,
+            1,
+            1_000,
+            vec![tipping(1_000, 200), tipping(1_000, 1), tipping(1_000, 100)],
+            Some(&[21_000, 1_000_000, 21_000]),
+        )
+        .await;
+        let context = default_context_with_storage(storage).await;
+
+        // Sorted: tip 1 (1,000,000 gas), tip 100 (21,000), tip 200 (21,000), of 1,042,000.
+        // 97% is 1,010,740 gas, reached by the second; 99% is 1,031,580, by the third.
+        assert_eq!(
+            rewards(&context, 1, 1, &[0.0, 50.0, 97.0, 99.0, 100.0]).await,
+            serde_json::json!([["0x1", "0x1", "0x64", "0xc8", "0xc8"]])
+        );
+    }
+
+    /// A fractional percentile whose share of the gas is a whole amount SHALL stop at the
+    /// transaction whose gas reaches it: `0.1` of 21,000,000 gas is 21,000, the gas of the
+    /// lowest tip's transaction, so that tip answers, not the next one. Read as an `f32`,
+    /// `0.1` put the threshold at 21,000.0003 and answered 10.
+    #[test]
+    fn a_fractional_percentile_stops_where_its_share_is_reached() {
+        assert_eq!((21_000_000.0_f64 * 0.1) / 100.0, 21_000.0);
+        let sorted = [
+            (U256::from(1), 21_000),
+            (U256::from(10), 10_000_000),
+            (U256::from(20), 10_979_000),
+        ];
+        assert_eq!(percentiles_of(&sorted, &[0.1]), vec![U256::from(1)]);
+    }
+
+    /// The same boundary SHALL hold through the request: `0.1` parsed from the JSON
+    /// parameters and served from the stored block's receipts.
+    #[tokio::test]
+    async fn a_fractional_percentile_from_the_request_stops_where_its_share_is_reached() {
+        let storage = setup_store().await;
+        store_block(
+            &storage,
+            1,
+            1_000,
+            vec![tipping(1_000, 20), tipping(1_000, 1), tipping(1_000, 10)],
+            Some(&[10_979_000, 21_000, 10_000_000]),
+        )
+        .await;
+        let context = default_context_with_storage(storage).await;
+        let params = vec![
+            serde_json::json!("0x1"),
+            serde_json::json!("0x1"),
+            serde_json::json!([0.1]),
+        ];
+        let request = FeeHistoryRequest::parse(&raw_params(&Some(params))).unwrap();
+        let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+            panic!("expected a serialized result");
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap()["reward"],
+            serde_json::json!([["0x1"]])
+        );
+    }
+
+    /// A block without transactions SHALL reward 0 at every percentile, and a single
+    /// transaction SHALL give its tip at every percentile, 100 included.
+    #[tokio::test]
+    async fn empty_and_single_transaction_blocks_at_the_extremes() {
+        let storage = setup_store().await;
+        store_block(&storage, 1, 1_000, vec![], Some(&[])).await;
+        store_block(&storage, 2, 1_000, vec![tipping(1_000, 7)], Some(&[21_000])).await;
+        let context = default_context_with_storage(storage).await;
+
+        assert_eq!(
+            rewards(&context, 2, 2, &[0.0, 100.0]).await,
+            serde_json::json!([["0x0", "0x0"], ["0x7", "0x7"]])
+        );
+    }
+
+    /// `rewardPercentiles` SHALL be optional: absent, `null` or empty, no reward is asked for.
+    #[test]
+    fn reward_percentiles_are_optional() {
+        let parse = |params: Value| {
+            let Value::Array(params) = params else {
+                unreachable!("params are an array");
+            };
+            FeeHistoryRequest::parse(&raw_params(&Some(params)))
+        };
+        for params in [
+            serde_json::json!(["0x5", "latest"]),
+            serde_json::json!(["0x5", "latest", null]),
+            serde_json::json!(["0x5", "latest", []]),
+        ] {
+            let request = parse(params.clone()).unwrap();
+            assert!(request.reward_percentiles.is_empty(), "{params}");
+            assert_eq!(request.block_count, 5);
+        }
+        assert_eq!(
+            parse(serde_json::json!(["0x5", "latest", [25.0, 75.0]]))
+                .unwrap()
+                .reward_percentiles,
+            vec![25.0, 75.0]
+        );
+        for params in [
+            serde_json::json!(["0x5"]),
+            serde_json::json!(["0x5", "latest", [], "extra"]),
+        ] {
+            assert!(
+                matches!(parse(params.clone()), Err(RpcErr::BadParams(_))),
+                "{params}"
+            );
+        }
+    }
+
+    /// A fee history of 0 blocks SHALL report `oldestBlock` as the quantity `0x0`, with
+    /// empty lists and no `reward`, whether percentiles are asked for or not.
+    #[tokio::test]
+    async fn zero_blocks_give_oldest_block_zero_and_no_reward() {
+        let storage = setup_store().await;
+        add_eip1559_tx_blocks(&storage, 3, 2).await;
+        let context = default_context_with_storage(storage).await;
+        for reward_percentiles in [vec![], vec![50.0]] {
+            let request = FeeHistoryRequest {
+                block_count: 0,
+                newest_block: BlockIdentifier::Number(3),
+                reward_percentiles: reward_percentiles.clone(),
+            };
+            let value = request.handle(context.clone()).await.unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "oldestBlock": "0x0",
+                    "baseFeePerGas": [],
+                    "baseFeePerBlobGas": [],
+                    "gasUsedRatio": [],
+                    "blobGasUsedRatio": [],
+                }),
+                "{reward_percentiles:?}"
+            );
+            let RpcOutput::Raw(raw) = request.handle_raw(context.clone()).await.unwrap() else {
+                panic!("expected a serialized result");
+            };
+            assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), value);
+        }
+    }
+
+    /// Rewards over a block whose body is stored but whose receipts are not SHALL fail,
+    /// never weigh it by nothing: as missing data above the earliest block with history,
+    /// and as pruned history at it, where a snap pivot keeps no receipts. The history
+    /// without rewards does not need them.
+    #[tokio::test]
+    async fn rewards_over_a_block_without_receipts_fail() {
+        let storage = setup_store().await;
+        store_block(&storage, 1, 1_000, vec![tipping(1_000, 1)], Some(&[21_000])).await;
+        store_block(&storage, 2, 1_000, vec![tipping(1_000, 2)], None).await;
+        store_block(&storage, 3, 1_000, vec![tipping(1_000, 3)], Some(&[21_000])).await;
+        let context = default_context_with_storage(storage).await;
+
+        let error = served(&context, 3, 3, &[50.0]).await.unwrap_err();
+        assert!(
+            matches!(&error, RpcErr::Internal(message) if message == "Could not get receipts for block 2"),
+            "{error:?}"
+        );
+        assert!(served(&context, 3, 3, &[]).await.is_ok());
+
+        context
+            .storage
+            .update_earliest_block_number(2)
+            .await
+            .unwrap();
+        let error = served(&context, 3, 3, &[50.0]).await.unwrap_err();
+        assert!(
+            matches!(error, RpcErr::PrunedHistoryUnavailable(_)),
+            "{error:?}"
         );
     }
 }
