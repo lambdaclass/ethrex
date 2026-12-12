@@ -9714,6 +9714,24 @@ impl Drop for FinishPrelaunchContOnDrop<'_, '_> {
 /// the sender's nonce chain instead of failing with `NonceMismatch`. Inspects at most
 /// [`MAX_TAIL_MONSTER_SCAN_RECOVERIES`] candidates and respects `should_stop`. Transactions whose
 /// sender fails recovery are skipped here so full-tail recovery surfaces the exact consensus error.
+/// Ranking score for selecting tail-monster transactions to pre-launch alongside head warming.
+///
+/// Raw `gas_limit` over-ranks simple transfers or lightly-used contract calls with inflated gas
+/// limits over real Multicall/DEX/airdrop monsters that carry structured calldata. Conversely, raw
+/// `gas_limit * calldata_len` can be fooled by L2 DA calldata-posting transactions that pay huge
+/// intrinsic calldata gas while executing almost no opcodes. Subtracting an upper-bound intrinsic
+/// calldata gas estimate (`16 * len`) and capping the calldata multiplier at `4096` prioritizes
+/// compute/storage-heavy tail transactions while keeping empty-calldata ranking identical to
+/// `gas_limit`.
+#[cfg(feature = "rayon")]
+#[inline]
+fn tail_monster_prelaunch_score(tx: &Transaction, gas_limit: u64) -> u128 {
+    let data_len = tx.data().len() as u64;
+    let effective_exec_gas = gas_limit.saturating_sub(data_len.saturating_mul(16));
+    let weight = data_len.clamp(1, 4096);
+    (effective_exec_gas as u128).saturating_mul(weight as u128)
+}
+
 #[cfg(feature = "rayon")]
 fn select_tail_monster_prelaunches<'a>(
     tail_txs: &'a [Transaction],
@@ -9729,7 +9747,7 @@ fn select_tail_monster_prelaunches<'a>(
     }
     // Keep only the top MAX_TAIL_MONSTER_SCAN_RECOVERIES candidates in bounded space so large
     // blocks never allocate or sort an unbounded vector before full-tail recovery starts.
-    let mut top: Vec<(u64, usize, &'a Transaction)> =
+    let mut top: Vec<(u128, u64, usize, &'a Transaction)> =
         Vec::with_capacity(MAX_TAIL_MONSTER_SCAN_RECOVERIES + 1);
     for (offset, tx) in tail_txs.iter().enumerate() {
         if should_stop() {
@@ -9743,9 +9761,15 @@ fn select_tail_monster_prelaunches<'a>(
         if skip_pos(abs_pos) {
             continue;
         }
-        let entry = (gas, abs_pos, tx);
-        let pos_idx = top.partition_point(|&(g, p, _)| {
-            (std::cmp::Reverse(g), p) < (std::cmp::Reverse(entry.0), entry.1)
+        let score = tail_monster_prelaunch_score(tx, gas);
+        let entry = (score, gas, abs_pos, tx);
+        let pos_idx = top.partition_point(|&(s, g, p, _)| {
+            (std::cmp::Reverse(s), std::cmp::Reverse(g), p)
+                < (
+                    std::cmp::Reverse(entry.0),
+                    std::cmp::Reverse(entry.1),
+                    entry.2,
+                )
         });
         if pos_idx < MAX_TAIL_MONSTER_SCAN_RECOVERIES {
             top.insert(pos_idx, entry);
@@ -9755,11 +9779,12 @@ fn select_tail_monster_prelaunches<'a>(
         }
     }
 
-    // Track each distinct non-head sender in priority order (ranked by highest gas candidate,
-    // tie-broken by earliest position) while choosing that sender's earliest candidate position
-    // among the scanned top-K so a multi-tx monster sender starts at the head of its nonce chain.
+    // Track each distinct non-head sender in priority order (ranked by highest score candidate,
+    // tie-broken by gas limit then earliest position) while choosing that sender's earliest
+    // candidate position among the scanned top-K so a multi-tx monster sender starts at the head
+    // of its nonce chain.
     let mut chosen: Vec<(Address, usize, &'a Transaction)> = Vec::with_capacity(max_units);
-    for (_, pos, tx) in top {
+    for (_, _, pos, tx) in top {
         if should_stop() {
             return Vec::new();
         }
@@ -29320,6 +29345,62 @@ mod read_ahead_retry_tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn select_tail_monster_prelaunches_weights_calldata_and_rejects_da_batches() {
+        let sign_with_data = |key: u8, gas_limit: u64, data_len: usize| -> (Transaction, Address) {
+            use ethrex_rlp::encode::PayloadRLPEncode;
+            use k256::ecdsa::SigningKey;
+            let tx = ethrex_common::types::EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 10,
+                gas_limit,
+                to: ethrex_common::types::TxKind::Call(Address::from_low_u64_be(0xcafe)),
+                data: bytes::Bytes::from(vec![0xaau8; data_len]),
+                ..Default::default()
+            };
+            let mut payload = vec![0x02u8];
+            tx.encode_payload(&mut payload);
+            let signing_key = SigningKey::from_bytes(&[key; 32].into()).unwrap();
+            let (sig, rec) = signing_key
+                .sign_prehash_recoverable(&ethrex_common::utils::keccak(&payload).0)
+                .unwrap();
+            let bytes = sig.to_bytes();
+            let signed =
+                Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+                    signature_r: U256::from_big_endian(&bytes[..32]),
+                    signature_s: U256::from_big_endian(&bytes[32..]),
+                    signature_y_parity: rec.to_byte().into(),
+                    ..tx
+                });
+            let sender = signed.sender(&NativeCrypto).unwrap();
+            (signed, sender)
+        };
+
+        // 10M gas simple call (36 B calldata) vs 6M gas Multicall (1 KiB calldata) vs 4.1M gas
+        // pure DA calldata-posting batch (260 KiB calldata, effective_exec_gas == 0).
+        let (simple_10m, sender_simple) = sign_with_data(21, 10_000_000, 36);
+        let (defi_6m, sender_defi) = sign_with_data(22, 6_000_000, 1024);
+        let (da_batch, _sender_da) = sign_with_data(23, 4_100_000, 260_000);
+        let tail_txs = [simple_10m, da_batch, defi_6m];
+        let head_senders = FxHashSet::default();
+
+        let units = select_tail_monster_prelaunches(
+            &tail_txs,
+            32,
+            &head_senders,
+            2,
+            &NativeCrypto,
+            &|_| false,
+            &|| false,
+        );
+        assert_eq!(units.len(), 2);
+        // Multicall (1 KiB) beats inflated 10M simple call (36 B), and 10M simple call beats pure DA batch!
+        assert_eq!(units[0].sender, sender_defi);
+        assert_eq!(units[1].sender, sender_simple);
     }
 
     #[test]
