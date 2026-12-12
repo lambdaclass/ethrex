@@ -1,4 +1,4 @@
-.PHONY: download-evm-ef-tests clean-evm-ef-tests run-evm-ef-tests test-levm test-levm-nostd-crypto test-revm run-evm-ef-tests flamegraph-run-ef-tests samply-run-ef-tests
+.PHONY: download-evm-ef-tests clean-evm-ef-tests run-evm-ef-tests test-levm test-levm-nostd-crypto test-revm run-evm-ef-tests flamegraph-run-ef-tests samply-run-ef-tests hegota-vectors
 
 FIXTURES_FILE := ../.fixtures_url
 STATETEST_ARTIFACT := test.tar.gz
@@ -17,6 +17,9 @@ COMMIT_LEGACY_TESTS_FOR_TAG := b3f67fe
 
 STATETEST_URL := $(shell cat $(FIXTURES_FILE))
 
+HEGOTA_FIXTURES_FILE := ../.fixtures_url_hegota
+HEGOTA_ARTIFACT := hegota-tests.tar.gz
+HEGOTA_URL := $(shell cat $(HEGOTA_FIXTURES_FILE))
 
 $(STATETEST_ARTIFACT): $(FIXTURES_FILE)
 	$(MAKE) clean-evm-ef-tests
@@ -28,6 +31,34 @@ $(VECTORS_DIR): $(STATETEST_ARTIFACT)
 	tar -xzf $(STATETEST_ARTIFACT) --strip-components=2 -C $(VECTORS_DIR)/state_tests fixtures/state_tests
 	rm -rf $(TMP_DIR)
 
+# The state fixtures filled at Bogota, the fixtures' name for Hegota. The Hegota devnet
+# bundle also carries every earlier fork, filled from the devnet branch rather than from
+# the release `.fixtures_url` pins, so only this subtree is extracted.
+HEGOTA_SUBTREE := $(VECTORS_DIR)/state_tests/for_bogota
+HEGOTA_STAMP := $(VECTORS_DIR)/state_tests/.hegota_overlay
+
+# The overlay is keyed on the release URL it was built from, recorded in
+# $(HEGOTA_STAMP). Timestamps cannot express this: a bundle left on disk by another
+# branch says nothing in its mtime about which release it came from, so one that
+# merely looks newer than the URL file would be re-extracted as if it were the
+# requested release. Clearing the subtree before extracting also drops fixtures that
+# upstream renamed or removed, which would otherwise survive and run against the
+# current client. $(DOWNLOAD) fetches through a temporary file, so a failed download
+# leaves the previous bundle and stamp untouched instead of truncating them. Once the
+# bundle is in hand the stamp goes first, before any subtree is touched, and is written
+# back only after the extraction succeeds: an extraction that fails partway leaves no
+# stamp, so the next run extracts again instead of accepting a partial overlay.
+hegota-vectors: | $(VECTORS_DIR) ## 📥 Overlay Hegota devnet fixtures, re-fetching when the pinned release changed
+	@if [ "$$(cat $(HEGOTA_STAMP) 2>/dev/null)" = "$(HEGOTA_URL)" ] && [ -d $(HEGOTA_SUBTREE) ]; then \
+		echo "Hegota fixtures already overlaid from $(HEGOTA_URL)"; \
+	else \
+		$(DOWNLOAD) $(HEGOTA_URL) $(HEGOTA_ARTIFACT) && \
+		rm -f $(HEGOTA_STAMP) && \
+		rm -rf $(HEGOTA_SUBTREE) && \
+		tar -xzf $(HEGOTA_ARTIFACT) --strip-components=2 -C $(VECTORS_DIR)/state_tests \
+			fixtures/state_tests/for_bogota && \
+		echo "$(HEGOTA_URL)" > $(HEGOTA_STAMP); \
+	fi
 
 help: ## 📚 Show help for each of the Makefile recipes
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -45,12 +76,12 @@ clone-ef-tests: ## 📥 Download Ethereum Tests repository with submodules
 	cp -r $(TESTS_REPO)/GeneralStateTests/* $(VECTORS_DIR)/GeneralStateTests/
 	cp -r $(TESTS_REPO)/LegacyTests/Cancun/GeneralStateTests/* $(VECTORS_DIR)/LegacyTests/Cancun/GeneralStateTests/;
 
-download-evm-ef-tests: $(VECTORS_DIR) ## 📥 Download and setup state tests fixtures
+download-evm-ef-tests: $(VECTORS_DIR) hegota-vectors ## 📥 Download and setup state tests fixtures
 
 clean-evm-ef-tests: ## 🗑️ Clean test vectors and temporary files
 	rm -rf $(VECTORS_DIR)
 	rm -rf $(TMP_DIR)
-	rm -f $(STATETEST_ARTIFACT)
+	rm -f $(STATETEST_ARTIFACT) $(HEGOTA_ARTIFACT) $(HEGOTA_ARTIFACT).part
 
 refresh-evm-ef-tests: clean-evm-ef-tests download-evm-ef-tests ## Cleans and re-downloads tests, useful when they are outdated!
 
@@ -63,13 +94,13 @@ run-evm-ef-tests: ## 🏃‍♂️ Run EF Tests
 		time cargo test --test all --profile release-fast -- $(flags);\
 	fi
 
-run-evm-ef-tests-ci: $(VECTORS_DIR) ## 🏃‍♂️ Run EF Tests only with LEVM and without spinner, for CI.
+run-evm-ef-tests-ci: $(VECTORS_DIR) hegota-vectors ## 🏃‍♂️ Run EF Tests only with LEVM and without spinner, for CI.
 	time cargo test -p ef_tests-state --test all --profile release-fast -- --summary
 
-test-levm: $(VECTORS_DIR)
+test-levm: $(VECTORS_DIR) hegota-vectors
 	$(MAKE) run-evm-ef-tests flags="--summary"
 
-test-levm-nostd-crypto: $(VECTORS_DIR) ## 🧪 Run EF state tests with no_std crypto fallbacks
+test-levm-nostd-crypto: $(VECTORS_DIR) hegota-vectors ## 🧪 Run EF state tests with no_std crypto fallbacks
 	cargo test --test all --profile release-fast --no-default-features --features nostd-crypto -- --summary
 
 test-revm: $(VECTORS_DIR)

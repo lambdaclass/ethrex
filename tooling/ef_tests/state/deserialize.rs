@@ -3,7 +3,10 @@ use crate::types::{
     TransactionExpectedException,
 };
 use bytes::Bytes;
-use ethrex_common::{H256, U256, types::Fork};
+use ethrex_common::{
+    H256, U256,
+    types::{Fork, ForkBlobSchedule},
+};
 use serde::{Deserialize, Deserializer};
 use std::{collections::HashMap, str::FromStr};
 
@@ -82,6 +85,18 @@ where
                     }
                     "TransactionException.INVALID_CHAINID" => {
                         TransactionExpectedException::InvalidChainId
+                    }
+                    "TransactionException.TYPE_6_INVALID_FRAME_EXECUTION" => {
+                        TransactionExpectedException::Type6InvalidFrameExecution
+                    }
+                    "TransactionException.TYPE_6_INVALID_FRAME_FORMAT" => {
+                        TransactionExpectedException::Type6InvalidFrameFormat
+                    }
+                    "TransactionException.GASPRICE_OVERFLOW" => {
+                        TransactionExpectedException::GasPriceOverflow
+                    }
+                    "TransactionException.PRIORITY_OVERFLOW" => {
+                        TransactionExpectedException::PriorityOverflow
                     }
                     _other => TransactionExpectedException::Other, //TODO: Support exceptions that enter here.
                 }
@@ -306,33 +321,75 @@ where
     let post_deserialized = HashMap::<String, Vec<EFTestPostValue>>::deserialize(deserializer)?;
     let mut post_parsed = HashMap::new();
     for (fork_str, values) in post_deserialized {
-        let fork = match fork_str.as_str() {
-            "Frontier" => Fork::Frontier,
-            "Homestead" => Fork::Homestead,
-            "Constantinople" => Fork::Constantinople,
-            "ConstantinopleFix" | "Petersburg" => Fork::Petersburg,
-            "Istanbul" => Fork::Istanbul,
-            "Berlin" => Fork::Berlin,
-            "London" => Fork::London,
-            "Paris" | "Merge" => Fork::Paris,
-            "Shanghai" => Fork::Shanghai,
-            "Cancun" => Fork::Cancun,
-            "Prague" => Fork::Prague,
-            "Osaka" => Fork::Osaka,
-            "Amsterdam" => Fork::Amsterdam,
-            "Byzantium" => Fork::Byzantium,
-            "EIP158" | "SpuriousDragon" => Fork::SpuriousDragon,
-            "EIP150" | "TangerineWhistle" => Fork::Tangerine,
-            other => {
-                return Err(serde::de::Error::custom(format!(
-                    "Unknown fork name: {other}",
-                )));
-            }
-        };
+        let fork = fork_from_name(&fork_str)
+            .ok_or_else(|| serde::de::Error::custom(format!("Unknown fork name: {fork_str}")))?;
         post_parsed.insert(fork, values);
     }
 
     Ok(post_parsed)
+}
+
+/// The fork a fixture names, for the forks a state test runs at.
+fn fork_from_name(name: &str) -> Option<Fork> {
+    let fork = match name {
+        "Frontier" => Fork::Frontier,
+        "Homestead" => Fork::Homestead,
+        "Constantinople" => Fork::Constantinople,
+        "ConstantinopleFix" | "Petersburg" => Fork::Petersburg,
+        "Istanbul" => Fork::Istanbul,
+        "Berlin" => Fork::Berlin,
+        "London" => Fork::London,
+        "Paris" | "Merge" => Fork::Paris,
+        "Shanghai" => Fork::Shanghai,
+        "Cancun" => Fork::Cancun,
+        "Prague" => Fork::Prague,
+        "Osaka" => Fork::Osaka,
+        "Amsterdam" => Fork::Amsterdam,
+        // The fixtures name Hegota `Bogota`.
+        "Bogota" | "Hegota" => Fork::Hegota,
+        "Byzantium" => Fork::Byzantium,
+        "EIP158" | "SpuriousDragon" => Fork::SpuriousDragon,
+        "EIP150" | "TangerineWhistle" => Fork::Tangerine,
+        _ => return None,
+    };
+    Some(fork)
+}
+
+/// Reads the blob parameters a fixture fills each fork with, from its
+/// `config.blobSchedule`. Entries for forks a state test never runs at, such as the
+/// BPO forks, are left out, and a fixture without the field yields none.
+fn deserialize_blob_schedule(
+    config: Option<&serde_json::Value>,
+) -> Result<HashMap<Fork, ForkBlobSchedule>, serde_json::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        #[serde(with = "ethrex_common::serde_utils::u32::hex_str")]
+        target: u32,
+        #[serde(with = "ethrex_common::serde_utils::u32::hex_str")]
+        max: u32,
+        #[serde(with = "ethrex_common::serde_utils::u64::hex_str")]
+        base_fee_update_fraction: u64,
+    }
+
+    let Some(schedule) = config.and_then(|config| config.get("blobSchedule")) else {
+        return Ok(HashMap::new());
+    };
+    let entries = HashMap::<String, Entry>::deserialize(schedule)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|(name, entry)| {
+            let fork = fork_from_name(&name)?;
+            Some((
+                fork,
+                ForkBlobSchedule {
+                    target: entry.target,
+                    max: entry.max,
+                    base_fee_update_fraction: entry.base_fee_update_fraction,
+                },
+            ))
+        })
+        .collect())
 }
 
 impl<'de> Deserialize<'de> for EFTests {
@@ -349,17 +406,24 @@ impl<'de> Deserialize<'de> for EFTests {
                 .get(test_name)
                 .ok_or(serde::de::Error::missing_field("test data value"))?;
 
-            let raw_tx: EFTestRawTransaction = serde_json::from_value(
-                test_data
-                    .get("transaction")
-                    .ok_or(serde::de::Error::missing_field("transaction"))?
-                    .clone(),
-            )
-            .map_err(|err| {
-                serde::de::Error::custom(format!(
-                    "error deserializing test \"{test_name}\", \"transaction\" field: {err}"
-                ))
-            })?;
+            let mut raw_tx_value = test_data
+                .get("transaction")
+                .ok_or(serde::de::Error::missing_field("transaction"))?
+                .clone();
+            // A frame transaction (EIP-8141) runs from its signed `post[].txbytes`, so its
+            // priority fee is never read from here, and an invalid-transaction case sets it
+            // past 2**256, where it would fail the whole file.
+            if let Some(tx) = raw_tx_value.as_object_mut()
+                && tx.contains_key("frames")
+            {
+                tx.remove("maxPriorityFeePerGas");
+            }
+            let raw_tx: EFTestRawTransaction =
+                serde_json::from_value(raw_tx_value).map_err(|err| {
+                    serde::de::Error::custom(format!(
+                        "error deserializing test \"{test_name}\", \"transaction\" field: {err}"
+                    ))
+                })?;
 
             let mut transactions = HashMap::new();
 
@@ -446,9 +510,142 @@ impl<'de> Deserialize<'de> for EFTests {
                     ))
                 })?,
                 transactions,
+                blob_schedule: deserialize_blob_schedule(test_data.get("config")).map_err(
+                    |err| {
+                        serde::de::Error::custom(format!(
+                            "error deserializing test \"{test_name}\", \"config\" field: {err}"
+                        ))
+                    },
+                )?,
             };
             ef_tests.push(ef_test);
         }
         Ok(Self(ef_tests))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::EFTests;
+    use ethrex_levm::EVMConfig;
+
+    /// A one-case state fixture at Bogota, with the BPO2 blob parameters it inherits.
+    fn bogota_fixture(transaction: serde_json::Value) -> serde_json::Value {
+        let bpo2 = serde_json::json!({"target": "0x0e", "max": "0x15", "baseFeeUpdateFraction": "0xb24b3f"});
+        serde_json::json!({
+            "case": {
+                "_info": {},
+                "env": {
+                    "currentCoinbase": "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba",
+                    "currentGasLimit": "0x07270e00",
+                    "currentNumber": "0x01",
+                    "currentTimestamp": "0x03e8",
+                    "currentDifficulty": "0x00",
+                    "currentBaseFee": "0x07",
+                },
+                "pre": {},
+                "transaction": transaction,
+                "post": {
+                    "Bogota": [{
+                        "hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "logs": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                        "indexes": {"data": 0, "gas": 0, "value": 0},
+                        "txbytes": "0x06",
+                    }],
+                },
+                "config": {"blobSchedule": {"BPO2": bpo2, "Amsterdam": bpo2, "Bogota": bpo2}},
+            }
+        })
+    }
+
+    /// A transaction whose priority fee is one past the largest 256-bit number.
+    fn transaction_with_overflowing_priority_fee(with_frames: bool) -> serde_json::Value {
+        let mut transaction = serde_json::json!({
+            "nonce": "0x00",
+            "maxPriorityFeePerGas": "0x010000000000000000000000000000000000000000000000000000000000000000",
+            "gasLimit": ["0x0186a0"],
+            "to": "0x00000000000000000000000000000000000000aa",
+            "value": ["0x00"],
+            "data": ["0x"],
+            "sender": "0xf6c3a9edc1afa0ad5b720e4d42e1437c43d3b3ff",
+        });
+        if with_frames {
+            transaction["frames"] = serde_json::json!([]);
+        }
+        transaction
+    }
+
+    #[test]
+    fn frame_transaction_priority_fee_past_u256_does_not_fail_the_file() {
+        let fixture = bogota_fixture(transaction_with_overflowing_priority_fee(true));
+        let tests: EFTests = serde_json::from_value(fixture).expect("frame fixture parses");
+        assert_eq!(tests.0.len(), 1);
+        assert!(tests.0[0].post.forks.contains_key(&Fork::Hegota));
+    }
+
+    #[test]
+    fn non_frame_priority_fee_past_u256_still_fails_to_parse() {
+        let fixture = bogota_fixture(transaction_with_overflowing_priority_fee(false));
+        assert!(serde_json::from_value::<EFTests>(fixture).is_err());
+    }
+
+    #[test]
+    fn frame_transaction_exceptions_deserialize_to_their_own_variants() {
+        let parse = |value: &str| {
+            deserialize_transaction_expected_exception(serde_json::Value::from(value))
+                .expect("the exception string parses")
+                .expect("an exception is present")
+        };
+        assert!(matches!(
+            parse("TransactionException.TYPE_6_INVALID_FRAME_EXECUTION").as_slice(),
+            [TransactionExpectedException::Type6InvalidFrameExecution]
+        ));
+        assert!(matches!(
+            parse("TransactionException.TYPE_6_INVALID_FRAME_FORMAT").as_slice(),
+            [TransactionExpectedException::Type6InvalidFrameFormat]
+        ));
+        assert!(matches!(
+            parse("TransactionException.GASPRICE_OVERFLOW").as_slice(),
+            [TransactionExpectedException::GasPriceOverflow]
+        ));
+        assert!(matches!(
+            parse("TransactionException.PRIORITY_OVERFLOW").as_slice(),
+            [TransactionExpectedException::PriorityOverflow]
+        ));
+        assert!(matches!(
+            parse(
+                "TransactionException.TYPE_6_INVALID_FRAME_FORMAT|TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM"
+            )
+            .as_slice(),
+            [
+                TransactionExpectedException::Type6InvalidFrameFormat,
+                TransactionExpectedException::TxMaxGasLimitExceeded
+            ]
+        ));
+        // An exception this runner does not list still parses, as `Other`.
+        assert!(matches!(
+            parse("TransactionException.TYPE_6_NOT_A_LISTED_EXCEPTION").as_slice(),
+            [TransactionExpectedException::Other]
+        ));
+    }
+
+    #[test]
+    fn blob_schedule_comes_from_the_fixture_per_fork() {
+        let mut transaction = transaction_with_overflowing_priority_fee(false);
+        transaction["maxPriorityFeePerGas"] = serde_json::json!("0x05");
+        let tests: EFTests = serde_json::from_value(bogota_fixture(transaction)).unwrap();
+        let test = &tests.0[0];
+
+        let hegota = test.fork_blob_schedule(Fork::Hegota);
+        assert_eq!(hegota.base_fee_update_fraction, 11_684_671);
+        assert_eq!(hegota.max, 21);
+        // The BPO forks are not forks a state test runs at.
+        assert!(!test.blob_schedule.contains_key(&Fork::BPO2));
+        // A fork the fixture does not list keeps its canonical values.
+        assert_eq!(
+            test.fork_blob_schedule(Fork::Prague),
+            EVMConfig::canonical_values(Fork::Prague)
+        );
     }
 }

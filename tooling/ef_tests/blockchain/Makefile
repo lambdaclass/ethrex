@@ -1,4 +1,4 @@
-.PHONY: download-test-vectors clean-vectors test test-levm test-flat-state-cache test-stateless zkevm-vectors zkevm-benchmark-vectors
+.PHONY: download-test-vectors clean-vectors test test-levm test-flat-state-cache test-stateless hegota-vectors zkevm-vectors zkevm-benchmark-vectors
 
 VECTORS_ROOT := vectors
 FIXTURES_FILE := ../.fixtures_url
@@ -16,6 +16,20 @@ LEGACYTEST_VECTORS_DIR := $(VECTORS_ROOT)/legacy
 LEGACYTEST_COMMIT := 1f581b8ccdc4c63acf5f2c5c1b155c690c32a8eb
 LEGACYTEST_URL := https://github.com/ethereum/legacytests/archive/$(LEGACYTEST_COMMIT).tar.gz
 LEGACYTEST_ARCHIVE_ROOT := legacytests-$(LEGACYTEST_COMMIT)/Cancun/BlockchainTests
+
+HEGOTA_FIXTURES_FILE := ../.fixtures_url_hegota
+HEGOTA_ARTIFACT := hegota-tests.tar.gz
+HEGOTA_URL := $(shell cat $(HEGOTA_FIXTURES_FILE))
+
+# Subtrees the Hegota devnet bundle contributes: every fixture filled at Bogota (the
+# fixtures' name for Hegota), the test-only BPO forks after it, and the fork-activation
+# fixtures from Amsterdam. The bundle also carries every earlier fork, filled from the
+# devnet branch rather than from the release `.fixtures_url` pins, so only these
+# subtrees are extracted and the mainnet release keeps its own.
+HEGOTA_SUBTREES := for_bogota for_bogotabpoincrease for_bogotabpodecrease \
+	for_bogotatobpoincreaseattime15k for_bogotatobpodecreaseattime15k \
+	for_amsterdamtobogotaattime15k
+HEGOTA_STAMP := $(SPECTEST_VECTORS_DIR)/.hegota_overlay
 
 # The zkevm bundle is the Amsterdam fixtures plus the EIP-8025 stateless witness
 # fields (executionWitness / statelessInputBytes / statelessOutputBytes). Each
@@ -86,6 +100,33 @@ $(LEGACYTEST_VECTORS_DIR): $(LEGACYTEST_ARTIFACT)
 		$(LEGACYTEST_ARCHIVE_ROOT)/GeneralStateTests \
 		$(LEGACYTEST_ARCHIVE_ROOT)/ValidBlocks
 
+# The overlay is keyed on the release URL it was built from, recorded in
+# $(HEGOTA_STAMP). Timestamps cannot express this: a bundle left on disk by another
+# branch says nothing in its mtime about which release it came from, so one that
+# merely looks newer than the URL file would be re-extracted as if it were the
+# requested release. Clearing the subtrees before extracting also drops fixtures that
+# upstream renamed or removed, which would otherwise survive and run against the
+# current client. $(DOWNLOAD) fetches through a temporary file, so a failed download
+# leaves the previous bundle and stamp untouched instead of truncating them. Once the
+# bundle is in hand the stamp goes first, before any subtree is touched, and is written
+# back only after the extraction succeeds: an extraction that fails partway leaves no
+# stamp, so the next run extracts again instead of accepting a partial overlay.
+hegota-vectors: | $(SPECTEST_VECTORS_DIR) ## 📥 Overlay Hegota devnet fixtures, re-fetching when the pinned release changed
+	@have=$$(cat $(HEGOTA_STAMP) 2>/dev/null); \
+	for subtree in $(HEGOTA_SUBTREES); do \
+		[ -d $(SPECTEST_VECTORS_DIR)/$$subtree ] || have=; \
+	done; \
+	if [ "$$have" = "$(HEGOTA_URL)" ]; then \
+		echo "Hegota fixtures already overlaid from $(HEGOTA_URL)"; \
+	else \
+		$(DOWNLOAD) $(HEGOTA_URL) $(HEGOTA_ARTIFACT) && \
+		rm -f $(HEGOTA_STAMP) && \
+		rm -rf $(addprefix $(SPECTEST_VECTORS_DIR)/,$(HEGOTA_SUBTREES)) && \
+		tar -xzf $(HEGOTA_ARTIFACT) --strip-components=2 -C $(SPECTEST_VECTORS_DIR) \
+			$(addprefix fixtures/blockchain_tests/,$(HEGOTA_SUBTREES)) && \
+		echo "$(HEGOTA_URL)" > $(HEGOTA_STAMP); \
+	fi
+
 $(ZKEVM_ARTIFACT): $(ZKEVM_FIXTURES_FILE)
 	$(DOWNLOAD) $(ZKEVM_URL) $(ZKEVM_ARTIFACT)
 
@@ -142,19 +183,19 @@ zkevm-vectors: $(ZKEVM_VECTORS_DIR)
 help: ## 📚 Show help for each of the Makefile recipes
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
 
-download-test-vectors: $(VECTORS_TARGETS) zkevm-vectors ## 📥 Download test vectors
+download-test-vectors: $(VECTORS_TARGETS) hegota-vectors zkevm-vectors ## 📥 Download test vectors
 
 clean-vectors: ## 🗑️  Clean test vectors
 	rm -rf $(VECTORS_ROOT) $(ZKEVM_VECTORS_ROOT) $(ZKEVM_ENGINE_VECTORS_ROOT) $(ZKEVM_BENCH_VECTORS_ROOT)
-	rm -f $(SPECTEST_ARTIFACT) $(LEGACYTEST_ARTIFACT) $(ZKEVM_ARTIFACT) $(ZKEVM_BENCH_ARTIFACTS)
+	rm -f $(SPECTEST_ARTIFACT) $(LEGACYTEST_ARTIFACT) $(HEGOTA_ARTIFACT) $(HEGOTA_ARTIFACT).part $(ZKEVM_ARTIFACT) $(ZKEVM_BENCH_ARTIFACTS)
 
-test-levm: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM
+test-levm: $(VECTORS_TARGETS) hegota-vectors ## 🧪 Run blockchain tests with LEVM
 	cargo test --profile release-fast
 
 # The same tests with a flat state cache of one slot and one account a shard, so it is
 # filled, read and evicted on nearly every block. The in-memory store's default runs
 # them without one. See "Flat state cache" in docs/developers/l1/testing/ef-tests.md.
-test-flat-state-cache: $(VECTORS_TARGETS) ## 🧪 Run blockchain tests with LEVM and a tiny flat state cache
+test-flat-state-cache: $(VECTORS_TARGETS) hegota-vectors ## 🧪 Run blockchain tests with LEVM and a tiny flat state cache
 	EF_TESTS_FLAT_STATE_CACHE=tiny cargo test --profile release-fast --test all
 
 test-stateless: zkevm-vectors

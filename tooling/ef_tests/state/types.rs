@@ -12,8 +12,9 @@ use crate::{
 use bytes::Bytes;
 use ethrex_common::{
     Address, H256, U256,
-    types::{Fork, Genesis, GenesisAccount, TxKind},
+    types::{Fork, ForkBlobSchedule, Genesis, GenesisAccount, TxKind},
 };
+use ethrex_levm::EVMConfig;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -29,6 +30,19 @@ pub struct EFTest {
     pub post: EFTestPost,
     pub pre: EFTestPre,
     pub transactions: HashMap<TestVector, EFTestTransaction>,
+    /// The blob parameters the fixture fills each fork with, from `config.blobSchedule`.
+    pub blob_schedule: HashMap<Fork, ForkBlobSchedule>,
+}
+
+impl EFTest {
+    /// The blob parameters in force at `fork`: the fixture's own when it lists the fork,
+    /// the fork's canonical values otherwise.
+    pub fn fork_blob_schedule(&self, fork: Fork) -> ForkBlobSchedule {
+        self.blob_schedule
+            .get(&fork)
+            .copied()
+            .unwrap_or_else(|| EVMConfig::canonical_values(fork))
+    }
 }
 
 impl From<&EFTest> for Genesis {
@@ -174,6 +188,10 @@ pub enum TransactionExpectedException {
     TxMaxGasLimitExceeded,
     InvalidSignatureVrs,
     InvalidChainId,
+    Type6InvalidFrameExecution,
+    Type6InvalidFrameFormat,
+    GasPriceOverflow,
+    PriorityOverflow,
     Other, //TODO: Implement exceptions
 }
 

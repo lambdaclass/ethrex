@@ -106,9 +106,15 @@ pub struct BlobSchedule {
     #[serde(rename = "BPO5")]
     pub bpo5: Option<ForkBlobSchedule>,
     pub amsterdam: Option<ForkBlobSchedule>,
-    /// The test-only BPO fork after Amsterdam, which runs in the BPO3 slot. A
-    /// fixture names it `AmsterdamBPOIncrease` or `AmsterdamBPODecrease`, never both.
-    #[serde(rename = "AmsterdamBPOIncrease", alias = "AmsterdamBPODecrease")]
+    /// The test-only BPO fork after Amsterdam or Bogota, which runs in the BPO3
+    /// slot. A fixture names exactly one of `AmsterdamBPOIncrease`,
+    /// `AmsterdamBPODecrease`, `BogotaBPOIncrease` and `BogotaBPODecrease`.
+    #[serde(
+        rename = "AmsterdamBPOIncrease",
+        alias = "AmsterdamBPODecrease",
+        alias = "BogotaBPOIncrease",
+        alias = "BogotaBPODecrease"
+    )]
     pub amsterdam_bpo: Option<ForkBlobSchedule>,
 }
 
@@ -171,7 +177,7 @@ impl TestUnit {
     }
 
     pub fn get_genesis(&self) -> Genesis {
-        let mut config = self.network.chain_config().clone();
+        let mut config = *self.network.chain_config();
         // Overwrite default blob schedule with test's blob schedule
         if let Some(test_config) = &self.config
             && let Some(ref schedule) = test_config.blob_schedule

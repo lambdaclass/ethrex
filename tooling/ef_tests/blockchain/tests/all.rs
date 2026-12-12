@@ -1,8 +1,8 @@
 use ef_tests_blockchain::test_runner::{SKIPPED_TESTS, parse_and_execute};
 use std::path::Path;
 
-// test-levm reads the `../.fixtures_url` bundle, the Amsterdam overlay and the
-// legacy tests from `vectors/`; test-stateless reads the `../.fixtures_url_zkevm`
+// test-levm reads the `../.fixtures_url` bundle, the `../.fixtures_url_hegota`
+// overlay and the legacy tests from `vectors/`; test-stateless reads the `../.fixtures_url_zkevm`
 // bundle from `vectors_zkevm/`, so the two do not overlay each other. Each pin
 // lives in its URL file rather than here. See the Makefile for how they are
 // populated.

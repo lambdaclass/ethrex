@@ -281,15 +281,21 @@ fn single_fork(s: &str) -> anyhow::Result<ethrex_common::types::Fork> {
         // fixtures label it "Bogota", the consensus layer calls the same boundary
         // "Heze", and ethrex's own enum says Hegota.
         "Bogota" | "Hegota" | "Heze" => Fork::Hegota,
+        // The test-only BPO forks after Bogota take the same BPO3 slot. A Hegota chain
+        // already schedules BPO3 at genesis (see `TIME_FORKS`), so these run as Bogota with
+        // their blob schedule entry in `bpo3`, which then wins from genesis on. Their
+        // transitions start at Bogota and name the BPO fork without the prefix, as in
+        // `BogotaToBPOIncreaseAtTime15k`.
+        "BogotaBPOIncrease" | "BogotaBPODecrease" => Fork::Hegota,
         other => anyhow::bail!("Unknown network: {other}"),
     };
     Ok(f)
 }
 
 /// Build a Geth-style chain config. All pre-Paris block-numbered forks activate at block 0.
-/// Time-based forks activate at 0 for everything up to the target fork in activation order,
-/// except the transition target (when set) which activates at `transition.1`. Later forks
-/// are not set.
+/// Time-based forks activate at 0 for everything up to the later of the genesis fork and the
+/// transition target in activation order, except the transition target (when set) which
+/// activates at `transition.1`. Later forks are not set.
 fn build_chain_config_json(
     genesis_fork: ethrex_common::types::Fork,
     transition: Option<(ethrex_common::types::Fork, u64)>,
@@ -321,7 +327,6 @@ fn build_chain_config_json(
         "depositContractAddress": "0x00000000219ab540356cBB839Cbe05303d7705Fa",
     });
 
-    let target_fork = transition.map(|(to, _)| to).unwrap_or(genesis_fork);
     let obj = cfg.as_object_mut().expect("json object");
 
     // In activation order, which is not the `Fork` enum's: since tests@v21.0.2 BPO3 and
@@ -339,8 +344,11 @@ fn build_chain_config_json(
         (Fork::BPO5, "bpo5Time"),
         (Fork::Hegota, "hegotaTime"),
     ];
-    // Pre-Shanghai targets are not in the list and set no time-based fork.
-    let last = TIME_FORKS.iter().position(|&(fork, _)| fork == target_fork);
+    // Pre-Shanghai forks are not in the list and set no time-based fork. The schedule runs
+    // through whichever of the genesis fork and the transition target comes later in the
+    // list: a BPO fork after Bogota sits before Hegota there, but its chain starts at Hegota.
+    let position_of = |target| TIME_FORKS.iter().position(|&(fork, _)| fork == target);
+    let last = position_of(genesis_fork).max(transition.and_then(|(to, _)| position_of(to)));
 
     for (position, &(fork, field)) in TIME_FORKS.iter().enumerate() {
         if last.is_none_or(|last| position > last) {
@@ -366,7 +374,10 @@ fn convert_blob_schedule(eest: &Value) -> Value {
     for (k, v) in obj {
         let key = match k.as_str() {
             // See `single_fork`: these run in the BPO3 slot.
-            "AmsterdamBPOIncrease" | "AmsterdamBPODecrease" => "bpo3".to_string(),
+            "AmsterdamBPOIncrease"
+            | "AmsterdamBPODecrease"
+            | "BogotaBPOIncrease"
+            | "BogotaBPODecrease" => "bpo3".to_string(),
             _ => k.to_lowercase(),
         };
         out.insert(key, convert_blob_entry(v));
@@ -530,5 +541,53 @@ mod tests {
         }));
         assert_eq!(converted["bpo3"]["max"], 32);
         assert_eq!(converted["amsterdam"]["max"], 21);
+    }
+
+    /// The chain config a network resolves to, with the fixture-shaped blob schedule
+    /// a Bogota BPO fixture carries.
+    fn bogota_bpo_chain_config(network: &str) -> ethrex_common::types::ChainConfig {
+        let (genesis_fork, transition) = parse_network(network).expect("known network");
+        let mut config = build_chain_config_json(genesis_fork, transition, 1);
+        config.as_object_mut().unwrap().insert(
+            "blobSchedule".into(),
+            convert_blob_schedule(&serde_json::json!({
+                "Amsterdam": {"target": "0x0e", "max": "0x15", "baseFeeUpdateFraction": "0xb24b3f"},
+                "Bogota": {"target": "0x0e", "max": "0x15", "baseFeeUpdateFraction": "0xb24b3f"},
+                "BogotaBPOIncrease": {"target": "0x15", "max": "0x20", "baseFeeUpdateFraction": "0x010b70de"},
+            })),
+        );
+        serde_json::from_value(config).expect("valid chain config")
+    }
+
+    #[test]
+    fn bpo_fork_after_bogota_runs_on_hegota_from_genesis() {
+        use ethrex_common::types::Fork;
+
+        let config = bogota_bpo_chain_config("BogotaBPOIncrease");
+        assert_eq!(config.hegota_time, Some(0));
+        assert_eq!(config.bpo3_time, Some(0));
+        assert_eq!(config.get_fork(0), Fork::Hegota);
+        assert_eq!(config.get_fork_blob_schedule(0).map(|s| s.max), Some(32));
+    }
+
+    #[test]
+    fn bpo_transition_after_bogota_keeps_hegota_active() {
+        use ethrex_common::types::Fork;
+
+        let config = bogota_bpo_chain_config("BogotaToBPOIncreaseAtTime15k");
+        // BPO3 comes before Hegota in activation order, so a schedule that stopped at
+        // the transition target would leave `hegotaTime` unset.
+        assert_eq!(config.hegota_time, Some(0));
+        assert_eq!(config.bpo3_time, Some(15_000));
+        assert_eq!(config.get_fork(0), Fork::Hegota);
+        assert_eq!(config.get_fork(15_000), Fork::Hegota);
+        assert_eq!(
+            config.get_fork_blob_schedule(14_999).map(|s| s.max),
+            Some(21)
+        );
+        assert_eq!(
+            config.get_fork_blob_schedule(15_000).map(|s| s.max),
+            Some(32)
+        );
     }
 }

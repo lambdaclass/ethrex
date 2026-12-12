@@ -271,6 +271,37 @@ The two registration entries use the addresses above. Amsterdam reports the prec
 
 The verifier addresses, `SETSELFDELEGATE` byte assignment, and registration addresses and types are devnet assignments. Validation budgets and pending limits are mempool policy. EIP-8151 does not prescribe the local values `16` and `4`.
 
+## EF Tests and Verification
+
+The second official Hegota Devnet-0 EELS test release, [`tests-hegota-devnet@v0.1.0`](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0), is pinned in `tooling/ef_tests/.fixtures_url_hegota`. The blockchain, engine, and state EF test Makefiles overlay it on the base `tests@v21.0.2` fixtures pinned in `tooling/ef_tests/.fixtures_url`.
+
+The blockchain and engine overlays extract only these six subtrees from `fixtures/blockchain_tests` and `fixtures/blockchain_tests_engine`, respectively:
+
+- `for_bogota`
+- `for_bogotabpoincrease`
+- `for_bogotabpodecrease`
+- `for_bogotatobpoincreaseattime15k`
+- `for_bogotatobpodecreaseattime15k`
+- `for_amsterdamtobogotaattime15k`
+
+The state overlay extracts only `fixtures/state_tests/for_bogota`. Selective extraction keeps the base `tests@v21.0.2` release's `for_amsterdam` subtree intact in all three runners.
+
+The blockchain and engine runners add four test networks: `BogotaBPOIncrease`, `BogotaBPODecrease`, `BogotaToBPOIncreaseAtTime15k`, and `BogotaToBPODecreaseAtTime15k`. The engine fork-schedule fix preserves `hegotaTime` across BPO transitions, keeping Hegota active while the blob parameters change.
+
+The state runner explicitly matches `TYPE_6_INVALID_FRAME_EXECUTION`, `TYPE_6_INVALID_FRAME_FORMAT`, `GASPRICE_OVERFLOW`, and `PRIORITY_OVERFLOW`. It uses each fixture's `config.blobSchedule` for the selected fork, falling back to canonical values when that fork has no entry.
+
+Verified results with `tests-hegota-devnet@v0.1.0` overlaid on `tests@v21.0.2`:
+
+| Suite | Hegota result | Full combined suite |
+|---|---|---|
+| Blockchain | 3,539 files / 38,684 cases passed; 0 failed, 0 skipped | 18,456/18,456 passed |
+| Engine, normal and `ETHREX_ENGINE_STRICT_EXCEPTIONS=1` | 3,542 files / 38,733 cases passed in each mode; 0 failed, 0 skipped | 14,198 files / 122,331 cases passed in each mode |
+| State (`for_bogota`) | 28,498/28,498 passed; 0 failed, 0 skipped | 107,875/107,875 passed |
+
+Integrating this release required no changes to production EVM or consensus code in `crates/` or `cmd/`.
+
+Both `.github/workflows/pr-main_l1.yaml` and `.github/workflows/pr-main_levm.yaml` include `tooling/ef_tests/.fixtures_url_hegota` in their path filters.
+
 ## Known Scope Notes & Limitations
 
 - **Native leanSPHINCS:** Verification requires the native-only `leansphincs` Cargo feature. Native blockchain builds enable it; builds without it accept no leanSPHINCS claims.

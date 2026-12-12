@@ -2,6 +2,8 @@
 
 These are the official execution spec tests. There are two kinds: `state tests` and `blockchain tests`, you can execute them with:
 
+The state and blockchain Makefile targets below use the base `tests@v21.0.2` fixtures pinned in `tooling/ef_tests/.fixtures_url`, with `tests-hegota-devnet@v0.1.0` from `tooling/ef_tests/.fixtures_url_hegota` overlaid only for Hegota. The engine Makefile uses the same pins. See [Hegota EF tests and verification](../../../hegota-devnet-0.md#ef-tests-and-verification) for the extracted subtrees and verified results.
+
 ### State tests
 
 The state tests are individual transactions not related one to each other that test particular behavior of the EVM. Tests are usually run for multiple forks and the result of execution may vary between forks.

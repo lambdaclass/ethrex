@@ -64,7 +64,7 @@ pub struct EFTestRunnerOptions {
         value_name = "FORK",
         value_delimiter = ',',
         value_parser=parse_fork,
-        default_value = "Paris,Shanghai,Cancun,Prague,Osaka,Amsterdam"
+        default_value = "Paris,Shanghai,Cancun,Prague,Osaka,Amsterdam,Bogota"
     )]
     pub forks: Option<Vec<Fork>>,
     /// For running specific .json files
@@ -112,6 +112,8 @@ fn parse_fork(value: &str) -> Result<Fork, String> {
         "Prague" => Ok(Fork::Prague),
         "Osaka" => Ok(Fork::Osaka),
         "Amsterdam" => Ok(Fork::Amsterdam),
+        // The fixtures name Hegota `Bogota`.
+        "Bogota" | "Hegota" => Ok(Fork::Hegota),
         other => Err(format!("Unknown fork: {other}")),
     }
 }

@@ -7,6 +7,7 @@ on:
     branches: ["**"]
     paths:
       - "tooling/ef_tests/state/**"
+      - "tooling/ef_tests/.fixtures_url_hegota"
       - "crates/vm/levm/**"
       - "crates/common/crypto/**"
       - ".github/workflows/pr-main_levm.yaml"

@@ -141,6 +141,19 @@ lazy_static! {
         ..*AMSTERDAM_CONFIG
     };
 
+    // The test-only BPO forks after Bogota (`BogotaBPOIncrease` and `BogotaBPODecrease`)
+    // take the same BPO3 slot, on top of Bogota. Their blob parameters come from the
+    // fixture's `blobSchedule`.
+    pub static ref BOGOTA_TO_BPO_AT_15K_CONFIG: ChainConfig = ChainConfig {
+        bpo3_time: Some(0x3a98),
+        ..*BOGOTA_CONFIG
+    };
+
+    pub static ref BOGOTA_BPO_CONFIG: ChainConfig = ChainConfig {
+        bpo3_time: Some(0),
+        ..*BOGOTA_CONFIG
+    };
+
 }
 
 /// Most of the fork variants are just for parsing the tests
@@ -196,6 +209,10 @@ pub enum Fork {
     Bogota,
     #[serde(alias = "AmsterdamToHegotaAtTime15k")]
     AmsterdamToBogotaAtTime15k,
+    BogotaToBPOIncreaseAtTime15k,
+    BogotaToBPODecreaseAtTime15k,
+    BogotaBPOIncrease,
+    BogotaBPODecrease,
 }
 
 impl Fork {
@@ -225,9 +242,60 @@ impl Fork {
             Fork::AmsterdamBPOIncrease | Fork::AmsterdamBPODecrease => &AMSTERDAM_BPO_CONFIG,
             Fork::Bogota => &BOGOTA_CONFIG,
             Fork::AmsterdamToBogotaAtTime15k => &AMSTERDAM_TO_BOGOTA_AT_15K_CONFIG,
+            Fork::BogotaToBPOIncreaseAtTime15k | Fork::BogotaToBPODecreaseAtTime15k => {
+                &BOGOTA_TO_BPO_AT_15K_CONFIG
+            }
+            Fork::BogotaBPOIncrease | Fork::BogotaBPODecrease => &BOGOTA_BPO_CONFIG,
             _ => {
                 panic!("Ethrex doesn't support pre-Merge forks: {self:?}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BlobSchedule;
+
+    /// The chain config a fixture network resolves to, with the blob schedule a
+    /// Bogota BPO fixture carries, as `TestUnit::get_genesis` assembles it.
+    fn chain_config_with_bogota_bpo_schedule(network: &str) -> ChainConfig {
+        let fork: Fork = serde_json::from_value(serde_json::json!(network)).expect("known network");
+        let schedule: BlobSchedule = serde_json::from_value(serde_json::json!({
+            "Amsterdam": {"target": "0x0e", "max": "0x15", "baseFeeUpdateFraction": "0xb24b3f"},
+            "Bogota": {"target": "0x0e", "max": "0x15", "baseFeeUpdateFraction": "0xb24b3f"},
+            "BogotaBPODecrease": {"target": "0x09", "max": "0x0e", "baseFeeUpdateFraction": "0x729e16"},
+        }))
+        .expect("valid blob schedule");
+        let mut config = *fork.chain_config();
+        config.blob_schedule = schedule.into();
+        config
+    }
+
+    #[test]
+    fn bpo_fork_after_bogota_runs_on_hegota_from_genesis() {
+        let config = chain_config_with_bogota_bpo_schedule("BogotaBPODecrease");
+        assert_eq!(config.hegota_time, Some(0));
+        assert_eq!(config.bpo3_time, Some(0));
+        assert_eq!(config.get_fork(0), ethrex_common::types::Fork::Hegota);
+        assert_eq!(config.get_fork_blob_schedule(0).map(|s| s.max), Some(14));
+    }
+
+    #[test]
+    fn bpo_transition_after_bogota_keeps_hegota_active() {
+        let config = chain_config_with_bogota_bpo_schedule("BogotaToBPODecreaseAtTime15k");
+        assert_eq!(config.hegota_time, Some(0));
+        assert_eq!(config.bpo3_time, Some(15_000));
+        assert_eq!(config.get_fork(0), ethrex_common::types::Fork::Hegota);
+        assert_eq!(config.get_fork(15_000), ethrex_common::types::Fork::Hegota);
+        assert_eq!(
+            config.get_fork_blob_schedule(14_999).map(|s| s.max),
+            Some(21)
+        );
+        assert_eq!(
+            config.get_fork_blob_schedule(15_000).map(|s| s.max),
+            Some(14)
+        );
     }
 }

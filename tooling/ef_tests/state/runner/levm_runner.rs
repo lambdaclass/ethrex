@@ -8,7 +8,7 @@ use ethrex_common::utils::keccak;
 use ethrex_common::{
     H256, U256,
     types::{
-        AccountUpdate, EIP1559Transaction, EIP7702Transaction, Fork, Transaction, TxKind,
+        AccountUpdate, EIP1559Transaction, EIP7702Transaction, Fork, Transaction, TxKind, TxType,
         tx_fields::*,
     },
 };
@@ -21,7 +21,7 @@ use ethrex_levm::{
     utils::get_base_fee_per_blob_gas,
     vm::{VM, VMType},
 };
-use ethrex_rlp::encode::RLPEncode;
+use ethrex_rlp::{encode::RLPEncode, error::RLPDecodeError};
 use ethrex_vm::backends;
 
 pub async fn run_ef_test(test: &EFTest) -> Result<EFTestReport, EFTestRunnerError> {
@@ -119,6 +119,23 @@ pub async fn run_ef_test_tx(
             )),
         ))?;
 
+    // A frame transaction (EIP-8141) has no `secretKey`, and its frames are not among the
+    // `transaction` fields this runner reads, so it runs from the signed `post[].txbytes`.
+    // One whose `txbytes` fail to decode is judged by the field the decoder rejected.
+    let post = test.post.vector_post_value(vector, *fork);
+    match Transaction::decode_canonical(&post.txbytes) {
+        Ok(tx @ Transaction::FrameTransaction(_)) => {
+            return run_frame_tx(&tx, vector, test, fork).await;
+        }
+        Err(error) if post.txbytes.first() == Some(&(TxType::Frame as u8)) => {
+            return ensure_frame_decode_failure_expected(
+                post.expect_exception.as_deref().unwrap_or_default(),
+                &error,
+            );
+        }
+        _ => {}
+    }
+
     // Some transaction-validation failures are encoded only in the signed `post[].txbytes` and
     // cannot be reconstructed from the `transaction` fields: an invalid signature (no `secretKey`,
     // since no key produces a bad one) or a wrong chain id (the `transaction` object has no
@@ -160,6 +177,139 @@ pub async fn run_ef_test_tx(
 
     ensure_post_state(&levm_execution_result, vector, test, fork, &mut db).await?;
     Ok(())
+}
+
+/// Runs a frame transaction (EIP-8141) decoded from `post[].txbytes`, in the environment a
+/// block gives it: the origin is the transaction's own `sender`, and `GASPRICE` reports the
+/// price its `max_fee` budget pays at the block's base fees.
+async fn run_frame_tx(
+    tx: &Transaction,
+    vector: &TestVector,
+    test: &EFTest,
+    fork: &Fork,
+) -> Result<(), EFTestRunnerError> {
+    let Transaction::FrameTransaction(frame_tx) = tx else {
+        return Err(EFTestRunnerError::Internal(InternalError::Custom(format!(
+            "Expected a frame transaction. LEVM runner, line: {}.",
+            line!()
+        ))));
+    };
+
+    let config = EVMConfig::new(*fork, test.fork_blob_schedule(*fork));
+    let block_excess_blob_gas = test
+        .env
+        .current_excess_blob_gas
+        .map(|x| x.try_into().unwrap());
+    let base_blob_fee_per_gas =
+        get_base_fee_per_blob_gas(block_excess_blob_gas, &config).map_err(|e| {
+            EFTestRunnerError::FailedToEnsurePreState(format!(
+                "Failed to calculate base blob fee: {e}"
+            ))
+        })?;
+    let base_fee_per_gas = test.env.current_base_fee.unwrap_or_default();
+    // A budget below the requirement leaves the transaction invalid, which the VM reports
+    // before any frame can read the price.
+    let gas_price = frame_tx
+        .fee_budget(base_fee_per_gas, base_blob_fee_per_gas)
+        .map_or(base_fee_per_gas, |budget| budget.gas_price);
+
+    let env = Environment {
+        origin: frame_tx.sender,
+        gas_limit: tx.gas_limit(),
+        config,
+        block_number: test.env.current_number.try_into().unwrap(),
+        coinbase: test.env.current_coinbase,
+        timestamp: test.env.current_timestamp.try_into().unwrap(),
+        prev_randao: test.env.current_random,
+        difficulty: test.env.current_difficulty,
+        slot_number: test.env.slot_number.unwrap_or_default(),
+        chain_id: U256::from(1),
+        base_fee_per_gas,
+        base_blob_fee_per_gas,
+        gas_price,
+        block_excess_blob_gas,
+        block_blob_gas_used: None,
+        tx_blob_hashes: tx.blob_versioned_hashes(),
+        tx_max_priority_fee_per_gas: tx.max_priority_fee(),
+        tx_max_fee_per_gas: tx.max_fee_per_gas(),
+        tx_max_fee_per_blob_gas: tx.max_fee_per_blob_gas(),
+        tx_nonce: tx.nonce(),
+        block_gas_limit: test.env.current_gas_limit,
+        is_privileged: false,
+        fee_token: None,
+        disable_balance_check: false,
+        disable_nonce_check: false,
+        trace_eth_transfers: false,
+        disable_gas_allowance_check: false,
+        disable_sender_eoa_check: false,
+        disable_execution_gas_cap: false,
+        is_system_call: false,
+    };
+
+    let mut db = utils::load_initial_state_levm(test).await;
+    let levm_execution_result = match VM::new(
+        env,
+        &mut db,
+        tx,
+        LevmCallTracer::disabled(),
+        VMType::L1,
+        &NativeCrypto,
+        None,
+    ) {
+        Err(e) => {
+            return Err(EFTestRunnerError::FailedToEnsurePreState(format!(
+                "Failed to initialize VM: {e}"
+            )));
+        }
+        Ok(mut levm) => {
+            ensure_pre_state(&levm, test)?;
+            levm.execute()
+        }
+    };
+
+    ensure_post_state(&levm_execution_result, vector, test, fork, &mut db).await
+}
+
+/// Checks that a frame transaction (EIP-8141) whose `post[].txbytes` fail to decode was
+/// expected to fail with one of the exceptions a decoding failure can stand for.
+fn ensure_frame_decode_failure_expected(
+    expected: &[TransactionExpectedException],
+    error: &RLPDecodeError,
+) -> Result<(), EFTestRunnerError> {
+    if expected
+        .iter()
+        .any(|exception| frame_decode_error_is_expected(exception, error))
+    {
+        return Ok(());
+    }
+    Err(EFTestRunnerError::ExpectedExceptionDoesNotMatchReceived(
+        format!(
+            "Frame transaction failed to decode with {error:?}, which does not match expected {expected:?}"
+        ),
+    ))
+}
+
+/// Whether a frame transaction's decoding failure is the exception a fixture expects. The
+/// decoder names the field it rejected (`Error decoding field '<name>' of type ...`), and the
+/// field tells the exceptions apart: a frame or a reserved nonce key too wide for its type
+/// breaks the frame format, and a fee past 2**256 overflows the fee it names. Any other
+/// decoding failure matches no exception.
+fn frame_decode_error_is_expected(
+    exception: &TransactionExpectedException,
+    error: &RLPDecodeError,
+) -> bool {
+    let RLPDecodeError::Custom(message) = error else {
+        return false;
+    };
+    let rejected = |field: &str| message.starts_with(&format!("Error decoding field '{field}' "));
+    match exception {
+        TransactionExpectedException::Type6InvalidFrameFormat => {
+            rejected("frames") || rejected("nonce_keys")
+        }
+        TransactionExpectedException::GasPriceOverflow => rejected("max_fee"),
+        TransactionExpectedException::PriorityOverflow => rejected("max_priority_fee_per_gas"),
+        _ => false,
+    }
 }
 
 /// Validates a transaction whose invalidity lives only in the signed `post[].txbytes` —
@@ -287,7 +437,7 @@ pub fn prepare_vm_for_tx<'a>(
             ),
         ))?;
 
-    let blob_schedule = EVMConfig::canonical_values(*fork);
+    let blob_schedule = test.fork_blob_schedule(*fork);
     let config = EVMConfig::new(*fork, blob_schedule);
 
     let base_blob_fee_per_gas = get_base_fee_per_blob_gas(
@@ -401,7 +551,8 @@ fn ensure_pre_state_condition(
     Ok(())
 }
 
-// Exceptions not covered: RlpInvalidValue
+// Exceptions not covered: RlpInvalidValue, and GasPriceOverflow and PriorityOverflow, which
+// only a decoding failure raises (see `frame_decode_error_is_expected`).
 fn exception_is_expected(
     expected_exceptions: Vec<TransactionExpectedException>,
     returned_error: VMError,
@@ -495,6 +646,15 @@ fn exception_is_expected(
                     tx_hash: _,
                     tx_gas_limit: _
                 }
+            ) | (
+                // EIP-8141 invalidates a frame transaction during execution when no VERIFY
+                // frame approves it or a proof frame's claim does not hold.
+                TransactionExpectedException::Type6InvalidFrameExecution,
+                TxValidationError::InvalidFrameTransaction | TxValidationError::InvalidFrameProof
+            ) | (
+                // A static frame rule the transaction breaks, which the error names.
+                TransactionExpectedException::Type6InvalidFrameFormat,
+                TxValidationError::InvalidFrameTransactionFormat(_)
             ) | (
                 TransactionExpectedException::Other,
                 _ //TODO: Decide whether to support more specific errors, I think this is enough.
@@ -612,4 +772,189 @@ pub async fn post_state_root(account_updates: &[AccountUpdate], test: &EFTest) -
         .unwrap()
         .unwrap();
     ret_account_updates_batch.state_trie_hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use ethrex_common::Address;
+    use ethrex_rlp::structs::Encoder;
+
+    use TransactionExpectedException::{
+        GasPriceOverflow, Other, PriorityOverflow, Type6InvalidFrameExecution,
+        Type6InvalidFrameFormat,
+    };
+
+    /// An RLP string of `len` bytes: past a field's width, it fails to decode as that field.
+    fn wide_integer(len: usize) -> Bytes {
+        Bytes::from(vec![0xff; len])
+    }
+
+    /// The RLP list of one frame whose execution gas limit is `gas_limit`.
+    fn frames_with_gas_limit<G: RLPEncode>(gas_limit: G) -> Vec<u8> {
+        let mut frame = Vec::new();
+        Encoder::new(&mut frame)
+            .encode_field(&0u64) // mode
+            .encode_field(&0u64) // flags
+            .encode_field(&Address::zero()) // target
+            .encode_field(&(gas_limit, 0u64)) // limits
+            .encode_field(&U256::zero()) // value
+            .encode_field(&Bytes::new()) // data
+            .finish();
+        let mut frames = Vec::new();
+        Encoder::new(&mut frames).encode_raw(&frame).finish();
+        frames
+    }
+
+    /// A type-0x06 payload with the given RLP nonce keys, frames and fees around otherwise
+    /// well-formed frame transaction fields.
+    fn frame_tx_payload(nonce_keys: &[u8], frames: &[u8], fees: &[u8]) -> Vec<u8> {
+        let mut payload = vec![TxType::Frame as u8];
+        Encoder::new(&mut payload)
+            .encode_field(&1u64) // chain_id
+            .encode_raw(nonce_keys)
+            .encode_field(&0u64) // nonce
+            .encode_field(&Address::zero()) // sender
+            .encode_raw(frames)
+            .encode_raw(fees)
+            .encode_field(&Vec::<H256>::new()) // blob_versioned_hashes
+            .finish();
+        payload
+    }
+
+    fn decode_error(payload: &[u8]) -> RLPDecodeError {
+        Transaction::decode_canonical(payload).expect_err("the payload must not decode")
+    }
+
+    #[test]
+    fn frame_execution_exception_matches_only_frame_execution_errors() {
+        let expected = || vec![Type6InvalidFrameExecution];
+        assert!(exception_is_expected(
+            expected(),
+            TxValidationError::InvalidFrameTransaction.into()
+        ));
+        assert!(exception_is_expected(
+            expected(),
+            TxValidationError::InvalidFrameProof.into()
+        ));
+        assert!(!exception_is_expected(
+            expected(),
+            TxValidationError::InvalidFrameTransactionFormat("nonce_keys must be empty".into())
+                .into()
+        ));
+        assert!(!exception_is_expected(
+            expected(),
+            TxValidationError::InsufficientAccountFunds.into()
+        ));
+        assert!(!exception_is_expected(expected(), VMError::RevertOpcode));
+    }
+
+    #[test]
+    fn frame_format_exception_matches_only_frame_format_errors() {
+        let expected = || vec![Type6InvalidFrameFormat];
+        assert!(exception_is_expected(
+            expected(),
+            TxValidationError::InvalidFrameTransactionFormat("nonce_keys must be empty".into())
+                .into()
+        ));
+        assert!(!exception_is_expected(
+            expected(),
+            TxValidationError::InvalidFrameTransaction.into()
+        ));
+        assert!(!exception_is_expected(
+            expected(),
+            TxValidationError::InvalidFrameProof.into()
+        ));
+        assert!(!exception_is_expected(
+            expected(),
+            TxValidationError::IntrinsicGasTooLow.into()
+        ));
+        assert!(!exception_is_expected(expected(), VMError::RevertOpcode));
+    }
+
+    #[test]
+    fn frame_decode_failure_matches_only_the_exception_its_field_names() {
+        let no_keys = Vec::<U256>::new().encode_to_vec();
+        let wide_key = vec![wide_integer(33)].encode_to_vec();
+        let frames = frames_with_gas_limit(0u64);
+        let wide_gas_frames = frames_with_gas_limit(wide_integer(9));
+        let fees = (U256::zero(), U256::zero()).encode_to_vec();
+        let wide_max_fee = (wide_integer(33), U256::zero()).encode_to_vec();
+        let wide_priority_fee = (U256::zero(), wide_integer(33)).encode_to_vec();
+
+        // The well-formed payload decodes, so each failure below comes from the field it widens.
+        assert!(Transaction::decode_canonical(&frame_tx_payload(&no_keys, &frames, &fees)).is_ok());
+
+        let cases = [
+            (
+                frame_tx_payload(&no_keys, &wide_gas_frames, &fees),
+                Type6InvalidFrameFormat,
+            ),
+            (
+                frame_tx_payload(&wide_key, &frames, &fees),
+                Type6InvalidFrameFormat,
+            ),
+            (
+                frame_tx_payload(&no_keys, &frames, &wide_max_fee),
+                GasPriceOverflow,
+            ),
+            (
+                frame_tx_payload(&no_keys, &frames, &wide_priority_fee),
+                PriorityOverflow,
+            ),
+        ];
+        for (payload, expected) in cases {
+            let error = decode_error(&payload);
+            for exception in [
+                Type6InvalidFrameFormat,
+                GasPriceOverflow,
+                PriorityOverflow,
+                Type6InvalidFrameExecution,
+                Other,
+            ] {
+                let is_expected =
+                    std::mem::discriminant(&exception) == std::mem::discriminant(&expected);
+                assert_eq!(
+                    frame_decode_error_is_expected(&exception, &error),
+                    is_expected,
+                    "{exception:?} against {error:?}"
+                );
+            }
+            assert!(ensure_frame_decode_failure_expected(&[expected], &error).is_ok());
+            // A decoding failure the fixture does not expect fails the case.
+            assert!(ensure_frame_decode_failure_expected(&[], &error).is_err());
+        }
+    }
+
+    #[test]
+    fn unrelated_decode_failure_matches_no_frame_exception() {
+        let errors = [
+            // Nothing after the type byte.
+            decode_error(&[TxType::Frame as u8]),
+            // An empty list, which fails at the first field, `chain_id`.
+            decode_error(&[TxType::Frame as u8, 0xc0]),
+            // A field whose name merely starts with `max_fee`.
+            RLPDecodeError::Custom(
+                "Error decoding field 'max_fee_per_gas' of type primitive_types::U256: InvalidLength"
+                    .to_string(),
+            ),
+        ];
+        for error in errors {
+            let expected = [
+                Type6InvalidFrameFormat,
+                GasPriceOverflow,
+                PriorityOverflow,
+                Type6InvalidFrameExecution,
+                Other,
+            ];
+            for exception in &expected {
+                assert!(
+                    !frame_decode_error_is_expected(exception, &error),
+                    "{exception:?} against {error:?}"
+                );
+            }
+            assert!(ensure_frame_decode_failure_expected(&expected, &error).is_err());
+        }
+    }
 }

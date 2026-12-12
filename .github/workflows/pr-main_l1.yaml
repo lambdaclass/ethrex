@@ -51,6 +51,7 @@ jobs:
               - 'crates/vm/**'
               - 'tooling/ef_tests/blockchain/**'
               - 'tooling/ef_tests/.fixtures_url'
+              - 'tooling/ef_tests/.fixtures_url_hegota'
               - 'tooling/Cargo.lock'
               - 'Cargo.lock'
               - '.github/workflows/pr-main_l1.yaml'
