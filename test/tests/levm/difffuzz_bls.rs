@@ -1,8 +1,8 @@
 //! Differential fuzzing of the EIP-2537 pairing check precompile (0x0f).
 //!
-//! LEVM's `bls12_pairing_check` with `NativeCrypto` (blst) runs on whole precompile inputs, 64-byte
+//! LEVM's precompile dispatch with `NativeCrypto` (blst) runs on whole precompile inputs, 64-byte
 //! padding and length checks included, against the independent `ark-bls12-381` model of
-//! EIP-2537. The input generators and the model live in `crypto::difffuzz_bls_crypto`, which
+//! EIP-2537, and a success must charge the EIP-2537 gas. The input generators and the model live in `crypto::difffuzz_bls_crypto`, which
 //! checks the same pairing code one layer down, through the `Crypto` API.
 //!
 //! `difffuzz_bls_quick` runs a fixed seed as part of the regular suite, plus a few of each kind of
@@ -21,7 +21,7 @@
 
 use ethrex_common::types::Fork;
 use ethrex_crypto::NativeCrypto;
-use ethrex_levm::precompiles::bls12_pairing_check;
+use ethrex_levm::precompiles::{BLS12_PAIRING_CHECK, execute_precompile};
 
 use crate::crypto::difffuzz_bls_crypto::{
     Pools, Rng, env_or, gen_input, guarded, hex, rare_inputs,
@@ -35,11 +35,32 @@ fn reference(input: &[u8]) -> Option<Vec<u8>> {
     crate::crypto::difffuzz_bls_crypto::reference(input)
 }
 
+/// Runs `input` through LEVM's precompile dispatch. A success must charge the EIP-2537 gas,
+/// `32600 k + 37700`; any other charge, or an internal error rather than a rejection, panics,
+/// which counts as a mismatch.
 fn levm(input: &[u8]) -> Option<Vec<u8>> {
-    let mut gas = 1u64 << 40;
-    bls12_pairing_check(input, &mut gas, Fork::Osaka, &NativeCrypto)
-        .ok()
-        .map(|b| b.to_vec())
+    let limit = 1u64 << 40;
+    let mut gas = limit;
+    let result = execute_precompile(
+        BLS12_PAIRING_CHECK.address,
+        input,
+        &mut gas,
+        Fork::Osaka,
+        None,
+        &NativeCrypto,
+        None,
+    );
+    if let Err(e) = &result
+        && e.should_propagate()
+    {
+        panic!("internal error: {e:?}");
+    }
+    let out = result.ok().map(|b| b.to_vec());
+    let cost = 32_600 * (input.len() / 384) as u64 + 37_700;
+    if out.is_some() && limit - gas != cost {
+        panic!("charged {} gas instead of {cost}", limit - gas);
+    }
+    out
 }
 
 /// Returns (cases, true results, mismatches).
@@ -74,7 +95,7 @@ fn run(inputs: impl IntoIterator<Item = Vec<u8>>) -> (usize, usize, usize) {
 const QUICK_INPUTS: usize = if cfg!(debug_assertions) { 48 } else { 600 };
 
 #[test]
-fn difffuzz_bls_quick() {
+pub(crate) fn difffuzz_bls_quick() {
     let mut r = Rng(0xB15_0B15);
     let pools = Pools::new(&mut r);
     let (n, trues, bad) = run((0..QUICK_INPUTS).map(|_| gen_input(&mut r, &pools)));
