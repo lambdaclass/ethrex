@@ -19543,6 +19543,12 @@ pub fn generic_system_contract_levm(
         coinbase: block_header.coinbase,
         timestamp: block_header.timestamp,
         prev_randao: Some(block_header.prev_randao),
+        // EIP-7843: system calls share the block environment, so SLOTNUM reads the
+        // header's slot number here too, defaulted exactly as for the block's transactions.
+        slot_number: block_header
+            .slot_number
+            .map(U256::from)
+            .unwrap_or(U256::zero()),
         base_fee_per_gas: U256::zero(),
         gas_price: U256::zero(),
         block_excess_blob_gas: block_header.excess_blob_gas,
@@ -20434,6 +20440,100 @@ mod system_call_coinbase_tests {
     #[test]
     fn history_address_coinbase_preserves_history_storage_write() {
         assert_history_write_emitted(HISTORY_STORAGE_ADDRESS.address);
+    }
+}
+
+#[cfg(test)]
+mod system_call_slot_number_tests {
+    //! EIP-7843: system calls run in the block's environment, so `SLOTNUM` inside a
+    //! system contract reads the header's slot number. `execution-specs` (amsterdam
+    //! `fork.py`) builds one `BlockEnvironment` with `slot_number=block.header.slot_number`
+    //! and passes it to both the transactions and the system transactions.
+    use super::*;
+    use ethrex_common::types::{AccountState, ChainConfig, Code, CodeMetadata};
+    use ethrex_crypto::NativeCrypto;
+    use ethrex_levm::db::Database;
+    use ethrex_levm::errors::DatabaseError;
+    use std::sync::Arc;
+
+    /// `SLOTNUM PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN`: returns the slot number as one word.
+    const RETURN_SLOTNUM_CODE: [u8; 7] = [0x4b, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+
+    struct Store {
+        chain_config: ChainConfig,
+        code: Code,
+    }
+
+    impl Database for Store {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            if address == WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address {
+                return Ok(AccountState {
+                    nonce: 1,
+                    code_hash: self.code.hash,
+                    ..Default::default()
+                });
+            }
+            Ok(AccountState::default())
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(self.chain_config)
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            if code_hash == self.code.hash {
+                return Ok(self.code.clone());
+            }
+            Ok(Code::default())
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            let length = if code_hash == self.code.hash {
+                self.code.len() as u64
+            } else {
+                0
+            };
+            Ok(CodeMetadata { length })
+        }
+    }
+
+    fn amsterdam_db() -> GeneralizedDatabase {
+        GeneralizedDatabase::new(Arc::new(Store {
+            chain_config: ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                osaka_time: Some(0),
+                amsterdam_time: Some(0),
+                ..Default::default()
+            },
+            code: Code::from_bytecode(Bytes::from_static(&RETURN_SLOTNUM_CODE), &NativeCrypto),
+        }))
+    }
+
+    #[test]
+    fn system_call_slotnum_reads_header_slot_number() {
+        let slot_number = 0x1234_5678;
+        let header = BlockHeader {
+            number: 42,
+            timestamp: 1,
+            gas_limit: 60_000_000,
+            slot_number: Some(slot_number),
+            ..Default::default()
+        };
+        let mut db = amsterdam_db();
+
+        let report = LEVM::read_withdrawal_requests(&header, &mut db, VMType::L1, &NativeCrypto)
+            .expect("the system call succeeds");
+
+        assert_eq!(
+            U256::from_big_endian(&report.output),
+            U256::from(slot_number),
+            "SLOTNUM in a system call must read the block header's slot number"
+        );
     }
 }
 
