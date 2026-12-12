@@ -22955,6 +22955,9 @@ impl LEVM {
 
         let converted_tx = generic_tx_to_transaction(&tx)?;
         let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
+        // What a reverted call or a failed transaction accessed is listed too, and so is a
+        // precompile address that a state override made an ordinary account.
+        vm.keep_accesses_for_access_list();
 
         vm.stateless_execute()?;
 
