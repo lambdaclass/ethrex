@@ -1,0 +1,194 @@
+# Which soundness harnesses cover which code, read by
+# .github/scripts/check_soundness_sync.py (run by .github/workflows/pr-soundness-sync.yaml).
+# See docs/developers/ci/soundness_sync.md.
+#
+# Rule: harnesses track the code. A PR that changes a file matching a harness's
+# `covers` must also change one of its `harness` or `planted` files, or its entry
+# here. Otherwise the PR needs the `no-harness-change` label and a body line
+# `Harness: no change because <reason>`. Changes to comments only, or only inside a
+# `#[cfg(test)] mod` block, are exempt. Globs: `*` stays within a path segment, `**`
+# crosses segments; each must match a tracked file.
+#
+# Fields:
+#   covers         production code the harness tests (globs)
+#   harness        the harness itself: its code, runners, workflows (globs)
+#   planted        planted-bug patches, each with `Expect:` lines; every one must
+#                  `git apply --check` on every PR and mutate only covered code
+#   run, runs_in   the command that proves the harness still runs, and the workflow
+#                  that runs it (the self-test checks the command is still there)
+#   must_fail      the reusable workflow (input `planted_only`) that applies each
+#                  planted patch and requires the harness to catch it; called weekly
+#   must_fail_lists_patches
+#                  the must-fail workflow names each patch in a matrix: every patch
+#                  must appear there
+#   exhaustiveness tests that fail when the code grows something the harness does not
+#                  reach. Run by pr-soundness-sync.yaml when the harness's covered
+#                  code changes, unless `runs_in` names a workflow that already runs
+#                  them on the same paths.
+#   require_harness_change = false, why_no_change
+#                  for harnesses whose own check already fails exactly when the code
+#                  outgrows them; the `paths` rule then does not apply.
+
+[harness.levm-difffuzz]
+# crates/guest-program-v2/fuzz-diff: the node's LEVM, the guest's EVM, revm and geth on
+# generated transactions, the execution specs adjudicating (#7731, #7745).
+# `covers` lists what the harness models: instruction semantics in both interpreters
+# (the default tail-call one, tco_dispatch.rs, and the basic-block one it falls back to),
+# the opcode and gas tables, memory, call and create semantics, the precompile table, the
+# transaction hooks it executes, and the block execution entry points it drives
+# (`Evm::execute_block`, `execute_block_pipeline`, `execute_tx`, the opcode tracer). It
+# leaves out what the harness cannot tell apart: LEVM's database and caching layer
+# (`db/`), hashing memo, timings, the L2 hook and plain data types. A change there that
+# alters a result still shows up here, through the files above.
+covers = [
+    "crates/vm/levm/src/opcode_handlers/**",
+    "crates/vm/levm/src/opcodes.rs",
+    "crates/vm/levm/src/gas_cost.rs",
+    "crates/vm/levm/src/tco_dispatch.rs",
+    "crates/vm/levm/src/basic_block.rs",
+    "crates/vm/levm/src/vm.rs",
+    "crates/vm/levm/src/call_frame.rs",
+    "crates/vm/levm/src/memory.rs",
+    "crates/vm/levm/src/execution_handlers.rs",
+    "crates/vm/levm/src/precompiles.rs",
+    "crates/vm/levm/src/execute_precompile.rs",
+    "crates/vm/levm/src/hooks/default_hook.rs",
+    "crates/vm/levm/src/utils.rs",
+    "crates/vm/levm/src/opcode_tracer.rs",
+    "crates/vm/backends/levm/mod.rs",
+    "crates/vm/backends/levm/tracing.rs",
+    "crates/guest-program-v2/crates/evm/src/**",
+    "crates/common/types/block_access_list.rs",
+]
+harness = [
+    "crates/guest-program-v2/fuzz-diff/**",
+    ".github/workflows/daily_difffuzz_levm.yaml",
+    ".github/scripts/setup-fuzz-diff-spec.sh",
+]
+planted = ["crates/guest-program-v2/fuzz-diff/planted/*.patch"]
+run = "cargo test --release -p fuzz-diff -- --nocapture"
+runs_in = ".github/workflows/pr-main_l1.yaml"
+must_fail = ".github/workflows/daily_difffuzz_levm.yaml"
+
+[[harness.levm-difffuzz.exhaustiveness]]
+# Every fork LEVM has is fuzzed or named, every instruction its table enables under them
+# is executed, every transaction type is accepted, and every precompile's inputs reach
+# both success and failure.
+name = "fuzz-diff fork, opcode and precompile exhaustiveness"
+workdir = "crates/guest-program-v2"
+run = "cargo test --release -p fuzz-diff --lib -- oracle::levm::tests:: precompile_inputs::tests::inputs_reach_success_and_failure_of_every_precompile"
+
+[harness.fuzz-decoders]
+# fuzz/: cargo-fuzz targets for RLP, RLPx frames and handshake, eth/snap/p2p message
+# dispatch and GetBlockHeaders (#7740). `covers` is pr-daily_fuzz.yaml's path filter.
+covers = [
+    "crates/common/rlp/**",
+    "crates/common/types/**",
+    "crates/networking/p2p/rlpx/**",
+]
+harness = [
+    "fuzz/**",
+    ".github/workflows/pr-daily_fuzz.yaml",
+    "crates/networking/p2p/rlpx/connection/fuzzing.rs",
+]
+planted = ["fuzz/planted/*.patch"]
+run = "cargo fuzz build"
+runs_in = ".github/workflows/pr-daily_fuzz.yaml"
+must_fail = ".github/workflows/pr-daily_fuzz.yaml"
+must_fail_lists_patches = true
+
+[[harness.fuzz-decoders.exhaustiveness]]
+# fuzz/tests/coverage.rs: every message variant, eth/snap version and RLP type is
+# reached by the checked-in seeds.
+name = "fuzz seed coverage"
+workdir = "fuzz"
+run = "cargo test"
+
+[harness.miri-unsafe]
+# Miri over the pure-Rust unsafe code, and the inventory of every `unsafe` under
+# crates/ (#7739), including the guest keccak sponge in guest-program-v2's crypto crate
+# (#7759).
+covers = ["crates/**.rs"]
+harness = [
+    ".github/unsafe-inventory.txt",
+    ".github/scripts/check_unsafe_inventory.py",
+    ".github/scripts/miri.sh",
+    ".github/workflows/pr-main_miri.yaml",
+    ".github/workflows/pr_lint_unsafe.yaml",
+]
+run = "bash .github/scripts/miri.sh"
+runs_in = ".github/workflows/pr-main_miri.yaml"
+require_harness_change = false
+why_no_change = """
+The inventory check fails exactly when the `unsafe` code under crates/ changes, and
+pr-main_miri.yaml runs Miri on the covered crates in the same PR."""
+
+[[harness.miri-unsafe.exhaustiveness]]
+name = "unsafe inventory"
+run = "python3 .github/scripts/check_unsafe_inventory.py"
+rust = false
+
+[harness.storage-integrity]
+# `ethrex check-db` (crates/storage/integrity.rs, #7737) and the crash-point matrix that
+# aborts at each storage write and checks the reopened datadir with it (#7742, #7749).
+covers = [
+    "crates/storage/api/tables.rs",
+    "crates/storage/store.rs",
+    "crates/storage/reorg_marker.rs",
+    "crates/storage/backend/rocksdb.rs",
+    "crates/blockchain/fork_choice.rs",
+    "cmd/ethrex/initializers.rs",
+]
+harness = [
+    "crates/storage/integrity.rs",
+    "crates/storage/failpoint.rs",
+    "crates/storage/tests/integrity.rs",
+    "cmd/ethrex/tests/storage_crash_matrix.rs",
+]
+run = "cargo test -p ethrex --test storage_crash_matrix"
+runs_in = ".github/workflows/pr-main_l1.yaml"
+
+[[harness.storage-integrity.exhaustiveness]]
+# every_table_is_checked_or_excluded_with_a_reason. It needs RocksDB built, so it stays
+# in the L1 workflow's storage-integrity job, which runs on these paths.
+name = "every table is checked or excluded"
+run = "cargo test -p ethrex-storage --features rocksdb --lib integrity"
+runs_in = ".github/workflows/pr-main_l1.yaml"
+
+[harness.cargo-deny]
+# Advisories and sources of every shipped lockfile (#7726, #7736).
+covers = ["Cargo.lock", "**/Cargo.lock"]
+harness = [
+    "deny.toml",
+    "crates/guest-program/deny.toml",
+    ".github/workflows/pr-daily_cargo_deny.yaml",
+]
+run = "EmbarkStudios/cargo-deny-action"
+runs_in = ".github/workflows/pr-daily_cargo_deny.yaml"
+require_harness_change = false
+why_no_change = """
+pr-daily_cargo_deny.yaml checks every lockfile change in the same PR; a new lockfile
+it does not list is a docs/developers/ci/cargo_deny.md decision, not drift."""
+
+# --- Open PRs: add each entry when its PR merges -------------------------------------
+#
+# TODO(#7744): precompile differential fuzzing.
+#   [harness.precompile-difffuzz]
+#   covers  = crates/vm/levm/src/precompiles.rs, crates/vm/levm/src/execute_precompile.rs,
+#             crates/common/crypto/**
+#   harness = test/tests/levm/difffuzz_*.rs, test/tests/crypto/difffuzz_bn254.rs,
+#             test/difffuzz/planted/run.sh, .github/workflows/pr-weekly_difffuzz_planted.yaml
+#   planted = test/difffuzz/planted/*.patch
+#   must_fail = pr-weekly_difffuzz_planted.yaml (`run.sh --check`; give it workflow_call
+#             with a planted_only input)
+#   exhaustiveness = test/tests/levm/difffuzz_coverage.rs (precompile coverage)
+#
+# TODO(#7779, split out of #7750): cargo-fuzz for discovery, ENR, JSON-RPC
+#   and raw transactions. Extend [harness.fuzz-decoders]: covers +=
+#   crates/networking/p2p/discovery/**, crates/networking/p2p/discv4/**,
+#   crates/networking/p2p/discv5/**, crates/networking/rpc/rpc.rs; harness +=
+#   crates/networking/p2p/discovery/fuzzing.rs; its new planted patches go in
+#   pr-daily_fuzz.yaml's planted matrix.
+#
+# Held open, so not entered: #7735 (ethrex-evm statetest for goevmlab), #7734
+# (deterministic simulation tests), #7754 (deep-reorg marker follow-up).
