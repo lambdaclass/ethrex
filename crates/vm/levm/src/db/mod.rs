@@ -584,6 +584,12 @@ pub trait Database: Send + Sync {
     fn has_resident_code(&self, _code_hash: H256) -> bool {
         false
     }
+    /// Returns `true` when [`Self::prefetch_accounts_batched`] populates an in-memory cache via a
+    /// batched backend read, so callers can prefetch chunks before reading states without issuing
+    /// redundant point reads on uncached implementations.
+    fn caches_prefetched_accounts(&self) -> bool {
+        false
+    }
     /// Prefetch a batch of accounts directly through the backend's batched `multi_get`
     /// path (e.g. RocksDB sorted `batched_multi_get_cf_opt` + `io_uring`) regardless of
     /// [`BLOATED_BATCH_THRESHOLD`], returning `(code_hashes, read_counts)` where
@@ -2341,6 +2347,10 @@ impl Database for CachingDatabase {
         Ok((warmed, counts))
     }
 
+    fn caches_prefetched_accounts(&self) -> bool {
+        true
+    }
+
     fn prefetch_accounts(&self, addresses: &[Address]) -> Result<(), DatabaseError> {
         self.prefetch_accounts_impl::<false>(addresses)
     }
@@ -2527,6 +2537,10 @@ impl Database for DirectFlatView {
         DatabaseError,
     > {
         self.cache.prefetch_codes_batched(code_hashes, measure_io)
+    }
+
+    fn caches_prefetched_accounts(&self) -> bool {
+        true
     }
 
     fn prefetch_accounts(&self, addresses: &[Address]) -> Result<(), DatabaseError> {

@@ -1977,6 +1977,10 @@ impl CodeCache {
         self.entries.contains_key(code_hash)
     }
 
+    fn code_len(&self, code_hash: &H256) -> Option<u64> {
+        self.entries.get(code_hash).map(|code| code.len() as u64)
+    }
+
     /// Admits `code` only when it fits within this shard's remaining free space AND existing
     /// pre-reserved `IndexMap` capacity without evicting, reallocating, or rehashing under lock.
     fn try_insert_without_eviction(&mut self, code: &Code) -> TryInsertCodeOutcome {
@@ -2110,6 +2114,12 @@ impl ShardedCodeCache {
 
     fn is_poisoned(&self) -> bool {
         self.shards.iter().any(|shard| shard.is_poisoned())
+    }
+
+    /// Returns the bytecode length for `code_hash` if present in the cache, without cloning
+    /// the [`Code`] value.
+    fn code_len(&self, code_hash: &H256) -> Result<Option<u64>, StoreError> {
+        Ok(self.shard(code_hash)?.code_len(code_hash))
     }
 }
 
@@ -4490,6 +4500,16 @@ impl Store {
             .get(&code_hash)
             .copied()
         {
+            return Ok(Some(metadata));
+        }
+
+        // Check bytecode cache (zero-clone length lookup) before hitting RocksDB.
+        // Best-effort: if the bytecode cache lock is unavailable, fall through to RocksDB.
+        if let Ok(Some(length)) = self.account_code_cache.code_len(&code_hash) {
+            let metadata = CodeMetadata { length };
+            self.code_metadata_cache
+                .shard(&code_hash)?
+                .put(code_hash, metadata);
             return Ok(Some(metadata));
         }
 
@@ -25076,6 +25096,118 @@ mod sync_read_tests {
             ),
             Err(StoreError::RLPDecode(_))
         ));
+    }
+
+    /// `get_code_metadata` SHALL answer from `account_code_cache` without backend I/O when
+    /// `code_metadata_cache` misses (including bytecodes admitted via `get_account_code` or
+    /// `get_account_codes_batch`), while `get_account_code_no_cache` leaves both caches untouched.
+    #[test]
+    fn get_code_metadata_hits_code_cache_without_backend_io() {
+        fn make_code(tag: u8, len: usize) -> Code {
+            let mut bytecode = vec![0x5b; len];
+            bytecode[0] = tag;
+            Code::from_bytecode(bytecode.into(), &ethrex_crypto::NativeCrypto)
+        }
+
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        let cached_only = make_code(101, 257);
+        let persisted_single = make_code(102, 513);
+        let persisted_batch = make_code(103, 769);
+        let persisted_no_cache = make_code(104, 129);
+
+        // Seed only `account_code_cache` (nothing in `code_metadata_cache` or backend).
+        store
+            .account_code_cache
+            .shard(&cached_only.hash)
+            .unwrap()
+            .insert(&cached_only)
+            .unwrap();
+
+        // Persist the other contracts into `ACCOUNT_CODES` only (not in any cache).
+        {
+            let mut tx = store.backend.begin_write().unwrap();
+            for code in [&persisted_single, &persisted_batch, &persisted_no_cache] {
+                tx.put(ACCOUNT_CODES, code.hash.as_bytes(), &encode_code(code))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let call_counts = wrap_counting_backend(&mut store);
+
+        // 1. `get_code_metadata` hits `account_code_cache` with zero backend I/O and
+        //    populates `code_metadata_cache`.
+        assert!(
+            !store
+                .code_metadata_cache
+                .shard(&cached_only.hash)
+                .unwrap()
+                .contains(&cached_only.hash)
+        );
+        let meta = store
+            .get_code_metadata(cached_only.hash)
+            .unwrap()
+            .expect("metadata from code cache");
+        assert_eq!(meta.length, cached_only.len() as u64);
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 0);
+        assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+        assert!(
+            store
+                .code_metadata_cache
+                .shard(&cached_only.hash)
+                .unwrap()
+                .contains(&cached_only.hash)
+        );
+
+        // 2. `get_account_code` loads into `account_code_cache` without touching
+        //    `code_metadata_cache`, and a subsequent `get_code_metadata` performs zero backend reads.
+        call_counts.reset();
+        assert_eq!(
+            store.get_account_code(persisted_single.hash).unwrap(),
+            Some(persisted_single.clone())
+        );
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 1);
+        call_counts.reset();
+        assert_eq!(
+            store.get_code_metadata(persisted_single.hash).unwrap(),
+            Some(CodeMetadata {
+                length: persisted_single.len() as u64,
+            })
+        );
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 0);
+        assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+
+        // 3. `get_account_codes_batch` loads into `account_code_cache`, and `get_code_metadata`
+        //    subsequently answers with zero backend reads.
+        call_counts.reset();
+        let batch = store
+            .get_account_codes_batch(&[persisted_batch.hash])
+            .unwrap();
+        assert_eq!(batch, vec![Some(persisted_batch.clone())]);
+        call_counts.reset();
+        assert_eq!(
+            store.get_code_metadata(persisted_batch.hash).unwrap(),
+            Some(CodeMetadata {
+                length: persisted_batch.len() as u64,
+            })
+        );
+        assert_eq!(call_counts.pinned_gets.load(Ordering::Acquire), 0);
+        assert_eq!(call_counts.copying_gets.load(Ordering::Acquire), 0);
+
+        // 4. `get_account_code_no_cache` leaves both caches untouched.
+        assert_eq!(
+            store
+                .get_account_code_no_cache(persisted_no_cache.hash)
+                .unwrap(),
+            Some(persisted_no_cache.clone())
+        );
+        assert!(
+            !store
+                .code_metadata_cache
+                .shard(&persisted_no_cache.hash)
+                .unwrap()
+                .contains(&persisted_no_cache.hash)
+        );
     }
 
     /// `get_account_codes_batch` on the sharded `multi_get_pinned_with` path SHALL decode
