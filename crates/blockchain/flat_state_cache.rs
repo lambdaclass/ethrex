@@ -4827,7 +4827,7 @@ mod tests {
         assert_eq!(seen.get(&(address(1), slot2)), Some(&filled_val));
     }
 
-    /// Constrained (32 GiB: 1.5 GiB slots / 0.5 GiB accounts) and large (3 GiB / 1 GiB)
+    /// Small (8..28 GiB: 1.5 GiB slots / 0.5 GiB accounts) and full (28+ GiB: 3 GiB / 1 GiB)
     /// budgets reclaim the 2x-table slack while keeping every shard strictly inside its share.
     #[test]
     fn default_budgets_reclaim_table_slack() {
