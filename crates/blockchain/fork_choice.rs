@@ -192,6 +192,9 @@ async fn apply_fork_choice_with_hook(
             && head_is_canonical
             && store.has_state_root_memoized(head.state_root)?
         {
+            // The head is VALID here, so an unknown finalized block is rejected rather than
+            // the update skipped, as the order checks above do when the safe hash is not zero.
+            check_finalized_block_known(finalized_hash, &finalized_res)?;
             return Err(InvalidForkChoice::NewHeadAlreadyCanonical);
         }
 
@@ -309,6 +312,8 @@ async fn apply_fork_choice_with_hook(
         return Err(InvalidForkChoice::StateNotReachable);
     }
 
+    check_finalized_block_known(finalized_hash, &finalized_res)?;
+
     // Finished all validations. Invalidate any in-flight mempool maintenance for the old
     // canonical head right before committing the new head (never on rejected FCUs), and
     // restore any queued sweep if the DB write fails and rolls back the head.
@@ -413,6 +418,22 @@ fn check_order(
         }
         _ => Err(InvalidForkChoice::Syncing),
     }
+}
+
+/// Rejects an unknown finalized block: it cannot belong to the chain of a VALID head
+/// (execution-apis paris.md, engine_forkchoiceUpdatedV1, point 5). Called only once the head
+/// is known to be VALID, so a head that cannot be validated yet answers SYNCING instead
+/// (point 9). With a non-zero safe hash, `check_order` has rejected it already.
+fn check_finalized_block_known(
+    finalized_hash: H256,
+    finalized_res: &Option<BlockHeader>,
+) -> Result<(), InvalidForkChoice> {
+    if !finalized_hash.is_zero() && finalized_res.is_none() {
+        return Err(InvalidForkChoice::ElementNotFound(
+            ForkChoiceElement::Finalized,
+        ));
+    }
+    Ok(())
 }
 
 // Find branch of the blockchain connecting a block with the canonical chain. Returns the
@@ -753,6 +774,8 @@ async fn reorg_apply_deep(
             } else {
                 None
             };
+            // The head is VALID now that it has been executed.
+            check_finalized_block_known(finalized_hash, &finalized_res)?;
             let (saved_gen, saved_pending) =
                 blockchain.invalidate_fcu_pool_maintenance_returning_pending();
             if let Err(err) = store
@@ -870,6 +893,9 @@ async fn reorg_apply_deep(
     } else {
         None
     };
+    // The head is VALID now that it has been executed. Rejecting it drops `abort_guard`,
+    // which discards the overlay.
+    check_finalized_block_known(finalized_hash, &finalized_res)?;
 
     // The new chain becomes canonical while the state on disk is still the old
     // chain's block `edge`, until the first new-chain layer commits (the
