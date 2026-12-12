@@ -98,3 +98,39 @@ fn parse_duration_mixed_decimals() {
         Some(Duration::from_secs(30 + 15))
     );
 }
+
+/// A debug_trace* tracer config carries its `timeout` as one of these strings, so an RPC
+/// client chooses it. A value too large for a `Duration`, or a sum of components that
+/// overflows one, is rejected instead of panicking the request handler. Found by the
+/// `rpc_request` fuzz target.
+#[test]
+fn parse_duration_rejects_durations_that_do_not_fit() {
+    assert_eq!(parse_duration(format!("{}s", "5".repeat(100))), None);
+    assert_eq!(parse_duration(format!("{}h", u64::MAX)), None);
+    assert_eq!(parse_duration(format!("{}m", f64::MAX)), None);
+    let near_max = format!("{}s", u64::MAX / 2 + 1);
+    assert_eq!(parse_duration(format!("{near_max}{near_max}")), None);
+    // The subsecond units count whole micro- or nanoseconds in a `u64`; a magnitude past
+    // that is rejected, not saturated to a wrong finite duration.
+    assert_eq!(parse_duration(format!("{}ms", "9".repeat(20))), None);
+    assert_eq!(parse_duration(format!("{}us", "9".repeat(20))), None);
+    assert_eq!(parse_duration(format!("{}µs", "9".repeat(20))), None);
+    assert_eq!(parse_duration(format!("{}ns", "9".repeat(20))), None);
+    // `u64::MAX` parses to 2^64 as an `f64`; it still fits, as the largest duration.
+    assert_eq!(
+        parse_duration(format!("{}ns", u64::MAX)),
+        Some(Duration::from_nanos(u64::MAX))
+    );
+    assert_eq!(
+        parse_duration("1.5ms".to_string()),
+        Some(Duration::from_micros(1500))
+    );
+    assert_eq!(
+        parse_duration("2us".to_string()),
+        Some(Duration::from_nanos(2000))
+    );
+    assert_eq!(
+        parse_duration("7ns".to_string()),
+        Some(Duration::from_nanos(7))
+    );
+}

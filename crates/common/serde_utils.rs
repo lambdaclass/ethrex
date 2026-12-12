@@ -862,7 +862,8 @@ pub mod duration {
 /// The units accepted are: Hours(h), Minutes(m), Senconds(s), Milliseconds(ms), Microseconds (us|µs) and Nanoseconds(ns)
 /// For example, a duration such as "1h30m" or "1.6m" will be accepted but "-1s" or "30mh" will not
 /// Some imprecision can be expected when using milliseconds/microseconds/nanoseconds with significant decimal components
-/// If the format is incorrect this function will return None
+/// If the format is incorrect, or the duration does not fit a `Duration`, this function
+/// returns None
 pub fn parse_duration(input: String) -> Option<Duration> {
     let mut res = Duration::ZERO;
     let mut integer_buffer = String::new();
@@ -878,23 +879,23 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                 // Obtain the duration component based off of the unit of measurement
                 let duration_component = match char {
                     // Hour
-                    'h' => Duration::from_secs_f64(60_f64 * 60_f64 * integer),
+                    'h' => Duration::try_from_secs_f64(60_f64 * 60_f64 * integer).ok()?,
                     'm' => {
                         if chars.peek().is_some_and(|c| *c == 's') {
                             chars.next();
                             // Millisecond
-                            Duration::from_micros((integer * 1000_f64).round() as u64)
+                            Duration::from_micros(round_to_u64(integer * 1000_f64)?)
                         } else {
                             // Minute
-                            Duration::from_secs_f64(60_f64 * integer)
+                            Duration::try_from_secs_f64(60_f64 * integer).ok()?
                         }
                     }
                     // Second
-                    's' => Duration::from_secs_f64(integer),
+                    's' => Duration::try_from_secs_f64(integer).ok()?,
                     // Microsecond
                     'u' | 'µ' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos((integer * 1000_f64).round() as u64)
+                            Duration::from_nanos(round_to_u64(integer * 1000_f64)?)
                         } else {
                             return None;
                         }
@@ -902,21 +903,33 @@ pub fn parse_duration(input: String) -> Option<Duration> {
                     // Nanosecond
                     'n' => {
                         if chars.next().is_some_and(|c| c == 's') {
-                            Duration::from_nanos(integer.round() as u64)
+                            Duration::from_nanos(round_to_u64(integer)?)
                         } else {
                             return None;
                         }
                     }
                     _ => return None,
                 };
-                // Add duration component to result
-                res += duration_component;
+                // Add duration component to result. A client sends this string: a
+                // duration too large for `Duration` is rejected rather than panicking.
+                res = res.checked_add(duration_component)?;
                 // Clear state so we can parse the next value
                 integer_buffer.clear();
             }
         }
     }
     Some(res)
+}
+
+/// `value` rounded to the nearest whole number, or `None` when that does not fit a `u64`
+/// (a cast would saturate, turning an out-of-range duration into a wrong finite one).
+fn round_to_u64(value: f64) -> Option<u64> {
+    let rounded = value.round();
+    // 2^64, exactly representable. It is also what `u64::MAX` and the values just below it
+    // parse to as an `f64`, so it is accepted, and the cast saturates it to `u64::MAX`.
+    (0.0..=18_446_744_073_709_551_616.0)
+        .contains(&rounded)
+        .then_some(rounded as u64)
 }
 
 pub mod block_access_list {

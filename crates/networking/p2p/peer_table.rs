@@ -1726,7 +1726,7 @@ impl PeerTableServer {
 pub type PeerTable = ActorRef<PeerTableServer>;
 
 /// Whether `record` is validly signed and its `secp256k1` key belongs to `node_id`.
-fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
+pub(crate) fn is_signed_record_of(record: &NodeRecord, node_id: H256) -> bool {
     let Some(key) = record
         .pairs()
         .secp256k1

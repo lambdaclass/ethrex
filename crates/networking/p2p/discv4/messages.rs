@@ -164,18 +164,7 @@ impl Message {
 
         self.encode_with_type(&mut data);
 
-        let digest: [u8; 32] = keccak_hash(&data[signature_size..]);
-
-        let (recovery_id, signature) = secp256k1::SECP256K1
-            .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest), node_signer)
-            .serialize_compact();
-
-        data[..signature_size - 1].copy_from_slice(&signature);
-        data[signature_size - 1] = Into::<i32>::into(recovery_id) as u8;
-
-        let hash = keccak_hash(&data[..]);
-        buf.put_slice(&hash);
-        buf.put_slice(&data[..]);
+        seal_packet(&mut data, node_signer, buf);
     }
 
     fn encode_with_type(&self, buf: &mut dyn BufMut) {
@@ -232,6 +221,26 @@ impl Message {
             Message::ENRResponse(_) => 0x06,
         }
     }
+}
+
+/// Writes the discv4 packet `hash || signature || body`, given `data` = 65 reserved bytes
+/// followed by `body` (`packet-type || packet-data`): fills the signature, over
+/// `keccak256(body)`, into the reserved bytes, then writes the hash over all of `data` and
+/// `data` itself. [`Packet::decode`] checks both.
+pub(crate) fn seal_packet(data: &mut [u8], signer: &SecretKey, buf: &mut dyn BufMut) {
+    let signature_size = 65_usize;
+    let digest: [u8; 32] = keccak_hash(&data[signature_size..]);
+
+    let (recovery_id, signature) = secp256k1::SECP256K1
+        .sign_ecdsa_recoverable(&secp256k1::Message::from_digest(digest), signer)
+        .serialize_compact();
+
+    data[..signature_size - 1].copy_from_slice(&signature);
+    data[signature_size - 1] = Into::<i32>::into(recovery_id) as u8;
+
+    let hash = keccak_hash(&data[..]);
+    buf.put_slice(&hash);
+    buf.put_slice(&data[..]);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

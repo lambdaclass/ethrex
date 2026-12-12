@@ -1,0 +1,30 @@
+Planted bug for the enr fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Accepts a node record whose keys are out of order or repeated, as the decoder did
+before the target found it: the signature covers the sorted re-encoding, so the node
+accepts bytes the signer never produced. The scheduled job applies this and requires
+a short fuzz run to crash here; pull requests only check that it still applies.
+
+Either of the target's two encoding checks catches it, depending on the input: an
+unsorted extra entry changes the record across encode and decode, while unsorted
+dictionary keys decode to the same record and fail the canonical-encoding check once
+the record is re-signed. Both messages start with the expected prefix. The path is
+matched without `fuzz/`: the panic location of the fuzz crate's own code is relative
+to its workspace, and only a symbolized backtrace shows the full path.
+
+Expect: src/discovery.rs
+Expect: ENR encoding check failed:
+
+--- a/crates/networking/p2p/types.rs
++++ b/crates/networking/p2p/types.rs
+@@ -739,11 +739,6 @@
+ ) -> Result<(Vec<(Bytes, Bytes)>, Decoder), RLPDecodeError> {
+     let (key, decoder): (Option<Bytes>, Decoder) = decoder.decode_optional_field();
+     if let Some(k) = key {
+-        if pairs.last().is_some_and(|(previous, _)| *previous >= k) {
+-            return Err(RLPDecodeError::Custom(
+-                "Invalid node record, keys not sorted or repeated".into(),
+-            ));
+-        }
+         let (value, decoder): (Vec<u8>, Decoder) = decoder.get_encoded_item()?;
+         pairs.push((k, Bytes::from(value)));
+         decode_node_record_optional_fields(pairs, decoder)

@@ -1778,7 +1778,7 @@ impl BodyBudgetPermit {
     }
 
     /// A slot holding `permit`, as [`reserve_body_budget`] fills it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn holding(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         Self(Arc::new(Mutex::new(Some(permit))))
     }

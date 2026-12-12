@@ -1,0 +1,20 @@
+Planted bug for the rpc_request fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Checks only the upper bound of eth_getBalance's parameter count, so a client calling it
+with `"params":[]` indexes past the end and panics the request handler. The scheduled
+job applies this and requires a short fuzz run to crash here; pull requests only check
+that it still applies.
+
+Expect: crates/networking/rpc/eth/account.rs
+Expect: index out of bounds
+
+--- a/crates/networking/rpc/eth/account.rs
++++ b/crates/networking/rpc/eth/account.rs
+@@ -123,7 +123,7 @@
+             .as_ref()
+             .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
+         // The block parameter is optional and defaults to "latest" (per execution-apis).
+-        if params.len() != 1 && params.len() != 2 {
++        if params.len() > 2 {
+             return Err(RpcErr::BadParams("Expected 1 or 2 params".to_owned()));
+         };
+         Ok(GetBalanceRequest {
