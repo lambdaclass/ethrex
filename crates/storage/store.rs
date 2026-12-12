@@ -13234,6 +13234,411 @@ impl TrieReadContext {
         );
         Ok(Trie::open(Box::new(db), storage_root))
     }
+
+    /// Runs ONE cross-contract level-by-level BFS across `targets`
+    /// (`(account_hash, trie, sorted_paths)`), resolving hits from `handoff` (non-destructively,
+    /// when matching `self.state_root` and no deep-reorg overlay is active) and `self.pinned_root`
+    /// (`TrieLayerCache` + deep-reorg overlay) first, then fetching all remaining disk misses
+    /// across every contract in ONE sorted `multi_get_pinned_with(STORAGE_TRIE_NODES, ...)` call
+    /// per BFS level and installing decoded nodes hash-preservingly into each contract's `Trie`.
+    ///
+    /// For `targets.len() < 2`, delegates directly to single-trie [`Trie::prefetch_sorted`]
+    /// with zero cross-contract batching overhead.
+    pub fn prefetch_storage_tries_batch(
+        &self,
+        handoff: Option<&Arc<crate::trie_handoff::PrewarmedTrieHandoff>>,
+        targets: &mut [(H256, &mut Trie, &[Nibbles])],
+    ) -> Result<(), StoreError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        if targets.len() == 1 {
+            let (_, trie, paths) = &mut targets[0];
+            if !paths.is_empty() && trie.root.is_valid() {
+                trie.prefetch_sorted(paths)?;
+            }
+            return Ok(());
+        }
+
+        #[inline]
+        fn decode_verified_node_rlp(
+            rlp: &[u8],
+            expected_hash: H256,
+        ) -> Result<Option<Node>, ethrex_trie::TrieError> {
+            if rlp.is_empty() {
+                return Ok(None);
+            }
+            // Verify `keccak256(rlp) == expected_hash` before installing under
+            // `OnceLock::from(expected_hash)` so a stale or wrong-root row in the layer cache,
+            // overlay, or disk can never poison an in-memory `NodeRef` hash cache. Returning
+            // `Ok(None)` leaves the `NodeRef::Hash` untouched so the trie falls back cleanly to
+            // its canonical path.
+            if keccak_hash(rlp) != expected_hash.0 {
+                return Ok(None);
+            }
+            Node::decode(rlp)
+                .map(Some)
+                .map_err(ethrex_trie::TrieError::RLPDecode)
+        }
+
+        #[inline]
+        fn decode_verified_storage_slice(
+            res: Result<Option<&[u8]>, StoreError>,
+            expected_hash: H256,
+        ) -> Result<Option<Node>, ethrex_trie::TrieError> {
+            match res {
+                Ok(Some(rlp)) => decode_verified_node_rlp(rlp, expected_hash),
+                Ok(None) => Ok(None),
+                Err(e) => Err(ethrex_trie::TrieError::DbError(anyhow::anyhow!(
+                    "Failed to get from database: {e}"
+                ))),
+            }
+        }
+
+        // Defensively enforce ascending lexicographic order on each contract's paths
+        // (zero allocations in the common already-sorted case).
+        let mut owned_sorted: Vec<Option<Vec<Nibbles>>> = Vec::new();
+        for (ci, (_, _, paths)) in targets.iter().enumerate() {
+            if !paths.windows(2).all(|w| w[0] <= w[1]) {
+                if owned_sorted.is_empty() {
+                    owned_sorted.resize_with(targets.len(), || None);
+                }
+                let mut v = paths.to_vec();
+                v.sort_unstable();
+                v.dedup();
+                owned_sorted[ci] = Some(v);
+            }
+        }
+        let handoff_active =
+            handoff.filter(|h| h.parent_state_root() == self.state_root && !self.overlay_serves());
+
+        let n = targets.len();
+        let mut prefixes: Vec<[u8; 66]> = Vec::with_capacity(n);
+        let mut handoff_eligible: Vec<bool> = Vec::with_capacity(n);
+        let mut active: Vec<bool> = Vec::with_capacity(n);
+        for (ci, (account_hash, trie, paths)) in targets.iter().enumerate() {
+            let mut prefix = [0u8; 66];
+            prefix[..65].copy_from_slice(&account_leaf_key(account_hash));
+            prefix[65] = 17;
+            prefixes.push(prefix);
+            handoff_eligible
+                .push(handoff_active.is_some_and(|h| h.may_have_storage_owner(*account_hash)));
+            let effective_paths: &[Nibbles] = owned_sorted
+                .get(ci)
+                .and_then(Option::as_deref)
+                .unwrap_or(paths);
+            active.push(trie.root.is_valid() && !effective_paths.is_empty());
+        }
+
+        // Defensive guard matching `Trie::prefetch_sorted`: legitimate paths are at most
+        // 65 nibbles deep.
+        const MAX_LEVELS: usize = 68;
+
+        let mut cur_path: Vec<u8> = Vec::with_capacity(64);
+        let mut path_arena: Vec<u8> = Vec::new();
+        let mut all_targets: Vec<(usize, usize, H256)> = Vec::new();
+        let mut contract_ranges: Vec<(usize, usize)> = Vec::with_capacity(n);
+        let mut resolved: Vec<Option<Result<Option<Node>, ethrex_trie::TrieError>>> = Vec::new();
+        let mut miss_phys_arena: Vec<u8> = Vec::new();
+        let mut miss_entries: Vec<(usize, usize, usize)> = Vec::new();
+
+        for _ in 0..MAX_LEVELS {
+            path_arena.clear();
+            all_targets.clear();
+            contract_ranges.clear();
+
+            for (ci, (_, trie, paths)) in targets.iter().enumerate() {
+                let start = all_targets.len();
+                if active[ci] {
+                    let effective_paths: &[Nibbles] = owned_sorted
+                        .get(ci)
+                        .and_then(Option::as_deref)
+                        .unwrap_or(paths);
+                    trie.collect_prefetch_targets_into(
+                        effective_paths,
+                        &mut cur_path,
+                        &mut path_arena,
+                        &mut all_targets,
+                    );
+                }
+                let end = all_targets.len();
+                contract_ranges.push((start, end));
+                if start == end {
+                    active[ci] = false;
+                }
+            }
+
+            let total_targets = all_targets.len();
+            if total_targets == 0 {
+                break;
+            }
+
+            resolved.clear();
+            resolved.resize_with(total_targets, || None);
+            miss_phys_arena.clear();
+            miss_entries.clear();
+
+            // Phase 1: resolve non-destructive handoff hits and pinned TrieLayerCache / overlay
+            // hits per contract, staging only true disk misses into `miss_entries`.
+            for (ci, &(start, end)) in contract_ranges.iter().enumerate() {
+                if start == end {
+                    continue;
+                }
+                let account_hash = targets[ci].0;
+                if handoff_eligible[ci]
+                    && let Some(h) = handoff_active
+                {
+                    let count = end - start;
+                    if count == 1 {
+                        let (ps, pe, expected) = all_targets[start];
+                        if let Some(node) = h.take_or_clone_node(
+                            Some(account_hash),
+                            &path_arena[ps..pe],
+                            expected,
+                            false,
+                        ) {
+                            resolved[start] = Some(Ok(Some(node)));
+                        }
+                    } else if count <= 64 {
+                        let mut stack_keys: [(&[u8], H256); 64] = [(&[], H256::zero()); 64];
+                        for (dst, &(ps, pe, expected)) in
+                            stack_keys[..count].iter_mut().zip(&all_targets[start..end])
+                        {
+                            *dst = (&path_arena[ps..pe], expected);
+                        }
+                        if let Some(hits) = h.take_or_clone_batch_slices(
+                            Some(account_hash),
+                            &stack_keys[..count],
+                            false,
+                        ) {
+                            for (k, hit) in hits.into_iter().enumerate() {
+                                if let Some(node) = hit {
+                                    resolved[start + k] = Some(Ok(Some(node)));
+                                }
+                            }
+                        }
+                    } else {
+                        let heap_handoff_keys: Vec<(&[u8], H256)> = all_targets[start..end]
+                            .iter()
+                            .map(|&(ps, pe, expected)| (&path_arena[ps..pe], expected))
+                            .collect();
+                        if let Some(hits) = h.take_or_clone_batch_slices(
+                            Some(account_hash),
+                            &heap_handoff_keys,
+                            false,
+                        ) {
+                            for (k, hit) in hits.into_iter().enumerate() {
+                                if let Some(node) = hit {
+                                    resolved[start + k] = Some(Ok(Some(node)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let prefix = &prefixes[ci];
+                for (ti, &(ps, pe, expected_hash)) in all_targets[start..end].iter().enumerate() {
+                    let ti = start + ti;
+                    if resolved[ti].is_some() {
+                        continue;
+                    }
+                    let rel_path = &path_arena[ps..pe];
+                    let total_len = 66usize.saturating_add(rel_path.len());
+                    let mut stack_buf = [0u8; 131];
+                    let mut heap_buf = Vec::new();
+                    let prefixed: &[u8] = if total_len <= stack_buf.len() {
+                        stack_buf[..66].copy_from_slice(prefix);
+                        stack_buf[66..total_len].copy_from_slice(rel_path);
+                        &stack_buf[..total_len]
+                    } else {
+                        heap_buf.reserve(total_len);
+                        heap_buf.extend_from_slice(prefix);
+                        heap_buf.extend_from_slice(rel_path);
+                        &heap_buf
+                    };
+                    if let Some(layer_res) = self
+                        .pinned_root
+                        .get_with(prefixed, |rlp| decode_verified_node_rlp(rlp, expected_hash))
+                    {
+                        resolved[ti] = Some(layer_res);
+                        continue;
+                    }
+                    if let Some(overlay_res) =
+                        self.pinned_root.lookup_overlay_with(prefixed, |opt| {
+                            opt.map_or(Ok(None), |rlp| decode_verified_node_rlp(rlp, expected_hash))
+                        })
+                    {
+                        resolved[ti] = Some(overlay_res);
+                        continue;
+                    }
+                    debug_assert_ne!(
+                        prefixed.len(),
+                        131,
+                        "storage trie node key must never collide with 131-byte flat-KV leaf"
+                    );
+                    let phys_start = miss_phys_arena.len();
+                    miss_phys_arena.extend_from_slice(prefixed);
+                    let phys_end = miss_phys_arena.len();
+                    miss_entries.push((ti, phys_start, phys_end));
+                }
+            }
+
+            // Phase 2: fetch all disk misses across every contract in ONE sorted
+            // `STORAGE_TRIE_NODES` lookup (`get_pinned_with` for 1 miss, sorted
+            // `multi_get_pinned_with` for >= 2 misses).
+            if miss_entries.len() == 1 {
+                let (ti, phys_start, phys_end) = miss_entries[0];
+                let expected_hash = all_targets[ti].2;
+                let phys_key = &miss_phys_arena[phys_start..phys_end];
+                let mut decoded: Option<Result<Option<Node>, ethrex_trie::TrieError>> = None;
+                let mut calls = 0usize;
+                match self
+                    .read_view
+                    .get_pinned_with(STORAGE_TRIE_NODES, phys_key, &mut |rlp| {
+                        if calls == 0 {
+                            decoded = Some(decode_verified_node_rlp(rlp, expected_hash));
+                        }
+                        calls = calls.saturating_add(1);
+                    }) {
+                    Ok(true) => {
+                        resolved[ti] = Some(if calls == 1 {
+                            decoded.expect("callback ran once")
+                        } else {
+                            Err(ethrex_trie::TrieError::DbError(anyhow::anyhow!(
+                                "Storage backend violated get_pinned_with contract on hit: \
+                                 expected 1 callback, got {calls}"
+                            )))
+                        });
+                    }
+                    Ok(false) => {
+                        resolved[ti] = Some(if calls == 0 {
+                            Ok(None)
+                        } else {
+                            Err(ethrex_trie::TrieError::DbError(anyhow::anyhow!(
+                                "Storage backend violated get_pinned_with contract on miss: \
+                                 expected 0 callbacks, got {calls}"
+                            )))
+                        });
+                    }
+                    Err(e) => {
+                        resolved[ti] = Some(Err(ethrex_trie::TrieError::DbError(anyhow::anyhow!(
+                            "Failed to get from database: {e}"
+                        ))));
+                    }
+                }
+            } else if miss_entries.len() >= 2 {
+                let is_sorted = miss_entries
+                    .windows(2)
+                    .all(|w| miss_phys_arena[w[0].1..w[0].2] <= miss_phys_arena[w[1].1..w[1].2]);
+                if !is_sorted {
+                    miss_entries.sort_unstable_by(|a, b| {
+                        miss_phys_arena[a.1..a.2].cmp(&miss_phys_arena[b.1..b.2])
+                    });
+                }
+
+                let miss_len = miss_entries.len();
+                let words = miss_len.div_ceil(64);
+                let mut stack_seen = [0u64; 4];
+                let mut heap_seen = Vec::new();
+                let seen: &mut [u64] = if words <= stack_seen.len() {
+                    &mut stack_seen[..words]
+                } else {
+                    heap_seen.resize(words, 0);
+                    &mut heap_seen
+                };
+                let mut out_of_bounds_pos: Option<usize> = None;
+
+                let mut handle_result = |pos: usize, res: Result<Option<&[u8]>, StoreError>| {
+                    if pos >= miss_len {
+                        out_of_bounds_pos.get_or_insert(pos);
+                        return;
+                    }
+                    let word = pos >> 6;
+                    let bit = 1u64 << (pos & 63);
+                    let ti = miss_entries[pos].0;
+                    if (seen[word] & bit) != 0 {
+                        resolved[ti] = Some(Err(ethrex_trie::TrieError::DbError(anyhow::anyhow!(
+                            "Storage backend emitted duplicate multi_get_pinned_with result \
+                             for table {STORAGE_TRIE_NODES} index {pos}"
+                        ))));
+                    } else {
+                        seen[word] |= bit;
+                        let expected_hash = all_targets[ti].2;
+                        resolved[ti] = Some(decode_verified_storage_slice(res, expected_hash));
+                    }
+                };
+
+                if miss_len <= 64 {
+                    let mut stack_refs: [&[u8]; 64] = [&[]; 64];
+                    for (dst, &(_, s, e)) in stack_refs[..miss_len].iter_mut().zip(&miss_entries) {
+                        *dst = &miss_phys_arena[s..e];
+                    }
+                    self.read_view.multi_get_pinned_with(
+                        STORAGE_TRIE_NODES,
+                        &stack_refs[..miss_len],
+                        &mut handle_result,
+                    );
+                } else {
+                    let refs: Vec<&[u8]> = miss_entries
+                        .iter()
+                        .map(|&(_, s, e)| &miss_phys_arena[s..e])
+                        .collect();
+                    self.read_view.multi_get_pinned_with(
+                        STORAGE_TRIE_NODES,
+                        &refs,
+                        &mut handle_result,
+                    );
+                }
+
+                if let Some(bad_pos) = out_of_bounds_pos {
+                    for &(ti, _, _) in &miss_entries {
+                        resolved[ti] = Some(Err(ethrex_trie::TrieError::DbError(anyhow::anyhow!(
+                            "Storage backend emitted out-of-range multi_get_pinned_with index \
+                             {bad_pos} for table {STORAGE_TRIE_NODES} (batch len {miss_len})"
+                        ))));
+                    }
+                } else {
+                    for (pos, &(ti, _, _)) in miss_entries.iter().enumerate() {
+                        if (seen[pos >> 6] & (1u64 << (pos & 63))) == 0 {
+                            resolved[ti] =
+                                Some(Err(ethrex_trie::TrieError::DbError(anyhow::anyhow!(
+                                    "Storage backend omitted multi_get_pinned_with result for \
+                                     table {STORAGE_TRIE_NODES} index {pos}"
+                                ))));
+                        }
+                    }
+                }
+            }
+
+            // Phase 3: install decoded nodes hash-preservingly into each contract's `Trie`.
+            let mut any_active = false;
+            for (ci, &(start, end)) in contract_ranges.iter().enumerate() {
+                if start == end {
+                    continue;
+                }
+                let effective_paths: &[Nibbles] = owned_sorted
+                    .get(ci)
+                    .and_then(Option::as_deref)
+                    .unwrap_or(targets[ci].2);
+                let iter = resolved[start..end]
+                    .iter_mut()
+                    .map(|slot| slot.take().expect("every target must be resolved"));
+                let installed_any = targets[ci]
+                    .1
+                    .install_prefetch_nodes(effective_paths, iter)?;
+                if installed_any {
+                    any_active = true;
+                } else {
+                    active[ci] = false;
+                }
+            }
+            if !any_active {
+                break;
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// One block's state, read from a database snapshot and trie layer cache taken
@@ -30348,6 +30753,465 @@ mod canonical_cache_tests {
             }
             other => panic!("expected Completed with oversized error, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod cross_contract_storage_bfs_tests {
+    use super::*;
+    use crate::api::{PinnedSliceResult, PrefixResult};
+    use crate::trie_handoff::{
+        AuthenticatedNode, PrewarmedTrieHandoff, authenticate_and_decode_rlp,
+    };
+
+    #[derive(Default)]
+    struct RecordedCalls {
+        point_reads: Vec<&'static str>,
+        multi_batches: Vec<(&'static str, usize, bool)>,
+    }
+
+    struct CountingReadView {
+        inner: Arc<dyn StorageReadView>,
+        recorded: Arc<Mutex<RecordedCalls>>,
+    }
+
+    impl StorageReadView for CountingReadView {
+        fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.recorded.lock().unwrap().point_reads.push(table);
+            self.inner.get(table, key)
+        }
+
+        fn get_pinned_with(
+            &self,
+            table: &'static str,
+            key: &[u8],
+            f: &mut dyn FnMut(&[u8]),
+        ) -> Result<bool, StoreError> {
+            self.recorded.lock().unwrap().point_reads.push(table);
+            self.inner.get_pinned_with(table, key, f)
+        }
+
+        fn multi_get_pinned_with(
+            &self,
+            table: &'static str,
+            keys: &[&[u8]],
+            f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+        ) {
+            let sorted = keys.windows(2).all(|w| w[0] <= w[1]);
+            self.recorded
+                .lock()
+                .unwrap()
+                .multi_batches
+                .push((table, keys.len(), sorted));
+            self.inner.multi_get_pinned_with(table, keys, f);
+        }
+
+        fn prefix_iterator(
+            &self,
+            table: &'static str,
+            prefix: &[u8],
+        ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, StoreError> {
+            self.inner.prefix_iterator(table, prefix)
+        }
+
+        fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.first_key(table)
+        }
+
+        fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.last_key(table)
+        }
+    }
+
+    type DiskStorageContract = (H256, H256, Vec<H256>);
+
+    /// Commits `num_contracts` multi-level storage tries directly into `STORAGE_TRIE_NODES`
+    /// (bypassing `TrieLayerCache` so all reads hit disk) and returns
+    /// `(store, state_root, Vec<(hashed_addr, storage_root, Vec<hashed_slot>)>)`.
+    fn setup_disk_storage_tries(
+        num_contracts: usize,
+        slots_per_contract: usize,
+    ) -> (Store, H256, Vec<DiskStorageContract>) {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let mut contracts = Vec::with_capacity(num_contracts);
+        let mut wb = store.backend.begin_write().expect("begin_write");
+
+        for c in 0..num_contracts {
+            let addr_hash = keccak([(c as u8) + 1, 0xA5, 0x5A]);
+            let mut trie = Trie::new_temp();
+            let mut slots = Vec::with_capacity(slots_per_contract);
+            for s in 0..slots_per_contract {
+                let slot_hash = keccak([c as u8, (s >> 8) as u8, (s & 0xFF) as u8]);
+                let val = U256::from((c as u64 + 1) * 10_000 + s as u64 + 1);
+                trie.insert(slot_hash.as_bytes().to_vec(), val.encode_to_vec())
+                    .expect("insert slot");
+                slots.push(slot_hash);
+            }
+            let (storage_root, updates) = trie.collect_changes_since_last_hash(&NativeCrypto);
+            for (path, rlp) in updates {
+                let phys = apply_prefix(Some(addr_hash), path).into_vec();
+                wb.put(STORAGE_TRIE_NODES, &phys, &rlp)
+                    .expect("put storage node");
+            }
+            contracts.push((addr_hash, storage_root, slots));
+        }
+        wb.commit().expect("commit storage tries");
+
+        // Sort contracts in descending order deliberately so we verify cross-contract BFS sorts
+        // physical keys before calling `multi_get_pinned_with`.
+        contracts.sort_by_key(|a| std::cmp::Reverse(a.0));
+        (store, EMPTY_TRIE_HASH, contracts)
+    }
+
+    #[test]
+    fn prefetch_storage_tries_batch_coalesces_levels_across_contracts_and_matches_single_trie() {
+        let (store, state_root, contracts) = setup_disk_storage_tries(6, 32);
+        let base_ctx = store
+            .open_trie_read_context(state_root)
+            .expect("open trie_ctx");
+
+        let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+        let mut counting_ctx = base_ctx.clone();
+        counting_ctx.read_view = Arc::new(CountingReadView {
+            inner: base_ctx.read_view.clone(),
+            recorded: Arc::clone(&recorded),
+        });
+
+        // Pick 2 existing slots + 1 absent slot per contract (including 1 delete and 2 inserts).
+        let per_contract_slots: Vec<Vec<(H256, U256)>> = contracts
+            .iter()
+            .enumerate()
+            .map(|(ci, (_, _, slots))| {
+                let absent_slot = keccak([0xFF, ci as u8, 0xEE]);
+                vec![
+                    (slots[0], U256::zero()),
+                    (slots[17], U256::from(999_000 + ci as u64)),
+                    (absent_slot, U256::from(777_000 + ci as u64)),
+                ]
+            })
+            .collect();
+
+        // Reference: single-contract `Trie::prefetch_sorted` + mutations.
+        let mut expected_roots = Vec::with_capacity(contracts.len());
+        for ((addr, root, _), updates) in contracts.iter().zip(&per_contract_slots) {
+            let mut trie = base_ctx
+                .open_storage_trie(*addr, *root)
+                .expect("open ref trie");
+            let mut paths: Vec<Nibbles> = updates
+                .iter()
+                .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
+                .collect();
+            paths.sort_unstable();
+            trie.prefetch_sorted(&paths).expect("ref prefetch");
+            for &(k, v) in updates {
+                if v.is_zero() {
+                    trie.remove(k.as_bytes()).expect("ref remove");
+                } else {
+                    trie.insert(k.as_bytes().to_vec(), v.encode_to_vec())
+                        .expect("ref insert");
+                }
+            }
+            expected_roots.push(trie.hash_no_commit(&NativeCrypto));
+        }
+
+        // Batch BFS across all 6 contracts on `counting_ctx`.
+        let mut tries: Vec<Trie> = contracts
+            .iter()
+            .map(|(addr, root, _)| {
+                counting_ctx
+                    .open_storage_trie(*addr, *root)
+                    .expect("open batch trie")
+            })
+            .collect();
+        let path_vecs: Vec<Vec<Nibbles>> = per_contract_slots
+            .iter()
+            .map(|updates| {
+                let mut p: Vec<Nibbles> = updates
+                    .iter()
+                    .map(|(k, _)| Nibbles::from_bytes(k.as_bytes()))
+                    .collect();
+                p.sort_unstable();
+                p
+            })
+            .collect();
+
+        {
+            let mut targets: Vec<(H256, &mut Trie, &[Nibbles])> = contracts
+                .iter()
+                .zip(tries.iter_mut())
+                .zip(path_vecs.iter())
+                .map(|(((addr, _, _), trie), paths)| (*addr, trie, paths.as_slice()))
+                .collect();
+            counting_ctx
+                .prefetch_storage_tries_batch(None, &mut targets)
+                .expect("batch prefetch");
+        }
+
+        let batches_after_prefetch = recorded.lock().unwrap().multi_batches.clone();
+        assert!(
+            !batches_after_prefetch.is_empty(),
+            "expected batched STORAGE_TRIE_NODES reads"
+        );
+        // Depth 0 must coalesce ALL 6 contract roots into ONE sorted multi_get_pinned_with call!
+        assert_eq!(
+            batches_after_prefetch[0],
+            (STORAGE_TRIE_NODES, 6, true),
+            "depth 0 must fetch all 6 contract roots in one sorted STORAGE_TRIE_NODES batch"
+        );
+        assert!(
+            batches_after_prefetch
+                .iter()
+                .all(|&(table, _, sorted)| table == STORAGE_TRIE_NODES && sorted),
+            "every BFS level batch must target STORAGE_TRIE_NODES with strictly sorted keys: {batches_after_prefetch:?}"
+        );
+        assert!(
+            batches_after_prefetch.len() <= 5,
+            "6 multi-level tries should coalesce into <= 5 BFS levels, got {batches_after_prefetch:?}"
+        );
+
+        // Apply mutations on batch-prefetched tries and verify 100% identical storage roots.
+        let point_reads_before_mutate = recorded.lock().unwrap().point_reads.len();
+        let multi_batches_before_mutate = recorded.lock().unwrap().multi_batches.len();
+        for (ci, (trie, updates)) in tries.iter_mut().zip(&per_contract_slots).enumerate() {
+            for &(k, v) in updates {
+                if v.is_zero() {
+                    trie.remove(k.as_bytes()).expect("batch remove");
+                } else {
+                    trie.insert(k.as_bytes().to_vec(), v.encode_to_vec())
+                        .expect("batch insert");
+                }
+            }
+            let got_root = trie.hash_no_commit(&NativeCrypto);
+            assert_eq!(
+                got_root, expected_roots[ci],
+                "contract {ci} storage root mismatch vs single-trie prefetch_sorted"
+            );
+        }
+        // Mutations on prefetched paths must issue zero extra `multi_get_pinned_with` calls
+        // (remove may occasionally fetch a sibling only if a 2-child branch collapses to 1 child,
+        // which doesn't happen on a 32-slot trie, so point reads stay minimal).
+        assert_eq!(
+            recorded.lock().unwrap().multi_batches.len(),
+            multi_batches_before_mutate
+        );
+        assert!(
+            recorded.lock().unwrap().point_reads.len() <= point_reads_before_mutate + 6,
+            "expected at most sibling collapse reads during remove, got {} -> {}",
+            point_reads_before_mutate,
+            recorded.lock().unwrap().point_reads.len()
+        );
+    }
+
+    #[test]
+    fn prefetch_storage_tries_batch_resolves_handoff_and_layer_cache_and_stops_on_missing() {
+        let (store, state_root, contracts) = setup_disk_storage_tries(3, 16);
+        let (addr_handoff, root_handoff, ref slots_handoff) = contracts[0];
+        let (addr_layer, root_layer, ref slots_layer) = contracts[1];
+        let (addr_disk, root_disk, ref slots_disk) = contracts[2];
+        let addr_empty = keccak(b"empty_contract");
+        let addr_missing = keccak(b"missing_contract");
+        let missing_root = keccak(b"nonexistent_root");
+
+        // 1. Seed `TrieLayerCache` with Contract 1's root node under a fresh child state root.
+        let root0_phys = apply_prefix(Some(addr_handoff), Nibbles::default()).into_vec();
+        let root0_rlp = store
+            .backend
+            .begin_read()
+            .unwrap()
+            .get(STORAGE_TRIE_NODES, &root0_phys)
+            .unwrap()
+            .expect("contract 0 root on disk");
+        let root1_phys = apply_prefix(Some(addr_layer), Nibbles::default()).into_vec();
+        let root1_rlp = store
+            .backend
+            .begin_read()
+            .unwrap()
+            .get(STORAGE_TRIE_NODES, &root1_phys)
+            .unwrap()
+            .expect("contract 1 root on disk");
+        let child_state_root = keccak(b"child_state_root");
+        {
+            let mut cache_guard = store.trie_cache.write().unwrap();
+            Arc::make_mut(&mut *cache_guard).put_batch(
+                state_root,
+                child_state_root,
+                1,
+                keccak(b"block_1"),
+                vec![(Nibbles::from_hex(root1_phys), root1_rlp)],
+            );
+        }
+        // 2. Seed `PrewarmedTrieHandoff` (bound to `child_state_root`) with Contract 0's root.
+        let handoff = Arc::new(PrewarmedTrieHandoff::with_limits(
+            child_state_root,
+            1024,
+            1024 * 1024,
+        ));
+        let AuthenticatedNode::Valid(auth_root0) =
+            authenticate_and_decode_rlp(&root0_rlp, root_handoff, true)
+        else {
+            panic!("root0 must authenticate");
+        };
+        let _ = handoff.insert_node(Some(addr_handoff), &[], auth_root0);
+        handoff.seal();
+
+        let base_ctx = store
+            .open_trie_read_context(child_state_root)
+            .expect("open child trie_ctx");
+        let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+        let mut counting_ctx = base_ctx.clone();
+        counting_ctx.read_view = Arc::new(CountingReadView {
+            inner: base_ctx.read_view.clone(),
+            recorded: Arc::clone(&recorded),
+        });
+
+        let mut t_handoff = counting_ctx
+            .open_storage_trie_with_handoff(addr_handoff, root_handoff, &handoff, false)
+            .expect("t_handoff");
+        let mut t_layer = counting_ctx
+            .open_storage_trie_with_handoff(addr_layer, root_layer, &handoff, false)
+            .expect("t_layer");
+        let mut t_disk = counting_ctx
+            .open_storage_trie_with_handoff(addr_disk, root_disk, &handoff, false)
+            .expect("t_disk");
+        let mut t_empty = counting_ctx
+            .open_storage_trie(addr_empty, EMPTY_TRIE_HASH)
+            .expect("t_empty");
+        let mut t_missing = counting_ctx
+            .open_storage_trie(addr_missing, missing_root)
+            .expect("t_missing");
+
+        let p0 = [Nibbles::from_bytes(slots_handoff[0].as_bytes())];
+        let p1 = [Nibbles::from_bytes(slots_layer[0].as_bytes())];
+        let p2 = [Nibbles::from_bytes(slots_disk[0].as_bytes())];
+        let p3 = [Nibbles::from_bytes(slots_disk[0].as_bytes())];
+        let p4 = [Nibbles::from_bytes(slots_disk[0].as_bytes())];
+
+        let mut targets: Vec<(H256, &mut Trie, &[Nibbles])> = vec![
+            (addr_handoff, &mut t_handoff, &p0),
+            (addr_layer, &mut t_layer, &p1),
+            (addr_disk, &mut t_disk, &p2),
+            (addr_empty, &mut t_empty, &p3),
+            (addr_missing, &mut t_missing, &p4),
+        ];
+        counting_ctx
+            .prefetch_storage_tries_batch(Some(&handoff), &mut targets)
+            .expect("mixed batch prefetch");
+
+        let batches = recorded.lock().unwrap().multi_batches.clone();
+        // Depth 0: handoff resolved Contract 0, TrieLayerCache resolved Contract 1, Contract 3 is
+        // empty — so ONLY Contract 2 (`addr_disk`) + Contract 4 (`addr_missing`) hit disk (len=2)!
+        assert_eq!(
+            batches[0],
+            (STORAGE_TRIE_NODES, 2, true),
+            "depth 0 must skip handoff, layer-cache, and empty roots and fetch only the 2 disk misses: {batches:?}"
+        );
+        // Must terminate quickly without spinning 68 levels on the missing root!
+        assert!(
+            batches.len() <= 5,
+            "missing root must deactivate after depth 0 instead of spinning: {batches:?}"
+        );
+        // Non-destructive handoff probe must still retain Contract 0's root for promoted shards.
+        assert!(
+            handoff
+                .take_or_clone_node(Some(addr_handoff), &[], root_handoff, false)
+                .is_some(),
+            "handoff root must remain intact after non-destructive batch probe"
+        );
+        // Missing root stays unresolved (`NodeRef::Hash`) so real insert/remove reports it.
+        assert!(matches!(t_missing.root, NodeRef::Hash(NodeHash::Hashed(h)) if h == missing_root));
+        // Valid contracts resolved their roots to `NodeRef::Node`.
+        assert!(matches!(t_handoff.root, NodeRef::Node(_, _)));
+        assert!(matches!(t_layer.root, NodeRef::Node(_, _)));
+        assert!(matches!(t_disk.root, NodeRef::Node(_, _)));
+    }
+
+    /// Proves that `prefetch_storage_tries_batch` authenticates `keccak256(rlp) == expected_hash`
+    /// on layer-cache and disk misses and NEVER installs a valid-RLP node whose hash mismatches
+    /// the expected root/child hash.
+    #[test]
+    fn prefetch_storage_tries_batch_skips_mismatched_hash_rows() {
+        let (store, state_root, contracts) = setup_disk_storage_tries(3, 16);
+        let (addr_bad_disk, root_bad_disk, ref slots_bad_disk) = contracts[0];
+        let (addr_bad_layer, root_bad_layer, ref slots_bad_layer) = contracts[1];
+        let (addr_good, root_good, ref slots_good) = contracts[2];
+
+        // Read Contract 2's genuine root RLP (valid decodable Node with hash == `root_good` !=
+        // `root_bad_disk` and != `root_bad_layer`).
+        let good_root_phys = apply_prefix(Some(addr_good), Nibbles::default()).into_vec();
+        let good_root_rlp = store
+            .backend
+            .begin_read()
+            .unwrap()
+            .get(STORAGE_TRIE_NODES, &good_root_phys)
+            .unwrap()
+            .expect("good contract root on disk");
+        assert_ne!(root_bad_disk, root_good);
+        assert_ne!(root_bad_layer, root_good);
+
+        // 1. Overwrite Contract 0's disk root with Contract 2's valid RLP (wrong hash!).
+        let bad_disk_phys = apply_prefix(Some(addr_bad_disk), Nibbles::default()).into_vec();
+        {
+            let mut wb = store.backend.begin_write().expect("begin_write");
+            wb.put(STORAGE_TRIE_NODES, &bad_disk_phys, &good_root_rlp)
+                .expect("poison disk root");
+            wb.commit().expect("commit poison");
+        }
+
+        // 2. Put Contract 2's valid RLP into TrieLayerCache under Contract 1's root key (wrong hash!).
+        let bad_layer_phys = apply_prefix(Some(addr_bad_layer), Nibbles::default()).into_vec();
+        let child_state_root = keccak(b"child_state_root_hash_mismatch");
+        {
+            let mut cache_guard = store.trie_cache.write().unwrap();
+            Arc::make_mut(&mut *cache_guard).put_batch(
+                state_root,
+                child_state_root,
+                1,
+                keccak(b"block_hash_mismatch"),
+                vec![(Nibbles::from_hex(bad_layer_phys), good_root_rlp)],
+            );
+        }
+
+        let trie_ctx = store
+            .open_trie_read_context(child_state_root)
+            .expect("open child trie_ctx");
+
+        let mut t_bad_disk = trie_ctx
+            .open_storage_trie(addr_bad_disk, root_bad_disk)
+            .expect("open bad disk");
+        let mut t_bad_layer = trie_ctx
+            .open_storage_trie(addr_bad_layer, root_bad_layer)
+            .expect("open bad layer");
+        let mut t_good = trie_ctx
+            .open_storage_trie(addr_good, root_good)
+            .expect("open good");
+
+        let p0 = [Nibbles::from_bytes(slots_bad_disk[0].as_bytes())];
+        let p1 = [Nibbles::from_bytes(slots_bad_layer[0].as_bytes())];
+        let p2 = [Nibbles::from_bytes(slots_good[0].as_bytes())];
+
+        let mut targets: Vec<(H256, &mut Trie, &[Nibbles])> = vec![
+            (addr_bad_disk, &mut t_bad_disk, &p0),
+            (addr_bad_layer, &mut t_bad_layer, &p1),
+            (addr_good, &mut t_good, &p2),
+        ];
+        trie_ctx
+            .prefetch_storage_tries_batch(None, &mut targets)
+            .expect("batch prefetch with mismatched rows must not fail");
+
+        // Mismatched disk and layer-cache rows MUST NOT be installed under expected hashes!
+        assert!(
+            matches!(t_bad_disk.root, NodeRef::Hash(NodeHash::Hashed(h)) if h == root_bad_disk),
+            "mismatched disk row must remain unresolved NodeRef::Hash"
+        );
+        assert!(
+            matches!(t_bad_layer.root, NodeRef::Hash(NodeHash::Hashed(h)) if h == root_bad_layer),
+            "mismatched layer-cache row must remain unresolved NodeRef::Hash"
+        );
+        // Genuine contract in the same batch MUST still resolve cleanly!
+        assert!(
+            matches!(t_good.root, NodeRef::Node(_, _)),
+            "matching-hash contract in same batch must still resolve"
+        );
     }
 }
 

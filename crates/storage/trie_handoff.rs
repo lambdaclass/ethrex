@@ -932,6 +932,15 @@ impl PrewarmedTrieHandoff {
         self.take_or_clone_batch_inner(owner, keys, destructive)
     }
 
+    pub(crate) fn take_or_clone_batch_slices(
+        &self,
+        owner: Option<H256>,
+        keys: &[(&[u8], H256)],
+        destructive: bool,
+    ) -> Option<Vec<Option<Node>>> {
+        self.take_or_clone_batch_inner(owner, keys, destructive)
+    }
+
     fn take_or_clone_batch_inner<P: AsRef<[u8]>>(
         &self,
         owner: Option<H256>,

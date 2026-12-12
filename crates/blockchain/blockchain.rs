@@ -10839,6 +10839,38 @@ struct LocalStorageAccount {
     trie: Option<Trie>,
 }
 
+#[inline]
+fn open_local_storage_trie(
+    trie_ctx: &TrieReadContext,
+    handoff: Option<&Arc<ethrex_storage::PrewarmedTrieHandoff>>,
+    prefix: H256,
+    storage_root: H256,
+) -> Result<Trie, StoreError> {
+    match handoff {
+        Some(h) => trie_ctx.open_storage_trie_with_handoff(prefix, storage_root, h, false),
+        None => trie_ctx.open_storage_trie(prefix, storage_root),
+    }
+}
+
+#[inline]
+fn local_needs_prefetch(local: &LocalStorageAccount) -> bool {
+    local.prefetched_len < local.all_slots.len()
+        && !local.wiped
+        && local.storage_root != *EMPTY_TRIE_HASH
+}
+
+fn sorted_unprefetched_slot_paths(local: &LocalStorageAccount) -> Vec<Nibbles> {
+    let mut keys: Vec<H256> = local.all_slots[local.prefetched_len..]
+        .iter()
+        .map(|(k, _)| *k)
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.into_iter()
+        .map(|k| Nibbles::from_bytes(k.as_bytes()))
+        .collect()
+}
+
 /// Prefetch any unprefetched slots of a local storage account into its `Trie` (opening it lazily)
 /// without mutating or collapsing any trie branches during execution overlap.
 fn flush_local_storage_account(
@@ -10856,12 +10888,7 @@ fn flush_local_storage_account(
             // Non-destructive handoff lookup during pre-finalization local overlap: if this
             // account later crosses `STREAM_LOCAL_STORAGE_SHARD_THRESHOLD` and promotes to
             // sharded workers, the promoted shards still find their nodes in `handoff`.
-            let opened = match handoff {
-                Some(h) => {
-                    trie_ctx.open_storage_trie_with_handoff(prefix, local.storage_root, h, false)?
-                }
-                None => trie_ctx.open_storage_trie(prefix, local.storage_root)?,
-            };
+            let opened = open_local_storage_trie(trie_ctx, handoff, prefix, local.storage_root)?;
             local.trie.insert(opened)
         }
     };
@@ -12695,18 +12722,17 @@ impl ShardState {
     ) -> Result<(), StoreError> {
         let early = !scheduler.all_routing_finished();
         if self.pending_local_batch.is_empty() && self.has_local_to_collect() {
+            if scheduler.is_shutdown() {
+                return Ok(());
+            }
             let mut batch_slots = 0usize;
-            while self.pending_local_batch.len() < COLLECT_STORAGE_BATCH_SIZE {
-                if scheduler.is_shutdown() {
-                    return Ok(());
-                }
+            let mut claimed: Vec<(H256, LocalStorageAccount)> = Vec::new();
+            while claimed.len() < COLLECT_STORAGE_BATCH_SIZE {
                 let next_slots = match self.local_to_collect.as_mut().and_then(|iter| iter.peek()) {
                     Some((_, local)) => local.all_slots.len(),
                     None => break,
                 };
-                if !self.pending_local_batch.is_empty()
-                    && batch_slots + next_slots > STREAM_ROUTING_SLOT_QUANTUM
-                {
+                if !claimed.is_empty() && batch_slots + next_slots > STREAM_ROUTING_SLOT_QUANTUM {
                     break;
                 }
                 let (prefix, local) = self
@@ -12715,18 +12741,98 @@ impl ShardState {
                     .expect("non-empty iter")
                     .next()
                     .expect("checked peek");
-                let pending = finalize_local_storage_account(
+                batch_slots += next_slots;
+                claimed.push((prefix, local));
+            }
+            if !self.has_local_to_collect() {
+                let _ = self.local_to_collect.take();
+            }
+
+            // When >= 2 accounts in the claimed batch still have unprefetched non-empty storage
+            // slots, run ONE cross-contract level-batched BFS across all of them so roots and
+            // internal levels coalesce into one sorted `STORAGE_TRIE_NODES` `multi_get` per depth.
+            let unprefetched_count = claimed
+                .iter()
+                .filter(|(_, local)| local_needs_prefetch(local))
+                .count();
+            if unprefetched_count >= 2 {
+                let mut open_err: Option<StoreError> = None;
+                let mut path_bufs: Vec<Option<Vec<Nibbles>>> = vec![None; claimed.len()];
+                for (idx, (prefix, local)) in claimed.iter_mut().enumerate() {
+                    if !local_needs_prefetch(local) {
+                        continue;
+                    }
+                    if local.trie.is_none() {
+                        match open_local_storage_trie(
+                            &self.trie_ctx,
+                            self.handoff.as_ref(),
+                            *prefix,
+                            local.storage_root,
+                        ) {
+                            Ok(t) => local.trie = Some(t),
+                            Err(err) => {
+                                open_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    path_bufs[idx] = Some(sorted_unprefetched_slot_paths(local));
+                }
+                if let Some(err) = open_err {
+                    park_failed_payload(claimed, &mut self.failed_payload);
+                    return Err(err);
+                }
+                let prefetch_res = {
+                    let mut targets: Vec<(H256, &mut Trie, &[Nibbles])> =
+                        Vec::with_capacity(unprefetched_count);
+                    for ((prefix, local), paths_opt) in claimed.iter_mut().zip(&path_bufs) {
+                        if let (Some(trie), Some(paths)) =
+                            (local.trie.as_mut(), paths_opt.as_deref())
+                        {
+                            targets.push((*prefix, trie, paths));
+                        }
+                    }
+                    self.trie_ctx
+                        .prefetch_storage_tries_batch(self.handoff.as_ref(), &mut targets)
+                };
+                if let Err(err) = prefetch_res {
+                    park_failed_payload(claimed, &mut self.failed_payload);
+                    return Err(err);
+                }
+                for ((_, local), paths_opt) in claimed.iter_mut().zip(&path_bufs) {
+                    if paths_opt.is_some() {
+                        local.prefetched_len = local.all_slots.len();
+                    }
+                }
+            }
+
+            let mut claimed_iter = claimed.into_iter();
+            while let Some((prefix, local)) = claimed_iter.next() {
+                if scheduler.is_shutdown() {
+                    park_failed_payload(
+                        std::iter::once((prefix, local))
+                            .chain(claimed_iter)
+                            .collect::<Vec<_>>(),
+                        &mut self.failed_payload,
+                    );
+                    return Ok(());
+                }
+                match finalize_local_storage_account(
                     &self.trie_ctx,
                     self.handoff.as_ref(),
                     prefix,
                     local,
                     &mut self.failed_payload,
-                )?;
-                batch_slots += next_slots;
-                self.pending_local_batch.push_back(pending);
-            }
-            if !self.has_local_to_collect() {
-                let _ = self.local_to_collect.take();
+                ) {
+                    Ok(pending) => self.pending_local_batch.push_back(pending),
+                    Err(err) => {
+                        let remaining: Vec<_> = claimed_iter.collect();
+                        if !remaining.is_empty() {
+                            park_failed_payload(remaining, &mut self.failed_payload);
+                        }
+                        return Err(err);
+                    }
+                }
             }
             // Yield before committing dirty trie nodes if this claim already spent slot mutation
             // budget applying local slots.
@@ -13346,26 +13452,95 @@ impl ShardState {
         }
 
         // 2. Strict O(1) pop of up to `local_quantum` live dirty local storage accounts.
-        let mut local_flushed = 0usize;
-        while local_flushed < local_quantum {
-            if scheduler.is_shutdown() {
-                return Ok(());
-            }
+        //    When >= 2 accounts are popped, run ONE cross-contract level-batched BFS over
+        //    `STORAGE_TRIE_NODES` instead of per-contract serial point reads.
+        if scheduler.is_shutdown() {
+            return Ok(());
+        }
+        let mut popped_local: Vec<H256> = Vec::new();
+        while popped_local.len() < local_quantum {
             let Some(prefix) = self.dirty_local.pop_front() else {
                 break;
             };
+            if self.local_accounts.contains_key(&prefix) {
+                popped_local.push(prefix);
+            }
+        }
+        if popped_local.len() == 1 {
+            let prefix = popped_local[0];
             if let Some(local) = self.local_accounts.get_mut(&prefix) {
                 flush_local_storage_account(&self.trie_ctx, self.handoff.as_ref(), prefix, local)?;
-                local_flushed += 1;
-                #[cfg(test)]
-                if let Some(counters) = test_counters {
-                    counters.local_idle_flushes.fetch_add(1, Ordering::Release);
-                    if phase == SchedulerPhase::ExecWarming {
-                        counters
-                            .warming_local_flushes
-                            .fetch_add(1, Ordering::Release);
+            }
+        } else if popped_local.len() >= 2 {
+            let mut staged: Vec<(H256, Trie, Vec<Nibbles>)> =
+                Vec::with_capacity(popped_local.len());
+            for &prefix in &popped_local {
+                let Some(local) = self.local_accounts.get_mut(&prefix) else {
+                    continue;
+                };
+                if local.prefetched_len >= local.all_slots.len() {
+                    continue;
+                }
+                if local.trie.is_none() {
+                    let opened = match open_local_storage_trie(
+                        &self.trie_ctx,
+                        self.handoff.as_ref(),
+                        prefix,
+                        local.storage_root,
+                    ) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            // Restore any previously detached tries before propagating error.
+                            for (p, t, _) in staged {
+                                if let Some(acct) = self.local_accounts.get_mut(&p) {
+                                    acct.trie = Some(t);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
+                    local.trie = Some(opened);
+                }
+                if local_needs_prefetch(local) {
+                    let paths = sorted_unprefetched_slot_paths(local);
+                    if let Some(trie) = local.trie.take() {
+                        staged.push((prefix, trie, paths));
+                    }
+                } else {
+                    local.prefetched_len = local.all_slots.len();
+                }
+            }
+            if !staged.is_empty() {
+                let prefetch_res = {
+                    let mut targets: Vec<(H256, &mut Trie, &[Nibbles])> = staged
+                        .iter_mut()
+                        .map(|(p, t, paths)| (*p, t, paths.as_slice()))
+                        .collect();
+                    self.trie_ctx
+                        .prefetch_storage_tries_batch(self.handoff.as_ref(), &mut targets)
+                };
+                for (prefix, trie, _) in staged {
+                    if let Some(local) = self.local_accounts.get_mut(&prefix) {
+                        local.trie = Some(trie);
+                        if prefetch_res.is_ok() {
+                            local.prefetched_len = local.all_slots.len();
+                        }
                     }
                 }
+                prefetch_res?;
+            }
+        }
+        #[cfg(test)]
+        if !popped_local.is_empty()
+            && let Some(counters) = test_counters
+        {
+            counters
+                .local_idle_flushes
+                .fetch_add(popped_local.len(), Ordering::Release);
+            if phase == SchedulerPhase::ExecWarming {
+                counters
+                    .warming_local_flushes
+                    .fetch_add(popped_local.len(), Ordering::Release);
             }
         }
         Ok(())
@@ -24033,5 +24208,178 @@ mod fcu_pool_maintenance_tests {
             Err(returned_job) => assert_eq!(returned_job, 99),
         }
         drop(coord);
+    }
+
+    /// Exercises cross-contract level-batched `STORAGE_TRIE_NODES` BFS in BOTH
+    /// `ShardState::run_background_flush_step` (`dirty_local >= 2`) and
+    /// `ShardState::finalize_local_batch` (unprefetched `local_to_collect >= 2`, including
+    /// accounts with `< STREAM_LOCAL_STORAGE_PREFETCH_THRESHOLD` slots) and verifies 100%
+    /// byte-identical storage roots vs reference single-trie application.
+    #[test]
+    fn local_storage_batch_bfs_flush_and_finalize_match_reference_roots() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let mut contracts: Vec<(H256, H256, Vec<H256>)> = Vec::new();
+
+        // Populate 12 multi-level storage tries and commit them to disk via
+        // `apply_account_updates_from_trie_batch` + `store_block_updates_with_parent_state_root`.
+        let mut updates = Vec::new();
+        let mut raw_addrs_and_slots: Vec<(Address, H256, Vec<H256>)> = Vec::new();
+        for c in 0u8..12 {
+            let mut addr_bytes = [0u8; 20];
+            addr_bytes[0] = 0x42;
+            addr_bytes[19] = c + 1;
+            let addr = Address::from(addr_bytes);
+            let addr_hash = keccak(addr);
+            let mut added_storage: ethrex_common::seeded_hash::SeededHashMap<H256, U256> =
+                Default::default();
+            let mut slot_hashes = Vec::new();
+            for s in 0u16..24 {
+                let mut slot_bytes = [0u8; 32];
+                slot_bytes[0] = c + 1;
+                slot_bytes[30] = (s >> 8) as u8;
+                slot_bytes[31] = (s & 0xFF) as u8;
+                let slot = H256::from(slot_bytes);
+                added_storage.insert(slot, U256::from((c as u64 + 1) * 1000 + s as u64 + 1));
+                slot_hashes.push(keccak(slot));
+            }
+            updates.push(AccountUpdate {
+                address: addr,
+                removed: false,
+                info: Some(AccountInfo {
+                    nonce: 1,
+                    balance: U256::from(100u64),
+                    code_hash: *EMPTY_KECCAK_HASH,
+                }),
+                code: None,
+                added_storage,
+                removed_storage: false,
+            });
+            raw_addrs_and_slots.push((addr, addr_hash, slot_hashes));
+        }
+        let mut t0 = store
+            .open_state_trie(*EMPTY_TRIE_HASH)
+            .expect("open empty state trie");
+        let batch = store
+            .apply_account_updates_from_trie_batch(&mut t0, &updates)
+            .expect("apply parent state");
+        let parent_state_root = batch.state_trie_hash;
+        let b1_header = BlockHeader {
+            number: 1,
+            state_root: parent_state_root,
+            ..Default::default()
+        };
+        store
+            .store_block_updates_with_parent_state_root(
+                UpdateBatch {
+                    account_updates: batch.state_updates,
+                    storage_updates: batch.storage_updates,
+                    wiped_storages: batch.wiped_storages,
+                    blocks: vec![Block::new(b1_header, Default::default())],
+                    receipts: vec![],
+                    code_updates: batch.code_updates,
+                    commit_depth: Some(0),
+                    wait_for_flush: true,
+                },
+                *EMPTY_TRIE_HASH,
+            )
+            .expect("persist parent state");
+
+        for (addr, addr_hash, slot_hashes) in raw_addrs_and_slots {
+            let acct = store
+                .get_account_state_by_root(parent_state_root, addr)
+                .expect("read account")
+                .expect("account exists");
+            contracts.push((addr_hash, acct.storage_root, slot_hashes));
+        }
+
+        let trie_ctx = store
+            .open_trie_read_context(parent_state_root)
+            .expect("open trie_ctx");
+        let budgets = MerkleWorkerBudgets::for_host(6, 6);
+        let scheduler = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        let mut shard = ShardState::new(0, trie_ctx.clone(), false);
+        let counters = SubtrieTestCounters::default();
+
+        // Build per-contract mutations (2–3 slots each, including duplicate last-write-wins and a
+        // zero delete) + compute reference expected storage roots independently.
+        let mut expected_roots: HashMap<H256, H256> = HashMap::new();
+        for (idx, &(addr_hash, storage_root, ref slot_hashes)) in contracts.iter().enumerate() {
+            let new_slot = H256::from_low_u64_be(0xCAFE_0000 + idx as u64);
+            let slots = vec![
+                (slot_hashes[0], U256::from(111u64)),
+                (slot_hashes[0], U256::zero()), // last-write-wins delete
+                (slot_hashes[7], U256::from(555_000 + idx as u64)),
+                (new_slot, U256::from(888_000 + idx as u64)),
+            ];
+
+            // Compute reference root with single-trie `apply_storage_slots`.
+            let mut ref_trie = trie_ctx
+                .open_storage_trie(addr_hash, storage_root)
+                .expect("ref trie");
+            apply_storage_slots(&mut ref_trie, slots.clone(), usize::MAX).expect("ref apply");
+            expected_roots.insert(addr_hash, ref_trie.hash_no_commit(&NativeCrypto));
+
+            shard.local_accounts.insert(
+                addr_hash,
+                LocalStorageAccount {
+                    storage_root,
+                    wiped: false,
+                    all_slots: slots,
+                    prefetched_len: 0,
+                    trie: None,
+                },
+            );
+            // First 6 contracts go through `run_background_flush_step` (`dirty_local >= 2`);
+            // remaining 6 stay unprefetched until `finalize_local_batch` (`local_to_collect >= 2`).
+            if idx < 6 {
+                shard.enqueue_dirty_local(addr_hash);
+            }
+        }
+
+        // 1. Exercise `run_background_flush_step` with 6 dirty local contracts (`ExecPostWarm`
+        //    quantum = 8 -> pops all 6 in one cross-contract BFS batch!).
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
+            .expect("background flush batch");
+        assert!(shard.dirty_local.is_empty());
+        assert_eq!(counters.local_idle_flushes.load(Ordering::Acquire), 6);
+        for &(addr_hash, _, _) in &contracts[..6] {
+            let local = shard.local_accounts.get(&addr_hash).expect("local acct");
+            assert_eq!(local.prefetched_len, local.all_slots.len());
+            let trie = local.trie.as_ref().expect("trie opened");
+            assert!(
+                matches!(trie.root, ethrex_trie::NodeRef::Node(_, _)),
+                "background batch BFS must resolve contract root in memory"
+            );
+        }
+        // Remaining 6 contracts were untouched and remain unprefetched.
+        for &(addr_hash, _, _) in &contracts[6..] {
+            let local = shard.local_accounts.get(&addr_hash).expect("local acct");
+            assert_eq!(local.prefetched_len, 0);
+            assert!(local.trie.is_none());
+        }
+
+        // 2. Move all 12 accounts into `local_to_collect` and drive `finalize_local_batch`:
+        //    the 6 unprefetched accounts hit the cross-contract BFS path inside
+        //    `finalize_local_batch` before `apply_storage_slots`!
+        let accounts_map = std::mem::take(&mut shard.local_accounts);
+        shard.local_to_collect = Some(accounts_map.into_iter().peekable());
+        shard
+            .finalize_local_batch(&scheduler, Some(&counters))
+            .expect("finalize_local_batch claim + apply");
+        assert_eq!(
+            shard.pending_local_batch.len(),
+            12,
+            "all 12 local accounts (<= COLLECT_STORAGE_BATCH_SIZE=16) must stage in one batch"
+        );
+        for item in &mut shard.pending_local_batch {
+            let got_root = item.trie.hash_no_commit(&NativeCrypto);
+            let expected = expected_roots[&item.prefix];
+            assert_eq!(
+                got_root, expected,
+                "finalized local storage root mismatch for {:?}",
+                item.prefix
+            );
+        }
     }
 }
