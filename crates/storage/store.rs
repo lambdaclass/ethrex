@@ -1606,10 +1606,19 @@ const GIB: usize = 1024 * 1024 * 1024;
 /// Smallest memory limit for which the flat state cache is enabled by default.
 pub const FLAT_STATE_CACHE_MIN_MEMORY_BYTES: usize = 8 * GIB;
 
-/// Largest memory limit sized as a constrained host. Up to it the flat state cache gets
-/// 2 GiB, paid for by a lower block cache ceiling
-/// ([`CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES`]) and a smaller default bytecode cache
-/// ([`CONSTRAINED_CODE_CACHE_SIZE`]), so the node's memory does not grow.
+/// Smallest memory limit for which the flat state cache receives the full 4 GiB budget
+/// (3 GiB of storage slots and 1 GiB of accounts). Hosts in
+/// [`FLAT_STATE_CACHE_MIN_MEMORY_BYTES`]..[`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]
+/// (8–24 GiB class) keep the 2 GiB budget so co-located 24 GiB nodes retain comfortable
+/// headroom, while 28–32 GiB constrained hosts (physical 32 GiB hosts typically report
+/// `MemTotal` around 30–32 GiB, keeping the 10 GiB block cache ceiling and 1.25 GiB
+/// bytecode cache) and larger hosts receive the 4 GiB budget.
+pub const FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES: usize = 28 * GIB;
+
+/// Largest memory limit sized as a constrained host. Up to it the block cache keeps a
+/// lower ceiling ([`CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES`]) and a smaller default
+/// bytecode cache ([`CONSTRAINED_CODE_CACHE_SIZE`]) to leave headroom alongside the flat
+/// state cache (2 GiB under [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`], 4 GiB from there up).
 pub const CONSTRAINED_MEMORY_MAX_BYTES: usize = 32 * GIB;
 
 /// Block cache ceiling on a constrained host, still above the ~8 GiB floor where the
@@ -1651,18 +1660,23 @@ pub fn detected_memory_limit_bytes() -> Option<usize> {
     })
 }
 
-/// Default flat state cache budget for a detected memory limit: none under
-/// [`FLAT_STATE_CACHE_MIN_MEMORY_BYTES`] or when the limit is unknown, 1.5 GiB of slots and
-/// 0.5 GiB of accounts up to [`CONSTRAINED_MEMORY_MAX_BYTES`], twice that above it.
+/// Default flat state cache budget for a detected memory limit:
+/// - `None` or under [`FLAT_STATE_CACHE_MIN_MEMORY_BYTES`] (8 GiB): disabled (`0`).
+/// - [`FLAT_STATE_CACHE_MIN_MEMORY_BYTES`]..[`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`]
+///   (8–28 GiB, covering 8, 16, and 24 GiB hosts): 1.5 GiB of slots and 0.5 GiB of
+///   accounts (2 GiB total).
+/// - At or above [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`] (28 GiB+, covering both
+///   32 GiB constrained hosts and larger hosts): 3 GiB of slots and 1 GiB of accounts
+///   (4 GiB total).
 pub fn flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     match memory_limit {
-        Some(limit) if is_constrained(limit) => FlatStateCacheBudget {
-            slot_bytes: 3 * GIB / 2,
-            account_bytes: GIB / 2,
-        },
-        Some(limit) if limit > CONSTRAINED_MEMORY_MAX_BYTES => FlatStateCacheBudget {
+        Some(limit) if limit >= FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES => FlatStateCacheBudget {
             slot_bytes: 3 * GIB,
             account_bytes: GIB,
+        },
+        Some(limit) if limit >= FLAT_STATE_CACHE_MIN_MEMORY_BYTES => FlatStateCacheBudget {
+            slot_bytes: 3 * GIB / 2,
+            account_bytes: GIB / 2,
         },
         _ => FlatStateCacheBudget::default(),
     }
@@ -18191,18 +18205,24 @@ mod account_code_tests {
     }
 
     /// The flat state cache, the block cache ceiling and the default bytecode cache SHALL
-    /// follow the detected memory limit: nothing for the flat state cache without a limit or
-    /// under 8 GiB, 2 GiB with a 10 GiB ceiling and 1.25 GiB of bytecode up to 32 GiB, and
-    /// 4 GiB with the usual 12 GiB and 2 GiB above it.
+    /// follow the detected memory limit:
+    /// - Without a limit or under 8 GiB: flat state cache off, usual 12 GiB block ceiling and
+    ///   2 GiB bytecode cache.
+    /// - 8 GiB .. 24 GiB: 2 GiB flat state cache, constrained 10 GiB block ceiling and
+    ///   1.25 GiB bytecode cache.
+    /// - 24 GiB ..= 32 GiB: 4 GiB flat state cache, constrained 10 GiB block ceiling and
+    ///   1.25 GiB bytecode cache.
+    /// - Above 32 GiB: 4 GiB flat state cache, usual 12 GiB block ceiling and 2 GiB bytecode
+    ///   cache.
     #[test]
     fn caches_follow_the_detected_memory_limit() {
         const GIB: usize = 1024 * 1024 * 1024;
         let off = FlatStateCacheBudget::default();
-        let constrained = FlatStateCacheBudget {
+        let small = FlatStateCacheBudget {
             slot_bytes: 3 * GIB / 2,
             account_bytes: GIB / 2,
         };
-        let large = FlatStateCacheBudget {
+        let full = FlatStateCacheBudget {
             slot_bytes: 3 * GIB,
             account_bytes: GIB,
         };
@@ -18222,30 +18242,34 @@ mod account_code_tests {
             ),
             (
                 Some(8 * GIB),
-                constrained,
+                small,
                 8 * GIB * 40 / 100,
                 CONSTRAINED_CODE_CACHE_SIZE,
             ),
             (
                 Some(16 * GIB),
-                constrained,
+                small,
                 16 * GIB * 40 / 100,
                 CONSTRAINED_CODE_CACHE_SIZE,
             ),
             (
-                Some(31 * GIB),
-                constrained,
-                10 * GIB,
+                Some(24 * GIB),
+                small,
+                24 * GIB * 40 / 100,
                 CONSTRAINED_CODE_CACHE_SIZE,
             ),
             (
-                Some(32 * GIB),
-                constrained,
+                Some(28 * GIB - 1),
+                small,
                 10 * GIB,
                 CONSTRAINED_CODE_CACHE_SIZE,
             ),
-            (Some(33 * GIB), large, 12 * GIB, CODE_CACHE_MAX_SIZE),
-            (Some(64 * GIB), large, 12 * GIB, CODE_CACHE_MAX_SIZE),
+            (Some(28 * GIB), full, 10 * GIB, CONSTRAINED_CODE_CACHE_SIZE),
+            (Some(31 * GIB), full, 10 * GIB, CONSTRAINED_CODE_CACHE_SIZE),
+            (Some(32 * GIB), full, 10 * GIB, CONSTRAINED_CODE_CACHE_SIZE),
+            (Some(32 * GIB + 1), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
+            (Some(33 * GIB), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
+            (Some(64 * GIB), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
         ];
         for (limit, flat, block_cache, code) in cases {
             assert_eq!(flat_state_cache_budget_for(limit), flat, "{limit:?}");
@@ -18256,11 +18280,21 @@ mod account_code_tests {
             );
             assert_eq!(code_cache_size_for(limit), code, "{limit:?}");
         }
-        // On a 31 GiB host the flat state cache costs less than the two caches give up.
+        // The small 8..24 GiB flat state cache costs less than what the constrained block
+        // and bytecode ceilings give up relative to the unconstrained ceilings.
         let given_up =
             (12 * GIB - 10 * GIB) as u64 + (CODE_CACHE_MAX_SIZE - CONSTRAINED_CODE_CACHE_SIZE);
-        let taken = (constrained.slot_bytes + constrained.account_bytes) as u64;
-        assert!(taken <= given_up);
+        let taken_small = (small.slot_bytes + small.account_bytes) as u64;
+        assert!(taken_small <= given_up);
+
+        // On a 32 GiB constrained host, the full 4 GiB flat state cache plus the constrained
+        // 10 GiB block cache and 1.25 GiB bytecode cache stay under half of host RAM
+        // (15.25 GiB < 16 GiB), leaving headroom for OS page cache, execution, and CL.
+        let sigma_total_caches = rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB))
+            as u64
+            + code_cache_size_for(Some(32 * GIB))
+            + (full.slot_bytes + full.account_bytes) as u64;
+        assert!(sigma_total_caches < (32 * GIB / 2) as u64);
     }
 
     /// An in-memory store SHALL leave the flat state cache off and keep the full bytecode
