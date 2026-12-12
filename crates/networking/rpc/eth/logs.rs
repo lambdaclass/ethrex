@@ -4,7 +4,7 @@
 // - Ethereum's reference: https://ethereum.org/en/developers/docs/apis/json-rpc/#eth_newfilter
 use crate::{
     cache::{RpcResultCache, join_json_array, map_each_in_order},
-    eth::block::{ensure_history_retained, ensure_receipts_retained, run_build},
+    eth::block::{ensure_history_retained, ensure_receipts_retained, run_scan},
     response::RpcOutput,
     rpc::{RawRpcHandler, RpcApiContext, RpcHandler},
     types::{
@@ -211,7 +211,7 @@ impl RawRpcHandler for LogsFilter {
         )
         .await?;
         let inline = logs.len() < MIN_OFFLOADED_LOGS;
-        run_build(&context, inline, move || {
+        run_scan(&context, inline, move || {
             serialize_logs(&logs)
                 .map(|json| RpcOutput::Raw(json.into()))
                 .map_err(|error| {
@@ -467,7 +467,7 @@ pub(crate) async fn fetch_logs_with_filter(
 }
 
 /// [`fetch_logs_with_filter`] with `result_cache`, when given: each of its blocking scan
-/// tasks started once a build permit of it is free, and the blocks' log headers and logs
+/// tasks started once a scan permit of it is free, and the blocks' log headers and logs
 /// read from it and kept there.
 async fn fetch_logs(
     filter: &LogsFilter,
@@ -624,7 +624,7 @@ const PARALLEL_SCAN_MIN_BLOCKS: usize = 2;
 /// be split.
 ///
 /// The range is read in chunks of [`HEADER_CHUNK_SIZE`] blocks, each on a blocking thread
-/// that, with `result_cache`, first waits for a build permit, held until the chunk is done,
+/// that, with `result_cache`, first waits for a scan permit, held until the chunk is done,
 /// and reads the log headers and logs kept there before the store, keeping what it reads
 /// (see [`ChunkScan::matching_blocks`] and [`scan_block_logs`]). A
 /// chunk's headers are read and checked against the filter's bloom, in parallel on the RPC
@@ -669,13 +669,13 @@ async fn scan_block_range(
     Ok((logs, to))
 }
 
-/// Runs `scan` on a blocking thread, once a build permit of `builds` is free when given.
+/// Runs `scan` on a blocking thread, once a scan permit of `scans` is free when given.
 async fn run_scan_task<T: Send + 'static>(
-    builds: Option<&Arc<RpcResultCache>>,
+    scans: Option<&Arc<RpcResultCache>>,
     scan: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
 ) -> Result<T, RpcErr> {
-    let _permit = match builds {
-        Some(builds) => Some(builds.build_permit().await?),
+    let _permit = match scans {
+        Some(scans) => Some(scans.scan_permit().await?),
         None => None,
     };
     tokio::task::spawn_blocking(scan)
@@ -3187,7 +3187,7 @@ mod tests {
     type ScanOutcome = Result<(Vec<RpcLog>, BlockNumber), String>;
 
     /// Scans `from..=to` for `filter` (a JSON filter object) under `max_logs` one block at
-    /// a time and in parallel, the parallel scan with build permits when `with_permits`,
+    /// a time and in parallel, the parallel scan with scan permits when `with_permits`,
     /// asserts that both answer alike, logs, last block covered and errors included, and
     /// returns the answer.
     async fn assert_scans_match(
@@ -3201,7 +3201,7 @@ mod tests {
         assert_scans_match_with(storage, filter, range, max_logs, cache.as_ref()).await
     }
 
-    /// [`assert_scans_match`], the parallel scan with `cache`'s build permits and its log
+    /// [`assert_scans_match`], the parallel scan with `cache`'s scan permits and its log
     /// headers and logs when given.
     async fn assert_scans_match_with(
         storage: &Store,
@@ -3284,7 +3284,7 @@ mod tests {
         assert_eq!(last, 299);
         let blocks: HashSet<u64> = logs.iter().map(|log| log.block_number).collect();
         assert!(blocks.len() > 2 * LOG_SCAN_WAVE_BLOCKS, "{}", blocks.len());
-        // A cut in a later wave, with build permits.
+        // A cut in a later wave, with scan permits.
         let (logs, last) = assert_scans_match(&storage, &json!({}), (0, 299), Some(400), true)
             .await
             .unwrap();

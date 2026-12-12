@@ -93,7 +93,8 @@ const BLOCK_LOGS_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// Bytes charged per entry beyond its result: the key, the LRU node and its table slot.
 const ENTRY_OVERHEAD: usize = 128;
 /// Fewest transactions for which a build recovers senders and builds results in parallel.
-pub(crate) const PARALLEL_BUILD_MIN_TXS: usize = 8;
+/// Below it, waking the build pool's threads costs more than the work it would share.
+pub(crate) const PARALLEL_BUILD_MIN_TXS: usize = 32;
 
 /// The serialized results of `eth_getBlockByNumber`, `eth_getBlockByHash`,
 /// `eth_getBlockReceipts`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`,
@@ -124,9 +125,16 @@ pub struct RpcResultCache {
     receipt_builds: SingleFlight<BlockHash, Outcome<Arc<BlockReceiptsJson>>>,
     trace_builds: SingleFlight<TraceCacheKey, Bytes>,
     tx_trace_builds: SingleFlight<TxTraceCacheKey, Bytes>,
-    /// Bounds the builds running at once, so a scan over cold blocks cannot take more
-    /// threads than the node has cores.
+    /// Bounds the single-block builds running at once (a block, its receipts, a
+    /// transaction), so they cannot take more threads than the node has cores.
     build_permits: Semaphore,
+    /// Bounds the scans over many blocks running at once (`eth_getLogs`, `eth_feeHistory`),
+    /// with permits apart from the single-block builds', so scans never wait for a permit
+    /// behind block reads nor block reads behind scans. A block read without full
+    /// transactions is built off the build pool and never waits behind a scan at all; one
+    /// with them still shares the build pool's threads with scans, which bound the cores
+    /// all RPC reads and builds take.
+    scan_permits: Semaphore,
 }
 
 impl std::fmt::Debug for RpcResultCache {
@@ -160,6 +168,7 @@ impl RpcResultCache {
             trace_builds: SingleFlight::default(),
             tx_trace_builds: SingleFlight::default(),
             build_permits: Semaphore::new(cores),
+            scan_permits: Semaphore::new(cores),
         }
     }
 
@@ -359,12 +368,29 @@ impl RpcResultCache {
         self.block_logs.insert(hash, logs, size);
     }
 
-    /// Waits for a turn to build a result.
+    /// Waits for a turn to build a single-block result.
     pub(crate) async fn build_permit(&self) -> Result<SemaphorePermit<'_>, RpcErr> {
         self.build_permits
             .acquire()
             .await
             .map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+
+    /// Waits for a turn to scan many blocks.
+    pub(crate) async fn scan_permit(&self) -> Result<SemaphorePermit<'_>, RpcErr> {
+        self.scan_permits
+            .acquire()
+            .await
+            .map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+
+    /// Takes every scan permit, as scans that never end would.
+    #[cfg(test)]
+    pub(crate) fn take_all_scan_permits(&self) -> SemaphorePermit<'_> {
+        let all = u32::try_from(self.scan_permits.available_permits()).unwrap_or(u32::MAX);
+        self.scan_permits
+            .try_acquire_many(all)
+            .expect("no scan permit is taken yet")
     }
 }
 
@@ -554,38 +580,13 @@ pub(crate) fn join_json_array(elements: &[Vec<u8>]) -> Vec<u8> {
     array
 }
 
-/// `value` serialized as `serde_json::to_vec` serializes it, in one buffer allocated at its
-/// exact length, measured by serializing it once without writing anything: cheap next to
-/// the copies a growing buffer makes, for a value most of whose bytes are already
-/// serialized parts, such as `RawValue`s, that are measured without being copied.
-pub(crate) fn to_vec_exact<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, RpcErr> {
-    let mut length = ByteCount(0);
-    serde_json::to_writer(&mut length, value).map_err(internal_error)?;
-    let mut json = Vec::with_capacity(length.0);
-    serde_json::to_writer(&mut json, value).map_err(internal_error)?;
-    debug_assert_eq!(json.len(), length.0);
-    Ok(json)
-}
-
-/// A writer that only counts the bytes written to it.
-struct ByteCount(usize);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The pool RPC responses are built on, apart from the global one, which block execution
-/// relies on: half the cores, between two and six threads, so a cold block's body and
-/// receipts are read side by side and its receipts built in parallel while the other half
-/// stays free for block execution and the async workers. `None` when it cannot be built;
-/// callers then run on their own thread.
+/// The pool RPC responses are read and built on, apart from the global one, which block
+/// execution relies on: half the cores, between two and six threads, so a cold block's
+/// body and receipts are read side by side and its receipts built in parallel while the
+/// other half of the cores stays free for block execution and the async workers. Reads of
+/// the store run here too: served from its caches they cost as much CPU as building, and
+/// the pool's size is what bounds the cores RPC work takes from block execution. `None`
+/// when it cannot be built; callers then run on their own thread.
 fn build_pool() -> Option<&'static rayon::ThreadPool> {
     static BUILD_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
         let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
@@ -598,6 +599,24 @@ fn build_pool() -> Option<&'static rayon::ThreadPool> {
     BUILD_POOL.as_ref()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread handed work to the build pool.
+    static POOL_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in tests, a hand-off of work to the build pool from this thread.
+fn note_pool_dispatch() {
+    #[cfg(test)]
+    POOL_DISPATCHES.with(|dispatches| dispatches.set(dispatches.get() + 1));
+}
+
+/// How many times this thread handed work to the build pool.
+#[cfg(test)]
+pub(crate) fn pool_dispatches() -> usize {
+    POOL_DISPATCHES.with(std::cell::Cell::get)
+}
+
 /// Runs `f` over `items` in order. Large batches run on a small pool of their own rather
 /// than the global one, which block execution relies on. Call from a blocking context.
 pub(crate) fn map_in_order<T, U, F>(items: Vec<T>, f: F) -> Result<Vec<U>, RpcErr>
@@ -607,13 +626,16 @@ where
     F: Fn(usize, T) -> Result<U, RpcErr> + Send + Sync,
 {
     match build_pool() {
-        Some(pool) if items.len() >= PARALLEL_BUILD_MIN_TXS => pool.install(|| {
-            items
-                .into_par_iter()
-                .enumerate()
-                .map(|(index, item)| f(index, item))
-                .collect()
-        }),
+        Some(pool) if items.len() >= PARALLEL_BUILD_MIN_TXS => {
+            note_pool_dispatch();
+            pool.install(|| {
+                items
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(index, item)| f(index, item))
+                    .collect()
+            })
+        }
         _ => items
             .into_iter()
             .enumerate()
@@ -635,6 +657,7 @@ where
 {
     match build_pool() {
         Some(pool) if items.len() >= min_parallel => {
+            note_pool_dispatch();
             pool.install(|| items.par_iter().map(&f).collect())
         }
         _ => items.iter().map(f).collect(),
@@ -651,7 +674,10 @@ where
     RB: Send,
 {
     match build_pool() {
-        Some(pool) => pool.install(|| rayon::join(a, b)),
+        Some(pool) => {
+            note_pool_dispatch();
+            pool.install(|| rayon::join(a, b))
+        }
         None => (a(), b()),
     }
 }
@@ -1562,13 +1588,6 @@ mod tests {
         );
     }
 
-    /// Joining two calls SHALL give each one's result, in order.
-    #[test]
-    fn joined_calls_give_both_results() {
-        let (a, b) = join_on_build_pool(|| (0..100u64).sum::<u64>(), || "b".to_string());
-        assert_eq!((a, b.as_str()), (4950, "b"));
-    }
-
     /// The array SHALL be byte for byte what serializing the slice gives, and each element
     /// SHALL be byte for byte what serializing it alone gives.
     #[test]
@@ -1591,9 +1610,9 @@ mod tests {
         assert_eq!(empty.all(), "[]");
     }
 
-    /// An array joined from serialized elements, and a value serialized at its measured
-    /// length, SHALL be byte for byte what `serde_json::to_vec` gives, in a buffer with no
-    /// spare capacity, for no element, one, and many.
+    /// An array joined from serialized elements SHALL be byte for byte what
+    /// `serde_json::to_vec` gives, in a buffer with no spare capacity, for no element, one,
+    /// and many.
     #[test]
     fn exact_serializations_match_serde_json_without_spare_capacity() {
         let item = |index: usize| serde_json::json!({"i": index, "s": "a,]\"}", "n": null});
@@ -1604,10 +1623,9 @@ mod tests {
                 .map(|item| serde_json::to_vec(item).unwrap())
                 .collect();
             let expected = serde_json::to_vec(&items).unwrap();
-            for json in [join_json_array(&elements), to_vec_exact(&items).unwrap()] {
-                assert_eq!(json, expected, "{len} elements");
-                assert_eq!(json.len(), json.capacity(), "{len} elements");
-            }
+            let json = join_json_array(&elements);
+            assert_eq!(json, expected, "{len} elements");
+            assert_eq!(json.len(), json.capacity(), "{len} elements");
             let receipts = BlockReceiptsJson::from_serialized(&elements);
             assert_eq!(receipts.all(), expected);
             for (index, element) in elements.iter().enumerate() {
@@ -1636,5 +1654,12 @@ mod tests {
             }
         });
         assert!(failed.is_err());
+    }
+
+    /// Joining two calls SHALL give each one's result, in order.
+    #[test]
+    fn joined_calls_give_both_results() {
+        let (a, b) = join_on_build_pool(|| (0..100u64).sum::<u64>(), || "b".to_string());
+        assert_eq!((a, b.as_str()), (4950, "b"));
     }
 }
