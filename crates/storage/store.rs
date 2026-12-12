@@ -30619,7 +30619,7 @@ mod canonical_cache_tests {
                     balance: U256::from(i * 100),
                     nonce: 1,
                     storage: BTreeMap::from([(U256::from(i), U256::from(i * 7))]),
-                    code: Bytes::new(),
+                    code: Bytes::from(vec![0x60, i as u8, 0x00]),
                 },
             );
         }
@@ -30633,8 +30633,8 @@ mod canonical_cache_tests {
         .unwrap();
         store.add_initial_state(genesis).await.unwrap();
         store.backend.flush().unwrap();
-        rocks_backend.compact_table_for_test(ACCOUNT_TRIE_NODES);
-        rocks_backend.compact_table_for_test(STORAGE_TRIE_NODES);
+        rocks_backend.compact_table_for_test(ACCOUNT_CODE_METADATA);
+        rocks_backend.compact_table_for_test(STORAGE_FLATKEYVALUE);
 
         // Reopen the compacted DB with a fresh empty HyperClockCache and RocksDB statistics
         // enabled to prove synthetic probes insert compacted SST filter blocks (filter_add > 0)
@@ -30690,22 +30690,24 @@ mod canonical_cache_tests {
         );
 
         // Warming synthetic probes on compacted SSTs yields 0 value hits, populates SST filter
-        // blocks into HyperClockCache, and performs ZERO data-block insertions.
-        let acct_keys: Vec<&[u8]> = probes
+        // blocks into HyperClockCache, and performs ZERO data-block insertions
+        // (`ACCOUNT_TRIE_NODES`/`STORAGE_TRIE_NODES` omit L6 filters via `optimize_filters_for_hits`,
+        // while `ACCOUNT_CODE_METADATA` keeps full L6 filters and is untouched during `Store` open).
+        let meta_keys: Vec<&[u8]> = probes
             .iter()
-            .filter(|p| p.table == ACCOUNT_TRIE_NODES)
+            .filter(|p| p.table == ACCOUNT_CODE_METADATA)
             .take(16)
             .map(|p| p.key.as_slice())
             .collect();
-        assert!(!acct_keys.is_empty());
+        assert!(!meta_keys.is_empty());
         let (hits, attempted, completed) = store
-            .warm_sst_probe_batch_until(ACCOUNT_TRIE_NODES, &acct_keys, &|| false)
+            .warm_sst_probe_batch_until(ACCOUNT_CODE_METADATA, &meta_keys, &|| false)
             .unwrap();
         assert_eq!(
             hits, 0,
             "synthetic SST filter probes must never hit live keys"
         );
-        assert_eq!(attempted, acct_keys.len());
+        assert_eq!(attempted, meta_keys.len());
         assert!(completed);
         let (usage_after, _) = store.block_cache_usage_and_capacity().unwrap();
         let (filter_adds_after, data_adds_after) = reopened_backend
