@@ -22,23 +22,37 @@ pub struct ClientVersionV1 {
     pub name: String,
     /// Version string of the client (e.g., "v0.1.0", "1.0.0-alpha.1").
     pub version: String,
-    /// First four bytes of the latest commit hash, hex-encoded (e.g., "fa4ff922").
+    /// First four bytes of the latest commit hash, as `DATA` (e.g., "0xfa4ff922").
     pub commit: String,
 }
 
 impl ClientVersionV1 {
     /// Creates a new ClientVersionV1 for the ethrex client from the ClientVersion struct.
     pub fn from_client_version(cv: &ClientVersion) -> Self {
-        // Take up to the first 8 characters (4 bytes) of the full commit hash.
-        // Using chars().take() avoids panicking if the commit string is shorter.
-        let commit = cv.commit.chars().take(8).collect::<String>();
-
         Self {
             code: "EX".to_string(),
             name: cv.name.clone(),
             version: format!("v{}", cv.version),
-            commit,
+            commit: commit_data(&cv.commit),
         }
+    }
+}
+
+/// The first four bytes of `commit` as `DATA, 4 bytes`: `0x` and eight lowercase hex
+/// digits (execution-apis identification.md, `ClientVersionV1`; common.md, "Encoding":
+/// `DATA` is 0x-prefixed). A commit that does not start with eight hex digits, as in a
+/// build without git metadata, is reported as zero rather than as malformed `DATA`.
+fn commit_data(commit: &str) -> String {
+    let digits = commit.strip_prefix("0x").unwrap_or(commit);
+    match digits.get(..8) {
+        Some(first_four_bytes)
+            if first_four_bytes
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            format!("0x{}", first_four_bytes.to_ascii_lowercase())
+        }
+        _ => "0x00000000".to_string(),
     }
 }
 

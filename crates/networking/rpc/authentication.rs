@@ -114,7 +114,9 @@ fn invalid_issued_at_claim(token_data: TokenData<Claims>) -> Result<bool, Authen
         .duration_since(UNIX_EPOCH)
         .map_err(|_| AuthenticationError::InvalidIssuedAtClaim)?
         .as_secs();
-    Ok((now as i64 - token_data.claims.iat as i64).abs() > 60)
+    // Unsigned distance: any `iat` a token carries, up to u64::MAX, compares without
+    // overflowing or wrapping.
+    Ok(now.abs_diff(token_data.claims.iat as u64) > 60)
 }
 
 #[cfg(test)]
@@ -257,5 +259,37 @@ mod tests {
         .unwrap();
         let res_future = JwtVerifier::new(&secret).validate(&token_future);
         assert!(res_future.is_ok());
+    }
+
+    #[test]
+    fn test_iat_two_to_the_63_seconds_ahead_fails() {
+        // `iat - now` is 2^63, one past i64::MAX. Signed arithmetic on it overflows, or
+        // wraps to i64::MIN, whose `abs()` is still negative and fits the 60-second window.
+        // The claim is a `u64` here, so the token carries this exact `iat` on any target.
+        #[derive(Serialize)]
+        struct TestClaims {
+            iat: u64,
+        }
+        let secret = Bytes::from("my_secret_key");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let iat = now.wrapping_add(1 << 63);
+        let token = encode(
+            &Header::default(),
+            &TestClaims { iat },
+            &EncodingKey::from_secret(&secret),
+        )
+        .unwrap();
+        let res = JwtVerifier::new(&secret).validate(&token);
+        // `Claims::iat` is a `usize`: where it cannot hold this `iat`, the token does not
+        // decode, and it is rejected all the same.
+        let expected = if usize::try_from(iat).is_ok() {
+            AuthenticationError::InvalidIssuedAtClaim
+        } else {
+            AuthenticationError::TokenDecodingError
+        };
+        assert_eq!(res.unwrap_err(), expected);
     }
 }
