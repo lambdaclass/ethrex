@@ -40,7 +40,26 @@ unsafe impl Sync for MallocConf {}
 
 // Tune jemalloc for throughput: use a background thread for memory purging instead
 // of doing it inline during malloc/free (which adds ~12% of total block execution CPU time
-// to jemalloc purge calls, measured via perf profiling on mainnet blocks).
+// to jemalloc purge calls, measured via perf profiling on mainnet blocks). On Linux, also
+// enable transparent huge pages for jemalloc metadata and extents to cut dTLB pressure on
+// multi-GiB RocksDB/FlatStateCache heaps without increasing peak RSS.
+#[cfg(all(
+    feature = "jemalloc",
+    not(feature = "jemalloc_profiling"),
+    target_os = "linux"
+))]
+const MALLOC_CONF_STR: &core::ffi::CStr =
+    c"background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000,metadata_thp:auto,thp:always";
+
+#[cfg(all(
+    feature = "jemalloc",
+    not(feature = "jemalloc_profiling"),
+    not(target_os = "linux"),
+    not(target_env = "msvc")
+))]
+const MALLOC_CONF_STR: &core::ffi::CStr =
+    c"background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000";
+
 #[cfg(all(
     feature = "jemalloc",
     not(feature = "jemalloc_profiling"),
@@ -48,17 +67,25 @@ unsafe impl Sync for MallocConf {}
 ))]
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "malloc_conf")]
-pub static malloc_conf: MallocConf =
-    MallocConf(c"background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000".as_ptr());
+pub static malloc_conf: MallocConf = MallocConf(MALLOC_CONF_STR.as_ptr());
 
 // This could be also enabled via `MALLOC_CONF` env var, but for consistency with the previous jemalloc feature
 // usage, we keep it in the code and enable the profiling feature only with the `jemalloc_profiling` feature flag.
+#[cfg(all(feature = "jemalloc_profiling", target_os = "linux"))]
+const MALLOC_CONF_PROF_STR: &core::ffi::CStr = c"prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000,metadata_thp:auto,thp:always";
+
+#[cfg(all(
+    feature = "jemalloc_profiling",
+    not(target_os = "linux"),
+    not(target_env = "msvc")
+))]
+const MALLOC_CONF_PROF_STR: &core::ffi::CStr =
+    c"prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000";
+
 #[cfg(all(feature = "jemalloc_profiling", not(target_env = "msvc")))]
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "malloc_conf")]
-pub static malloc_conf: MallocConf = MallocConf(
-    c"prof:true,prof_active:true,lg_prof_sample:19,background_thread:true,dirty_decay_ms:30000,muzzy_decay_ms:30000".as_ptr(),
-);
+pub static malloc_conf: MallocConf = MallocConf(MALLOC_CONF_PROF_STR.as_ptr());
 
 #[allow(clippy::too_many_arguments)]
 async fn server_shutdown(
