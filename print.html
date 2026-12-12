@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-ed641d7b.js";
+            window.path_to_searchindex_js = "searchindex-0c8f2733.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-a6a3d26a.js"></script>
@@ -15042,13 +15042,28 @@ git push origin &lt;release_version&gt;
 <li><input disabled="" type="checkbox"> Upgrade an L2 created with the previous version, with and without downtime, and run the integration tests, on the GPU server (<code>l2-gpu</code>) with the SP1 prover</li>
 <li><input disabled="" type="checkbox"> Run the L2 integration tests with a SP1 prover on the GPU server (<code>l2-gpu</code>)</li>
 </ul>
-<p>The commands for each target follow. The host roster changes between releases — fill in the ones you run and leave the placeholders for the rest. Replace <code>vX.Y.Z-rc.W</code> / <code>release/vX.Y.Z</code> with the version under test.</p>
+<p>The commands for each target follow. The host roster changes between releases — fill in the ones you run and leave the placeholders for the rest. Replace <code>vX.Y.Z-rc.W</code> / <code>release/vX.Y.Z</code> with the version under test, and <code>A.B.C[-rc.N]</code> with the ethlambda version paired with it.</p>
 <h4 id="ethrex-ethdocker-mainnet"><a class="header" href="#ethrex-ethdocker-mainnet"><code>ethrex-ethdocker-mainnet</code></a></h4>
-<p>The consensus client is ethlambda, through eth-docker’s own <code>ethlambda-cl-only.yml</code> (<code>CORE_FILES=ethrex.yml:ethlambda-cl-only.yml</code> in <code>.env</code>, image pinned by <code>ETHLAMBDA_DOCKER_TAG</code>). <code>./ethd update</code> and <code>./ethd up</code> handle it like any other eth-docker client, so upgrading ethrex only takes the release tag below.</p>
+<p>This host is part of both the ethrex and the ethlambda release processes. It always runs ethrex and ethlambda together, each at its latest release or at its active release candidate:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Testing</th><th>ethrex</th><th>ethlambda</th></tr>
+</thead>
+<tbody>
+<tr><td>An ethrex RC, no ethlambda RC active</td><td>the ethrex RC</td><td>the latest ethlambda release</td></tr>
+<tr><td>An ethlambda RC, no ethrex RC active</td><td>the latest ethrex release</td><td>the ethlambda RC</td></tr>
+<tr><td>Both RCs</td><td>the ethrex RC</td><td>the ethlambda RC</td></tr>
+</tbody>
+</table>
+</div>
+<p>So when releasing ethrex, keep ethlambda at its latest release unless an ethlambda RC is also under test; then pair the two RCs.</p>
+<p>The consensus client runs through eth-docker’s own <code>ethlambda-cl-only.yml</code> (<code>CORE_FILES=ethrex.yml:ethlambda-cl-only.yml</code> in <code>.env</code>). <code>./ethd update</code> and <code>./ethd up</code> handle it like any other eth-docker client, so a release here only takes the two versions below. <code>ETHREX_SRC_BUILD_TARGET</code> is an ethrex git tag, with its leading <code>v</code>. <code>ETHLAMBDA_DOCKER_TAG</code> is a <code>ghcr.io/lambdaclass/ethlambda</code> image tag, which has none.</p>
 <pre><code class="language-bash">ssh admin@ethrex-ethdocker-mainnet
 cd eth-docker/
-# In .env, set the release tag on this line:
+# In .env, set both clients on these lines:
 #   ETHREX_SRC_BUILD_TARGET=vX.Y.Z-rc.W
+#   ETHLAMBDA_DOCKER_TAG=A.B.C          # or A.B.C-rc.N while an ethlambda RC is active
 nano .env
 ./ethd update
 ./ethd up
@@ -15078,11 +15093,14 @@ tmux new-session -d -s ethrex \
      --authrpc.jwtsecret /home/admin/secrets/jwt.hex 2&gt;&amp;1 | tee -a ~/ethrex-rc.log'
 </code></pre>
 <h4 id="ethrex-multisync-main"><a class="header" href="#ethrex-multisync-main"><code>ethrex-multisync-main</code></a></h4>
+<p>This host is also shared with the ethlambda release process. Every network runs ethrex with ethlambda as its consensus client, paired as on <code>ethrex-ethdocker-mainnet</code>: each at its latest release or at its active release candidate. <code>MULTISYNC_BRANCH</code> picks the ethrex code to build. <code>ETHLAMBDA_IMAGE</code> picks the ethlambda image; left unset, it is <code>ghcr.io/lambdaclass/ethlambda:latest</code>, the latest ethlambda release. Pin it anyway: the command then records the pairing, and the pairing holds if ethlambda publishes a release mid-run, since every cycle pulls the image again.</p>
 <pre><code class="language-bash">ssh admin@ethrex-multisync-main
 cd ethrex/tooling/sync/
 tmux kill-session -t sync 2&gt;/dev/null || true   # drop a leftover sync session from a previous RC
-tmux new-session -d -s sync "make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z 2&gt;&amp;1"
+tmux new-session -d -s sync "make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C 2&gt;&amp;1"
 </code></pre>
+<p>While an ethlambda RC is active, use <code>ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C-rc.N</code>. To test an ethlambda RC with no ethrex RC active, set <code>MULTISYNC_BRANCH</code> to the latest ethrex release tag (e.g. <code>vX.Y.Z</code>).</p>
+<p><code>multisync-loop-auto</code> checks <code>MULTISYNC_BRANCH</code> out in the same tree it reads <code>docker-compose.multisync.yaml</code> from, so <code>ETHLAMBDA_IMAGE</code> only takes effect on a branch or tag whose compose file already runs ethlambda. On an older one, the cycle runs that ref’s consensus client and ignores <code>ETHLAMBDA_IMAGE</code>.</p>
 <p>Check progress later with <code>tmux attach -t sync</code> (detach with <code>Ctrl-b</code> then <code>d</code>).</p>
 <h4 id="l2-upgrade--integration-tests-l2-gpu"><a class="header" href="#l2-upgrade--integration-tests-l2-gpu">L2 upgrade + integration tests (<code>l2-gpu</code>)</a></h4>
 <p>See <a href="#upgrade-test">Upgrade test</a> for the full procedure.</p>
