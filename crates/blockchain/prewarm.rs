@@ -200,11 +200,23 @@ fn trim_to_ready(txs: Vec<MempoolTransaction>, account_nonce: u64) -> Vec<Mempoo
     ready
 }
 
+/// Chunk size for speculative batched RocksDB `multi_get` prefetch of unseen mempool sender
+/// nonces in [`filter_ready_cached`]. Keeps each backend batch small enough to check
+/// `should_stop()` frequently and admit on speculative shard queues so payload arrival is
+/// never delayed behind prewarm reads.
+#[cfg(feature = "rayon")]
+const NONCE_PREFETCH_CHUNK_SIZE: usize = 64;
+
 /// Trims each sender's snapshot to its ready contiguous prefix (see
 /// [`trim_to_ready`]) using the account nonce from parent state, memoizing
 /// immutable parent-state nonces (and unreadable-sender misses as `None`) across
 /// delta ticks in `nonce_cache` so thousands of mempool senders — and any
 /// transiently unreadable senders — are never re-probed on every tick.
+///
+/// When `db` supports cached batched account prefetches (e.g. [`CachingDatabase`]),
+/// unseen senders are gathered incrementally in [`NONCE_PREFETCH_CHUNK_SIZE`] speculative
+/// batches with `should_stop()` checked before each chunk before reading their nonces from
+/// cache, replacing thousands of serial RocksDB point reads with sharded `multi_get` batches.
 #[cfg(feature = "rayon")]
 fn filter_ready_cached(
     mut txs_by_sender: SeededHashMap<Address, Vec<MempoolTransaction>>,
@@ -213,6 +225,33 @@ fn filter_ready_cached(
     should_stop: &dyn Fn() -> bool,
 ) -> SeededHashMap<Address, Vec<MempoolTransaction>> {
     use ethrex_vm::backends::LevmDatabase;
+
+    if should_stop() {
+        return SeededHashMap::default();
+    }
+
+    if db.caches_prefetched_accounts() && txs_by_sender.len() > 1 {
+        let mut chunk = Vec::with_capacity(NONCE_PREFETCH_CHUNK_SIZE);
+        for &sender in txs_by_sender.keys() {
+            if should_stop() {
+                return SeededHashMap::default();
+            }
+            if nonce_cache.contains_key(&sender) {
+                continue;
+            }
+            chunk.push(sender);
+            if chunk.len() == NONCE_PREFETCH_CHUNK_SIZE {
+                // Best-effort speculative batch so foreground block-import reads always win
+                // shard-read queue priority; transient chunk errors fall back to point reads.
+                let _ = LevmDatabase::prefetch_accounts_batched(db, &chunk, true);
+                chunk.clear();
+            }
+        }
+        if chunk.len() > 1 && !should_stop() {
+            let _ = LevmDatabase::prefetch_accounts_batched(db, &chunk, true);
+        }
+    }
+
     let mut cancelled = false;
     txs_by_sender.retain(|sender, txs| {
         if cancelled || should_stop() {
@@ -2890,6 +2929,288 @@ mod tests {
             2,
             "both readable and unreadable senders must be memoized across delta ticks"
         );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn filter_ready_cached_batch_prefetches_unseen_senders_with_exact_prefixes() {
+        use ethrex_common::constants::EMPTY_KECCAK_HASH;
+        use ethrex_levm::db::CachingDatabase;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        fn make_tx_for(sender: Address, nonce: u64) -> MempoolTransaction {
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce,
+                gas_limit: 21_000,
+                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: 50,
+                ..Default::default()
+            });
+            MempoolTransaction::new(tx, sender)
+        }
+
+        struct BatchCountingDb {
+            nonces: SeededHashMap<Address, u64>,
+            point_calls: AtomicUsize,
+            batch_calls: AtomicUsize,
+            batch_sizes: Mutex<Vec<usize>>,
+        }
+
+        impl BatchCountingDb {
+            fn state_for(&self, address: Address) -> ethrex_common::types::AccountState {
+                ethrex_common::types::AccountState {
+                    nonce: self.nonces.get(&address).copied().unwrap_or(0),
+                    balance: U256::zero(),
+                    storage_root: H256::zero(),
+                    code_hash: *EMPTY_KECCAK_HASH,
+                }
+            }
+        }
+
+        impl ethrex_levm::db::Database for BatchCountingDb {
+            fn get_account_state(
+                &self,
+                address: Address,
+            ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError>
+            {
+                self.point_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(self.state_for(address))
+            }
+            fn get_account_states_batch(
+                &self,
+                addresses: &[Address],
+            ) -> Result<Vec<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError>
+            {
+                self.batch_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.batch_sizes.lock().unwrap().push(addresses.len());
+                Ok(addresses.iter().map(|a| self.state_for(*a)).collect())
+            }
+            fn get_storage_value(
+                &self,
+                _: Address,
+                _: H256,
+            ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+                unreachable!()
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, ethrex_levm::errors::DatabaseError> {
+                unreachable!()
+            }
+            fn get_chain_config(
+                &self,
+            ) -> Result<ethrex_common::types::ChainConfig, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+            fn get_account_code(
+                &self,
+                _: H256,
+            ) -> Result<ethrex_common::types::Code, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+            fn get_code_metadata(
+                &self,
+                _: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+        }
+
+        let total_senders = NONCE_PREFETCH_CHUNK_SIZE + 50;
+        let mut nonces = SeededHashMap::default();
+        let mut txs_batched = SeededHashMap::default();
+        let mut txs_serial = SeededHashMap::default();
+        for i in 1..=(total_senders as u64) {
+            let sender = Address::from_low_u64_be(i);
+            let account_nonce = (i % 7) + 1;
+            nonces.insert(sender, account_nonce);
+            let txs = match i % 4 {
+                // Stale + ready prefix + gap
+                0 => vec![
+                    make_tx_for(sender, account_nonce - 1),
+                    make_tx_for(sender, account_nonce),
+                    make_tx_for(sender, account_nonce + 1),
+                    make_tx_for(sender, account_nonce + 3),
+                ],
+                // Purely stale (dropped completely)
+                1 => vec![make_tx_for(sender, account_nonce - 1)],
+                // Purely gapped (dropped completely)
+                2 => vec![make_tx_for(sender, account_nonce + 1)],
+                // Exact ready single tx
+                _ => vec![make_tx_for(sender, account_nonce)],
+            };
+            txs_batched.insert(sender, txs.clone());
+            txs_serial.insert(sender, txs);
+        }
+
+        let inner = Arc::new(BatchCountingDb {
+            nonces: nonces.clone(),
+            point_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            batch_sizes: Mutex::new(Vec::new()),
+        });
+        let cache = CachingDatabase::new(inner.clone(), false);
+        let mut nonce_cache = SeededHashMap::default();
+
+        let ready_batched = filter_ready_cached(txs_batched, &cache, &mut nonce_cache, &|| false);
+
+        // Compare against serial non-caching path to verify exact identical ready prefixes.
+        let serial_db = BatchCountingDb {
+            nonces,
+            point_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            batch_sizes: Mutex::new(Vec::new()),
+        };
+        let mut serial_cache = SeededHashMap::default();
+        let ready_serial =
+            filter_ready_cached(txs_serial, &serial_db, &mut serial_cache, &|| false);
+
+        assert_eq!(ready_batched.len(), ready_serial.len());
+        for (sender, expected_txs) in &ready_serial {
+            let got_nonces: Vec<u64> = ready_batched[sender]
+                .iter()
+                .map(|t| t.transaction().nonce())
+                .collect();
+            let expected_nonces: Vec<u64> = expected_txs
+                .iter()
+                .map(|t| t.transaction().nonce())
+                .collect();
+            assert_eq!(got_nonces, expected_nonces);
+        }
+
+        // All 306 unseen senders were prefetched in two batches (256 + 50), zero point reads.
+        assert_eq!(inner.point_calls.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(inner.batch_calls.load(AtomicOrdering::Relaxed), 2);
+        assert_eq!(
+            *inner.batch_sizes.lock().unwrap(),
+            vec![NONCE_PREFETCH_CHUNK_SIZE, 50]
+        );
+
+        // Second tick with the same senders + 20 new senders prefetches only the 20 unseen.
+        let mut tick2 = SeededHashMap::default();
+        for i in 1..=((total_senders + 20) as u64) {
+            let sender = Address::from_low_u64_be(i);
+            tick2.insert(sender, vec![make_tx_for(sender, 0)]);
+        }
+        let _ = filter_ready_cached(tick2, &cache, &mut nonce_cache, &|| false);
+        assert_eq!(inner.point_calls.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(inner.batch_calls.load(AtomicOrdering::Relaxed), 3);
+        assert_eq!(
+            *inner.batch_sizes.lock().unwrap(),
+            vec![NONCE_PREFETCH_CHUNK_SIZE, 50, 20]
+        );
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
+    fn filter_ready_cached_stops_between_prefetch_chunks_on_cancellation() {
+        use ethrex_common::constants::EMPTY_KECCAK_HASH;
+        use ethrex_levm::db::CachingDatabase;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct CancelAfterFirstBatchDb {
+            stop_flag: Arc<AtomicBool>,
+            batch_calls: AtomicUsize,
+            point_calls: AtomicUsize,
+        }
+
+        impl ethrex_levm::db::Database for CancelAfterFirstBatchDb {
+            fn get_account_state(
+                &self,
+                _: Address,
+            ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError>
+            {
+                self.point_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(ethrex_common::types::AccountState {
+                    nonce: 0,
+                    balance: U256::zero(),
+                    storage_root: H256::zero(),
+                    code_hash: *EMPTY_KECCAK_HASH,
+                })
+            }
+            fn get_account_states_batch(
+                &self,
+                addresses: &[Address],
+            ) -> Result<Vec<ethrex_common::types::AccountState>, ethrex_levm::errors::DatabaseError>
+            {
+                self.batch_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                self.stop_flag.store(true, AtomicOrdering::Release);
+                Ok(vec![
+                    ethrex_common::types::AccountState {
+                        nonce: 0,
+                        balance: U256::zero(),
+                        storage_root: H256::zero(),
+                        code_hash: *EMPTY_KECCAK_HASH,
+                    };
+                    addresses.len()
+                ])
+            }
+            fn get_storage_value(
+                &self,
+                _: Address,
+                _: H256,
+            ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+                unreachable!()
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, ethrex_levm::errors::DatabaseError> {
+                unreachable!()
+            }
+            fn get_chain_config(
+                &self,
+            ) -> Result<ethrex_common::types::ChainConfig, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+            fn get_account_code(
+                &self,
+                _: H256,
+            ) -> Result<ethrex_common::types::Code, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+            fn get_code_metadata(
+                &self,
+                _: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError>
+            {
+                unreachable!()
+            }
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(CancelAfterFirstBatchDb {
+            stop_flag: stop_flag.clone(),
+            batch_calls: AtomicUsize::new(0),
+            point_calls: AtomicUsize::new(0),
+        });
+        let cache = CachingDatabase::new(inner.clone(), false);
+
+        let mut txs = SeededHashMap::default();
+        for i in 1..=((NONCE_PREFETCH_CHUNK_SIZE * 3) as u64) {
+            let sender = Address::from_low_u64_be(i);
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: 0,
+                gas_limit: 21_000,
+                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: 50,
+                ..Default::default()
+            });
+            txs.insert(sender, vec![MempoolTransaction::new(tx, sender)]);
+        }
+
+        let mut nonce_cache = SeededHashMap::default();
+        let ready = filter_ready_cached(txs, &cache, &mut nonce_cache, &|| {
+            stop_flag.load(AtomicOrdering::Acquire)
+        });
+
+        assert!(ready.is_empty(), "cancelled prefetch must return empty");
+        assert_eq!(
+            inner.batch_calls.load(AtomicOrdering::Relaxed),
+            1,
+            "must stop immediately after the first chunk when should_stop() fires"
+        );
+        assert_eq!(inner.point_calls.load(AtomicOrdering::Relaxed), 0);
     }
 
     #[cfg(feature = "rayon")]
