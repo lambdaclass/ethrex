@@ -4485,6 +4485,10 @@ extern "rust-preserve-none" fn op_tload(
                 store_u64(top, 0);
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
+            if inline_len == crate::environment::TRANSIENT_SPILLED_EMPTY {
+                store_u64(top, 0);
+                dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            }
             become op_tload_lookup(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
         }
     }
@@ -4989,6 +4993,8 @@ impl VM<'_> {
             CANCEL_NONE
         };
         let tco_table = select_tco_table(self.env.config.fork, cancel_mode);
+        let cold_sload_cost = gas_cost::cold_storage_access_cost(self.env.config.fork) as i64;
+        let warm_extcodesize_cost = gas_cost::extcodesize(false, self.env.config.fork)? as i64;
         self.tco_cache.is_native_keccak = self.crypto.is_native_keccak256();
         self.tco_cache.clear_pointers();
 
@@ -5012,12 +5018,11 @@ impl VM<'_> {
                 .len()
                 .saturating_sub(BYTECODE_PADDING)
                 .div_ceil(8);
-            let warm_extcodesize_cost = gas_cost::extcodesize(false, self.env.config.fork)? as i64;
             self.tco_cache.enter_chain(
                 self.db,
                 &jumpdests[..jumpdests.len().min(max_jd_bytes)],
                 self.tx_epoch,
-                gas_cost::cold_storage_access_cost(self.env.config.fork) as i64,
+                cold_sload_cost,
                 warm_extcodesize_cost,
                 self.substate.has_access_list_slots,
             );
