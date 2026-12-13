@@ -17905,14 +17905,8 @@ impl LEVM {
         };
         let num_workers = rayon::current_num_threads().min(wave1_budget).max(1);
         // Reserve 2/3 of Wave-1 workers for strict block-order front-running (`unit[0], unit[1], ...`)
-        // so Core 0 does not race ahead of the warmer on private top-of-block transactions; when
-        // multiple heavy units exist on a small pool (e.g. 6-core `num_workers = 4`), allow up to
-        // half the lanes on heavy units so parallel tail batches do not serialize on a single lane.
-        let heavy_lane_workers = if heavy.len() >= 2 {
-            (num_workers / 2).clamp(1, 4).min(num_workers)
-        } else {
-            (num_workers / 3).clamp(1, 4).min(num_workers)
-        };
+        // so Core 0 does not race ahead of the warmer on private top-of-block transactions.
+        let heavy_lane_workers = (num_workers / 3).clamp(1, 4).min(num_workers);
         let wave1_finished = AtomicUsize::new(0);
         let wave1_signal_at = (num_workers / 2).max(1);
         let n_txs = txs_with_sender.len();
