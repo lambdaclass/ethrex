@@ -34,8 +34,9 @@ use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
 use ethrex_trie::Nibbles;
 use ethrex_trie::{Node, TrieNode, verify_range, verify_range_with_nodes};
+use indexmap::IndexMap;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
     sync::atomic::Ordering,
     time::{Duration, SystemTime},
@@ -260,34 +261,87 @@ struct StorageTask {
     end_hash: Option<H256>,
 }
 
-/// Removes the completed interval `(start_hash, end_hash)` from whichever
-/// account in the group at `accounts_by_root_hash[start_index]` currently
-/// holds the interval list, and when the list empties marks every account in
-/// the group as done and healed.
-///
-/// Returns `true` if an interval was found and removed, `false` if no account
-/// in the group has any live intervals (a sibling task already finalized the
-/// account earlier in this call).
-///
-/// Within a group sharing the same storage root, the split path stores
-/// intervals under one canonical account, so only that account's entry holds
-/// the live list. We scan the group rather than relying on `accounts.first()`
-/// because the canonical account can shift across calls if the set of tracked
-/// accounts changes between iterations of `accounts_with_storage_root`.
-fn clear_completed_interval(
-    account_storage_roots: &mut AccountStorageRoots,
-    accounts_by_root_hash: &[(H256, Vec<H256>)],
-    accounts_done: &mut HashSet<H256>,
-    start_index: usize,
-    interval: (H256, H256),
-) -> Result<bool, SnapError> {
-    let accounts = &accounts_by_root_hash[start_index].1;
-    let acc_hash = accounts.iter().copied().find(|account| {
-        account_storage_roots
+/// Most storage roots have one owner. Allocate a list only for shared roots.
+enum StorageOwners {
+    One(H256),
+    Shared(Vec<H256>),
+}
+
+impl StorageOwners {
+    fn push(&mut self, account: H256) {
+        match self {
+            Self::One(first) => *self = Self::Shared(vec![*first, account]),
+            Self::Shared(accounts) => accounts.push(account),
+        }
+    }
+
+    fn accounts(&self) -> &[H256] {
+        match self {
+            Self::One(account) => std::slice::from_ref(account),
+            Self::Shared(accounts) => accounts,
+        }
+    }
+}
+
+struct StorageGroup {
+    root: H256,
+    owners: StorageOwners,
+}
+
+/// Collect in address order. Only shared roots need sorting. Preserve the
+/// original descending fanout and ascending first-address tie break.
+fn group_storage_accounts(
+    roots: &AccountStorageRoots,
+    mut lookup: impl FnMut(H256) -> Result<H256, SnapError>,
+) -> Result<(Vec<StorageGroup>, bool), SnapError> {
+    let mut has_intervals = false;
+    let mut groups = IndexMap::<H256, StorageOwners>::new();
+    for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
+        has_intervals |= !intervals.is_empty();
+        let root = match known_root {
+            Some(root) => *root,
+            None => lookup(account)?,
+        };
+        groups
+            .entry(root)
+            .and_modify(|owners| owners.push(account))
+            .or_insert(StorageOwners::One(account));
+    }
+    let mut ordered = Vec::with_capacity(groups.len());
+    let mut shared = Vec::new();
+    for (root, owners) in groups {
+        let group = StorageGroup { root, owners };
+        match group.owners {
+            StorageOwners::One(_) => ordered.push(group),
+            StorageOwners::Shared(_) => shared.push(group),
+        }
+    }
+    shared.sort_by_key(|group| std::cmp::Reverse(group.owners.accounts().len()));
+    let shared_count = shared.len();
+    ordered.extend(shared);
+    ordered.rotate_right(shared_count);
+    Ok((ordered, has_intervals))
+}
+
+// A pivot change can make another account the first owner of a shared
+// root. Continue the intervals on the account that actually owns them.
+fn interval_owner(roots: &AccountStorageRoots, accounts: &[H256]) -> Option<H256> {
+    accounts.iter().copied().find(|account| {
+        roots
             .accounts_with_storage_root
             .get(account)
             .is_some_and(|(_, ivs)| !ivs.is_empty())
-    });
+    })
+}
+
+/// Return false when a sibling already drained this group's intervals.
+fn clear_completed_interval(
+    account_storage_roots: &mut AccountStorageRoots,
+    accounts: &[H256],
+    done: &mut bool,
+    interval: (H256, H256),
+) -> Result<bool, SnapError> {
+    let acc_hash = interval_owner(account_storage_roots, accounts);
     let Some(acc_hash) = acc_hash else {
         return Ok(false);
     };
@@ -308,12 +362,12 @@ fn clear_completed_interval(
                 "Could not find an old interval that we were tracking".to_owned(),
             )
         })?;
-    old_intervals.remove(pos);
+    old_intervals.swap_remove(pos);
     if old_intervals.is_empty() {
-        for account in accounts {
-            accounts_done.insert(*account);
-            account_storage_roots.healed_accounts.insert(*account);
-        }
+        *done = true;
+        account_storage_roots
+            .healed_accounts
+            .extend(accounts.iter().copied());
     }
     Ok(true)
 }
@@ -761,45 +815,16 @@ async fn download_storage_ranges(
         .current_step
         .set(CurrentStepValue::RequestingStorageRanges);
     debug!("Starting request_storage_ranges function");
-    // Contracts with equal roots share a single download.
-    let mut accounts_by_root_hash: HashMap<_, Vec<_>> = HashMap::new();
-    for (account, (maybe_root_hash, _)) in &account_storage_roots.accounts_with_storage_root {
-        match maybe_root_hash {
-            Some(root) => {
-                accounts_by_root_hash
-                    .entry(*root)
-                    .or_default()
-                    .push(*account);
-            }
-            None => {
-                let root = store
-                    .get_account_state_by_acc_hash(pivot_header.hash(), *account)?
-                    .ok_or_else(|| {
-                        SnapError::InternalError(
-                            "Could not find account that should have been downloaded or healed"
-                                .to_string(),
-                        )
-                    })?
-                    .storage_root;
-                accounts_by_root_hash
-                    .entry(root)
-                    .or_default()
-                    .push(*account);
-            }
-        }
-    }
-    // Invariant: within a group sharing the same storage root, the split path
-    // stores intervals under one canonical account, so at most one account's
-    // entry in `accounts_with_storage_root` holds a non-empty interval list.
-    // Scheduling and completion code below scan the group to find that account
-    // rather than relying on `accounts.first()`, because iteration order of
-    // `accounts_with_storage_root` can shift between calls when the tracked
-    // set changes.
-    let mut accounts_by_root_hash = Vec::from_iter(accounts_by_root_hash);
-    // Prioritize shared roots and keep independent contracts in address
-    // order for locality when peers serve their storage.
-    accounts_by_root_hash
-        .sort_unstable_by_key(|(_, accounts)| (std::cmp::Reverse(accounts.len()), accounts[0]));
+    let (groups, has_intervals) = group_storage_accounts(account_storage_roots, |account| {
+        store
+            .get_account_state_by_acc_hash(pivot_header.hash(), account)?
+            .map(|state| state.storage_root)
+            .ok_or_else(|| {
+                SnapError::InternalError(
+                    "Could not find account that should have been downloaded or healed".to_string(),
+                )
+            })
+    })?;
     let chunk_size = STORAGE_BATCH_SIZE;
 
     // Partition into bulk-path tasks (fresh accounts with empty intervals) and
@@ -812,14 +837,11 @@ async fn download_storage_ranges(
     // account is stuck pending forever even after its data is on disk.
     let mut tasks_queue_not_started = VecDeque::<StorageTask>::new();
     let mut bulk_chunk_start: Option<usize> = None;
-    for (i, (_, accounts)) in accounts_by_root_hash.iter().enumerate() {
-        let intervals = accounts.iter().find_map(|acc| {
-            account_storage_roots
-                .accounts_with_storage_root
-                .get(acc)
-                .and_then(|(_, ivs)| (!ivs.is_empty()).then_some(ivs))
-        });
-        if let Some(intervals) = intervals {
+    for (i, group) in groups.iter().enumerate() {
+        if has_intervals
+            && let Some(owner) = interval_owner(account_storage_roots, group.owners.accounts())
+        {
+            let intervals = &account_storage_roots.accounts_with_storage_root[&owner].1;
             if let Some(start) = bulk_chunk_start.take() {
                 tasks_queue_not_started.push_back(StorageTask {
                     start_index: start,
@@ -852,7 +874,7 @@ async fn download_storage_ranges(
     if let Some(start) = bulk_chunk_start {
         tasks_queue_not_started.push_back(StorageTask {
             start_index: start,
-            end_index: accounts_by_root_hash.len(),
+            end_index: groups.len(),
             start_hash: H256::zero(),
             end_hash: None,
         });
@@ -868,7 +890,7 @@ async fn download_storage_ranges(
 
     let mut task_count = tasks_queue_not_started.len();
     let mut completed_tasks = 0;
-    let mut accounts_done = HashSet::new();
+    let mut completed = vec![false; groups.len()];
     let mut boundaries = RangeBoundaries::default();
     let mut peers_busy = false;
     let mut verified = StorageBatch::default();
@@ -896,19 +918,10 @@ async fn download_storage_ranges(
             outstanding -= 1;
             completed_tasks += 1;
 
-            for (_, accounts) in accounts_by_root_hash[start_index..remaining_start].iter() {
-                for account in accounts {
-                    if !accounts_done.contains(account) {
-                        let (_, old_intervals) = account_storage_roots
-                                .accounts_with_storage_root
-                                .get_mut(account)
-                                .ok_or(SnapError::InternalError("Tried to get the old download intervals for an account but did not find them".to_owned()))?;
-
-                        if old_intervals.is_empty() {
-                            accounts_done.insert(*account);
-                        }
-                    }
-                }
+            // A bulk response covers whole groups up to its first partial
+            // result. Interval responses complete only after the last sibling.
+            if hash_end.is_none() {
+                completed[start_index..remaining_start].fill(true);
             }
 
             if remaining_start < remaining_end {
@@ -935,22 +948,26 @@ async fn download_storage_ranges(
                         tasks_queue_not_started.push_back(task);
                         task_count += 1;
 
-                        let acc_hash = *accounts_by_root_hash[remaining_start]
-                            .1
-                            .first()
-                            .ok_or(SnapError::InternalError("Empty accounts vector".to_owned()))?;
-                        let (_, old_intervals) = account_storage_roots
-                                .accounts_with_storage_root
-                                .get_mut(&acc_hash).ok_or(SnapError::InternalError("Tried to get the old download intervals for an account but did not find them".to_owned()))?;
-                        for (old_start, end) in old_intervals {
-                            if *old_start == task_start_hash && *end == hash_end {
-                                *old_start = hash_start;
-                                break;
-                            }
-                        }
+                        let accounts = groups[remaining_start].owners.accounts();
+                        let owner =
+                            interval_owner(account_storage_roots, accounts).ok_or_else(|| {
+                                SnapError::InternalError("missing storage interval owner".into())
+                            })?;
+                        let (old_start, _) = account_storage_roots
+                            .accounts_with_storage_root
+                            .get_mut(&owner)
+                            .and_then(|(_, ranges)| {
+                                ranges
+                                    .iter_mut()
+                                    .find(|range| **range == (task_start_hash, hash_end))
+                            })
+                            .ok_or_else(|| {
+                                SnapError::InternalError("missing partial storage interval".into())
+                            })?;
+                        *old_start = hash_start;
                         account_storage_roots
                             .healed_accounts
-                            .extend(accounts_by_root_hash[start_index].1.iter().copied());
+                            .extend(accounts.iter().copied());
                     } else {
                         // Peer overran the original interval limit; the original
                         // task's interval is fully covered. Remaining work in
@@ -959,9 +976,8 @@ async fn download_storage_ranges(
                         // indicates corruption.
                         let found = clear_completed_interval(
                             account_storage_roots,
-                            &accounts_by_root_hash,
-                            &mut accounts_done,
-                            remaining_start,
+                            groups[remaining_start].owners.accounts(),
+                            &mut completed[remaining_start],
                             (task_start_hash, hash_end),
                         )?;
                         // Each interval has one task in flight, so this needs broken
@@ -990,7 +1006,7 @@ async fn download_storage_ranges(
                     let missing_storage_range = U256::MAX - start_hash_u256;
 
                     // Big accounts need to be marked for storage healing unconditionally
-                    for account in accounts_by_root_hash[remaining_start].1.iter() {
+                    for account in groups[remaining_start].owners.accounts() {
                         account_storage_roots.healed_accounts.insert(*account);
                     }
 
@@ -1008,8 +1024,9 @@ async fn download_storage_ranges(
                         .clamp(1, ACCOUNT_RANGE_CHUNK_COUNT);
                     let chunk_size = missing_storage_range / chunk_count;
 
-                    let first_acc_hash = *accounts_by_root_hash[remaining_start]
-                        .1
+                    let first_acc_hash = *groups[remaining_start]
+                        .owners
+                        .accounts()
                         .first()
                         .ok_or(SnapError::InternalError("Empty accounts vector".to_owned()))?;
 
@@ -1060,9 +1077,8 @@ async fn download_storage_ranges(
                 // chunk), here we silently skip.
                 clear_completed_interval(
                     account_storage_roots,
-                    &accounts_by_root_hash,
-                    &mut accounts_done,
-                    start_index,
+                    groups[start_index].owners.accounts(),
+                    &mut completed[start_index],
                     (task_start_hash, hash_end),
                 )?;
             }
@@ -1084,7 +1100,7 @@ async fn download_storage_ranges(
                 .iter()
                 .enumerate()
                 .map(|(i, storages)| {
-                    accounts_by_root_hash[start_index + i].1.len() * storages.len()
+                    groups[start_index + i].owners.accounts().len() * storages.len()
                 })
                 .sum();
 
@@ -1102,7 +1118,7 @@ async fn download_storage_ranges(
             // the next round or the final healing pass.
             for (i, storage) in account_storages.into_iter().enumerate() {
                 let index = start_index + i;
-                let accounts = &accounts_by_root_hash[index].1;
+                let accounts = groups[index].owners.accounts();
                 let nodes = if let Some(last) = storage.range_end {
                     if storage.nodes.is_empty() {
                         // An exact singleton proof can verify a value without
@@ -1111,9 +1127,7 @@ async fn download_storage_ranges(
                             .healed_accounts
                             .extend(accounts.iter().copied());
                     }
-                    let done = accounts
-                        .iter()
-                        .all(|account| accounts_done.contains(account));
+                    let done = completed[index];
                     boundaries.stage(
                         index,
                         task_start_hash,
@@ -1159,11 +1173,10 @@ async fn download_storage_ranges(
 
         let tx = task_sender.clone();
 
-        // FIXME: this unzip is probably pointless and takes up unnecessary memory.
-        let (chunk_account_hashes, chunk_storage_roots): (Vec<_>, Vec<_>) = accounts_by_root_hash
+        let (chunk_account_hashes, chunk_storage_roots): (Vec<_>, Vec<_>) = groups
             [task.start_index..task.end_index]
             .iter()
-            .map(|(root, storages)| (*storages.first().unwrap_or(&H256::zero()), *root))
+            .map(|group| (group.owners.accounts()[0], group.root))
             .unzip();
 
         if task_count - completed_tasks < 30 {
@@ -1187,9 +1200,18 @@ async fn download_storage_ranges(
     }
 
     verified.flush(&writer).await?;
-    account_storage_roots
-        .accounts_with_storage_root
-        .retain(|account, _| !accounts_done.contains(account));
+    let pending = &mut account_storage_roots.accounts_with_storage_root;
+    if completed.iter().all(|done| *done) {
+        pending.clear();
+    } else {
+        for (group, done) in groups.iter().zip(completed) {
+            if done {
+                for account in group.owners.accounts() {
+                    pending.remove(account);
+                }
+            }
+        }
+    }
 
     Ok(())
 }
@@ -1545,6 +1567,61 @@ mod tests {
     use super::*;
     use ethrex_storage::EngineType;
     use ethrex_trie::{Trie, verify_complete_range};
+
+    #[test]
+    fn scheduling_preserves_shared_root_priority_and_address_order() {
+        let mut roots = AccountStorageRoots::default();
+        let hash = H256::from_low_u64_be;
+        // First-seen order differs from numerical root order. There are
+        // two shared groups of equal size and two independent accounts.
+        for (i, root) in [8, 7, 5, 1, 7, 3, 1, 5, 1].into_iter().enumerate() {
+            roots
+                .accounts_with_storage_root
+                .insert(hash(i as u64), (Some(hash(root)), vec![]));
+        }
+        let (groups, resumed) =
+            group_storage_accounts(&roots, |_| panic!("all roots are known")).expect("group");
+        assert!(!resumed);
+        assert_eq!(
+            groups.iter().map(|g| g.root).collect::<Vec<_>>(),
+            [1, 7, 5, 8, 3].map(hash)
+        );
+        assert_eq!(groups[0].owners.accounts(), &[hash(3), hash(6), hash(8)]);
+        assert_eq!(groups[1].owners.accounts(), &[hash(1), hash(4)]);
+        assert_eq!(groups[4].owners.accounts(), &[hash(5)]);
+    }
+
+    #[test]
+    fn resumed_group_completes_only_when_its_last_interval_drains() {
+        let mut roots = AccountStorageRoots::default();
+        let first = H256::repeat_byte(1);
+        let owner = H256::repeat_byte(2);
+        let root = H256::repeat_byte(3);
+        let left = (H256::zero(), first);
+        let right = (owner, HASH_MAX);
+        roots
+            .accounts_with_storage_root
+            .insert(first, (Some(root), vec![]));
+        roots
+            .accounts_with_storage_root
+            .insert(owner, (None, vec![left, right]));
+        let (groups, resumed) = group_storage_accounts(&roots, |account| {
+            assert_eq!(account, owner);
+            Ok(root)
+        })
+        .expect("group");
+        assert!(resumed);
+        assert_eq!(groups.len(), 1);
+        let accounts = groups[0].owners.accounts();
+        assert_eq!(interval_owner(&roots, accounts), Some(owner));
+        let mut done = false;
+        assert!(clear_completed_interval(&mut roots, accounts, &mut done, right).expect("first"));
+        assert!(!done);
+        assert!(clear_completed_interval(&mut roots, accounts, &mut done, left).expect("last"));
+        assert!(done);
+        assert!(accounts.iter().all(|a| roots.healed_accounts.contains(a)));
+        assert!(!clear_completed_interval(&mut roots, accounts, &mut done, left).expect("late"));
+    }
 
     fn verified_fragment(
         trie: &Trie,
