@@ -970,6 +970,11 @@ impl<'a> AtomicCancel<'a> {
 ///    and recorded for `tx_epoch`. All updates must go through [`Self::enter_chain`],
 ///    [`Self::set_last_slot`], [`Self::clear_last_slot`], [`Self::clear_slot_pointers`], and
 ///    [`Self::clear_pointers`].
+/// 4. **Jumpdest bitmap stability**: `jumpdests_ptr`/`jumpdests_len` mirror
+///    `current_call_frame.bytecode.jumpdests()` for the active TCO chain. Neither `bytecode` nor
+///    its immutable `Arc<[u8]>` bitmap changes inside an uninterrupted TCO chain, and
+///    [`Self::clear_pointers`] resets both to `(null, 0)` on exit or unwind before any frame
+///    transition.
 #[cfg(all(
     feature = "nightly-tco",
     not(feature = "perf_opcode_timings"),
@@ -981,6 +986,8 @@ pub(crate) struct TcoSlotCache {
     pub(crate) db_ptr: *mut GeneralizedDatabase,
     pub(crate) cached_to_account: *mut crate::account::LevmAccount,
     pub(crate) last_slot_ptr: *mut crate::account::SlotEntry,
+    pub(crate) jumpdests_ptr: *const u8,
+    pub(crate) jumpdests_len: usize,
     pub(crate) cold_sload_cost: i64,
     pub(crate) tx_epoch: u32,
     pub(crate) progress_countdown: u32,
@@ -1002,6 +1009,8 @@ impl Default for TcoSlotCache {
             db_ptr: core::ptr::null_mut(),
             cached_to_account: core::ptr::null_mut(),
             last_slot_ptr: core::ptr::null_mut(),
+            jumpdests_ptr: core::ptr::null(),
+            jumpdests_len: 0,
             cold_sload_cost: i64::try_from(crate::gas_cost::SLOAD_COLD_DYNAMIC).unwrap_or(i64::MAX),
             tx_epoch: 0,
             progress_countdown: 0,
@@ -1019,7 +1028,7 @@ impl Default for TcoSlotCache {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 impl TcoSlotCache {
-    /// Initializes per-chain DB state before entering a TCO handler chain.
+    /// Initializes per-chain DB and jumpdest bitmap state before entering a TCO handler chain.
     /// Captures `has_tx_reads`, `tx_epoch`, `cold_sload_cost`, and `has_access_list_slots`
     /// before deriving `db_ptr` so in-chain opcodes never touch `VM::db` directly while
     /// `db_ptr` is live.
@@ -1027,11 +1036,14 @@ impl TcoSlotCache {
     pub(crate) fn enter_chain(
         &mut self,
         db: &mut GeneralizedDatabase,
+        jumpdests: &[u8],
         tx_epoch: u32,
         cold_sload_cost: i64,
         has_access_list_slots: bool,
     ) {
         self.clear_slot_pointers();
+        self.jumpdests_ptr = jumpdests.as_ptr();
+        self.jumpdests_len = jumpdests.len();
         self.tx_epoch = tx_epoch;
         self.cold_sload_cost = cold_sload_cost;
         self.has_tx_reads = db.tx_reads.is_some();
@@ -1068,6 +1080,8 @@ impl TcoSlotCache {
     #[inline(always)]
     pub(crate) fn clear_pointers(&mut self) {
         self.db_ptr = core::ptr::null_mut();
+        self.jumpdests_ptr = core::ptr::null();
+        self.jumpdests_len = 0;
         self.clear_slot_pointers();
     }
 }
