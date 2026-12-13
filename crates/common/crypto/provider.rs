@@ -505,7 +505,18 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             })
     }
 
-    #[cfg(not(feature = "c-kzg"))]
+    #[cfg(all(not(feature = "c-kzg"), feature = "blst"))]
+    fn verify_kzg_proof(
+        &self,
+        z: &[u8; 32],
+        y: &[u8; 32],
+        commitment: &[u8; 48],
+        proof: &[u8; 48],
+    ) -> Result<(), CryptoError> {
+        crate::bls_blst::verify_kzg_proof(z, y, commitment, proof)
+    }
+
+    #[cfg(all(not(feature = "c-kzg"), not(feature = "blst")))]
     fn verify_kzg_proof(
         &self,
         z: &[u8; 32],

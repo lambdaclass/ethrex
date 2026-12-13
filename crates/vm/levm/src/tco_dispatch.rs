@@ -538,6 +538,20 @@ fn store_u64(slot: &mut AlignedWord, val: u64) {
     slot.0.0[3] = 0;
 }
 
+/// Writes a zero-extended `u64` into a potentially uninitialized stack slot via 4 scalar limb
+/// stores without forming `&mut AlignedWord` to uninitialized memory or touching YMM registers.
+#[inline(always)]
+fn store_u64_uninit(slot: &mut core::mem::MaybeUninit<AlignedWord>, val: u64) {
+    // SAFETY: `AlignedWord` is `#[repr(C, align(32))]` wrapping `U256([u64; 4])`; writing the
+    // four `u64` limbs via `MaybeUninit<[u64; 4]>` initializes all 32 bytes without YMM spills.
+    let limbs: &mut [core::mem::MaybeUninit<u64>; 4] =
+        unsafe { &mut *slot.as_mut_ptr().cast::<[core::mem::MaybeUninit<u64>; 4]>() };
+    limbs[0].write(val);
+    limbs[1].write(0);
+    limbs[2].write(0);
+    limbs[3].write(0);
+}
+
 /// Swaps two 32-byte-aligned EVM stack slots in vector registers on AVX targets, avoiding
 /// the stack-temporary spill/reload that `core::ptr::swap` emits on 32-byte structs.
 ///
@@ -1453,7 +1467,8 @@ extern "rust-preserve-none" fn op_address(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let addr = (*addr_of!((*vm).current_call_frame.to)).0;
-            *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_20_be(&addr)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1474,7 +1489,8 @@ extern "rust-preserve-none" fn op_origin(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let addr = (*addr_of!((*vm).env.origin)).0;
-            *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_20_be(&addr)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1495,7 +1511,8 @@ extern "rust-preserve-none" fn op_caller(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let addr = (*addr_of!((*vm).current_call_frame.msg_sender)).0;
-            *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_20_be(&addr)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1515,7 +1532,8 @@ extern "rust-preserve-none" fn op_callvalue(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).current_call_frame.msg_value);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).current_call_frame.msg_value)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1596,7 +1614,10 @@ extern "rust-preserve-none" fn op_calldatasize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.calldata)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                len,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1617,7 +1638,10 @@ extern "rust-preserve-none" fn op_codesize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.bytecode)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                len,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1637,7 +1661,8 @@ extern "rust-preserve-none" fn op_gasprice(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).env.gas_price);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).env.gas_price)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1658,7 +1683,10 @@ extern "rust-preserve-none" fn op_returndatasize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.sub_return_data)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                len,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1679,7 +1707,8 @@ extern "rust-preserve-none" fn op_coinbase(
         if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
             let addr = (*addr_of!((*vm).env.coinbase)).0;
-            *slot_ptr(stack_end, new_sp) = u256_from_20_be(&addr);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_20_be(&addr)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     }
@@ -1698,8 +1727,8 @@ extern "rust-preserve-none" fn op_timestamp(
     unsafe {
         if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 *addr_of!((*vm).env.timestamp),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -1720,8 +1749,8 @@ extern "rust-preserve-none" fn op_number(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 *addr_of!((*vm).env.block_number),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -1746,7 +1775,8 @@ extern "rust-preserve-none" fn op_prevrandao(
             && let Some(prev_randao) = *addr_of!((*vm).env.prev_randao)
         {
             let new_sp = sp_bytes - WORD_BYTES;
-            *slot_ptr(stack_end, new_sp) = u256_from_big_endian_const(prev_randao.0);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(u256_from_big_endian_const(prev_randao.0)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     }
@@ -1765,8 +1795,8 @@ extern "rust-preserve-none" fn op_gaslimit(
     unsafe {
         if sp_bytes > -STACK_BYTES && !*addr_of!((*vm).tco_cache.has_tx_reads) {
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 *addr_of!((*vm).env.block_gas_limit),
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -1787,7 +1817,8 @@ extern "rust-preserve-none" fn op_chainid(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).env.chain_id);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).env.chain_id)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1825,7 +1856,8 @@ extern "rust-preserve-none" fn op_selfbalance(
                 }
                 if !acc_ptr.is_null() {
                     let new_sp = sp_bytes - WORD_BYTES;
-                    *slot_ptr(stack_end, new_sp) = *addr_of!((*acc_ptr).info.balance);
+                    (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(AlignedWord(*addr_of!((*acc_ptr).info.balance)));
                     dispatch_next!(vm, code_ptr, ip, gas_rem - COST, new_sp, stack_end, table)
                 }
             }
@@ -1955,7 +1987,8 @@ extern "rust-preserve-none" fn op_basefee(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).env.base_fee_per_gas);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).env.base_fee_per_gas)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -1975,7 +2008,8 @@ extern "rust-preserve-none" fn op_blobbasefee(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            *slot_ptr(stack_end, new_sp) = *addr_of!((*vm).env.base_blob_fee_per_gas);
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                .write(AlignedWord(*addr_of!((*vm).env.base_blob_fee_per_gas)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -2654,8 +2688,8 @@ extern "rust-preserve-none" fn op_pc(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let cur_pc = (ip.offset_from(code_ptr) as u64).wrapping_sub(1);
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 cur_pc,
             );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
@@ -2678,7 +2712,10 @@ extern "rust-preserve-none" fn op_msize(
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             let len = (*addr_of!((*vm).current_call_frame.memory)).len() as u64;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), len);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                len,
+            );
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -2699,8 +2736,8 @@ extern "rust-preserve-none" fn op_gas(
     if new_gas >= 0 && sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 new_gas as u64,
             );
             dispatch_next!(vm, code_ptr, ip, new_gas, new_sp, stack_end, table)
@@ -2753,12 +2790,17 @@ extern "rust-preserve-none" fn op_push0(
                         bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
                     }
                     if !matches!(after, 0x35 | 0x51 | 0x52 | 0x80) {
-                        store_u64(
-                            &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES).cast::<AlignedWord>(),
+                        store_u64_uninit(
+                            &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                             0,
                         );
                         let new_sp = sp_bytes - 2 * WORD_BYTES;
-                        store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), 0);
+                        store_u64_uninit(
+                            &mut *slot_ptr(stack_end, new_sp)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                            0,
+                        );
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -2772,12 +2814,17 @@ extern "rust-preserve-none" fn op_push0(
                 }
                 // PUSH0 + DUP1 (5 gas, +2 stack; avoids store-to-load stall on pushed 0)
                 0x80 if sp_bytes > -(STACK_BYTES - WORD_BYTES) => {
-                    store_u64(
-                        &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES).cast::<AlignedWord>(),
+                    store_u64_uninit(
+                        &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                         0,
                     );
                     let new_sp = sp_bytes - 2 * WORD_BYTES;
-                    store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), 0);
+                    store_u64_uninit(
+                        &mut *slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                        0,
+                    );
                     dispatch_next!(
                         vm,
                         code_ptr,
@@ -2793,8 +2840,9 @@ extern "rust-preserve-none" fn op_push0(
                     let mem = &*addr_of!((*vm).current_call_frame.memory);
                     if 32 <= mem.len() {
                         let new_sp = sp_bytes - WORD_BYTES;
-                        *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() =
-                            AlignedWord(mem.load_word_cached(0));
+                        (*slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(AlignedWord(mem.load_word_cached(0)));
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -2847,8 +2895,9 @@ extern "rust-preserve-none" fn op_push0(
                             };
                             if let Some(sel) = sel {
                                 let new_sp = sp_bytes - WORD_BYTES;
-                                store_u64(
-                                    &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+                                store_u64_uninit(
+                                    &mut *slot_ptr(stack_end, new_sp)
+                                        .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                                     sel,
                                 );
                                 dispatch_next!(
@@ -2864,7 +2913,9 @@ extern "rust-preserve-none" fn op_push0(
                         }
                         if let Some(val) = try_load_calldata_word_ptr(cd_ptr, cd_len, 0) {
                             let new_sp = sp_bytes - WORD_BYTES;
-                            *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = AlignedWord(val);
+                            (*slot_ptr(stack_end, new_sp)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>())
+                            .write(AlignedWord(val));
                             dispatch_next!(
                                 vm,
                                 code_ptr,
@@ -2889,7 +2940,10 @@ extern "rust-preserve-none" fn op_push0(
                 _ => {}
             }
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), 0);
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                0,
+            );
             let next_handler = *table.add(usize::from(next_op));
             become (next_handler.0)(
                 vm,
@@ -2927,8 +2981,9 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                     let mem = &*addr_of!((*vm).current_call_frame.memory);
                     if imm + 32 <= mem.len() {
                         let new_sp = sp_bytes - WORD_BYTES;
-                        *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() =
-                            AlignedWord(mem.load_word_cached(imm));
+                        (*slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(AlignedWord(mem.load_word_cached(imm)));
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -3142,12 +3197,14 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                 // PUSH1 + DUP2 (peak +2; avoids store-to-load stall on pushed imm)
                 0x81 if sp_in_range(sp_bytes, 1, 2) => {
                     let old_top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
-                    store_u64(
-                        &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES).cast::<AlignedWord>(),
+                    store_u64_uninit(
+                        &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                         imm as u64,
                     );
                     let new_sp = sp_bytes - 2 * WORD_BYTES;
-                    *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = old_top;
+                    (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(old_top);
                     dispatch_next!(
                         vm,
                         code_ptr,
@@ -3214,12 +3271,17 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                         0x01 | 0x03 | 0x16 | 0x1B | 0x1C | 0x51 | 0x52 | 0x56 | 0x57 | 0x81
                     ) {
                         let b = u64::from(*ip.add(2));
-                        store_u64(
-                            &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES).cast::<AlignedWord>(),
+                        store_u64_uninit(
+                            &mut *slot_ptr(stack_end, sp_bytes - WORD_BYTES)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                             imm as u64,
                         );
                         let new_sp = sp_bytes - 2 * WORD_BYTES;
-                        store_u64(&mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(), b);
+                        store_u64_uninit(
+                            &mut *slot_ptr(stack_end, new_sp)
+                                .cast::<core::mem::MaybeUninit<AlignedWord>>(),
+                            b,
+                        );
                         dispatch_next!(
                             vm,
                             code_ptr,
@@ -3234,8 +3296,8 @@ extern "rust-preserve-none" fn op_push1<const CANCEL_MODE: u8>(
                 _ => {}
             }
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 imm as u64,
             );
             let next_handler = *table.add(usize::from(next_op));
@@ -3356,8 +3418,8 @@ extern "rust-preserve-none" fn op_push2<const CANCEL_MODE: u8>(
                 _ => {}
             }
             let new_sp = sp_bytes - WORD_BYTES;
-            store_u64(
-                &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+            store_u64_uninit(
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>(),
                 imm as u64,
             );
             let next_handler = *table.add(usize::from(next_op));
@@ -3408,7 +3470,8 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
                         table
                     )
                 }
-                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = AlignedWord(val);
+                (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                    .write(AlignedWord(val));
                 dispatch_next!(
                     vm,
                     code_ptr,
@@ -3419,17 +3482,18 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
                     table
                 )
             }
-            let slot = &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>();
+            let slot =
+                &mut *slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>();
             if N <= 8 {
                 let raw = u64::from_be_bytes(ip.cast::<[u8; 8]>().read_unaligned());
-                store_u64(slot, raw >> 64usize.wrapping_sub(8 * N));
+                store_u64_uninit(slot, raw >> 64usize.wrapping_sub(8 * N));
             } else if N <= 16 {
                 let l0 = u64::from_be_bytes(
                     ip.add(N.wrapping_sub(8)).cast::<[u8; 8]>().read_unaligned(),
                 );
                 let l1 = u64::from_be_bytes(ip.cast::<[u8; 8]>().read_unaligned())
                     >> 128usize.wrapping_sub(8 * N);
-                *slot = AlignedWord(U256([l0, l1, 0, 0]));
+                slot.write(AlignedWord(U256([l0, l1, 0, 0])));
             } else if N <= 24 {
                 let l0 = u64::from_be_bytes(
                     ip.add(N.wrapping_sub(8)).cast::<[u8; 8]>().read_unaligned(),
@@ -3441,7 +3505,7 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
                 );
                 let l2 = u64::from_be_bytes(ip.cast::<[u8; 8]>().read_unaligned())
                     >> 192usize.wrapping_sub(8 * N);
-                *slot = AlignedWord(U256([l0, l1, l2, 0]));
+                slot.write(AlignedWord(U256([l0, l1, l2, 0])));
             } else if N < 32 {
                 let l0 = u64::from_be_bytes(
                     ip.add(N.wrapping_sub(8)).cast::<[u8; 8]>().read_unaligned(),
@@ -3458,10 +3522,10 @@ extern "rust-preserve-none" fn op_push<const N: usize>(
                 );
                 let l3 = u64::from_be_bytes(ip.cast::<[u8; 8]>().read_unaligned())
                     >> 256usize.wrapping_sub(8 * N);
-                *slot = AlignedWord(U256([l0, l1, l2, l3]));
+                slot.write(AlignedWord(U256([l0, l1, l2, l3])));
             } else {
                 let raw = ip.cast::<[u8; 32]>().read_unaligned();
-                *slot = AlignedWord(u256_from_big_endian_const(raw));
+                slot.write(AlignedWord(u256_from_big_endian_const(raw)));
             }
             dispatch_next!(
                 vm,
@@ -3612,7 +3676,8 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
                     }
                 }
                 let val = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
-                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
+                (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                    .write(val);
                 let next_handler = *table.add(usize::from(next_op));
                 become (next_handler.0)(
                     vm,
@@ -3630,7 +3695,8 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
                 if next_op == 0x90 {
                     let top = *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
                     let second = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
-                    *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = top;
+                    (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                        .write(top);
                     *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>() = second;
                     dispatch_next!(
                         vm,
@@ -3643,7 +3709,8 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
                     )
                 }
                 let val = *slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>();
-                *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
+                (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
+                    .write(val);
                 let next_handler = *table.add(usize::from(next_op));
                 become (next_handler.0)(
                     vm,
@@ -3656,7 +3723,7 @@ extern "rust-preserve-none" fn op_dup<const DEPTH: usize, const CANCEL_MODE: u8>
                 )
             }
             let val = *slot_ptr(stack_end, sp_bytes + depth_bytes).cast::<AlignedWord>();
-            *slot_ptr(stack_end, new_sp).cast::<AlignedWord>() = val;
+            (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>()).write(val);
             dispatch_next!(vm, code_ptr, ip, gas_rem - 3, new_sp, stack_end, table)
         }
     } else {
@@ -3753,8 +3820,9 @@ extern "rust-preserve-none" fn op_swap1<const CANCEL_MODE: u8>(
                         slot_ptr(stack_end, sp_bytes + WORD_BYTES).cast::<AlignedWord>()
                     );
                     let new_sp = sp_bytes - WORD_BYTES;
-                    store_u64(
-                        &mut *slot_ptr(stack_end, new_sp).cast::<AlignedWord>(),
+                    store_u64_uninit(
+                        &mut *slot_ptr(stack_end, new_sp)
+                            .cast::<core::mem::MaybeUninit<AlignedWord>>(),
                         u64::from(*ip.add(1)),
                     );
                     dispatch_next!(
@@ -4360,14 +4428,23 @@ extern "rust-preserve-none" fn op_sstore(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cold]
 #[inline(never)]
-unsafe fn tload_lookup_nonempty(vm: *mut VM<'_>, key: U256) -> U256 {
+extern "rust-preserve-none" fn op_tload_lookup(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const COST: i64 = gas_cost::TLOAD as i64;
     unsafe {
+        let top = &mut *slot_ptr(stack_end, sp_bytes);
         let to = *addr_of!((*vm).current_call_frame.to);
-        (*addr_of!((*vm).substate.transient_storage))
-            .get(&(to, key))
-            .copied()
-            .unwrap_or_default()
+        *top = (*addr_of!((*vm).substate.transient_storage)).get_overflow(&to, top);
+        dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
     }
 }
 
@@ -4383,8 +4460,29 @@ extern "rust-preserve-none" fn op_tload(
     const COST: i64 = gas_cost::TLOAD as i64;
     if gas_rem >= COST && sp_bytes < 0 {
         unsafe {
-            if (*addr_of!((*vm).substate.transient_storage)).is_empty() {
-                store_u64(&mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>(), 0);
+            let ts = addr_of!((*vm).substate.transient_storage);
+            let inline_len = (*ts).inline_len;
+            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+            if inline_len == 0 {
+                store_u64(top, 0);
+                dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+            }
+            if usize::from(inline_len) <= crate::environment::TRANSIENT_INLINE_CAP {
+                let to = *addr_of!((*vm).current_call_frame.to);
+                let key = top.0;
+                let n = usize::from(inline_len);
+                let entries =
+                    addr_of!((*ts).inline).cast::<crate::environment::TransientInlineEntry>();
+                let mut i = 0;
+                while i < n {
+                    let entry = &*entries.add(i);
+                    if entry.key == key && entry.address == to {
+                        top.0 = entry.value;
+                        dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
+                    }
+                    i += 1;
+                }
+                store_u64(top, 0);
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
             become op_tload_lookup(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -4393,8 +4491,9 @@ extern "rust-preserve-none" fn op_tload(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+#[cold]
 #[inline(never)]
-extern "rust-preserve-none" fn op_tload_lookup(
+extern "rust-preserve-none" fn op_tstore_slow(
     vm: *mut VM<'_>,
     code_ptr: *const u8,
     ip: *const u8,
@@ -4403,21 +4502,23 @@ extern "rust-preserve-none" fn op_tload_lookup(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
-    const COST: i64 = gas_cost::TLOAD as i64;
+    const COST: i64 = gas_cost::TSTORE as i64;
     unsafe {
-        let top = &mut *slot_ptr(stack_end, sp_bytes);
-        *top = tload_lookup_nonempty(vm, *top);
-        dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
-    }
-}
-
-#[inline(never)]
-unsafe fn tstore_write(vm: *mut VM<'_>, key: U256, value: U256) {
-    unsafe {
-        // SAFETY: Clear cached substate access pointer before taking `&mut substate`.
-        (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
         let to = *addr_of!((*vm).current_call_frame.to);
+        let key = *slot_ptr(stack_end, sp_bytes);
+        let value = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+        // `TSTORE` never touches `db.current_accounts_state` or `accessed_storage_slots`, so
+        // `tco_cache` pointers remain valid.
         (*addr_of_mut!((*vm).substate)).set_transient(&to, &key, value);
+        dispatch_next!(
+            vm,
+            code_ptr,
+            ip,
+            gas_rem - COST,
+            sp_bytes + 2 * WORD_BYTES,
+            stack_end,
+            table
+        )
     }
 }
 
@@ -4434,18 +4535,84 @@ extern "rust-preserve-none" fn op_tstore(
     if gas_rem >= COST && sp_bytes < -WORD_BYTES {
         unsafe {
             if !*addr_of!((*vm).current_call_frame.is_static) {
+                let to = *addr_of!((*vm).current_call_frame.to);
                 let key = *slot_ptr(stack_end, sp_bytes);
                 let value = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
-                tstore_write(vm, key, value);
-                dispatch_next!(
-                    vm,
-                    code_ptr,
-                    ip,
-                    gas_rem - COST,
-                    sp_bytes + 2 * WORD_BYTES,
-                    stack_end,
-                    table
-                )
+                let sub = addr_of_mut!((*vm).substate);
+                let ts = addr_of_mut!((*sub).transient_storage);
+                let inline_len = (*ts).inline_len;
+                if usize::from(inline_len) <= crate::environment::TRANSIENT_INLINE_CAP {
+                    let n = usize::from(inline_len);
+                    let entries = addr_of_mut!((*ts).inline)
+                        .cast::<crate::environment::TransientInlineEntry>();
+                    let has_cp = !(*addr_of!((*sub).checkpoints)).is_empty();
+                    let epoch = *addr_of!((*sub).transient_journal_epoch);
+                    let mut i = 0;
+                    while i < n {
+                        let entry = &mut *entries.add(i);
+                        if entry.key == key && entry.address == to {
+                            if entry.value == value {
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    gas_rem - COST,
+                                    sp_bytes + 2 * WORD_BYTES,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                            if !has_cp || (epoch != u32::MAX && entry.journal_epoch == epoch) {
+                                entry.value = value;
+                                *addr_of_mut!((*sub).clean_in_pool) = false;
+                                dispatch_next!(
+                                    vm,
+                                    code_ptr,
+                                    ip,
+                                    gas_rem - COST,
+                                    sp_bytes + 2 * WORD_BYTES,
+                                    stack_end,
+                                    table
+                                )
+                            }
+                            become op_tstore_slow(
+                                vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table,
+                            )
+                        }
+                        i += 1;
+                    }
+                    if value.is_zero() {
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip,
+                            gas_rem - COST,
+                            sp_bytes + 2 * WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
+                    if !has_cp && n < crate::environment::TRANSIENT_INLINE_CAP {
+                        *entries.add(n) = crate::environment::TransientInlineEntry {
+                            address: to,
+                            key,
+                            value,
+                            journal_epoch: 0,
+                        };
+                        (*ts).inline_len = inline_len + 1;
+                        *addr_of_mut!((*sub).clean_in_pool) = false;
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip,
+                            gas_rem - COST,
+                            sp_bytes + 2 * WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
+                }
+                become op_tstore_slow(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
             }
         }
     }
@@ -4883,6 +5050,7 @@ impl VM<'_> {
                 let stack_end = (*addr_of_mut!((*frame_ptr).stack.values))
                     .0
                     .as_mut_ptr()
+                    .cast::<U256>()
                     .add(STACK_LIMIT);
                 let first_op = *code_ptr.add(pc);
                 let first_ip = code_ptr.add(pc.wrapping_add(1));
