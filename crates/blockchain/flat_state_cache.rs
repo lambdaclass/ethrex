@@ -1332,8 +1332,9 @@ struct NormalizedChanges {
     /// Post-state of each account the block changed, with its hashed address; `None` when it
     /// is not known in full.
     accounts: Vec<(Address, H256, Option<AccountState>)>,
-    /// Final value of each slot written after the account's last wipe.
-    slots: Vec<(Address, H256, U256)>,
+    /// Final value of each slot written after the account's last wipe, paired with its
+    /// precomputed `FlatStateCache::slot_hash` so `apply_slots` neither re-hashes nor copies.
+    slots: Vec<(u64, Address, H256, U256)>,
 }
 
 /// Persistent flat state cache. See the module docs.
@@ -2491,18 +2492,28 @@ impl FlatStateCache {
             wrote: bool,
             wiped: bool,
         }
-        let mut progress: SeededHashMap<Address, Progress> = SeededHashMap::default();
-        let mut addrs: Vec<Address> = Vec::new();
+        let mut progress: SeededHashMap<Address, Progress> =
+            SeededHashMap::with_hasher(self.hasher.clone());
         let mut wipe_seqs: Vec<u64> = Vec::new();
-        let mut raw_slots: Vec<(usize, H256, u64, U256)> = Vec::with_capacity(slot_hint);
+        let cap_hint = slot_hint.min(4_096);
+        let mut slot_index: HashTable<(u64, usize)> = if cap_hint > 1 {
+            HashTable::with_capacity(cap_hint)
+        } else {
+            HashTable::new()
+        };
+        let mut normalized = NormalizedChanges {
+            wipes: Vec::new(),
+            accounts: Vec::new(),
+            slots: Vec::with_capacity(cap_hint),
+        };
+        let mut slot_seqs: Vec<(usize, u64)> = Vec::with_capacity(cap_hint);
         let mut write_seq: u64 = 0;
         let mut any_post_write_wipe = false;
 
         for update in updates {
             let address = update.address;
             let entry = progress.entry(address).or_insert_with(|| {
-                let acct_idx = addrs.len();
-                addrs.push(address);
+                let acct_idx = wipe_seqs.len();
                 wipe_seqs.push(0);
                 Progress {
                     acct_idx,
@@ -2539,7 +2550,20 @@ impl FlatStateCache {
                 let acct_idx = entry.acct_idx;
                 update.storage.for_each(|key, value| {
                     write_seq = write_seq.saturating_add(1);
-                    raw_slots.push((acct_idx, key, write_seq, value));
+                    let hash = self.slot_hash(&address.0, &key.0);
+                    if let Some(&mut (_, idx)) = slot_index.find_mut(hash, |&(h, idx)| {
+                        h == hash
+                            && normalized.slots[idx].1 == address
+                            && normalized.slots[idx].2 == key
+                    }) {
+                        normalized.slots[idx].3 = value;
+                        slot_seqs[idx].1 = write_seq;
+                    } else {
+                        let idx = normalized.slots.len();
+                        normalized.slots.push((hash, address, key, value));
+                        slot_seqs.push((acct_idx, write_seq));
+                        slot_index.insert_unique(hash, (hash, idx), |&(h, _)| h);
+                    }
                 });
             }
             if let Some(info) = update.info
@@ -2549,7 +2573,6 @@ impl FlatStateCache {
                 entry.removed = false;
             }
         }
-        let mut normalized = NormalizedChanges::default();
         normalized.accounts.reserve(progress.len());
         for (address, entry) in progress {
             if entry.wiped {
@@ -2585,31 +2608,12 @@ impl FlatStateCache {
         }
 
         if any_post_write_wipe {
-            raw_slots.retain(|&(acct_idx, _, seq, _)| seq > wipe_seqs[acct_idx]);
-        }
-        if raw_slots.len() > 1 {
-            raw_slots.sort_unstable_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.cmp(&b.2))
+            let mut idx = 0usize;
+            normalized.slots.retain(|_| {
+                let (acct_idx, seq) = slot_seqs[idx];
+                idx += 1;
+                seq > wipe_seqs[acct_idx]
             });
-            let mut write = 0usize;
-            for read in 0..raw_slots.len() {
-                if read + 1 == raw_slots.len()
-                    || raw_slots[read].0 != raw_slots[read + 1].0
-                    || raw_slots[read].1 != raw_slots[read + 1].1
-                {
-                    if write != read {
-                        raw_slots[write] = raw_slots[read];
-                    }
-                    write += 1;
-                }
-            }
-            raw_slots.truncate(write);
-        }
-        normalized.slots.reserve(raw_slots.len());
-        for (acct_idx, key, _, value) in raw_slots {
-            normalized.slots.push((addrs[acct_idx], key, value));
         }
         normalized
     }
@@ -2654,7 +2658,8 @@ impl FlatStateCache {
             };
             normalized.accounts.push((address, hashed_address, post));
             for &(key, value) in batch.storage_slice(item) {
-                normalized.slots.push((address, key, value));
+                let hash = self.slot_hash(&address.0, &key.0);
+                normalized.slots.push((hash, address, key, value));
             }
         }
         normalized
@@ -2667,11 +2672,12 @@ impl FlatStateCache {
             return;
         };
         let normalized = self.normalize(changes);
+        let slot_count = normalized.slots.len();
         let mut undo = UndoBlock {
             block_hash: changes.block_hash,
             parent,
             accounts: Vec::with_capacity(normalized.accounts.len()),
-            slots: Vec::with_capacity(normalized.slots.len()),
+            slots: Vec::with_capacity(slot_count),
             gens: Vec::with_capacity(normalized.wipes.len()),
         };
         let odd = self.odd_epoch();
@@ -2690,7 +2696,7 @@ impl FlatStateCache {
         }
         if !exhausted {
             self.apply_accounts(&normalized.accounts, &mut undo);
-            self.apply_slots(&normalized.slots, &mut undo);
+            self.apply_slots(normalized.slots, &mut undo);
         }
         control.tip = Some(Tip {
             hash: changes.block_hash,
@@ -2723,7 +2729,7 @@ impl FlatStateCache {
         debug!(
             block = %changes.block_hash,
             accounts = normalized.accounts.len(),
-            slots = normalized.slots.len(),
+            slots = slot_count,
             wipes = normalized.wipes.len(),
             depth = control.ring.len(),
             "Applied a block to the flat state cache"
@@ -2763,31 +2769,24 @@ impl FlatStateCache {
         }
     }
 
-    fn apply_slots(&self, slots: &[(Address, H256, U256)], undo: &mut UndoBlock) {
+    fn apply_slots(&self, mut slots: Vec<(u64, Address, H256, U256)>, undo: &mut UndoBlock) {
         let gens: SeededHashMap<Address, u32> = if self.has_wipes.load(Ordering::Acquire) {
             let wipes = self.wipes.read().unwrap_or_else(PoisonError::into_inner);
             slots
                 .iter()
-                .filter_map(|(address, _, _)| wipes.get(address).map(|g| (*address, *g)))
+                .filter_map(|(_, address, _, _)| wipes.get(address).map(|g| (*address, *g)))
                 .collect()
         } else {
             SeededHashMap::default()
         };
-        let mut ops: Vec<(usize, u64, Address, H256, U256)> = slots
-            .iter()
-            .map(|&(address, key, value)| {
-                let hash = self.slot_hash(&address.0, &key.0);
-                (shard_index(hash), hash, address, key, value)
-            })
-            .collect();
-        ops.sort_unstable_by_key(|op| op.0);
+        slots.sort_unstable_by_key(|op| shard_index(op.0));
         let rehash = |entry: &SlotEntry| probe_hash(self.slot_hash(&entry.address, &entry.slot));
-        for run in ops.chunk_by(|a, b| a.0 == b.0) {
-            let Some(shard) = run.first().and_then(|op| self.slots.get(op.0)) else {
+        for run in slots.chunk_by(|a, b| shard_index(a.0) == shard_index(b.0)) {
+            let Some(shard) = run.first().and_then(|op| self.slots.get(shard_index(op.0))) else {
                 continue;
             };
             let mut slab = shard.write();
-            for &(_, hash, address, key, value) in run {
+            for &(hash, address, key, value) in run {
                 let probe = probe_hash(hash);
                 undo.slots
                     .push((address, key, slab.peek(probe, &(address.0, key.0))));
@@ -5644,6 +5643,9 @@ mod tests {
 
             let mut u6 = AccountUpdate::new(address(2));
             u6.info = info(2, 75);
+            // Re-write slot 1 (previously written before both wipes) AND fresh slot 5 to test
+            // in-place sequence revival in `slot_index`.
+            u6.added_storage.insert(hash(1), U256::from(101));
             u6.added_storage.insert(hash(5), U256::from(55));
 
             vec![u1, u2, u3, u4, u5, u6]
@@ -5701,11 +5703,12 @@ mod tests {
         assert_eq!(slot(&vb, 1, 2), Some(0));
         assert_eq!(slot(&vb, 1, 3), Some(30));
 
-        // Account 2: pre-wipe slots 1, 4 and removed-update slot 9 dropped; post-recreate slot 5 = 55.
+        // Account 2: pre-wipe slot 4 and removed-update slot 9 dropped; revived slot 1 = 101 and
+        // post-recreate slot 5 = 55 survive.
         for s in [1u64, 4, 5, 9] {
             assert_eq!(slot(&vb, 2, s), slot(&vl, 2, s));
         }
-        assert_eq!(slot(&vb, 2, 1), None);
+        assert_eq!(slot(&vb, 2, 1), Some(101));
         assert_eq!(slot(&vb, 2, 4), None);
         assert_eq!(slot(&vb, 2, 9), None);
         assert_eq!(slot(&vb, 2, 5), Some(55));

@@ -5786,16 +5786,24 @@ impl Blockchain {
                 let mut touched_mask = 0u16;
                 if flat_write_batches.is_some() || !updates.storage_slots.is_empty() {
                     // Extract deployed bytecode before freezing into a tight
-                    // `Arc<FrozenAccountUpdateBatch>`: `FlatStateCache` never reads `code`, and
-                    // `into_frozen()` sheds any spare vector capacity left over from LEVM's
-                    // dirty-account / dirty-slot preallocation.
-                    let mut update_has_code = Vec::with_capacity(updates.accounts.len());
-                    for update in &mut updates.accounts {
+                    // `Arc<FrozenAccountUpdateBatch>`: `FlatStateCache` never reads `code`.
+                    // Track `has_code` in a stack bitmask for the common <= 64 account batch so
+                    // per-tx dispatch avoids an extra `Vec<bool>` heap allocation.
+                    let mut code_mask: u64 = 0;
+                    let mut overflow_has_code: Vec<bool> = Vec::new();
+                    for (idx, update) in updates.accounts.iter_mut().enumerate() {
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
                         let code = update.code.take();
-                        update_has_code.push(code.is_some());
+                        let had_code = code.is_some();
+                        if idx < 64 {
+                            if had_code {
+                                code_mask |= 1u64 << idx;
+                            }
+                        } else {
+                            overflow_has_code.push(had_code);
+                        }
                         record_account_code(
                             update.address,
                             update.removed,
@@ -5811,7 +5819,12 @@ impl Blockchain {
                         batches.push(Arc::clone(&batch));
                     }
 
-                    for (update, has_code) in batch.accounts.iter().zip(update_has_code) {
+                    for (idx, update) in batch.accounts.iter().enumerate() {
+                        let has_code = if idx < 64 {
+                            (code_mask & (1u64 << idx)) != 0
+                        } else {
+                            overflow_has_code.get(idx - 64).copied().unwrap_or(false)
+                        };
                         if scheduler_ref.is_shutdown() {
                             break;
                         }

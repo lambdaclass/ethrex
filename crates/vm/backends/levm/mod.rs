@@ -11944,25 +11944,24 @@ fn fetch_misses(
     }
 }
 
-/// Internal merkleizer channel sink allowing [`LEVM::execute_block_pipeline`] (legacy
+/// Non-generic merkleizer channel sink allowing [`LEVM::execute_block_pipeline`] (legacy
 /// `Sender<Vec<AccountUpdate>>`) and [`LEVM::execute_block_pipeline_compact`] (zero-HashMap
-/// `Sender<CompactAccountUpdateBatch>`) to share one monomorphized implementation.
-trait MerkleizerSink {
-    fn send_compact(&self, batch: CompactAccountUpdateBatch) -> Result<(), String>;
+/// `Sender<CompactAccountUpdateBatch>`) to share a single compiled implementation without
+/// doubling the hot execution loop's instruction-cache footprint via monomorphization.
+enum MerkleizerSender {
+    Compact(Sender<CompactAccountUpdateBatch>),
+    Legacy(Sender<Vec<AccountUpdate>>),
 }
 
-impl MerkleizerSink for Sender<CompactAccountUpdateBatch> {
+impl MerkleizerSender {
     #[inline]
     fn send_compact(&self, batch: CompactAccountUpdateBatch) -> Result<(), String> {
-        self.send(batch).map_err(|e| e.to_string())
-    }
-}
-
-impl MerkleizerSink for Sender<Vec<AccountUpdate>> {
-    #[inline]
-    fn send_compact(&self, batch: CompactAccountUpdateBatch) -> Result<(), String> {
-        self.send(batch.into_account_updates())
-            .map_err(|e| e.to_string())
+        match self {
+            Self::Compact(tx) => tx.send(batch).map_err(|e| e.to_string()),
+            Self::Legacy(tx) => tx
+                .send(batch.into_account_updates())
+                .map_err(|e| e.to_string()),
+        }
     }
 }
 
@@ -12230,7 +12229,7 @@ impl LEVM {
             block,
             db,
             vm_type,
-            merkleizer,
+            merkleizer.map(MerkleizerSender::Legacy),
             queue_length,
             crypto,
             header_bal,
@@ -12259,7 +12258,7 @@ impl LEVM {
             block,
             db,
             vm_type,
-            merkleizer,
+            merkleizer.map(MerkleizerSender::Compact),
             queue_length,
             crypto,
             header_bal,
@@ -12270,11 +12269,11 @@ impl LEVM {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn execute_block_pipeline_inner<S: MerkleizerSink>(
+    fn execute_block_pipeline_inner(
         block: &Block,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        merkleizer: Option<S>,
+        merkleizer: Option<MerkleizerSender>,
         queue_length: &AtomicUsize,
         crypto: &dyn Crypto,
         header_bal: Option<Arc<BlockAccessList>>,
@@ -13628,13 +13627,13 @@ impl LEVM {
     /// `bal_to_account_updates`, not from tx execution.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn execute_block_parallel<S: MerkleizerSink>(
+    fn execute_block_parallel(
         block: &Block,
         txs_with_sender: &[(&Transaction, Address)],
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         bal: Arc<BlockAccessList>,
-        merkleizer: Option<&S>,
+        merkleizer: Option<&MerkleizerSender>,
         queue_length: &AtomicUsize,
         system_seed: Arc<CacheDB>,
         pre_block_bal: &BlockAccessList,
@@ -18692,8 +18691,8 @@ impl LEVM {
         })
     }
 
-    fn send_state_transitions_tx<S: MerkleizerSink>(
-        merkleizer: &S,
+    fn send_state_transitions_tx(
+        merkleizer: &MerkleizerSender,
         db: &mut GeneralizedDatabase,
         queue_length: &AtomicUsize,
     ) -> Result<(), EvmError> {

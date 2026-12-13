@@ -177,12 +177,19 @@ impl CompactAccountUpdateBatch {
         &self.storage_slots[self.storage_range(update)]
     }
 
-    /// Freezes this batch into tight boxed slices (shedding spare `Vec` capacity) for zero-copy
-    /// sharing across merkleizer shard workers and `FlatStateCache`.
-    pub fn into_frozen(self) -> FrozenAccountUpdateBatch {
+    /// Freezes this batch for zero-copy sharing across merkleizer shard workers and
+    /// `FlatStateCache`, trimming only genuinely sparse spare `Vec` capacity so normal
+    /// per-tx batches avoid unnecessary `realloc` + `memcpy` traffic during execution overlap.
+    pub fn into_frozen(mut self) -> FrozenAccountUpdateBatch {
+        if self.accounts.capacity() > self.accounts.len().saturating_mul(2).max(8) {
+            self.accounts.shrink_to_fit();
+        }
+        if self.storage_slots.capacity() > self.storage_slots.len().saturating_mul(2).max(8) {
+            self.storage_slots.shrink_to_fit();
+        }
         FrozenAccountUpdateBatch {
-            accounts: self.accounts.into_boxed_slice(),
-            storage_slots: self.storage_slots.into_boxed_slice(),
+            accounts: self.accounts,
+            storage_slots: self.storage_slots,
         }
     }
 
@@ -265,12 +272,12 @@ impl From<Vec<AccountUpdate>> for CompactAccountUpdateBatch {
     }
 }
 
-/// Tight, immutable flat-arena batch shared via `Arc` between streaming merkleizer workers
+/// Immutable flat-arena batch shared via `Arc` between streaming merkleizer workers
 /// and `FlatStateCache`.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct FrozenAccountUpdateBatch {
-    pub accounts: Box<[CompactAccountUpdate]>,
-    pub storage_slots: Box<[(H256, U256)]>,
+    pub accounts: Vec<CompactAccountUpdate>,
+    pub storage_slots: Vec<(H256, U256)>,
 }
 
 impl FrozenAccountUpdateBatch {
@@ -299,15 +306,16 @@ impl FrozenAccountUpdateBatch {
         &self.storage_slots[self.storage_range(update)]
     }
 
-    /// Exact heap bytes retained by this frozen batch (used for cache queue budgeting).
+    /// Estimated heap bytes retained by this frozen batch, counting allocated vector
+    /// capacities plus estimated bytecode bytes (used for cache queue budgeting).
     pub fn estimated_bytes(&self) -> usize {
         let accounts_bytes = self
             .accounts
-            .len()
+            .capacity()
             .saturating_mul(core::mem::size_of::<CompactAccountUpdate>());
         let slots_bytes = self
             .storage_slots
-            .len()
+            .capacity()
             .saturating_mul(core::mem::size_of::<(H256, U256)>());
         let code_bytes = self.accounts.iter().fold(0usize, |total, update| {
             total.saturating_add(update.code.as_ref().map_or(0, |code| code.size()))

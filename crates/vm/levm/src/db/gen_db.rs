@@ -2036,8 +2036,8 @@ impl GeneralizedDatabase {
         // beats the repeated growth of starting from `vec![]`.
         let mut accounts: Vec<CompactAccountUpdate> =
             Vec::with_capacity(self.current_accounts_state.len());
-        let mut storage_slots: Vec<(H256, U256)> =
-            Vec::with_capacity(self.pending_dirty_slots.min(65_536));
+        let pending_slots = self.pending_dirty_slots;
+        let mut storage_slots: Vec<(H256, U256)> = Vec::new();
         for (address, new_state_account) in self.current_accounts_state.iter_mut() {
             if new_state_account.is_unmodified() {
                 // Skip processing account that we know wasn't mutably accessed during execution
@@ -2106,6 +2106,9 @@ impl GeneralizedDatabase {
             if was_destroyed {
                 for (key, new_value) in &new_state_account.storage {
                     if *new_value != ZERO_U256 {
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
                         storage_slots.push((*key, *new_value));
                     }
                 }
@@ -2119,6 +2122,9 @@ impl GeneralizedDatabase {
                     if let Some(entry) = new_state_account.storage.entries.get(&key)
                         && entry.current != baseline
                     {
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
                         storage_slots.push((key, entry.current));
                     }
                 }
@@ -2129,6 +2135,9 @@ impl GeneralizedDatabase {
                     if let Some(old_value) = initial_state_account.storage.get(key)
                         && new_value != old_value
                     {
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
                         storage_slots.push((*key, *new_value));
                     }
                 }
@@ -2200,7 +2209,7 @@ impl GeneralizedDatabase {
             dirty_addresses.dedup();
         }
         let mut accounts: Vec<CompactAccountUpdate> = Vec::with_capacity(dirty_addresses.len());
-        let mut storage_slots: Vec<(H256, U256)> = Vec::with_capacity(pending_slots.min(65_536));
+        let mut storage_slots: Vec<(H256, U256)> = Vec::new();
 
         for &address in &dirty_addresses {
             let Some(new_state_account) = self.current_accounts_state.get_mut(&address) else {
@@ -2288,6 +2297,9 @@ impl GeneralizedDatabase {
                     };
 
                     if *new_value != old_value {
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
                         storage_slots.push((*key, *new_value));
                     }
                 }
@@ -2301,6 +2313,9 @@ impl GeneralizedDatabase {
                     {
                         entry.flags &= !SLOT_FLAG_DIRTY;
                         if entry.current != baseline {
+                            if storage_slots.capacity() == 0 {
+                                storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                            }
                             storage_slots.push((key, entry.current));
                             if has_initial_storage {
                                 initial_state_account
@@ -2319,6 +2334,9 @@ impl GeneralizedDatabase {
                     if let Some(old_entry) = initial_state_account.storage.entries.get_mut(key)
                         && *new_value != old_entry.current
                     {
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
                         storage_slots.push((*key, *new_value));
                         old_entry.current = *new_value;
                     }
@@ -2328,6 +2346,9 @@ impl GeneralizedDatabase {
             if baseline_destroyed && currently_destroyed {
                 for (key, old_value) in &initial_state_account.storage {
                     if !old_value.is_zero() && !new_state_account.storage.contains_key(key) {
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
                         storage_slots.push((*key, ZERO_U256));
                     }
                 }
