@@ -111,7 +111,11 @@ async fn build_storage_tries(
             for (slot_hash, value) in head {
                 trie.insert(slot_hash.0.to_vec(), value)?;
             }
-            let (storage_root, changes) = trie.collect_changes_since_last_hash(&NativeCrypto);
+            // These tries have fewer than BULK_STORAGE_TRIE_SLOTS leaves.
+            // Dispatching a parallel root commit for every small contract can
+            // cost more than hashing its children on this thread.
+            let (storage_root, changes) =
+                trie.collect_changes_since_last_hash_sequential(&NativeCrypto);
             pending_nodes += changes.len();
             pending.push((account_hash, changes));
             if pending_nodes >= STORAGE_WRITE_BATCH_NODES {

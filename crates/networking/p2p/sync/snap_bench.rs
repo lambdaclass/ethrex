@@ -1,6 +1,6 @@
-//! Run with cargo test --release -p ethrex-p2p --features rocksdb snap_loopback -- --ignored --nocapture
-//! Each invocation uses a fresh RocksDB client and a synthetic pivot served
-//! over encrypted localhost RLPx. Excludes fixture creation and validation.
+//! Run with cargo test --release -p ethrex-p2p --features rocksdb,test-utils --lib snap_bench -- --ignored --nocapture --test-threads=1
+//! The snap/1 test uses encrypted loopback peers. The snap/2 test starts
+//! with downloaded flat state. Both exclude setup and final validation walks.
 use super::{SnapBlockSyncState, SyncDiagnostics, snap_sync};
 use crate::{
     network::{P2PContext, serve_p2p_requests},
@@ -56,6 +56,19 @@ fn context(key: u8, store: Store) -> P2PContext {
     .expect("p2p")
 }
 
+// Keep both protocols on the same fixture, including bytecode deduplication.
+fn contract(i: u64, skewed: bool) -> (u64, Option<[u8; 8]>) {
+    let slots = if i == 1 {
+        if skewed { 500_000 } else { 20_000 }
+    } else if i.is_multiple_of(2) {
+        4
+    } else {
+        0
+    };
+    let id = if skewed { i } else { i % 128 };
+    (slots, (slots > 0).then_some(id.to_be_bytes()))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "loopback snap sync performance benchmark"]
 async fn snap_loopback() {
@@ -86,22 +99,11 @@ async fn snap_loopback() {
     let mut pivot = genesis.get_block();
     let accounts = (1..=n)
         .map(|i| {
-            let slots = if i == 1 {
-                if skewed { 500_000 } else { 20_000 }
-            } else if i % 2 == 0 {
-                4
-            } else {
-                0
-            };
+            let (slots, code) = contract(i, skewed);
             let storage = (1..=slots)
                 .map(|j| (U256::from(j), U256::from(i + j)))
                 .collect();
-            let code = if slots > 0 {
-                let id = if skewed { i } else { i % 128 };
-                id.to_be_bytes().to_vec().into()
-            } else {
-                Default::default()
-            };
+            let code = code.map(|bytes| bytes.to_vec().into()).unwrap_or_default();
             (
                 Address::from_low_u64_be(i),
                 GenesisAccount {
@@ -212,4 +214,83 @@ async fn snap_loopback() {
         "validated accounts={n} root={root:?} sync_ms={}",
         elapsed.as_millis()
     );
+}
+
+/// Time only the production snap/2 reconstruction from downloaded flat state.
+/// Use the snap/1 benchmark's roots as independent checks on storage and accounts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "snap/2 reconstruction performance benchmark"]
+async fn snap2_reconstruction() {
+    use super::snap2::{FlatState, reconstruct_and_verify};
+    use crate::utils::{dump_accounts_to_rocks_db, dump_storages_to_rocks_db};
+    use ethrex_common::{
+        constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
+        types::{AccountState, BlockHeader},
+        utils::keccak,
+    };
+    for (n, skewed, expected) in [
+        (
+            250_000,
+            false,
+            "0x82df71940d3c50515e43ed936e28c0b197679db6ae4ed0328de9d53d7c79c85a",
+        ),
+        (
+            100_000,
+            true,
+            "0x0467d96ab81e9eb13aeff67613b152a854d6ac8e154c934d4707d51bb8d36594",
+        ),
+    ] {
+        let mut accounts = Vec::new();
+        let mut slots = Vec::new();
+        for i in 1..=n {
+            let key = keccak(Address::from_low_u64_be(i));
+            let (count, code) = contract(i, skewed);
+            accounts.push((
+                key,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from(i),
+                    // Reconstruction must derive each storage root from its slots.
+                    storage_root: *EMPTY_TRIE_HASH,
+                    code_hash: code.map(keccak).unwrap_or(*EMPTY_KECCAK_HASH),
+                },
+            ));
+            slots.extend((1..=count).map(|j| {
+                (
+                    key,
+                    keccak(U256::from(j).to_big_endian()),
+                    U256::from(i + j),
+                )
+            }));
+        }
+        let dir = tempfile::tempdir().expect("flat state directory");
+        let flat = FlatState::open(dir.path()).expect("flat state");
+        let chunks = tempfile::tempdir_in(dir.path()).expect("account chunks");
+        dump_accounts_to_rocks_db(&chunks.path().join("accounts.sst"), accounts).expect("accounts");
+        flat.absorb_account_chunks(chunks.path())
+            .await
+            .expect("ingest accounts");
+        let chunks = tempfile::tempdir_in(dir.path()).expect("storage chunks");
+        dump_storages_to_rocks_db(&chunks.path().join("slots.sst"), slots).expect("slots");
+        flat.absorb_storage_chunks(chunks.path())
+            .await
+            .expect("ingest slots");
+        let pivot = BlockHeader {
+            state_root: expected.parse().expect("fixture root"),
+            ..Default::default()
+        };
+        for run in 1..=5 {
+            let db = tempfile::tempdir().expect("client directory");
+            let store = Store::new(db.path().join("client"), EngineType::RocksDB).expect("client");
+            let start = Instant::now();
+            reconstruct_and_verify(&store, &flat, &pivot)
+                .await
+                .expect("reconstruct");
+            let ms = start.elapsed().as_millis();
+            assert!(snap_sync::validate_state_root(store.clone(), pivot.state_root).await);
+            assert!(snap_sync::validate_storage_root(store, pivot.state_root).await);
+            eprintln!("accounts={n} run={run} root={expected} reconstruction_ms={ms}");
+        }
+        flat.destroy().await.expect("remove flat state");
+    }
 }

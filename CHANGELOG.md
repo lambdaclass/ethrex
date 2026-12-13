@@ -14,6 +14,8 @@
 
 ### 2026-12-13
 
+- Hash small storage tries on the calling thread during snap/2 reconstruction. Across five local trials per build with synthetic flat state, median reconstruction time fell from 5.650 s to 1.762 s for 250,000 accounts and from 2.806 s to 1.172 s for 100,000 accounts including a 500,000-slot contract. This measures reconstruction through pivot root verification only. [#7923](https://github.com/lambdaclass/ethrex/pull/7923)
+
 - Stream verified snap/1 storage subtrees to disk and overlap account trie construction with storage and bytecode downloads. Across five paired runs on six loopback peers, median state sync time fell from 2.430 s to 0.733 s for 250,000 accounts and from 1.517 s to 0.765 s for a workload with a 500,000-slot contract. These measurements preceded the final scheduling changes and exclude public-network sync and head catch-up. [#7923](https://github.com/lambdaclass/ethrex/pull/7923)
 
 ### 2026-12-08
