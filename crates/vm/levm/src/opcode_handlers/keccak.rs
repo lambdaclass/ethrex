@@ -27,10 +27,10 @@ const EMPTY_KECCAK_U256: U256 = U256([
 /// thread's recent-hash memo. Called only when `crypto.is_native_keccak256()` is true so custom
 /// providers neither get suppressed by earlier native hashes nor pollute later native VMs.
 #[inline(always)]
-fn keccak_native(bytes: &[u8]) -> [u8; 32] {
+fn keccak_native(bytes: &[u8]) -> U256 {
     match <&[u8; 64]>::try_from(bytes) {
         Ok(input) => keccak64(input, |input| ethrex_crypto::keccak::keccak_hash(input)).0,
-        Err(_) => ethrex_crypto::keccak::keccak_hash(bytes),
+        Err(_) => u256_from_big_endian_const(ethrex_crypto::keccak::keccak_hash(bytes)),
     }
 }
 
@@ -114,12 +114,12 @@ impl OpcodeHandler for OpKeccak256Handler {
         let crypto = vm.crypto;
         if crypto.is_native_keccak256() {
             vm.current_call_frame.increase_consumed_gas(gas)?;
-            let digest = vm
+            let word = vm
                 .current_call_frame
                 .memory
                 .with_range(offset, len, keccak_native)?;
             let _ = vm.current_call_frame.stack.pop::<1>()?;
-            *vm.current_call_frame.stack.top_mut()? = u256_from_big_endian_const(digest);
+            *vm.current_call_frame.stack.top_mut()? = word;
             return Ok(OpcodeResult::Continue);
         }
 

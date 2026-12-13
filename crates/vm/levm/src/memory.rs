@@ -36,6 +36,20 @@ pub struct CallerRange {
     len: usize,
 }
 
+impl CallerRange {
+    #[inline(always)]
+    #[allow(dead_code, reason = "used by nightly-tco fast dispatch")]
+    pub(crate) fn start(&self) -> usize {
+        self.start
+    }
+
+    #[inline(always)]
+    #[allow(dead_code, reason = "used by nightly-tco fast dispatch")]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
 impl core::fmt::Debug for CallerRange {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // Release any `RefCell` borrow BEFORE calling into `fmt::Formatter` so a custom
@@ -395,12 +409,15 @@ impl Memory {
         current_base: usize,
         len: usize,
         required: usize,
-    ) -> *mut u8 {
-        if len == 0 || buf.len() < required {
+    ) -> (*mut u8, *mut u8, usize) {
+        let raw = buf.as_mut_ptr();
+        let buf_len = buf.len();
+        let cached = if len == 0 || buf_len < required {
             core::ptr::null_mut()
         } else {
-            unsafe { buf.as_mut_ptr().add(current_base) }
-        }
+            unsafe { raw.add(current_base) }
+        };
+        (raw, cached, buf_len)
     }
 
     #[inline(always)]
@@ -420,7 +437,8 @@ impl Memory {
         if buf.len() > required {
             buf.truncate(required);
         }
-        let ptr = Self::cached_base_from_buf(&mut buf, self.current_base, self.len, required);
+        let (_, ptr, _) =
+            Self::cached_base_from_buf(&mut buf, self.current_base, self.len, required);
         drop(buf);
         self.cached_base = ptr;
     }
@@ -460,6 +478,15 @@ impl Memory {
     /// `self.buffer` returns `Err(InternalError)` instead of aliasing through `buf_mut()`.
     #[inline(always)]
     pub(crate) fn refresh_cached_base(&mut self) -> Result<(), VMError> {
+        self.refresh_cached_base_with_buf_ptr().map(|_| ())
+    }
+
+    /// Same as [`Self::refresh_cached_base`], additionally returning the root backing-buffer
+    /// pointer and length derived from the **same** `Vec::as_mut_ptr()` borrow as
+    /// [`Self::cached_base`]. Callers that cache a disjoint `CallData::CallerMemory` slice inside
+    /// the shared buffer derive its pointer from this root so both pointers share provenance.
+    #[inline(always)]
+    pub(crate) fn refresh_cached_base_with_buf_ptr(&mut self) -> Result<(*mut u8, usize), VMError> {
         let Some(required) = self.current_base.checked_add(self.len) else {
             self.cached_base = core::ptr::null_mut();
             return Err(InternalError::Overflow.into());
@@ -483,17 +510,18 @@ impl Memory {
                 buf.clear();
             }
             self.cached_base = core::ptr::null_mut();
-            return Ok(());
+            return Ok((core::ptr::null_mut(), 0));
         }
         if buf.len() < required {
             grow_zeroed(&mut buf, required);
         } else if buf.len() > required {
             buf.truncate(required);
         }
-        let ptr = Self::cached_base_from_buf(&mut buf, self.current_base, self.len, required);
+        let (raw, ptr, buf_len) =
+            Self::cached_base_from_buf(&mut buf, self.current_base, self.len, required);
         drop(buf);
         self.cached_base = ptr;
-        Ok(())
+        Ok((raw, buf_len))
     }
 
     /// Resets this memory so its buffer can be reused from a pool by the next transaction:
@@ -894,7 +922,7 @@ impl Memory {
                 && let Some(dst) = buffer.get_mut(self.current_base.wrapping_add(offset)..real_end)
             {
                 dst.copy_from_slice(data);
-                let ptr =
+                let (_, ptr, _) =
                     Self::cached_base_from_buf(&mut buffer, self.current_base, self.len, required);
                 drop(buffer);
                 self.cached_base = ptr;

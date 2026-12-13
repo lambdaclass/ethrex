@@ -16,7 +16,9 @@
 //! hashes, also counts itself and checks whether a line is due. The variable is read once per
 //! process, at the first line due.
 
-/// The Keccak-256 hash of `input`: this thread's earlier hash of the same input, or
+use ethrex_common::U256;
+
+/// The Keccak-256 hash of `input` as a [`U256`]: this thread's earlier hash of the same input, or
 /// `hash(input)`, remembered then; `hash` must be Keccak-256 itself. Also returns whether it
 /// was remembered.
 #[cfg(not(any(
@@ -28,7 +30,7 @@
     target_arch = "riscv64"
 )))]
 #[inline]
-pub(crate) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> ([u8; 32], bool) {
+pub(crate) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> (U256, bool) {
     memo::keccak64(input, hash)
 }
 
@@ -41,8 +43,11 @@ pub(crate) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> ([
     target_arch = "riscv64"
 ))]
 #[inline]
-pub(crate) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> ([u8; 32], bool) {
-    (hash(input), false)
+pub(crate) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> (U256, bool) {
+    (
+        ethrex_common::utils::u256_from_big_endian_const(hash(input)),
+        false,
+    )
 }
 
 #[cfg(not(any(
@@ -54,6 +59,7 @@ pub(crate) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> ([
     target_arch = "riscv64"
 )))]
 mod memo {
+    use ethrex_common::{U256, utils::u256_from_big_endian_const};
     use std::{cell::RefCell, io::Write, sync::OnceLock};
 
     /// Entries of each thread's table, which is direct-mapped: 2^`BITS`.
@@ -69,7 +75,7 @@ mod memo {
         /// entry. Compared before the input, so most misses compare 8 bytes, not 64.
         tag: u64,
         input: [u8; 64],
-        hash: [u8; 32],
+        hash: U256,
     }
 
     struct Table {
@@ -158,7 +164,7 @@ mod memo {
         usize::try_from(mix(input) >> (64 - BITS)).unwrap_or_default() % ENTRIES
     }
 
-    pub(super) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> ([u8; 32], bool) {
+    pub(super) fn keccak64(input: &[u8; 64], hash: impl Fn(&[u8]) -> [u8; 32]) -> (U256, bool) {
         let at = index(input);
         let tag = mix(input) | 1;
         // One access to the table, a miss hashed under the same borrow: the hasher never
@@ -172,7 +178,7 @@ mod memo {
                     Entry {
                         tag: 0,
                         input: [0; 64],
-                        hash: [0; 32],
+                        hash: U256::zero(),
                     },
                 );
             }
@@ -181,7 +187,7 @@ mod memo {
             if entry.tag == tag && entry.input == *input {
                 return Some((entry.hash, true));
             }
-            let computed = hash(input);
+            let computed = u256_from_big_endian_const(hash(input));
             *entry = Entry {
                 tag,
                 input: *input,
@@ -194,7 +200,10 @@ mod memo {
             Some((computed, false))
         });
         // With the table out of reach, hash without it.
-        found.ok().flatten().unwrap_or_else(|| (hash(input), false))
+        found
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| (u256_from_big_endian_const(hash(input)), false))
     }
 }
 
@@ -211,6 +220,7 @@ mod memo {
 ))]
 mod tests {
     use super::*;
+    use ethrex_common::utils::u256_from_big_endian_const;
     use ethrex_crypto::{Crypto, NativeCrypto};
 
     fn keccak(input: &[u8]) -> [u8; 32] {
@@ -222,8 +232,9 @@ mod tests {
     /// hashes to its own hash, hit or not.
     #[test]
     fn inputs_sharing_an_entry_keep_their_own_hashes() {
+        let expected = |input: &[u8]| u256_from_big_endian_const(keccak(input));
         let zero = [0u8; 64];
-        assert_eq!(keccak64(&zero, keccak), (keccak(&zero), false));
+        assert_eq!(keccak64(&zero, keccak), (expected(&zero), false));
         let mut other = [0u8; 64];
         other[0] = 1;
         assert_eq!(
@@ -231,15 +242,15 @@ mod tests {
             memo::index(&zero),
             "bytes outside the index share it"
         );
-        assert_eq!(keccak64(&other, keccak), (keccak(&other), false));
-        assert_eq!(keccak64(&other, keccak), (keccak(&other), true));
-        assert_eq!(keccak64(&zero, keccak), (keccak(&zero), false));
-        assert_eq!(keccak64(&zero, keccak), (keccak(&zero), true));
+        assert_eq!(keccak64(&other, keccak), (expected(&other), false));
+        assert_eq!(keccak64(&other, keccak), (expected(&other), true));
+        assert_eq!(keccak64(&zero, keccak), (expected(&zero), false));
+        assert_eq!(keccak64(&zero, keccak), (expected(&zero), true));
         for seed in 0..2_000u32 {
             let mut input = [0u8; 64];
             input[28..32].copy_from_slice(&(seed % 300).to_be_bytes());
             input[60..64].copy_from_slice(&(seed % 7).to_be_bytes());
-            assert_eq!(keccak64(&input, keccak).0, keccak(&input));
+            assert_eq!(keccak64(&input, keccak).0, expected(&input));
         }
     }
 }
