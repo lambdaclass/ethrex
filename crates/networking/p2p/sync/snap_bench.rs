@@ -63,6 +63,9 @@ async fn snap_loopback() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(100_000);
+    // Exercise proof-bearing ranges and the post-download trie build with
+    // a single large contract, plus a longer tail of distinct bytecodes.
+    let skewed = std::env::var_os("SNAP_BENCH_SKEWED").is_some();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut genesis = Genesis::try_from(std::path::Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -84,7 +87,7 @@ async fn snap_loopback() {
     let accounts = (1..=n)
         .map(|i| {
             let slots = if i == 1 {
-                20_000
+                if skewed { 500_000 } else { 20_000 }
             } else if i % 2 == 0 {
                 4
             } else {
@@ -94,7 +97,8 @@ async fn snap_loopback() {
                 .map(|j| (U256::from(j), U256::from(i + j)))
                 .collect();
             let code = if slots > 0 {
-                (i % 128).to_be_bytes().to_vec().into()
+                let id = if skewed { i } else { i % 128 };
+                id.to_be_bytes().to_vec().into()
             } else {
                 Default::default()
             };

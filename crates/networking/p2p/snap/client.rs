@@ -17,7 +17,10 @@ use crate::{
         },
     },
     snap::{async_fs, constants::*, encodable_to_proof, error::SnapError},
-    sync::{AccountStorageRoots, SnapBlockSyncState, block_is_stale, update_pivot},
+    sync::{
+        AccountStorageRoots, SnapBlockSyncState, block_is_stale, code_collector::CodeHashCollector,
+        update_pivot,
+    },
     utils::{
         AccountsWithStorage, dump_accounts_to_file, dump_storages_to_file,
         get_account_state_snapshot_file, get_account_storages_snapshot_file,
@@ -26,6 +29,7 @@ use crate::{
 use bytes::Bytes;
 use ethrex_common::{
     BigEndianHash, H256, U256,
+    constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
     types::{AccountState, BlockHeader},
 };
 use ethrex_crypto::NativeCrypto;
@@ -246,16 +250,7 @@ fn clear_completed_interval(
     Ok(true)
 }
 
-/// Requests an account range from any suitable peer given the state trie's root and the starting hash and the limit hash.
-/// Will also return a boolean indicating if there is more state to be fetched towards the right of the trie
-/// (Note that the boolean will be true even if the remaining state is ouside the boundary set by the limit hash)
-///
-/// # Returns
-///
-/// The account range or `None` if:
-///
-/// - There are no available peers (the node just started up or was rejected by all other nodes)
-/// - No peer returned a valid response in the given time and retry limits
+/// Download verified account ranges to snapshot files.
 pub async fn request_account_range(
     peers: &mut PeerHandler,
     start: H256,
@@ -265,6 +260,31 @@ pub async fn request_account_range(
     block_sync_state: &mut SnapBlockSyncState,
     diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
 ) -> Result<(), SnapError> {
+    download_account_ranges(
+        peers,
+        start..=limit,
+        account_state_snapshots_dir,
+        pivot_header,
+        block_sync_state,
+        diagnostics,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Returns true only when every range used the original pivot.
+pub(crate) async fn download_account_ranges(
+    peers: &mut PeerHandler,
+    range: std::ops::RangeInclusive<H256>,
+    account_state_snapshots_dir: &Path,
+    pivot_header: &mut BlockHeader,
+    block_sync_state: &mut SnapBlockSyncState,
+    diagnostics: &std::sync::Arc<tokio::sync::RwLock<crate::sync::SyncDiagnostics>>,
+    mut metadata: Option<(&mut AccountStorageRoots, &mut CodeHashCollector)>,
+) -> Result<bool, SnapError> {
+    let mut single_pivot = true;
+    let (start, limit) = range.into_inner();
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingAccountRanges);
@@ -298,8 +318,8 @@ pub async fn request_account_range(
     // 2) request the chunks from peers
 
     let mut downloaded_count = 0_u64;
-    let mut all_account_hashes = Vec::new();
-    let mut all_accounts_state = Vec::new();
+    let mut chunk = Vec::new();
+    async_fs::ensure_dir_exists(account_state_snapshots_dir).await?;
 
     // channel to send the tasks to the peers
     let (task_sender, mut task_receiver) =
@@ -317,28 +337,23 @@ pub async fn request_account_range(
     let mut peers_busy = false;
 
     loop {
-        if all_accounts_state.len() * size_of::<AccountState>() >= RANGE_FILE_CHUNK_SIZE {
-            let current_account_hashes = std::mem::take(&mut all_account_hashes);
-            let current_account_states = std::mem::take(&mut all_accounts_state);
-
-            let account_state_chunk = current_account_hashes
-                .into_iter()
-                .zip(current_account_states)
-                .collect::<Vec<(H256, AccountState)>>();
-
-            async_fs::ensure_dir_exists(account_state_snapshots_dir).await?;
-
-            let account_state_snapshots_dir_cloned = account_state_snapshots_dir.to_path_buf();
-            write_set.spawn(async move {
-                let path = get_account_state_snapshot_file(
-                    &account_state_snapshots_dir_cloned,
-                    chunk_file,
-                );
-                // TODO: check the error type and handle it properly
-                dump_accounts_to_file(&path, account_state_chunk)
-            });
-
+        let done = completed_tasks >= chunk_count;
+        if !chunk.is_empty()
+            && (done || chunk.len() * size_of::<(H256, AccountState)>() >= RANGE_FILE_CHUNK_SIZE)
+        {
+            // Bound memory when sorting and writing snapshots lags behind the peers.
+            if write_set.len() >= 2
+                && let Some(result) = write_set.join_next().await
+            {
+                result??;
+            }
+            let path = get_account_state_snapshot_file(account_state_snapshots_dir, chunk_file);
+            let batch = std::mem::take(&mut chunk);
+            write_set.spawn_blocking(move || dump_accounts_to_file(&path, batch));
             chunk_file += 1;
+        }
+        if done {
+            break;
         }
 
         if last_update
@@ -352,9 +367,6 @@ pub async fn request_account_range(
             last_update = SystemTime::now();
         }
 
-        if completed_tasks >= chunk_count {
-            break;
-        }
         if let Some((accounts, peer_id, chunk_start_end)) = next_response(
             &mut task_receiver,
             tasks_queue_not_started.is_empty(),
@@ -385,8 +397,23 @@ pub async fn request_account_range(
                 accounts.len(),
                 peer_id
             );
-            all_account_hashes.extend(accounts.iter().map(|unit| unit.hash));
-            all_accounts_state.extend(accounts.iter().map(|unit| unit.account));
+            if let Some((storage, codes)) = &mut metadata {
+                for unit in &accounts {
+                    if unit.account.code_hash != *EMPTY_KECCAK_HASH {
+                        codes.add(unit.account.code_hash);
+                    }
+                    if unit.account.storage_root != *EMPTY_TRIE_HASH {
+                        storage
+                            .accounts_with_storage_root
+                            .insert(unit.hash, (Some(unit.account.storage_root), Vec::new()));
+                    }
+                }
+                codes
+                    .flush_if_needed()
+                    .await
+                    .map_err(|err| SnapError::InternalError(err.to_string()))?;
+            }
+            chunk.extend(accounts.into_iter().map(|unit| (unit.hash, unit.account)));
         }
 
         if tasks_queue_not_started.is_empty() {
@@ -415,6 +442,7 @@ pub async fn request_account_range(
 
         if block_is_stale(pivot_header) {
             debug!("Pivot became stale during account range download, updating pivot");
+            single_pivot = false;
             *pivot_header = update_pivot(
                 pivot_header.number,
                 pivot_header.timestamp,
@@ -437,34 +465,8 @@ pub async fn request_account_range(
         ));
     }
 
-    write_set
-        .join_all()
-        .await
-        .into_iter()
-        .collect::<Result<Vec<()>, DumpError>>()
-        .map_err(SnapError::from)?;
-
-    // TODO: This is repeated code, consider refactoring
-    {
-        let current_account_hashes = std::mem::take(&mut all_account_hashes);
-        let current_account_states = std::mem::take(&mut all_accounts_state);
-
-        let account_state_chunk = current_account_hashes
-            .into_iter()
-            .zip(current_account_states)
-            .collect::<Vec<(H256, AccountState)>>();
-
-        async_fs::ensure_dir_exists(account_state_snapshots_dir).await?;
-
-        let path = get_account_state_snapshot_file(account_state_snapshots_dir, chunk_file);
-        dump_accounts_to_file(&path, account_state_chunk)
-            .inspect_err(|err| error!("Failed to dump remaining accounts to disk: {}", err.error))
-            .map_err(|_| {
-                SnapError::SnapshotDir(format!(
-                    "Failed to write state snapshot chunk {}",
-                    chunk_file
-                ))
-            })?;
+    while let Some(result) = write_set.join_next().await {
+        result??;
     }
 
     METRICS
@@ -472,7 +474,7 @@ pub async fn request_account_range(
         .store(downloaded_count, Ordering::Relaxed);
     *METRICS.account_tries_download_end_time.lock().await = Some(SystemTime::now());
 
-    Ok(())
+    Ok(single_pivot)
 }
 
 /// Requests bytecodes for the given code hashes
@@ -483,32 +485,21 @@ pub async fn request_bytecodes(
     peers: &mut PeerHandler,
     all_bytecode_hashes: &[H256],
 ) -> Result<Option<Vec<Bytes>>, SnapError> {
-    METRICS
-        .current_step
-        .set(CurrentStepValue::RequestingBytecodes);
+    const MAX_BYTECODES_REQUEST_SIZE: usize = 100;
     if all_bytecode_hashes.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    const MAX_BYTECODES_REQUEST_SIZE: usize = 100;
-    // 1) split the range in chunks of same length
-    let chunk_count = 800;
-    let chunk_count = chunk_count.min(all_bytecode_hashes.len());
-    let chunk_size = all_bytecode_hashes.len() / chunk_count;
-
-    // list of tasks to be executed
-    // Types are (start_index, end_index, starting_hash)
-    // NOTE: end_index is NOT inclusive
-    let mut tasks_queue_not_started = VecDeque::<(usize, usize)>::new();
-    for i in 0..chunk_count {
-        let chunk_start = chunk_size * i;
-        let chunk_end = chunk_start + chunk_size;
-        tasks_queue_not_started.push_back((chunk_start, chunk_end));
-    }
-    // Modify the last chunk to include the limit
-    let last_task = tasks_queue_not_started
-        .back_mut()
-        .ok_or(SnapError::NoTasks)?;
-    last_task.1 = all_bytecode_hashes.len();
+    // Keep each task within the wire request size, including the final partial batch.
+    let mut tasks_queue_not_started = (0..all_bytecode_hashes.len())
+        .step_by(MAX_BYTECODES_REQUEST_SIZE)
+        .map(|start| {
+            (
+                start,
+                (start + MAX_BYTECODES_REQUEST_SIZE).min(all_bytecode_hashes.len()),
+            )
+        })
+        .collect::<VecDeque<_>>();
+    let chunk_count = tasks_queue_not_started.len();
 
     // 2) request the chunks from peers
     let mut downloaded_count = 0_u64;
@@ -600,12 +591,7 @@ pub async fn request_bytecodes(
 
         let tx = task_sender.clone();
 
-        let hashes_to_request: Vec<_> = all_bytecode_hashes
-            .iter()
-            .skip(chunk_start)
-            .take((chunk_end - chunk_start).min(MAX_BYTECODES_REQUEST_SIZE))
-            .copied()
-            .collect();
+        let hashes_to_request = all_bytecode_hashes[chunk_start..chunk_end].to_vec();
 
         tokio::spawn(async move {
             debug!(

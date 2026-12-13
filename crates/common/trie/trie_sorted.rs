@@ -6,7 +6,7 @@ use crate::{
 use crossbeam::channel::{Receiver, Sender, bounded};
 use ethereum_types::H256;
 use ethrex_crypto::NativeCrypto;
-use std::{sync::Arc, thread::scope};
+use std::{collections::VecDeque, sync::Arc, thread::scope};
 
 /// The elements of the stack represent the branch node that is the parent of the current
 /// parent element. When the current parent is no longer valid (is not the parent of
@@ -101,23 +101,23 @@ fn create_parent(current_node: &CenterSide, closest_nibbles: &Nibbles) -> StackE
 /// When adding the current_node to the write queue we create an extension if needed
 fn add_current_to_parent_and_write_queue(
     nodes_to_write: &mut Vec<(Nibbles, Node)>,
-    current_node: &CenterSide,
+    nodehash_buffer: &mut Vec<u8>,
+    current_node: CenterSide,
     parent_element: &mut StackElement,
 ) -> Result<(), TrieGenerationError> {
-    let mut nodehash_buffer = Vec::with_capacity(512);
     let mut path = current_node.path.clone();
     path.skip_prefix(&parent_element.path);
     let index = path
         .next()
         .ok_or_else(|| TrieGenerationError::IndexNotFound(current_node.path.clone()))?;
     let top_path = parent_element.path.append_new(index);
-    let (target_path, node): (Nibbles, Node) = match &current_node.element {
+    let (target_path, node): (Nibbles, Node) = match current_node.element {
         CenterSideElement::Branch { node } => {
             if path.is_empty() {
-                (top_path, node.clone().into())
+                (top_path, node.into())
             } else {
-                let hash = node.compute_hash_no_alloc(&mut nodehash_buffer, &NativeCrypto);
-                nodes_to_write.push((current_node.path.clone(), node.clone().into()));
+                let hash = node.compute_hash_no_alloc(nodehash_buffer, &NativeCrypto);
+                nodes_to_write.push((current_node.path, node.into()));
                 (
                     top_path,
                     ExtensionNode {
@@ -132,13 +132,13 @@ fn add_current_to_parent_and_write_queue(
             top_path,
             LeafNode {
                 partial: path,
-                value: value.clone(),
+                value,
             }
             .into(),
         ),
     };
     parent_element.element.choices[index as usize] = node
-        .compute_hash_no_alloc(&mut nodehash_buffer, &NativeCrypto)
+        .compute_hash_no_alloc(nodehash_buffer, &NativeCrypto)
         .into();
     nodes_to_write.push((target_path, node));
     Ok(())
@@ -151,11 +151,12 @@ fn flush_nodes_to_write(
     db: &dyn TrieDB,
     sender: Sender<Vec<(Nibbles, Node)>>,
 ) -> Result<(), TrieGenerationError> {
-    db.put_batch_no_alloc(&nodes_to_write)
-        .map_err(TrieGenerationError::FlushToDbError)?;
+    let result = db
+        .put_batch_no_alloc(&nodes_to_write)
+        .map_err(TrieGenerationError::FlushToDbError);
     nodes_to_write.clear();
     let _ = sender.send(nodes_to_write);
-    Ok(())
+    result
 }
 
 /// trie_from_sorted_accounts computes and stores into a db a trie from a sorted
@@ -194,12 +195,24 @@ where
     let mut current_node: CenterSide = CenterSide::from_value(initial_value);
     let mut next_value_opt: Option<(H256, Vec<u8>)> = data_iter.next();
 
+    // Only large tries enqueue asynchronous writes. Join them before
+    // reporting success, including failures on any intermediate batch.
+    let mut pending = VecDeque::new();
     while let Some(next_value) = next_value_opt {
         if nodes_to_write.len() as u64 > SIZE_TO_WRITE_DB {
             let buffer_sender = buffer_sender.clone();
+            let (done, written) = bounded(1);
+            pending.push_back(written);
             scope.execute_priority(Box::new(move || {
-                let _ = flush_nodes_to_write(nodes_to_write, db, buffer_sender);
+                let _ = done.send(flush_nodes_to_write(nodes_to_write, db, buffer_sender));
             }));
+            if pending.len() >= BUFFER_COUNT as usize
+                && let Some(written) = pending.pop_front()
+            {
+                written
+                    .recv()
+                    .map_err(|_| TrieGenerationError::ThreadJoinError())??;
+            }
             // We wait to get a new buffer to avoid writing too much
             nodes_to_write = buffer_receiver
                 .recv()
@@ -214,13 +227,14 @@ where
         while !is_child(&next_value_path, &current_parent) {
             add_current_to_parent_and_write_queue(
                 &mut nodes_to_write,
-                &current_node,
+                &mut nodehash_buffer,
+                current_node,
                 &mut current_parent,
             )?;
             let temp = CenterSide::from_stack_element(current_parent);
             current_parent = trie_stack
                 .pop()
-                .ok_or_else(|| TrieGenerationError::TrieStackEmpty(current_node.path.clone()))?;
+                .ok_or_else(|| TrieGenerationError::TrieStackEmpty(temp.path.clone()))?;
             current_node = temp;
         }
 
@@ -235,7 +249,8 @@ where
         {
             add_current_to_parent_and_write_queue(
                 &mut nodes_to_write,
-                &current_node,
+                &mut nodehash_buffer,
+                current_node,
                 &mut current_parent,
             )?;
 
@@ -251,7 +266,8 @@ where
             let mut element = create_parent(&current_node, &next_value_path);
             add_current_to_parent_and_write_queue(
                 &mut nodes_to_write,
-                &current_node,
+                &mut nodehash_buffer,
+                current_node,
                 &mut element,
             )?;
             trie_stack.push(current_parent);
@@ -263,11 +279,17 @@ where
 
     // We empty the stack, where each node is a child of the one in the stack, so we just keep
     // popping and adding to parent
-    add_current_to_parent_and_write_queue(&mut nodes_to_write, &current_node, &mut current_parent)?;
+    add_current_to_parent_and_write_queue(
+        &mut nodes_to_write,
+        &mut nodehash_buffer,
+        current_node,
+        &mut current_parent,
+    )?;
     while let Some(mut parent_node) = trie_stack.pop() {
         add_current_to_parent_and_write_queue(
             &mut nodes_to_write,
-            &CenterSide::from_stack_element(current_parent),
+            &mut nodehash_buffer,
+            CenterSide::from_stack_element(current_parent),
             &mut parent_node,
         )?;
         current_parent = parent_node;
@@ -335,7 +357,12 @@ where
             .finalize(&NativeCrypto)
     };
 
-    let _ = flush_nodes_to_write(nodes_to_write, db, buffer_sender);
+    flush_nodes_to_write(nodes_to_write, db, buffer_sender)?;
+    for written in pending {
+        written
+            .recv()
+            .map_err(|_| TrieGenerationError::ThreadJoinError())??;
+    }
     Ok(hash)
 }
 
@@ -508,6 +535,32 @@ mod test {
         let trie_hash = trie.hash_no_commit(&NativeCrypto);
 
         assert!(tested_trie_hash == trie_hash)
+    }
+
+    #[test]
+    fn failed_writes_cannot_report_a_completed_root() {
+        struct FailingDb {
+            fail_large_batch: bool,
+        }
+        impl TrieDB for FailingDb {
+            fn get(&self, _: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                Ok(None)
+            }
+            fn put_batch(&self, rows: Vec<(Nibbles, Vec<u8>)>) -> Result<(), TrieError> {
+                if (rows.len() > SIZE_TO_WRITE_DB as usize) == self.fail_large_batch {
+                    return Err(TrieError::LockError);
+                }
+                Ok(())
+            }
+        }
+        // Exercise a failed background flush and a failed final flush separately.
+        for fail_large_batch in [true, false] {
+            let mut input = (0..=SIZE_TO_WRITE_DB).map(|i| (H256::from_low_u64_be(i), vec![1]));
+            assert!(matches!(
+                trie_from_sorted_accounts_wrap(&FailingDb { fail_large_batch }, &mut input),
+                Err(TrieGenerationError::FlushToDbError(TrieError::LockError))
+            ));
+        }
     }
 
     #[test]

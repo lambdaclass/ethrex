@@ -6,7 +6,7 @@
 
 mod backfill;
 pub mod bal_healing;
-mod code_collector;
+pub(crate) mod code_collector;
 mod full;
 mod healing;
 pub mod snap2;
