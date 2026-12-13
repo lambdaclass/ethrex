@@ -321,7 +321,7 @@ pub(crate) fn wrapping_mul(a: &U256, b: &U256) -> U256 {
     clippy::arithmetic_side_effects,
     reason = "shift amounts and the exponent bit index stay below 256"
 )]
-fn wrapping_pow(base: U256, exponent: U256) -> U256 {
+pub(crate) fn wrapping_pow(base: U256, exponent: U256) -> U256 {
     if exponent.is_zero() {
         return U256::one();
     }

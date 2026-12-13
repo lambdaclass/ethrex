@@ -950,31 +950,69 @@ impl<'a> AtomicCancel<'a> {
     }
 }
 
+/// Capacity of the associative per-TCO-chain storage-slot value cache.
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub(crate) const TCO_SLOT_CACHE_SIZE: usize = 4;
+
+/// Pure-value cached storage slot `(key, current)` stored inside [`TcoSlotCache`].
+///
+/// Storing pure values (rather than multiple simultaneous `*mut SlotEntry` pointers) lets `SLOAD`
+/// hit across 4 hot slots (e.g. ERC-20 `bal[from]`/`bal[to]` or Uniswap `slot0`/`liquidity`) with
+/// zero hash probes and zero raw-pointer aliasing against `account.storage.entries.get_mut()`,
+/// while `last_slot_ptr` preserves zero-probe `SLOAD -> SSTORE` writes for the most recent slot.
+#[cfg(all(
+    feature = "nightly-tco",
+    not(feature = "perf_opcode_timings"),
+    not(target_os = "zkvm"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TcoCachedSlot {
+    pub(crate) slot_u256: U256,
+    pub(crate) value: U256,
+}
+
 /// Per-TCO-chain hot caches invalidated immediately upon exiting TCO in `run_dispatch_tco`.
 ///
 /// # Safety & Aliasing Invariants
 /// 1. **Single-root DB provenance**: While `db_ptr` is non-null (for the duration of an
 ///    uninterrupted TCO handler chain), no TCO handler may read or reborrow `VM::db` directly.
 ///    All in-chain database reads/writes must project disjoint fields from `db_ptr` via
-///    `addr_of!` / `addr_of_mut!` (flags such as `has_tx_reads` are captured in [`Self::enter_chain`]
-///    before `db_ptr` is created).
+///    `addr_of!` / `addr_of_mut!` (flags such as `has_tx_reads` and `has_account_observers` are
+///    captured in [`Self::enter_chain`] before `db_ptr` is created).
 /// 2. **Address & borrow stability**: Inside an uninterrupted TCO chain, neither
 ///    `db.current_accounts_state`, `account.storage.entries`, nor `substate.accessed_storage_slots`
 ///    ever inserts, removes, or rehashes entries, and `current_call_frame.to` never changes.
 ///    Whenever a handler is about to call `get_mut` on `(*acc_ptr).storage.entries`, it must first
 ///    clear the cached slot pointer via [`Self::clear_last_slot`] so no stale raw pointer is
-///    dereferenced after a map reborrow.
+///    dereferenced after a map reborrow. Whenever a handler is about to probe
+///    `(*db_ptr).current_accounts_state` for another address, it must first call
+///    [`Self::clear_account_and_last_slot_ptr`] so `cached_to_account` and `last_slot_ptr` are
+///    never aliased by the map lookup.
 /// 3. **Coupled slot-cache invariant**: `last_slot_ptr` is non-null if and only if
 ///    `cached_to_account` and `db_ptr` are non-null and mutually consistent for
-///    `(current_call_frame.to, last_slot_u256)` AND the pointed-to [`SlotEntry`] is already warm
-///    and recorded for `tx_epoch`. All updates must go through [`Self::enter_chain`],
-///    [`Self::set_last_slot`], [`Self::clear_last_slot`], [`Self::clear_slot_pointers`], and
-///    [`Self::clear_pointers`].
+///    `(current_call_frame.to, slots[last_slot_idx].slot_u256)` AND `last_slot_idx < slot_cache_len`
+///    AND every entry in `slots[..slot_cache_len]` has a distinct key whose [`SlotEntry`] is
+///    already warm and recorded for `tx_epoch` with live value `entry.value`. All updates must go
+///    through [`Self::enter_chain`], [`Self::insert_slot`], [`Self::update_last_slot_value`],
+///    [`Self::clear_last_slot`], [`Self::clear_account_and_last_slot_ptr`],
+///    [`Self::clear_slot_pointers`], and [`Self::clear_pointers`].
 /// 4. **Jumpdest bitmap stability**: `jumpdests_ptr`/`jumpdests_len` mirror
 ///    `current_call_frame.bytecode.jumpdests()` for the active TCO chain. Neither `bytecode` nor
 ///    its immutable `Arc<[u8]>` bitmap changes inside an uninterrupted TCO chain, and
 ///    [`Self::clear_pointers`] resets both to `(null, 0)` on exit or unwind before any frame
 ///    transition.
+/// 5. **Calldata pointer stability**: When `calldata_ptr` is non-null, it covers `calldata_len`
+///    immutable bytes of `current_call_frame.calldata`. When `calldata_in_shared_memory` is true,
+///    `calldata_ptr` lies strictly before `memory.current_base` in the shared backing `Vec<u8>`
+///    (`calldata_back_offset == memory.current_base - range.start`) with the same provenance as
+///    `memory.cached_base`, and MUST be refreshed immediately after every in-chain `Memory` resize
+///    or buffer borrow.
 #[cfg(all(
     feature = "nightly-tco",
     not(feature = "perf_opcode_timings"),
@@ -982,18 +1020,27 @@ impl<'a> AtomicCancel<'a> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub(crate) struct TcoSlotCache {
-    pub(crate) last_slot_u256: U256,
+    pub(crate) slots: [TcoCachedSlot; TCO_SLOT_CACHE_SIZE],
     pub(crate) db_ptr: *mut GeneralizedDatabase,
     pub(crate) cached_to_account: *mut crate::account::LevmAccount,
     pub(crate) last_slot_ptr: *mut crate::account::SlotEntry,
     pub(crate) jumpdests_ptr: *const u8,
     pub(crate) jumpdests_len: usize,
+    pub(crate) calldata_ptr: *const u8,
+    pub(crate) calldata_len: usize,
+    pub(crate) calldata_back_offset: usize,
     pub(crate) cold_sload_cost: i64,
+    pub(crate) warm_extcodesize_cost: i64,
     pub(crate) tx_epoch: u32,
     pub(crate) progress_countdown: u32,
+    pub(crate) slot_cache_len: u8,
+    pub(crate) slot_cache_next: u8,
+    pub(crate) last_slot_idx: u8,
     pub(crate) is_native_keccak: bool,
     pub(crate) has_tx_reads: bool,
+    pub(crate) has_account_observers: bool,
     pub(crate) has_access_list_slots: bool,
+    pub(crate) calldata_in_shared_memory: bool,
 }
 
 #[cfg(all(
@@ -1005,18 +1052,28 @@ pub(crate) struct TcoSlotCache {
 impl Default for TcoSlotCache {
     fn default() -> Self {
         Self {
-            last_slot_u256: U256::zero(),
+            slots: [TcoCachedSlot::default(); TCO_SLOT_CACHE_SIZE],
             db_ptr: core::ptr::null_mut(),
             cached_to_account: core::ptr::null_mut(),
             last_slot_ptr: core::ptr::null_mut(),
             jumpdests_ptr: core::ptr::null(),
             jumpdests_len: 0,
+            calldata_ptr: core::ptr::null(),
+            calldata_len: 0,
+            calldata_back_offset: 0,
             cold_sload_cost: i64::try_from(crate::gas_cost::SLOAD_COLD_DYNAMIC).unwrap_or(i64::MAX),
+            warm_extcodesize_cost: i64::try_from(crate::gas_cost::WARM_ADDRESS_ACCESS_COST)
+                .unwrap_or(100),
             tx_epoch: 0,
             progress_countdown: 0,
+            slot_cache_len: 0,
+            slot_cache_next: 0,
+            last_slot_idx: 0,
             is_native_keccak: false,
             has_tx_reads: false,
+            has_account_observers: false,
             has_access_list_slots: false,
+            calldata_in_shared_memory: false,
         }
     }
 }
@@ -1029,9 +1086,9 @@ impl Default for TcoSlotCache {
 ))]
 impl TcoSlotCache {
     /// Initializes per-chain DB and jumpdest bitmap state before entering a TCO handler chain.
-    /// Captures `has_tx_reads`, `tx_epoch`, `cold_sload_cost`, and `has_access_list_slots`
-    /// before deriving `db_ptr` so in-chain opcodes never touch `VM::db` directly while
-    /// `db_ptr` is live.
+    /// Captures `has_tx_reads`, `has_account_observers`, `tx_epoch`, `cold_sload_cost`,
+    /// `warm_extcodesize_cost`, and `has_access_list_slots` before deriving `db_ptr` so in-chain
+    /// opcodes never touch `VM::db` directly while `db_ptr` is live.
     #[inline(always)]
     pub(crate) fn enter_chain(
         &mut self,
@@ -1039,6 +1096,7 @@ impl TcoSlotCache {
         jumpdests: &[u8],
         tx_epoch: u32,
         cold_sload_cost: i64,
+        warm_extcodesize_cost: i64,
         has_access_list_slots: bool,
     ) {
         self.clear_slot_pointers();
@@ -1046,35 +1104,137 @@ impl TcoSlotCache {
         self.jumpdests_len = jumpdests.len();
         self.tx_epoch = tx_epoch;
         self.cold_sload_cost = cold_sload_cost;
+        self.warm_extcodesize_cost = warm_extcodesize_cost;
         self.has_tx_reads = db.tx_reads.is_some();
+        self.has_account_observers =
+            db.bal_recorder.is_some() || db.tx_reads.is_some() || db.accessed_accounts.is_some();
         self.has_access_list_slots = has_access_list_slots;
         self.db_ptr = core::ptr::from_mut(db);
     }
 
-    /// Installs a verified warm [`SlotEntry`] into the 1-entry cache atomically.
     #[inline(always)]
-    pub(crate) fn set_last_slot(
+    pub(crate) fn set_calldata(
+        &mut self,
+        ptr: *const u8,
+        len: usize,
+        back_offset: usize,
+        in_shared_memory: bool,
+    ) {
+        self.calldata_ptr = ptr;
+        self.calldata_len = len;
+        self.calldata_back_offset = back_offset;
+        self.calldata_in_shared_memory = in_shared_memory;
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_calldata(&mut self) {
+        self.calldata_ptr = core::ptr::null();
+        self.calldata_len = 0;
+        self.calldata_back_offset = 0;
+        self.calldata_in_shared_memory = false;
+    }
+
+    /// Looks up a warm, verified storage slot value in the 4-entry associative value cache.
+    #[inline(always)]
+    pub(crate) fn lookup_slot_value(&self, slot_u256: U256) -> Option<U256> {
+        let len = usize::from(self.slot_cache_len).min(TCO_SLOT_CACHE_SIZE);
+        for entry in self.slots.iter().take(len) {
+            if entry.slot_u256 == slot_u256 {
+                return Some(entry.value);
+            }
+        }
+        None
+    }
+
+    /// Returns the live `*mut SlotEntry` if `slot_u256` matches the most recently probed slot.
+    #[inline(always)]
+    pub(crate) fn match_last_slot(
+        &self,
+        slot_u256: U256,
+    ) -> Option<*mut crate::account::SlotEntry> {
+        if self.last_slot_ptr.is_null() {
+            return None;
+        }
+        let idx = usize::from(self.last_slot_idx);
+        if idx < usize::from(self.slot_cache_len)
+            && self
+                .slots
+                .get(idx)
+                .is_some_and(|entry| entry.slot_u256 == slot_u256)
+        {
+            Some(self.last_slot_ptr)
+        } else {
+            None
+        }
+    }
+
+    /// Installs or updates a verified warm [`SlotEntry`] in the 4-slot value cache and records
+    /// `slot_ptr` as the single live mutable slot pointer.
+    #[inline(always)]
+    pub(crate) fn insert_slot(
         &mut self,
         slot_u256: U256,
+        value: U256,
         slot_ptr: *mut crate::account::SlotEntry,
     ) {
         debug_assert!(!self.db_ptr.is_null());
         debug_assert!(!self.cached_to_account.is_null());
         debug_assert!(!slot_ptr.is_null());
-        self.last_slot_u256 = slot_u256;
-        self.last_slot_ptr = slot_ptr;
+        let len = usize::from(self.slot_cache_len).min(TCO_SLOT_CACHE_SIZE);
+        for (idx, entry) in self.slots.iter_mut().take(len).enumerate() {
+            if entry.slot_u256 == slot_u256 {
+                entry.value = value;
+                self.last_slot_idx = u8::try_from(idx).unwrap_or(0);
+                self.last_slot_ptr = slot_ptr;
+                return;
+            }
+        }
+        let idx = if len < TCO_SLOT_CACHE_SIZE {
+            self.slot_cache_len = u8::try_from(len.wrapping_add(1)).unwrap_or(0);
+            len
+        } else {
+            let evict = usize::from(self.slot_cache_next) & (TCO_SLOT_CACHE_SIZE - 1);
+            self.slot_cache_next =
+                u8::try_from(evict.wrapping_add(1) & (TCO_SLOT_CACHE_SIZE - 1)).unwrap_or(0);
+            evict
+        };
+        if let Some(entry) = self.slots.get_mut(idx) {
+            *entry = TcoCachedSlot { slot_u256, value };
+            self.last_slot_idx = u8::try_from(idx).unwrap_or(0);
+            self.last_slot_ptr = slot_ptr;
+        }
     }
 
-    /// Invalidates the 1-entry slot pointer before re-borrowing `account.storage.entries`.
+    /// Updates the cached value of the active `last_slot_ptr` entry after an in-place `SSTORE`.
+    #[inline(always)]
+    pub(crate) fn update_last_slot_value(&mut self, value: U256) {
+        debug_assert!(!self.last_slot_ptr.is_null());
+        if let Some(entry) = self.slots.get_mut(usize::from(self.last_slot_idx)) {
+            entry.value = value;
+        }
+    }
+
+    /// Invalidates the live mutable slot pointer before re-borrowing `account.storage.entries`,
+    /// preserving the 4-entry pure-value cache for subsequent `SLOAD` hits.
     #[inline(always)]
     pub(crate) fn clear_last_slot(&mut self) {
+        self.last_slot_ptr = core::ptr::null_mut();
+    }
+
+    /// Invalidates `cached_to_account` and `last_slot_ptr` before a read-only lookup on
+    /// `db.current_accounts_state` for another address, preserving the 4-entry pure-value cache.
+    #[inline(always)]
+    pub(crate) fn clear_account_and_last_slot_ptr(&mut self) {
+        self.cached_to_account = core::ptr::null_mut();
         self.last_slot_ptr = core::ptr::null_mut();
     }
 
     #[inline(always)]
     pub(crate) fn clear_slot_pointers(&mut self) {
         self.cached_to_account = core::ptr::null_mut();
-        self.clear_last_slot();
+        self.last_slot_ptr = core::ptr::null_mut();
+        self.slot_cache_len = 0;
+        self.slot_cache_next = 0;
     }
 
     #[inline(always)]
@@ -1082,6 +1242,7 @@ impl TcoSlotCache {
         self.db_ptr = core::ptr::null_mut();
         self.jumpdests_ptr = core::ptr::null();
         self.jumpdests_len = 0;
+        self.clear_calldata();
         self.clear_slot_pointers();
     }
 }

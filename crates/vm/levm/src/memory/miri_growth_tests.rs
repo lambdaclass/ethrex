@@ -146,6 +146,7 @@ const ENTRY: u64 = 0xA000;
 const CHILD_RETURNS: u64 = 0xB000;
 const CHILD_REVERTS: u64 = 0xC000;
 const MIDDLE: u64 = 0xD000;
+const CHILD_CALLDATA_GROW: u64 = 0xE000;
 
 /// Minimal bytecode builder.
 #[derive(Default)]
@@ -259,6 +260,35 @@ fn middle() -> Vec<u8> {
         .ret(0, 0x40)
 }
 
+/// Child called with 96 bytes of `CallData::CallerMemory`:
+/// 1. Runs Solidity's `PUSH1 0x80; PUSH1 0x40; MSTORE` cold 0->96B grow prologue.
+/// 2. Reads calldata via `PUSH0; CALLDATALOAD; PUSH1 0xE0; SHR` + `CALLDATALOAD(32)`.
+/// 3. Grows its own memory past Vec capacity via `MSTORE(0x4000)`, `MLOAD(0x8000)`, `MSTORE8(0xC000)`,
+///    re-reading `CallerMemory` via `CALLDATALOAD` and `CALLDATACOPY` after every reallocation!
+fn child_calldata_grow() -> Vec<u8> {
+    let mut bc = vec![
+        // Solidity prologue: `60 80 60 40 52` (cold 0 -> 96 B grow + shared calldata refresh)
+        0x60, 0x80, 0x60, 0x40, 0x52,
+        // Read selector from word 0: PUSH0; CALLDATALOAD; PUSH1 0xE0; SHR -> store at 0x00
+        0x5F, 0x35, 0x60, 0xE0, 0x1C, 0x5F, 0x52,
+        // Grow past Vec capacity via MSTORE at 0x4000 (reallocates shared buffer!)
+        0x60, 0x77, 0x61, 0x40, 0x00, 0x52,
+        // Read calldata word 0 and word 1 after MSTORE grow -> store at 0x20 and 0x40
+        0x5F, 0x35, 0x60, 0x20, 0x52, 0x60, 0x20, 0x35, 0x60, 0x40, 0x52,
+        // Grow again via MLOAD at 0x8000 (reallocates shared buffer!)
+        0x61, 0x80, 0x00, 0x51, 0x50,
+        // CALLDATACOPY(dst=0x60, src=0x40, len=0x20) after MLOAD grow
+        0x60, 0x20, 0x60, 0x40, 0x60, 0x60, 0x37,
+        // Grow again via MSTORE8 at 0xC000 (reallocates shared buffer!)
+        0x60, 0xAB, 0x61, 0xC0, 0x00, 0x53,
+        // CALLDATALOAD(0x20) after MSTORE8 grow -> store at 0x80
+        0x60, 0x20, 0x35, 0x60, 0x80, 0x52, // RETURN(0x00, 0xA0) (5 words = 160 bytes)
+        0x60, 0xA0, 0x5F, 0xF3,
+    ];
+    let _ = &mut bc;
+    bc
+}
+
 struct Db {
     contracts: Vec<(Address, Code)>,
 }
@@ -335,6 +365,10 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
             code(child_reverts()),
         ),
         (Address::from_low_u64_be(MIDDLE), code(middle())),
+        (
+            Address::from_low_u64_be(CHILD_CALLDATA_GROW),
+            code(child_calldata_grow()),
+        ),
     ];
     let mut db = GeneralizedDatabase::new(Arc::new(Db { contracts }));
     let gas_limit = 1_000_000;
@@ -530,4 +564,76 @@ fn nested_frames_all_see_reallocation_by_grandchild() {
         .ret(0, 0x80);
     let expected = [word(0xB0), word(0xD0), word(0xB0), word(0xA5)].concat();
     assert_all_dispatches(&entry, true, &expected);
+}
+
+#[test]
+fn caller_memory_calldata_survives_prologue_and_reallocation_grows() {
+    // ENTRY writes 3 words (96 bytes) at 0x00..0x60, calls CHILD_CALLDATA_GROW passing 0x00..0x60
+    // as CallerMemory calldata, copies 0xA0 bytes of return data into 0x80..0x120, and returns it.
+    let w0 = word(0x11);
+    let w1 = word(0x22);
+    let w2 = word(0x33);
+    let mut entry = Vec::new();
+    // MSTORE(0x00, w0), MSTORE(0x20, w1), MSTORE(0x40, w2)
+    for (off, w) in [(0x00u8, w0), (0x20, w1), (0x40, w2)] {
+        entry.push(0x7F);
+        entry.extend_from_slice(&w);
+        entry.extend_from_slice(&[0x60, off, 0x52]);
+    }
+    // CALL(gas=0x40000, addr=CHILD_CALLDATA_GROW, val=0, argsOff=0, argsLen=0x60, retOff=0x80, retLen=0xA0)
+    entry.extend_from_slice(&[
+        0x60, 0xA0, // retLen
+        0x60, 0x80, // retOff
+        0x60, 0x60, // argsLen
+        0x5F, // argsOff
+        0x5F, // value
+        0x61, 0xE0, 0x00, // addr = CHILD_CALLDATA_GROW
+        0x62, 0x04, 0x00, 0x00, // gas
+        0xF1, // CALL
+        0x50, // POP status
+        0x60, 0xA0, 0x60, 0x80, 0xF3, // RETURN(0x80, 0xA0)
+    ]);
+    let mut sel_word = [0u8; 32];
+    sel_word[28..32].copy_from_slice(&w0[..4]);
+    let expected = [sel_word, w0, w1, w2, w1].concat();
+    assert_all_dispatches(&entry, true, &expected);
+}
+
+#[test]
+fn tco_slot4_and_warm_env_queries_no_aliasing() {
+    // Exercises 4-slot SLOAD/SSTORE cache, SELFBALANCE, warm BALANCE/EXTCODESIZE/EXTCODEHASH
+    // on both self (with live last_slot_ptr) and another warm account (SENDER), plus LOG2, EXP,
+    // and 64-byte KECCAK256 in one uninterrupted TCO chain (no Stacked/Tree Borrows aliasing!).
+    let mut bc = vec![
+        // Solidity prologue `60 80 60 40 52`
+        0x60, 0x80, 0x60, 0x40, 0x52,
+        // Warm 4 slots via SSTORE: slot 0..3 = 10, 20, 30, 40
+        0x60, 10, 0x60, 0, 0x55, 0x60, 20, 0x60, 1, 0x55, 0x60, 30, 0x60, 2, 0x55, 0x60, 40, 0x60,
+        3, 0x55, // Re-read all 4 slots (hits 4-slot value cache!) + EXP(3, 4) = 81
+        0x60, 0, 0x54, 0x60, 1, 0x54, 0x01, 0x60, 2, 0x54, 0x01, 0x60, 3, 0x54, 0x01, 0x60, 4,
+        0x60, 3, 0x0A, 0x01, // + 3^4 = +81 => 181
+        // Update slot 2 via SSTORE (sets last_slot_ptr to slot 2)
+        0x60, 99, 0x60, 2, 0x55,
+        // While last_slot_ptr is live: SELFBALANCE, BALANCE(self), EXTCODESIZE(self), EXTCODEHASH(self)
+        0x47, 0x50, 0x30, 0x31, 0x50, 0x30, 0x3B, 0x50, 0x30, 0x3F, 0x50,
+        // Write again through last_slot_ptr (SSTORE slot 2 = 100) — tests disjoint `info` projection!
+        0x60, 100, 0x60, 2, 0x55,
+        // Query another warm address (SENDER = ORIGIN, pre-warmed by tx entry)
+        0x32, 0x31, 0x50, // BALANCE(origin)
+        0x32, 0x3B, 0x50, // EXTCODESIZE(origin)
+        0x32, 0x3F, 0x50, // EXTCODEHASH(origin)
+        // Re-read slot 0 and slot 2 after cross-account queries, add to accumulator
+        0x60, 0, 0x54, 0x01, // + 10 => 191
+        0x60, 2, 0x54, 0x01, // + 100 => 291
+        // Emit LOG2(0x40, 0x20, topic0=1, topic1=2)
+        0x60, 2, 0x60, 1, 0x60, 0x20, 0x60, 0x40, 0xA2,
+        // KECCAK256(0x00, 0x40) twice (miss + hit)
+        0x60, 0x40, 0x5F, 0x20, 0x50, 0x60, 0x40, 0x5F, 0x20, 0x50,
+        // Store accumulator at 0x00 and RETURN(0x00, 0x20)
+        0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+    ];
+    let _ = &mut bc;
+    let mut expected = [0u8; 32];
+    expected[30..32].copy_from_slice(&291u16.to_be_bytes());
+    assert_all_dispatches(&bc, true, &expected);
 }
