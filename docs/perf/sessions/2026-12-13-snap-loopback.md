@@ -56,8 +56,9 @@ actor runtime itself from these runs. Both builds use Spawned 0.8.0.
 
 ## Reproduction
 
-Use the benchmark-only commit `8cec51b3` for the baseline and the subsequent
-optimization commit for the candidate. Run the following for each build
+To reproduce the pre-rebase comparison, start both builds at `aff30915`
+and cherry-pick the benchmark-only commit `3424fc4d` (originally `8cec51b3`).
+For the candidate also cherry-pick `25891924`. Run the following for each build
 with the repository's pinned nightly toolchain. The server used the same
 release overrides for both builds to shorten compilation.
 

@@ -60,10 +60,13 @@ storage healing. The final healing pass still runs.
 
 ## Reproduction
 
-Use separate checkouts. For the baseline start at `8cec51b3`, which adds
-only benchmark instrumentation to `edb5c7a5`, and copy the candidate's
-`crates/networking/p2p/sync/snap_bench.rs` into that checkout to include
-the large-contract fixture. Build both with the pinned nightly compiler
+These measurements preceded the rebase onto upstream main. To recreate
+the tested sources, start separate checkouts at `aff30915`. The local
+baseline differed from that revision only by an unrelated Markdown file.
+Cherry-pick the benchmark commit `3424fc4d` on both. On the candidate,
+also cherry-pick `25891924`, `20c7f242` and `660cbdba` in that order. Copy
+the candidate's `crates/networking/p2p/sync/snap_bench.rs` to the baseline
+for the large-contract fixture. Build both with the pinned nightly compiler
 and the same overrides.
 
 ```sh
