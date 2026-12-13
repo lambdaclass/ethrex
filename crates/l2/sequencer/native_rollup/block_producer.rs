@@ -38,7 +38,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_after},
+    tasks::{ActorRef, ActorStart as _, Context, send_after},
 };
 use tracing::{debug, error, info, warn};
 
@@ -502,7 +502,7 @@ impl NativeBlockProducer {
         blockchain: Arc<Blockchain>,
     ) -> ActorRef<NativeBlockProducer> {
         let producer = Self::new(store, config, blockchain);
-        producer.start()
+        producer.spawn()
     }
 
     #[started]

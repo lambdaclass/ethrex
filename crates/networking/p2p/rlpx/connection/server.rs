@@ -76,12 +76,9 @@ use rustc_hash::FxHashMap;
 use secp256k1::{PublicKey, SecretKey};
 use spawned_concurrency::{
     actor,
-    error::ActorError,
+    error::{ActorError, ExitReason},
     protocol,
-    tasks::{
-        Actor, ActorRef, ActorStart as _, Context, Handler, send_after, send_interval,
-        spawn_listener,
-    },
+    tasks::{ActorRef, ActorStart as _, Context, Init, send_after, send_interval, spawn_listener},
 };
 use spawned_rt::tasks::BroadcastStream;
 use std::{
@@ -235,7 +232,7 @@ impl PeerConnection {
             _admission_permit: Some(admission_permit),
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 
@@ -250,7 +247,7 @@ impl PeerConnection {
             _admission_permit: None,
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 
@@ -313,7 +310,7 @@ impl PeerConnection {
             _admission_permit: None,
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 
@@ -326,7 +323,7 @@ impl PeerConnection {
             _admission_permit: None,
         };
         Self {
-            handle: connection.start(),
+            handle: connection.spawn(),
         }
     }
 
@@ -544,6 +541,8 @@ pub struct Established {
     // incremented on each Ping we send; at MAX_MISSED_PONGS the peer is considered dead
     // and dropped (catches application-dead-but-TCP-alive peers that otherwise linger).
     pub(crate) missed_pongs: u8,
+    // Set once `release_registration()` has run so `Drop` is a no-op after `close()`.
+    pub(crate) closed: bool,
 }
 
 impl Established {
@@ -652,6 +651,45 @@ impl Established {
         // The socket sink is owned by the per-connection writer task (`spawn_outbound_writer`),
         // which closes it when this `Established` is dropped (its `outbound_tx` is the only sender).
     }
+
+    /// Synchronously cancels connection-scoped tokens/timers and unregisters this
+    /// connection from the peer table and tx broadcaster. Idempotent via `self.closed`
+    /// so both `PeerConnectionServer::close()` and `Drop` (on panic or dropped init
+    /// future) release registrations without leaking entries.
+    fn release_registration(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.connection_closed.cancel();
+        self.cancel_pending_flush_timer();
+        // The peer table removes the node only if it lists this connection for it, so
+        // a duplicate connection to an already-connected node leaves the live one
+        // listed. Sent even when registration failed: a registration the peer table
+        // applied after this connection stopped waiting for it is undone here.
+        if let Err(e) = self
+            .peer_table
+            .remove_peer(self.node.node_id(), self.connection_id)
+        {
+            debug!("Failed to remove peer from table: {e}");
+        }
+        // Free the peer's tx-broadcaster index (and clear its bit across known txs)
+        // scoped to this peer-table session id so an interleaved teardown from an
+        // older connection cannot erase a live reconnect's marks.
+        if let Some(session_id) = self.broadcaster_session_id.take()
+            && let Err(e) = self
+                .tx_broadcaster
+                .remove_peer_for_connection(self.node.node_id(), session_id)
+        {
+            debug!("Failed to remove peer from tx broadcaster: {e}");
+        }
+    }
+}
+
+impl Drop for Established {
+    fn drop(&mut self) {
+        self.release_registration();
+    }
 }
 
 #[derive(Debug)]
@@ -673,8 +711,11 @@ pub struct PeerConnectionServer {
 
 #[actor(protocol = PeerConnectionServerProtocol, allow_shared_state)]
 impl PeerConnectionServer {
+    /// A failed handshake or initialisation stops the connection
+    /// (`Init::stop`). A failed start never runs `stopped()`, so a connection
+    /// that got as far as registering with the peer table releases it here.
     #[started]
-    async fn started(&mut self, ctx: &Context<Self>) {
+    async fn started(&mut self, ctx: &Context<Self>) -> Init<Self> {
         // Set a default eth version that we can update after we negotiate peer capabilities.
         // This eth version will only be used to encode & decode the initial `Hello` messages.
         let eth_version = Arc::new(RwLock::new(EthCapVersion::default()));
@@ -688,7 +729,7 @@ impl PeerConnectionServer {
             // directly in the `Established` state without running TCP handshake or
             // registering unconditional intervals.
             self.state = ConnectionState::Established(established_state);
-            return;
+            return Init::ready();
         }
         // Bound the handshake: a peer that opens TCP and then stalls must not park this
         // actor + socket forever (otherwise established sockets accumulate above the peer
@@ -703,8 +744,7 @@ impl PeerConnectionServer {
             Err(_elapsed) => {
                 debug!("Handshake timed out on RLPx connection");
                 self.state = ConnectionState::HandshakeFailed;
-                ctx.stop();
-                return;
+                return Init::stop(ExitReason::Normal);
             }
         };
         match handshake_result {
@@ -742,7 +782,8 @@ impl PeerConnectionServer {
                     METRICS.record_new_rlpx_conn_failure(reason).await;
 
                     self.state = ConnectionState::Established(Box::new(established_state));
-                    ctx.stop();
+                    self.close().await;
+                    Init::stop(ExitReason::Normal)
                 } else {
                     METRICS
                         .record_new_rlpx_conn_established(
@@ -756,6 +797,7 @@ impl PeerConnectionServer {
                     established_state.is_validated = true;
                     // New state
                     self.state = ConnectionState::Established(Box::new(established_state));
+                    Init::ready()
                 }
             }
             Err(err) => {
@@ -763,13 +805,20 @@ impl PeerConnectionServer {
                 // No connection was established so no need to perform any other action
                 debug!("Failed Handshake on RLPx connection {err}");
                 self.state = ConnectionState::HandshakeFailed;
-                ctx.stop();
+                Init::stop(ExitReason::Normal)
             }
         }
     }
 
     #[stopped]
     async fn stopped(&mut self, _ctx: &Context<Self>) {
+        self.close().await;
+    }
+
+    /// Releases an established connection: records the disconnection and
+    /// removes the peer from the peer table and the tx broadcaster. Runs from
+    /// `stopped()`, and from `started()` when initialisation fails.
+    async fn close(&mut self) {
         match std::mem::replace(&mut self.state, ConnectionState::HandshakeFailed) {
             ConnectionState::Established(mut established_state) => {
                 established_state.connection_closed.cancel();
@@ -791,26 +840,7 @@ impl PeerConnectionServer {
                         )
                         .await;
                 }
-                // The peer table removes the node only if it lists this connection for it, so
-                // a duplicate connection to an already-connected node leaves the live one
-                // listed. Sent even when registration failed: a registration the peer table
-                // applied after this connection stopped waiting for it is undone here.
-                if let Err(e) = established_state.peer_table.remove_peer(
-                    established_state.node.node_id(),
-                    established_state.connection_id,
-                ) {
-                    debug!("Failed to remove peer from table: {e}");
-                }
-                // Free the peer's tx-broadcaster index (and clear its bit across known txs)
-                // scoped to this peer-table session id so an interleaved teardown from an
-                // older connection cannot erase a live reconnect's marks.
-                if let Some(session_id) = established_state.broadcaster_session_id
-                    && let Err(e) = established_state
-                        .tx_broadcaster
-                        .remove_peer_for_connection(established_state.node.node_id(), session_id)
-                {
-                    debug!("Failed to remove peer from tx broadcaster: {e}");
-                }
+                established_state.release_registration();
                 established_state.teardown().await;
             }
             _ => {
@@ -1327,7 +1357,12 @@ where
         );
     }
 
-    let listener = ctx.clone();
+    // Use an administrative `ChildHandle::stop()` rather than `Context::stop()`:
+    // if the remote peer closes the socket while `started()` is still finishing
+    // (e.g. awaiting metrics), a self-stop (`Context::stop()`) would abort startup
+    // and skip `stopped()`, whereas `ChildHandle::stop()` lets `started()` commit
+    // readiness and immediately runs `stopped()` (`close().await`).
+    let listener = ctx.actor_ref().child_handle();
     let connection_closed = state.connection_closed.clone();
     let incoming_permits = Arc::new(Semaphore::new(MAX_BUFFERED_INCOMING_MESSAGES));
     let bounded_incoming = build_bounded_incoming_stream(
@@ -4338,6 +4373,7 @@ mod tx_announcement_tests {
             txs_sent_to_peer: 0,
             received_txs_from_peer: false,
             missed_pongs: 0,
+            closed: false,
         };
         (state, outbound_rx)
     }

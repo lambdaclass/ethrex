@@ -214,14 +214,23 @@ pub async fn start_l2(
 
     if cfg.monitor.enabled {
         let monitor_cfg = monitor_config_from(&cfg);
-        EthrexMonitor::spawn(
+        if let Err(err) = EthrexMonitor::spawn(
             shared_state.clone(),
             store.clone(),
             rollup_store.clone(),
             &monitor_cfg,
             cancellation_token.clone(),
         )
-        .await?;
+        .await
+        {
+            if let Ok(committer) = l1_committer.as_ref() {
+                let _ = committer.send(l1_committer::l1_committer_protocol::Abort);
+            }
+            if let Ok(producer) = block_producer.as_ref() {
+                let _ = producer.send(block_producer::block_producer_protocol::Abort);
+            }
+            return Err(err.into());
+        }
     }
 
     let l1_committer_handle = l1_committer.ok();

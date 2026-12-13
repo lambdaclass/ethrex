@@ -21,7 +21,7 @@ use spawned_concurrency::{
     error::ActorError,
     protocol,
     tasks::{
-        Actor, ActorStart as _, Context, Handler, send_after, send_interval, send_message_on,
+        ActorStart as _, Context, StartError, send_after, send_interval, send_message_on,
         spawn_listener,
     },
 };
@@ -74,6 +74,8 @@ pub enum DiscoveryServerError {
     CryptographyError(String),
     #[error(transparent)]
     RlpDecode(#[from] ethrex_rlp::error::RLPDecodeError),
+    #[error("Failed to start the discovery server: {0}")]
+    Start(#[from] StartError),
 }
 
 #[protocol]
@@ -193,7 +195,7 @@ impl DiscoveryServer {
             }
         }
 
-        server.start();
+        server.start().await?;
 
         Ok(())
     }

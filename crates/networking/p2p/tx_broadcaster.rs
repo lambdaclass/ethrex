@@ -13,7 +13,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_interval},
+    tasks::{ActorRef, ActorStart as _, Context, send_interval},
 };
 use tracing::{debug, error, trace};
 
@@ -265,7 +265,7 @@ impl TxBroadcaster {
             tx_broadcasting_time_interval,
         };
 
-        Ok(state.start())
+        Ok(state.spawn())
     }
 
     #[started]
