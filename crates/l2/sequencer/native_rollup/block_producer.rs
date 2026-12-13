@@ -54,7 +54,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_after},
+    tasks::{ActorRef, ActorStart as _, Context, send_after},
 };
 use tracing::{debug, error, info, warn};
 
@@ -1320,7 +1320,7 @@ impl NativeBlockProducer {
         blockchain: Arc<Blockchain>,
     ) -> ActorRef<NativeBlockProducer> {
         let producer = Self::new(store, rollup_store, config, blockchain);
-        producer.start()
+        producer.spawn()
     }
 
     #[started]
@@ -3379,7 +3379,7 @@ mod tests {
         producer.clock =
             Arc::new(move || Ok(Duration::from_secs(ticks.fetch_add(1, Ordering::SeqCst))));
         let mut watcher =
-            NativeL1Watcher::new(l1.client.clone(), CONTRACT, producer.start(), 10, 1_000);
+            NativeL1Watcher::new(l1.client.clone(), CONTRACT, producer.spawn(), 10, 1_000);
 
         // The contract is only in blocks that a reorg can replace.
         watcher.poll_l1_messages().await;
@@ -3427,7 +3427,7 @@ mod tests {
         producer.clock =
             Arc::new(move || Ok(Duration::from_secs(ticks.fetch_add(1, Ordering::SeqCst))));
         let mut watcher =
-            NativeL1Watcher::new(l1.client.clone(), CONTRACT, producer.start(), 10, 1_000);
+            NativeL1Watcher::new(l1.client.clone(), CONTRACT, producer.spawn(), 10, 1_000);
 
         for wrong in [40, 31] {
             let returned = format!("{wrong:#066x}");

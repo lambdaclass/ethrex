@@ -23,8 +23,8 @@ use spawned_concurrency::{
     error::ActorError,
     protocol,
     tasks::{
-        Actor, ActorRef, ActorStart as _, Context, Handler, send_after, send_interval,
-        send_message_on, spawn_listener,
+        ActorRef, ActorStart as _, Context, StartError, send_after, send_interval, send_message_on,
+        spawn_listener,
     },
 };
 use std::{
@@ -115,6 +115,8 @@ pub enum DiscoveryServerError {
     InvalidRecordSignature,
     #[error(transparent)]
     RlpDecode(#[from] ethrex_rlp::error::RLPDecodeError),
+    #[error("Failed to start the discovery server: {0}")]
+    Start(#[from] StartError),
 }
 
 #[protocol]
@@ -261,7 +263,7 @@ impl DiscoveryServer {
             }
         }
 
-        Ok(server.start())
+        Ok(server.start().await?)
     }
 
     #[started]
