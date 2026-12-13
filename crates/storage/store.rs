@@ -20,7 +20,7 @@ use crate::{
     journal::{FlatDiff, JournalEntry},
     layering::{
         Overlay, OverlayCf, PinnedTrieRoot, TrieLayerCache, TrieWrapper, account_leaf_key,
-        prefixed_storage_leaf_key,
+        prefixed_storage_leaf_key, storage_trie_prefix, with_prefixed_key,
     },
     recent_headers::{RECENT_HEADER_SLOTS, RecentHeaders},
     reorg_marker::{DEEP_REORG_MARKER_KEY, DeepReorgMarker},
@@ -5629,13 +5629,15 @@ impl Store {
         let mut txn = self.backend.begin_write()?;
         tokio::task::spawn_blocking(move || {
             for (address_hash, nodes) in storage_trie_nodes {
+                let prefix = storage_trie_prefix(address_hash);
                 for (node_path, node_data) in nodes {
-                    let key = apply_prefix(Some(address_hash), node_path);
-                    if node_data.is_empty() {
-                        txn.delete(STORAGE_TRIE_NODES, key.as_ref())?;
-                    } else {
-                        txn.put(STORAGE_TRIE_NODES, key.as_ref(), &node_data)?;
-                    }
+                    with_prefixed_key(Some(&prefix), node_path.as_ref(), |key| {
+                        if node_data.is_empty() {
+                            txn.delete(STORAGE_TRIE_NODES, key)
+                        } else {
+                            txn.put(STORAGE_TRIE_NODES, key, &node_data)
+                        }
+                    })?;
                 }
             }
             txn.commit()

@@ -418,10 +418,8 @@ pub async fn snap_sync(
             .current_step
             .set(CurrentStepValue::InsertingAccountRanges);
         // Read the account leafs from the files in account_state_snapshots_dir to
-        // learn which accounts hold storage and which code hashes to fetch. The
-        // account trie is built after the storage tries, so its leaves can carry
-        // reconstructed storage roots.
-        let accounts_with_storage = scan_accounts(
+        // learn which accounts hold storage and which code hashes to fetch.
+        scan_accounts(
             &mut storage_accounts,
             &account_state_snapshots_dir,
             datadir,
@@ -562,7 +560,7 @@ pub async fn snap_sync(
 
         insert_storages(
             store.clone(),
-            accounts_with_storage,
+            std::mem::take(&mut storage_accounts.snapshot_accounts),
             &account_storages_snapshots_dir,
             datadir,
         )
@@ -1359,7 +1357,7 @@ async fn scan_accounts(
     account_state_snapshots_dir: &Path,
     _: &Path,
     code_hash_collector: &mut CodeHashCollector,
-) -> Result<BTreeSet<H256>, SyncError> {
+) -> Result<(), SyncError> {
     let snapshot_files = async_fs::read_dir_paths(account_state_snapshots_dir).await?;
     for snapshot_path in snapshot_files {
         debug!("Reading account file from {snapshot_path:?}");
@@ -1385,9 +1383,7 @@ async fn scan_accounts(
         code_hash_collector.extend(code_hashes_from_snapshot);
         code_hash_collector.flush_if_needed().await?;
     }
-    Ok(BTreeSet::from_iter(
-        storage_accounts.accounts_with_storage_root.keys().copied(),
-    ))
+    Ok(())
 }
 
 /// Build the account trie from the downloaded leaves, writing each contract
@@ -1521,7 +1517,7 @@ async fn scan_accounts(
     account_state_snapshots_dir: &Path,
     datadir: &Path,
     code_hash_collector: &mut CodeHashCollector,
-) -> Result<BTreeSet<H256>, SyncError> {
+) -> Result<(), SyncError> {
     use crate::utils::get_rocksdb_temp_accounts_dir;
 
     let mut db_options = rocksdb::Options::default();
@@ -1557,9 +1553,7 @@ async fn scan_accounts(
 
     async_fs::remove_dir_all(account_state_snapshots_dir).await?;
 
-    Ok(BTreeSet::from_iter(
-        storage_accounts.accounts_with_storage_root.keys().copied(),
-    ))
+    Ok(())
 }
 
 /// Build the account trie from the ingested leaves, writing each contract
@@ -1616,12 +1610,8 @@ async fn insert_accounts(
     Ok(computed_state_root)
 }
 
-/// Build every account's storage trie from the downloaded slots and return the
-/// root each one hashes to.
-///
-/// The roots are what the account leaves are written with
-/// (see [`insert_accounts`]): the served roots come from a spread of pivots and
-/// only the reconstructed ones are consistent with the slots actually held.
+/// Merge the saved ranges for each remaining contract and build its storage
+/// trie. Complete contracts were persisted during verification.
 #[cfg(feature = "rocksdb")]
 async fn insert_storages(
     store: Store,
@@ -1671,6 +1661,11 @@ async fn insert_storages(
             self.iter.next();
             return_value
         }
+    }
+
+    if accounts_with_storage.is_empty() {
+        async_fs::remove_dir_all(account_storages_snapshots_dir).await?;
+        return Ok(BTreeMap::new());
     }
 
     let mut db_options = rocksdb::Options::default();

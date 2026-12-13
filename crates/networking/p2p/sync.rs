@@ -473,6 +473,8 @@ pub struct AccountStorageRoots {
     /// If an account has been healed, it may return to a previous state, so we just store the account
     /// in a hashset
     pub healed_accounts: HashSet<H256>,
+    /// Only contracts with ranges on disk need a second pass after download.
+    pub snapshot_accounts: std::collections::BTreeSet<H256>,
 }
 
 #[derive(thiserror::Error, Debug)]

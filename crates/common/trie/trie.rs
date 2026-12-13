@@ -65,7 +65,7 @@ pub use self::nibbles::Nibbles;
 pub use self::ordered::OrderedTrie;
 #[cfg(feature = "std")]
 pub use self::threadpool::ThreadPool;
-pub use self::verify_range::verify_range;
+pub use self::verify_range::{verify_complete_range, verify_range};
 pub use self::{
     node::{Node, NodeRef, OnceLock},
     node_hash::NodeHash,
