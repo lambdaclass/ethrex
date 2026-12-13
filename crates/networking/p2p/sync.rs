@@ -658,3 +658,6 @@ impl<T> From<SendError<T>> for SyncError {
         Self::Send(value.to_string())
     }
 }
+
+#[cfg(all(test, feature = "rocksdb"))]
+mod snap_bench;

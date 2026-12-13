@@ -46,6 +46,8 @@ pub(crate) const MIN_SCORE_CRITICAL: i64 = MIN_SCORE * 3;
 const SCORE_WEIGHT: i64 = 1;
 /// Weight for amount of requests being handled by the peer for the load balancing function.
 const REQUESTS_WEIGHT: i64 = 1;
+#[cfg(all(test, feature = "rocksdb"))]
+pub(crate) static SELECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Max amount of ongoing requests per peer.
 const MAX_CONCURRENT_REQUESTS_PER_PEER: i64 = 100;
 /// The target number of RLPx connections to reach.
@@ -944,6 +946,8 @@ impl PeerTableServer {
         msg: peer_table_server_protocol::GetBestPeer,
         ctx: &Context<Self>,
     ) -> Option<(H256, PeerConnection, RequestPermit)> {
+        #[cfg(all(test, feature = "rocksdb"))]
+        SELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (peer_id, conn) = self.do_get_best_peer(&msg.capabilities)?;
         self.peers
             .get_mut(&peer_id)
