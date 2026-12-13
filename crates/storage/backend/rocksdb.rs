@@ -597,6 +597,8 @@ pub(crate) mod batched_reads {
     }
 
     pub(crate) fn claim(slots: &AtomicUsize, max: usize) -> bool {
+        // `AtomicUsize::try_update` is not yet stabilized on older toolchains.
+        #[allow(deprecated)]
         slots
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
                 (taken < max).then_some(taken + 1)
@@ -5808,7 +5810,7 @@ pub(crate) mod tests {
                 // A batched-read thread reads the batch itself.
                 assert_eq!(
                     batched_reads::POOL.run(count, ReadLane::Foreground, || pinned(view, keys)),
-                    Some(expected.clone())
+                    Some(expected)
                 );
             }
         }
@@ -6431,7 +6433,7 @@ pub(crate) mod tests {
         // 1. Live view as the sole final DB owner (after snapshot and locked views are dropped).
         let v1_updated_clone = v1_updated.clone();
         let v2_orig_clone = v2_orig.clone();
-        let v1_orig_clone = v1_orig.clone();
+        let v1_orig_clone = v1_orig;
         std::thread::spawn(move || {
             assert_eq!(
                 live.get(STORAGE_FLATKEYVALUE, &k1).unwrap(),
@@ -8497,7 +8499,6 @@ pub(crate) mod tests {
         let new_count = 512u32;
 
         // 1. Seed a legacy Bloom-only DB with an L6 SST in STORAGE_FLATKEYVALUE (keys 0x10..).
-        let legacy_bloom_size: usize;
         {
             let (raw, _opts) = open_bloom_only_db(dir.path(), false);
             let cf = raw.cf_handle(STORAGE_FLATKEYVALUE).unwrap();
@@ -8511,8 +8512,7 @@ pub(crate) mod tests {
         let legacy_ssts = sst_files(dir.path());
         assert_eq!(legacy_ssts.len(), 1);
         let legacy_bytes = std::fs::read(legacy_ssts.iter().next().unwrap()).unwrap();
-        let (bloom_size, legacy_marker) = read_sst_filter_marker(&legacy_bytes);
-        legacy_bloom_size = bloom_size;
+        let (legacy_bloom_size, legacy_marker) = read_sst_filter_marker(&legacy_bytes);
         assert_eq!(
             legacy_marker, BLOOM_TRAILER_MARKER,
             "legacy Bloom SST must carry FastLocalBloom trailer (0xff)"

@@ -7051,6 +7051,12 @@ mod substate_pool_tests {
 /// Transaction-entry warmth kept out of the accessed set, the pooled `call_frames` buffer, and
 /// the warm/cold accounting of the CALL family.
 #[cfg(test)]
+#[allow(
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    clippy::expect_used,
+    clippy::panic
+)]
 mod tx_entry_warmth_and_call_frame_pool_tests {
     use super::*;
     use crate::call_frame::{MAX_POOLED_CALL_FRAMES, take_pooled_call_frames};

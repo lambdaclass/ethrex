@@ -873,8 +873,7 @@ impl DropQueue {
                 let est = h
                     .nodes_used()
                     .saturating_mul(2048)
-                    .min(MAX_SPECULATIVE_TRIE_HANDOFF_BYTES)
-                    .max(1);
+                    .clamp(1, MAX_SPECULATIVE_TRIE_HANDOFF_BYTES);
                 (est <= limit).then_some(est)
             },
             DeferredDropPayload::SpeculativeTrieHandoff,
@@ -23943,7 +23942,7 @@ mod fcu_pool_maintenance_tests {
         };
 
         // First push two updates for the SAME prefix: only 1 distinct prefix -> no batch mark.
-        let mut shard = ShardState::new_with_handoff(0, trie_ctx.clone(), None, false, true);
+        let mut shard = ShardState::new_with_handoff(0, trie_ctx, None, false, true);
         shard
             .inbox_carryover
             .push_back(WorkerRequest::ProcessAccount {
@@ -24285,7 +24284,6 @@ mod fcu_pool_maintenance_tests {
 
         let h1 = coord
             .try_dispatch(41)
-            .ok()
             .expect("first job dispatches before restore failure");
         assert_eq!(h1.join(), Some(42));
 

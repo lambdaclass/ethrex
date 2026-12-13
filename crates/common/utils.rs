@@ -1468,8 +1468,8 @@ mod tests {
             hybrid20[2 * p] = Some(vec![2 * p, 2 * p + 1]);
             hybrid20[2 * p + 1] = Some(vec![2 * p, 2 * p + 1]);
         }
-        for e in 12..20 {
-            hybrid20[e] = Some(vec![e]);
+        for (e, slot) in hybrid20.iter_mut().enumerate().skip(12) {
+            *slot = Some(vec![e]);
         }
         let all20: Vec<usize> = (0..20).collect();
         assert_eq!(

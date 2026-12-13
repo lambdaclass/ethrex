@@ -153,7 +153,9 @@ macro_rules! handler {
         // full handler inlined into another would bring its calls back.
         #[inline(never)]
         #[allow(
+            unknown_lints,
             clippy::extra_unused_type_parameters,
+            clippy::large_unopt_stack_frames,
             clippy::too_many_arguments,
             unreachable_code,
             unused_assignments,
@@ -2008,6 +2010,7 @@ impl<'c> Frame<'c> {
     /// [`Frame::run_with`]: runs the frame from its saved registers until it halts. On ZisK the
     /// first handler's call is the run's only call, and every later opcode is reached by a jump;
     /// on the host this loop is the trampoline.
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub(super) fn drive<F: Fork, H: Host>(&mut self, host: &mut H) -> Halt {
         // A frame starting (at `pc` 0) may run for another host than its last run's: its words
         // go. A frame resuming after a child, past the CALL or CREATE that spawned it, keeps
