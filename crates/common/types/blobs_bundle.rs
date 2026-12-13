@@ -270,8 +270,9 @@ impl BlobsBundle {
         if blob_count > max_blobs_per_block(fork) {
             return Err(BlobsBundleError::MaxBlobsExceeded);
         }
-        // The elided form only exists on eth/72 (Osaka+) with the cell-proof wrapper.
-        if self.version == 0 || fork < Fork::Osaka {
+        // The elided form only exists on eth/72 (Osaka+) with the cell-proof wrapper,
+        // version 1, the only version `validate_cheap` accepts from Osaka on.
+        if self.version != 1 || fork < Fork::Osaka {
             return Err(BlobsBundleError::InvalidBlobVersionForFork);
         }
         if blob_count != tx.blob_versioned_hashes.len()
@@ -729,5 +730,40 @@ mod tests {
             blobs_bundle.validate(&tx, crate::types::Fork::Amsterdam),
             Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
         ));
+    }
+
+    // From Osaka on, wrapper version 1 (cell proofs) is the only valid one, whether the
+    // bundle arrives with its blobs or elided.
+    #[test]
+    #[cfg(feature = "c-kzg")]
+    fn elided_bundle_with_version_other_than_1_should_fail_on_osaka() {
+        let blob = crate::types::blobs_bundle::blob_from_bytes("Im a Blob".as_bytes().into())
+            .expect("Failed to create blob");
+
+        let mut blobs_bundle = crate::types::BlobsBundle::create_from_blobs(&vec![blob], Some(1))
+            .expect("Failed to create blobs bundle");
+
+        let tx = crate::types::transaction::EIP4844Transaction {
+            nonce: 3,
+            gas: 15_000_000,
+            to: crate::Address::from_low_u64_be(1),
+            blob_versioned_hashes: blobs_bundle.generate_versioned_hashes(),
+            ..Default::default()
+        };
+
+        // eth/72 elided form: commitments and cell proofs, no blobs.
+        blobs_bundle.blobs.clear();
+        assert!(matches!(
+            blobs_bundle.validate_elided(&tx, crate::types::Fork::Osaka),
+            Ok(())
+        ));
+
+        for version in [0, 2, u8::MAX] {
+            blobs_bundle.version = version;
+            assert!(matches!(
+                blobs_bundle.validate_elided(&tx, crate::types::Fork::Osaka),
+                Err(crate::types::BlobsBundleError::InvalidBlobVersionForFork)
+            ));
+        }
     }
 }
