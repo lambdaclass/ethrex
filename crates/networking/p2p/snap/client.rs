@@ -21,10 +21,7 @@ use crate::{
         AccountStorageRoots, SnapBlockSyncState, block_is_stale, code_collector::CodeHashCollector,
         update_pivot,
     },
-    utils::{
-        AccountsWithStorage, dump_accounts_to_file, dump_storages_to_file,
-        get_account_state_snapshot_file, get_account_storages_snapshot_file,
-    },
+    utils::{dump_accounts_to_file, get_account_state_snapshot_file},
 };
 use bytes::Bytes;
 use ethrex_common::{
@@ -36,7 +33,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
 use ethrex_trie::Nibbles;
-use ethrex_trie::{Node, TrieNode, verify_complete_range, verify_range};
+use ethrex_trie::{Node, TrieNode, verify_range, verify_range_with_nodes};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::Path,
@@ -87,19 +84,84 @@ pub struct RequestStorageTrieNodesError {
     pub source: SnapError,
 }
 
-/// Complete contracts already have all the verified nodes needed on disk.
-/// An interval must instead be merged with the other ranges of its contract.
-enum VerifiedStorage {
-    Complete { slots: usize, nodes: Vec<TrieNode> },
-    Range(Vec<(H256, U256)>),
+/// An authenticated storage response. Only the last contract in a bulk
+/// request can have a partial trie.
+struct VerifiedStorage {
+    slots: usize,
+    nodes: Vec<TrieNode>,
+    range_end: Option<H256>,
 }
 
 impl VerifiedStorage {
     fn len(&self) -> usize {
-        match self {
-            Self::Complete { slots, .. } => *slots,
-            Self::Range(slots) => slots.len(),
+        self.slots
+    }
+}
+
+/// Proof branches can name children that have not arrived yet. Healing
+/// assumes every stored parent has all its children. Hold boundary nodes
+/// until a contract downloaded from zero finishes on this same pivot.
+/// On pivot rotation, memory pressure or a proof-only response, discard
+/// the deferred parents and let normal storage healing fill the gaps.
+#[derive(Default)]
+struct RangeBoundaries {
+    pending: HashMap<usize, BTreeMap<Nibbles, Vec<u8>>>,
+    count: usize,
+}
+
+impl RangeBoundaries {
+    fn take(&mut self, index: usize) -> Option<BTreeMap<Nibbles, Vec<u8>>> {
+        let edges = self.pending.remove(&index)?;
+        self.count -= edges.len();
+        Some(edges)
+    }
+
+    fn stage(
+        &mut self,
+        index: usize,
+        start: H256,
+        end: H256,
+        done: bool,
+        mut nodes: Vec<TrieNode>,
+    ) -> Vec<TrieNode> {
+        // Bound the aggregate number of retained edge nodes across contracts.
+        // An RLP branch with 16 hash references is about 530 bytes.
+        const MAX_EDGES: usize = 128 * 1024;
+        if nodes.is_empty() {
+            self.take(index);
+            return nodes;
         }
+        if start.is_zero() {
+            self.pending.entry(index).or_default();
+        }
+        let left = Nibbles::from_bytes(&start.0);
+        let right = Nibbles::from_bytes(&end.0);
+        let mut pending = self.pending.get_mut(&index);
+        nodes.retain_mut(|(path, bytes)| {
+            let lo = path.compare_prefix(&left);
+            let hi = path.compare_prefix(&right);
+            if lo.is_lt() || hi.is_gt() {
+                // Peers may overrun an interval by a leaf. Its owner will
+                // supply it, potentially under a different pivot.
+                return false;
+            }
+            if lo.is_eq() || hi.is_eq() {
+                if let Some(edges) = &mut pending
+                    && edges.insert(path.clone(), std::mem::take(bytes)).is_none()
+                {
+                    self.count += 1;
+                }
+                // Invalidate any older parent before healing can trust it.
+                bytes.clear();
+            }
+            true
+        });
+        if self.count > MAX_EDGES {
+            self.take(index);
+        } else if done && let Some(edges) = self.take(index) {
+            nodes.extend(edges);
+        }
+        nodes
     }
 }
 
@@ -161,12 +223,18 @@ async fn write_verified_storage(
     mut batches: tokio::sync::mpsc::Receiver<StorageBatch>,
 ) -> Result<(), SnapError> {
     while let Some(mut batch) = batches.recv().await {
-        // Each account appears once. Group adjacent database keys to keep
-        // the memtable writes local even when peers respond out of order.
-        batch.updates.sort_unstable_by_key(|(account, _)| *account);
+        METRICS
+            .storage_tries_insert_start_time
+            .lock()
+            .await
+            .get_or_insert_with(SystemTime::now);
+        // Preserve write order within an account. Deferred parents must
+        // follow invalidations from all fragments in this batch.
+        batch.updates.sort_by_key(|(account, _)| *account);
         store.write_storage_trie_nodes_batch(batch.updates).await?;
         METRICS.storage_leaves_inserted.inc_by(batch.slots as u64);
     }
+    *METRICS.storage_tries_insert_end_time.lock().await = Some(SystemTime::now());
     Ok(())
 }
 
@@ -652,30 +720,31 @@ pub async fn request_bytecodes(
     Ok(Some(all_bytecodes))
 }
 
-/// Download one pivot's storage ranges. Persist complete tries and leave
-/// partial ranges in snapshot files. Returns the next snapshot index.
+/// Download one pivot's storage ranges. This entry point preserves the
+/// snapshot index for callers using the file-based API.
 pub async fn request_storage_ranges(
     peers: &mut PeerHandler,
     account_storage_roots: &mut AccountStorageRoots,
-    account_storages_snapshots_dir: &Path,
+    _: &Path,
     chunk_index: u64,
     pivot_header: &mut BlockHeader,
     store: Store,
 ) -> Result<u64, SnapError> {
-    // Keep at most one batch queued behind the active commit. Always
-    // join the writer before healing, changing pivots, or returning an error.
+    stream_storage_ranges(peers, account_storage_roots, pivot_header, &store).await?;
+    Ok(chunk_index)
+}
+
+pub(crate) async fn stream_storage_ranges(
+    peers: &mut PeerHandler,
+    account_storage_roots: &mut AccountStorageRoots,
+    pivot_header: &BlockHeader,
+    store: &Store,
+) -> Result<(), SnapError> {
+    // Drain the bounded writer before changing pivot or starting healing.
     let (writer, batches) = tokio::sync::mpsc::channel(1);
     let (download, written) = tokio::join!(
-        download_storage_ranges(
-            peers,
-            account_storage_roots,
-            account_storages_snapshots_dir,
-            chunk_index,
-            pivot_header,
-            &store,
-            writer
-        ),
-        write_verified_storage(&store, batches),
+        download_storage_ranges(peers, account_storage_roots, pivot_header, store, writer),
+        write_verified_storage(store, batches),
     );
     written?;
     download
@@ -684,12 +753,10 @@ pub async fn request_storage_ranges(
 async fn download_storage_ranges(
     peers: &mut PeerHandler,
     account_storage_roots: &mut AccountStorageRoots,
-    account_storages_snapshots_dir: &Path,
-    mut chunk_index: u64,
-    pivot_header: &mut BlockHeader,
+    pivot_header: &BlockHeader,
     store: &Store,
     writer: tokio::sync::mpsc::Sender<StorageBatch>,
-) -> Result<u64, SnapError> {
+) -> Result<(), SnapError> {
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingStorageRanges);
@@ -799,52 +866,14 @@ async fn download_storage_ranges(
         tokio::sync::mpsc::channel::<StorageTaskResult>(MAX_STORAGE_RESPONSES);
     let mut outstanding = 0usize;
 
-    // channel to send the result of dumping storages
-    let mut disk_joinset: tokio::task::JoinSet<Result<(), DumpError>> = tokio::task::JoinSet::new();
-
     let mut task_count = tasks_queue_not_started.len();
     let mut completed_tasks = 0;
-
     let mut accounts_done = HashSet::new();
-    // Maps storage root to vector of hashed addresses matching that root and
-    // vector of hashed storage keys and storage values.
-    let mut current_account_storages: BTreeMap<H256, AccountsWithStorage> = BTreeMap::new();
-
+    let mut boundaries = RangeBoundaries::default();
     let mut peers_busy = false;
     let mut verified = StorageBatch::default();
-    let mut buffered_bytes = 0;
     debug!("Starting request_storage_ranges loop");
     loop {
-        if buffered_bytes > RANGE_FILE_CHUNK_SIZE {
-            buffered_bytes = 0;
-            let current_account_storages = std::mem::take(&mut current_account_storages);
-            let snapshot = current_account_storages.into_values().collect::<Vec<_>>();
-
-            async_fs::ensure_dir_exists(account_storages_snapshots_dir).await?;
-
-            let account_storages_snapshots_dir_cloned =
-                account_storages_snapshots_dir.to_path_buf();
-            if !disk_joinset.is_empty() {
-                debug!("Writing to disk");
-                disk_joinset
-                    .join_next()
-                    .await
-                    .expect("Shouldn't be empty")
-                    .expect("Shouldn't have a join error")
-                    .inspect_err(|err| error!("Failed to dump storage snapshot to file: {err:?}"))
-                    .map_err(SnapError::from)?;
-            }
-            disk_joinset.spawn(async move {
-                let path = get_account_storages_snapshot_file(
-                    &account_storages_snapshots_dir_cloned,
-                    chunk_index,
-                );
-                dump_storages_to_file(&path, snapshot)
-            });
-
-            chunk_index += 1;
-        }
-
         if completed_tasks >= task_count {
             break;
         }
@@ -971,107 +1000,46 @@ async fn download_storage_ranges(
                         .ok_or(SnapError::NoAccountStorages)?
                         .max(1);
                     let storage_density = start_hash_u256 / slot_count;
-
-                    let slots_per_chunk = U256::from(10000);
-                    let chunk_size = storage_density
-                        .checked_mul(slots_per_chunk)
-                        .unwrap_or(U256::MAX);
-
-                    let chunk_count = usize::try_from(missing_storage_range / chunk_size)
+                    let target_width = storage_density
+                        .saturating_mul(U256::from(10_000))
+                        .max(U256::one());
+                    let chunk_count = usize::try_from(missing_storage_range / target_width)
                         .unwrap_or(ACCOUNT_RANGE_CHUNK_COUNT)
-                        .max(1);
+                        .clamp(1, ACCOUNT_RANGE_CHUNK_COUNT);
+                    let chunk_size = missing_storage_range / chunk_count;
 
                     let first_acc_hash = *accounts_by_root_hash[remaining_start]
                         .1
                         .first()
                         .ok_or(SnapError::InternalError("Empty accounts vector".to_owned()))?;
 
-                    let maybe_old_intervals = account_storage_roots
+                    let (served_root, intervals) = account_storage_roots
                         .accounts_with_storage_root
-                        .get(&first_acc_hash);
-
-                    if let Some((_, old_intervals)) = maybe_old_intervals {
-                        if !old_intervals.is_empty() {
-                            for (start_hash, end_hash) in old_intervals {
-                                let task = StorageTask {
-                                    start_index: remaining_start,
-                                    end_index: remaining_start + 1,
-                                    start_hash: *start_hash,
-                                    end_hash: Some(*end_hash),
-                                };
-
-                                tasks_queue_not_started.push_back(task);
-                                task_count += 1;
-                            }
-                        } else {
-                            // TODO: DRY
-                            account_storage_roots
-                                .accounts_with_storage_root
-                                .insert(first_acc_hash, (None, vec![]));
-                            let (_, intervals) = account_storage_roots
-                                    .accounts_with_storage_root
-                                    .get_mut(&first_acc_hash)
-                                    .ok_or(SnapError::InternalError("Tried to get the old download intervals for an account but did not find them".to_owned()))?;
-
-                            for i in 0..chunk_count {
-                                let start_hash_u256 = start_hash_u256 + chunk_size * i;
-                                let start_hash = H256::from_uint(&start_hash_u256);
-                                let end_hash = if i == chunk_count - 1 {
-                                    HASH_MAX
-                                } else {
-                                    let end_hash_u256 = start_hash_u256
-                                        .checked_add(chunk_size)
-                                        .unwrap_or(U256::MAX);
-                                    H256::from_uint(&end_hash_u256)
-                                };
-
-                                let task = StorageTask {
-                                    start_index: remaining_start,
-                                    end_index: remaining_start + 1,
-                                    start_hash,
-                                    end_hash: Some(end_hash),
-                                };
-
-                                intervals.push((start_hash, end_hash));
-
-                                tasks_queue_not_started.push_back(task);
-                                task_count += 1;
-                            }
-                            debug!("Split big storage account into {chunk_count} chunks.");
-                        }
-                    } else {
-                        account_storage_roots
-                            .accounts_with_storage_root
-                            .insert(first_acc_hash, (None, vec![]));
-                        let (_, intervals) = account_storage_roots
-                                .accounts_with_storage_root
-                                .get_mut(&first_acc_hash)
-                                .ok_or(SnapError::InternalError("Tried to get the old download intervals for an account but did not find them".to_owned()))?;
-
+                        .entry(first_acc_hash)
+                        .or_default();
+                    if intervals.is_empty() {
+                        *served_root = None;
+                        // Bounds are inclusive. Adjacent workers must never
+                        // own the same slot, even across a pivot rotation.
                         for i in 0..chunk_count {
-                            let start_hash_u256 = start_hash_u256 + chunk_size * i;
-                            let start_hash = H256::from_uint(&start_hash_u256);
-                            let end_hash = if i == chunk_count - 1 {
-                                HASH_MAX
+                            let start = start_hash_u256 + chunk_size * i;
+                            let end = if i + 1 == chunk_count {
+                                U256::MAX
                             } else {
-                                let end_hash_u256 =
-                                    start_hash_u256.checked_add(chunk_size).unwrap_or(U256::MAX);
-                                H256::from_uint(&end_hash_u256)
+                                start + chunk_size - 1
                             };
-
-                            let task = StorageTask {
-                                start_index: remaining_start,
-                                end_index: remaining_start + 1,
-                                start_hash,
-                                end_hash: Some(end_hash),
-                            };
-
-                            intervals.push((start_hash, end_hash));
-
-                            tasks_queue_not_started.push_back(task);
-                            task_count += 1;
+                            intervals.push((H256::from_uint(&start), H256::from_uint(&end)));
                         }
                         debug!("Split big storage account into {chunk_count} chunks.");
+                    }
+                    for &(start_hash, end_hash) in intervals.iter() {
+                        tasks_queue_not_started.push_back(StorageTask {
+                            start_index: remaining_start,
+                            end_index: remaining_start + 1,
+                            start_hash,
+                            end_hash: Some(end_hash),
+                        });
+                        task_count += 1;
                     }
                 }
             } else if let Some(hash_end) = hash_end {
@@ -1103,16 +1071,6 @@ async fn download_storage_ranges(
                 peers.peer_table.record_failure(peer_id)?;
                 continue;
             }
-            if let Some(hash_end) = hash_end {
-                // This is a big storage account, and the range might be empty
-                if let VerifiedStorage::Range(slots) = &account_storages[0]
-                    && slots.len() == 1
-                    && slots[0].0 > hash_end
-                {
-                    continue;
-                }
-            }
-
             peers.peer_table.record_success(peer_id)?;
 
             let n_storages = account_storages.len();
@@ -1143,29 +1101,32 @@ async fn download_storage_ranges(
             // here so a late reply from a stale pivot cannot race
             // the next round or the final healing pass.
             for (i, storage) in account_storages.into_iter().enumerate() {
-                let (root, accounts) = &accounts_by_root_hash[start_index + i];
-                match storage {
-                    VerifiedStorage::Complete { nodes, slots } => {
-                        verified.push(&writer, accounts, nodes, slots).await?;
+                let index = start_index + i;
+                let accounts = &accounts_by_root_hash[index].1;
+                let nodes = if let Some(last) = storage.range_end {
+                    if storage.nodes.is_empty() {
+                        // An exact singleton proof can verify a value without
+                        // reconstructing its trie path. Healing must supply it.
+                        account_storage_roots
+                            .healed_accounts
+                            .extend(accounts.iter().copied());
                     }
-                    VerifiedStorage::Range(slots) => {
-                        buffered_bytes += 64 * slots.len();
-                        current_account_storages
-                            .entry(*root)
-                            .or_insert_with(|| {
-                                account_storage_roots
-                                    .snapshot_accounts
-                                    .extend(accounts.iter().copied());
-                                buffered_bytes += 32 * accounts.len();
-                                AccountsWithStorage {
-                                    accounts: accounts.clone(),
-                                    storages: Vec::new(),
-                                }
-                            })
-                            .storages
-                            .extend(slots);
-                    }
-                }
+                    let done = accounts
+                        .iter()
+                        .all(|account| accounts_done.contains(account));
+                    boundaries.stage(
+                        index,
+                        task_start_hash,
+                        last.min(hash_end.unwrap_or(HASH_MAX)),
+                        done,
+                        storage.nodes,
+                    )
+                } else {
+                    storage.nodes
+                };
+                verified
+                    .push(&writer, accounts, nodes, storage.slots)
+                    .await?;
             }
         }
 
@@ -1226,34 +1187,11 @@ async fn download_storage_ranges(
     }
 
     verified.flush(&writer).await?;
-    {
-        let snapshot = current_account_storages.into_values().collect::<Vec<_>>();
-
-        async_fs::ensure_dir_exists(account_storages_snapshots_dir).await?;
-
-        let path = get_account_storages_snapshot_file(account_storages_snapshots_dir, chunk_index);
-        dump_storages_to_file(&path, snapshot).map_err(|_| {
-            SnapError::SnapshotDir(format!(
-                "Failed to write storage snapshot chunk {}",
-                chunk_index
-            ))
-        })?;
-    }
-    disk_joinset
-        .join_all()
-        .await
-        .into_iter()
-        .map(|result| {
-            result.inspect_err(|err| error!("Failed to dump storage snapshot to file: {err:?}"))
-        })
-        .collect::<Result<Vec<()>, DumpError>>()
-        .map_err(SnapError::from)?;
-
     account_storage_roots
         .accounts_with_storage_root
         .retain(|account, _| !accounts_done.contains(account));
 
-    Ok(chunk_index + 1)
+    Ok(())
 }
 
 /// Requests state trie nodes at the given paths from an already-selected peer.
@@ -1535,43 +1473,32 @@ async fn request_storage_ranges_worker(
                 }
             };
 
-            // Only the last account can carry an edge proof. Interval
-            // requests always stay on the snapshot path, even if a peer
-            // returns the entire contract without a proof.
             let edge = if i == last_slot_index {
                 proof.as_slice()
             } else {
                 &[]
             };
-            if edge.is_empty() && task.end_hash.is_none() {
-                let Ok(nodes) = verify_complete_range(storage_root, &hashed_keys, &encoded_values)
-                else {
-                    validation_failed = true;
-                    break;
-                };
-                account_storages.push(VerifiedStorage::Complete {
-                    slots: hashed_keys.len(),
-                    nodes,
-                });
+            let Ok((more, nodes)) = verify_range_with_nodes(
+                storage_root,
+                &start_hash,
+                &hashed_keys,
+                &encoded_values,
+                edge,
+            ) else {
+                validation_failed = true;
+                break;
+            };
+            should_continue = more;
+            let range_end = if edge.is_empty() && task.end_hash.is_none() {
+                None
             } else {
-                let Ok(sc) = verify_range(
-                    storage_root,
-                    &start_hash,
-                    &hashed_keys,
-                    &encoded_values,
-                    edge,
-                ) else {
-                    validation_failed = true;
-                    break;
-                };
-                should_continue = sc;
-                account_storages.push(VerifiedStorage::Range(
-                    next_account_slots
-                        .into_iter()
-                        .map(|slot| (slot.hash, slot.data))
-                        .collect(),
-                ));
-            }
+                hashed_keys.last().copied()
+            };
+            account_storages.push(VerifiedStorage {
+                slots: hashed_keys.len(),
+                nodes,
+                range_end,
+            });
         }
 
         if validation_failed {
@@ -1579,19 +1506,8 @@ async fn request_storage_ranges_worker(
         }
 
         let (remaining_start, remaining_end, remaining_start_hash) = if should_continue {
-            let last_account_storage = match account_storages.last() {
-                Some(VerifiedStorage::Range(storage)) => storage,
-                _ => {
-                    error!("Missing partial storage range");
-                    break 'outcome retry_outcome();
-                }
-            };
-            let (last_hash, _) = match last_account_storage.last() {
-                Some(last_hash) => last_hash,
-                None => {
-                    error!("No last hash found, this shouldn't happen");
-                    break 'outcome retry_outcome();
-                }
+            let Some(last_hash) = account_storages.last().and_then(|s| s.range_end) else {
+                break 'outcome retry_outcome();
             };
             let next_hash_u256 = U256::from_big_endian(&last_hash.0).saturating_add(1.into());
             let next_hash = H256::from_uint(&next_hash_u256);
@@ -1628,7 +1544,113 @@ async fn request_storage_ranges_worker(
 mod tests {
     use super::*;
     use ethrex_storage::EngineType;
-    use ethrex_trie::Trie;
+    use ethrex_trie::{Trie, verify_complete_range};
+
+    fn verified_fragment(
+        trie: &Trie,
+        root: H256,
+        start: H256,
+        keys: &[H256],
+        values: &[Vec<u8>],
+    ) -> Vec<TrieNode> {
+        let mut proof = trie.get_proof(&start.0).expect("left proof");
+        proof.extend(
+            trie.get_proof(&keys.last().expect("keys").0)
+                .expect("right proof"),
+        );
+        let (more, nodes) =
+            verify_range_with_nodes(root, &start, keys, values, &proof).expect("valid range");
+        assert_eq!(
+            more,
+            verify_range(root, &start, keys, values, &proof).expect("verify")
+        );
+        nodes
+    }
+
+    #[tokio::test]
+    async fn split_storage_out_of_order_reopens_without_healing() {
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let accounts = [H256::repeat_byte(1), H256::repeat_byte(2)];
+        let mut trie = Trie::empty_in_memory();
+        let keys = (1..=96u64)
+            .map(|i| H256::from_low_u64_be(i * 2))
+            .collect::<Vec<_>>();
+        let values = (1..=96u8).map(|i| vec![i; 32]).collect::<Vec<_>>();
+        for (key, value) in keys.iter().zip(&values) {
+            trie.insert(key.0.to_vec(), value.clone()).expect("insert");
+        }
+        let root = trie.hash_no_commit(&NativeCrypto);
+        let mut boundaries = RangeBoundaries::default();
+        // The middle request arrives last. The server also returns the first
+        // slot beyond its inclusive limit, as permitted by snap/1.
+        for (first, stop, start, end, done) in [
+            (0, 32, 0, 64, false),
+            (64, 96, 130, 192, false),
+            (32, 65, 65, 129, true),
+        ] {
+            let start = H256::from_low_u64_be(start);
+            let nodes =
+                verified_fragment(&trie, root, start, &keys[first..stop], &values[first..stop]);
+            let nodes = boundaries.stage(0, start, H256::from_low_u64_be(end), done, nodes);
+            assert_eq!(
+                nodes
+                    .iter()
+                    .any(|(path, data)| path.is_empty() && !data.is_empty()),
+                done
+            );
+            let (writer, batches) = tokio::sync::mpsc::channel(1);
+            let mut batch = StorageBatch::default();
+            batch
+                .push(&writer, &accounts, nodes, stop - first)
+                .await
+                .expect("add");
+            batch.flush(&writer).await.expect("flush");
+            drop(writer);
+            write_verified_storage(&store, batches)
+                .await
+                .expect("write");
+        }
+        assert_eq!(boundaries.count, 0);
+        for account in accounts {
+            let stored = store.open_direct_storage_trie(account, root).expect("open");
+            for (key, value) in keys.iter().zip(&values) {
+                assert_eq!(stored.get(&key.0).expect("read").as_ref(), Some(value));
+            }
+            stored.validate().expect("complete trie");
+        }
+    }
+
+    #[test]
+    fn resumed_storage_never_publishes_partial_ancestors() {
+        let root_node = (Nibbles::default(), vec![1]);
+        let interior = (Nibbles::from_slice(&[10]), vec![2]);
+        let mut first = RangeBoundaries::default();
+        first.stage(
+            0,
+            H256::zero(),
+            H256::repeat_byte(0x70),
+            false,
+            vec![root_node.clone()],
+        );
+        assert_eq!(first.count, 1);
+        // Each pivot creates its own boundary set. The second one starts
+        // mid-contract and may only persist fully covered subtrees.
+        let mut next = RangeBoundaries::default();
+        let updates = next.stage(
+            0,
+            H256::repeat_byte(0x71),
+            HASH_MAX,
+            true,
+            vec![root_node, interior.clone()],
+        );
+        assert!(updates.contains(&interior));
+        assert!(
+            updates
+                .iter()
+                .all(|(path, data)| !path.is_empty() || data.is_empty())
+        );
+        assert_eq!(next.count, 0);
+    }
 
     #[tokio::test]
     async fn shared_storage_root_is_persisted_under_each_account() {

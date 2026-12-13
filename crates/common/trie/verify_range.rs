@@ -51,18 +51,38 @@ pub fn verify_complete_range(
     keys: &[H256],
     values: &[ValueRLP],
 ) -> Result<Vec<TrieNode>, TrieError> {
+    let mut nodes = Vec::new();
+    verify_full_trie(root, keys, values, &mut nodes, true)?;
+    Ok(nodes)
+}
+
+fn verify_full_trie(
+    root: H256,
+    keys: &[H256],
+    values: &[ValueRLP],
+    nodes: &mut Vec<TrieNode>,
+    flat_rows: bool,
+) -> Result<(), TrieError> {
     validate_leaves(keys, values)?;
     let mut trie = Trie::stateless();
     for (key, value) in keys.iter().zip(values) {
         trie.insert(key.0.to_vec(), value.clone())?;
     }
-    let (hash, nodes) = trie.collect_changes_since_last_hash(&NativeCrypto);
+    let hash = if flat_rows || keys.is_empty() {
+        let (hash, rows) = trie.collect_changes_since_last_hash(&NativeCrypto);
+        *nodes = rows;
+        hash
+    } else {
+        trie.root
+            .commit_range_nodes(nodes, &NativeCrypto)
+            .finalize(&NativeCrypto)
+    };
     if hash != root {
         return Err(TrieError::Verify(format!(
             "invalid proof, expected root hash {root}, got  {hash}",
         )));
     }
-    Ok(nodes)
+    Ok(())
 }
 
 /// Verifies that the key value range belongs to the trie with the given root given the edge proofs for the range
@@ -74,8 +94,40 @@ pub fn verify_range(
     values: &[ValueRLP],
     proof: &[Vec<u8>],
 ) -> Result<bool, TrieError> {
+    verify_range_inner(root, left_bound, keys, values, proof, None)
+}
+
+/// Verify a range and retain the encoded nodes built while checking the root.
+/// The boolean indicates more keys to the right. Nodes on either boundary
+/// can reference missing children and must not be published as complete
+/// subtrees until those children are available. Proof-only checks (an empty
+/// range or a single key exactly at the left bound) yield no nodes.
+pub fn verify_range_with_nodes(
+    root: H256,
+    left_bound: &H256,
+    keys: &[H256],
+    values: &[ValueRLP],
+    proof: &[Vec<u8>],
+) -> Result<(bool, Vec<TrieNode>), TrieError> {
+    let mut nodes = Vec::new();
+    let more = verify_range_inner(root, left_bound, keys, values, proof, Some(&mut nodes))?;
+    Ok((more, nodes))
+}
+
+fn verify_range_inner(
+    root: H256,
+    left_bound: &H256,
+    keys: &[H256],
+    values: &[ValueRLP],
+    proof: &[Vec<u8>],
+    output: Option<&mut Vec<TrieNode>>,
+) -> Result<bool, TrieError> {
     if proof.is_empty() {
-        verify_complete_range(root, keys, values)?;
+        if let Some(nodes) = output {
+            verify_full_trie(root, keys, values, nodes, false)?;
+        } else {
+            verify_complete_range(root, keys, values)?;
+        }
         return Ok(false);
     }
     validate_leaves(keys, values)?;
@@ -143,8 +195,15 @@ pub fn verify_range(
         trie.insert(partial_path, external_ref)?;
     }
 
-    // Check that the hash is the one we expected (aka the trie was properly reconstructed from the edge proofs and the range)
-    let hash = trie.hash(&NativeCrypto);
+    // Collect while hashing. A prior hash pass would mark the nodes clean.
+    let hash = if let Some(output) = output {
+        trie.0
+            .root
+            .commit_range_nodes(output, &NativeCrypto)
+            .finalize(&NativeCrypto)
+    } else {
+        trie.hash(&NativeCrypto)
+    };
     if hash != root {
         return Err(TrieError::Verify(format!(
             "invalid proof, expected root hash {root}, got  {hash}",
@@ -384,6 +443,42 @@ mod complete_tests {
             assert_eq!(reopened.get(key.as_bytes()).expect("get"), Some(value));
         }
         assert!(verify_complete_range(root, &keys[..2], &[vec![1], vec![2]]).is_err());
+    }
+
+    #[test]
+    fn range_nodes_require_a_valid_proof_and_omit_flat_rows() {
+        let keys = [
+            H256::repeat_byte(0x11),
+            H256::repeat_byte(0x22),
+            H256::repeat_byte(0x33),
+        ];
+        let values = [vec![1; 32], vec![2; 32], vec![3; 32]];
+        let mut trie = Trie::empty_in_memory();
+        for (key, value) in keys.iter().zip(&values) {
+            trie.insert(key.0.to_vec(), value.clone()).expect("insert");
+        }
+        let root = trie.hash_no_commit(&NativeCrypto);
+        let start = H256::zero();
+        let mut proof = trie.get_proof(&start.0).expect("left proof");
+        proof.extend(trie.get_proof(&keys[1].0).expect("right proof"));
+        let (more, nodes) = verify_range_with_nodes(root, &start, &keys[..2], &values[..2], &proof)
+            .expect("valid partial range");
+        assert!(more);
+        assert!(!nodes.is_empty());
+        assert!(nodes.iter().all(|(path, _)| !path.is_leaf()));
+        let bad_values = [values[0].clone(), vec![42; 32]];
+        assert!(verify_range_with_nodes(root, &start, &keys[..2], &bad_values, &proof).is_err());
+        assert!(verify_range_with_nodes(root, &start, &keys[..2], &values[..2], &[]).is_err());
+
+        let (more, nodes) =
+            verify_range_with_nodes(root, &start, &keys, &values, &[]).expect("full range");
+        assert!(!more);
+        assert!(nodes.iter().all(|(path, _)| !path.is_leaf()));
+        let db = InMemoryTrieDB::new_empty();
+        db.put_batch(nodes).expect("persist");
+        Trie::open(Box::new(db), root)
+            .validate()
+            .expect("complete trie");
     }
 
     #[test]

@@ -3,10 +3,8 @@
 //! This module contains the logic for snap synchronization mode where state is
 //! fetched via snap p2p requests while blocks and receipts are fetched in parallel.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
-#[cfg(feature = "rocksdb")]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
@@ -20,8 +18,6 @@ use ethrex_common::{
 #[cfg(not(feature = "rocksdb"))]
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
-#[cfg(feature = "rocksdb")]
-use ethrex_trie::Trie;
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use tracing::{debug, error, info, warn};
 
@@ -31,13 +27,12 @@ use crate::peer_table::PeerTableServerProtocol as _;
 use crate::rlpx::p2p::{Capability, SUPPORTED_ETH_CAPABILITIES};
 use crate::snap::{
     async_fs,
-    client::download_account_ranges,
+    client::{download_account_ranges, stream_storage_ranges},
     constants::{
         ACCOUNT_RANGE_CHUNK_COUNT, MAX_HEADER_FETCH_ATTEMPTS,
         MAX_PENDING_ACCOUNTS_FOR_HEALING_FALLBACK, MAX_STORAGE_RANGE_REQUEST_ATTEMPTS,
         MIN_FULL_BLOCKS, MISSING_SLOTS_PERCENTAGE, PIVOT_DISTANCE, SECONDS_PER_BLOCK, SNAP_LIMIT,
     },
-    request_storage_ranges,
 };
 use crate::sync::backfill::reconcile_frontier;
 use crate::sync::bal_healing::advance_state_via_bals;
@@ -52,7 +47,7 @@ use crate::utils::{
 use super::{AccountStorageRoots, SyncError};
 
 #[cfg(not(feature = "rocksdb"))]
-use ethrex_common::{U256, types::AccountState};
+use ethrex_common::types::AccountState;
 
 /// Persisted State during the Block Sync phase for SnapSync
 #[derive(Clone)]
@@ -359,7 +354,6 @@ pub async fn snap_sync(
 
     let state_root = pivot_header.state_root;
     let account_state_snapshots_dir = get_account_state_snapshots_dir(datadir);
-    let account_storages_snapshots_dir = get_account_storages_snapshots_dir(datadir);
 
     let code_hashes_snapshot_dir = get_code_hashes_snapshots_dir(datadir);
     async_fs::ensure_dir_exists(&code_hashes_snapshot_dir).await?;
@@ -427,25 +421,23 @@ pub async fn snap_sync(
         // by its account proof. Storage writes use a separate trie and need no
         // account reads. A mixed snapshot must be healed before using its roots.
         let overlap = can_start_storage_download(single_pivot, &pivot_header);
-        let mut chunk_index = 0_u64;
         let mut state_leafs_healed = 0_u64;
         let mut storage_range_request_attempts = 0_u64;
         let computed_state_root = if overlap {
             diagnostics.write().await.current_phase = "storage_ranges".to_string();
             *METRICS.storage_tries_download_start_time.lock().await = Some(SystemTime::now());
-            // Join both writers before healing, changing pivot or propagating errors.
-            let (root, storage) = tokio::join!(
+            // Bytecodes are content addressed. Share the peer table and its
+            // request permits with the storage stream, then drain all writers
+            // before healing, changing pivot, or propagating an error.
+            *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
+            let mut code_peers = peers.clone();
+            let (root, storage, codes) = tokio::join!(
                 build_accounts,
-                request_storage_ranges(
-                    peers,
-                    &mut storage_accounts,
-                    &account_storages_snapshots_dir,
-                    chunk_index,
-                    &mut pivot_header,
-                    store.clone(),
-                )
+                stream_storage_ranges(peers, &mut storage_accounts, &pivot_header, store),
+                code_hash_collector.download_pending(&mut code_peers, store)
             );
-            chunk_index = storage?;
+            storage?;
+            codes?;
             storage_range_request_attempts += 1;
             root?
         } else {
@@ -509,15 +501,7 @@ pub async fn snap_sync(
                         "Storage ranges are past the attempt limit, but too many accounts are still pending to fall back to healing. Downloading again."
                     );
                 }
-                chunk_index = request_storage_ranges(
-                    peers,
-                    &mut storage_accounts,
-                    account_storages_snapshots_dir.as_ref(),
-                    chunk_index,
-                    &mut pivot_header,
-                    store.clone(),
-                )
-                .await?;
+                stream_storage_ranges(peers, &mut storage_accounts, &pivot_header, store).await?;
             } else {
                 for (acc_hash, (maybe_root, old_intervals)) in
                     storage_accounts.accounts_with_storage_root.iter()
@@ -558,34 +542,6 @@ pub async fn snap_sync(
         }
         debug!("Finished request_storage_ranges");
         *METRICS.storage_tries_download_end_time.lock().await = Some(SystemTime::now());
-
-        diagnostics.write().await.current_phase = "storage_insertion".to_string();
-        *METRICS.storage_tries_insert_start_time.lock().await = Some(SystemTime::now());
-        METRICS
-            .current_step
-            .set(CurrentStepValue::InsertingStorageRanges);
-        // The range peers are idle during trie construction. Code is content
-        // addressed, so it stays valid even if the pivot changes while building.
-        *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
-        let build_storage = async {
-            insert_storages(
-                store.clone(),
-                std::mem::take(&mut storage_accounts.snapshot_accounts),
-                &account_storages_snapshots_dir,
-                datadir,
-            )
-            .await?;
-            *METRICS.storage_tries_insert_end_time.lock().await = Some(SystemTime::now());
-            Ok::<_, SyncError>(())
-        };
-        let (storage, codes) = tokio::join!(
-            build_storage,
-            code_hash_collector.download_pending(peers, store)
-        );
-        storage?;
-        codes?;
-
-        debug!("Finished storing storage tries");
     }
 
     diagnostics.write().await.current_phase = "healing".to_string();
@@ -819,8 +775,7 @@ async fn finish_snap_sync(
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
-    // Snap/1 already downloaded the codes known before final healing.
-    // Snap/2 downloads the entire set here.
+    // Finish any codes left after the concurrent pass or discovered during healing.
     METRICS
         .current_step
         .set(CurrentStepValue::RequestingBytecodes);
@@ -1276,45 +1231,6 @@ pub fn validate_bytecodes(store: Store, state_root: H256) -> bool {
     is_valid
 }
 
-// ============================================================================
-// Account and Storage Insertion (non-rocksdb)
-// ============================================================================
-
-#[cfg(not(feature = "rocksdb"))]
-type StorageRoots = (H256, H256, Vec<(ethrex_trie::Nibbles, Vec<u8>)>);
-
-#[cfg(not(feature = "rocksdb"))]
-fn compute_storage_roots(
-    store: Store,
-    account_hash: H256,
-    key_value_pairs: &[(H256, U256)],
-) -> Result<StorageRoots, SyncError> {
-    use ethrex_trie::{Nibbles, Node};
-
-    let storage_trie = store.open_direct_storage_trie(account_hash, *EMPTY_TRIE_HASH)?;
-    let trie_hash = match storage_trie.db().get(Nibbles::default())? {
-        Some(noderlp) => Node::decode(&noderlp)?
-            .compute_hash(&ethrex_crypto::NativeCrypto)
-            .finalize(&ethrex_crypto::NativeCrypto),
-        None => *EMPTY_TRIE_HASH,
-    };
-    let mut storage_trie = store.open_direct_storage_trie(account_hash, trie_hash)?;
-
-    for (hashed_key, value) in key_value_pairs {
-        if let Err(err) = storage_trie.insert(hashed_key.0.to_vec(), value.encode_to_vec()) {
-            warn!(
-                "Failed to insert hashed key {hashed_key:?} in account hash: {account_hash:?}, err={err:?}"
-            );
-        };
-        METRICS.storage_leaves_inserted.inc();
-    }
-
-    let (storage_root, changes) =
-        storage_trie.collect_changes_since_last_hash(&ethrex_crypto::NativeCrypto);
-
-    Ok((account_hash, storage_root, changes))
-}
-
 /// Build the account trie using the served storage roots.
 #[cfg(not(feature = "rocksdb"))]
 async fn insert_accounts(
@@ -1352,79 +1268,6 @@ async fn insert_accounts(
     info!("computed_state_root {computed_state_root}");
     Ok(computed_state_root)
 }
-
-/// Build every account's storage trie from the downloaded slots and return the
-/// root each one hashes to. See the rocksdb [`insert_storages`] for why the
-/// roots are returned rather than discarded.
-#[cfg(not(feature = "rocksdb"))]
-async fn insert_storages(
-    store: Store,
-    _: BTreeSet<H256>,
-    account_storages_snapshots_dir: &Path,
-    _: &Path,
-) -> Result<BTreeMap<H256, H256>, SyncError> {
-    use crate::utils::AccountsWithStorage;
-    use rayon::iter::IntoParallelIterator;
-
-    let mut storage_roots: BTreeMap<H256, H256> = BTreeMap::new();
-    let snapshot_files = async_fs::read_dir_paths(account_storages_snapshots_dir).await?;
-    for snapshot_path in snapshot_files {
-        info!("Reading account storage file from {snapshot_path:?}");
-
-        let snapshot_contents = async_fs::read_file(&snapshot_path).await?;
-
-        #[expect(clippy::type_complexity)]
-        let account_storages_snapshot: Vec<AccountsWithStorage> =
-            RLPDecode::decode(&snapshot_contents)
-                .map(|all_accounts: Vec<(Vec<H256>, Vec<(H256, U256)>)>| {
-                    all_accounts
-                        .into_iter()
-                        .map(|(accounts, storages)| AccountsWithStorage { accounts, storages })
-                        .collect()
-                })
-                .map_err(|_| SyncError::SnapshotDecodeError(snapshot_path.clone()))?;
-
-        let store_clone = store.clone();
-        info!("Starting compute of account_storages_snapshot");
-        let storage_trie_node_changes = tokio::task::spawn_blocking(move || {
-            let store: Store = store_clone;
-
-            account_storages_snapshot
-                .into_par_iter()
-                .flat_map(|account_storages| {
-                    let storages: Arc<[_]> = account_storages.storages.into();
-                    account_storages
-                        .accounts
-                        .into_par_iter()
-                        // FIXME: we probably want to make storages an Arc
-                        .map(move |account| (account, storages.clone()))
-                })
-                .map(|(account, storages)| compute_storage_roots(store.clone(), account, &storages))
-                .collect::<Result<Vec<_>, SyncError>>()
-        })
-        .await??;
-        info!("Writing to db");
-
-        // Accounts can be split across snapshot files and `compute_storage_roots`
-        // resumes from what is already on disk, so the last root computed for an
-        // account is the one covering all of its slots.
-        let mut node_changes = Vec::with_capacity(storage_trie_node_changes.len());
-        for (account_hash, storage_root, changes) in storage_trie_node_changes {
-            storage_roots.insert(account_hash, storage_root);
-            node_changes.push((account_hash, changes));
-        }
-
-        store.write_storage_trie_nodes_batch(node_changes).await?;
-    }
-
-    async_fs::remove_dir_all(account_storages_snapshots_dir).await?;
-
-    Ok(storage_roots)
-}
-
-// ============================================================================
-// Account and Storage Insertion (rocksdb)
-// ============================================================================
 
 /// Ingest and stream account leaves in key order with a single database open.
 #[cfg(feature = "rocksdb")]
@@ -1477,190 +1320,6 @@ async fn insert_accounts(
     async_fs::remove_dir_all(account_state_snapshots_dir).await?;
     async_fs::remove_dir_all(&temp_dir).await?;
     Ok(root)
-}
-
-/// Merge the saved ranges for each remaining contract and build its storage
-/// trie. Complete contracts were persisted during verification.
-#[cfg(feature = "rocksdb")]
-async fn insert_storages(
-    store: Store,
-    accounts_with_storage: BTreeSet<H256>,
-    account_storages_snapshots_dir: &Path,
-    datadir: &Path,
-) -> Result<BTreeMap<H256, H256>, SyncError> {
-    use crate::utils::get_rocksdb_temp_storage_dir;
-
-    if !accounts_with_storage.is_empty() {
-        let files = async_fs::read_dir_paths(account_storages_snapshots_dir).await?;
-        let temp_dir = get_rocksdb_temp_storage_dir(datadir);
-        let roots = tokio::task::spawn_blocking(move || {
-            build_storage_tries(store, accounts_with_storage, files, temp_dir)
-        })
-        .await??;
-        async_fs::remove_dir_all(account_storages_snapshots_dir).await?;
-        async_fs::remove_dir_all(&get_rocksdb_temp_storage_dir(datadir)).await?;
-        return Ok(roots);
-    }
-    async_fs::remove_dir_all(account_storages_snapshots_dir).await?;
-    Ok(BTreeMap::new())
-}
-
-#[cfg(feature = "rocksdb")]
-fn build_storage_tries(
-    store: Store,
-    accounts_with_storage: BTreeSet<H256>,
-    file_paths: Vec<PathBuf>,
-    temp_dir: PathBuf,
-) -> Result<BTreeMap<H256, H256>, SyncError> {
-    use crossbeam::channel::{bounded, unbounded};
-    use ethrex_trie::{
-        Nibbles, Node, ThreadPool,
-        trie_sorted::{
-            BUFFER_COUNT, SIZE_TO_WRITE_DB, TrieGenerationError, trie_from_sorted_accounts,
-        },
-    };
-    use std::thread::scope;
-
-    struct RocksDBIterator<'a> {
-        iter: rocksdb::DBRawIterator<'a>,
-        limit: H256,
-    }
-
-    impl<'a> Iterator for RocksDBIterator<'a> {
-        type Item = (H256, Vec<u8>);
-
-        fn next(&mut self) -> Option<Self::Item> {
-            if !self.iter.valid() {
-                return None;
-            }
-            let return_value = {
-                let key = self.iter.key();
-                let value = self.iter.value();
-                match (key, value) {
-                    (Some(key), Some(value)) => {
-                        let hash = H256::from_slice(&key[0..32]);
-                        let key = H256::from_slice(&key[32..]);
-                        let value = value.to_vec();
-                        if hash != self.limit {
-                            None
-                        } else {
-                            Some((key, value))
-                        }
-                    }
-                    _ => None,
-                }
-            };
-            self.iter.next();
-            return_value
-        }
-    }
-
-    let mut db_options = rocksdb::Options::default();
-    db_options.create_if_missing(true);
-    let db = rocksdb::DB::open(&db_options, temp_dir)
-        .map_err(|err: rocksdb::Error| SyncError::RocksDBError(err.into_string()))?;
-    // Move SST files into the temp DB instead of copying them. The snapshot dir
-    // and the temp DB live under the same datadir, so rename succeeds and we
-    // avoid keeping two on-disk copies of the leaf data during ingest.
-    let mut ingest_opts = rocksdb::IngestExternalFileOptions::default();
-    ingest_opts.set_move_files(true);
-    db.ingest_external_file_opts(&ingest_opts, file_paths)
-        .map_err(|err| SyncError::RocksDBError(err.into_string()))?;
-    let snapshot = db.snapshot();
-
-    let account_with_storage_and_tries = accounts_with_storage
-        .into_iter()
-        .map(|account_hash| {
-            (
-                account_hash,
-                store
-                    .open_direct_storage_trie(account_hash, *EMPTY_TRIE_HASH)
-                    .expect("Should be able to open trie"),
-            )
-        })
-        .collect::<Vec<(H256, Trie)>>();
-
-    let (sender, receiver) = unbounded::<(H256, Result<H256, TrieGenerationError>)>();
-    let mut storage_roots: BTreeMap<H256, H256> = BTreeMap::new();
-    let mut failed: Vec<(H256, TrieGenerationError)> = Vec::new();
-    let mut counter = 0;
-    // Reserve one worker for priority writes while the builders wait for flushes.
-    let thread_count = std::thread::available_parallelism()
-        .map(|num| num.into())
-        .unwrap_or(8)
-        .max(2);
-
-    let (buffer_sender, buffer_receiver) = bounded::<Vec<(Nibbles, Node)>>(BUFFER_COUNT as usize);
-    for _ in 0..BUFFER_COUNT {
-        let _ = buffer_sender.send(Vec::with_capacity(SIZE_TO_WRITE_DB as usize));
-    }
-
-    scope(|scope| {
-        let pool: Arc<ThreadPool<'_>> = Arc::new(ThreadPool::new(thread_count, scope));
-        for (account_hash, trie) in account_with_storage_and_tries.iter() {
-            let sender = sender.clone();
-            let buffer_sender = buffer_sender.clone();
-            let buffer_receiver = buffer_receiver.clone();
-            if counter >= thread_count - 1 {
-                if let Ok((account_hash, result)) = receiver.recv() {
-                    match result {
-                        Ok(root) => {
-                            storage_roots.insert(account_hash, root);
-                        }
-                        Err(err) => failed.push((account_hash, err)),
-                    }
-                }
-                counter -= 1;
-            }
-            counter += 1;
-            let pool_clone = pool.clone();
-            let mut iter = snapshot.raw_iterator();
-            let task = Box::new(move || {
-                let mut buffer: [u8; 64] = [0_u8; 64];
-                buffer[..32].copy_from_slice(&account_hash.0);
-                iter.seek(buffer);
-                let iter = RocksDBIterator {
-                    iter,
-                    limit: *account_hash,
-                };
-
-                let result = trie_from_sorted_accounts(
-                    trie.db(),
-                    &mut iter.inspect(|_| METRICS.storage_leaves_inserted.inc()),
-                    pool_clone,
-                    buffer_sender,
-                    buffer_receiver,
-                )
-                .inspect_err(|err: &TrieGenerationError| {
-                    error!(
-                        "we found an error while inserting the storage trie for the account {account_hash:x}, err {err}"
-                    );
-                });
-                let _ = sender.send((*account_hash, result));
-            });
-            pool.execute(task);
-        }
-    });
-
-    // Drain the roots produced after the last backpressure wait. Every task has
-    // finished by now, so nothing is still in flight.
-    for (account_hash, result) in receiver.try_iter() {
-        match result {
-            Ok(root) => {
-                storage_roots.insert(account_hash, root);
-            }
-            Err(err) => failed.push((account_hash, err)),
-        }
-    }
-    if let Some((account_hash, err)) = failed.pop() {
-        error!(
-            "storage trie generation failed for {} accounts, first: {account_hash:x}",
-            failed.len() + 1
-        );
-        return Err(SyncError::TrieGenerationError(err));
-    }
-
-    Ok(storage_roots)
 }
 
 #[cfg(test)]
