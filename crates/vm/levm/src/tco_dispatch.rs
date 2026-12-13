@@ -45,10 +45,10 @@
 use crate::{
     account::{
         AccountStatus, SLOT_FLAG_DIRTY, SLOT_FLAG_HAS_ORIGINAL, SLOT_FLAG_READ_RECORDED,
-        SLOT_FLAG_WARM,
+        SLOT_FLAG_WARM, SlotEntry,
     },
     constants::{STACK_LIMIT, WORD_SIZE_IN_BYTES_USIZE},
-    db::gen_db::AccountSnapshot,
+    db::gen_db::{AccountSnapshot, ensure_storage_map},
     errors::{ContextResult, ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
     memory::{CallData, Memory, ReturnData, calculate_memory_size},
@@ -61,7 +61,7 @@ use crate::{
 };
 use bytes::Bytes;
 use ethrex_common::{
-    H256, U256,
+    Address, H256, U256,
     constants::EMPTY_KECCAK_HASH,
     types::{AccountInfo, BYTECODE_PADDING, Fork, Log},
     utils::{u256_from_big_endian_const, u256_to_h256},
@@ -104,6 +104,9 @@ enum TcoExit {
     /// Backing memory buffer could not be refreshed due to an active `RefCell` borrow conflict;
     /// the exact pre-jump checkpoint spilled by `check_cancelled_cold` is preserved intact.
     MemoryBorrowed = 5,
+    /// An in-chain storage helper encountered a fatal `VMError` (e.g. `DatabaseError`) that has
+    /// been stashed in `vm.tco_cache.pending_error` with exact register state spilled.
+    PendingError = 6,
 }
 
 type TcoHandlerFn = extern "rust-preserve-none" fn(
@@ -2394,6 +2397,53 @@ extern "rust-preserve-none" fn op_mcopy(
                             table
                         )
                     }
+                    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                }
+                become op_mcopy_grow(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[cold]
+#[inline(never)]
+extern "rust-preserve-none" fn op_mcopy_grow(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if gas_rem >= 0 {
+        unsafe {
+            let dst_u256 = *slot_ptr(stack_end, sp_bytes);
+            let src_u256 = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+            let len_u256 = *slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES);
+            if let Ok((len, dst)) = size_offset_to_usize(len_u256, dst_u256)
+                && let Ok(src) = u256_to_usize(src_u256)
+                && let Ok(new_size) = calculate_memory_size(src.max(dst), len)
+            {
+                let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+                if let Ok(cost) = gas_cost::mcopy(new_size, mem.len(), len)
+                    && cost <= gas_rem as u64
+                {
+                    let new_gas = gas_rem - (cost as i64);
+                    if mem.resize_prerounded(new_size).is_ok() {
+                        refresh_shared_calldata_ptr(vm, mem.cached_base);
+                        mem.copy_within_cached(src, dst, len);
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip,
+                            new_gas,
+                            sp_bytes + 3 * WORD_BYTES,
+                            stack_end,
+                            table
+                        )
+                    }
                 }
             }
         }
@@ -2459,6 +2509,68 @@ extern "rust-preserve-none" fn op_calldatacopy(
                             stack_end,
                             table
                         )
+                    }
+                    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                }
+                become op_calldatacopy_grow(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[cold]
+#[inline(never)]
+extern "rust-preserve-none" fn op_calldatacopy_grow(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if gas_rem >= 0 {
+        unsafe {
+            if !(*addr_of!((*vm).tco_cache.calldata_ptr)).is_null() {
+                let dst_u256 = *slot_ptr(stack_end, sp_bytes);
+                let src_u256 = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+                let len_u256 = *slot_ptr(stack_end, sp_bytes + 2 * WORD_BYTES);
+                if let Ok((len, dst)) = size_offset_to_usize(len_u256, dst_u256)
+                    && let Ok(new_size) = calculate_memory_size(dst, len)
+                {
+                    let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+                    if let Ok(cost) = gas_cost::calldatacopy(new_size, mem.len(), len)
+                        && cost <= gas_rem as u64
+                    {
+                        let new_gas = gas_rem - (cost as i64);
+                        if mem.resize_prerounded(new_size).is_ok() {
+                            refresh_shared_calldata_ptr(vm, mem.cached_base);
+                            let cd_ptr = *addr_of!((*vm).tco_cache.calldata_ptr);
+                            let cd_len = *addr_of!((*vm).tco_cache.calldata_len);
+                            let src_offset = u256_to_usize(src_u256).unwrap_or(usize::MAX);
+                            let copied = cd_len.saturating_sub(src_offset).min(len);
+                            let dst_ptr = mem.cached_base.add(dst);
+                            if copied > 0 {
+                                core::ptr::copy_nonoverlapping(
+                                    cd_ptr.add(src_offset),
+                                    dst_ptr,
+                                    copied,
+                                );
+                            }
+                            if copied < len {
+                                core::ptr::write_bytes(dst_ptr.add(copied), 0, len - copied);
+                            }
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip,
+                                new_gas,
+                                sp_bytes + 3 * WORD_BYTES,
+                                stack_end,
+                                table
+                            )
+                        }
                     }
                 }
             }
@@ -2576,6 +2688,25 @@ extern "rust-preserve-none" fn op_returndatacopy(
                                     table
                                 )
                             }
+                            bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                        }
+                        if gas_rem >= 0
+                            && let Ok(new_size) = calculate_memory_size(dst, len)
+                            && let Ok(cost) = gas_cost::returndatacopy(new_size, mem.len(), len)
+                            && cost <= gas_rem as u64
+                            && mem.resize_prerounded(new_size).is_ok()
+                        {
+                            refresh_shared_calldata_ptr(vm, mem.cached_base);
+                            mem.store_slice_zero_padded_cached(dst, ret_data, src_offset, len);
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip,
+                                gas_rem - (cost as i64),
+                                sp_bytes + 3 * WORD_BYTES,
+                                stack_end,
+                                table
+                            )
                         }
                     }
                 }
@@ -3999,25 +4130,71 @@ extern "rust-preserve-none" fn op_keccak256(
             {
                 let off = offset_u256.0[0];
                 let len = len_u256.0[0];
-                let mem = &*addr_of!((*vm).current_call_frame.memory);
-                let mem_len = mem.len() as u64;
-                if off <= u64::from(u32::MAX)
-                    && len <= u64::from(u32::MAX)
-                    && off.checked_add(len).is_some_and(|end| end <= mem_len)
+                if off <= u64::from(u32::MAX) && len <= u64::from(u32::MAX) {
+                    let mem = &*addr_of!((*vm).current_call_frame.memory);
+                    let mem_len = mem.len() as u64;
+                    if off.checked_add(len).is_some_and(|end| end <= mem_len) {
+                        let words = len.div_ceil(32);
+                        let cost = (gas_cost::KECCAK25_STATIC
+                            + gas_cost::KECCAK25_DYNAMIC_BASE * words)
+                            as i64;
+                        if gas_rem >= cost {
+                            *len_slot = keccak_native_in_bounds(
+                                mem.cached_base.add(off as usize),
+                                len as usize,
+                            );
+                            dispatch_next!(
+                                vm,
+                                code_ptr,
+                                ip,
+                                gas_rem - cost,
+                                sp_bytes + WORD_BYTES,
+                                stack_end,
+                                table
+                            )
+                        }
+                        bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                    }
+                    become op_keccak256_grow(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                }
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[cold]
+#[inline(never)]
+extern "rust-preserve-none" fn op_keccak256_grow(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    if gas_rem >= 0 {
+        unsafe {
+            let offset_u256 = *slot_ptr(stack_end, sp_bytes);
+            let len_slot = &mut *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+            let len_u256 = *len_slot;
+            if let Ok((len, offset)) = size_offset_to_usize(len_u256, offset_u256)
+                && let Ok(new_size) = calculate_memory_size(offset, len)
+            {
+                let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+                if let Ok(cost) = gas_cost::keccak256(new_size, mem.len(), len)
+                    && cost <= gas_rem as u64
                 {
-                    let words = len.div_ceil(32);
-                    let cost = (gas_cost::KECCAK25_STATIC + gas_cost::KECCAK25_DYNAMIC_BASE * words)
-                        as i64;
-                    if gas_rem >= cost {
-                        *len_slot = keccak_native_in_bounds(
-                            mem.cached_base.add(off as usize),
-                            len as usize,
-                        );
+                    let new_gas = gas_rem - (cost as i64);
+                    if mem.resize_prerounded(new_size).is_ok() {
+                        refresh_shared_calldata_ptr(vm, mem.cached_base);
+                        *len_slot = keccak_native_in_bounds(mem.cached_base.add(offset), len);
                         dispatch_next!(
                             vm,
                             code_ptr,
                             ip,
-                            gas_rem - cost,
+                            new_gas,
                             sp_bytes + WORD_BYTES,
                             stack_end,
                             table
@@ -4030,13 +4207,231 @@ extern "rust-preserve-none" fn op_keccak256(
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+const STORAGE_OK: u8 = 0;
+const STORAGE_BAIL: u8 = 1;
+const STORAGE_PENDING_ERROR: u8 = 2;
+const STORAGE_MEMORY_BORROWED: u8 = 3;
+
+#[repr(C)]
+struct StorageInChainResult {
+    gas_rem: i64,
+    status: u8,
+}
+
+impl StorageInChainResult {
+    #[inline(always)]
+    const fn ok(gas_rem: i64) -> Self {
+        Self {
+            gas_rem,
+            status: STORAGE_OK,
+        }
+    }
+
+    #[inline(always)]
+    const fn bail() -> Self {
+        Self {
+            gas_rem: 0,
+            status: STORAGE_BAIL,
+        }
+    }
+
+    #[inline(always)]
+    const fn pending_error(gas_rem: i64) -> Self {
+        Self {
+            gas_rem,
+            status: STORAGE_PENDING_ERROR,
+        }
+    }
+
+    #[inline(always)]
+    const fn memory_borrowed() -> Self {
+        Self {
+            gas_rem: 0,
+            status: STORAGE_MEMORY_BORROWED,
+        }
+    }
+}
+
+enum NonResidentResolve {
+    Value(U256),
+    DbError(InternalError),
+    MemoryBorrowed,
+}
+
+/// Resolves a non-resident storage slot across the backing `Database` host callback while
+/// preserving BOTH the exact pre-instruction register checkpoint (for panic-unwind recovery on
+/// `VM::run_execution` / `VM::run_dispatch_tco`) AND the host-callback memory/calldata refresh
+/// contract (mirroring `check_cancelled_cold`).
+#[cold]
 #[inline(never)]
-unsafe fn sload_warm_lookup(vm: *mut VM<'_>, gas_rem: i64, slot_u256: U256) -> Option<(U256, i64)> {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold host-callback boundary needs pre-instruction register state to spill a resumable checkpoint"
+)]
+unsafe fn resolve_non_resident_with_callback_guard(
+    vm: *mut VM<'_>,
+    db_ptr: *mut crate::db::gen_db::GeneralizedDatabase,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    to: Address,
+    key: H256,
+) -> NonResidentResolve {
+    struct DbCallbackCleanupGuard<'a>(*mut VM<'a>);
+    impl Drop for DbCallbackCleanupGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                // Zero-allocation refresh during Drop (safe on panic unwind).
+                (*addr_of_mut!((*self.0).current_call_frame.memory)).refresh_cached_base_no_alloc();
+                (*addr_of_mut!((*self.0).tco_cache)).clear_calldata();
+            }
+        }
+    }
+    unsafe {
+        // SAFETY: Clear `cached_to_account` and `last_slot_ptr` before temporarily reborrowing
+        // `&mut *db_ptr` for non-resident storage resolution; the 4-entry pure-value cache in
+        // `tco_cache.slots` remains valid because no existing slot entry is modified or removed.
+        (*addr_of_mut!((*vm).tco_cache)).clear_account_and_last_slot_ptr();
+
+        // Spill the exact pre-instruction checkpoint (`pc = ip - 1`, pre-op `gas_rem`, pre-op
+        // `sp_bytes`) BEFORE invoking the host `Database` callback so catching a panic around
+        // `run_dispatch_tco()` / `run_execution()` leaves a consistent, resumable frame.
+        let resolved = {
+            let _guard = DbCallbackCleanupGuard(vm);
+            spill_regs(vm, code_ptr, ip.sub(1), gas_rem, sp_bytes);
+            (*db_ptr).resolve_non_resident_storage_value(to, key)
+        };
+
+        // Outside Drop: verify the backing memory buffer is not still actively borrowed by the
+        // callback, refresh `cached_base`, and re-derive `calldata_ptr` with matching provenance.
+        let refresh_res =
+            (*addr_of_mut!((*vm).current_call_frame.memory)).refresh_cached_base_with_buf_ptr();
+        let val = match resolved {
+            Ok(v) => v,
+            Err(err) => return NonResidentResolve::DbError(err),
+        };
+        let Ok((raw_buf_ptr, buf_len)) = refresh_res else {
+            return NonResidentResolve::MemoryBorrowed;
+        };
+        init_calldata_cache(
+            &mut *addr_of_mut!((*vm).tco_cache),
+            &*addr_of!((*vm).current_call_frame.calldata),
+            &*addr_of!((*vm).current_call_frame.memory),
+            raw_buf_ptr,
+            buf_len,
+        );
+        NonResidentResolve::Value(val)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold non-resident SLOAD continuation forwards pre-instruction registers for panic recovery"
+)]
+unsafe fn sload_non_resident_cold(
+    vm: *mut VM<'_>,
+    db_ptr: *mut crate::db::gen_db::GeneralizedDatabase,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    to: Address,
+    slot_u256: U256,
+    key: H256,
+    top_ptr: *mut U256,
+) -> StorageInChainResult {
+    unsafe {
+        let pre_warmed = *addr_of!((*vm).tco_cache.has_access_list_slots)
+            && (*addr_of!((*vm).substate.accessed_storage_slots))
+                .get(&(to, key))
+                .is_some_and(|s| s.warm);
+        let cost = if pre_warmed {
+            gas_cost::SLOAD_WARM_DYNAMIC as i64
+        } else {
+            *addr_of!((*vm).tco_cache.cold_sload_cost)
+        };
+        if gas_rem < cost {
+            return StorageInChainResult::bail();
+        }
+        let new_gas = gas_rem - cost;
+
+        let val = match resolve_non_resident_with_callback_guard(
+            vm, db_ptr, code_ptr, ip, gas_rem, sp_bytes, to, key,
+        ) {
+            NonResidentResolve::Value(v) => v,
+            NonResidentResolve::DbError(err) => {
+                // Record to BAL AFTER gas check passes per EIP-7928 (matches `OpSLoadHandler`).
+                if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
+                    recorder.record_storage_read(to, slot_u256);
+                }
+                *addr_of_mut!((*vm).tco_cache.pending_error) = Some(VMError::from(err));
+                return StorageInChainResult::pending_error(new_gas);
+            }
+            NonResidentResolve::MemoryBorrowed => {
+                return StorageInChainResult::memory_borrowed();
+            }
+        };
+
+        // Record to BAL AFTER gas check passes per EIP-7928 (matches `OpSLoadHandler`).
+        if let Some(recorder) = (*addr_of_mut!((*db_ptr).bal_recorder)).as_mut() {
+            recorder.record_storage_read(to, slot_u256);
+        }
+
+        let tx_epoch = *addr_of!((*vm).tco_cache.tx_epoch);
+        let mut read_recorded = false;
+        if *addr_of!((*vm).tco_cache.has_tx_reads)
+            && !*addr_of!((*db_ptr).reads_paused)
+            && let Some(reads) = (*addr_of_mut!((*db_ptr).tx_reads)).as_mut()
+        {
+            reads.slots.entry((to, key)).or_insert(val);
+            read_recorded = true;
+        }
+
+        let Some(acc) = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to) else {
+            *addr_of_mut!((*vm).tco_cache.pending_error) =
+                Some(VMError::from(InternalError::AccountNotFound));
+            return StorageInChainResult::pending_error(new_gas);
+        };
+        let acc_ptr = core::ptr::from_mut(acc);
+        ensure_storage_map(
+            &mut *addr_of_mut!((*acc_ptr).storage.entries),
+            &mut *addr_of_mut!((*db_ptr).storage_map_pool),
+        );
+        let entry = (*addr_of_mut!((*acc_ptr).storage.entries))
+            .entry(key)
+            .or_insert_with(|| SlotEntry::new_warm(val, tx_epoch, read_recorded));
+        let slot_ptr = core::ptr::from_mut(entry);
+
+        if !pre_warmed && !(*addr_of!((*vm).substate.checkpoints)).is_empty() {
+            (*addr_of_mut!((*vm).substate.journal))
+                .push(SubstateJournalEntry::AccessedSlot(to, key));
+        }
+
+        *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
+        (*addr_of_mut!((*vm).tco_cache)).insert_slot(slot_u256, val, slot_ptr);
+        *top_ptr = val;
+        StorageInChainResult::ok(new_gas)
+    }
+}
+
+#[inline(never)]
+unsafe fn sload_lookup_in_chain(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    top_ptr: *mut U256,
+) -> StorageInChainResult {
     unsafe {
         // SAFETY: Clear cached slot pointer before re-borrowing `account.storage.entries`
         // (see `TcoSlotCache` invariants).
         (*addr_of_mut!((*vm).tco_cache)).clear_last_slot();
 
+        let slot_u256 = *top_ptr;
         let to = *addr_of!((*vm).current_call_frame.to);
         let key = u256_to_h256(slot_u256);
 
@@ -4045,14 +4440,20 @@ unsafe fn sload_warm_lookup(vm: *mut VM<'_>, gas_rem: i64, slot_u256: U256) -> O
         let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
         let mut acc_ptr = *addr_of!((*vm).tco_cache.cached_to_account);
         if acc_ptr.is_null() {
-            let acc = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to)?;
+            let Some(acc) = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to) else {
+                return StorageInChainResult::bail();
+            };
             acc_ptr = core::ptr::from_mut(acc);
             *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
         }
 
-        // Single hash probe into unified per-account `SlotEntry` table handles BOTH warm
-        // and cold-in-tx resident slots without touching `accessed_storage_slots` or bailing.
-        let entry = (*addr_of_mut!((*acc_ptr).storage.entries)).get_mut(&key)?;
+        // Single hash probe into unified per-account `SlotEntry` table handles warm and
+        // cold-in-tx resident slots; misses fall into the cold non-resident direct continuation.
+        let Some(entry) = (*addr_of_mut!((*acc_ptr).storage.entries)).get_mut(&key) else {
+            return sload_non_resident_cold(
+                vm, db_ptr, code_ptr, ip, gas_rem, sp_bytes, to, slot_u256, key, top_ptr,
+            );
+        };
         let tx_epoch = *addr_of!((*vm).tco_cache.tx_epoch);
         let is_warm = entry.is_warm(tx_epoch);
 
@@ -4071,7 +4472,7 @@ unsafe fn sload_warm_lookup(vm: *mut VM<'_>, gas_rem: i64, slot_u256: U256) -> O
         };
 
         if gas_rem < cost {
-            return None;
+            return StorageInChainResult::bail();
         }
 
         if !is_warm {
@@ -4099,8 +4500,9 @@ unsafe fn sload_warm_lookup(vm: *mut VM<'_>, gas_rem: i64, slot_u256: U256) -> O
         }
 
         (*addr_of_mut!((*vm).tco_cache)).insert_slot(slot_u256, val, slot_ptr);
+        *top_ptr = val;
 
-        Some((val, cost))
+        StorageInChainResult::ok(gas_rem - cost)
     }
 }
 
@@ -4116,9 +4518,9 @@ extern "rust-preserve-none" fn op_sload(
     const COST: i64 = gas_cost::SLOAD_WARM_DYNAMIC as i64;
     if gas_rem >= COST && sp_bytes < 0 {
         unsafe {
-            let top = &mut *slot_ptr(stack_end, sp_bytes);
-            if let Some(val) = (*addr_of!((*vm).tco_cache)).lookup_slot_value(*top) {
-                *top = val;
+            let top = &mut *slot_ptr(stack_end, sp_bytes).cast::<AlignedWord>();
+            if let Some(val) = (*addr_of!((*vm).tco_cache)).lookup_slot_value(&top.0) {
+                top.0 = val;
                 dispatch_next!(vm, code_ptr, ip, gas_rem - COST, sp_bytes, stack_end, table)
             }
             become op_sload_warm_miss(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
@@ -4138,23 +4540,91 @@ extern "rust-preserve-none" fn op_sload_warm_miss(
     table: *const TcoHandler,
 ) -> TcoExit {
     unsafe {
-        let top = &mut *slot_ptr(stack_end, sp_bytes);
-        if let Some((val, cost)) = sload_warm_lookup(vm, gas_rem, *top) {
-            *top = val;
-            dispatch_next!(vm, code_ptr, ip, gas_rem - cost, sp_bytes, stack_end, table)
+        let top_ptr = slot_ptr(stack_end, sp_bytes);
+        let res = sload_lookup_in_chain(vm, code_ptr, ip, gas_rem, sp_bytes, top_ptr);
+        if res.status == STORAGE_OK {
+            dispatch_next!(vm, code_ptr, ip, res.gas_rem, sp_bytes, stack_end, table)
+        }
+        if res.status == STORAGE_PENDING_ERROR {
+            spill_regs(vm, code_ptr, ip, res.gas_rem, sp_bytes);
+            return TcoExit::PendingError;
+        }
+        if res.status == STORAGE_MEMORY_BORROWED {
+            return TcoExit::MemoryBorrowed;
         }
     }
     bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
 }
 
+enum SstoreNonResidentInsert {
+    Inserted(*mut crate::account::LevmAccount, *mut SlotEntry),
+    PendingError,
+    MemoryBorrowed,
+}
+
+#[cold]
 #[inline(never)]
-unsafe fn sstore_warm_pre_amsterdam(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold non-resident SSTORE insert forwards pre-instruction registers for panic recovery"
+)]
+unsafe fn sstore_non_resident_insert(
     vm: *mut VM<'_>,
+    db_ptr: *mut crate::db::gen_db::GeneralizedDatabase,
+    code_ptr: *const u8,
+    ip: *const u8,
     gas_rem: i64,
-    slot_u256: U256,
-    value: U256,
-) -> i64 {
+    sp_bytes: isize,
+    to: Address,
+    key: H256,
+) -> SstoreNonResidentInsert {
     unsafe {
+        let val = match resolve_non_resident_with_callback_guard(
+            vm, db_ptr, code_ptr, ip, gas_rem, sp_bytes, to, key,
+        ) {
+            NonResidentResolve::Value(v) => v,
+            NonResidentResolve::DbError(err) => {
+                *addr_of_mut!((*vm).tco_cache.pending_error) = Some(VMError::from(err));
+                return SstoreNonResidentInsert::PendingError;
+            }
+            NonResidentResolve::MemoryBorrowed => {
+                return SstoreNonResidentInsert::MemoryBorrowed;
+            }
+        };
+
+        let Some(acc) = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to) else {
+            *addr_of_mut!((*vm).tco_cache.pending_error) =
+                Some(VMError::from(InternalError::AccountNotFound));
+            return SstoreNonResidentInsert::PendingError;
+        };
+        let acc_ptr = core::ptr::from_mut(acc);
+        ensure_storage_map(
+            &mut *addr_of_mut!((*acc_ptr).storage.entries),
+            &mut *addr_of_mut!((*db_ptr).storage_map_pool),
+        );
+        // Insert an unflagged baseline `SlotEntry::new(val)` so if the caller subsequently bails
+        // on OOG/overflow, `OpSStoreHandler` hits the resident path without re-querying the DB.
+        let entry = (*addr_of_mut!((*acc_ptr).storage.entries))
+            .entry(key)
+            .or_insert_with(|| SlotEntry::new(val));
+        let slot_ptr = core::ptr::from_mut(entry);
+        *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
+        SstoreNonResidentInsert::Inserted(acc_ptr, slot_ptr)
+    }
+}
+
+#[inline(never)]
+unsafe fn sstore_in_chain_pre_amsterdam(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    top_ptr: *const U256,
+) -> StorageInChainResult {
+    unsafe {
+        let slot_u256 = *top_ptr;
+        let value = *top_ptr.add(1);
         let to = *addr_of!((*vm).current_call_frame.to);
         // SAFETY: `db_ptr` is the sole DB root pointer active during this TCO chain.
         let db_ptr = *addr_of!((*vm).tco_cache.db_ptr);
@@ -4181,22 +4651,38 @@ unsafe fn sstore_warm_pre_amsterdam(
             if acc_ptr.is_null() {
                 let Some(acc) = (*addr_of_mut!((*db_ptr).current_accounts_state)).get_mut(&to)
                 else {
-                    return -1;
+                    return StorageInChainResult::bail();
                 };
                 acc_ptr = core::ptr::from_mut(acc);
                 *addr_of_mut!((*vm).tco_cache.cached_to_account) = acc_ptr;
             }
 
-            let Some(entry) = (*addr_of_mut!((*acc_ptr).storage.entries)).get_mut(&key) else {
-                return -1;
-            };
-            let is_warm_entry = entry.is_warm(tx_epoch);
-            (
-                acc_ptr,
-                core::ptr::from_mut(entry),
-                Some(key),
-                is_warm_entry,
-            )
+            if let Some(entry) = (*addr_of_mut!((*acc_ptr).storage.entries)).get_mut(&key) {
+                let is_warm_entry = entry.is_warm(tx_epoch);
+                (
+                    acc_ptr,
+                    core::ptr::from_mut(entry),
+                    Some(key),
+                    is_warm_entry,
+                )
+            } else {
+                if (*addr_of!((*vm).substate.tx_originals)).len() >= u32::MAX as usize {
+                    return StorageInChainResult::bail();
+                }
+                match sstore_non_resident_insert(
+                    vm, db_ptr, code_ptr, ip, gas_rem, sp_bytes, to, key,
+                ) {
+                    SstoreNonResidentInsert::Inserted(acc_ptr, slot_ptr) => {
+                        (acc_ptr, slot_ptr, Some(key), false)
+                    }
+                    SstoreNonResidentInsert::PendingError => {
+                        return StorageInChainResult::pending_error(gas_rem);
+                    }
+                    SstoreNonResidentInsert::MemoryBorrowed => {
+                        return StorageInChainResult::memory_borrowed();
+                    }
+                }
+            }
         };
 
         let (was_cold, pre_warmed) = if is_warm_entry {
@@ -4215,12 +4701,12 @@ unsafe fn sstore_warm_pre_amsterdam(
         let original_value = if has_original {
             let idx = (*slot_ptr).original_idx as usize;
             let Some(&orig) = (&*addr_of!((*vm).substate.tx_originals)).get(idx) else {
-                return -1;
+                return StorageInChainResult::bail();
             };
             orig
         } else {
             if (*addr_of!((*vm).substate.tx_originals)).len() >= u32::MAX as usize {
-                return -1;
+                return StorageInChainResult::bail();
             }
             current_value
         };
@@ -4242,7 +4728,7 @@ unsafe fn sstore_warm_pre_amsterdam(
         }
 
         if gas_rem < cost {
-            return -1;
+            return StorageInChainResult::bail();
         }
 
         // Compute refund before mutating any state so any overflow/underflow bails cleanly.
@@ -4273,7 +4759,7 @@ unsafe fn sstore_warm_pre_amsterdam(
             }
             let Some(refunded) = (*addr_of!((*vm).substate.refunded_gas)).checked_add_signed(delta)
             else {
-                return -1;
+                return StorageInChainResult::bail();
             };
             refunded
         } else {
@@ -4390,7 +4876,7 @@ unsafe fn sstore_warm_pre_amsterdam(
             (*addr_of_mut!((*vm).tco_cache)).insert_slot(slot_u256, value, slot_ptr);
         }
 
-        gas_rem - cost
+        StorageInChainResult::ok(gas_rem - cost)
     }
 }
 
@@ -4408,19 +4894,26 @@ extern "rust-preserve-none" fn op_sstore(
             if !*addr_of!((*vm).current_call_frame.is_static)
                 && *addr_of!((*vm).env.config.fork) < Fork::Amsterdam
             {
-                let slot_u256 = *slot_ptr(stack_end, sp_bytes);
-                let value = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
-                let new_gas = sstore_warm_pre_amsterdam(vm, gas_rem, slot_u256, value);
-                if new_gas >= 0 {
+                let top_ptr = slot_ptr(stack_end, sp_bytes);
+                let res =
+                    sstore_in_chain_pre_amsterdam(vm, code_ptr, ip, gas_rem, sp_bytes, top_ptr);
+                if res.status == STORAGE_OK {
                     dispatch_next!(
                         vm,
                         code_ptr,
                         ip,
-                        new_gas,
+                        res.gas_rem,
                         sp_bytes + 2 * WORD_BYTES,
                         stack_end,
                         table
                     )
+                }
+                if res.status == STORAGE_PENDING_ERROR {
+                    spill_regs(vm, code_ptr, ip, res.gas_rem, sp_bytes + 2 * WORD_BYTES);
+                    return TcoExit::PendingError;
+                }
+                if res.status == STORAGE_MEMORY_BORROWED {
+                    return TcoExit::MemoryBorrowed;
                 }
             }
         }
@@ -4718,6 +5211,60 @@ extern "rust-preserve-none" fn op_log<const N: usize>(
                                 table
                             )
                         }
+                        bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                    }
+                    become op_log_grow::<N>(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+                }
+            }
+        }
+    }
+    bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+}
+
+#[cold]
+#[inline(never)]
+extern "rust-preserve-none" fn op_log_grow<const N: usize>(
+    vm: *mut VM<'_>,
+    code_ptr: *const u8,
+    ip: *const u8,
+    gas_rem: i64,
+    sp_bytes: isize,
+    stack_end: *mut U256,
+    table: *const TcoHandler,
+) -> TcoExit {
+    const { assert!(N <= 4) };
+    let pop_bytes = ((2 + N) as isize) * WORD_BYTES;
+    if gas_rem >= 0 {
+        unsafe {
+            let offset_u256 = *slot_ptr(stack_end, sp_bytes);
+            let len_u256 = *slot_ptr(stack_end, sp_bytes + WORD_BYTES);
+            if let Ok((len, offset)) = size_offset_to_usize(len_u256, offset_u256)
+                && let Ok(new_size) = calculate_memory_size(offset, len)
+            {
+                let mem = &mut *addr_of_mut!((*vm).current_call_frame.memory);
+                if let Ok(cost) = gas_cost::log(new_size, mem.len(), len, N)
+                    && cost <= gas_rem as u64
+                {
+                    let new_gas = gas_rem - (cost as i64);
+                    if mem.resize_prerounded(new_size).is_ok() {
+                        refresh_shared_calldata_ptr(vm, mem.cached_base);
+                        let mut topics = [H256::zero(); N];
+                        for (i, topic) in topics.iter_mut().enumerate() {
+                            *topic = u256_to_h256(*slot_ptr(
+                                stack_end,
+                                sp_bytes + ((2 + i) as isize) * WORD_BYTES,
+                            ));
+                        }
+                        push_log_in_bounds(vm, &topics, mem.cached_base.add(offset), len);
+                        dispatch_next!(
+                            vm,
+                            code_ptr,
+                            ip,
+                            new_gas,
+                            sp_bytes + pop_bytes,
+                            stack_end,
+                            table
+                        )
                     }
                 }
             }
@@ -4990,6 +5537,7 @@ impl VM<'_> {
         };
         let tco_table = select_tco_table(self.env.config.fork, cancel_mode);
         self.tco_cache.is_native_keccak = self.crypto.is_native_keccak256();
+        self.tco_cache.pending_error = None;
         self.tco_cache.clear_pointers();
 
         loop {
@@ -5079,6 +5627,15 @@ impl VM<'_> {
                 }
                 TcoExit::Revert => {
                     let _ = error.set(VMError::RevertOpcode);
+                    OpcodeResult::Halt
+                }
+                TcoExit::PendingError => {
+                    let err = self.tco_cache.pending_error.take().unwrap_or_else(|| {
+                        VMError::from(InternalError::Custom(
+                            "missing pending TCO error".to_owned(),
+                        ))
+                    });
+                    let _ = error.set(err);
                     OpcodeResult::Halt
                 }
                 TcoExit::SlowOp => {
@@ -13342,5 +13899,682 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tco_non_resident_sload_and_sstore_direct_continuations_match_canonical() {
+        use std::sync::atomic::AtomicBool;
+
+        let sender = Address::from_low_u64_be(0x1010);
+        let contract = Address::from_low_u64_be(0x2020);
+        let helper = Address::from_low_u64_be(0x3030);
+
+        struct CountingStorageDb {
+            sender: Address,
+            contracts: Vec<(Address, Code)>,
+            storage: BTreeMap<(Address, H256), U256>,
+            fail_key: Option<H256>,
+            sload_calls: Arc<AtomicUsize>,
+            fail_enabled: Arc<AtomicBool>,
+        }
+
+        impl Database for CountingStorageDb {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                if addr == self.sender {
+                    return Ok(AccountState {
+                        nonce: 0,
+                        balance: U256::from(10u64.pow(18)),
+                        storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                        code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                    });
+                }
+                for (c_addr, code) in &self.contracts {
+                    if *c_addr == addr {
+                        return Ok(AccountState {
+                            nonce: 1,
+                            balance: U256::zero(),
+                            storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                            code_hash: code.hash,
+                        });
+                    }
+                }
+                Ok(AccountState::default())
+            }
+
+            fn get_storage_value(&self, addr: Address, key: H256) -> Result<U256, DatabaseError> {
+                self.sload_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_enabled.load(Ordering::SeqCst) && self.fail_key == Some(key) {
+                    return Err(DatabaseError::Custom("injected storage error".to_owned()));
+                }
+                Ok(self.storage.get(&(addr, key)).copied().unwrap_or_default())
+            }
+
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+
+            fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                for (_, code) in &self.contracts {
+                    if code.hash == code_hash {
+                        return Ok(code.clone());
+                    }
+                }
+                Ok(Code::default())
+            }
+
+            fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                for (_, code) in &self.contracts {
+                    if code.hash == code_hash {
+                        return Ok(CodeMetadata {
+                            length: code.len() as u64,
+                        });
+                    }
+                }
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        // Helper child contract: cold SLOAD(10), cold SSTORE(11, 0x99), then REVERT(0, 0).
+        let child_code = Code::from_bytecode(
+            Bytes::from(vec![
+                0x60, 0x0A, 0x54, 0x50, // SLOAD(10) POP
+                0x60, 0x99, 0x60, 0x0B, 0x55, // SSTORE(11, 0x99)
+                0x5F, 0x5F, 0xFD, // REVERT(0, 0)
+            ]),
+            &NativeCrypto,
+        );
+
+        // Main contract exercising:
+        // 1. Cold non-resident SLOAD(1) (pre-warmed via access list)
+        // 2. Cold non-resident SLOAD(2) (cold) + warm SLOAD(1) (cache preserved!) + warm SLOAD(2)
+        // 3. Cold non-resident SSTORE(3, 0xAA) (0 -> N), SSTORE(4, 0xBB) (N -> M), SSTORE(5, 0) (N -> 0 refund),
+        //    SSTORE(6, 0x66) (N -> N noop)
+        // 4. Cold SLOAD(7) -> ADD 1 -> SSTORE(7) -> SLOAD(7) (coherence check)
+        // 5. Reverting child CALL touching non-resident slots 10 & 11, then parent SLOAD(10) & SLOAD(11)
+        //    (must remain cold & unmodified after child revert!)
+        let mut main_bytes = vec![
+            0x60, 0x01, 0x54, // SLOAD(1) -> pre-warmed
+            0x60, 0x02, 0x54, // SLOAD(2) -> cold
+            0x01, // ADD
+            0x60, 0x01, 0x54, // SLOAD(1) -> warm cache hit
+            0x01, // ADD
+            0x60, 0x02, 0x54, // SLOAD(2) -> warm cache hit
+            0x01, // ADD
+            0x60, 0xAA, 0x60, 0x03, 0x55, // SSTORE(3, 0xAA) cold 0->N
+            0x60, 0xBB, 0x60, 0x04, 0x55, // SSTORE(4, 0xBB) cold N->M
+            0x5F, 0x60, 0x05, 0x55, // SSTORE(5, 0) cold N->0 (refund)
+            0x60, 0x66, 0x60, 0x06, 0x55, // SSTORE(6, 0x66) cold N->N (noop)
+            0x60, 0x07, 0x54, // SLOAD(7) cold
+            0x60, 0x01, 0x01, // + 1
+            0x60, 0x07, 0x55, // SSTORE(7, val+1) warm
+            0x60, 0x07, 0x54, // SLOAD(7) -> must observe val+1
+            0x01, // ADD
+            0x60, 0x03, 0x54, // SLOAD(3) -> must observe 0xAA
+            0x01, // ADD
+            0x60, 0x04, 0x54, // SLOAD(4) -> must observe 0xBB
+            0x01, // ADD
+            0x60, 0x05, 0x54, // SLOAD(5) -> must observe 0
+            0x01, // ADD
+            // DELEGATECALL(gas=200000, addr=helper, argsOff=0, argsLen=0, retOff=0, retLen=0)
+            // Runs helper's code against `contract`'s own storage and reverts, so the subsequent
+            // SLOAD(10) and SLOAD(11) verify rollback of BOTH slot values AND EIP-2929 warmth!
+            0x5F, 0x5F, 0x5F, 0x5F, 0x73, // PUSH20 helper
+        ];
+        main_bytes.extend_from_slice(helper.as_bytes());
+        main_bytes.extend_from_slice(&[
+            0x62, 0x03, 0x0D, 0x40, // PUSH3 200000
+            0xF4, // DELEGATECALL
+            0x50, // POP status
+            0x60, 0x0A, 0x54, // SLOAD(10) on contract (must still be cold & original!)
+            0x01, 0x60, 0x0B, 0x54, // SLOAD(11) on contract (must still be cold & original!)
+            0x01, 0x5F, 0x52, // MSTORE(0, sum)
+            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+        ]);
+        let main_code =
+            Code::from_bytecode(Bytes::from(main_bytes), ethrex_crypto::native_crypto());
+
+        let mut storage = BTreeMap::new();
+        storage.insert((contract, u256_to_h256(U256::from(1))), U256::from(0x11));
+        storage.insert((contract, u256_to_h256(U256::from(2))), U256::from(0x22));
+        storage.insert((contract, u256_to_h256(U256::from(4))), U256::from(0x44));
+        storage.insert((contract, u256_to_h256(U256::from(5))), U256::from(0x55));
+        storage.insert((contract, u256_to_h256(U256::from(6))), U256::from(0x66));
+        storage.insert((contract, u256_to_h256(U256::from(7))), U256::from(0x77));
+        storage.insert((contract, u256_to_h256(U256::from(10))), U256::from(0x10));
+        storage.insert((contract, u256_to_h256(U256::from(11))), U256::from(0x20));
+
+        for fork in [
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+        ] {
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                gas_limit: 5_000_000,
+                to: TxKind::Call(contract),
+                access_list: vec![(contract, vec![u256_to_h256(U256::from(1))])],
+                ..Default::default()
+            });
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: 5_000_000,
+                block_gas_limit: 5_000_000,
+                ..Default::default()
+            };
+            env.config.fork = fork;
+
+            let tco_calls = Arc::new(AtomicUsize::new(0));
+            let fast_calls = Arc::new(AtomicUsize::new(0));
+            let make_db = |calls: Arc<AtomicUsize>| {
+                let mut db = GeneralizedDatabase::new(Arc::new(CountingStorageDb {
+                    sender,
+                    contracts: vec![(contract, main_code.clone()), (helper, child_code.clone())],
+                    storage: storage.clone(),
+                    fail_key: None,
+                    sload_calls: calls,
+                    fail_enabled: Arc::new(AtomicBool::new(false)),
+                }));
+                db.tx_reads = Some(Default::default());
+                db.bal_recorder = Some(
+                    ethrex_common::types::block_access_list::BlockAccessListRecorder::default(),
+                );
+                db
+            };
+
+            let mut db_tco = make_db(tco_calls.clone());
+            let mut vm_tco = VM::new(
+                env.clone(),
+                &mut db_tco,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            let rep_tco = vm_tco.execute().unwrap();
+
+            let mut db_fast = make_db(fast_calls.clone());
+            let mut vm_fast = VM::new(
+                env.clone(),
+                &mut db_fast,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_fast.opcode_tracer.active = true;
+            vm_fast.opcode_tracer.cfg.disable_storage = true;
+            let rep_fast = vm_fast.execute().unwrap();
+
+            assert_eq!(rep_tco.result, rep_fast.result, "fork={fork:?} result");
+            assert_eq!(
+                rep_tco.gas_used, rep_fast.gas_used,
+                "fork={fork:?} gas_used"
+            );
+            assert_eq!(
+                rep_tco.gas_refunded, rep_fast.gas_refunded,
+                "fork={fork:?} gas_refunded"
+            );
+            assert_eq!(rep_tco.output, rep_fast.output, "fork={fork:?} output");
+            assert_eq!(
+                tco_calls.load(Ordering::SeqCst),
+                fast_calls.load(Ordering::SeqCst),
+                "fork={fork:?} DB get_storage_value call count must match"
+            );
+            assert_eq!(
+                db_tco.tx_reads.as_ref().unwrap().slots,
+                db_fast.tx_reads.as_ref().unwrap().slots,
+                "fork={fork:?} tx_reads.slots"
+            );
+            assert_eq!(
+                db_tco.bal_recorder.take().unwrap().build(),
+                db_fast.bal_recorder.take().unwrap().build(),
+                "fork={fork:?} BAL must match canonical"
+            );
+        }
+
+        // Verify DatabaseError propagation on non-resident SLOAD and SSTORE calls DB exactly once!
+        for (label, bytecode) in [
+            ("sload_db_err", vec![0x60, 0x2A, 0x54, 0x00]),
+            ("sstore_db_err", vec![0x60, 0x01, 0x60, 0x2A, 0x55, 0x00]),
+        ] {
+            let code = Code::from_bytecode(Bytes::from(bytecode), ethrex_crypto::native_crypto());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut db = GeneralizedDatabase::new(Arc::new(CountingStorageDb {
+                sender,
+                contracts: vec![(contract, code)],
+                storage: BTreeMap::new(),
+                fail_key: Some(u256_to_h256(U256::from(0x2A))),
+                sload_calls: calls.clone(),
+                fail_enabled: Arc::new(AtomicBool::new(true)),
+            }));
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                gas_limit: 500_000,
+                to: TxKind::Call(contract),
+                ..Default::default()
+            });
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: 500_000,
+                block_gas_limit: 500_000,
+                ..Default::default()
+            };
+            env.config.fork = Fork::Prague;
+            let mut vm = VM::new(
+                env,
+                &mut db,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            let err = vm.execute().unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    VMError::Internal(ref inner)
+                        if matches!(
+                            inner.as_ref(),
+                            InternalError::Database(DatabaseError::Custom(msg))
+                                if msg == "injected storage error"
+                        )
+                ),
+                "{label}: expected injected DatabaseError::Custom, got {err:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{label}: must NOT double-call Database::get_storage_value on error"
+            );
+        }
+
+        // Verify non-resident SSTORE OOG (passes 2300 stipend, fails 22100 creation gas) calls DB
+        // exactly ONCE (resident fallback on bail) and matches canonical OOG & BAL!
+        {
+            let code = Code::from_bytecode(
+                Bytes::from(vec![0x60, 0x01, 0x60, 0x77, 0x55, 0x00]),
+                ethrex_crypto::native_crypto(),
+            );
+            let tco_calls = Arc::new(AtomicUsize::new(0));
+            let ref_calls = Arc::new(AtomicUsize::new(0));
+            let make_oog_db = |calls: Arc<AtomicUsize>| {
+                let mut db = GeneralizedDatabase::new(Arc::new(CountingStorageDb {
+                    sender,
+                    contracts: vec![(contract, code.clone())],
+                    storage: BTreeMap::new(),
+                    fail_key: None,
+                    sload_calls: calls,
+                    fail_enabled: Arc::new(AtomicBool::new(false)),
+                }));
+                db.bal_recorder = Some(
+                    ethrex_common::types::block_access_list::BlockAccessListRecorder::default(),
+                );
+                db
+            };
+            // 21000 intrinsic + 5000 execution gas (> 2300 stipend, < 22100 cold creation)
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                gas_limit: 26_000,
+                to: TxKind::Call(contract),
+                ..Default::default()
+            });
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: 26_000,
+                block_gas_limit: 26_000,
+                ..Default::default()
+            };
+            env.config.fork = Fork::Prague;
+
+            let mut db_tco = make_oog_db(tco_calls.clone());
+            let mut vm_tco = VM::new(
+                env.clone(),
+                &mut db_tco,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            let rep_tco = vm_tco.execute().unwrap();
+
+            let mut db_ref = make_oog_db(ref_calls.clone());
+            let mut vm_ref = VM::new(
+                env,
+                &mut db_ref,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_ref.opcode_tracer.active = true;
+            vm_ref.opcode_tracer.cfg.disable_storage = true;
+            let rep_ref = vm_ref.execute().unwrap();
+
+            assert_eq!(
+                rep_tco.result,
+                crate::errors::TxResult::Revert(VMError::ExceptionalHalt(
+                    ExceptionalHalt::OutOfGas
+                )),
+                "SSTORE must halt with OutOfGas"
+            );
+            assert_eq!(rep_tco.result, rep_ref.result);
+            assert_eq!(rep_tco.gas_used, rep_ref.gas_used);
+            assert_eq!(
+                tco_calls.load(Ordering::SeqCst),
+                1,
+                "OOG non-resident SSTORE must query DB exactly once"
+            );
+            assert_eq!(
+                db_tco.bal_recorder.take().unwrap().build(),
+                db_ref.bal_recorder.take().unwrap().build(),
+                "OOG non-resident SSTORE BAL must match canonical EIP-7928 read recording"
+            );
+        }
+
+        // Direct `run_dispatch_tco()` panic-unwind + resume regression for both non-resident SLOAD
+        // and non-resident SSTORE: catching a Database panic leaves a consistent pre-instruction
+        // checkpoint so resuming `run_dispatch_tco()` completes cleanly without losing gas/stack.
+        for (label, bytecode, expected_out) in [
+            (
+                "sload_panic_resume",
+                vec![
+                    0x60, 0x05,
+                    0x54, // SLOAD(5) -> panics on 1st call, returns 0x55 on resume
+                    0x5F, 0x52, // MSTORE(0, val)
+                    0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+                ],
+                U256::from(0x55),
+            ),
+            (
+                "sstore_panic_resume",
+                vec![
+                    0x60, 0x77, 0x60, 0x05, 0x55, // SSTORE(5, 0x77) -> panics on 1st call
+                    0x60, 0x05, 0x54, // SLOAD(5) -> must observe 0x77
+                    0x5F, 0x52, // MSTORE(0, val)
+                    0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+                ],
+                U256::from(0x77),
+            ),
+        ] {
+            struct PanickingStorageDb {
+                sender: Address,
+                contract: Address,
+                code: Code,
+                panic_once: Arc<AtomicBool>,
+            }
+            impl Database for PanickingStorageDb {
+                fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                    if addr == self.sender {
+                        return Ok(AccountState {
+                            nonce: 0,
+                            balance: U256::from(10u64.pow(18)),
+                            storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                            code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                        });
+                    }
+                    if addr == self.contract {
+                        return Ok(AccountState {
+                            nonce: 1,
+                            balance: U256::zero(),
+                            storage_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                            code_hash: self.code.hash,
+                        });
+                    }
+                    Ok(AccountState::default())
+                }
+                fn get_storage_value(&self, _: Address, key: H256) -> Result<U256, DatabaseError> {
+                    if self.panic_once.swap(false, Ordering::SeqCst) {
+                        #[allow(clippy::panic)]
+                        {
+                            panic!("injected storage callback panic");
+                        }
+                    }
+                    if key == u256_to_h256(U256::from(5)) {
+                        Ok(U256::from(0x55))
+                    } else {
+                        Ok(U256::zero())
+                    }
+                }
+                fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                    Ok(H256::zero())
+                }
+                fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                    Ok(ChainConfig::default())
+                }
+                fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+                    if code_hash == self.code.hash {
+                        Ok(self.code.clone())
+                    } else {
+                        Ok(Code::default())
+                    }
+                }
+                fn get_code_metadata(
+                    &self,
+                    code_hash: H256,
+                ) -> Result<CodeMetadata, DatabaseError> {
+                    if code_hash == self.code.hash {
+                        Ok(CodeMetadata {
+                            length: self.code.len() as u64,
+                        })
+                    } else {
+                        Ok(CodeMetadata { length: 0 })
+                    }
+                }
+            }
+
+            let code = Code::from_bytecode(Bytes::from(bytecode), ethrex_crypto::native_crypto());
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                gas_limit: 500_000,
+                to: TxKind::Call(contract),
+                ..Default::default()
+            });
+            let mut env = Environment {
+                origin: sender,
+                gas_limit: 500_000,
+                block_gas_limit: 500_000,
+                ..Default::default()
+            };
+            env.config.fork = Fork::Prague;
+
+            let mut db_tco = GeneralizedDatabase::new(Arc::new(PanickingStorageDb {
+                sender,
+                contract,
+                code: code.clone(),
+                panic_once: Arc::new(AtomicBool::new(true)),
+            }));
+            let mut vm_tco = VM::new(
+                env.clone(),
+                &mut db_tco,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_tco.prepare_execution().unwrap();
+            let entry_gas = vm_tco.current_call_frame.gas_remaining;
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = vm_tco.run_dispatch_tco();
+            }));
+            assert!(caught.is_err(), "{label}: expected injected DB panic");
+            if label == "sload_panic_resume" {
+                assert_eq!(vm_tco.current_call_frame.pc, 2, "{label}: pc at SLOAD");
+                assert_eq!(
+                    vm_tco.current_call_frame.gas_remaining,
+                    entry_gas - 3,
+                    "{label}: pre-SLOAD gas checkpoint"
+                );
+                assert_eq!(
+                    vm_tco.current_call_frame.stack.len(),
+                    1,
+                    "{label}: pre-SLOAD stack len"
+                );
+            } else {
+                assert_eq!(vm_tco.current_call_frame.pc, 4, "{label}: pc at SSTORE");
+                assert_eq!(
+                    vm_tco.current_call_frame.gas_remaining,
+                    entry_gas - 6,
+                    "{label}: pre-SSTORE gas checkpoint"
+                );
+                assert_eq!(
+                    vm_tco.current_call_frame.stack.len(),
+                    2,
+                    "{label}: pre-SSTORE stack len"
+                );
+            }
+            let resumed = vm_tco.run_dispatch_tco().unwrap();
+
+            let mut db_clean = GeneralizedDatabase::new(Arc::new(PanickingStorageDb {
+                sender,
+                contract,
+                code,
+                panic_once: Arc::new(AtomicBool::new(false)),
+            }));
+            let mut vm_clean = VM::new(
+                env,
+                &mut db_clean,
+                &tx,
+                crate::tracing::LevmCallTracer::disabled(),
+                VMType::L1,
+                ethrex_crypto::native_crypto(),
+                None,
+            )
+            .unwrap();
+            vm_clean.prepare_execution().unwrap();
+            let clean = vm_clean.run_dispatch_tco().unwrap();
+
+            assert_eq!(
+                resumed, clean,
+                "{label}: resumed execution must match clean run"
+            );
+            assert_eq!(
+                U256::from_big_endian(&resumed.output),
+                expected_out,
+                "{label}: output value"
+            );
+        }
+    }
+
+    #[test]
+    fn tco_memory_grow_continuations_and_shared_calldata_refresh() {
+        let sender = Address::from_low_u64_be(0x4010);
+        let parent = Address::from_low_u64_be(0x4020);
+        let child = Address::from_low_u64_be(0x4030);
+
+        // Child receives shared-memory calldata from parent, then performs memory-expanding
+        // CALLDATACOPY, KECCAK256 (native fast path!), MCOPY, LOG1, and re-reads CALLDATALOAD(0)
+        // after reallocation to prove `refresh_shared_calldata_ptr` keeps provenance valid!
+        let child_code = Code::from_bytecode(
+            Bytes::from(vec![
+                // CALLDATACOPY(dst=0x200, src=0, len=64) -> expands memory & reallocates shared Vec!
+                0x60, 0x40, 0x5F, 0x61, 0x02, 0x00, 0x37,
+                // KECCAK256(off=0x400, len=64) -> expands memory again via op_keccak256_grow!
+                0x60, 0x40, 0x61, 0x04, 0x00, 0x20,
+                // MCOPY(dst=0x600, src=0x200, len=64) -> expands memory again!
+                0x60, 0x40, 0x61, 0x02, 0x00, 0x61, 0x06, 0x00, 0x5E,
+                // LOG1(off=0x800, len=64, topic=hash) -> expands memory again!
+                0x60, 0x40, 0x61, 0x08, 0x00, 0xA1,
+                // Re-read CALLDATALOAD(0) + MLOAD(0x600) + MSIZE and return 32 bytes!
+                0x5F, 0x35, // CALLDATALOAD(0)
+                0x61, 0x06, 0x00, 0x51, // MLOAD(0x600)
+                0x01, // ADD
+                0x59, // MSIZE
+                0x01, // ADD
+                0x5F, 0x52, // MSTORE(0, res)
+                0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+            ]),
+            ethrex_crypto::native_crypto(),
+        );
+
+        // Parent writes 64 bytes of calldata at offset 0, calls child, then does memory-expanding
+        // RETURNDATACOPY(dst=0x300, src=0, len=32) and returns MLOAD(0x300) + MSIZE.
+        let mut parent_bytes = vec![
+            0x60, 0x42, 0x5F, 0x52, // MSTORE(0, 0x42)
+            0x60, 0x99, 0x60, 0x20, 0x52, // MSTORE(32, 0x99)
+            // CALL(gas=500000, addr=child, val=0, argsOff=0, argsLen=64, retOff=0, retLen=0)
+            0x5F, 0x5F, 0x60, 0x40, 0x5F, 0x5F, 0x73,
+        ];
+        parent_bytes.extend_from_slice(child.as_bytes());
+        parent_bytes.extend_from_slice(&[
+            0x62, 0x07, 0xA1, 0x20, // PUSH3 500000
+            0xF1, // CALL
+            0x50, // POP
+            // RETURNDATACOPY(dst=0x300, src=0, len=32) -> expands parent memory!
+            0x60, 0x20, 0x5F, 0x61, 0x03, 0x00, 0x3E, 0x61, 0x03, 0x00, 0x51, // MLOAD(0x300)
+            0x59, // MSIZE
+            0x01, // ADD
+            0x5F, 0x52, // MSTORE(0, res)
+            0x60, 0x20, 0x5F, 0xF3, // RETURN(0, 32)
+        ]);
+        let parent_code =
+            Code::from_bytecode(Bytes::from(parent_bytes), ethrex_crypto::native_crypto());
+
+        let store = Arc::new(MultiContractDb {
+            sender,
+            contracts: vec![(parent, parent_code), (child, child_code)],
+        });
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            gas_limit: 5_000_000,
+            to: TxKind::Call(parent),
+            ..Default::default()
+        });
+        let mut env = Environment {
+            origin: sender,
+            gas_limit: 5_000_000,
+            block_gas_limit: 5_000_000,
+            ..Default::default()
+        };
+        env.config.fork = Fork::Prague;
+
+        let mut db_tco = GeneralizedDatabase::new(store.clone());
+        let mut vm_tco = VM::new(
+            env.clone(),
+            &mut db_tco,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        let rep_tco = vm_tco.execute().unwrap();
+
+        let mut db_ref = GeneralizedDatabase::new(store);
+        let mut vm_ref = VM::new(
+            env,
+            &mut db_ref,
+            &tx,
+            crate::tracing::LevmCallTracer::disabled(),
+            VMType::L1,
+            ethrex_crypto::native_crypto(),
+            None,
+        )
+        .unwrap();
+        vm_ref.opcode_tracer.active = true;
+        let rep_ref = vm_ref.execute().unwrap();
+
+        assert!(
+            rep_tco.is_success(),
+            "expected success: {:?}",
+            rep_tco.result
+        );
+        assert_eq!(rep_tco.result, rep_ref.result);
+        assert_eq!(rep_tco.gas_used, rep_ref.gas_used);
+        assert_eq!(rep_tco.output, rep_ref.output);
+        assert_eq!(rep_tco.logs, rep_ref.logs);
     }
 }

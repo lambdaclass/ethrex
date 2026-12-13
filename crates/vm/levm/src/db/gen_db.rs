@@ -362,7 +362,7 @@ impl DeployedCodeCache {
 /// harvested off-critical-path on the drop thread. Cloning a `GeneralizedDatabase` starts with an
 /// empty pool so sibling clones never duplicate idle buffers.
 #[derive(Default)]
-struct StorageMapPool(Vec<SeededHashMap<H256, SlotEntry>>);
+pub(crate) struct StorageMapPool(Vec<SeededHashMap<H256, SlotEntry>>);
 
 impl Clone for StorageMapPool {
     fn clone(&self) -> Self {
@@ -371,7 +371,10 @@ impl Clone for StorageMapPool {
 }
 
 #[inline]
-fn ensure_storage_map(storage: &mut SeededHashMap<H256, SlotEntry>, pool: &mut StorageMapPool) {
+pub(crate) fn ensure_storage_map(
+    storage: &mut SeededHashMap<H256, SlotEntry>,
+    pool: &mut StorageMapPool,
+) {
     if storage.capacity() == 0
         && let Some(recycled) = pool.0.pop()
     {
@@ -459,7 +462,7 @@ pub struct GeneralizedDatabase {
     has_evicted_current_accounts: bool,
     /// Pre-cleared, capacity-capped `LevmAccount.storage` maps harvested from a prior block on
     /// the drop thread so contracts avoid cold `0 -> 3 -> 7 -> 14` hash-table growth on first read.
-    storage_map_pool: StorageMapPool,
+    pub(crate) storage_map_pool: StorageMapPool,
 }
 
 /// Owned pure-memory caches extracted from a [`GeneralizedDatabase`] for deferred deallocation.
@@ -1894,6 +1897,57 @@ impl GeneralizedDatabase {
         Ok(value)
     }
 
+    /// Resolves a storage slot value that missed `account.storage.entries`, checking
+    /// `Destroyed` status, `lazy_bal`, `initial_accounts_state`, `shared_base`, and the backing
+    /// store in canonical priority order without mutating `account.storage.entries`.
+    pub(crate) fn resolve_non_resident_storage_value(
+        &mut self,
+        address: Address,
+        key: H256,
+    ) -> Result<U256, InternalError> {
+        let Some(account) = self.current_accounts_state.get(&address) else {
+            return Err(InternalError::AccountNotFound);
+        };
+        if matches!(
+            account.status,
+            AccountStatus::Destroyed | AccountStatus::DestroyedModified
+        ) {
+            return Ok(U256::zero());
+        }
+
+        // Resolve from lazy_bal -> initial_accounts_state -> shared_base -> store.
+        #[cfg(feature = "rayon")]
+        if let Some(v) = self.lazy_bal.as_ref().and_then(|cursor| {
+            debug_assert!(
+                cursor.bal_index >= 1,
+                "LazyBalCursor bal_index must be >= 1"
+            );
+            let max_idx = cursor.bal_index.saturating_sub(1);
+            let &acct_idx = cursor.index.addr_to_idx.get(&address)?;
+            seed_one_storage_slot_from_bal(&cursor.bal, &cursor.index, acct_idx, key, max_idx)
+        }) {
+            return Ok(v);
+        }
+
+        if let Some(v) = self
+            .initial_accounts_state
+            .get(&address)
+            .and_then(|initial| initial.storage.get(&key))
+            .copied()
+            .or_else(|| {
+                self.shared_base
+                    .as_ref()
+                    .and_then(|base| base.get(&address))
+                    .and_then(|acct| acct.storage.get(&key))
+                    .copied()
+            })
+        {
+            return Ok(v);
+        }
+
+        self.get_value_from_database(address, key)
+    }
+
     /// Loads a storage slot that missed `account.storage.entries` on `SLOAD`/`SSTORE`,
     /// populating `account.storage.entries` with a warm [`SlotEntry`] in a single map insert.
     /// Returns the resolved slot value.
@@ -1904,53 +1958,7 @@ impl GeneralizedDatabase {
         tx_epoch: u32,
         tx_originals: Option<&mut Vec<U256>>,
     ) -> Result<U256, InternalError> {
-        let Some(account) = self.current_accounts_state.get_mut(&address) else {
-            return Err(InternalError::AccountNotFound);
-        };
-        let value = if matches!(
-            account.status,
-            AccountStatus::Destroyed | AccountStatus::DestroyedModified
-        ) {
-            U256::zero()
-        } else {
-            // Resolve from lazy_bal -> initial_accounts_state -> shared_base -> store.
-            let mut resolved: Option<U256> = None;
-
-            #[cfg(feature = "rayon")]
-            if let Some(v) = self.lazy_bal.as_ref().and_then(|cursor| {
-                debug_assert!(
-                    cursor.bal_index >= 1,
-                    "LazyBalCursor bal_index must be >= 1"
-                );
-                let max_idx = cursor.bal_index.saturating_sub(1);
-                let &acct_idx = cursor.index.addr_to_idx.get(&address)?;
-                seed_one_storage_slot_from_bal(&cursor.bal, &cursor.index, acct_idx, key, max_idx)
-            }) {
-                resolved = Some(v);
-            }
-
-            if resolved.is_none()
-                && let Some(v) = self
-                    .initial_accounts_state
-                    .get(&address)
-                    .and_then(|initial| initial.storage.get(&key))
-                    .copied()
-                    .or_else(|| {
-                        self.shared_base
-                            .as_ref()
-                            .and_then(|base| base.get(&address))
-                            .and_then(|acct| acct.storage.get(&key))
-                            .copied()
-                    })
-            {
-                resolved = Some(v);
-            }
-
-            match resolved {
-                Some(v) => v,
-                None => self.get_value_from_database(address, key)?,
-            }
-        };
+        let value = self.resolve_non_resident_storage_value(address, key)?;
 
         let mut read_recorded = false;
         if !self.reads_paused

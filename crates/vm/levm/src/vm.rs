@@ -1013,6 +1013,7 @@ pub(crate) const TCO_SLOT_CACHE_SIZE: usize = 4;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[derive(Clone, Copy, Default)]
+#[repr(C, align(32))]
 pub(crate) struct TcoCachedSlot {
     pub(crate) slot_u256: U256,
     pub(crate) value: U256,
@@ -1025,16 +1026,22 @@ pub(crate) struct TcoCachedSlot {
 ///    uninterrupted TCO handler chain), no TCO handler may read or reborrow `VM::db` directly.
 ///    All in-chain database reads/writes must project disjoint fields from `db_ptr` via
 ///    `addr_of!` / `addr_of_mut!` (flags such as `has_tx_reads` and `has_account_observers` are
-///    captured in [`Self::enter_chain`] before `db_ptr` is created).
+///    captured in [`Self::enter_chain`] before `db_ptr` is created), or — only after clearing
+///    `cached_to_account` and `last_slot_ptr` via [`Self::clear_account_and_last_slot_ptr`] —
+///    temporarily reborrow `&mut *db_ptr` for a non-resident storage value lookup and re-derive
+///    `cached_to_account` / `last_slot_ptr` strictly from `db_ptr` once that temporary borrow ends.
 /// 2. **Address & borrow stability**: Inside an uninterrupted TCO chain, neither
-///    `db.current_accounts_state`, `account.storage.entries`, nor `substate.accessed_storage_slots`
-///    ever inserts, removes, or rehashes entries, and `current_call_frame.to` never changes.
+///    `db.current_accounts_state` nor `substate.accessed_storage_slots` ever inserts, removes, or
+///    rehashes entries, and `current_call_frame.to` never changes. `account.storage.entries` only
+///    inserts brand-new non-resident keys inside the cold `SLOAD`/`SSTORE` continuation helpers,
+///    which always clear `cached_to_account` and `last_slot_ptr` first (never mutating or removing
+///    any existing entry covered by `slots[..slot_cache_len]`).
 ///    Whenever a handler is about to call `get_mut` on `(*acc_ptr).storage.entries`, it must first
 ///    clear the cached slot pointer via [`Self::clear_last_slot`] so no stale raw pointer is
 ///    dereferenced after a map reborrow. Whenever a handler is about to probe
-///    `(*db_ptr).current_accounts_state` for another address, it must first call
-///    [`Self::clear_account_and_last_slot_ptr`] so `cached_to_account` and `last_slot_ptr` are
-///    never aliased by the map lookup.
+///    `(*db_ptr).current_accounts_state` for another address or reborrow `&mut *db_ptr`, it must
+///    first call [`Self::clear_account_and_last_slot_ptr`] so `cached_to_account` and
+///    `last_slot_ptr` are never aliased.
 /// 3. **Coupled slot-cache invariant**: `last_slot_ptr` is non-null if and only if
 ///    `cached_to_account` and `db_ptr` are non-null and mutually consistent for
 ///    `(current_call_frame.to, slots[last_slot_idx].slot_u256)` AND `last_slot_idx < slot_cache_len`
@@ -1082,6 +1089,7 @@ pub(crate) struct TcoSlotCache {
     pub(crate) has_account_observers: bool,
     pub(crate) has_access_list_slots: bool,
     pub(crate) calldata_in_shared_memory: bool,
+    pub(crate) pending_error: Option<VMError>,
 }
 
 #[cfg(all(
@@ -1115,6 +1123,7 @@ impl Default for TcoSlotCache {
             has_account_observers: false,
             has_access_list_slots: false,
             calldata_in_shared_memory: false,
+            pending_error: None,
         }
     }
 }
@@ -1150,6 +1159,7 @@ impl TcoSlotCache {
         self.has_account_observers =
             db.bal_recorder.is_some() || db.tx_reads.is_some() || db.accessed_accounts.is_some();
         self.has_access_list_slots = has_access_list_slots;
+        self.pending_error = None;
         self.db_ptr = core::ptr::from_mut(db);
     }
 
@@ -1177,10 +1187,10 @@ impl TcoSlotCache {
 
     /// Looks up a warm, verified storage slot value in the 4-entry associative value cache.
     #[inline(always)]
-    pub(crate) fn lookup_slot_value(&self, slot_u256: U256) -> Option<U256> {
+    pub(crate) fn lookup_slot_value(&self, slot_u256: &U256) -> Option<U256> {
         let len = usize::from(self.slot_cache_len).min(TCO_SLOT_CACHE_SIZE);
         for entry in self.slots.iter().take(len) {
-            if entry.slot_u256 == slot_u256 {
+            if entry.slot_u256 == *slot_u256 {
                 return Some(entry.value);
             }
         }
