@@ -277,6 +277,56 @@ impl ResolvedChain {
         }
     }
 
+    /// Incrementally prepends a newly inserted non-cyclic `new_layer` onto its already-resolved
+    /// non-cyclic `parent` chain, avoiding an O(depth) HashMap walk on every forward append while
+    /// producing an identical [`ResolvedChain`] to [`Self::new`].
+    fn prepend(new_layer: Arc<TrieLayer>, parent: &Self) -> Self {
+        debug_assert!(!parent.cyclic);
+        let new_id = new_layer.id;
+        let mut layers = Vec::with_capacity(parent.layers.len() + 1);
+        layers.push(new_layer);
+        layers.extend(parent.layers.iter().cloned());
+        let monotonic = parent.monotonic && layers.get(1).is_none_or(|second| new_id > second.id);
+        let wiped_accounts =
+            if parent.wiped_accounts.is_empty() && layers[0].wiped_storages.is_empty() {
+                SeededHashSet::default()
+            } else {
+                let mut set = parent.wiped_accounts.clone();
+                set.extend(layers[0].wiped_storages.iter().copied());
+                set
+            };
+        let min_id = parent.min_id.min(new_id);
+        let max_id = if monotonic {
+            new_id
+        } else {
+            layers.iter().map(|layer| layer.id).max().unwrap_or(0)
+        };
+        let span = max_id.saturating_sub(min_id).saturating_add(1);
+        let table_fits = span <= layers.len().saturating_mul(4).saturating_add(64);
+        let positions = if monotonic && table_fits {
+            let mut positions = vec![NOT_IN_CHAIN; span];
+            for (position, layer) in layers.iter().enumerate() {
+                if let (Some(slot), Ok(position)) = (
+                    positions.get_mut(layer.id - min_id),
+                    u32::try_from(position),
+                ) {
+                    *slot = position;
+                }
+            }
+            positions.into_boxed_slice()
+        } else {
+            Box::default()
+        };
+        Self {
+            layers: layers.into(),
+            cyclic: false,
+            monotonic,
+            wiped_accounts,
+            min_id,
+            positions,
+        }
+    }
+
     /// Whether lookups on this chain may go through the [`FlatIndex`]. They need the ids
     /// ordered along the chain, and a chain that loops has to be walked so that a miss
     /// still panics as the parent walk does.
@@ -727,26 +777,70 @@ impl FlatIndex {
     }
 }
 
+/// Maximum number of fully materialized [`ResolvedChain`]s retained across clones and
+/// appends in a [`TrieLayerCache`]. Bounding retained chains to a small constant keeps memory
+/// strictly `O(depth)` (never quadratic `O(depth^2)`) on long uncommitted branches while still
+/// keeping the active tip (and up to a few concurrent fork heads) resolved in O(1).
+const MAX_CACHED_RESOLVED_CHAINS: usize = 4;
+
 /// One layer as held by a [`TrieLayerCache`], plus the chain lookups from its root walk.
 struct LayerEntry {
     layer: Arc<TrieLayer>,
-    /// Resolved on the first lookup from this root, against the `layers` map that holds this
-    /// entry, and valid only while that map is unchanged. `Clone` leaves it empty and every
-    /// in-place change to the map clears it (see [`TrieLayerCache::clear_chains`]), so a chain
-    /// always matches the map it is read from and never keeps alive a layer that map dropped.
+    /// Resolved on the first lookup from this root (or incrementally prepended on forward
+    /// append), against the `layers` map that holds this entry. Every mutation that removes
+    /// layers, changes `overlay`, or inserts an out-of-order parent calls
+    /// [`TrieLayerCache::clear_chains`], so a chain always matches the map it is read from and
+    /// never keeps alive a layer that map dropped.
     chain: OnceLock<Arc<ResolvedChain>>,
     /// Memoized result of whether this layer's ancestry reaches the installed overlay's pivot
-    /// (`Overlay::serves_root()`). Cleared in [`TrieLayerCache::clear_chains`], `set_overlay`,
-    /// and `clear_overlay` so `overlay_serves` is O(1) after the first read per layer.
+    /// (`Overlay::serves_root()`). Preserved on `Clone` and forward appends; cleared in
+    /// [`TrieLayerCache::clear_chains`], `set_overlay`, and `clear_overlay` so `overlay_serves`
+    /// is O(1) after the first read per layer.
     reaches_overlay: OnceLock<bool>,
+}
+
+impl LayerEntry {
+    fn clone_without_chain(&self) -> Self {
+        let reaches_overlay = OnceLock::new();
+        if let Some(&reaches) = self.reaches_overlay.get() {
+            let _ = reaches_overlay.set(reaches);
+        }
+        Self {
+            layer: Arc::clone(&self.layer),
+            chain: OnceLock::new(),
+            reaches_overlay,
+        }
+    }
+
+    fn clone_with_chain(&self, resolved: Arc<ResolvedChain>) -> Self {
+        let chain = OnceLock::new();
+        let _ = chain.set(resolved);
+        let reaches_overlay = OnceLock::new();
+        if let Some(&reaches) = self.reaches_overlay.get() {
+            let _ = reaches_overlay.set(reaches);
+        }
+        Self {
+            layer: Arc::clone(&self.layer),
+            chain,
+            reaches_overlay,
+        }
+    }
 }
 
 impl Clone for LayerEntry {
     fn clone(&self) -> Self {
+        let chain = OnceLock::new();
+        if let Some(resolved) = self.chain.get() {
+            let _ = chain.set(Arc::clone(resolved));
+        }
+        let reaches_overlay = OnceLock::new();
+        if let Some(&reaches) = self.reaches_overlay.get() {
+            let _ = reaches_overlay.set(reaches);
+        }
         Self {
             layer: Arc::clone(&self.layer),
-            chain: OnceLock::new(),
-            reaches_overlay: OnceLock::new(),
+            chain,
+            reaches_overlay,
         }
     }
 }
@@ -937,7 +1031,6 @@ impl PinnedTrieRoot {
 /// walk. `H256::zero()` means "no safe commit point yet", so nothing is flushed and the
 /// on-disk genesis state is never pruned. A [`FlatIndex`] shared by all clones tells lookups
 /// which layers hold a key, and short-circuits those for keys absent from every layer.
-#[derive(Clone)]
 pub struct TrieLayerCache {
     /// Where every key of every layer is, shared with all clones. Also hands out layer ids.
     index: Arc<FlatIndex>,
@@ -964,6 +1057,78 @@ pub struct TrieLayerCache {
     /// Empty in steady state on post-Cancun chains; even when non-empty, unrelated accounts
     /// take the O(1) fast path without walking the layer chain.
     wiped_accounts: SeededHashSet<H256>,
+    /// Number of entries in `layers` whose `chain` `OnceLock` is currently populated.
+    /// Strictly bounded to `<= MAX_CACHED_RESOLVED_CHAINS` at publication, append, and clone
+    /// so retained chain metadata is always `O(depth)` (never quadratic `O(depth^2)`).
+    cached_chain_count: AtomicUsize,
+}
+
+/// Returns `Some(cutoff_id)` when more than [`MAX_CACHED_RESOLVED_CHAINS`] entries currently hold
+/// a materialized [`ResolvedChain`], where `cutoff_id` is the smallest `layer.id` among the
+/// [`MAX_CACHED_RESOLVED_CHAINS`] newest populated entries. Because every layer id is unique,
+/// keeping `entry.layer.id >= cutoff_id` retains at most [`MAX_CACHED_RESOLVED_CHAINS`] chains
+/// with zero heap allocation.
+fn excess_chain_cutoff_id(layers: &FxHashMap<H256, LayerEntry>) -> Option<usize> {
+    let mut top = [0usize; MAX_CACHED_RESOLVED_CHAINS];
+    let mut populated = 0usize;
+    for entry in layers.values() {
+        if entry.chain.get().is_none() {
+            continue;
+        }
+        let id = entry.layer.id;
+        if populated < MAX_CACHED_RESOLVED_CHAINS {
+            top[populated] = id;
+            populated += 1;
+        } else {
+            populated += 1;
+            let mut min_idx = 0;
+            for i in 1..MAX_CACHED_RESOLVED_CHAINS {
+                if top[i] < top[min_idx] {
+                    min_idx = i;
+                }
+            }
+            if id > top[min_idx] {
+                top[min_idx] = id;
+            }
+        }
+    }
+    if populated <= MAX_CACHED_RESOLVED_CHAINS {
+        return None;
+    }
+    top.into_iter().min()
+}
+
+impl Clone for TrieLayerCache {
+    fn clone(&self) -> Self {
+        let cutoff_id = excess_chain_cutoff_id(&self.layers);
+        let mut kept_chains = 0usize;
+        let layers = self
+            .layers
+            .iter()
+            .map(|(&root, entry)| {
+                let can_keep = kept_chains < MAX_CACHED_RESOLVED_CHAINS
+                    && cutoff_id.is_none_or(|cutoff| entry.layer.id >= cutoff);
+                let cloned = if can_keep && let Some(resolved) = entry.chain.get() {
+                    kept_chains += 1;
+                    entry.clone_with_chain(Arc::clone(resolved))
+                } else {
+                    entry.clone_without_chain()
+                };
+                (root, cloned)
+            })
+            .collect();
+        Self {
+            index: Arc::clone(&self.index),
+            commit_threshold: self.commit_threshold,
+            layers,
+            overlay: self.overlay.clone(),
+            safe_commit_root: Arc::clone(&self.safe_commit_root),
+            validated_blocks: self.validated_blocks.clone(),
+            validated_blocks_order: self.validated_blocks_order.clone(),
+            wiped_accounts: self.wiped_accounts.clone(),
+            cached_chain_count: AtomicUsize::new(kept_chains),
+        }
+    }
 }
 
 impl fmt::Debug for TrieLayerCache {
@@ -1001,6 +1166,7 @@ impl TrieLayerCache {
             validated_blocks: Default::default(),
             validated_blocks_order: Default::default(),
             wiped_accounts: SeededHashSet::default(),
+            cached_chain_count: AtomicUsize::new(0),
         }
     }
 
@@ -1172,20 +1338,33 @@ impl TrieLayerCache {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Option<R> {
-        self.find(state_root, key).map(|value| f(value))
+        let entry = self.layers.get(&state_root)?;
+        let raw_hash = self.index.raw_hash(key);
+        // The layer at the root holds every node on the paths its block rewrote, which the
+        // lookups from that root traverse first, so it answers a large share of them, and every
+        // lookup from the root probes it, so its map is likely in cache. Answering those from it
+        // skips the index's reads (the shard, its entry, the ids of a key many layers wrote).
+        // The walk starts at this layer too, so answering from it first returns what the walk
+        // returns.
+        if let Some(value) = entry.layer.nodes.get_with_hash(raw_hash, key) {
+            return Some(f(value));
+        }
+        if let Some(chain) = entry.chain.get() {
+            return find_below_top(&self.index, chain, entry.layer.id, raw_hash, key)
+                .map(|value| f(value));
+        }
+        let chain = self.resolve_or_cache_chain(state_root, entry);
+        find_below_top(&self.index, &chain, entry.layer.id, raw_hash, key).map(|value| f(value))
     }
 
     /// Pins `state_root` against this immutable cache snapshot so repeated lookups (e.g.
     /// across a block's execution and merkleization) skip `layers.get(&state_root)`,
     /// `OnceLock` chain resolution, and `overlay_serves` ancestry checks.
     pub fn pin_root(&self, state_root: H256) -> PinnedTrieRoot {
-        let chain = self.layers.get(&state_root).map(|entry| {
-            Arc::clone(
-                entry
-                    .chain
-                    .get_or_init(|| Arc::new(self.resolve_chain(state_root))),
-            )
-        });
+        let chain = self
+            .layers
+            .get(&state_root)
+            .map(|entry| self.resolve_or_cache_chain(state_root, entry));
         let overlay = self
             .overlay_serves(state_root)
             .then(|| self.overlay.as_ref().map(Arc::clone))
@@ -1197,27 +1376,50 @@ impl TrieLayerCache {
         }
     }
 
-    /// The value of `key` in the newest layer of the chain from `state_root` that holds it.
-    ///
-    /// Returns what walking the chain newest to oldest returns, panicking where that walk
-    /// panics, except that a key no layer can hold is reported missing without a walk: the
-    /// index has no entry for its hash and no layer of the chain is below the watermark.
-    fn find(&self, state_root: H256, key: &[u8]) -> Option<&Vec<u8>> {
-        let entry = self.layers.get(&state_root)?;
-        let raw_hash = self.index.raw_hash(key);
-        // The layer at the root holds every node on the paths its block rewrote, which the
-        // lookups from that root traverse first, so it answers a large share of them, and every
-        // lookup from the root probes it, so its map is likely in cache. Answering those from it
-        // skips the index's reads (the shard, its entry, the ids of a key many layers wrote).
-        // The walk starts at this layer too, so answering from it first returns what the walk
-        // returns.
-        if let Some(value) = entry.layer.nodes.get_with_hash(raw_hash, key) {
-            return Some(value);
+    /// Attempts to reserve one slot within [`MAX_CACHED_RESOLVED_CHAINS`] before publishing a
+    /// newly resolved chain into an entry's `OnceLock`.
+    fn try_reserve_cached_chain_slot(&self) -> bool {
+        let mut current = self.cached_chain_count.load(Ordering::Acquire);
+        while current < MAX_CACHED_RESOLVED_CHAINS {
+            match self.cached_chain_count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
         }
-        let chain = entry
-            .chain
-            .get_or_init(|| Arc::new(self.resolve_chain(state_root)));
-        find_below_top(&self.index, chain, entry.layer.id, raw_hash, key)
+        false
+    }
+
+    /// Returns `entry`'s resolved chain, caching it in `entry.chain` only while the cache holds
+    /// fewer than [`MAX_CACHED_RESOLVED_CHAINS`] materialized chains. When the budget is already
+    /// full (e.g. concurrent historical-root scans), resolves on demand without retaining the
+    /// chain in `self.layers`, keeping retained metadata strictly `O(depth)`.
+    fn resolve_or_cache_chain(&self, state_root: H256, entry: &LayerEntry) -> Arc<ResolvedChain> {
+        if let Some(chain) = entry.chain.get() {
+            return Arc::clone(chain);
+        }
+        let resolved = Arc::new(self.resolve_chain(state_root));
+        if self.try_reserve_cached_chain_slot() {
+            match entry.chain.set(Arc::clone(&resolved)) {
+                Ok(()) => resolved,
+                Err(_) => {
+                    // Another reader published this exact entry concurrently; refund our slot.
+                    self.cached_chain_count.fetch_sub(1, Ordering::AcqRel);
+                    Arc::clone(
+                        entry
+                            .chain
+                            .get()
+                            .expect("OnceLock set failed because entry was already populated"),
+                    )
+                }
+            }
+        } else {
+            resolved
+        }
     }
 
     /// Collects the layers a lookup from `state_root` visits: the layer at `state_root`, then
@@ -1251,6 +1453,7 @@ impl TrieLayerCache {
             entry.chain.take();
             entry.reaches_overlay.take();
         }
+        *self.cached_chain_count.get_mut() = 0;
     }
 
     /// Determines whether a disk commit should happen by checking whether the safe-commit root
@@ -1350,19 +1553,23 @@ impl TrieLayerCache {
             return self.get_with(state_root, leaf_key, f);
         }
         let entry = self.layers.get(&state_root)?;
-        let chain = entry
-            .chain
-            .get_or_init(|| Arc::new(self.resolve_chain(state_root)));
         let raw_hash = self.index.raw_hash(leaf_key);
-        for layer in chain.layers.iter() {
-            if let Some(value) = layer.nodes.get_with_hash(raw_hash, leaf_key) {
-                return Some(f(value));
+        let search = |chain: &ResolvedChain| {
+            for layer in chain.layers.iter() {
+                if let Some(value) = layer.nodes.get_with_hash(raw_hash, leaf_key) {
+                    return Some(f(value));
+                }
+                if layer.wiped_storages.binary_search(&account_hash).is_ok() {
+                    return Some(f(&[]));
+                }
             }
-            if layer.wiped_storages.binary_search(&account_hash).is_ok() {
-                return Some(f(&[]));
-            }
+            None
+        };
+        if let Some(chain) = entry.chain.get() {
+            return search(chain);
         }
-        None
+        let chain = self.resolve_or_cache_chain(state_root, entry);
+        search(&chain)
     }
 
     /// No-ops if `parent == state_root` (empty block with no state change), or if `state_root`
@@ -1426,22 +1633,99 @@ impl TrieLayerCache {
             self.wiped_accounts.extend(wiped_storages.iter().copied());
         }
 
-        let entry = TrieLayer {
+        let layer = Arc::new(TrieLayer {
             nodes,
             parent,
             id,
             block_number,
             block_hash,
             wiped_storages,
+        });
+        // An existing entry's chain or `reaches_overlay` can change only if some resident layer
+        // was waiting for `state_root` as its missing parent (out-of-order insertion). On the
+        // normal forward-append path no existing chain is affected: move the parent's resolved
+        // chain forward onto the new child (so linear branches retain only O(depth) metadata,
+        // never O(depth^2)) and cap total cached chains at `MAX_CACHED_RESOLVED_CHAINS`.
+        let has_waiting_child = self
+            .layers
+            .values()
+            .any(|existing| existing.layer.parent == state_root);
+        let (chain, reaches_overlay) = if has_waiting_child {
+            self.clear_chains();
+            (OnceLock::new(), OnceLock::new())
+        } else {
+            let chain = OnceLock::new();
+            let reaches_overlay = OnceLock::new();
+            if let Some(parent_entry) = self.layers.get_mut(&parent) {
+                if let Some(parent_chain) = parent_entry.chain.take() {
+                    let count = self.cached_chain_count.get_mut();
+                    *count = count.saturating_sub(1);
+                    if !parent_chain.cyclic {
+                        let _ = chain.set(Arc::new(ResolvedChain::prepend(
+                            Arc::clone(&layer),
+                            &parent_chain,
+                        )));
+                    }
+                } else {
+                    // Fork off an ancestor whose chain was not cached: resolve the ancestor once
+                    // so the new fork tip starts pre-resolved (bounded below to `<= MAX_CACHED_RESOLVED_CHAINS`).
+                    let parent_chain = self.resolve_chain(parent);
+                    if !parent_chain.cyclic {
+                        let _ = chain.set(Arc::new(ResolvedChain::prepend(
+                            Arc::clone(&layer),
+                            &parent_chain,
+                        )));
+                    }
+                }
+                if let Some(overlay) = &self.overlay {
+                    let pivot = overlay.serves_root();
+                    if parent == pivot {
+                        let _ = reaches_overlay.set(true);
+                    } else if let Some(parent_entry) = self.layers.get(&parent)
+                        && let Some(&reaches) = parent_entry.reaches_overlay.get()
+                    {
+                        let _ = reaches_overlay.set(reaches);
+                    }
+                }
+            } else {
+                // `parent` is not in `self.layers` and `parent != state_root`, so the chain has
+                // length 1 and cannot be cyclic.
+                let _ = chain.set(Arc::new(ResolvedChain::new(
+                    vec![Arc::clone(&layer)],
+                    false,
+                )));
+                if let Some(overlay) = &self.overlay {
+                    let _ = reaches_overlay.set(parent == overlay.serves_root());
+                }
+            }
+            (chain, reaches_overlay)
         };
-        // The new layer can be the missing parent of a layer inserted before it.
-        self.clear_chains();
+        if chain.get().is_some() {
+            // Ensure room for the newly appended tip chain while strictly preserving
+            // `cached_chain_count <= MAX_CACHED_RESOLVED_CHAINS`.
+            if *self.cached_chain_count.get_mut() >= MAX_CACHED_RESOLVED_CHAINS {
+                let oldest_root = self
+                    .layers
+                    .iter()
+                    .filter(|(_, entry)| entry.chain.get().is_some())
+                    .min_by_key(|(_, entry)| entry.layer.id)
+                    .map(|(&root, _)| root);
+                if let Some(oldest_root) = oldest_root
+                    && let Some(oldest_entry) = self.layers.get_mut(&oldest_root)
+                    && oldest_entry.chain.take().is_some()
+                {
+                    let count = self.cached_chain_count.get_mut();
+                    *count = count.saturating_sub(1);
+                }
+            }
+            *self.cached_chain_count.get_mut() += 1;
+        }
         self.layers.insert(
             state_root,
             LayerEntry {
-                layer: Arc::new(entry),
-                chain: OnceLock::new(),
-                reaches_overlay: OnceLock::new(),
+                layer,
+                chain,
+                reaches_overlay,
             },
         );
     }
@@ -3250,6 +3534,160 @@ mod tests {
             oldest.upgrade().is_none(),
             "the clone's chains must not hold the layer it committed"
         );
+    }
+
+    /// Forward appends (with RCU `clone()` between every block, mirroring `apply_trie_phase1`)
+    /// must preserve existing `ResolvedChain`s, incrementally prepend the new tip chain, stay
+    /// bit-for-bit equivalent with a full walk across forks/reorgs/wipes, and strictly clear
+    /// chains on commit/evict/out-of-order parent insertion with zero layer leaks.
+    #[test]
+    fn incremental_resolved_chain_matches_walk_across_append_fork_wipe_and_prune() {
+        use super::MAX_CACHED_RESOLVED_CHAINS;
+        let (mut cache, _cell) = cache_with_cell(128, H256::zero());
+        let mut all_roots = Vec::new();
+        let mut all_keys = Vec::new();
+
+        // 1. Linear forward appends with `clone()` between each block (mirroring `apply_trie_phase1`).
+        let mut parent = H256::zero();
+        for i in 1u8..=16 {
+            let root = h256(i);
+            let k = key(i);
+            let mut next = cache.clone();
+            next.put_batch(parent, root, u64::from(i), root, vec![(k.clone(), vec![i])]);
+            // Forward append on a resolved parent must move/prepend the chain onto the new tip
+            // immediately while keeping total retained chains strictly bounded (O(depth), never O(depth^2)).
+            assert!(
+                next.layers[&root].chain.get().is_some(),
+                "forward append at block {i} should incrementally resolve its chain"
+            );
+            let cached_chains = next
+                .layers
+                .values()
+                .filter(|entry| entry.chain.get().is_some())
+                .count();
+            assert!(
+                cached_chains <= MAX_CACHED_RESOLVED_CHAINS,
+                "retained resolved chains ({cached_chains}) must stay <= {MAX_CACHED_RESOLVED_CHAINS}"
+            );
+            all_roots.push(root);
+            all_keys.push(k);
+            assert_matches_walk(&next, &all_roots, &all_keys);
+            cache = next;
+            parent = root;
+        }
+
+        // Reading EVERY historical root (via `pin_root`, `get_with`, and wiped-account
+        // `get_storage_slot_with`) must enforce `MAX_CACHED_RESOLVED_CHAINS` immediately at
+        // publication time — BEFORE any further mutation or `clone()` — so retained chain
+        // metadata is always O(depth).
+        let probe_wiped = H256::from_low_u64_be(0x7777);
+        cache.wiped_accounts.insert(probe_wiped);
+        for &hist_root in &all_roots {
+            let _ = cache.pin_root(hist_root);
+            let _ = cache.get_with(hist_root, key(1).as_ref(), |v| v.to_vec());
+            let _ = cache
+                .get_storage_slot_with(hist_root, probe_wiped, key(1).as_ref(), |v| v.to_vec());
+        }
+        cache.wiped_accounts.remove(&probe_wiped);
+        let retained_before_clone = cache
+            .layers
+            .values()
+            .filter(|entry| entry.chain.get().is_some())
+            .count();
+        assert!(
+            retained_before_clone <= MAX_CACHED_RESOLVED_CHAINS,
+            "retained chains immediately after historical reads ({retained_before_clone}) must stay <= {MAX_CACHED_RESOLVED_CHAINS}"
+        );
+        assert_eq!(
+            retained_before_clone,
+            cache.cached_chain_count.load(Ordering::Acquire),
+            "cached_chain_count must track exact populated chains"
+        );
+
+        let pruned_clone = cache.clone();
+        let clone_cached_chains = pruned_clone
+            .layers
+            .values()
+            .filter(|entry| entry.chain.get().is_some())
+            .count();
+        assert!(
+            clone_cached_chains <= MAX_CACHED_RESOLVED_CHAINS,
+            "cloned cache must retain at most {MAX_CACHED_RESOLVED_CHAINS} chains, got {clone_cached_chains}"
+        );
+        assert_eq!(
+            clone_cached_chains,
+            pruned_clone.cached_chain_count.load(Ordering::Acquire)
+        );
+        assert!(
+            pruned_clone.layers[&h256(16)].chain.get().is_some(),
+            "newest tip chain must survive clone"
+        );
+        assert_matches_walk(&pruned_clone, &all_roots, &all_keys);
+        drop(pruned_clone);
+
+        // 2. Fork/reorg branch off block 8 with a storage wipe on account `wiped_acct`.
+        let fork_parent = h256(8);
+        let fork_a = h256(101);
+        let fork_b = h256(102);
+        let wiped_acct = H256::from_low_u64_be(0x9999);
+        let slot_key = key(200);
+        cache.put_batch_with_wipes(
+            fork_parent,
+            fork_a,
+            9,
+            fork_a,
+            vec![(key(101), vec![101])],
+            vec![wiped_acct],
+        );
+        // Resolve `fork_a` once, then verify forward append to `fork_b` prepends incrementally.
+        let _ = cache.get_with(fork_a, key(101).as_ref(), |v| v.to_vec());
+        assert!(cache.layers[&fork_a].chain.get().is_some());
+        cache.put_batch(fork_a, fork_b, 10, fork_b, vec![(key(102), vec![102])]);
+        assert!(cache.layers[&fork_b].chain.get().is_some());
+        assert!(
+            cache.layers[&fork_a].chain.get().is_none(),
+            "parent chain must be moved onto child to avoid quadratic retention"
+        );
+        all_roots.extend([fork_a, fork_b]);
+        all_keys.extend([key(101), key(102), slot_key.clone()]);
+        assert_matches_walk(&cache, &all_roots, &all_keys);
+
+        // Wiped account barrier must be present on both `fork_a` and its descendant `fork_b`,
+        // and absent on the unaffected canonical tip `h256(16)`.
+        assert_eq!(
+            cache.get_storage_slot_with(fork_b, wiped_acct, slot_key.as_ref(), |v| v.to_vec()),
+            Some(Vec::new()),
+            "descendant of wiping layer must observe empty wipe barrier"
+        );
+        assert_eq!(
+            cache.get_storage_slot_with(h256(16), wiped_acct, slot_key.as_ref(), |v| v.to_vec()),
+            None,
+            "sibling canonical branch must not observe fork's wipe barrier"
+        );
+        let pinned_fork_b = cache.pin_root(fork_b);
+        assert_eq!(
+            pinned_fork_b.get_storage_slot_with(wiped_acct, slot_key.as_ref(), |v| v.to_vec()),
+            Some(Vec::new())
+        );
+
+        // 3. Evicting `fork_a` must drop `fork_a` and `fork_b` and clear stale chains cleanly.
+        let weak_fork_a = Arc::downgrade(&cache.layers[&fork_a].layer);
+        drop(pinned_fork_b);
+        cache.evict_layer(fork_a);
+        assert!(weak_fork_a.upgrade().is_none());
+        assert!(!cache.contains(fork_a));
+        assert!(!cache.contains(fork_b));
+        assert_matches_walk(&cache, &all_roots, &all_keys);
+
+        // 4. Committing block 4 must prune blocks 1..=4 with zero Arc retention in remaining chains.
+        let weak_oldest = Arc::downgrade(&cache.layers[&h256(1)].layer);
+        let committed = cache.commit(h256(4)).expect("commit blocks 1..=4");
+        assert_eq!(committed.len(), 4);
+        assert!(
+            weak_oldest.upgrade().is_none(),
+            "committed layer must not be retained by any cached ResolvedChain"
+        );
+        assert_matches_walk(&cache, &all_roots, &all_keys);
     }
 
     /// With a deep-reorg overlay installed, layer lookups are unchanged: a layer hit wins over

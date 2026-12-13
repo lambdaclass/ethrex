@@ -11,16 +11,18 @@ use ethrex_common::types::payload::PayloadBundle;
 use ethrex_common::types::requests::{EncodedRequests, compute_requests_hash};
 use ethrex_common::types::{Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Fork};
 use ethrex_common::validate_bal_code_sizes;
-use ethrex_common::{H256, U256};
+use ethrex_common::{H256, SizedBlock, U256};
 use ethrex_crypto::NativeCrypto;
 use ethrex_p2p::sync::SyncMode;
 use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
 use ethrex_storage::{Store, error::StoreError};
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 
@@ -928,7 +930,7 @@ pub(crate) async fn handle_new_payload_v5_raw_json(
         debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
 
         let requests_hash = compute_requests_hash(&parts.execution_requests);
-        let block = parts.payload.into_block_with_transactions(
+        let block = parts.payload.into_sized_block_with_transactions(
             transactions,
             transactions_root,
             withdrawals_root,
@@ -1866,7 +1868,7 @@ fn has_invalid_tx_hex(transactions: &[std::borrow::Cow<'_, str>]) -> bool {
 /// on the raw HTTP request body has ended.
 pub(crate) struct DecodedNewPayloadReady {
     is_v4: bool,
-    block: Block,
+    block: SizedBlock,
     claimed_hash: H256,
     header_lookup: Option<tokio::task::JoinHandle<Result<Option<BlockHeader>, StoreError>>>,
     expected_blob_versioned_hashes: Vec<H256>,
@@ -1950,7 +1952,7 @@ pub(crate) fn decode_preparsed_new_payload_v3_v4(
     debug!(block_hash = %claimed_hash, %block_number, "Received new payload");
 
     let v3_field_check = validate_borrowed_payload_v3(&borrowed);
-    let block = borrowed.into_block_with_transactions(
+    let block = borrowed.into_sized_block_with_transactions(
         transactions,
         transactions_root,
         withdrawals_root,
@@ -2163,11 +2165,157 @@ pub(crate) async fn handle_new_payload_v3_v4_raw_json(
     .await
 }
 
+/// Number of leading transactions prioritized in batch 1 of early parallel ECDSA sender
+/// recovery so TX `0..32` hit `Transaction::sender_cache` immediately when `block_executor`
+/// begins sequential execution.
+const EARLY_ECDSA_HEAD_WINDOW: usize = 32;
+
+/// Maximum number of speculative early ECDSA recovery jobs admitted to `payload_pool` at once.
+/// Bounding admission ensures a burst of requests or duplicate followers can never queue
+/// unbounded speculative jobs ahead of payload decoding.
+const MAX_EARLY_RECOVERY_IN_FLIGHT: usize = 2;
+
+static EARLY_RECOVERY_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct EarlyRecoverySlotGuard {
+    counter: &'static AtomicUsize,
+}
+
+impl EarlyRecoverySlotGuard {
+    fn try_acquire(counter: &'static AtomicUsize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        while current < MAX_EARLY_RECOVERY_IN_FLIGHT {
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self { counter }),
+                Err(actual) => current = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for EarlyRecoverySlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII cancellation guard for early non-blocking parallel ECDSA sender recovery on
+/// `payload_pool`. Guarantees `cancel.store(true, Ordering::Release)` on EVERY exit path
+/// (`SYNCING`, `ACCEPTED`, duplicate follower, validation/enqueue error, shutdown, and block
+/// execution completion) without ever blocking on the background pool.
+pub(crate) struct EarlySenderRecoveryGuard {
+    cancel: Arc<AtomicBool>,
+}
+
+impl EarlySenderRecoveryGuard {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self { cancel }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+}
+
+impl Drop for EarlySenderRecoveryGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+/// Spawns a bounded, non-blocking, cancellable parallel ECDSA sender recovery job on `pool` for
+/// transactions in `block` whose `cached_sender()` is `None`, strictly recovering `0..32`
+/// first and then `32..N` so `Transaction::sender_cache` and `GLOBAL_SIGNER_CACHE` are warm
+/// before `block_executor` reaches those transactions.
+///
+/// Holds only a [`Weak<Block>`] in the queued Rayon closure so dropping the request's/follower's
+/// `Arc<Block>` releases queued block memory immediately before the pool dequeues the job (once
+/// upgraded, the active worker checks `cancel` per transaction and drops its strong reference as
+/// soon as it exits), bounds concurrent speculative jobs to [`MAX_EARLY_RECOVERY_IN_FLIGHT`], and
+/// contains any unwind at the detached job boundary so Rayon never aborts the process.
+///
+/// Never alters consensus errors: `Transaction::sender` leaves `sender_cache` unpopulated on
+/// invalid signatures so canonical execution observes the exact same error.
+fn spawn_early_sender_recovery_on_pool(
+    pool: &'static rayon::ThreadPool,
+    block: &Arc<Block>,
+) -> Option<EarlySenderRecoveryGuard> {
+    spawn_early_sender_recovery_on_pool_with_counter(pool, block, &EARLY_RECOVERY_IN_FLIGHT)
+}
+
+fn spawn_early_sender_recovery_on_pool_with_counter(
+    pool: &rayon::ThreadPool,
+    block: &Arc<Block>,
+    in_flight: &'static AtomicUsize,
+) -> Option<EarlySenderRecoveryGuard> {
+    let txs = &block.body.transactions;
+    if txs.is_empty() || !txs.iter().any(|tx| tx.cached_sender().is_none()) {
+        return None;
+    }
+    let slot = EarlyRecoverySlotGuard::try_acquire(in_flight)?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = Arc::clone(&cancel);
+    let weak_block: Weak<Block> = Arc::downgrade(block);
+    pool.spawn(move || {
+        let _slot = slot;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if cancel_worker.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(block) = weak_block.upgrade() else {
+                return;
+            };
+            recover_sender_batches(&block, &cancel_worker);
+        }));
+    });
+    Some(EarlySenderRecoveryGuard::new(cancel))
+}
+
+fn recover_sender_slice(txs: &[ethrex_common::types::Transaction], cancel: &AtomicBool) {
+    if txs.is_empty() || cancel.load(Ordering::Acquire) {
+        return;
+    }
+    txs.par_iter().for_each_init(
+        ethrex_common::utils::WorkerCore0YieldGuard::enter_warmer,
+        |yield_guard, tx| {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            yield_guard.sync(true);
+            if tx.cached_sender().is_none() {
+                let _ = tx.sender(&NativeCrypto);
+            }
+        },
+    );
+}
+
+fn recover_sender_batches(block: &Block, cancel: &AtomicBool) {
+    let txs = &block.body.transactions;
+    let split = txs.len().min(EARLY_ECDSA_HEAD_WINDOW);
+    // Priority batch 1: `0..32` first so head transactions hit `sender_cache` immediately.
+    recover_sender_slice(&txs[..split], cancel);
+    // Priority batch 2: `32..N` afterwards if not cancelled.
+    recover_sender_slice(&txs[split..], cancel);
+}
+
+fn spawn_early_sender_recovery(block: &Arc<Block>) -> Option<EarlySenderRecoveryGuard> {
+    let pool = crate::types::payload::payload_pool()?;
+    spawn_early_sender_recovery_on_pool(pool, block)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_new_payload_v1_v2(
     claimed_block_hash: H256,
     payload_backup: PayloadBackup,
-    block: Block,
+    block: SizedBlock,
     claimed_header: ClaimedBlockHeader,
     mut receiving: Option<ReceivingGuard>,
     context: RpcApiContext,
@@ -2184,6 +2332,13 @@ async fn handle_new_payload_v1_v2(
     if let Err(RpcErr::Internal(error_msg)) = validate_block_hash(claimed_block_hash, &block) {
         return Ok(PayloadStatus::invalid_with_err(&error_msg));
     }
+
+    // JWT-authenticated and block-hash verified: kick off bounded, non-blocking, cancellable
+    // parallel ECDSA sender recovery (`0..32` then `32..N`) on `payload_pool` to overlap
+    // ancestor checks, state checks, and executor handoff.
+    let cancel_recovery = (syncer.sync_mode() != SyncMode::Snap)
+        .then(|| spawn_early_sender_recovery(block.block()))
+        .flatten();
 
     // Check for invalid ancestors
     if let Some(status) = validate_ancestors(&block, &context, &mut receiving).await? {
@@ -2204,6 +2359,7 @@ async fn handle_new_payload_v1_v2(
         block,
         claimed_header,
         receiving,
+        cancel_recovery,
         &context,
         latest_valid_hash,
         bal,
@@ -2219,7 +2375,7 @@ async fn handle_new_payload_v3(
     claimed_block_hash: H256,
     payload_backup: PayloadBackup,
     context: RpcApiContext,
-    block: Block,
+    block: SizedBlock,
     claimed_header: ClaimedBlockHeader,
     receiving: Option<ReceivingGuard>,
     expected_blob_versioned_hashes: std::borrow::Cow<'_, [H256]>,
@@ -2265,7 +2421,7 @@ async fn handle_new_payload_v4(
     claimed_block_hash: H256,
     payload_backup: PayloadBackup,
     context: RpcApiContext,
-    block: Block,
+    block: SizedBlock,
     claimed_header: ClaimedBlockHeader,
     receiving: Option<ReceivingGuard>,
     expected_blob_versioned_hashes: std::borrow::Cow<'_, [H256]>,
@@ -2313,21 +2469,36 @@ fn validate_execution_requests(execution_requests: &[EncodedRequests]) -> Result
     Ok(())
 }
 
+fn get_sized_block_from_payload(
+    payload: &ExecutionPayload,
+    parent_beacon_block_root: Option<H256>,
+    requests_hash: Option<H256>,
+    block_access_list_hash: Option<H256>,
+) -> Result<SizedBlock, RLPDecodeError> {
+    let block_hash = payload.block_hash;
+    let block_number = payload.block_number;
+    debug!(%block_hash, %block_number, "Received new payload");
+
+    payload.to_sized_block(
+        parent_beacon_block_root,
+        requests_hash,
+        block_access_list_hash,
+    )
+}
+
 fn get_block_from_payload(
     payload: &ExecutionPayload,
     parent_beacon_block_root: Option<H256>,
     requests_hash: Option<H256>,
     block_access_list_hash: Option<H256>,
 ) -> Result<Block, RLPDecodeError> {
-    let block_hash = payload.block_hash;
-    let block_number = payload.block_number;
-    debug!(%block_hash, %block_number, "Received new payload");
-
-    payload.to_block(
+    get_sized_block_from_payload(
+        payload,
         parent_beacon_block_root,
         requests_hash,
         block_access_list_hash,
     )
+    .map(|sized| Arc::try_unwrap(sized.into_block()).unwrap_or_else(|arc| (*arc).clone()))
 }
 
 /// The stored header of the block a payload claims to be, looked up by the payload's
@@ -2353,7 +2524,7 @@ impl ClaimedBlockHeader {
     }
 }
 
-/// [`get_block_from_payload`], looking up meanwhile the stored header of the block the
+/// [`get_sized_block_from_payload`], looking up meanwhile the stored header of the block the
 /// payload claims to be.
 ///
 /// Whether the block is already stored is only asked once its hash has been checked,
@@ -2372,13 +2543,13 @@ async fn get_block_and_claimed_header_from_payload(
     requests_hash: Option<H256>,
     block_access_list_hash: Option<H256>,
     storage: &Store,
-) -> Result<(Block, ClaimedBlockHeader), RLPDecodeError> {
+) -> Result<(SizedBlock, ClaimedBlockHeader), RLPDecodeError> {
     let claimed_hash = payload.block_hash;
     let lookup = (payload.transactions.len() >= MIN_TRANSACTIONS_FOR_PAYLOAD_POOL).then(|| {
         let storage = storage.clone();
         tokio::task::spawn_blocking(move || storage.get_block_header_by_hash(claimed_hash))
     });
-    let block = get_block_from_payload(
+    let block = get_sized_block_from_payload(
         payload,
         parent_beacon_block_root,
         requests_hash,
@@ -2419,10 +2590,11 @@ type ExecutionResultReceiver = oneshot::Receiver<Result<Option<ExecutionWitness>
 #[allow(clippy::too_many_arguments)]
 fn enqueue_block(
     ctx: &RpcApiContext,
-    block: Block,
+    block: SizedBlock,
     bal: Option<BlockAccessList>,
     make_witness: bool,
     parent_header: Option<BlockHeader>,
+    cancel_recovery: Option<EarlySenderRecoveryGuard>,
     ingress_at: Option<std::time::Instant>,
     pre_enqueue_trie_wait: std::time::Duration,
 ) -> Result<(ExecutionResultReceiver, Option<std::time::Instant>), ChainError> {
@@ -2438,6 +2610,7 @@ fn enqueue_block(
             bal,
             make_witness,
             parent_header,
+            cancel_recovery,
             enqueued_at,
             ingress_at,
             pre_enqueue_trie_wait,
@@ -2450,12 +2623,64 @@ fn enqueue_block(
     Ok((notify_recv, enqueued_at))
 }
 
+struct LeaderClassifierState {
+    classifier_token: tokio_util::task::task_tracker::TaskTrackerToken,
+    force_cancel: tokio_util::sync::CancellationToken,
+    execution_result: ExecutionResultReceiver,
+    completion: in_flight::Completion,
+    execution: PayloadExecution,
+}
+
+/// Ensures that if a Leader HTTP `engine_newPayload` request is dropped/cancelled before
+/// `block_executor` finishes — even if the future is later dropped outside the Tokio runtime
+/// thread — a detached tracked classifier task seamlessly takes over `classifier_token`,
+/// `completion`, and `execution` on the captured owning `runtime` handle so followers,
+/// bad-block/sync side effects, and Auth-RPC shutdown drain complete identically.
+struct LeaderClassifierGuard {
+    runtime: tokio::runtime::Handle,
+    state: Option<LeaderClassifierState>,
+}
+
+impl Drop for LeaderClassifierGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            self.runtime.spawn(run_detached_classifier(state));
+        }
+    }
+}
+
+async fn run_detached_classifier(state: LeaderClassifierState) {
+    let LeaderClassifierState {
+        classifier_token,
+        force_cancel,
+        execution_result,
+        completion,
+        execution,
+    } = state;
+    let _classifier_token = classifier_token;
+    let result = tokio::select! {
+        biased;
+        () = force_cancel.cancelled() => return,
+        res = execution_result => match res {
+            Ok(result) => result,
+            Err(e) => Err(ChainError::Custom(format!(
+                "failed to receive block execution result: {e}"
+            ))),
+        },
+    };
+    if force_cancel.is_cancelled() {
+        return;
+    }
+    completion.publish(classify_execution(execution, result).await);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_execute_payload(
     payload_backup: PayloadBackup,
-    block: Block,
+    block: SizedBlock,
     claimed_header: ClaimedBlockHeader,
     receiving: Option<ReceivingGuard>,
+    cancel_recovery: Option<EarlySenderRecoveryGuard>,
     context: &RpcApiContext,
     latest_valid_hash: H256,
     bal: Option<BlockAccessList>,
@@ -2577,10 +2802,13 @@ async fn try_execute_payload(
             if storage.get_block_body_by_hash(block_hash).await?.is_none()
                 || !storage.is_block_stashed_accepted_async(block_hash).await?
             {
+                drop(cancel_recovery);
+                let owned_block =
+                    Arc::try_unwrap(block.into_block()).unwrap_or_else(|arc| (*arc).clone());
                 stash_accepted_block(
                     context.block_worker_channel.classifier_gate(),
                     storage,
-                    block,
+                    owned_block,
                     receiving,
                 )
                 .await?;
@@ -2645,10 +2873,12 @@ async fn try_execute_payload(
             parent_hash = %block.header.parent_hash,
             "Parent state not materialized; stashing payload as ACCEPTED"
         );
+        drop(cancel_recovery);
+        let owned_block = Arc::try_unwrap(block.into_block()).unwrap_or_else(|arc| (*arc).clone());
         stash_accepted_block(
             context.block_worker_channel.classifier_gate(),
             storage,
-            block,
+            owned_block,
             receiving,
         )
         .await?;
@@ -2685,6 +2915,7 @@ async fn try_execute_payload(
             bal,
             make_witness,
             parent_header,
+            cancel_recovery,
             ingress_at,
             pre_enqueue_trie_wait,
         )?;
@@ -2747,27 +2978,63 @@ async fn try_execute_payload(
                 requests_hash,
                 block_access_list_hash,
             };
-            // A tracked task of its own, so the block's status and bad-block/sync side
-            // effects are completed even if every request for it has gone away, and
-            // Auth-RPC shutdown drains it before `store.shutdown()`. Only abort while
-            // still waiting on `execution_result`; once `classify_execution` begins, let
-            // it run to completion so `_classifier_token` is held until any DB write
-            // finishes.
-            tokio::spawn(async move {
-                let _classifier_token = classifier_token;
-                let result = tokio::select! {
+            // Await `execution_result` directly in the leader task while guarded by
+            // `LeaderClassifierGuard`: if this HTTP request disconnects mid-execution, `Drop`
+            // hands the exact tracked classifier task off to Tokio so followers, bad-block/sync
+            // side effects, and Auth-RPC shutdown drain complete identically. On the common
+            // `!make_witness && Ok(None)` fast path, this publishes `VALID` directly without an
+            // extra `tokio::spawn` scheduler hop.
+            let mut guard = LeaderClassifierGuard {
+                runtime: tokio::runtime::Handle::current(),
+                state: Some(LeaderClassifierState {
+                    classifier_token,
+                    force_cancel,
+                    execution_result,
+                    completion,
+                    execution,
+                }),
+            };
+            let awaited_result = {
+                let state = guard.state.as_mut().expect("guard just initialized");
+                tokio::select! {
                     biased;
-                    () = force_cancel.cancelled() => return,
-                    res = execution_result => match res {
+                    () = state.force_cancel.cancelled() => None,
+                    res = &mut state.execution_result => Some(match res {
                         Ok(result) => result,
                         Err(e) => Err(ChainError::Custom(format!(
                             "failed to receive block execution result: {e}"
                         ))),
-                    },
-                };
-                if force_cancel.is_cancelled() {
-                    return;
+                    }),
                 }
+            };
+            let state = guard.state.take().expect("guard still armed");
+            let Some(result) = awaited_result else {
+                drop(state);
+                return in_flight::wait(outcome).await;
+            };
+            if state.force_cancel.is_cancelled() {
+                drop(state);
+                return in_flight::wait(outcome).await;
+            }
+            if !make_witness && matches!(&result, Ok(None)) {
+                debug!("Block with hash {block_hash} executed and added to storage successfully");
+                let status = PayloadStatus::valid_with_hash(block_hash);
+                state.completion.publish(Ok(status.clone()));
+                drop(state.execution);
+                drop(state.classifier_token);
+                return Ok(status);
+            }
+            // Non-`Ok(None)` results or witness encoding may perform async DB writes or heavy
+            // encoding that must finish even if this HTTP request disconnects; run them in a
+            // tracked task holding `classifier_token`.
+            let LeaderClassifierState {
+                classifier_token,
+                completion,
+                execution,
+                ..
+            } = state;
+            tokio::spawn(async move {
+                let _classifier_token = classifier_token;
                 completion.publish(classify_execution(execution, result).await);
             });
             outcome
@@ -5307,5 +5574,478 @@ mod tests {
             str_budget,
             "remaining string-ID permit must be released once follower returns"
         );
+    }
+
+    #[test]
+    fn early_parallel_ecdsa_recovery_prioritizes_head_cancels_and_preserves_invalid_sig_errors() {
+        use ethrex_common::types::{EIP1559Transaction, Transaction, TxKind};
+        use secp256k1::{PublicKey, Secp256k1, SecretKey};
+
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_byte_array(&[0x42; 32]).unwrap();
+        let pk = PublicKey::from_secret_key(&secp, &sk);
+        let pub_uncompressed = pk.serialize_uncompressed();
+        let expected_sender = ethrex_common::Address::from_slice(
+            &ethrex_common::utils::keccak(&pub_uncompressed[1..])[12..],
+        );
+
+        let make_signed_tx = |nonce: u64| -> Transaction {
+            let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 100,
+                gas_limit: 21_000,
+                to: TxKind::Call(ethrex_common::Address::repeat_byte(0x99)),
+                value: U256::from(nonce),
+                data: Bytes::from(format!("early-ecdsa-unique-payload-{nonce}").into_bytes()),
+                ..Default::default()
+            });
+            let (payload, _) = tx.signing_payload().unwrap().unwrap();
+            let message = secp256k1::Message::from_digest(ethrex_common::utils::keccak(&payload).0);
+            let (recovery_id, signature) = secp
+                .sign_ecdsa_recoverable(&message, &sk)
+                .serialize_compact();
+            if let Transaction::EIP1559Transaction(inner) = &mut tx {
+                inner.signature_r = U256::from_big_endian(&signature[..32]);
+                inner.signature_s = U256::from_big_endian(&signature[32..]);
+                inner.signature_y_parity = U256::from(u8::from(i32::from(recovery_id) != 0));
+            }
+            // Fresh decoded instance so `sender_cache` starts `None`.
+            let raw = tx.encode_canonical_to_vec();
+            Transaction::decode_canonical(&raw).expect("decode signed tx")
+        };
+
+        // 1. Pre-cancelled flag must skip all recovery work immediately without populating caches.
+        let txs_cancelled: Vec<Transaction> = (10_000..10_040).map(make_signed_tx).collect();
+        let block_cancelled = Block::new(
+            BlockHeader::default(),
+            BlockBody {
+                transactions: txs_cancelled,
+                ..Default::default()
+            },
+        );
+        let cancel_pre = Arc::new(AtomicBool::new(true));
+        recover_sender_batches(&block_cancelled, &cancel_pre);
+        assert!(
+            block_cancelled
+                .body
+                .transactions
+                .iter()
+                .all(|tx| tx.cached_sender().is_none()),
+            "pre-cancelled early recovery must not recover any transaction"
+        );
+
+        // 2. Strict 0..32 priority before 32..N + invalid signature preservation:
+        //    Put an invalid-signature tx at index 5 (inside 0..32) and another at index 40 (in 32..N).
+        let mut txs: Vec<Transaction> = (20_000..20_048).map(make_signed_tx).collect();
+        let invalid_tx_a = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 999_001,
+            signature_r: U256::zero(),
+            signature_s: U256::zero(),
+            ..Default::default()
+        });
+        let invalid_tx_b = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: 1,
+            nonce: 999_002,
+            signature_r: U256::zero(),
+            signature_s: U256::zero(),
+            ..Default::default()
+        });
+        txs[5] = invalid_tx_a;
+        txs[40] = invalid_tx_b;
+
+        // Verify strict batch ordering: run on a 1-thread pool and check that flipping `cancel`
+        // right after batch 1 completes leaves ALL 0..32 valid txs cached and ALL 32..N uncached.
+        let single_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let block_order = Arc::new(Block::new(
+            BlockHeader::default(),
+            BlockBody {
+                transactions: txs.clone(),
+                ..Default::default()
+            },
+        ));
+        let cancel_after_head = Arc::new(AtomicBool::new(false));
+        let split = block_order
+            .body
+            .transactions
+            .len()
+            .min(EARLY_ECDSA_HEAD_WINDOW);
+        single_pool.install(|| {
+            // Run batch 1 only (simulating cancel landing between batch 1 and batch 2).
+            recover_sender_slice(&block_order.body.transactions[..split], &cancel_after_head);
+            cancel_after_head.store(true, Ordering::Release);
+            recover_sender_slice(&block_order.body.transactions[split..], &cancel_after_head);
+        });
+        for (idx, tx) in block_order.body.transactions.iter().enumerate() {
+            if idx < 32 {
+                if idx == 5 {
+                    assert!(
+                        tx.cached_sender().is_none(),
+                        "invalid signature must not populate sender_cache"
+                    );
+                    assert!(
+                        tx.sender(&NativeCrypto).is_err(),
+                        "canonical sender() must still return Err for invalid signature"
+                    );
+                } else {
+                    assert_eq!(tx.cached_sender(), Some(expected_sender));
+                }
+            } else {
+                assert!(
+                    tx.cached_sender().is_none(),
+                    "cancelled tail tx {idx} must remain unrecovered"
+                );
+            }
+        }
+
+        // 3. Full non-blocking spawn on `payload_pool()` + RAII guard cancellation check
+        //    (using an isolated admission counter so concurrent tests cannot contend for slots):
+        static TEST_SPAWN_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        TEST_SPAWN_IN_FLIGHT.store(0, Ordering::SeqCst);
+        let block_full = Arc::new(Block::new(
+            BlockHeader::default(),
+            BlockBody {
+                transactions: txs,
+                ..Default::default()
+            },
+        ));
+        let pool = crate::types::payload::payload_pool().expect("payload_pool available");
+        let guard = spawn_early_sender_recovery_on_pool_with_counter(
+            pool,
+            &block_full,
+            &TEST_SPAWN_IN_FLIGHT,
+        )
+        .expect("guard created for uncached txs");
+        let cancel_flag = guard.cancel_flag();
+        assert!(!cancel_flag.load(Ordering::Acquire));
+        // Poll briefly until all valid txs are recovered on `payload_pool()`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let valid_recovered = block_full
+                .body
+                .transactions
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != 5 && *idx != 40)
+                .all(|(_, tx)| tx.cached_sender() == Some(expected_sender));
+            if valid_recovered {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for (idx, tx) in block_full.body.transactions.iter().enumerate() {
+            if idx == 5 || idx == 40 {
+                assert!(tx.cached_sender().is_none());
+                assert!(tx.sender(&NativeCrypto).is_err());
+            } else {
+                assert_eq!(tx.cached_sender(), Some(expected_sender));
+            }
+        }
+        // Dropping the guard MUST set `cancel` immediately without blocking.
+        drop(guard);
+        assert!(cancel_flag.load(Ordering::Acquire));
+
+        // Re-spawning when all valid txs are already cached skips those indices (only invalid txs
+        // remain uncached); a block with all cached senders returns `None` without spawning.
+        let all_cached_block = Arc::new(Block::new(
+            BlockHeader::default(),
+            BlockBody {
+                transactions: block_full
+                    .body
+                    .transactions
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| *idx != 5 && *idx != 40)
+                    .map(|(_, tx)| tx.clone())
+                    .collect(),
+                ..Default::default()
+            },
+        ));
+        assert!(spawn_early_sender_recovery(&all_cached_block).is_none());
+
+        // 4. Deterministic bounded admission + immediate queued Weak<Block> non-retention using
+        //    an isolated admission counter and a deterministically blocked 1-thread Rayon pool.
+        static ISOLATED_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+        ISOLATED_IN_FLIGHT.store(0, Ordering::SeqCst);
+        let blocked_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let worker_entered = Arc::new(std::sync::Barrier::new(2));
+        let release_worker = Arc::new(std::sync::Barrier::new(2));
+        {
+            let entered = Arc::clone(&worker_entered);
+            let release = Arc::clone(&release_worker);
+            blocked_pool.spawn(move || {
+                entered.wait();
+                release.wait();
+            });
+        }
+        // Wait until the single worker thread is deterministically parked inside the blocker job.
+        worker_entered.wait();
+
+        let queued_block_1 = Arc::new(Block::new(
+            BlockHeader::default(),
+            BlockBody {
+                transactions: vec![make_signed_tx(30_000)],
+                ..Default::default()
+            },
+        ));
+        let queued_block_2 = Arc::new(Block::new(
+            BlockHeader::default(),
+            BlockBody {
+                transactions: vec![make_signed_tx(30_001)],
+                ..Default::default()
+            },
+        ));
+        let overflow_block = Arc::new(Block::new(
+            BlockHeader::default(),
+            BlockBody {
+                transactions: vec![make_signed_tx(30_002)],
+                ..Default::default()
+            },
+        ));
+        let weak_probe = Arc::downgrade(&queued_block_1);
+
+        let guard_1 = spawn_early_sender_recovery_on_pool_with_counter(
+            &blocked_pool,
+            &queued_block_1,
+            &ISOLATED_IN_FLIGHT,
+        )
+        .expect("slot 1 admitted");
+        let guard_2 = spawn_early_sender_recovery_on_pool_with_counter(
+            &blocked_pool,
+            &queued_block_2,
+            &ISOLATED_IN_FLIGHT,
+        )
+        .expect("slot 2 admitted");
+        assert!(
+            spawn_early_sender_recovery_on_pool_with_counter(
+                &blocked_pool,
+                &overflow_block,
+                &ISOLATED_IN_FLIGHT,
+            )
+            .is_none(),
+            "3rd concurrent job must be rejected when MAX_EARLY_RECOVERY_IN_FLIGHT == 2"
+        );
+        assert_eq!(
+            ISOLATED_IN_FLIGHT.load(Ordering::Acquire),
+            MAX_EARLY_RECOVERY_IN_FLIGHT
+        );
+
+        // Drop `guard_1` and `queued_block_1` WHILE the worker thread is STILL blocked: the
+        // queued job only holds `Weak<Block>`, so block memory MUST be freed immediately.
+        drop(guard_1);
+        drop(queued_block_1);
+        assert!(
+            weak_probe.upgrade().is_none(),
+            "queued early recovery job must not retain Arc<Block> after caller drops it"
+        );
+        drop(guard_2);
+
+        // Release the worker thread so both cancelled jobs drain and refund their slots.
+        release_worker.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ISOLATED_IN_FLIGHT.load(Ordering::Acquire) != 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(
+            ISOLATED_IN_FLIGHT.load(Ordering::Acquire),
+            0,
+            "all drained jobs must release their admission slots"
+        );
+        assert!(
+            queued_block_2.body.transactions[0]
+                .cached_sender()
+                .is_none(),
+            "cancelled queued job must skip recovery once dequeued"
+        );
+    }
+
+    #[tokio::test]
+    async fn leader_classifier_guard_hands_off_when_dropped_outside_tokio_runtime() {
+        let ctx = test_context().await;
+        let syncer = ctx.syncer.clone().expect("test context has syncer");
+        let in_flight = ctx.block_worker_channel.in_flight().clone();
+        let block_hash = H256::repeat_byte(0xab);
+        let (tx, rx) = oneshot::channel::<Result<Option<ExecutionWitness>, ChainError>>();
+        let (classifier_token, force_cancel) = ctx
+            .block_worker_channel
+            .try_reserve_classifier()
+            .expect("gate open");
+        let role = in_flight
+            .join_or_start_with_receiving(block_hash, None, || Ok::<_, ChainError>(()))
+            .expect("leader joins");
+        let (outcome, completion) = match role {
+            Role::Leader {
+                outcome,
+                completion,
+                ..
+            } => (outcome, completion),
+            Role::Follower { .. } => panic!("expected leader role"),
+        };
+
+        let guard = LeaderClassifierGuard {
+            runtime: tokio::runtime::Handle::current(),
+            state: Some(LeaderClassifierState {
+                classifier_token,
+                force_cancel,
+                execution_result: rx,
+                completion,
+                execution: PayloadExecution {
+                    storage: ctx.storage.clone(),
+                    syncer,
+                    payload: Arc::new(PayloadBackup::from_payload(&ExecutionPayload::from_block(
+                        Block::default(),
+                        None,
+                    ))),
+                    block_hash,
+                    block_number: 1,
+                    latest_valid_hash: H256::zero(),
+                    reexecuting_canonical_block: false,
+                    make_witness: false,
+                    parent_beacon_block_root: None,
+                    requests_hash: None,
+                    block_access_list_hash: None,
+                },
+            }),
+        };
+
+        // Drop the guard on a plain OS thread with NO ambient Tokio runtime context; its
+        // captured `runtime` handle must still spawn `run_detached_classifier` and wake waiters.
+        std::thread::spawn(move || drop(guard))
+            .join()
+            .expect("drop thread joins");
+
+        assert!(tx.send(Ok(None)).is_ok(), "send execution result");
+        let status = in_flight::wait(outcome)
+            .await
+            .expect("detached classifier must publish VALID even after non-runtime drop");
+        assert!(matches!(status.status, PayloadValidationStatus::Valid));
+        assert_eq!(status.latest_valid_hash, Some(block_hash));
+    }
+
+    #[test]
+    fn payload_to_block_with_rlp_size_matches_block_length_serial_and_parallel() {
+        use ethrex_common::types::{
+            AuthorizationTuple, EIP1559Transaction, EIP2930Transaction, EIP4844Transaction,
+            EIP7702Transaction, LegacyTransaction, Transaction, TxKind, Withdrawal,
+        };
+
+        let samples = [
+            Transaction::LegacyTransaction(LegacyTransaction {
+                nonce: 1,
+                gas_price: U256::from(100),
+                gas: 21_000,
+                to: TxKind::Call(ethrex_common::Address::repeat_byte(0x11)),
+                data: Bytes::from(vec![0xaa; 32]),
+                v: U256::from(27),
+                r: U256::from(1),
+                s: U256::from(2),
+                ..Default::default()
+            }),
+            Transaction::EIP2930Transaction(EIP2930Transaction {
+                chain_id: 1,
+                nonce: 2,
+                gas_price: U256::from(200u64),
+                gas_limit: 50_000,
+                to: TxKind::Call(ethrex_common::Address::repeat_byte(0x22)),
+                data: Bytes::from(vec![0xbb; 80]),
+                signature_r: U256::from(3),
+                signature_s: U256::from(4),
+                ..Default::default()
+            }),
+            Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 3,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 300,
+                gas_limit: 100_000,
+                to: TxKind::Create,
+                data: Bytes::from(vec![0xcc; 256]),
+                signature_r: U256::from(5),
+                signature_s: U256::from(6),
+                ..Default::default()
+            }),
+            Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id: 1,
+                nonce: 4,
+                gas: 120_000,
+                to: ethrex_common::Address::repeat_byte(0x44),
+                blob_versioned_hashes: vec![H256::repeat_byte(0x01)],
+                signature_r: U256::from(7),
+                signature_s: U256::from(8),
+                ..Default::default()
+            }),
+            Transaction::EIP7702Transaction(EIP7702Transaction {
+                chain_id: 1,
+                nonce: 5,
+                gas_limit: 150_000,
+                to: ethrex_common::Address::repeat_byte(0x55),
+                authorization_list: vec![AuthorizationTuple {
+                    chain_id: U256::from(1),
+                    address: ethrex_common::Address::repeat_byte(0x66),
+                    nonce: 0,
+                    y_parity: U256::zero(),
+                    r_signature: U256::from(9),
+                    s_signature: U256::from(10),
+                }],
+                signature_r: U256::from(11),
+                signature_s: U256::from(12),
+                ..Default::default()
+            }),
+        ];
+
+        // Test both below and above `MIN_TRANSACTIONS_FOR_PAYLOAD_POOL` (serial and parallel paths).
+        for repeat in [1usize, 8usize] {
+            let mut txs = Vec::with_capacity(samples.len() * repeat);
+            for _ in 0..repeat {
+                txs.extend(samples.iter().cloned());
+            }
+            let block = Block::new(
+                BlockHeader {
+                    number: 100,
+                    timestamp: 1200,
+                    gas_limit: 30_000_000,
+                    base_fee_per_gas: Some(1_000_000_000),
+                    blob_gas_used: Some(0),
+                    excess_blob_gas: Some(0),
+                    parent_beacon_block_root: Some(H256::repeat_byte(0xaa)),
+                    requests_hash: Some(H256::repeat_byte(0xbb)),
+                    ..Default::default()
+                },
+                BlockBody {
+                    transactions: txs,
+                    ommers: vec![],
+                    withdrawals: Some(vec![Withdrawal {
+                        index: 1,
+                        validator_index: 7,
+                        address: ethrex_common::Address::repeat_byte(0x77),
+                        amount: 5000,
+                    }]),
+                },
+            );
+            let payload = ExecutionPayload::from_block(block, None);
+            let rebuilt = payload
+                .to_sized_block(
+                    Some(H256::repeat_byte(0xaa)),
+                    Some(H256::repeat_byte(0xbb)),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                rebuilt.rlp_size(),
+                Some(rebuilt.length()),
+                "fast_len must equal Block::length() for tx_count={}",
+                rebuilt.body.transactions.len()
+            );
+        }
     }
 }

@@ -93,9 +93,10 @@ use ethrex_common::utils::keccak;
 use ethrex_common::validate_block_access_list_size;
 use ethrex_common::{Address, H256, U256};
 pub use ethrex_common::{
-    get_total_blob_gas, validate_block_access_list_hash, validate_block_pre_execution,
+    SizedBlock, get_total_blob_gas, validate_block_access_list_hash, validate_block_pre_execution,
     validate_burned_fees, validate_gas_used, validate_receipts_root_and_logs_bloom,
-    validate_requests_hash, validate_supplied_block_access_list,
+    validate_requests_hash, validate_sized_block_pre_execution,
+    validate_supplied_block_access_list,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_metrics::metrics;
@@ -1536,6 +1537,143 @@ fn bal_synthesis_accounts_estimated_bytes_bounded(
     Some(total)
 }
 
+/// Deferred teardown of execution/warmer caches and snapshots from [`Blockchain::execute_block_pipeline`].
+///
+/// Implements [`Drop`] so any early error or unwind still joins `warm_handle`, releases
+/// `warmer_coord.busy`, and releases all RocksDB snapshots cleanly.
+struct DeferredPipelineTeardown {
+    inner: Option<DeferredPipelineTeardownInner>,
+}
+
+struct DeferredPipelineTeardownInner {
+    #[cfg(feature = "rayon")]
+    warm_handle: Option<CoordinatorJobHandle<Option<(Duration, Instant)>>>,
+    #[cfg(feature = "rayon")]
+    warmed_owned: Option<Arc<ethrex_vm::backends::levm::WarmedTxs>>,
+    #[cfg(feature = "rayon")]
+    bal_cold_sampler: Option<Arc<ethrex_vm::backends::levm::ColdBlockSampler>>,
+    caching_store: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    flat_view: Option<Arc<FlatStateView>>,
+    vm: Evm,
+    original_store: Arc<dyn ethrex_vm::backends::LevmDatabase>,
+    block_cache: Arc<CachingDatabase>,
+    #[cfg(feature = "rayon")]
+    handoff_guard: Option<PublishedTrieHandoff>,
+}
+
+impl DeferredPipelineTeardown {
+    fn finish(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let DeferredPipelineTeardownInner {
+            #[cfg(feature = "rayon")]
+            warm_handle,
+            #[cfg(feature = "rayon")]
+            warmed_owned,
+            #[cfg(feature = "rayon")]
+            bal_cold_sampler,
+            caching_store,
+            flat_view,
+            mut vm,
+            original_store,
+            block_cache,
+            #[cfg(feature = "rayon")]
+            handoff_guard,
+        } = inner;
+        // Join any still-running warmer so `warmer-coord` drops its `Arc` clones and clears
+        // `busy` before unwrapping `warmed_owned`/`block_cache` or starting block `N+1`.
+        #[cfg(feature = "rayon")]
+        if let Some(handle) = warm_handle {
+            let _ = handle.join();
+        }
+        #[cfg(feature = "rayon")]
+        if let Some(warmed) = warmed_owned.as_deref() {
+            warmed.finish_cold_classifier();
+        } else if let Some(sampler) = bal_cold_sampler.as_deref() {
+            sampler.finish();
+        }
+        // Release all backing database, snapshot, and flat-state handles synchronously on this
+        // thread, and offload only the owned pure-memory maps to the bounded background drop queue.
+        drop(caching_store);
+        drop(flat_view);
+        #[cfg(feature = "rayon")]
+        let warmed_unwrapped = warmed_owned.and_then(|arc| Arc::try_unwrap(arc).ok());
+        #[cfg(not(feature = "rayon"))]
+        let warmed_unwrapped: Option<ethrex_vm::backends::levm::WarmedTxs> = None;
+        if let Some(queue) = drop_queue() {
+            teardown_pipeline_caches(vm, original_store, block_cache, warmed_unwrapped, queue);
+        } else {
+            vm.db.store = original_store;
+            drop(vm);
+            drop(block_cache);
+            drop(warmed_unwrapped);
+        }
+        #[cfg(feature = "rayon")]
+        drop(handoff_guard);
+    }
+}
+
+impl Drop for DeferredPipelineTeardown {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Deferred post-`VALID` cleanup returned by
+/// [`Blockchain::add_block_pipeline_from_payload_with_deferred_cleanup`].
+///
+/// Holds strictly non-consensus, non-crash-safety teardown work that runs on the single-threaded
+/// `block_executor` strictly AFTER `notify.send(VALID)` and strictly BEFORE triggering the
+/// background mempool prewarmer or dequeuing block `N+1`:
+/// 1. Joining any still-winding-down warmer coordinator and finalizing its cold classifier,
+/// 2. Tearing down execution caches / RocksDB snapshots via `teardown_pipeline_caches`,
+/// 3. Enqueuing validated state changes into [`FlatStateCache`] (`enqueue_internal`),
+/// 4. Releasing the foreground activity guard.
+///
+/// Implements [`Drop`] to run [`Self::finish`] automatically so direct callers (or early exits)
+/// never leak resources or skip flat-state updates.
+pub struct PostValidCleanup {
+    inner: Option<PostValidCleanupInner>,
+}
+
+struct PostValidCleanupInner {
+    teardown: DeferredPipelineTeardown,
+    flat_state: Arc<FlatStateCache>,
+    flat_state_changes: Option<InternalBlockStateChanges>,
+    _fg_guard: Option<warm_start::ForegroundGuard>,
+}
+
+impl PostValidCleanup {
+    /// Runs all deferred post-`VALID` cleanup deterministically.
+    pub fn finish(mut self) {
+        self.finish_inner();
+    }
+
+    fn attach_fg_guard(&mut self, fg_guard: warm_start::ForegroundGuard) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner._fg_guard = Some(fg_guard);
+        }
+    }
+
+    fn finish_inner(&mut self) {
+        let Some(mut inner) = self.inner.take() else {
+            return;
+        };
+        inner.teardown.finish();
+        if let Some(changes) = inner.flat_state_changes.take() {
+            inner.flat_state.enqueue_internal(changes);
+        }
+        // `_fg_guard` drops last as `inner` goes out of scope.
+    }
+}
+
+impl Drop for PostValidCleanup {
+    fn drop(&mut self) {
+        self.finish_inner();
+    }
+}
+
 // Result type for execute_block_pipeline
 type BlockExecutionPipelineResult = (
     BlockExecutionResult,
@@ -1545,9 +1683,10 @@ type BlockExecutionPipelineResult = (
     usize,                       // max queue length
     [Instant; 6],                // timing instants
     Option<(Instant, Instant)>,  // pure VM execution bounds (when telemetry is active)
-    Option<(Duration, Instant)>, // warmer duration and completion timestamp
+    Option<(Duration, Instant)>, // warmer duration and completion timestamp (if already finished)
     u64,                         // merkleizer thread PendingTrieRoots wait (microseconds)
     Option<InternalBlockStateChanges>, // changes for the flat state cache, once the block is stored
+    DeferredPipelineTeardown,    // deferred warmer join + cache/snapshot teardown
 );
 
 type AddBlockPipelineInnerResult = (
@@ -1555,6 +1694,7 @@ type AddBlockPipelineInnerResult = (
     Option<ExecutionWitness>,
     Result<(), ChainError>,
     Option<DeferredBlockLogs>,
+    PostValidCleanup,
 );
 
 //TODO: Implement a struct Chain or BlockChain to encapsulate
@@ -1619,7 +1759,7 @@ struct CoordinatorEnvelope<Job, R> {
 struct PersistentCoordinator<Job: Send + 'static, R: Send + 'static> {
     tx: Option<std::sync::mpsc::SyncSender<CoordinatorEnvelope<Job, R>>>,
     handle: Option<std::thread::JoinHandle<()>>,
-    busy: AtomicBool,
+    busy: Arc<AtomicBool>,
     retired: Arc<AtomicBool>,
 }
 
@@ -1676,7 +1816,7 @@ impl<Job: Send + 'static, R: Send + 'static> PersistentCoordinator<Job, R> {
         Some(Self {
             tx: Some(tx),
             handle: Some(handle),
-            busy: AtomicBool::new(false),
+            busy: Arc::new(AtomicBool::new(false)),
             retired,
         })
     }
@@ -1699,7 +1839,7 @@ impl<Job: Send + 'static, R: Send + 'static> PersistentCoordinator<Job, R> {
     /// Dispatches `job` onto the idle persistent thread, or returns `Err(job)` if the thread is
     /// busy, retired, or closed so the caller can fall back to a one-shot OS thread without
     /// cloning `job`.
-    fn try_dispatch(&self, job: Job) -> Result<CoordinatorJobHandle<'_, R>, Job> {
+    fn try_dispatch(&self, job: Job) -> Result<CoordinatorJobHandle<R>, Job> {
         if self.retired.load(Ordering::Acquire) {
             return Err(job);
         }
@@ -1722,7 +1862,7 @@ impl<Job: Send + 'static, R: Send + 'static> PersistentCoordinator<Job, R> {
         match tx.send(CoordinatorEnvelope { job, reply_tx }) {
             Ok(()) => Ok(CoordinatorJobHandle {
                 reply_rx: Some(reply_rx),
-                busy: Some(&self.busy),
+                busy: Some(Arc::clone(&self.busy)),
                 fallback_handle: None,
             }),
             Err(std::sync::mpsc::SendError(env)) => {
@@ -1745,13 +1885,41 @@ impl<Job: Send + 'static, R: Send + 'static> Drop for PersistentCoordinator<Job,
 /// RAII join handle for a dispatched coordinator job (either on a persistent thread or on a
 /// one-shot fallback thread). Guarantees completion, handle drop ordering, and `busy` release
 /// even on early `?` return or unwind.
-struct CoordinatorJobHandle<'a, R> {
+struct CoordinatorJobHandle<R> {
     reply_rx: Option<std::sync::mpsc::Receiver<R>>,
-    busy: Option<&'a AtomicBool>,
+    busy: Option<Arc<AtomicBool>>,
     fallback_handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl<R> CoordinatorJobHandle<'_, R> {
+impl<R> CoordinatorJobHandle<R> {
+    /// Non-blockingly collects the reply when the persistent coordinator has already finished,
+    /// releasing `busy` immediately. Returns `None` if the job is still running or running on a
+    /// one-shot fallback thread (leaving the handle armed for a subsequent [`Self::join`]).
+    #[cfg(feature = "rayon")]
+    fn try_join(&mut self) -> Option<Option<R>> {
+        if self.fallback_handle.is_some() {
+            return None;
+        }
+        let rx = self.reply_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(res) => {
+                self.reply_rx = None;
+                if let Some(busy) = self.busy.take() {
+                    busy.store(false, Ordering::Release);
+                }
+                Some(Some(res))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.reply_rx = None;
+                if let Some(busy) = self.busy.take() {
+                    busy.store(false, Ordering::Release);
+                }
+                Some(None)
+            }
+        }
+    }
+
     fn join(mut self) -> Option<R> {
         let res = self.reply_rx.take().and_then(|rx| rx.recv().ok());
         if let Some(handle) = self.fallback_handle.take() {
@@ -1764,7 +1932,7 @@ impl<R> CoordinatorJobHandle<'_, R> {
     }
 }
 
-impl<R> Drop for CoordinatorJobHandle<'_, R> {
+impl<R> Drop for CoordinatorJobHandle<R> {
     fn drop(&mut self) {
         if let Some(rx) = self.reply_rx.take() {
             let _ = rx.recv();
@@ -3435,6 +3603,59 @@ impl ethrex_vm::backends::levm::WarmWritesSink for SpeculativeTrieBatch {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PREWARM_STATE_VIEW_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Zero-allocation placeholder [`VmDatabase`] installed into pooled `Evm` instances when a
+/// [`PrewarmedEntry`] already supplies the execution `CachingDatabase` (so `execute_block_pipeline`
+/// immediately replaces `vm.db.store` with `prewarmed.cache.direct_flat_view()` before execution
+/// and only swaps this placeholder back during `teardown_pipeline_caches`).
+#[derive(Clone)]
+struct PrewarmPlaceholderVmDb;
+
+impl VmDatabase for PrewarmPlaceholderVmDb {
+    fn get_account_state(&self, _address: Address) -> Result<Option<AccountState>, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_account_state called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_storage_slot(&self, _address: Address, _key: H256) -> Result<Option<U256>, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_storage_slot called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_block_hash(&self, _block_number: u64) -> Result<H256, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_block_hash called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_chain_config(&self) -> Result<ethrex_common::types::ChainConfig, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_chain_config called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_account_code(&self, _code_hash: H256) -> Result<Code, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_account_code called unexpectedly".to_string(),
+        ))
+    }
+
+    fn get_code_metadata(
+        &self,
+        _code_hash: H256,
+    ) -> Result<ethrex_common::types::CodeMetadata, EvmError> {
+        Err(EvmError::DB(
+            "PrewarmPlaceholderVmDb::get_code_metadata called unexpectedly".to_string(),
+        ))
+    }
+}
+
 /// Newtype around the prewarmer's cache-handoff slot so `Blockchain` can keep
 /// deriving `Debug` (`dyn LevmDatabase` has no `Debug` impl).
 ///
@@ -3450,8 +3671,7 @@ pub(crate) struct PrewarmedCache(pub(crate) std::sync::Mutex<Option<PrewarmedEnt
 pub(crate) struct PrewarmedEntry {
     /// Parent block the cache was built on.
     pub(crate) parent_hash: H256,
-    /// Parent state root the cache and decoded trie handoff were built on.
-    #[cfg(feature = "rayon")]
+    /// Parent state root the cache, pinned `StateView`, and decoded trie handoff were built on.
     pub(crate) parent_state_root: H256,
     /// Fork the cache was warmed under.
     pub(crate) fork: Fork,
@@ -3459,11 +3679,18 @@ pub(crate) struct PrewarmedEntry {
     /// evicted off-lock so pinned RocksDB snapshots cannot leak across skipped/reorged slots.
     #[cfg_attr(not(feature = "rayon"), allow(dead_code))]
     pub(crate) deadline_unix: u64,
+    /// Extendable [`ethrex_storage::StateView`] pinned by `MempoolPrewarmer` at `parent_state_root`
+    /// under `commit_generation`. Reused directly by `add_block_pipeline_inner` when
+    /// `(parent_hash, parent_state_root, fork)`, `commit_generation`, and flat-KV generation all
+    /// match and `can_extend_state_root` still holds, avoiding a throwaway RocksDB snapshot +
+    /// throwaway `StoreVmDatabase` on Core 0.
+    pub(crate) state_view: Option<Arc<ethrex_storage::StateView>>,
     pub(crate) cache: Arc<CachingDatabase>,
     /// The flat state view the prewarmer attached to `cache`, if any.
     pub(crate) flat_view: Option<Arc<FlatStateView>>,
     /// Trie-layer disk commit generation captured before `cache` served any reads, so
-    /// merkleization only trusts live-read cache hits when no disk commit overlapped.
+    /// merkleization and `StateView` reuse only trust the pinned view when no disk commit
+    /// overlapped.
     pub(crate) commit_generation: u64,
     #[cfg(feature = "rayon")]
     pub(crate) prewarmed_txs: Arc<ethrex_vm::backends::levm::PrewarmedTxMap>,
@@ -4568,20 +4795,30 @@ impl Blockchain {
     #[allow(clippy::too_many_arguments)]
     fn execute_block_pipeline(
         &self,
-        block: &Arc<Block>,
+        sized_block: &SizedBlock,
         parent_header: &BlockHeader,
         parent_trie_ctx: TrieReadContext,
         mut vm: Evm,
         bal: Option<Arc<BlockAccessList>>,
         collect_witness: bool,
         body_check: BodyCheck,
+        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))] mut prewarmed: Option<
+            PrewarmedEntry,
+        >,
     ) -> Result<BlockExecutionPipelineResult, ChainError> {
         let start_instant = Instant::now();
+        let block = sized_block.block();
 
         let chain_config = self.storage.get_chain_config();
 
-        // Validate the block pre-execution
-        validate_block_pre_execution(block, parent_header, &chain_config, ELASTICITY_MULTIPLIER)?;
+        // Validate the block pre-execution (using the RLP size structurally bound to `sized_block`
+        // when available, avoiding a serial O(N) tx walk on Core 0 for Osaka's `MAX_RLP_BLOCK_SIZE`).
+        validate_sized_block_pre_execution(
+            sized_block,
+            parent_header,
+            &chain_config,
+            ELASTICITY_MULTIPLIER,
+        )?;
         self.validate_l1_transaction_types(block)?;
         match body_check {
             BodyCheck::Verify => validate_block_body(&block.header, &block.body, &NativeCrypto)
@@ -4613,30 +4850,14 @@ impl Blockchain {
         // Wrap the store with CachingDatabase so both warming and execution
         // can benefit from shared caching of state lookups. If the mempool
         // prewarmer published a cache built on this block's parent state,
-        // seed execution with it when the parent hash and fork match (why
-        // both must match: see `PrewarmedCache` and the `CachingDatabase`
-        // invariant). Witness collection must start cold — pre-populated
-        // entries would hide reads from the witness logger beneath the cache.
+        // `add_block_pipeline_inner` already took it when `(parent_hash, fork)`
+        // matched (and reused its pinned `StateView` when valid). Witness
+        // collection always passes `prewarmed = None`.
         let original_store = vm.db.store.clone();
         let block_fork = chain_config.fork(block.header.timestamp);
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        #[cfg_attr(not(feature = "rayon"), allow(unused_mut))]
-        let mut prewarmed = if collect_witness {
-            // Witness execution starts cold, but still evicts any expired entry off-lock so
-            // repeated witness blocks cannot pin an old RocksDB snapshot across slots.
-            #[cfg(feature = "rayon")]
-            self.prewarmed.evict_expired(now_unix, 0);
-            None
-        } else {
-            self.prewarmed.take_matching_or_evict_expired(
-                block.header.parent_hash,
-                block_fork,
-                now_unix,
-            )
-        };
+        if collect_witness {
+            prewarmed = None;
+        }
         // Keep discovery enabled even when a mempool prewarmer cache is present:
         // `warm_units_discovering` already skips every unit seeded from `prewarmed`, so only
         // unseeded private/MEV/late-arriving transactions ever run discovery passes, and they
@@ -5013,7 +5234,7 @@ impl Blockchain {
         let mut core0_isolation = (runs_sequential && baseline_ready)
             .then(ethrex_common::utils::Core0IsolationSession::start);
 
-        let (execution_result, merkleization_result, warmer_timing) =
+        let (execution_result, merkleization_result, warmer_timing, warm_handle) =
             (|| -> Result<_, ChainError> {
                 // Dispatch warmer job onto the persistent `warmer-coord` thread (falling back cleanly
                 // to a one-shot OS thread on rare concurrent contention, retirement, or failed restore).
@@ -5021,8 +5242,8 @@ impl Blockchain {
                 // `_warm_cancel_guard` drops FIRST (signaling cancellation + `warmed.finish()`), and
                 // `warmer_handle` drops AFTER (joining the warmer and releasing `busy` + all `Arc`s).
                 #[cfg(feature = "rayon")]
-                let warm_handle = (!collect_witness)
-                    .then(|| -> Result<CoordinatorJobHandle<'_, Option<(Duration, Instant)>>, ChainError> {
+                let mut warm_handle = (!collect_witness)
+                    .then(|| -> Result<CoordinatorJobHandle<Option<(Duration, Instant)>>, ChainError> {
                         let job = WarmerCoordJob {
                             storage: self.storage.clone(),
                             parent_state_root: parent_header.state_root,
@@ -5319,39 +5540,52 @@ impl Blockchain {
                 });
                 #[cfg(feature = "rayon")]
                 trie_warm_done.store(true, Ordering::Release);
-                // Cancel warmer explicitly before waiting so Wave-2 exits promptly even if execution
-                // skipped `_exec_cancel_guard` or failed early.
+                // Cancel warmer explicitly before returning so Wave-2 exits promptly even if
+                // execution skipped `_exec_cancel_guard` or failed early.
                 drop(_warm_cancel_guard);
+                // Non-blockingly collect warmer timing if `warmer-coord` already finished; if it
+                // is still winding down, hand `warm_handle` to `DeferredPipelineTeardown` so
+                // `notify.send(VALID)` is never stalled waiting for warmer teardown.
                 #[cfg(feature = "rayon")]
-                let warmer_timing = warm_handle.and_then(|handle| handle.join().flatten());
-                #[cfg(feature = "rayon")]
-                if let Some(warmed) = warmed {
-                    warmed.finish_cold_classifier();
-                } else if let Some(sampler) = bal_cold_sampler_ref {
-                    sampler.finish();
-                }
+                let warmer_timing = warm_handle
+                    .as_mut()
+                    .and_then(|handle| handle.try_join())
+                    .flatten()
+                    .flatten();
                 #[cfg(not(feature = "rayon"))]
-                let warmer_timing = None;
-                Ok((execution_result, merkleization_result, warmer_timing))
+                let (warmer_timing, warm_handle): (
+                    Option<(Duration, Instant)>,
+                    Option<CoordinatorJobHandle<Option<(Duration, Instant)>>>,
+                ) = (None, None);
+                Ok((
+                    execution_result,
+                    merkleization_result,
+                    warmer_timing,
+                    warm_handle,
+                ))
             })()?;
-        // Release all backing database, snapshot, and flat-state handles synchronously on this
-        // thread BEFORE propagating execution/merkleization errors, and offload only the owned
-        // pure-memory maps to the bounded background drop queue. Both `merkle-coord` and
-        // `warmer-coord` have already dropped their `Arc` clones before signaling completion, so
-        // `Arc::try_unwrap` on `warmed_owned` and `block_cache` succeeds cleanly.
-        drop(caching_store);
-        drop(flat_view);
-        let warmed_owned = warmed_owned.and_then(|arc| Arc::try_unwrap(arc).ok());
-        if let Some(queue) = drop_queue() {
-            teardown_pipeline_caches(vm, original_store, block_cache, warmed_owned, queue);
-        } else {
-            vm.db.store = original_store;
-            drop(vm);
-            drop(block_cache);
-            drop(warmed_owned);
-        }
-        #[cfg(feature = "rayon")]
-        drop(_handoff_guard);
+        #[cfg(not(feature = "rayon"))]
+        let _ = warm_handle;
+        // Defer warmer join (if still winding down) and cache/snapshot teardown past `store_block`
+        // and `notify.send(VALID)` via `DeferredPipelineTeardown`. Its `Drop` guarantees cleanup
+        // runs immediately on any early `?` error below (or if a direct caller drops it).
+        let deferred_teardown = DeferredPipelineTeardown {
+            inner: Some(DeferredPipelineTeardownInner {
+                #[cfg(feature = "rayon")]
+                warm_handle,
+                #[cfg(feature = "rayon")]
+                warmed_owned,
+                #[cfg(feature = "rayon")]
+                bal_cold_sampler,
+                caching_store,
+                flat_view,
+                vm,
+                original_store,
+                block_cache,
+                #[cfg(feature = "rayon")]
+                handoff_guard: _handoff_guard,
+            }),
+        };
 
         let (
             account_updates_list,
@@ -5408,6 +5642,7 @@ impl Blockchain {
             warmer_timing,
             merkle_trie_wait_us,
             flat_state_changes,
+            deferred_teardown,
         ))
     }
 
@@ -7395,6 +7630,31 @@ impl Blockchain {
         .map_err(|e| e.into())
     }
 
+    fn store_block_arc_with_depth_and_parent_root(
+        &self,
+        block: Arc<Block>,
+        account_updates_list: AccountUpdatesList,
+        execution_result: BlockExecutionResult,
+        commit_depth: Option<usize>,
+        parent_state_root: H256,
+    ) -> Result<(), ChainError> {
+        // Check state root matches the one in block header
+        validate_state_root(&block.header, account_updates_list.state_trie_hash)?;
+
+        self.storage
+            .store_single_block_updates_arc_with_parent_state_root(
+                block,
+                execution_result.receipts,
+                account_updates_list.state_updates,
+                account_updates_list.storage_updates,
+                account_updates_list.wiped_storages,
+                account_updates_list.code_updates,
+                commit_depth,
+                parent_state_root,
+            )
+            .map_err(|e| e.into())
+    }
+
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
         let since = Instant::now();
         let (res, updates) = self.execute_block(&block)?;
@@ -7437,8 +7697,8 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<(), ChainError> {
-        let (_, _, result, deferred_logs) = self.add_block_pipeline_inner(
-            block,
+        let (_, _, result, deferred_logs, post_valid_cleanup) = self.add_block_pipeline_inner(
+            SizedBlock::new(block),
             bal,
             false,
             None,
@@ -7446,6 +7706,7 @@ impl Blockchain {
             BodyCheck::Verify,
             PayloadTelemetry::default(),
         )?;
+        post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
         }
@@ -7494,27 +7755,31 @@ impl Blockchain {
         commit_depth: usize,
         body_check: BodyCheck,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        let fallback_block = bal.as_ref().map(|_| block.clone());
-        let (produced_bal, _, result, deferred_logs) = match self.add_block_pipeline_inner(
-            block,
-            bal,
-            false,
-            Some(commit_depth),
-            None,
-            body_check,
-            PayloadTelemetry::default(),
-        ) {
+        let sized_block = SizedBlock::new(block);
+        let fallback_block = bal.as_ref().map(|_| sized_block.clone());
+        let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = match self
+            .add_block_pipeline_inner(
+                sized_block,
+                bal,
+                false,
+                Some(commit_depth),
+                None,
+                body_check,
+                PayloadTelemetry::default(),
+            ) {
             Ok(outcome) => outcome,
             Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
-                let (produced_bal, _, result, deferred_logs) = self.add_block_pipeline_inner(
-                    fallback_block.expect("fallback block was checked above"),
-                    None,
-                    false,
-                    Some(commit_depth),
-                    None,
-                    body_check,
-                    PayloadTelemetry::default(),
-                )?;
+                let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = self
+                    .add_block_pipeline_inner(
+                        fallback_block.expect("fallback block was checked above"),
+                        None,
+                        false,
+                        Some(commit_depth),
+                        None,
+                        body_check,
+                        PayloadTelemetry::default(),
+                    )?;
+                post_valid_cleanup.finish();
                 if let Some(logs) = deferred_logs {
                     logs.emit();
                 }
@@ -7523,6 +7788,7 @@ impl Blockchain {
             }
             Err(error) => return Err(error),
         };
+        post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
         }
@@ -7541,15 +7807,17 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        let (produced_bal, _, result, deferred_logs) = self.add_block_pipeline_inner(
-            block,
-            bal,
-            false,
-            None,
-            None,
-            BodyCheck::Verify,
-            PayloadTelemetry::default(),
-        )?;
+        let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = self
+            .add_block_pipeline_inner(
+                SizedBlock::new(block),
+                bal,
+                false,
+                None,
+                None,
+                BodyCheck::Verify,
+                PayloadTelemetry::default(),
+            )?;
+        post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
         }
@@ -7626,35 +7894,75 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
         parent_header: Option<BlockHeader>,
         collect_witness: bool,
-        mut telemetry: PayloadTelemetry,
+        telemetry: PayloadTelemetry,
     ) -> (
         Result<Option<ExecutionWitness>, ChainError>,
         Option<DeferredBlockLogs>,
     ) {
-        let _fg_guard = self.enter_foreground_activity();
+        let (result, deferred_logs, post_valid_cleanup) = self
+            .add_block_pipeline_from_payload_with_deferred_cleanup(
+                SizedBlock::new(block),
+                bal,
+                parent_header,
+                collect_witness,
+                telemetry,
+            );
+        if let Some(cleanup) = post_valid_cleanup {
+            cleanup.finish();
+        }
+        (result, deferred_logs)
+    }
+
+    /// Hot-path Engine API entry point accepting [`SizedBlock`] (immutable `Arc<Block>` shared with
+    /// cancellable early ECDSA recovery and staged zero-copy into `BlockDataBuffer`, structurally
+    /// paired at decode time with its exact RLP byte length for O(1) Osaka `MAX_RLP_BLOCK_SIZE`
+    /// validation), and returning [`PostValidCleanup`] so `block_executor` can run non-consensus
+    /// teardown (`warm_handle.join`, `teardown_pipeline_caches`, `flat_state.enqueue_internal`)
+    /// strictly AFTER `notify.send(VALID)` and strictly BEFORE triggering the mempool prewarmer or
+    /// dequeuing the next block.
+    ///
+    /// All crash-safety and visibility boundaries (`validate_state_root`, `can_extend_state_root`,
+    /// witness/BAL persistence, `pending_trie_roots.register`, `BlockDataBuffer::insert`, and
+    /// `persist_tx.send(PersistMessage::Block)`) still complete synchronously BEFORE this returns.
+    pub fn add_block_pipeline_from_payload_with_deferred_cleanup(
+        &self,
+        sized_block: SizedBlock,
+        bal: Option<Arc<BlockAccessList>>,
+        parent_header: Option<BlockHeader>,
+        collect_witness: bool,
+        mut telemetry: PayloadTelemetry,
+    ) -> (
+        Result<Option<ExecutionWitness>, ChainError>,
+        Option<DeferredBlockLogs>,
+        Option<PostValidCleanup>,
+    ) {
+        let fg_guard = self.enter_foreground_activity();
         telemetry.is_payload = true;
-        let (_, witness, result, deferred_logs) = match self.add_block_pipeline_inner(
-            block,
-            bal,
-            collect_witness,
-            None,
-            parent_header,
-            BodyCheck::DerivedFromBody,
-            telemetry,
-        ) {
+        let (_, witness, result, deferred_logs, mut post_valid_cleanup) = match self
+            .add_block_pipeline_inner(
+                sized_block,
+                bal,
+                collect_witness,
+                None,
+                parent_header,
+                BodyCheck::DerivedFromBody,
+                telemetry,
+            ) {
             Ok(outcome) => outcome,
-            Err(err) => return (Err(err), None),
+            Err(err) => return (Err(err), None, None),
         };
+        post_valid_cleanup.attach_fg_guard(fg_guard);
         if let Err(err) = result {
-            return (Err(err), deferred_logs);
+            post_valid_cleanup.finish();
+            return (Err(err), deferred_logs, None);
         }
         if !collect_witness {
-            return (Ok(None), deferred_logs);
+            return (Ok(None), deferred_logs, Some(post_valid_cleanup));
         }
         let witness_res = witness.map(Some).ok_or_else(|| {
             ChainError::Custom("Block executed with witness collection but produced none".into())
         });
-        (witness_res, deferred_logs)
+        (witness_res, deferred_logs, Some(post_valid_cleanup))
     }
 
     /// Same as [`add_block_pipeline`] but returns the execution witness produced
@@ -7664,15 +7972,17 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<ExecutionWitness, ChainError> {
-        let (_, witness, result, deferred_logs) = self.add_block_pipeline_inner(
-            block,
-            bal,
-            true,
-            None,
-            None,
-            BodyCheck::Verify,
-            PayloadTelemetry::default(),
-        )?;
+        let (_, witness, result, deferred_logs, post_valid_cleanup) = self
+            .add_block_pipeline_inner(
+                SizedBlock::new(block),
+                bal,
+                true,
+                None,
+                None,
+                BodyCheck::Verify,
+                PayloadTelemetry::default(),
+            )?;
+        post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
         }
@@ -7695,7 +8005,7 @@ impl Blockchain {
     #[allow(clippy::too_many_arguments)]
     fn add_block_pipeline_inner(
         &self,
-        block: Block,
+        sized_block: SizedBlock,
         bal: Option<Arc<BlockAccessList>>,
         force_witness: bool,
         commit_depth: Option<usize>,
@@ -7703,6 +8013,7 @@ impl Blockchain {
         body_check: BodyCheck,
         payload_telemetry: PayloadTelemetry,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
+        let block = sized_block.block();
         // Capture setup clock, thread-local trie-wait baseline, and persist backlog before
         // touching parent state or executing — only when Prometheus metrics or performance
         // logs are enabled so disabled builds incur zero extra clock/atomic/TLS reads.
@@ -7735,7 +8046,9 @@ impl Blockchain {
                 Ok(header) => header,
                 Err(_) => {
                     // If the parent is not present, we store it as pending.
-                    self.storage.add_pending_block(block)?;
+                    let pending_block = Arc::try_unwrap(sized_block.into_block())
+                        .unwrap_or_else(|arc| (*arc).clone());
+                    self.storage.add_pending_block(pending_block)?;
                     return Err(ChainError::ParentNotFound);
                 }
             },
@@ -7746,10 +8059,11 @@ impl Blockchain {
         let parent_state_root = parent_header.state_root;
         let parent_gas_used = parent_header.gas_used;
         let parent_hash = parent_header.hash();
+        let chain_config = self.storage.get_chain_config();
         let is_first_amsterdam_block = matches!(self.options.r#type, BlockchainType::L1)
             && !glamsterdam::shown()
             && glamsterdam::is_first_amsterdam_block(
-                &self.storage.get_chain_config(),
+                &chain_config,
                 parent_header.timestamp,
                 block.header.timestamp,
             );
@@ -7757,19 +8071,70 @@ impl Blockchain {
         let should_store_witness = self.options.precompute_witnesses && self.is_synced();
         let collect_witness = should_store_witness || force_witness;
 
-        // Pin an extendable parent state snapshot ONCE before execution and share it across
-        // execution (`StoreVmDatabase::from_state_view`), merkleization (`TrieReadContext`), and
-        // witness generation. If the parent state is absent, orphaned, or an unextendable
-        // empty-root fork over non-empty disk, return `ChainError::ParentStateNotFound`; once
-        // pinned, every pipeline stage reads the exact same consistent snapshot regardless of
-        // subsequent flushes.
-        let parent_state_view = Arc::new(
-            self.storage
-                .extendable_state_view(parent_state_root)?
-                .ok_or(ChainError::ParentStateNotFound)?,
-        );
+        // Check/take a matching `PrewarmedEntry` BEFORE calling `extendable_state_view`.
+        // When `(parent_hash, parent_state_root, fork)` matches, `commit_generation` is even
+        // and unchanged, flat-KV generation is still valid, and `can_extend_state_root` holds,
+        // reuse the prewarmer's already-pinned `Arc<StateView>` directly — skipping a throwaway
+        // RocksDB snapshot + throwaway `StoreVmDatabase` on Core 0. Fall back cleanly to
+        // `extendable_state_view` on any mismatch.
+        let block_fork = chain_config.fork(block.header.timestamp);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut prewarmed = if collect_witness {
+            // Witness execution starts cold, but still evicts any expired entry off-lock so
+            // repeated witness blocks cannot pin an old RocksDB snapshot across slots.
+            #[cfg(feature = "rayon")]
+            self.prewarmed.evict_expired(now_unix, 0);
+            None
+        } else {
+            self.prewarmed
+                .take_matching_or_evict_expired(parent_hash, block_fork, now_unix)
+        };
+        let reused_state_view = match prewarmed.as_ref() {
+            Some(entry) if !collect_witness && entry.parent_state_root == parent_state_root => {
+                match entry.state_view.as_ref() {
+                    Some(view)
+                        if self.storage.can_reuse_state_view(
+                            view,
+                            parent_state_root,
+                            entry.commit_generation,
+                        )? =>
+                    {
+                        #[cfg(test)]
+                        PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.set(c.get().saturating_add(1)));
+                        Some(Arc::clone(view))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        // If a prewarmed entry was present but rejected by `can_reuse_state_view` (e.g. flat-KV
+        // invalidation, commit_generation bump, or root mismatch), discard the entire entry so
+        // execution NEVER installs `entry.cache` backed by the rejected snapshot while
+        // merkleization uses a fresh pin.
+        if reused_state_view.is_none() {
+            prewarmed = None;
+        }
+
+        // Pin an extendable parent state snapshot ONCE before execution (or reuse the verified
+        // prewarmed snapshot above) and share it across execution (`StoreVmDatabase`),
+        // merkleization (`TrieReadContext`), and witness generation. If the parent state is
+        // absent, orphaned, or an unextendable empty-root fork over non-empty disk, return
+        // `ChainError::ParentStateNotFound`; once pinned, every pipeline stage reads the exact
+        // same consistent snapshot regardless of subsequent flushes.
+        let parent_state_view = match reused_state_view {
+            Some(view) => view,
+            None => Arc::new(
+                self.storage
+                    .extendable_state_view(parent_state_root)?
+                    .ok_or(ChainError::ParentStateNotFound)?,
+            ),
+        };
         let parent_trie_ctx = parent_state_view.trie_read_context();
-        let witness_trie_ctx = collect_witness.then(|| parent_trie_ctx.clone());
+        let mut witness_trie_ctx = collect_witness.then(|| parent_trie_ctx.clone());
 
         let (vm, logger) = if collect_witness {
             // If witness pre-generation is enabled, we wrap the db with a logger
@@ -7797,6 +8162,13 @@ impl Blockchain {
             };
             attach_stateless_validator(&mut vm);
             (vm, Some(logger))
+        } else if prewarmed.is_some() {
+            // `execute_block_pipeline` immediately installs `prewarmed.cache.direct_flat_view()`
+            // as `vm.db.store` before execution begins; skip constructing a throwaway
+            // `StoreVmDatabase` + `BTreeMap` + locks on Core 0.
+            drop(parent_state_view);
+            let vm = self.new_evm_pooled(PrewarmPlaceholderVmDb)?;
+            (vm, None)
         } else {
             let vm_db = StoreVmDatabase::from_state_view(
                 self.storage.clone(),
@@ -7809,11 +8181,7 @@ impl Blockchain {
 
         // Keep a copy of the input BAL Arc for the post-execution BAL store call below.
         // `execute_block_pipeline` takes ownership; this clone is a cheap pointer bump.
-        // Wrap `block` in `Arc<Block>` so the persistent `warmer-coord` thread can borrow it
-        // without cloning `Block`, then recover owned `Block` via `Arc::try_unwrap` before
-        // `store_block_with_depth_and_parent_root` once `execute_block_pipeline` joins the warmer.
         let input_bal = bal.clone();
-        let block = Arc::new(block);
         let (
             res,
             account_updates_list,
@@ -7825,15 +8193,17 @@ impl Blockchain {
             warmer_timing,
             merkle_trie_wait_us,
             flat_state_changes,
+            mut deferred_teardown,
         ) = {
             self.execute_block_pipeline(
-                &block,
+                &sized_block,
                 &parent_header,
                 parent_trie_ctx,
                 vm,
                 bal,
                 collect_witness,
                 body_check,
+                prewarmed,
             )?
         };
 
@@ -7867,9 +8237,11 @@ impl Blockchain {
                 &logger,
                 witness_trie_ctx.as_ref(),
             )?;
-            // Release the witness logger's pinned storage snapshot before checking extendability
-            // or persisting the witness/block.
+            // Release both the witness logger's and `witness_trie_ctx`'s pinned storage
+            // snapshots before checking extendability or persisting the witness/block so
+            // copy-on-write in-memory backends do not clone the database during writes.
             drop(logger);
+            drop(witness_trie_ctx.take());
             // Re-check parent extendability after witness generation before persisting any
             // artifact or staging the block.
             if !self.storage.can_extend_state_root(parent_state_root)? {
@@ -7889,6 +8261,25 @@ impl Blockchain {
                 (false, false) => {}
             }
         };
+        // Ensure `witness_trie_ctx` is dropped even if `logger` or `accumulated_updates` was `None`.
+        drop(witness_trie_ctx);
+
+        // Pre-compute any Amsterdam BAL before staging the block.
+        let effective_bal = chain_config
+            .is_amsterdam_activated(block.header.timestamp)
+            .then(|| produced_bal.as_ref().or(input_bal.as_deref()))
+            .flatten();
+        let encoded_bal = effective_bal.map(RLPEncode::encode_to_vec);
+        let _bal_size_bytes = encoded_bal.as_ref().map_or(0, Vec::len);
+
+        // On copy-on-write in-memory backends (`EngineType::InMemory`), holding an execution read
+        // snapshot across either synchronous witness/BAL writes OR asynchronous persist-worker
+        // `flush_block_data` writes forces `Arc::make_mut` to clone the entire database under the
+        // write lock. Release execution snapshots before staging on COW backends while keeping
+        // teardown strictly deferred past `notify.send(VALID)` on RocksDB.
+        if self.storage.uses_cow_snapshots() {
+            deferred_teardown.finish();
+        }
 
         // Store any validated witness BEFORE staging the block (matching baseline error timing so
         // a witness serialization/DB failure fails before staging block data or queuing trie
@@ -7897,15 +8288,6 @@ impl Blockchain {
             self.storage.store_witness(block_hash, block_number, w)?;
         }
 
-        // Pre-compute and persist the validated BAL before `block` is moved into storage.
-        let effective_bal = self
-            .storage
-            .get_chain_config()
-            .is_amsterdam_activated(block.header.timestamp)
-            .then(|| produced_bal.as_ref().or(input_bal.as_deref()))
-            .flatten();
-        let encoded_bal = effective_bal.map(RLPEncode::encode_to_vec);
-        let _bal_size_bytes = encoded_bal.as_ref().map_or(0, Vec::len);
         if let Some(encoded) = encoded_bal
             && let Err(err) = self
                 .storage
@@ -7914,20 +8296,33 @@ impl Blockchain {
             warn!("Failed to store block access list for block {block_hash}: {err}");
         }
 
-        let block = Arc::try_unwrap(block).unwrap_or_else(|arc| (*arc).clone());
-        let result = self.store_block_with_depth_and_parent_root(
-            block,
+        // Stage `Arc<Block>` directly into `BlockDataBuffer` and enqueue `PersistMessage::Block`
+        // without waiting for `warm_handle` or early ECDSA recovery to drop their `Arc<Block>`
+        // clones.
+        let result = self.store_block_arc_with_depth_and_parent_root(
+            sized_block.into_block(),
             account_updates_list,
             res,
             commit_depth,
-            Some(parent_state_root),
+            parent_state_root,
         );
-        // Only a block whose state root checked out moves the flat state cache.
-        if result.is_ok()
-            && let Some(changes) = flat_state_changes
-        {
-            self.flat_state.enqueue_internal(changes);
-        }
+        // Only a block whose state root checked out AND storage succeeded moves the flat state
+        // cache. Hand off `flat_state_changes` + `deferred_teardown` inside `PostValidCleanup` so
+        // `block_executor` can run them immediately AFTER `notify.send(VALID)` and strictly
+        // BEFORE `prewarmer.trigger` or dequeuing block `N+1` (while direct callers run them on
+        // drop/finish before returning).
+        let post_valid_cleanup = PostValidCleanup {
+            inner: Some(PostValidCleanupInner {
+                teardown: deferred_teardown,
+                flat_state: Arc::clone(&self.flat_state),
+                flat_state_changes: if result.is_ok() {
+                    flat_state_changes
+                } else {
+                    None
+                },
+                _fg_guard: None,
+            }),
+        };
 
         let perf_logs = if let Some(setup_start) = setup_start {
             let stored = Instant::now();
@@ -8090,7 +8485,13 @@ impl Blockchain {
             METRICS_BAL.slot_count.set(slot_count as i64);
         });
 
-        Ok((produced_bal, witness, result, deferred_logs))
+        Ok((
+            produced_bal,
+            witness,
+            result,
+            deferred_logs,
+            post_valid_cleanup,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14716,6 +15117,284 @@ mod tests {
             Arc::new(NativeCrypto),
         )
         .expect("imported block witness must support stateless validation");
+    }
+
+    #[tokio::test]
+    async fn prewarmed_entry_state_view_reuse_hit_and_fallbacks() {
+        let (blockchain, blocks) = build_test_blockchain_with_one_block().await;
+        let store = blockchain.storage.clone();
+        let config = store.get_chain_config();
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let block1 = blocks[0].clone();
+
+        let build_next = |parent: &BlockHeader| -> Block {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: H160::zero(),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 1,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let tpl = create_payload(&args, &store, Bytes::new()).unwrap();
+            blockchain.build_payload(tpl).unwrap().payload
+        };
+
+        let make_prewarmed = |parent: &BlockHeader,
+                              fork: Fork,
+                              parent_state_root: H256,
+                              commit_generation: u64| {
+            let view = Arc::new(
+                store
+                    .extendable_state_view(parent.state_root)
+                    .unwrap()
+                    .expect("extendable state view"),
+            );
+            let vm_db =
+                StoreVmDatabase::from_state_view(store.clone(), parent.clone(), Arc::clone(&view));
+            let inner: Arc<dyn ethrex_vm::backends::LevmDatabase> =
+                Arc::new(Box::new(vm_db) as DynVmDatabase);
+            PrewarmedEntry {
+                parent_hash: parent.hash(),
+                parent_state_root,
+                fork,
+                deadline_unix: u64::MAX,
+                state_view: Some(view),
+                cache: Arc::new(CachingDatabase::new(inner, false)),
+                flat_view: None,
+                commit_generation,
+                #[cfg(feature = "rayon")]
+                prewarmed_txs: Arc::new(ethrex_vm::backends::levm::PrewarmedTxMap::new()),
+                #[cfg(feature = "rayon")]
+                prewarmed_trie_nodes: None,
+                #[cfg(feature = "rayon")]
+                consumed: PrewarmConsumedGuard(Arc::new(AtomicBool::new(false))),
+            }
+        };
+
+        // 1. Exact hit: matching (parent_hash, parent_state_root, fork) + matching even commit_generation.
+        let gen0 = store.trie_commit_generation();
+        let fork1 = config.fork(block1.header.timestamp);
+        *blockchain.prewarmed.0.lock().unwrap() = Some(make_prewarmed(
+            &genesis_header,
+            fork1,
+            genesis_header.state_root,
+            gen0,
+        ));
+        PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.set(0));
+        blockchain
+            .add_block_pipeline(block1.clone(), None)
+            .expect("block1 imports with reused prewarmed StateView");
+        assert_eq!(
+            PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.get()),
+            1,
+            "matching PrewarmedEntry must reuse its pinned StateView"
+        );
+
+        // 2. Fallback on commit_generation bump: must NOT reuse stale StateView AND must discard
+        //    the entire rejected `PrewarmedEntry` (including its `cache`, which still backs onto
+        //    the rejected snapshot).
+        let block2 = build_next(&block1.header);
+        let gen1 = store.trie_commit_generation();
+        let fork2 = config.fork(block2.header.timestamp);
+        let entry2 = make_prewarmed(
+            &block1.header,
+            fork2,
+            block1.header.state_root,
+            gen1.wrapping_add(2),
+        );
+        let entry2_cache_weak = Arc::downgrade(&entry2.cache);
+        *blockchain.prewarmed.0.lock().unwrap() = Some(entry2);
+        PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.set(0));
+        blockchain
+            .add_block_pipeline(block2.clone(), None)
+            .expect("block2 imports via extendable_state_view fallback on gen mismatch");
+        assert_eq!(
+            PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.get()),
+            0,
+            "mismatched commit_generation must fall back to extendable_state_view"
+        );
+        assert!(
+            entry2_cache_weak.upgrade().is_none(),
+            "rejected prewarmed cache must be dropped rather than installed into execution"
+        );
+
+        // 3. Fallback on parent_state_root mismatch: must NOT reuse StateView or cache, still imports cleanly.
+        let block3 = build_next(&block2.header);
+        let gen2 = store.trie_commit_generation();
+        let fork3 = config.fork(block3.header.timestamp);
+        let entry3 = make_prewarmed(&block2.header, fork3, H256::repeat_byte(0xee), gen2);
+        let entry3_cache_weak = Arc::downgrade(&entry3.cache);
+        *blockchain.prewarmed.0.lock().unwrap() = Some(entry3);
+        PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.set(0));
+        blockchain
+            .add_block_pipeline(block3, None)
+            .expect("block3 imports via extendable_state_view fallback on root mismatch");
+        assert_eq!(
+            PREWARM_STATE_VIEW_REUSE_HITS.with(|c| c.get()),
+            0,
+            "mismatched parent_state_root must fall back to extendable_state_view"
+        );
+        assert!(
+            entry3_cache_weak.upgrade().is_none(),
+            "root-mismatched prewarmed cache must be dropped rather than installed into execution"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_valid_cleanup_runs_after_storage_and_via_drop_fallback() {
+        let (blockchain, blocks) = build_test_blockchain_with_one_block().await;
+        let store = blockchain.storage.clone();
+        // Enable a non-zero flat state cache so the test actively proves `enqueue_internal` is
+        // deferred until `PostValidCleanup::finish` / `Drop` (not trivially `None`).
+        let blockchain = Blockchain::default_with_store(store.clone()).with_flat_state_cache(
+            FlatStateCacheBudget {
+                slot_bytes: 4 << 20,
+                account_bytes: 4 << 20,
+            },
+        );
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let config = store.get_chain_config();
+
+        let build_next = |parent: &BlockHeader| -> Block {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: H160::zero(),
+                random: H256::zero(),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 1,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+            };
+            let tpl = create_payload(&args, &store, Bytes::new()).unwrap();
+            blockchain.build_payload(tpl).unwrap().payload
+        };
+
+        let block1 = blocks[0].clone();
+        let block1_hash = block1.hash();
+        let fork1 = config.fork(block1.header.timestamp);
+
+        let (result, _logs, cleanup) = blockchain
+            .add_block_pipeline_from_payload_with_deferred_cleanup(
+                SizedBlock::new(block1.clone()),
+                None,
+                Some(genesis_header),
+                false,
+                PayloadTelemetry::default(),
+            );
+        assert!(result.is_ok(), "block1 must validate and stage");
+        let cleanup = cleanup.expect("deferred PostValidCleanup returned");
+
+        // Crash-safety / visibility boundary: block1 MUST already be visible in BlockDataBuffer /
+        // storage BEFORE `PostValidCleanup::finish()` runs, while flat_state enqueue is deferred.
+        assert_eq!(
+            store.get_block_header_by_hash(block1_hash).unwrap(),
+            Some(block1.header.clone())
+        );
+        assert!(
+            store
+                .get_block_body_by_hash_sync(block1_hash)
+                .unwrap()
+                .is_some(),
+            "block1 body must be staged before VALID is sent"
+        );
+        assert!(
+            blockchain.flat_state.view_at(block1_hash, fork1).is_none(),
+            "flat_state.enqueue_internal must remain deferred until PostValidCleanup::finish"
+        );
+
+        // Running `finish()` completes teardown and enqueues flat-state changes before next block.
+        cleanup.finish();
+        assert!(
+            blockchain.flat_state.view_at(block1_hash, fork1).is_some(),
+            "flat_state must publish block1's view once PostValidCleanup::finish runs"
+        );
+        #[cfg(feature = "rayon")]
+        if let Some(coord) = blockchain.warmer_coord.get() {
+            assert!(
+                !coord.busy.load(Ordering::Acquire),
+                "warmer_coord must be idle after PostValidCleanup::finish"
+            );
+        }
+
+        // Verify `Drop` fallback (without explicit `.finish()`) also cleans up cleanly for
+        // non-RPC / early-drop callers.
+        let block2 = build_next(&block1.header);
+        let block2_hash = block2.hash();
+        let fork2 = config.fork(block2.header.timestamp);
+        let (result2, _logs2, cleanup2) = blockchain
+            .add_block_pipeline_from_payload_with_deferred_cleanup(
+                SizedBlock::new(block2.clone()),
+                None,
+                Some(block1.header),
+                false,
+                PayloadTelemetry::default(),
+            );
+        assert!(result2.is_ok(), "block2 must succeed");
+        assert!(
+            blockchain.flat_state.view_at(block2_hash, fork2).is_none(),
+            "block2 flat_state view must remain deferred before PostValidCleanup drop"
+        );
+        drop(cleanup2);
+        assert!(
+            blockchain.flat_state.view_at(block2_hash, fork2).is_some(),
+            "flat_state must publish block2's view via Drop fallback"
+        );
+        #[cfg(feature = "rayon")]
+        if let Some(coord) = blockchain.warmer_coord.get() {
+            assert!(
+                !coord.busy.load(Ordering::Acquire),
+                "warmer_coord must be idle after PostValidCleanup drop"
+            );
+        }
+        assert_eq!(
+            store.get_block_header_by_hash(block2_hash).unwrap(),
+            Some(block2.header.clone())
+        );
+
+        // Verify COW in-memory witness persistence releases execution teardown/snapshots BEFORE
+        // synchronous `store_witness`, leaving `deferred_teardown.inner` already drained on return.
+        let mut witness_opts = BlockchainOptions::default();
+        witness_opts.precompute_witnesses = true;
+        let witness_blockchain = Blockchain::new(store.clone(), witness_opts);
+        witness_blockchain.set_synced();
+        let block3 = build_next(&block2.header);
+        let block3_hash = block3.hash();
+        let (result3, _logs3, cleanup3) = witness_blockchain
+            .add_block_pipeline_from_payload_with_deferred_cleanup(
+                SizedBlock::new(block3.clone()),
+                None,
+                Some(block2.header),
+                true,
+                PayloadTelemetry::default(),
+            );
+        assert!(result3.expect("block3 witness import succeeds").is_some());
+        let cleanup3 = cleanup3.expect("cleanup returned for witness import");
+        assert!(
+            cleanup3
+                .inner
+                .as_ref()
+                .expect("cleanup not yet finished")
+                .teardown
+                .inner
+                .is_none(),
+            "COW InMemory backend must release execution snapshots before synchronous witness write"
+        );
+        cleanup3.finish();
+        assert!(
+            store
+                .get_witness_json_bytes(block3.header.number, block3_hash)
+                .unwrap()
+                .is_some(),
+            "persisted witness must be readable from store"
+        );
     }
 
     #[tokio::test]

@@ -89,9 +89,9 @@ use axum::{Json, Router, http::StatusCode, routing::post};
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::ChainError;
+use ethrex_common::types::BlockHeader;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
-use ethrex_common::types::{Block, BlockHeader};
 use ethrex_metrics::rpc::{RpcOutcome, record_async_duration, record_rpc_outcome};
 use ethrex_p2p::peer_handler::PeerHandler;
 use ethrex_p2p::sync_manager::SyncManager;
@@ -596,11 +596,13 @@ fn slice_range_in_body(body: &str, slice: &str) -> Option<std::ops::Range<usize>
 /// Channel message type for the block executor worker thread.
 type BlockWorkerMessage = (
     oneshot::Sender<Result<Option<ExecutionWitness>, ChainError>>,
-    Block,
+    ethrex_common::SizedBlock,
     Option<BlockAccessList>,
     bool,
     // The block's parent header when the caller already has it.
     Option<BlockHeader>,
+    // RAII cancellation guard for early parallel ECDSA sender recovery on `payload_pool`.
+    Option<crate::engine::payload::EarlySenderRecoveryGuard>,
     // When the block was handed to the channel, to measure executor queue wait (only set
     // when telemetry is active).
     Option<std::time::Instant>,
@@ -1269,10 +1271,11 @@ fn start_block_executor_inner(
                 }
                 let Some((
                     notify,
-                    block,
+                    sized_block,
                     bal,
                     make_witness,
                     parent_header,
+                    cancel_recovery,
                     enqueued_at,
                     ingress_at,
                     pre_enqueue_trie_wait,
@@ -1317,18 +1320,22 @@ fn start_block_executor_inner(
                 if let Some(handle) = &prewarmer {
                     handle.cancel_current();
                 }
-                let imported_header = prewarmer.as_ref().map(|_| block.header.clone());
+                let imported_header = prewarmer.as_ref().map(|_| sized_block.header.clone());
                 // Every block on this channel was assembled from an engine payload
                 // (`engine::payload::enqueue_block` is the only sender), which is what
-                // `add_block_pipeline_from_payload` requires.
-                let (result, deferred_logs) = blockchain
-                    .add_block_pipeline_from_payload_with_telemetry(
-                        block,
+                // `add_block_pipeline_from_payload_with_deferred_cleanup` requires.
+                let (result, deferred_logs, post_valid_cleanup) = blockchain
+                    .add_block_pipeline_from_payload_with_deferred_cleanup(
+                        sized_block,
                         bal.map(Arc::new),
                         parent_header,
                         make_witness,
                         telemetry,
                     );
+                // Cancel any remaining early ECDSA recovery immediately once block execution
+                // finishes (never blocking on it) so stale recovery never burns CPU on later
+                // blocks.
+                drop(cancel_recovery);
                 // Hand deferred performance/correlation logs and any one-time Amsterdam
                 // banner off to the non-blocking logger *before* `notify.send(result)` so
                 // every completed payload's accepted logs are guaranteed visible to
@@ -1337,12 +1344,19 @@ fn start_block_executor_inner(
                 if let Some(logs) = deferred_logs {
                     log_worker.try_enqueue(logs);
                 }
-                // Deliver `VALID`/`INVALID` to the Auth-RPC handler BEFORE waking the
-                // background mempool prewarmer so warming never delays the response.
+                // Deliver `VALID`/`INVALID` to the Auth-RPC handler BEFORE running non-consensus
+                // post-VALID cleanup (`warm_handle.join`, `teardown_pipeline_caches`,
+                // `flat_state.enqueue_internal`) and BEFORE waking the background mempool
+                // prewarmer.
                 let is_ok = result.is_ok();
                 let _ = notify
                     .send(result)
                     .inspect_err(|_| tracing::error!("failed to notify caller"));
+                // Run deferred post-VALID cleanup strictly AFTER `notify.send` and strictly
+                // BEFORE `prewarmer.trigger` and BEFORE dequeuing block `N+1`.
+                if let Some(cleanup) = post_valid_cleanup {
+                    cleanup.finish();
+                }
                 // One pass per cleanly imported block, only when synced and
                 // idle (no queued blocks): warm the child of the new head.
                 // Coordinated under `prewarm_gate_exec` with `BlockWorkerChannel::send` so
@@ -4484,6 +4498,7 @@ where
 mod tests {
     use super::*;
     use crate::test_utils::default_context_with_storage;
+    use ethrex_common::types::Block;
     use ethrex_common::{
         H160, H256,
         types::{BlockHeader, ChainConfig, Genesis},
