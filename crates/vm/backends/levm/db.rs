@@ -39,6 +39,14 @@ impl LevmDatabase for DatabaseLogger {
         self.store.as_ref().state_root_provenance()
     }
 
+    fn record_block_writes(&self, updates: &[ethrex_common::types::AccountUpdate]) {
+        self.store.as_ref().record_block_writes(updates);
+    }
+
+    fn record_block_writes_compact(&self, batch: &ethrex_common::types::CompactAccountUpdateBatch) {
+        self.store.as_ref().record_block_writes_compact(batch);
+    }
+
     fn get_account_state(&self, address: CoreAddress) -> Result<AccountState, DatabaseError> {
         self.state_accessed
             .lock()
@@ -179,6 +187,12 @@ impl LevmDatabase for DynVmDatabase {
 
     fn state_root_provenance(&self) -> StateRootProvenance {
         <dyn VmDatabase>::state_root_provenance(self.as_ref())
+    }
+
+    fn record_block_writes_compact(
+        &self,
+        _batch: &ethrex_common::types::CompactAccountUpdateBatch,
+    ) {
     }
 
     fn get_account_state_with_root_hint(

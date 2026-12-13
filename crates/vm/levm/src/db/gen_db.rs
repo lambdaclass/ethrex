@@ -27,7 +27,7 @@ use crate::utils::account_to_levm_account;
 use crate::utils::restore_cache_state;
 use crate::vm::VM;
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
-pub use ethrex_common::types::AccountUpdate;
+pub use ethrex_common::types::{AccountUpdate, CompactAccountUpdate, CompactAccountUpdateBatch};
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry;
 
@@ -2196,12 +2196,19 @@ impl GeneralizedDatabase {
     }
 
     pub fn get_state_transitions(&mut self) -> Result<Vec<AccountUpdate>, VMError> {
+        self.get_state_transitions_compact()
+            .map(CompactAccountUpdateBatch::into_account_updates)
+    }
+
+    pub fn get_state_transitions_compact(&mut self) -> Result<CompactAccountUpdateBatch, VMError> {
         // Upper bound: `current_accounts_state` holds every *read* account, while the loop
         // emits only *modified* ones, so on read-heavy blocks this over-reserves. Still a
         // single non-reallocating alloc (never empty — the sender is always modified), which
         // beats the repeated growth of starting from `vec![]`.
-        let mut account_updates: Vec<AccountUpdate> =
+        let mut accounts: Vec<CompactAccountUpdate> =
             Vec::with_capacity(self.current_accounts_state.len());
+        let pending_slots = self.pending_dirty_slots;
+        let mut storage_slots: Vec<(H256, U256)> = Vec::new();
         for (address, new_state_account) in self.current_accounts_state.iter_mut() {
             if new_state_account.is_unmodified() {
                 // Skip processing account that we know wasn't mutably accessed during execution
@@ -2216,7 +2223,6 @@ impl GeneralizedDatabase {
                 })?;
 
             let mut acc_info_updated = false;
-            let mut storage_updated = false;
 
             // 1. Account Info has been updated if balance, nonce or bytecode changed.
             if initial_state_account.info.balance != new_state_account.info.balance {
@@ -2266,13 +2272,15 @@ impl GeneralizedDatabase {
             let removed_storage = was_destroyed && initial_state_account.has_storage;
 
             // 2. Storage has been updated if the current value is different from the one before execution.
-            let mut added_storage: SeededHashMap<_, _> = Default::default();
+            let storage_start = storage_slots.len();
 
             if was_destroyed {
                 for (key, new_value) in &new_state_account.storage {
                     if *new_value != ZERO_U256 {
-                        added_storage.insert(*key, *new_value);
-                        storage_updated = true;
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
+                        storage_slots.push((*key, *new_value));
                     }
                 }
             } else if !new_state_account.storage.dirty_slots.is_empty()
@@ -2285,8 +2293,10 @@ impl GeneralizedDatabase {
                     if let Some(entry) = new_state_account.storage.entries.get(&key)
                         && entry.current != baseline
                     {
-                        added_storage.insert(key, entry.current);
-                        storage_updated = true;
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
+                        storage_slots.push((key, entry.current));
                     }
                 }
             } else {
@@ -2296,11 +2306,16 @@ impl GeneralizedDatabase {
                     if let Some(old_value) = initial_state_account.storage.get(key)
                         && new_value != old_value
                     {
-                        added_storage.insert(*key, *new_value);
-                        storage_updated = true;
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
+                        storage_slots.push((*key, *new_value));
                     }
                 }
             }
+
+            let storage_len = storage_slots.len().saturating_sub(storage_start);
+            let storage_updated = storage_len > 0;
 
             let info = if acc_info_updated {
                 Some(new_state_account.info.clone())
@@ -2318,16 +2333,15 @@ impl GeneralizedDatabase {
                 continue;
             }
 
-            let account_update = AccountUpdate {
+            accounts.push(CompactAccountUpdate {
                 address: *address,
                 removed,
                 info,
                 code,
-                added_storage,
+                storage_start,
+                storage_len,
                 removed_storage,
-            };
-
-            account_updates.push(account_update);
+            });
         }
         self.initial_accounts_state.clear();
         self.current_accounts_state.clear();
@@ -2340,21 +2354,33 @@ impl GeneralizedDatabase {
         self.deployed_code_cache.clear();
         self.bal_seeded_code_hashes.clear();
         self.code_metadata.clear();
-        Ok(account_updates)
+        Ok(CompactAccountUpdateBatch {
+            accounts,
+            storage_slots,
+        })
     }
 
     pub fn get_state_transitions_tx(&mut self) -> Result<Vec<AccountUpdate>, VMError> {
+        self.get_state_transitions_tx_compact()
+            .map(CompactAccountUpdateBatch::into_account_updates)
+    }
+
+    pub fn get_state_transitions_tx_compact(
+        &mut self,
+    ) -> Result<CompactAccountUpdateBatch, VMError> {
         if self.dirty_accounts.is_empty() {
             self.pending_dirty_slots = 0;
-            return Ok(Vec::new());
+            return Ok(CompactAccountUpdateBatch::default());
         }
         let mut dirty_addresses = std::mem::take(&mut self.dirty_accounts);
+        let pending_slots = self.pending_dirty_slots;
         self.pending_dirty_slots = 0;
         if dirty_addresses.len() > 1 {
             dirty_addresses.sort_unstable();
             dirty_addresses.dedup();
         }
-        let mut account_updates: Vec<AccountUpdate> = Vec::with_capacity(dirty_addresses.len());
+        let mut accounts: Vec<CompactAccountUpdate> = Vec::with_capacity(dirty_addresses.len());
+        let mut storage_slots: Vec<(H256, U256)> = Vec::new();
 
         for &address in &dirty_addresses {
             let Some(new_state_account) = self.current_accounts_state.get_mut(&address) else {
@@ -2378,7 +2404,6 @@ impl GeneralizedDatabase {
                     })?;
 
             let mut acc_info_updated = false;
-            let mut storage_updated = false;
 
             // 1. Account Info has been updated if balance, nonce or bytecode changed.
             if initial_state_account.info.balance != new_state_account.info.balance {
@@ -2423,7 +2448,7 @@ impl GeneralizedDatabase {
             let removed_storage = destroyed_this_batch && initial_state_account.has_storage;
 
             // 2. Storage has been updated if the current value is different from the pre-flush baseline.
-            let mut added_storage: Option<SeededHashMap<H256, U256>> = None;
+            let storage_start = storage_slots.len();
 
             if destroyed_this_batch || baseline_destroyed {
                 for (key, _) in new_state_account.storage.dirty_slots.drain(..) {
@@ -2443,36 +2468,32 @@ impl GeneralizedDatabase {
                     };
 
                     if *new_value != old_value {
-                        added_storage
-                            .get_or_insert_with(SeededHashMap::default)
-                            .insert(*key, *new_value);
-                        storage_updated = true;
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
+                        storage_slots.push((*key, *new_value));
                     }
                 }
             } else if !new_state_account.storage.dirty_slots.is_empty() {
                 // Fast O(dirty) path: drain per-account deduplicated `(key, baseline)` log
-                // directly without sorting or probing `initial_accounts_state.storage`.
+                // directly into the flat arena without allocating or hashing a per-account map.
                 let has_initial_storage = !initial_state_account.storage.is_empty();
-                let initial_cap = new_state_account.storage.dirty_slots.len().min(64);
                 for (key, baseline) in new_state_account.storage.dirty_slots.drain(..) {
-                    if let Some(entry) = new_state_account.storage.entries.get_mut(&key) {
+                    if let Some(entry) = new_state_account.storage.entries.get_mut(&key)
+                        && entry.is_dirty()
+                    {
                         entry.flags &= !SLOT_FLAG_DIRTY;
                         if entry.current != baseline {
-                            added_storage
-                                .get_or_insert_with(|| {
-                                    SeededHashMap::with_capacity_and_hasher(
-                                        initial_cap,
-                                        Default::default(),
-                                    )
-                                })
-                                .insert(key, entry.current);
+                            if storage_slots.capacity() == 0 {
+                                storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                            }
+                            storage_slots.push((key, entry.current));
                             if has_initial_storage {
                                 initial_state_account
                                     .storage
                                     .entries
                                     .insert(key, SlotEntry::new(entry.current));
                             }
-                            storage_updated = true;
                         }
                     }
                 }
@@ -2484,11 +2505,11 @@ impl GeneralizedDatabase {
                     if let Some(old_entry) = initial_state_account.storage.entries.get_mut(key)
                         && *new_value != old_entry.current
                     {
-                        added_storage
-                            .get_or_insert_with(SeededHashMap::default)
-                            .insert(*key, *new_value);
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
+                        storage_slots.push((*key, *new_value));
                         old_entry.current = *new_value;
-                        storage_updated = true;
                     }
                 }
             }
@@ -2496,13 +2517,16 @@ impl GeneralizedDatabase {
             if baseline_destroyed && currently_destroyed {
                 for (key, old_value) in &initial_state_account.storage {
                     if !old_value.is_zero() && !new_state_account.storage.contains_key(key) {
-                        added_storage
-                            .get_or_insert_with(SeededHashMap::default)
-                            .insert(*key, ZERO_U256);
-                        storage_updated = true;
+                        if storage_slots.capacity() == 0 {
+                            storage_slots.reserve(pending_slots.clamp(4, 4_096));
+                        }
+                        storage_slots.push((*key, ZERO_U256));
                     }
                 }
             }
+
+            let storage_len = storage_slots.len().saturating_sub(storage_start);
+            let storage_updated = storage_len > 0;
 
             // Cap retained per-account `dirty_slots` capacity after spikes.
             const MAX_RETAINED_DIRTY_SLOTS_CAP: usize = 512;
@@ -2567,12 +2591,13 @@ impl GeneralizedDatabase {
                 new_state_account.status = AccountStatus::Unmodified;
             }
 
-            account_updates.push(AccountUpdate {
+            accounts.push(CompactAccountUpdate {
                 address,
                 removed,
                 info,
                 code,
-                added_storage: added_storage.unwrap_or_default(),
+                storage_start,
+                storage_len,
                 removed_storage,
             });
         }
@@ -2583,7 +2608,10 @@ impl GeneralizedDatabase {
             self.dirty_accounts = dirty_addresses;
         }
 
-        Ok(account_updates)
+        Ok(CompactAccountUpdateBatch {
+            accounts,
+            storage_slots,
+        })
     }
 }
 
@@ -3598,5 +3626,138 @@ mod tx_reads_tests {
         assert!(after_big.initial_accounts_state.capacity() > 0);
         assert_eq!(after_big.codes.capacity(), 0);
         assert_eq!(after_big.codes_peak_cap, 0);
+    }
+
+    #[test]
+    fn get_state_transitions_tx_compact_handles_overwrites_clears_and_destroy_recreate() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        let contract = Address::from_low_u64_be(0x10);
+        let ephemeral = Address::from_low_u64_be(0x20);
+        let empty_eoa = Address::from_low_u64_be(0x30);
+        let slot_overwrite = H256::from_low_u64_be(1);
+        let slot_clear = H256::from_low_u64_be(2);
+        let slot_revert = H256::from_low_u64_be(3);
+
+        // Seed initial state:
+        // - contract: non-empty with slot_clear = 55, slot_revert = 77
+        // - ephemeral: non-empty with has_storage = true, to be destroyed + recreated
+        // - empty_eoa: balance = 10, will be drained to 0 (EIP-161 removal)
+        let mut c_acc = LevmAccount {
+            info: AccountInfo {
+                balance: U256::from(1),
+                nonce: 1,
+                ..Default::default()
+            },
+            has_storage: true,
+            exists: true,
+            ..Default::default()
+        };
+        c_acc.storage.insert(slot_clear, U256::from(55));
+        c_acc.storage.insert(slot_revert, U256::from(77));
+        db.initial_accounts_state.insert(contract, c_acc.clone());
+        db.current_accounts_state.insert(contract, c_acc);
+
+        let e_acc = LevmAccount {
+            info: AccountInfo {
+                balance: U256::from(5),
+                nonce: 1,
+                ..Default::default()
+            },
+            has_storage: true,
+            exists: true,
+            ..Default::default()
+        };
+        db.initial_accounts_state.insert(ephemeral, e_acc.clone());
+        db.current_accounts_state.insert(ephemeral, e_acc);
+
+        let eoa_acc = LevmAccount {
+            info: AccountInfo {
+                balance: U256::from(10),
+                nonce: 0,
+                ..Default::default()
+            },
+            has_storage: false,
+            exists: true,
+            ..Default::default()
+        };
+        db.initial_accounts_state.insert(empty_eoa, eoa_acc.clone());
+        db.current_accounts_state.insert(empty_eoa, eoa_acc);
+
+        // Mutate contract: overwrite slot_overwrite twice, clear slot_clear to 0, revert slot_revert back to 77.
+        {
+            let acc = db.current_accounts_state.get_mut(&contract).unwrap();
+            acc.mark_modified();
+            acc.storage
+                .write_slot(slot_overwrite, U256::from(100), ZERO_U256);
+            acc.storage
+                .write_slot(slot_overwrite, U256::from(200), ZERO_U256);
+            acc.storage
+                .write_slot(slot_clear, ZERO_U256, U256::from(55));
+            acc.storage
+                .write_slot(slot_revert, U256::from(999), U256::from(77));
+            acc.storage
+                .write_slot(slot_revert, U256::from(77), U256::from(77));
+            db.dirty_accounts.push(contract);
+            db.pending_dirty_slots += 3;
+        }
+        // Destroy and recreate ephemeral with a fresh slot write.
+        {
+            let acc = db.current_accounts_state.get_mut(&ephemeral).unwrap();
+            acc.status = AccountStatus::DestroyedModified;
+            acc.storage = crate::account::AccountStorage::default();
+            acc.storage
+                .write_slot(slot_overwrite, U256::from(42), ZERO_U256);
+            acc.info.balance = U256::from(9);
+            db.dirty_accounts.push(ephemeral);
+            db.pending_dirty_slots += 1;
+        }
+        // Drain empty_eoa to empty (EIP-161 removal).
+        {
+            let acc = db.current_accounts_state.get_mut(&empty_eoa).unwrap();
+            acc.mark_modified();
+            acc.info.balance = ZERO_U256;
+            db.dirty_accounts.push(empty_eoa);
+        }
+
+        let batch = db.get_state_transitions_tx_compact().unwrap();
+        assert_eq!(batch.accounts.len(), 3);
+
+        // Verify contract: slot_overwrite=200 (once!), slot_clear=0, slot_revert omitted.
+        let c_upd = batch
+            .accounts
+            .iter()
+            .find(|u| u.address == contract)
+            .unwrap();
+        assert!(!c_upd.removed);
+        assert!(!c_upd.removed_storage);
+        let c_slots = batch.storage_slice(c_upd);
+        assert_eq!(c_slots.len(), 2);
+        assert!(c_slots.contains(&(slot_overwrite, U256::from(200))));
+        assert!(c_slots.contains(&(slot_clear, ZERO_U256)));
+
+        // Verify ephemeral: removed_storage = true, not removed, fresh slot_overwrite = 42.
+        let e_upd = batch
+            .accounts
+            .iter()
+            .find(|u| u.address == ephemeral)
+            .unwrap();
+        assert!(!e_upd.removed);
+        assert!(e_upd.removed_storage);
+        assert_eq!(
+            batch.storage_slice(e_upd),
+            &[(slot_overwrite, U256::from(42))]
+        );
+
+        // Verify empty_eoa: removed = true, empty storage.
+        let eoa_upd = batch
+            .accounts
+            .iter()
+            .find(|u| u.address == empty_eoa)
+            .unwrap();
+        assert!(eoa_upd.removed);
+        assert!(batch.storage_slice(eoa_upd).is_empty());
+
+        // Second flush with no further mutations is empty.
+        assert!(db.get_state_transitions_tx_compact().unwrap().is_empty());
     }
 }

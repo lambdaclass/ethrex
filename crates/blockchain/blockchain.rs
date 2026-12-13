@@ -82,10 +82,13 @@ use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
-    AccountInfo, AccountState, AccountUpdate, BalSynthesisItem, Block, BlockHash, BlockHeader,
-    BlockNumber, Code, Transaction, WrappedEIP4844Transaction, synthesize_bal_updates,
+    AccountInfo, AccountState, AccountUpdate, BalSynthesisBatch, Block, BlockHash, BlockHeader,
+    BlockNumber, Code, CompactAccountUpdateBatch, CompactBalSynthesisItem,
+    FrozenAccountUpdateBatch, Transaction, WrappedEIP4844Transaction, synthesize_bal_updates_flat,
     validate_block_body,
 };
+#[cfg(test)]
+use ethrex_common::types::{BalSynthesisItem, synthesize_bal_updates};
 use ethrex_common::types::{EIP7702_DELEGATED_CODE_LEN, is_eip7702_delegation};
 use ethrex_common::types::{ELASTICITY_MULTIPLIER, P2PTransaction};
 use ethrex_common::types::{Fork, MempoolTransaction};
@@ -394,7 +397,7 @@ struct PipelineDropBundle {
 /// cache identity and no database handles).
 enum DeferredDropPayload {
     PipelineCaches(Box<PipelineDropBundle>),
-    BalSynthesisAccounts(Vec<(Address, H256, BalSynthesisItem)>),
+    BalSynthesisAccounts(BalSynthesisBatch),
     TrieRoot(NodeRef),
     TrieNodes(Box<ethrex_trie::DeferredTrieNodes>),
     MerkleWorkerGarbage(Box<PendingWorkerDrop>),
@@ -850,10 +853,9 @@ impl DropQueue {
     }
 
     #[inline]
-    fn defer_bal_synthesis_accounts(&self, accounts: Vec<(Address, H256, BalSynthesisItem)>) {
-        // `Vec` is stored inline inside `DeferredDropPayload::BalSynthesisAccounts` (no extra box).
+    fn defer_bal_synthesis_accounts(&self, batch: BalSynthesisBatch) {
         self.defer_estimated_payload(
-            accounts,
+            batch,
             0,
             true,
             bal_synthesis_accounts_estimated_bytes_bounded,
@@ -1173,9 +1175,9 @@ fn drop_queue() -> Option<&'static DropQueue> {
 /// Offloads dropping synthesized BAL accounts to `drop_queue()` subject to
 /// [`MAX_PENDING_HEAVY_DROPS`], [`MAX_PENDING_DROP_BYTES`], and [`DROP_QUEUE_CAP`].
 #[inline]
-fn defer_drop_bal_synthesis_accounts(accounts: Vec<(Address, H256, BalSynthesisItem)>) {
+fn defer_drop_bal_synthesis_accounts(batch: BalSynthesisBatch) {
     if let Some(queue) = drop_queue() {
-        queue.defer_bal_synthesis_accounts(accounts);
+        queue.defer_bal_synthesis_accounts(batch);
     }
 }
 
@@ -1508,27 +1510,30 @@ fn teardown_pipeline_caches(
 }
 
 fn bal_synthesis_accounts_estimated_bytes_bounded(
-    accounts: &Vec<(Address, H256, BalSynthesisItem)>,
+    batch: &BalSynthesisBatch,
     budget: usize,
 ) -> Option<usize> {
     let mut total = ethrex_vm::backends::alloc_size_bound(
-        accounts
+        batch
+            .items
             .capacity()
-            .saturating_mul(core::mem::size_of::<(Address, H256, BalSynthesisItem)>()),
-    );
+            .saturating_mul(core::mem::size_of::<CompactBalSynthesisItem>()),
+    )
+    .checked_add(ethrex_vm::backends::alloc_size_bound(
+        batch
+            .storage_slots
+            .capacity()
+            .saturating_mul(core::mem::size_of::<(H256, U256)>()),
+    ))?;
     if total > budget {
         return None;
     }
-    for (_, _, item) in accounts {
-        total = total
-            .checked_add(ethrex_vm::backends::hash_map_table_bytes::<H256, U256>(
-                item.added_storage.capacity(),
-            ))?
-            .checked_add(
-                item.code
-                    .as_ref()
-                    .map_or(0, ethrex_vm::backends::code_heap_bytes),
-            )?;
+    for item in &batch.items {
+        total = total.checked_add(
+            item.code
+                .as_ref()
+                .map_or(0, ethrex_vm::backends::code_heap_bytes),
+        )?;
         if total > budget {
             return None;
         }
@@ -1951,7 +1956,7 @@ type MerkleCoordOutput = Result<
         Option<Vec<AccountUpdate>>,
         Vec<(H256, H256)>,
         Vec<(Address, H256)>,
-        Vec<Arc<[AccountUpdate]>>,
+        Vec<Arc<FrozenAccountUpdateBatch>>,
         usize,
         Instant,
         Instant,
@@ -1962,10 +1967,10 @@ type MerkleCoordOutput = Result<
 
 enum MerkleCoordWork {
     SynthesizedBal {
-        prepared: SeededHashMap<Address, BalSynthesisItem>,
+        prepared: BalSynthesisBatch,
     },
     Streaming {
-        rx: Receiver<Vec<AccountUpdate>>,
+        rx: Receiver<CompactAccountUpdateBatch>,
         streaming_trie_handoff: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
         signals: Arc<PipelineSignals>,
         collect_witness: bool,
@@ -3946,20 +3951,21 @@ fn log_batch_progress(batch_size: u32, current_block: u32) {
     }
 }
 
-/// Storage slots carried by [`WorkerRequest::ProcessAccount`]. When the flat state cache is
-/// active, batches are frozen into tight `Arc<[AccountUpdate]>` slices on the merkleizer
-/// dispatcher thread so shard workers and [`FlatStateCache`] share each account's storage map
-/// without cloning it or retaining spare `Vec` capacity.
+/// Storage slots carried by [`WorkerRequest::ProcessAccount`]. Batches are frozen into tight
+/// `Arc<FrozenAccountUpdateBatch>` arenas on the merkleizer dispatcher thread so shard workers
+/// and [`FlatStateCache`] share each account's contiguous `(H256, U256)` slice without per-account
+/// `SeededHashMap` allocations, cloning, or sparse bucket scans.
 enum ProcessAccountStorage {
     Empty,
-    Owned(SeededHashMap<H256, U256>),
-    /// Pre-chunked `(slot_key, value)` slice (`<= STREAM_ROUTING_SLOT_QUANTUM`) used when a
-    /// `Shared` flat-cache batch contains a large account so the merkle worker never copies or
-    /// scans more than one routing quantum per claim.
+    /// Owned contiguous `(slot_key, value)` slice (used by unit tests and direct chunks).
+    #[cfg_attr(not(test), allow(dead_code))]
     Chunk(Vec<(H256, U256)>),
-    Shared {
-        batch: Arc<[AccountUpdate]>,
-        index: usize,
+    /// Zero-copy contiguous slice `[start..start + len)` inside a frozen batch arena shared
+    /// between shard workers (and optionally `FlatStateCache`).
+    SharedSlice {
+        batch: Arc<FrozenAccountUpdateBatch>,
+        start: usize,
+        len: usize,
     },
 }
 
@@ -3971,11 +3977,20 @@ impl ProcessAccountStorage {
     fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
-            Self::Owned(map) => map.len(),
             Self::Chunk(slots) => slots.len(),
-            Self::Shared { batch, index } => batch
-                .get(*index)
-                .map_or(0, |update| update.added_storage.len()),
+            Self::SharedSlice { batch, start, len } => {
+                let end = start.saturating_add(*len).min(batch.storage_slots.len());
+                end.saturating_sub((*start).min(end))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn from_map(map: SeededHashMap<H256, U256>) -> Self {
+        if map.is_empty() {
+            Self::Empty
+        } else {
+            Self::Chunk(map.into_iter().collect())
         }
     }
 }
@@ -4114,7 +4129,7 @@ type StreamingMerkleOutput = (
     Option<Vec<AccountUpdate>>,
     Vec<(H256, H256)>,
     Vec<(Address, H256)>,
-    Vec<Arc<[AccountUpdate]>>,
+    Vec<Arc<FrozenAccountUpdateBatch>>,
 );
 
 #[derive(Default)]
@@ -5043,9 +5058,9 @@ impl Blockchain {
         // executor (see `bal_parallel_exec_enabled` below) streams per-tx
         // updates over the channel, which only the streaming merkleizer
         // consumes — the synthesized path would leave the receiver dropped.
-        let optimistic_updates: Option<SeededHashMap<Address, BalSynthesisItem>> =
+        let optimistic_updates: Option<BalSynthesisBatch> =
             if self.options.bal_parallel_trie_enabled && !collect_witness {
-                bal.as_deref().map(synthesize_bal_updates)
+                bal.as_deref().map(synthesize_bal_updates_flat)
             } else {
                 None
             };
@@ -5149,19 +5164,19 @@ impl Blockchain {
             let mut write_slots: Vec<(Address, H256)> = Vec::new();
             let mut write_accounts: Vec<Address> = Vec::new();
             let mut total_writes: usize = 0;
-            for (addr, item) in updates {
+            for item in &updates.items {
                 total_writes = total_writes
                     .saturating_add(1)
-                    .saturating_add(item.added_storage.len());
+                    .saturating_add(item.storage_len);
                 if write_accounts.len() < MAX_SPECULATIVE_TRIE_ACCOUNTS {
-                    write_accounts.push(*addr);
+                    write_accounts.push(item.address);
                 }
                 if write_slots.len() < MAX_SPECULATIVE_TRIE_SLOTS {
-                    for slot in item.added_storage.keys() {
+                    for &(slot, _) in updates.storage_slice(item) {
                         if write_slots.len() >= MAX_SPECULATIVE_TRIE_SLOTS {
                             break;
                         }
-                        write_slots.push((*addr, *slot));
+                        write_slots.push((item.address, slot));
                     }
                 }
                 if total_writes >= BLOATED_BATCH_THRESHOLD
@@ -5442,7 +5457,7 @@ impl Blockchain {
                             .map(|_| ethrex_common::utils::backend_read_metrics::Scope::enter());
                         let telemetry_active = self.telemetry_active();
                         let exec_start_instant = telemetry_active.then(Instant::now);
-                        let result = vm.execute_block_pipeline(
+                        let result = vm.execute_block_pipeline_compact(
                             block,
                             tx,
                             &signals.queue_length,
@@ -5831,11 +5846,11 @@ impl Blockchain {
         fields(namespace = "block_execution")
     )]
     #[allow(clippy::too_many_arguments)]
-    fn run_merkleization_with_handoff(
+    fn run_merkleization_with_handoff<B: Into<CompactAccountUpdateBatch>>(
         storage: &Store,
         merkle_pool: &rayon::ThreadPool,
         account_trie_cold_streak: &std::sync::atomic::AtomicU8,
-        rx: Receiver<Vec<AccountUpdate>>,
+        rx: Receiver<B>,
         parent_state_root: H256,
         preopened_ctx: Option<TrieReadContext>,
         prewarmed_trie_nodes: Option<Arc<ethrex_storage::PrewarmedTrieHandoff>>,
@@ -5957,7 +5972,7 @@ impl Blockchain {
 
             let mut accumulator: Option<SeededHashMap<Address, AccountUpdate>> =
                 collect_witness.then(SeededHashMap::default);
-            let mut flat_write_batches: Option<Vec<Arc<[AccountUpdate]>>> =
+            let mut flat_write_batches: Option<Vec<Arc<FrozenAccountUpdateBatch>>> =
                 report_storage_roots.then(Vec::new);
 
             // Use a bounded receive timeout on `std::sync::mpsc::Receiver` so a worker failure
@@ -5967,7 +5982,7 @@ impl Blockchain {
                 if scheduler_ref.is_shutdown() {
                     break;
                 }
-                let mut updates = match rx.recv_timeout(Duration::from_millis(2)) {
+                let raw_updates = match rx.recv_timeout(Duration::from_millis(2)) {
                     Ok(updates) => updates,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -5977,21 +5992,23 @@ impl Blockchain {
                 if scheduler_ref.is_shutdown() {
                     break;
                 }
+                let mut updates: CompactAccountUpdateBatch = raw_updates.into();
                 if updates.is_empty() {
                     continue;
                 }
                 // Accumulate updates for witness generation if enabled
                 if let Some(acc) = &mut accumulator {
-                    for update in &updates {
+                    for update in &updates.accounts {
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
+                        let slots = updates.storage_slice(update);
                         match acc.entry(update.address) {
                             Entry::Vacant(e) => {
-                                e.insert(update.clone());
+                                e.insert(update.to_account_update(slots));
                             }
                             Entry::Occupied(mut e) => {
-                                e.get_mut().merge(update.clone());
+                                e.get_mut().merge_compact(update, slots);
                             }
                         }
                     }
@@ -6001,17 +6018,26 @@ impl Blockchain {
                 }
 
                 let mut touched_mask = 0u16;
-                if let Some(batches) = &mut flat_write_batches {
-                    // Extract deployed bytecode before freezing into a tight `Arc<[AccountUpdate]>`:
-                    // `FlatStateCache` never reads `code`, and `Arc::from(Vec)` sheds any spare
-                    // vector capacity left over from LEVM's dirty-account preallocation.
-                    let mut update_has_code = Vec::with_capacity(updates.len());
-                    for update in &mut updates {
+                if flat_write_batches.is_some() || !updates.storage_slots.is_empty() {
+                    // Extract deployed bytecode before freezing into a tight
+                    // `Arc<FrozenAccountUpdateBatch>`: `FlatStateCache` never reads `code`.
+                    // Track `has_code` in a stack bitmask for the common <= 64 account batch so
+                    // per-tx dispatch avoids an extra `Vec<bool>` heap allocation.
+                    let mut code_mask: u64 = 0;
+                    let mut overflow_has_code: Vec<bool> = Vec::new();
+                    for (idx, update) in updates.accounts.iter_mut().enumerate() {
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
                         let code = update.code.take();
-                        update_has_code.push(code.is_some());
+                        let had_code = code.is_some();
+                        if idx < 64 {
+                            if had_code {
+                                code_mask |= 1u64 << idx;
+                            }
+                        } else {
+                            overflow_has_code.push(had_code);
+                        }
                         record_account_code(
                             update.address,
                             update.removed,
@@ -6022,11 +6048,17 @@ impl Blockchain {
                     if scheduler_ref.is_shutdown() {
                         break;
                     }
-                    let batch: Arc<[AccountUpdate]> = Arc::from(updates);
-                    batches.push(Arc::clone(&batch));
+                    let batch = Arc::new(updates.into_frozen());
+                    if let Some(batches) = &mut flat_write_batches {
+                        batches.push(Arc::clone(&batch));
+                    }
 
-                    for (index, (update, has_code)) in batch.iter().zip(update_has_code).enumerate()
-                    {
+                    for (idx, update) in batch.accounts.iter().enumerate() {
+                        let has_code = if idx < 64 {
+                            (code_mask & (1u64 << idx)) != 0
+                        } else {
+                            overflow_has_code.get(idx - 64).copied().unwrap_or(false)
+                        };
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
@@ -6072,87 +6104,97 @@ impl Blockchain {
                                     has_code,
                                 },
                             );
-                        } else if update.added_storage.len() > STREAM_ROUTING_SLOT_QUANTUM
-                            || update.added_storage.capacity() > STREAM_ROUTING_SLOT_QUANTUM * 2
-                        {
-                            // Split giant or sparse-capacity shared updates into dense
-                            // `STREAM_ROUTING_SLOT_QUANTUM` chunks on the coordinator thread,
-                            // waking idle workers IMMEDIATELY after the first 64 slots so
-                            // hashing/routing/prefetch overlap with streaming the remaining chunks
-                            // and no worker ever scans an oversized hash table.
-                            if touched_mask != 0 {
-                                scheduler_ref.notify_urgent_mask(touched_mask);
-                                touched_mask = 0;
-                            }
-                            has_storage.insert(hashed_address);
-                            let mut iter = update.added_storage.iter().map(|(&k, &v)| (k, v));
-                            let first_chunk: Vec<(H256, U256)> =
-                                iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
-                            scheduler_ref.push_request_unnotified(
-                                bucket,
-                                WorkerRequest::ProcessAccount {
-                                    prefix: hashed_address,
-                                    parent_state,
-                                    info: update.info.clone(),
-                                    storage: ProcessAccountStorage::Chunk(first_chunk),
-                                    removed: false,
-                                    removed_storage: update.removed_storage,
-                                    has_code,
-                                },
-                            );
-                            scheduler_ref.notify_urgent_mask(1u16 << bucket);
-                            loop {
-                                if scheduler_ref.is_shutdown() {
-                                    break;
+                        } else {
+                            let range = batch.storage_range(update);
+                            if range.len() > STREAM_ROUTING_SLOT_QUANTUM {
+                                // Split giant updates into zero-copy `STREAM_ROUTING_SLOT_QUANTUM`
+                                // slices over the shared arena, waking idle workers IMMEDIATELY
+                                // after the first 64 slots so hashing/routing/prefetch overlap
+                                // with streaming the remaining slices without allocating per chunk.
+                                if touched_mask != 0 {
+                                    scheduler_ref.notify_urgent_mask(touched_mask);
+                                    touched_mask = 0;
                                 }
-                                let next_chunk: Vec<(H256, U256)> =
-                                    iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
-                                if next_chunk.is_empty() {
-                                    break;
+                                has_storage.insert(hashed_address);
+                                let mut offset = range.start;
+                                let first_len =
+                                    (range.end - offset).min(STREAM_ROUTING_SLOT_QUANTUM);
+                                scheduler_ref.push_request_unnotified(
+                                    bucket,
+                                    WorkerRequest::ProcessAccount {
+                                        prefix: hashed_address,
+                                        parent_state,
+                                        info: update.info.clone(),
+                                        storage: ProcessAccountStorage::SharedSlice {
+                                            batch: Arc::clone(&batch),
+                                            start: offset,
+                                            len: first_len,
+                                        },
+                                        removed: false,
+                                        removed_storage: update.removed_storage,
+                                        has_code,
+                                    },
+                                );
+                                scheduler_ref.notify_urgent_mask(1u16 << bucket);
+                                offset += first_len;
+                                while offset < range.end {
+                                    if scheduler_ref.is_shutdown() {
+                                        break;
+                                    }
+                                    let chunk_len =
+                                        (range.end - offset).min(STREAM_ROUTING_SLOT_QUANTUM);
+                                    scheduler_ref.push_request_unnotified(
+                                        bucket,
+                                        WorkerRequest::ProcessAccount {
+                                            prefix: hashed_address,
+                                            parent_state: None,
+                                            info: None,
+                                            storage: ProcessAccountStorage::SharedSlice {
+                                                batch: Arc::clone(&batch),
+                                                start: offset,
+                                                len: chunk_len,
+                                            },
+                                            removed: false,
+                                            removed_storage: false,
+                                            has_code: false,
+                                        },
+                                    );
+                                    scheduler_ref.notify_urgent_mask(1u16 << bucket);
+                                    offset += chunk_len;
+                                }
+                            } else {
+                                let storage = if range.is_empty() {
+                                    ProcessAccountStorage::Empty
+                                } else {
+                                    ProcessAccountStorage::SharedSlice {
+                                        batch: Arc::clone(&batch),
+                                        start: range.start,
+                                        len: range.len(),
+                                    }
+                                };
+                                if update.removed_storage || !storage.is_empty() {
+                                    has_storage.insert(hashed_address);
                                 }
                                 scheduler_ref.push_request_unnotified(
                                     bucket,
                                     WorkerRequest::ProcessAccount {
                                         prefix: hashed_address,
-                                        parent_state: None,
-                                        info: None,
-                                        storage: ProcessAccountStorage::Chunk(next_chunk),
+                                        parent_state,
+                                        info: update.info.clone(),
+                                        storage,
                                         removed: false,
-                                        removed_storage: false,
-                                        has_code: false,
+                                        removed_storage: update.removed_storage,
+                                        has_code,
                                     },
                                 );
-                                scheduler_ref.notify_urgent_mask(1u16 << bucket);
                             }
-                        } else {
-                            let storage = if update.added_storage.is_empty() {
-                                ProcessAccountStorage::Empty
-                            } else {
-                                ProcessAccountStorage::Shared {
-                                    batch: Arc::clone(&batch),
-                                    index,
-                                }
-                            };
-                            if update.removed_storage || !storage.is_empty() {
-                                has_storage.insert(hashed_address);
-                            }
-                            scheduler_ref.push_request_unnotified(
-                                bucket,
-                                WorkerRequest::ProcessAccount {
-                                    prefix: hashed_address,
-                                    parent_state,
-                                    info: update.info.clone(),
-                                    storage,
-                                    removed: false,
-                                    removed_storage: update.removed_storage,
-                                    has_code,
-                                },
-                            );
                         }
                         touched_mask |= 1u16 << bucket;
                     }
                 } else {
-                    for update in updates {
+                    // No storage slots in this batch and flat state cache is inactive: dispatch
+                    // directly without allocating an `Arc` or cloning `AccountInfo`.
+                    for update in updates.accounts {
                         if scheduler_ref.is_shutdown() {
                             break;
                         }
@@ -6205,63 +6247,8 @@ impl Blockchain {
                                     has_code,
                                 },
                             );
-                        } else if update.added_storage.len() > STREAM_ROUTING_SLOT_QUANTUM
-                            || update.added_storage.capacity() > STREAM_ROUTING_SLOT_QUANTUM * 2
-                        {
-                            // Split giant or sparse-capacity owned updates into dense
-                            // `STREAM_ROUTING_SLOT_QUANTUM` chunks on the coordinator thread so
-                            // no worker ever scans an arbitrary-capacity hash table.
-                            if touched_mask != 0 {
-                                scheduler_ref.notify_urgent_mask(touched_mask);
-                                touched_mask = 0;
-                            }
-                            has_storage.insert(hashed_address);
-                            let mut iter = update.added_storage.into_iter();
-                            let first_chunk: Vec<(H256, U256)> =
-                                iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
-                            scheduler_ref.push_request_unnotified(
-                                bucket,
-                                WorkerRequest::ProcessAccount {
-                                    prefix: hashed_address,
-                                    parent_state,
-                                    info: update.info,
-                                    storage: ProcessAccountStorage::Chunk(first_chunk),
-                                    removed: false,
-                                    removed_storage: update.removed_storage,
-                                    has_code,
-                                },
-                            );
-                            scheduler_ref.notify_urgent_mask(1u16 << bucket);
-                            loop {
-                                if scheduler_ref.is_shutdown() {
-                                    break;
-                                }
-                                let next_chunk: Vec<(H256, U256)> =
-                                    iter.by_ref().take(STREAM_ROUTING_SLOT_QUANTUM).collect();
-                                if next_chunk.is_empty() {
-                                    break;
-                                }
-                                scheduler_ref.push_request_unnotified(
-                                    bucket,
-                                    WorkerRequest::ProcessAccount {
-                                        prefix: hashed_address,
-                                        parent_state: None,
-                                        info: None,
-                                        storage: ProcessAccountStorage::Chunk(next_chunk),
-                                        removed: false,
-                                        removed_storage: false,
-                                        has_code: false,
-                                    },
-                                );
-                                scheduler_ref.notify_urgent_mask(1u16 << bucket);
-                            }
                         } else {
-                            let storage = if update.added_storage.is_empty() {
-                                ProcessAccountStorage::Empty
-                            } else {
-                                ProcessAccountStorage::Owned(update.added_storage)
-                            };
-                            if update.removed_storage || !storage.is_empty() {
+                            if update.removed_storage {
                                 has_storage.insert(hashed_address);
                             }
                             scheduler_ref.push_request_unnotified(
@@ -6270,7 +6257,7 @@ impl Blockchain {
                                     prefix: hashed_address,
                                     parent_state,
                                     info: update.info,
-                                    storage,
+                                    storage: ProcessAccountStorage::Empty,
                                     removed: false,
                                     removed_storage: update.removed_storage,
                                     has_code,
@@ -6477,7 +6464,7 @@ impl Blockchain {
         Self::run_merkleization_bal_from_updates(
             &self.storage,
             self.merkle_pool(),
-            prepared,
+            BalSynthesisBatch::from_map(prepared),
             parent_header.state_root,
             preopened_ctx,
             report_storage_roots,
@@ -6487,7 +6474,7 @@ impl Blockchain {
         )
     }
 
-    /// Validation path synthesizes `BalSynthesisItem`s from the input BAL pre-execution and
+    /// Validation path synthesizes `CompactBalSynthesisItem`s from the input BAL pre-execution and
     /// merkleizes optimistically in parallel with EVM execution. Two gates guard the result:
     /// (1) the EIP-7928 `block_access_list_hash` commitment check, and
     /// (2) the downstream `state_root` comparison against the block header. The parallel
@@ -6506,7 +6493,7 @@ impl Blockchain {
     fn run_merkleization_bal_from_updates(
         storage: &Store,
         merkle_pool: &rayon::ThreadPool,
-        prepared: SeededHashMap<Address, BalSynthesisItem>,
+        mut prepared: BalSynthesisBatch,
         parent_state_root: H256,
         preopened_ctx: Option<TrieReadContext>,
         report_storage_roots: bool,
@@ -6528,12 +6515,13 @@ impl Blockchain {
             None => storage.open_trie_read_context(parent_state_root)?,
         };
 
-        // Batch-hash addresses via SIMD Keccak-256. Bytecode updates are collected in
-        // Stage C from the shard workers' existing parent state-trie reads so no extra
-        // serial parent-account lookups are issued.
-        let mut accounts: Vec<(Address, H256, BalSynthesisItem)> = prepared
-            .into_iter()
-            .map(|(addr, item)| (addr, keccak(addr), item))
+        // Hash addresses into a parallel flat vector without cloning or moving `prepared.items`.
+        // Bytecode updates are collected in Stage C from the shard workers' existing parent
+        // state-trie reads so no extra serial parent-account lookups are issued.
+        let hashed_addresses: Vec<H256> = prepared
+            .items
+            .iter()
+            .map(|item| keccak(item.address))
             .collect();
 
         // === Stage B: Parallel per-account storage root computation ===
@@ -6544,8 +6532,8 @@ impl Blockchain {
         // When hot_indices is empty the behavior is byte-identical to the previous code.
         let mut normal_indices: Vec<usize> = Vec::new();
         let mut hot_indices: Vec<usize> = Vec::new();
-        for (i, (_, _, item)) in accounts.iter().enumerate() {
-            if item.added_storage.len() >= STORAGE_SHARD_THRESHOLD {
+        for (i, item) in prepared.items.iter().enumerate() {
+            if item.storage_len >= STORAGE_SHARD_THRESHOLD {
                 hot_indices.push(i);
             } else {
                 normal_indices.push(i);
@@ -6562,12 +6550,8 @@ impl Blockchain {
         let mut work_indices: Vec<(usize, usize)> = normal_indices
             .iter()
             .map(|&i| {
-                let item = &accounts[i].2;
-                let weight = if !item.added_storage.is_empty() {
-                    1.max(item.added_storage.len())
-                } else {
-                    0
-                };
+                let len = prepared.items[i].storage_len;
+                let weight = if len > 0 { 1.max(len) } else { 0 };
                 (i, weight)
             })
             .collect();
@@ -6589,13 +6573,14 @@ impl Blockchain {
 
         // Compute storage roots in parallel on the persistent `merkle_pool` (avoiding per-block OS
         // thread spawns) with SIMD batched storage-key Keccak-256.
-        let mut storage_roots: Vec<Option<H256>> = vec![None; accounts.len()];
+        let mut storage_roots: Vec<Option<H256>> = vec![None; prepared.items.len()];
         let mut storage_updates: Vec<(H256, Vec<TrieNode>)> = Vec::new();
 
         let active_bins: Vec<Vec<usize>> = bins.into_iter().filter(|b| !b.is_empty()).collect();
         if !active_bins.is_empty() {
             use rayon::prelude::*;
-            let accounts_ref = &accounts;
+            let prepared_ref = &prepared;
+            let hashed_addresses_ref = &hashed_addresses;
             let trie_ctx_ref = &trie_ctx;
             let bin_results: Vec<Vec<(usize, H256, Vec<TrieNode>)>> =
                 merkle_pool.install(|| {
@@ -6608,14 +6593,15 @@ impl Blockchain {
                                 // `block_cache` / `FlatStateCache`.
                                 let mut state_trie: Option<Trie> = None;
                                 for idx in bin {
-                                    let (addr, hashed_address, item) = &accounts_ref[idx];
-                                    if item.added_storage.is_empty() {
+                                    let item = &prepared_ref.items[idx];
+                                    let hashed_address = &hashed_addresses_ref[idx];
+                                    if item.storage_len == 0 {
                                         continue;
                                     }
 
                                     let storage_root = match ethrex_vm::backends::LevmDatabase::cached_account_state(
                                         block_cache,
-                                        *addr,
+                                        item.address,
                                     )
                                     .filter(|_| {
                                         parent_state_cache_consistent(
@@ -6650,13 +6636,11 @@ impl Blockchain {
                                     let mut trie = trie_ctx_ref
                                         .open_storage_trie(*hashed_address, storage_root)?;
 
-                                    // Pre-hash (SIMD batched when >= 2 slots) and sort by trie path
-                                    // so per-slot inserts walk the node arena in order.
-                                    let mut hashed_storage: Vec<(H256, U256)> = item
-                                        .added_storage
-                                        .iter()
-                                        .map(|(k, v)| (keccak(k), *v))
-                                        .collect();
+                                    // Pre-hash via 8-way SIMD batched Keccak-256 directly from the
+                                    // contiguous flat arena slice, then sort by trie path so
+                                    // per-slot inserts walk the node arena in order.
+                                    let mut hashed_storage =
+                                        ShardState::hash_slot_slice(prepared_ref.storage_slice(item));
                                     hashed_storage.sort_unstable_by_key(|a| a.0);
 
                                     if hashed_storage.len() >= STORAGE_PREFETCH_THRESHOLD {
@@ -6695,7 +6679,7 @@ impl Blockchain {
             for results in bin_results {
                 for (idx, root_hash, nodes) in results {
                     storage_roots[idx] = Some(root_hash);
-                    storage_updates.push((accounts[idx].1, nodes));
+                    storage_updates.push((hashed_addresses[idx], nodes));
                 }
             }
         }
@@ -6709,10 +6693,11 @@ impl Blockchain {
             let mut state_trie: Option<Trie> = None;
             for idx in &hot_indices {
                 let idx = *idx;
-                let (addr, hashed_address, item) = &accounts[idx];
+                let item = &prepared.items[idx];
+                let hashed_address = hashed_addresses[idx];
                 let storage_root = match ethrex_vm::backends::LevmDatabase::cached_account_state(
                     block_cache,
-                    *addr,
+                    item.address,
                 )
                 .filter(|_| {
                     parent_state_cache_consistent(
@@ -6746,31 +6731,25 @@ impl Blockchain {
                 };
                 // Slots are sorted by hashed key inside compute_sharded_storage_root
                 // to match Stage B's insert order (cache locality + identical node set).
-                let hashed_storage: Vec<(H256, U256)> = item
-                    .added_storage
-                    .iter()
-                    .map(|(k, v)| (keccak(k), *v))
-                    .collect();
+                let hashed_storage = ShardState::hash_slot_slice(prepared.storage_slice(item));
                 let (root_hash, nodes) = compute_sharded_storage_root_with_ctx(
                     &trie_ctx,
-                    *hashed_address,
+                    hashed_address,
                     storage_root,
                     &hashed_storage,
                 )?;
                 storage_roots[idx] = Some(root_hash);
-                storage_updates.push((*hashed_address, nodes));
+                storage_updates.push((hashed_address, nodes));
             }
         }
 
         // The roots written into the leaves of the accounts whose storage changed, for the
         // flat state cache.
         let reported_storage_roots: Vec<(H256, H256)> = if report_storage_roots {
-            accounts
+            hashed_addresses
                 .iter()
                 .zip(&storage_roots)
-                .filter_map(|((_, hashed_address, _), root)| {
-                    root.map(|root| (*hashed_address, root))
-                })
+                .filter_map(|(&hashed_address, root)| root.map(|root| (hashed_address, root)))
                 .collect()
         } else {
             Vec::new()
@@ -6780,11 +6759,13 @@ impl Blockchain {
 
         // Build per-shard work items
         let mut shards: Vec<Vec<BalStateWorkItem>> = (0..NUM_WORKERS).map(|_| Vec::new()).collect();
-        for (idx, (_, hashed_address, item)) in accounts.iter().enumerate() {
+        for (idx, (item, &hashed_address)) in
+            prepared.items.iter().zip(&hashed_addresses).enumerate()
+        {
             let bucket = (hashed_address.as_fixed_bytes()[0] >> 4) as usize;
             shards[bucket].push(BalStateWorkItem {
                 account_idx: idx,
-                hashed_address: *hashed_address,
+                hashed_address,
                 nonce: item.nonce,
                 balance: item.balance,
                 code_hash: item.code_hash,
@@ -6882,7 +6863,7 @@ impl Blockchain {
             state_updates.extend(state_nodes);
             root.choices[i] = subroot.choices[i].clone();
             for idx in shard_code_indices {
-                let (_, _, item) = &mut accounts[idx];
+                let item = &mut prepared.items[idx];
                 if let Some(ch) = item.code_hash
                     && let Some(code) = item.code.take()
                 {
@@ -6902,8 +6883,8 @@ impl Blockchain {
             state_updates.push((Nibbles::default(), vec![RLP_NULL]));
             *EMPTY_TRIE_HASH
         };
-        // Offload dropping synthesized per-account storage maps off the merkleization thread.
-        defer_drop_bal_synthesis_accounts(accounts);
+        // Offload dropping synthesized BAL buffers off the merkleization thread.
+        defer_drop_bal_synthesis_accounts(prepared);
 
         Ok((
             AccountUpdatesList {
@@ -12437,29 +12418,47 @@ impl FifoPrefixSet {
 
 /// Lazy source of unhashed `(slot_key, value)` entries for [`PendingSlotRouting`].
 enum PendingSlotSource {
-    /// Zero-copy owned map iterator: pulls `<= STREAM_ROUTING_SLOT_QUANTUM` entries per claim
-    /// without traversing or copying the whole map upfront.
-    Owned(std::collections::hash_map::IntoIter<H256, U256>),
-    /// Fallback cursor for pre-collected slices.
+    /// Zero-copy cursor into a shared frozen batch arena.
+    SharedSlice {
+        batch: Arc<FrozenAccountUpdateBatch>,
+        next_idx: usize,
+        end: usize,
+    },
+    /// Zero-copy cursor for owned contiguous slices.
+    #[cfg_attr(not(test), allow(dead_code))]
     Vec(Vec<(H256, U256)>, usize),
 }
 
 impl PendingSlotSource {
-    fn take_chunk(&mut self, max_slots: usize) -> Vec<(H256, U256)> {
+    fn take_chunk(&mut self, max_slots: usize) -> &[(H256, U256)] {
         match self {
-            Self::Owned(iter) => iter.by_ref().take(max_slots).collect(),
+            Self::SharedSlice {
+                batch,
+                next_idx,
+                end,
+            } => {
+                let clamped_end = (*end).min(batch.storage_slots.len());
+                let start = (*next_idx).min(clamped_end);
+                let chunk_end = start.saturating_add(max_slots).min(clamped_end);
+                *next_idx = chunk_end;
+                &batch.storage_slots[start..chunk_end]
+            }
             Self::Vec(slots, next_idx) => {
-                let start = *next_idx;
-                let end = (start + max_slots).min(slots.len());
+                let start = (*next_idx).min(slots.len());
+                let end = start.saturating_add(max_slots).min(slots.len());
                 *next_idx = end;
-                slots[start..end].to_vec()
+                &slots[start..end]
             }
         }
     }
 
     fn is_exhausted(&self) -> bool {
         match self {
-            Self::Owned(iter) => iter.len() == 0,
+            Self::SharedSlice {
+                batch,
+                next_idx,
+                end,
+            } => *next_idx >= (*end).min(batch.storage_slots.len()),
             Self::Vec(slots, next_idx) => *next_idx >= slots.len(),
         }
     }
@@ -12467,7 +12466,13 @@ impl PendingSlotSource {
     #[cfg(test)]
     fn remaining(&self) -> usize {
         match self {
-            Self::Owned(iter) => iter.len(),
+            Self::SharedSlice {
+                batch,
+                next_idx,
+                end,
+            } => (*end)
+                .min(batch.storage_slots.len())
+                .saturating_sub(*next_idx),
             Self::Vec(slots, next_idx) => slots.len().saturating_sub(*next_idx),
         }
     }
@@ -13022,7 +13027,7 @@ impl ShardState {
             return Ok((0, false));
         };
         let raw_chunk = pending.source.take_chunk(max_slots);
-        let hashed_chunk = Self::hash_slot_slice(&raw_chunk);
+        let hashed_chunk = Self::hash_slot_slice(raw_chunk);
 
         let mut dirty_buckets = 0u16;
         let res = self.route_sharded_slots(
@@ -14829,7 +14834,7 @@ impl ShardState {
                         .saturating_sub(promotion_cost)
                         .max(1);
 
-                    let raw_slots: Vec<(H256, U256)> = match account_storage {
+                    let hashed_slots: Vec<(H256, U256)> = match account_storage {
                         ProcessAccountStorage::Empty => Vec::new(),
                         ProcessAccountStorage::Chunk(slots) => {
                             if slots.len() > first_chunk_budget {
@@ -14847,17 +14852,20 @@ impl ShardState {
                                 )?;
                                 return Ok((slots_routed + routed, did_prefetch || prefetched));
                             }
-                            slots
+                            Self::hash_slot_slice(&slots)
                         }
-                        ProcessAccountStorage::Owned(map) => {
-                            if map.len() > first_chunk_budget {
-                                // Large owned map (or promotion exceeding quantum): move directly
-                                // into lazy zero-copy `IntoIter` so this claim scans/routes at
-                                // most `STREAM_ROUTING_SLOT_QUANTUM` total slots.
+                        ProcessAccountStorage::SharedSlice { batch, start, len } => {
+                            let end = start.saturating_add(len).min(batch.storage_slots.len());
+                            let start = start.min(end);
+                            if end - start > first_chunk_budget {
                                 self.pending_slot_routing = Some(PendingSlotRouting {
                                     prefix,
                                     storage_root,
-                                    source: PendingSlotSource::Owned(map.into_iter()),
+                                    source: PendingSlotSource::SharedSlice {
+                                        batch,
+                                        next_idx: start,
+                                        end,
+                                    },
                                 });
                                 scheduler.notify_urgent_mask(dirty_buckets);
                                 let (routed, prefetched) = self.advance_pending_slot_routing(
@@ -14868,34 +14876,9 @@ impl ShardState {
                                 )?;
                                 return Ok((slots_routed + routed, did_prefetch || prefetched));
                             }
-                            map.into_iter().collect()
-                        }
-                        ProcessAccountStorage::Shared { batch, index } => {
-                            let map = batch
-                                .get(index)
-                                .map(|u| &u.added_storage)
-                                .expect("valid shared index");
-                            if map.len() > first_chunk_budget {
-                                let all: Vec<(H256, U256)> =
-                                    map.iter().map(|(&k, &v)| (k, v)).collect();
-                                self.pending_slot_routing = Some(PendingSlotRouting {
-                                    prefix,
-                                    storage_root,
-                                    source: PendingSlotSource::Vec(all, 0),
-                                });
-                                scheduler.notify_urgent_mask(dirty_buckets);
-                                let (routed, prefetched) = self.advance_pending_slot_routing(
-                                    scheduler,
-                                    first_chunk_budget,
-                                    #[cfg(test)]
-                                    test_counters,
-                                )?;
-                                return Ok((slots_routed + routed, did_prefetch || prefetched));
-                            }
-                            map.iter().map(|(&k, &v)| (k, v)).collect()
+                            Self::hash_slot_slice(&batch.storage_slots[start..end])
                         }
                     };
-                    let hashed_slots = Self::hash_slot_slice(&raw_slots);
 
                     if !already_sharded
                         && existing_local_len + hashed_slots.len()
@@ -17868,7 +17851,7 @@ mod tests {
                     prefix: h_promote,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx1_promote_storage),
+                    storage: ProcessAccountStorage::from_map(tx1_promote_storage),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -17894,7 +17877,7 @@ mod tests {
                     prefix: h_promote,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx2_promote_storage),
+                    storage: ProcessAccountStorage::from_map(tx2_promote_storage),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -17906,7 +17889,7 @@ mod tests {
                     prefix: h_tombstone,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx1_tombstone_storage),
+                    storage: ProcessAccountStorage::from_map(tx1_tombstone_storage),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -17918,7 +17901,7 @@ mod tests {
                     prefix: h_post_wipe,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx1_post_wipe),
+                    storage: ProcessAccountStorage::from_map(tx1_post_wipe),
                     removed: false,
                     removed_storage: true,
                     has_code: false,
@@ -17930,7 +17913,7 @@ mod tests {
                     prefix: h_post_wipe,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx2_post_wipe),
+                    storage: ProcessAccountStorage::from_map(tx2_post_wipe),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -17942,7 +17925,7 @@ mod tests {
                     prefix: h_post_wipe,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(tx3_post_wipe),
+                    storage: ProcessAccountStorage::from_map(tx3_post_wipe),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -18076,7 +18059,7 @@ mod tests {
                         balance: U256::from(1u64),
                         nonce: 1,
                     }),
-                    storage: ProcessAccountStorage::Owned(local_slots),
+                    storage: ProcessAccountStorage::from_map(local_slots),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -18300,7 +18283,7 @@ mod tests {
                         balance: U256::from(1234u64),
                         nonce: 2,
                     }),
-                    storage: ProcessAccountStorage::Owned(local_storage),
+                    storage: ProcessAccountStorage::from_map(local_storage),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -19870,7 +19853,7 @@ mod tests {
                     balance: U256::from(10u64),
                     nonce: 1,
                 }),
-                storage: ProcessAccountStorage::Owned(big_slots.clone()),
+                storage: ProcessAccountStorage::from_map(big_slots.clone()),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -19882,7 +19865,7 @@ mod tests {
                 prefix,
                 parent_state: None,
                 info: None,
-                storage: ProcessAccountStorage::Owned(after_wipe_slots.clone()),
+                storage: ProcessAccountStorage::from_map(after_wipe_slots.clone()),
                 removed: false,
                 removed_storage: true,
                 has_code: false,
@@ -19929,7 +19912,7 @@ mod tests {
                 prefix: p_b1,
                 parent_state: Some(AccountState::default()),
                 info: None,
-                storage: ProcessAccountStorage::Owned(slots_63),
+                storage: ProcessAccountStorage::from_map(slots_63),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -19941,7 +19924,7 @@ mod tests {
                 prefix: p_b2,
                 parent_state: Some(AccountState::default()),
                 info: None,
-                storage: ProcessAccountStorage::Owned(slots_64),
+                storage: ProcessAccountStorage::from_map(slots_64),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -20033,7 +20016,7 @@ mod tests {
                     prefix: p,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(
+                    storage: ProcessAccountStorage::from_map(
                         [(H256::from_low_u64_be(i * 100 + 99), U256::from(99u64))]
                             .into_iter()
                             .collect(),
@@ -22185,7 +22168,7 @@ mod tests {
                     prefix,
                     parent_state: None,
                     info: None,
-                    storage: ProcessAccountStorage::Owned(updates),
+                    storage: ProcessAccountStorage::from_map(updates),
                     removed: false,
                     removed_storage: false,
                     has_code: false,
@@ -25334,7 +25317,7 @@ mod fcu_pool_maintenance_tests {
                 prefix: p1,
                 parent_state: Some(AccountState::default()),
                 info: Some(info1.clone()),
-                storage: ProcessAccountStorage::Owned(big_slots),
+                storage: ProcessAccountStorage::from_map(big_slots),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
@@ -25346,7 +25329,7 @@ mod fcu_pool_maintenance_tests {
                 prefix: p2,
                 parent_state: Some(AccountState::default()),
                 info: Some(info2.clone()),
-                storage: ProcessAccountStorage::Owned(big_slots2),
+                storage: ProcessAccountStorage::from_map(big_slots2),
                 removed: false,
                 removed_storage: false,
                 has_code: false,
