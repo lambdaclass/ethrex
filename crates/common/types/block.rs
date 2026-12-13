@@ -393,20 +393,55 @@ pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Cryp
 }
 
 pub fn compute_receipts_root(receipts: &[Receipt], crypto: &dyn Crypto) -> H256 {
-    #[cfg(feature = "rayon")]
-    if receipts.len() >= 16 {
-        let items: Vec<(Vec<u8>, Vec<u8>)> = receipts
-            .par_iter()
-            .enumerate()
-            .map(|(idx, receipt)| (idx.encode_to_vec(), receipt.encode_inner_with_bloom(crypto)))
-            .collect();
-        return Trie::compute_hash_from_unsorted_iter(items.into_iter(), crypto);
+    if receipts.is_empty() {
+        return *crate::constants::EMPTY_TRIE_HASH;
     }
-    let iter = receipts
+    let trie = ethrex_trie::OrderedTrie::new(receipts.len());
+    #[cfg(feature = "rayon")]
+    {
+        let total_logs: usize = receipts.iter().map(|r| r.logs.len()).sum();
+        if receipts.len() >= 16 || total_logs >= 256 {
+            let par = receipts.par_iter().enumerate();
+            let leaf_hashes: Vec<ethrex_trie::NodeHash> = if total_logs >= 256 {
+                par.with_max_len(1)
+                    .map_init(
+                        || (Vec::with_capacity(512), Vec::with_capacity(512)),
+                        |(rlp_buf, leaf_buf), (idx, receipt)| {
+                            let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
+                            rlp_buf.clear();
+                            receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+                            trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto)
+                        },
+                    )
+                    .collect()
+            } else {
+                par.map_init(
+                    || (Vec::with_capacity(512), Vec::with_capacity(512)),
+                    |(rlp_buf, leaf_buf), (idx, receipt)| {
+                        let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
+                        rlp_buf.clear();
+                        receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+                        trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto)
+                    },
+                )
+                .collect()
+            };
+            return trie.root(&leaf_hashes, crypto);
+        }
+    }
+    let mut rlp_buf = Vec::with_capacity(512);
+    let mut leaf_buf = Vec::with_capacity(512);
+    let leaf_hashes: Vec<ethrex_trie::NodeHash> = receipts
         .iter()
         .enumerate()
-        .map(|(idx, receipt)| (idx.encode_to_vec(), receipt.encode_inner_with_bloom(crypto)));
-    Trie::compute_hash_from_unsorted_iter(iter, crypto)
+        .map(|(idx, receipt)| {
+            let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
+            rlp_buf.clear();
+            receipt.encode_inner_with_precomputed_bloom_into(bloom, &mut rlp_buf);
+            trie.leaf_hash_into(idx, &rlp_buf, &mut leaf_buf, crypto)
+        })
+        .collect();
+    trie.root(&leaf_hashes, crypto)
 }
 
 /// Computes the receipts root and the aggregate header `logs_bloom` in a single pass,
@@ -417,50 +452,88 @@ pub fn compute_receipts_root_and_logs_bloom(
     receipts: &[Receipt],
     crypto: &dyn Crypto,
 ) -> (H256, Bloom) {
+    if receipts.is_empty() {
+        return (*crate::constants::EMPTY_TRIE_HASH, Bloom::zero());
+    }
+    let trie = ethrex_trie::OrderedTrie::new(receipts.len());
     #[cfg(feature = "rayon")]
-    if receipts.len() >= 16 {
-        let items: Vec<(Vec<u8>, Vec<u8>, Bloom)> = receipts
-            .par_iter()
-            .enumerate()
-            .map(|(idx, receipt)| {
-                let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
-                (
-                    idx.encode_to_vec(),
-                    receipt.encode_inner_with_precomputed_bloom(bloom),
-                    bloom,
+    {
+        let total_logs: usize = receipts.iter().map(|r| r.logs.len()).sum();
+        if receipts.len() >= 16 || total_logs >= 256 {
+            let par = receipts.par_iter().enumerate();
+            let items: Vec<(ethrex_trie::NodeHash, Bloom)> = if total_logs >= 256 {
+                par.with_max_len(1)
+                    .map_init(
+                        || (Vec::with_capacity(512), Vec::with_capacity(512)),
+                        |(rlp_buf, leaf_buf), (idx, receipt)| {
+                            let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
+                            rlp_buf.clear();
+                            receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+                            let leaf_hash = trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto);
+                            (leaf_hash, bloom)
+                        },
+                    )
+                    .collect()
+            } else {
+                par.map_init(
+                    || (Vec::with_capacity(512), Vec::with_capacity(512)),
+                    |(rlp_buf, leaf_buf), (idx, receipt)| {
+                        let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
+                        rlp_buf.clear();
+                        receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+                        let leaf_hash = trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto);
+                        (leaf_hash, bloom)
+                    },
                 )
-            })
-            .collect();
-        let mut logs_bloom = Bloom::zero();
-        for (_, _, bloom) in &items {
-            logs_bloom |= *bloom;
+                .collect()
+            };
+            let mut logs_bloom = Bloom::zero();
+            let mut leaf_hashes = Vec::with_capacity(items.len());
+            for (leaf_hash, bloom) in items {
+                logs_bloom |= bloom;
+                leaf_hashes.push(leaf_hash);
+            }
+            return (trie.root(&leaf_hashes, crypto), logs_bloom);
         }
-        let receipts_root = Trie::compute_hash_from_unsorted_iter(
-            items.into_iter().map(|(k, v, _)| (k, v)),
-            crypto,
-        );
-        return (receipts_root, logs_bloom);
     }
     let mut logs_bloom = Bloom::zero();
-    let iter = receipts.iter().enumerate().map(|(idx, receipt)| {
-        let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
-        logs_bloom |= bloom;
-        (
-            idx.encode_to_vec(),
-            receipt.encode_inner_with_precomputed_bloom(bloom),
-        )
-    });
-    let receipts_root = Trie::compute_hash_from_unsorted_iter(iter, crypto);
-    (receipts_root, logs_bloom)
+    let mut rlp_buf = Vec::with_capacity(512);
+    let mut leaf_buf = Vec::with_capacity(512);
+    let leaf_hashes: Vec<ethrex_trie::NodeHash> = receipts
+        .iter()
+        .enumerate()
+        .map(|(idx, receipt)| {
+            let bloom = crate::types::bloom_from_logs(&receipt.logs, crypto);
+            logs_bloom |= bloom;
+            rlp_buf.clear();
+            receipt.encode_inner_with_precomputed_bloom_into(bloom, &mut rlp_buf);
+            trie.leaf_hash_into(idx, &rlp_buf, &mut leaf_buf, crypto)
+        })
+        .collect();
+    (trie.root(&leaf_hashes, crypto), logs_bloom)
+}
+
+enum ReceiptsTrieState {
+    /// Dynamic trie fallback when the total receipt count is not known up front.
+    Dynamic { trie: Trie, unhashed_count: usize },
+    /// Fixed-length `OrderedTrie` fast path: zero dynamic node allocations, single-pass
+    /// reusable encoding/leaf buffers, and independent per-leaf hashing.
+    Ordered {
+        trie: ethrex_trie::OrderedTrie,
+        leaf_hashes: Vec<ethrex_trie::NodeHash>,
+        pushed: Vec<bool>,
+        pushed_count: usize,
+        rlp_buf: Vec<u8>,
+        leaf_buf: Vec<u8>,
+    },
 }
 
 /// Incremental receipts trie & logs bloom builder for streaming receipt root computation
 /// during block execution. Produces the exact same `(receipts_root, logs_bloom)` as
 /// [`compute_receipts_root_and_logs_bloom`].
 pub struct ReceiptsTrieBuilder {
-    trie: Trie,
+    state: ReceiptsTrieState,
     logs_bloom: Bloom,
-    unhashed_count: usize,
 }
 
 impl Default for ReceiptsTrieBuilder {
@@ -472,16 +545,33 @@ impl Default for ReceiptsTrieBuilder {
 impl ReceiptsTrieBuilder {
     pub fn new() -> Self {
         Self {
-            trie: Trie::new_temp(),
+            state: ReceiptsTrieState::Dynamic {
+                trie: Trie::new_temp(),
+                unhashed_count: 0,
+            },
             logs_bloom: Bloom::zero(),
-            unhashed_count: 0,
+        }
+    }
+
+    /// Creates a builder backed by [`ethrex_trie::OrderedTrie`] for a block with an exact
+    /// known receipt count `len`. Every index in `0..len` must be pushed exactly once before
+    /// calling [`Self::finish`].
+    pub fn with_len(len: usize) -> Self {
+        Self {
+            state: ReceiptsTrieState::Ordered {
+                trie: ethrex_trie::OrderedTrie::new(len),
+                leaf_hashes: vec![ethrex_trie::NodeHash::default(); len],
+                pushed: vec![false; len],
+                pushed_count: 0,
+                rlp_buf: Vec::with_capacity(512),
+                leaf_buf: Vec::with_capacity(512),
+            },
+            logs_bloom: Bloom::zero(),
         }
     }
 
     /// Inserts `receipt` at `idx` using `precomputed_bloom` if already computed (e.g. by a
     /// parallel warmer thread), otherwise computing `bloom_from_logs(&receipt.logs, crypto)`.
-    /// Periodically memoizes completed subtrie hashes every 32 receipts so finalizing at the
-    /// end of the block only hashes the tail.
     pub fn push(
         &mut self,
         idx: usize,
@@ -489,22 +579,196 @@ impl ReceiptsTrieBuilder {
         precomputed_bloom: Option<Bloom>,
         crypto: &dyn Crypto,
     ) {
-        let bloom = precomputed_bloom
-            .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
-        self.logs_bloom |= bloom;
-        let _ = self.trie.insert(
-            idx.encode_to_vec(),
-            receipt.encode_inner_with_precomputed_bloom(bloom),
-        );
-        self.unhashed_count += 1;
-        if self.unhashed_count >= 32 {
-            let _ = self.trie.hash_no_commit_sequential(crypto);
-            self.unhashed_count = 0;
+        match &mut self.state {
+            ReceiptsTrieState::Ordered {
+                trie,
+                leaf_hashes,
+                pushed,
+                pushed_count,
+                rlp_buf,
+                leaf_buf,
+            } => {
+                assert!(
+                    idx < leaf_hashes.len(),
+                    "receipt index {idx} out of bounds for OrderedTrie of len {}",
+                    leaf_hashes.len()
+                );
+                assert!(
+                    !pushed[idx],
+                    "duplicate receipt index {idx} pushed to ReceiptsTrieBuilder::with_len"
+                );
+                let bloom = precomputed_bloom
+                    .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+                rlp_buf.clear();
+                receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+                leaf_hashes[idx] = trie.leaf_hash_into(idx, rlp_buf, leaf_buf, crypto);
+                pushed[idx] = true;
+                *pushed_count += 1;
+                self.logs_bloom |= bloom;
+            }
+            ReceiptsTrieState::Dynamic {
+                trie,
+                unhashed_count,
+            } => {
+                let bloom = precomputed_bloom
+                    .unwrap_or_else(|| crate::types::bloom_from_logs(&receipt.logs, crypto));
+                self.logs_bloom |= bloom;
+                let _ = trie.insert(
+                    idx.encode_to_vec(),
+                    receipt.encode_inner_with_precomputed_bloom(bloom),
+                );
+                *unhashed_count += 1;
+                if *unhashed_count >= 32 {
+                    let _ = trie.hash_no_commit_sequential(crypto);
+                    *unhashed_count = 0;
+                }
+            }
         }
     }
 
+    /// Pre-validates bounds and uniqueness (against both already-pushed entries and intra-batch
+    /// duplicates) in linear O(batch.len()) time before mutating any builder state.
+    fn validate_ordered_batch(
+        batch: &[(usize, Receipt, Option<Bloom>)],
+        len: usize,
+        pushed: &[bool],
+    ) {
+        if batch.len() <= 8 {
+            let mut seen = [usize::MAX; 8];
+            for (pos, &(idx, _, _)) in batch.iter().enumerate() {
+                assert!(
+                    idx < len,
+                    "receipt index {idx} out of bounds for OrderedTrie of len {len}"
+                );
+                assert!(
+                    !pushed[idx],
+                    "duplicate receipt index {idx} pushed to ReceiptsTrieBuilder::with_len"
+                );
+                assert!(
+                    !seen[..pos].contains(&idx),
+                    "duplicate receipt index {idx} in batch pushed to ReceiptsTrieBuilder::with_len"
+                );
+                seen[pos] = idx;
+            }
+            return;
+        }
+        // Random-seeded hash set sized strictly to `O(batch.len())` (independent of `len`) so
+        // repeated small batches against large tries never pay `O(len)` initialization and
+        // strided or adversarial indices cannot trigger quadratic probe collisions.
+        let mut seen = crate::seeded_hash::SeededHashSet::with_capacity_and_hasher(
+            batch.len(),
+            Default::default(),
+        );
+        for &(idx, _, _) in batch {
+            assert!(
+                idx < len,
+                "receipt index {idx} out of bounds for OrderedTrie of len {len}"
+            );
+            assert!(
+                !pushed[idx],
+                "duplicate receipt index {idx} pushed to ReceiptsTrieBuilder::with_len"
+            );
+            assert!(
+                seen.insert(idx),
+                "duplicate receipt index {idx} in batch pushed to ReceiptsTrieBuilder::with_len"
+            );
+        }
+    }
+
+    /// Pushes a batch of `(idx, receipt, precomputed_bloom)` entries sequentially without
+    /// dispatching onto Rayon. When backed by `OrderedTrie`, validates the entire batch before
+    /// mutating builder state so any invalid index panic leaves `self` unchanged.
+    pub fn push_batch_sequential(
+        &mut self,
+        batch: &[(usize, Receipt, Option<Bloom>)],
+        crypto: &dyn Crypto,
+    ) {
+        if let ReceiptsTrieState::Ordered {
+            leaf_hashes,
+            pushed,
+            ..
+        } = &self.state
+        {
+            Self::validate_ordered_batch(batch, leaf_hashes.len(), pushed);
+        }
+        for (idx, receipt, precomputed_bloom) in batch {
+            self.push(*idx, receipt, *precomputed_bloom, crypto);
+        }
+    }
+
+    /// Pushes a batch of `(idx, receipt, precomputed_bloom)` entries. When backed by
+    /// `OrderedTrie`, validates the entire batch before mutating builder state (in both parallel
+    /// and sequential paths) so any invalid index panic leaves `self` unchanged; when the batch
+    /// carries a heavy log burst (`>= 2` items and `>= 256` total logs under `rayon`), hashes the
+    /// leaves and missing blooms in parallel on the current Rayon thread pool.
+    pub fn push_batch(&mut self, batch: &[(usize, Receipt, Option<Bloom>)], crypto: &dyn Crypto) {
+        #[cfg(feature = "rayon")]
+        if batch.len() >= 2
+            && let ReceiptsTrieState::Ordered {
+                trie,
+                leaf_hashes,
+                pushed,
+                pushed_count,
+                ..
+            } = &mut self.state
+        {
+            let total_logs: usize = batch.iter().map(|(_, r, _)| r.logs.len()).sum();
+            if total_logs >= 256 {
+                Self::validate_ordered_batch(batch, leaf_hashes.len(), pushed);
+                let hashed: Vec<(usize, ethrex_trie::NodeHash, Bloom)> = batch
+                    .par_iter()
+                    .with_max_len(1)
+                    .map_init(
+                        || {
+                            (
+                                crate::utils::WorkerCore0YieldGuard::enter_warmer(),
+                                Vec::with_capacity(512),
+                                Vec::with_capacity(512),
+                            )
+                        },
+                        |(_core0_guard, rlp_buf, leaf_buf), (idx, receipt, precomputed_bloom)| {
+                            let bloom = precomputed_bloom.unwrap_or_else(|| {
+                                crate::types::bloom_from_logs(&receipt.logs, crypto)
+                            });
+                            rlp_buf.clear();
+                            receipt.encode_inner_with_precomputed_bloom_into(bloom, rlp_buf);
+                            let leaf_hash = trie.leaf_hash_into(*idx, rlp_buf, leaf_buf, crypto);
+                            (*idx, leaf_hash, bloom)
+                        },
+                    )
+                    .collect();
+                for (idx, leaf_hash, bloom) in hashed {
+                    leaf_hashes[idx] = leaf_hash;
+                    pushed[idx] = true;
+                    *pushed_count += 1;
+                    self.logs_bloom |= bloom;
+                }
+                return;
+            }
+        }
+        self.push_batch_sequential(batch, crypto);
+    }
+
     pub fn finish(self, crypto: &dyn Crypto) -> (H256, Bloom) {
-        (self.trie.hash_no_commit_sequential(crypto), self.logs_bloom)
+        match self.state {
+            ReceiptsTrieState::Ordered {
+                trie,
+                leaf_hashes,
+                pushed_count,
+                ..
+            } => {
+                assert_eq!(
+                    pushed_count,
+                    leaf_hashes.len(),
+                    "ReceiptsTrieBuilder::with_len finished with {pushed_count}/{} receipts",
+                    leaf_hashes.len()
+                );
+                (trie.root(&leaf_hashes, crypto), self.logs_bloom)
+            }
+            ReceiptsTrieState::Dynamic { trie, .. } => {
+                (trie.hash_no_commit_sequential(crypto), self.logs_bloom)
+            }
+        }
     }
 }
 
@@ -1666,5 +1930,167 @@ mod test {
             builder.push(idx, receipt, precomputed, &crypto);
         }
         assert_eq!(builder.finish(&crypto), expected);
+    }
+
+    #[test]
+    fn receipts_trie_builder_with_len_and_parallel_push_batch_match_canonical() {
+        use crate::types::{Log, TxType, bloom_from_logs};
+        let crypto = ethrex_crypto::NativeCrypto;
+
+        // Empty with_len(0)
+        assert_eq!(
+            ReceiptsTrieBuilder::with_len(0).finish(&crypto),
+            compute_receipts_root_and_logs_bloom(&[], &crypto)
+        );
+
+        // Mix of light receipts + 4 heavy 120-log tail receipts (total >= 256 logs so
+        // `push_batch` exercises its parallel Rayon path and `compute_receipts_root*` exercises
+        // `.with_max_len(1)`).
+        let emitter = Address::from_low_u64_be(0x7777);
+        let sig = H256::from_low_u64_be(0xdeadbeef);
+        let mut receipts = Vec::with_capacity(40);
+        for i in 0..40usize {
+            let log_count = if i >= 36 { 120 } else { i % 3 };
+            let logs: Vec<Log> = (0..log_count)
+                .map(|j| Log {
+                    address: emitter,
+                    topics: vec![sig, H256::from_low_u64_be((i * 1000 + j) as u64)],
+                    data: Bytes::from(vec![(j & 0xff) as u8; 32]),
+                })
+                .collect();
+            let tx_type = if i % 4 == 0 {
+                TxType::Legacy
+            } else {
+                TxType::EIP1559
+            };
+            receipts.push(Receipt::new(tx_type, true, (i as u64 + 1) * 50_000, logs));
+        }
+
+        let expected = compute_receipts_root_and_logs_bloom(&receipts, &crypto);
+        assert_eq!(compute_receipts_root(&receipts, &crypto), expected.0);
+
+        // 1. Streaming `with_len` with mixed `push` and `push_batch` (both small and heavy >=256 log batches)
+        let mut builder = ReceiptsTrieBuilder::with_len(receipts.len());
+        // Single push for tx 0
+        builder.push(0, &receipts[0], None, &crypto);
+        // Small batch (<256 logs) for txs 1..32
+        let small_batch: Vec<_> = (1..32)
+            .map(|i| {
+                let pre = (i % 3 == 0).then(|| bloom_from_logs(&receipts[i].logs, &crypto));
+                (i, receipts[i].clone(), pre)
+            })
+            .collect();
+        builder.push_batch(&small_batch, &crypto);
+        // Heavy batch (>=256 logs, 480+ logs) for txs 32..40 with mixed Some/None blooms
+        let heavy_batch: Vec<_> = (32..40)
+            .map(|i| {
+                let pre = (i % 2 == 0).then(|| bloom_from_logs(&receipts[i].logs, &crypto));
+                (i, receipts[i].clone(), pre)
+            })
+            .collect();
+        builder.push_batch(&heavy_batch, &crypto);
+        assert_eq!(builder.finish(&crypto), expected);
+
+        // 2. Dynamic `ReceiptsTrieBuilder::new()` matches identical output with `push_batch`
+        let mut dynamic_builder = ReceiptsTrieBuilder::new();
+        let all_batch: Vec<_> = receipts
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.clone(), None))
+            .collect();
+        dynamic_builder.push_batch(&all_batch, &crypto);
+        assert_eq!(dynamic_builder.finish(&crypto), expected);
+    }
+
+    #[test]
+    fn receipts_trie_builder_with_len_rejects_invalid_indices() {
+        use crate::types::{Log, TxType};
+        let crypto = ethrex_crypto::NativeCrypto;
+        let r_light = Receipt::new(TxType::EIP1559, true, 21_000, Vec::new());
+        let heavy_logs: Vec<Log> = (0..150u64)
+            .map(|i| Log {
+                address: Address::from_low_u64_be(0x10 + i),
+                topics: vec![H256::from_low_u64_be(0x20 + i)],
+                data: Bytes::from_static(b"abcd"),
+            })
+            .collect();
+        let r_heavy = Receipt::new(TxType::EIP1559, true, 500_000, heavy_logs);
+
+        // Out-of-bounds single push panics
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut b = ReceiptsTrieBuilder::with_len(2);
+            b.push(2, &r_light, None, &crypto);
+        }));
+        assert!(res.is_err());
+
+        // Duplicate single push panics
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut b = ReceiptsTrieBuilder::with_len(2);
+            b.push(0, &r_light, None, &crypto);
+            b.push(0, &r_light, None, &crypto);
+        }));
+        assert!(res.is_err());
+
+        // Verify pre-mutation panic atomicity on BOTH sides of the 256-log threshold (sequential
+        // small batch AND parallel heavy >=256-log batch, plus large >8-element bitset path):
+        // retaining `b` outside `catch_unwind`, retrying with valid entries, and asserting the
+        // exact final root and bloom proves zero partial mutation occurred on panic.
+        for (receipt_sample, label) in [
+            (&r_light, "sequential <256 logs"),
+            (&r_heavy, "parallel >=256 logs"),
+        ] {
+            let valid: Vec<Receipt> = (0..12)
+                .map(|i| {
+                    let mut r = receipt_sample.clone();
+                    r.cumulative_gas_used = (i as u64 + 1) * 21_000;
+                    r
+                })
+                .collect();
+            let expected = compute_receipts_root_and_logs_bloom(&valid, &crypto);
+
+            let mut b = ReceiptsTrieBuilder::with_len(valid.len());
+            // Build a 12-item (>8 bitset path) batch whose LAST entry duplicates index 1.
+            let mut bad_batch: Vec<_> = (0..11).map(|i| (i, valid[i].clone(), None)).collect();
+            bad_batch.push((1, valid[11].clone(), None));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                b.push_batch(&bad_batch, &crypto);
+            }));
+            assert!(
+                res.is_err(),
+                "{label}: expected intra-batch duplicate panic"
+            );
+
+            // Also reject an out-of-bounds entry late in a small (<=8) batch without mutating.
+            let oob_batch = vec![
+                (0, valid[0].clone(), None),
+                (valid.len(), valid[1].clone(), None),
+            ];
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                b.push_batch(&oob_batch, &crypto);
+            }));
+            assert!(res.is_err(), "{label}: expected OOB batch panic");
+
+            // If zero partial mutations occurred, pushing all valid entries now succeeds and
+            // produces the exact canonical root and bloom!
+            let good_batch: Vec<_> = valid
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, r.clone(), None))
+                .collect();
+            b.push_batch(&good_batch, &crypto);
+            assert_eq!(
+                b.finish(&crypto),
+                expected,
+                "{label}: builder corrupted after panic"
+            );
+        }
+
+        // Incomplete finish panics
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut b = ReceiptsTrieBuilder::with_len(2);
+            b.push(0, &r_light, None, &crypto);
+            let _ = b.finish(&crypto);
+        }));
+        assert!(res.is_err());
     }
 }
