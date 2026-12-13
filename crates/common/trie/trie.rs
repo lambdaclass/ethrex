@@ -72,10 +72,8 @@ pub use self::{
 };
 
 pub use self::error::{ExtensionNodeErrorData, InconsistentTreeError, TrieError};
-use self::{
-    node::{BranchNode, ExtensionNode, LeafNode},
-    trie_iter::TrieIterator,
-};
+use self::node::{BranchNode, ExtensionNode, LeafNode};
+pub use self::trie_iter::TrieIterator;
 
 use ethrex_rlp::decode::RLPDecode;
 

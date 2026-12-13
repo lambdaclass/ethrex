@@ -7,6 +7,8 @@
 mod backfill;
 pub mod bal_healing;
 pub(crate) mod code_collector;
+#[cfg(all(test, feature = "ethrexdb"))]
+mod ethrexdb_snap_tests;
 mod full;
 mod healing;
 pub mod snap2;
@@ -30,7 +32,10 @@ use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, Pe
 use crate::snap::constants::{EXECUTE_BATCH_SIZE_DEFAULT, MIN_FULL_BLOCKS};
 use crate::utils::delete_leaves_folder;
 use ethrex_blockchain::{Blockchain, error::ChainError};
-use ethrex_common::{H256, types::BlockNumber};
+use ethrex_common::{
+    H256,
+    types::{BlockHeader, BlockNumber},
+};
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_storage::{Store, error::StoreError};
 use ethrex_trie::TrieError;
@@ -319,10 +324,10 @@ impl Syncer {
             // existing in-loop `head_close_to_0` guard in `sync_cycle_snap`
             // (snap_sync.rs, same `< MIN_FULL_BLOCKS` check) is only reached
             // after a successful header batch, which can stall when peers are
-            // barely synced themselves. Pre-checking avoids that. The probe
-            // response is intentionally discarded; on the snap path the loop
-            // re-fetches headers, which keeps `sync_cycle_snap`'s entry simple.
-            if let Some(sync_head_number) = probe_sync_head_number(&mut self.peers, sync_head).await
+            // barely synced themselves. Keep the hash-checked header so a fresh
+            // snap/1 client can request proofs while it fetches history.
+            let probe = probe_sync_head(&mut self.peers, sync_head).await;
+            if let Some(sync_head_number) = probe.as_ref().map(|header| header.number)
                 && sync_head_number < *MIN_FULL_BLOCKS
             {
                 info!(
@@ -348,7 +353,7 @@ impl Syncer {
                 )
                 .await;
             }
-            self.run_snap_cycle(sync_head, store).await
+            self.run_snap_cycle(sync_head, store, probe).await
         } else {
             let result = full::sync_cycle_full(
                 &mut self.peers,
@@ -393,12 +398,17 @@ impl Syncer {
                 "Full sync has no reachable state to resume from; switching to snap sync"
             );
             self.snap_enabled.store(true, Ordering::Relaxed);
-            self.run_snap_cycle(sync_head, store).await
+            self.run_snap_cycle(sync_head, store, None).await
         }
     }
 
     /// Runs one snap-sync cycle, enabling snap metrics for its duration.
-    async fn run_snap_cycle(&mut self, sync_head: H256, store: Store) -> Result<(), SyncError> {
+    async fn run_snap_cycle(
+        &mut self,
+        sync_head: H256,
+        store: Store,
+        probe: Option<BlockHeader>,
+    ) -> Result<(), SyncError> {
         METRICS.enable().await;
         // We validate that we have the folders that are being used empty, as we currently assume
         // they are. If they are not empty we empty the folder
@@ -408,6 +418,7 @@ impl Syncer {
             self.blockchain.clone(),
             &self.snap_enabled,
             sync_head,
+            probe,
             store,
             &self.datadir,
             &self.diagnostics,
@@ -423,7 +434,7 @@ const PROBE_SYNC_HEAD_ATTEMPTS: u32 = 3;
 /// Delay between probe attempts.
 const PROBE_SYNC_HEAD_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Tries to fetch the block header for `sync_head` and return its number.
+/// Tries to fetch the block header matching `sync_head`.
 ///
 /// Returns `None` if peers don't respond with the requested header within
 /// `PROBE_SYNC_HEAD_ATTEMPTS`. Callers should treat that as "couldn't decide"
@@ -434,15 +445,15 @@ const PROBE_SYNC_HEAD_RETRY_DELAY: std::time::Duration = std::time::Duration::fr
 /// `PROBE_SYNC_HEAD_RETRY_DELAY` = ~19s on a peer-starved network before we
 /// fall through to the snap path. On a healthy network the first attempt
 /// usually returns in well under a second.
-async fn probe_sync_head_number(peers: &mut PeerHandler, sync_head: H256) -> Option<u64> {
+async fn probe_sync_head(peers: &mut PeerHandler, sync_head: H256) -> Option<BlockHeader> {
     for attempt in 1..=PROBE_SYNC_HEAD_ATTEMPTS {
         match peers
             .request_block_headers_from_hash(sync_head, BlockRequestOrder::NewToOld)
             .await
         {
             Ok(HeaderFetchOutcome::Headers(headers)) => {
-                if let Some(header) = headers.iter().find(|h| h.hash() == sync_head) {
-                    return Some(header.number);
+                if let Some(header) = headers.into_iter().find(|h| h.hash() == sync_head) {
+                    return Some(header);
                 }
                 debug!("Sync head probe: response did not contain target header");
             }

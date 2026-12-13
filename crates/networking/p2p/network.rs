@@ -263,6 +263,12 @@ pub async fn start_network(
     // decides what the node announces, discovery only republishes.
     let fork_id_rx = spawn_fork_id_publisher(&context, initial_fork_id);
 
+    #[cfg(feature = "ethrexdb")]
+    let seed_snap = (config.discv4_enabled || config.discv5_enabled)
+        && context.storage.is_inline_merkle_v2()
+        && context.storage.get_chain_config().chain_id == 1
+        && !context.blockchain.is_synced()
+        && std::env::var("ETHREXDB_SNAP_DNS").is_ok_and(|v| v == "1");
     DiscoveryServer::spawn(
         context.local_node.clone(),
         local_node_record,
@@ -279,6 +285,17 @@ pub async fn start_network(
         error!("Failed to start discovery server: {e}");
     })?;
 
+    #[cfg(feature = "ethrexdb")]
+    if seed_snap {
+        let table = context.table.clone();
+        let shutdown = context.shutdown.clone();
+        context.tracker.spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => {},
+                _ = crate::discovery::snap_dns::bootstrap(table) => {},
+            }
+        });
+    }
     context.tracker.spawn(serve_p2p_requests(context.clone()));
 
     Ok(())

@@ -3,6 +3,7 @@
 //! This module contains the logic for snap synchronization mode where state is
 //! fetched via snap p2p requests while blocks and receipts are fetched in parallel.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,14 +11,20 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
 use ethrex_blockchain::Blockchain;
-use ethrex_common::types::BlockHeader;
+use ethrex_common::types::{AccountState, BlockHeader};
 use ethrex_common::{
-    H256,
+    H256, U256,
     constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
 };
+use ethrex_rlp::decode::RLPDecode;
 #[cfg(not(feature = "rocksdb"))]
-use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
-use ethrex_storage::Store;
+use ethrex_rlp::encode::RLPEncode;
+use ethrex_storage::{
+    EngineType, Store,
+    api::{BulkAccountIter, BulkSlotIter, FlatStateSlotOpener},
+    error::StoreError,
+};
+use ethrex_trie::{Node, TrieIterator};
 use rayon::iter::{ParallelBridge, ParallelIterator};
 use tracing::{debug, error, info, warn};
 
@@ -45,9 +52,6 @@ use crate::utils::{
 };
 
 use super::{AccountStorageRoots, SyncError};
-
-#[cfg(not(feature = "rocksdb"))]
-use ethrex_common::types::AccountState;
 
 /// Persisted State during the Block Sync phase for SnapSync
 #[derive(Clone)]
@@ -111,12 +115,80 @@ impl SnapBlockSyncState {
     }
 }
 
+/// Account proofs can be fetched before historical headers arrive. No
+/// header checkpoint can be advanced by a pivot change until the original
+/// chain has reached the exact hash supplied by the consensus client.
+struct PendingHistory {
+    head: BlockHeader,
+    hashes: tokio::sync::oneshot::Receiver<Vec<H256>>,
+}
+
+async fn anchored_history(
+    peers: &mut PeerHandler,
+    store: &Store,
+    head: &BlockHeader,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+) -> Result<Vec<H256>, SyncError> {
+    let mut state = SnapBlockSyncState::new(store.clone());
+    let mut parent = store
+        .get_canonical_block_hash(0)
+        .await?
+        .ok_or(SyncError::NoLatestCanonical)?;
+    let mut next = 1;
+    let target = head.hash();
+    while next <= head.number {
+        let _ = peers.peer_table.prune_table();
+        let batch = peers
+            .request_headers_at_height(next, target, head.number, SystemTime::now())
+            .await?
+            .ok_or(SyncError::NoBlockHeaders)?;
+        let first = batch.first().ok_or(SyncError::NoBlockHeaders)?;
+        let last = batch.last().ok_or(SyncError::NoBlockHeaders)?;
+        if first.parent_hash != parent
+            || first.number != next
+            || last.number > head.number
+            || last.number.checked_sub(next) != Some(batch.len() as u64 - 1)
+        {
+            return Err(SyncError::InvalidRangeReceived);
+        }
+        parent = last.hash();
+        next = last
+            .number
+            .checked_add(1)
+            .ok_or(SyncError::InvalidRangeReceived)?;
+        // Save the same durable checkpoints as a sequential sync.
+        state.process_incoming_headers(batch.into_iter()).await?;
+        diagnostics
+            .write()
+            .await
+            .phase_progress
+            .insert("headers_downloaded".into(), next - 1);
+    }
+    if parent != target {
+        return Err(SyncError::InvalidRangeReceived);
+    }
+    info!(
+        height = head.number,
+        "Historical headers reached the snap pivot"
+    );
+    Ok(state.block_hashes)
+}
+
+fn eligible_probe(header: &BlockHeader, target: H256) -> bool {
+    header.hash() == target
+        && header.number >= *MIN_FULL_BLOCKS
+        && header.block_access_list_hash.is_none()
+        && !block_is_stale(header)
+}
+
+#[allow(clippy::too_many_arguments)]
 /// Performs snap sync cycle - fetches state via snap protocol while downloading blocks in parallel
 pub async fn sync_cycle_snap(
     peers: &mut PeerHandler,
     blockchain: Arc<Blockchain>,
     snap_enabled: &std::sync::atomic::AtomicBool,
     sync_head: H256,
+    probe: Option<BlockHeader>,
     store: Store,
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
@@ -129,6 +201,80 @@ pub async fn sync_cycle_snap(
         crate::utils::current_unix_time(),
     ));
 
+    if std::env::var("ETHREXDB_SNAP_OVERLAP").is_ok_and(|v| v == "1")
+        && let Some(head) = probe.filter(|h| eligible_probe(h, sync_head))
+        && store.is_inline_merkle_v2()
+        && store.get_latest_block_number()? == 0
+        && store.get_header_download_checkpoint().await?.is_none()
+        && !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|v| !v.is_empty())
+    {
+        let (tx, hashes) = tokio::sync::oneshot::channel();
+        let mut history_peers = peers.clone();
+        let mut state = SnapBlockSyncState::new(store.clone());
+        let pending = PendingHistory {
+            head: head.clone(),
+            hashes,
+        };
+        info!(
+            height = head.number,
+            "Downloading snap/1 accounts alongside historical headers"
+        );
+        let history = async {
+            // Stop the history walk if a local failure ends account download.
+            let mut tx = tx;
+            tokio::select! {
+                _ = tx.closed() => {},
+                result = anchored_history(&mut history_peers, &store, &head, diagnostics) => {
+                    let _ = tx.send(result?);
+                }
+            }
+            Ok::<_, SyncError>(())
+        };
+        // History errors close the sender. Drain account file writers before
+        // returning, so a new cycle cannot race the previous cycle's writes.
+        let (history, accounts) = tokio::join!(
+            history,
+            snap_sync_with_history(
+                peers,
+                &store,
+                &mut state,
+                blockchain.clone(),
+                datadir,
+                diagnostics,
+                Some(pending),
+            )
+        );
+        history?;
+        accounts?;
+    } else if !sequential_snap(
+        peers,
+        blockchain.clone(),
+        snap_enabled,
+        sync_head,
+        store.clone(),
+        datadir,
+        diagnostics,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+
+    store.clear_snap_state().await?;
+    snap_enabled.store(false, Ordering::Relaxed);
+    blockchain.set_state_sync_needs_trie_nodes(false);
+    Ok(())
+}
+
+async fn sequential_snap(
+    peers: &mut PeerHandler,
+    blockchain: Arc<Blockchain>,
+    snap_enabled: &std::sync::atomic::AtomicBool,
+    sync_head: H256,
+    store: Store,
+    datadir: &Path,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+) -> Result<bool, SyncError> {
     // Request all block headers between the current head and the sync head
     // We will begin from the current head so that we download the earliest state first
     // This step is not parallelized
@@ -171,7 +317,7 @@ pub async fn sync_cycle_snap(
                 warn!(
                     "Sync failed to find target block header after {attempts} attempts, aborting to wait for a newer sync head"
                 );
-                return Ok(());
+                return Ok(false);
             }
             attempts += 1;
             debug!(
@@ -259,7 +405,8 @@ pub async fn sync_cycle_snap(
                 store.clone(),
                 diagnostics,
             )
-            .await;
+            .await
+            .map(|()| false);
         }
 
         // Discard the first header as we already have it
@@ -295,13 +442,7 @@ pub async fn sync_cycle_snap(
     )
     .await?;
 
-    store.clear_snap_state().await?;
-    snap_enabled.store(false, Ordering::Relaxed);
-    // The state sync is over and asks for no more trie nodes, so new connections
-    // can be offered snap/2 again.
-    blockchain.set_state_sync_needs_trie_nodes(false);
-
-    Ok(())
+    Ok(true)
 }
 
 /// Main snap sync logic - downloads state via snap protocol
@@ -313,18 +454,47 @@ pub async fn snap_sync(
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
-    // snap-sync: launch tasks to fetch blocks and state in parallel
-    // - Fetch each block's body and its receipt via eth p2p requests
-    // - Fetch the pivot block's state via snap p2p requests
-    // - Execute blocks after the pivot (like in full-sync)
-    let pivot_hash = block_sync_state
-        .block_hashes
-        .last()
-        .ok_or(SyncError::NoBlockHeaders)?;
-    let mut pivot_header = store
-        .get_block_header_by_hash(*pivot_hash)?
-        .ok_or(SyncError::CorruptDB)?;
+    snap_sync_with_history(
+        peers,
+        store,
+        block_sync_state,
+        blockchain,
+        datadir,
+        diagnostics,
+        None,
+    )
+    .await
+}
 
+async fn snap_sync_with_history(
+    peers: &mut PeerHandler,
+    store: &Store,
+    block_sync_state: &mut SnapBlockSyncState,
+    blockchain: Arc<Blockchain>,
+    datadir: &Path,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    mut pending: Option<PendingHistory>,
+) -> Result<(), SyncError> {
+    let mut pivot_header = if let Some(history) = &pending {
+        history.head.clone()
+    } else {
+        let hash = block_sync_state
+            .block_hashes
+            .last()
+            .ok_or(SyncError::NoBlockHeaders)?;
+        store
+            .get_block_header_by_hash(*hash)?
+            .ok_or(SyncError::CorruptDB)?
+    };
+
+    if block_is_stale(&pivot_header)
+        && let Some(history) = pending.take()
+    {
+        block_sync_state.block_hashes = history
+            .hashes
+            .await
+            .map_err(|_| SyncError::NoBlockHeaders)?;
+    }
     while block_is_stale(&pivot_header) {
         pivot_header = update_pivot(
             pivot_header.number,
@@ -380,20 +550,267 @@ pub async fn snap_sync(
         .await;
     }
 
+    let scratch_dir = datadir.join("snap1_trie_scratch");
+    let mut scratch_store = if store.is_inline_merkle_v2() {
+        cleanup_scratch_dir(&scratch_dir).await;
+        #[cfg(feature = "rocksdb")]
+        let s = Store::new(&scratch_dir, EngineType::RocksDB)?;
+        #[cfg(not(feature = "rocksdb"))]
+        let s = Store::new("", EngineType::InMemory)?;
+        Some(s)
+    } else {
+        None
+    };
+
+    let sync_result = snap1_download_and_heal(
+        peers,
+        scratch_store.as_ref().unwrap_or(store),
+        store,
+        block_sync_state,
+        &mut pivot_header,
+        &mut code_hash_collector,
+        &account_state_snapshots_dir,
+        datadir,
+        diagnostics,
+        state_root,
+        pending,
+    )
+    .await;
+
+    if let Err(err) = sync_result {
+        drop(scratch_store);
+        cleanup_scratch_dir(&scratch_dir).await;
+        return Err(err);
+    }
+
+    if let Some(trie_store) = scratch_store.take() {
+        diagnostics.write().await.current_phase = "ethrexdb_ingestion".to_string();
+        let ingest_res =
+            ingest_healed_trie_to_inline_merkle_v2(store.clone(), trie_store, &pivot_header).await;
+        cleanup_scratch_dir(&scratch_dir).await;
+        ingest_res?;
+    } else {
+        store.generate_flatkeyvalue()?;
+    }
+
+    blockchain.clear_flat_state_cache();
+
+    debug_assert!(validate_state_root(store.clone(), pivot_header.state_root).await);
+    debug_assert!(validate_storage_root(store.clone(), pivot_header.state_root).await);
+
+    debug!("Finished healing");
+
+    finish_snap_sync(
+        peers,
+        store,
+        block_sync_state,
+        &pivot_header,
+        code_hash_collector,
+        datadir,
+        diagnostics,
+    )
+    .await
+}
+
+async fn cleanup_scratch_dir(dir: &Path) {
+    if dir.exists()
+        && let Err(e) = async_fs::remove_dir_all(dir).await
+    {
+        warn!(path = %dir.display(), error = %e, "Failed to remove snap/1 trie scratch directory");
+    }
+}
+
+/// Fail-closed streaming leaf iterator over an `ethrex_trie::TrieIterator` yielding entries in
+/// strictly ascending `H256` order while surfacing both decode errors and underlying `TrieError`s.
+struct CheckedTrieLeafIter<T> {
+    iter: TrieIterator,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: RLPDecode> CheckedTrieLeafIter<T> {
+    fn new(iter: TrieIterator) -> Self {
+        Self {
+            iter,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: RLPDecode> Iterator for CheckedTrieLeafIter<T> {
+    type Item = Result<(H256, T), StoreError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.iter.next() {
+                Some((path, Node::Leaf(leaf))) => {
+                    let bytes = path.to_bytes();
+                    if bytes.len() != 32 {
+                        return Some(Err(StoreError::Custom(format!(
+                            "unexpected trie leaf path length: {}",
+                            bytes.len()
+                        ))));
+                    }
+                    return match T::decode(&leaf.value) {
+                        Ok(val) => Some(Ok((H256::from_slice(&bytes), val))),
+                        Err(e) => Some(Err(StoreError::RLPDecode(e))),
+                    };
+                }
+                Some((path, Node::Branch(branch))) => {
+                    if !branch.value.is_empty() {
+                        let bytes = path.to_bytes();
+                        if bytes.len() != 32 {
+                            return Some(Err(StoreError::Custom(format!(
+                                "unexpected trie branch value path length: {}",
+                                bytes.len()
+                            ))));
+                        }
+                        return match T::decode(&branch.value) {
+                            Ok(val) => Some(Ok((H256::from_slice(&bytes), val))),
+                            Err(e) => Some(Err(StoreError::RLPDecode(e))),
+                        };
+                    }
+                }
+                Some((_, Node::Extension(_))) => {}
+                None => {
+                    if let Some(err) = self.iter.take_error() {
+                        return Some(Err(StoreError::Trie(err)));
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Stream a fully healed snap/1 state trie (and its storage tries) from `trie_store` directly into
+/// `target_store`'s inline-Merkle v2 backend (`ethrexdb` Format v6) in strictly bounded RAM,
+/// verifying the exact `pivot_header.state_root` and atomically activating on success.
+async fn ingest_healed_trie_to_inline_merkle_v2(
+    target_store: Store,
+    trie_store: Store,
+    pivot_header: &BlockHeader,
+) -> Result<(), SyncError> {
+    let pivot_number = pivot_header.number;
+    let pivot_hash = pivot_header.hash();
+    let pivot_state_root = pivot_header.state_root;
+
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        struct HealedTrieSlotOpener {
+            trie_store: Store,
+            state_root: H256,
+            last_account: RefCell<Option<(H256, H256)>>,
+        }
+
+        impl FlatStateSlotOpener for HealedTrieSlotOpener {
+            fn open_slots<'a>(
+                &'a self,
+                account_hash: H256,
+            ) -> Result<BulkSlotIter<'a>, StoreError> {
+                let storage_root = if let Some((cached_acct, cached_root)) =
+                    *self.last_account.borrow()
+                    && cached_acct == account_hash
+                {
+                    cached_root
+                } else {
+                    let state_trie = self.trie_store.open_locked_state_trie(self.state_root)?;
+                    let Some(encoded) = state_trie.get(account_hash.as_bytes())? else {
+                        return Ok(Box::new(std::iter::empty()));
+                    };
+                    AccountState::decode(&encoded)?.storage_root
+                };
+                if storage_root == *EMPTY_TRIE_HASH {
+                    return Ok(Box::new(std::iter::empty()));
+                }
+                let storage_trie = self.trie_store.open_locked_storage_trie(
+                    account_hash,
+                    self.state_root,
+                    storage_root,
+                )?;
+                Ok(Box::new(CheckedTrieLeafIter::<U256>::new(
+                    storage_trie.into_iter(),
+                )))
+            }
+        }
+
+        let opener = HealedTrieSlotOpener {
+            trie_store: trie_store.clone(),
+            state_root: pivot_state_root,
+            last_account: RefCell::new(None),
+        };
+        let state_trie = trie_store.open_locked_state_trie(pivot_state_root)?;
+        let accounts: BulkAccountIter<'_> = Box::new(
+            CheckedTrieLeafIter::<AccountState>::new(state_trie.into_iter()).map(|res| {
+                let (acct_hash, account) = res?;
+                *opener.last_account.borrow_mut() = Some((acct_hash, account.storage_root));
+                Ok((acct_hash, account))
+            }),
+        );
+
+        let computed = match target_store.bulk_load_inline_merkle_v2(
+            pivot_number,
+            pivot_hash,
+            Some(pivot_state_root),
+            true,
+            accounts,
+            &opener,
+        ) {
+            Ok(root) => root,
+            Err(StoreError::StateRootMismatch { expected, actual }) => {
+                return Err(SyncError::StateRootMismatch(expected, actual));
+            }
+            Err(err) => return Err(SyncError::Store(err)),
+        };
+        if computed != pivot_state_root {
+            return Err(SyncError::StateRootMismatch(pivot_state_root, computed));
+        }
+        info!(
+            block = pivot_number,
+            root = %computed,
+            "snap/1 healed state atomically ingested into ethrexdb Format v6"
+        );
+        Ok(())
+    })
+    .await?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn snap1_download_and_heal(
+    peers: &mut PeerHandler,
+    state_store: &Store,
+    code_store: &Store,
+    block_sync_state: &mut SnapBlockSyncState,
+    pivot_header: &mut BlockHeader,
+    code_hash_collector: &mut CodeHashCollector,
+    account_state_snapshots_dir: &Path,
+    datadir: &Path,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+    state_root: H256,
+    pending: Option<PendingHistory>,
+) -> Result<(), SyncError> {
     let mut storage_accounts = AccountStorageRoots::default();
-    if !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|var| !var.is_empty()) {
+    let mut history = pending.map(|h| h.hashes);
+    if history.is_some() || !std::env::var("SKIP_START_SNAP_SYNC").is_ok_and(|var| !var.is_empty())
+    {
         // Read metadata directly from verified leaves before encoding the snapshots.
         diagnostics.write().await.current_phase = "account_ranges".to_string();
         let single_pivot = download_account_ranges(
             peers,
             H256::zero()..=H256::repeat_byte(0xff),
-            &account_state_snapshots_dir,
-            &mut pivot_header,
+            account_state_snapshots_dir,
+            pivot_header,
             block_sync_state,
             diagnostics,
-            Some((&mut storage_accounts, &mut code_hash_collector)),
+            Some((&mut storage_accounts, code_hash_collector)),
+            &mut history,
         )
         .await?;
+        // The only prefetched data are proof-verified account snapshots
+        // and their metadata. Do not start insertion, storage, or healing
+        // before the original history is anchored to the consensus head.
+        if let Some(rx) = history {
+            diagnostics.write().await.current_phase = "headers".into();
+            block_sync_state.block_hashes = rx.await.map_err(|_| SyncError::NoBlockHeaders)?;
+        }
         debug!("Finished downloading account ranges from peers");
 
         {
@@ -412,7 +829,7 @@ pub async fn snap_sync(
             .set(CurrentStepValue::InsertingAccountRanges);
         let build_accounts = async {
             let root =
-                insert_accounts(store.clone(), &account_state_snapshots_dir, datadir).await?;
+                insert_accounts(state_store.clone(), account_state_snapshots_dir, datadir).await?;
             *METRICS.account_tries_insert_end_time.lock().await = Some(SystemTime::now());
             Ok::<_, SyncError>(root)
         };
@@ -420,7 +837,7 @@ pub async fn snap_sync(
         // On one fresh pivot every served storage root is already authenticated
         // by its account proof. Storage writes use a separate trie and need no
         // account reads. A mixed snapshot must be healed before using its roots.
-        let overlap = can_start_storage_download(single_pivot, &pivot_header);
+        let overlap = can_start_storage_download(single_pivot, pivot_header);
         let mut state_leafs_healed = 0_u64;
         let mut storage_range_request_attempts = 0_u64;
         let computed_state_root = if overlap {
@@ -433,8 +850,8 @@ pub async fn snap_sync(
             let mut code_peers = peers.clone();
             let (root, storage, codes) = tokio::join!(
                 build_accounts,
-                stream_storage_ranges(peers, &mut storage_accounts, &pivot_header, store),
-                code_hash_collector.download_pending(&mut code_peers, store)
+                stream_storage_ranges(peers, &mut storage_accounts, pivot_header, state_store),
+                code_hash_collector.download_pending(&mut code_peers, code_store)
             );
             storage?;
             codes?;
@@ -452,11 +869,11 @@ pub async fn snap_sync(
 
         let needs_healing = !overlap || computed_state_root != pivot_header.state_root;
         while needs_healing
-            || block_is_stale(&pivot_header)
+            || block_is_stale(pivot_header)
             || !storage_accounts.accounts_with_storage_root.is_empty()
         {
-            while block_is_stale(&pivot_header) {
-                pivot_header = update_pivot(
+            while block_is_stale(pivot_header) {
+                *pivot_header = update_pivot(
                     pivot_header.number,
                     pivot_header.timestamp,
                     peers,
@@ -469,12 +886,12 @@ pub async fn snap_sync(
             // We just need to update the pivot and start again
             if !heal_state_trie_wrap(
                 pivot_header.state_root,
-                store.clone(),
+                state_store.clone(),
                 peers,
                 calculate_staleness_timestamp(pivot_header.timestamp),
                 &mut state_leafs_healed,
                 &mut storage_accounts,
-                &mut code_hash_collector,
+                code_hash_collector,
             )
             .await?
             {
@@ -501,7 +918,8 @@ pub async fn snap_sync(
                         "Storage ranges are past the attempt limit, but too many accounts are still pending to fall back to healing. Downloading again."
                     );
                 }
-                stream_storage_ranges(peers, &mut storage_accounts, &pivot_header, store).await?;
+                stream_storage_ranges(peers, &mut storage_accounts, pivot_header, state_store)
+                    .await?;
             } else {
                 for (acc_hash, (maybe_root, old_intervals)) in
                     storage_accounts.accounts_with_storage_root.iter()
@@ -535,7 +953,7 @@ pub async fn snap_sync(
                 // because we don't know if the storage root is still valid
                 storage_accounts.healed_accounts.len(),
             );
-            if !block_is_stale(&pivot_header) {
+            if !block_is_stale(pivot_header) {
                 break;
             }
             debug!("Pivot became stale during storage download, restarting loop");
@@ -555,8 +973,8 @@ pub async fn snap_sync(
     let mut completed_pivot: Option<BlockHeader> = None;
     while !healing_done {
         // This if is an edge case for the skip snap sync scenario
-        if block_is_stale(&pivot_header) {
-            pivot_header = update_pivot(
+        if block_is_stale(pivot_header) {
+            *pivot_header = update_pivot(
                 pivot_header.number,
                 pivot_header.timestamp,
                 peers,
@@ -582,7 +1000,8 @@ pub async fn snap_sync(
         };
 
         if let Some(base) = catchup_base {
-            match advance_state_via_bals(store, peers, base, pivot_header.hash(), diagnostics).await
+            match advance_state_via_bals(state_store, peers, base, pivot_header.hash(), diagnostics)
+                .await
             {
                 // Step 7: the replayed span must reproduce the pivot's state root.
                 Ok(new_root) if new_root == pivot_header.state_root => {
@@ -616,12 +1035,12 @@ pub async fn snap_sync(
 
         healing_done = heal_state_trie_wrap(
             pivot_header.state_root,
-            store.clone(),
+            state_store.clone(),
             peers,
             calculate_staleness_timestamp(pivot_header.timestamp),
             &mut global_state_leafs_healed,
             &mut storage_accounts,
-            &mut code_hash_collector,
+            code_hash_collector,
         )
         .await?;
         if !healing_done {
@@ -631,7 +1050,7 @@ pub async fn snap_sync(
             pivot_header.state_root,
             &storage_accounts,
             peers,
-            store.clone(),
+            state_store.clone(),
             HashMap::new(),
             calculate_staleness_timestamp(pivot_header.timestamp),
             &mut global_storage_leafs_healed,
@@ -643,24 +1062,7 @@ pub async fn snap_sync(
         }
     }
     *METRICS.heal_end_time.lock().await = Some(SystemTime::now());
-
-    store.generate_flatkeyvalue()?;
-
-    debug_assert!(validate_state_root(store.clone(), pivot_header.state_root).await);
-    debug_assert!(validate_storage_root(store.clone(), pivot_header.state_root).await);
-
-    debug!("Finished healing");
-
-    finish_snap_sync(
-        peers,
-        store,
-        block_sync_state,
-        &pivot_header,
-        code_hash_collector,
-        datadir,
-        diagnostics,
-    )
-    .await
+    Ok(())
 }
 
 /// Synchronize state with snap/2 (EIP-8189).
@@ -721,6 +1123,7 @@ async fn snap2_sync(
 
     flat.destroy().await?;
     store.generate_flatkeyvalue()?;
+    blockchain.clear_flat_state_cache();
 
     finish_snap_sync(
         peers,
@@ -831,6 +1234,9 @@ async fn finish_snap_sync(
     store
         .update_earliest_block_number(reconcile_frontier(store).await?)
         .await?;
+    if store.is_inline_merkle_v2() {
+        store.flush_all_cfs()?;
+    }
     Ok(())
 }
 
@@ -1160,6 +1566,19 @@ async fn snap2_peer_available(peers: &PeerHandler) -> bool {
 
 pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_state_root");
+    if store.is_inline_merkle_v2() {
+        let verified = tokio::task::spawn_blocking(move || store.verify_inline_merkle_v2())
+            .await
+            .expect("We should be able to create threads");
+        let ok = matches!(verified, Ok(Some(root)) if root == state_root);
+        if ok {
+            info!("Successfully validated inline-Merkle v2 state tree, {state_root} found");
+        } else {
+            error!("Failed inline-Merkle v2 state tree validation: {verified:?}");
+            std::process::exit(1);
+        }
+        return ok;
+    }
     let validated = tokio::task::spawn_blocking(move || {
         store
             .open_locked_state_trie(state_root)
@@ -1180,6 +1599,11 @@ pub async fn validate_state_root(store: Store, state_root: H256) -> bool {
 
 pub async fn validate_storage_root(store: Store, state_root: H256) -> bool {
     info!("Starting validate_storage_root");
+    if store.is_inline_merkle_v2() {
+        // `verify_inline_merkle_v2` recomputes every contract's storage root and verifies it
+        // against the inline-Merkle state root.
+        return validate_state_root(store, state_root).await;
+    }
     let is_valid = tokio::task::spawn_blocking(move || {
         store
             .iter_accounts(state_root)
@@ -1209,20 +1633,40 @@ pub async fn validate_storage_root(store: Store, state_root: H256) -> bool {
 pub fn validate_bytecodes(store: Store, state_root: H256) -> bool {
     info!("Starting validate_bytecodes");
     let mut is_valid = true;
-    for (account_hash, account_state) in store
-        .iter_accounts(state_root)
-        .expect("we couldn't iterate over accounts")
-    {
-        if account_state.code_hash != *EMPTY_KECCAK_HASH
-            && !store
-                .get_account_code(account_state.code_hash)
-                .is_ok_and(|code| code.is_some())
+    if store.is_inline_merkle_v2() {
+        let store_for_lookup = store.clone();
+        store
+            .visit_inline_merkle_v2_accounts(&mut |account_hash, account_state| {
+                if account_state.code_hash != *EMPTY_KECCAK_HASH
+                    && !store_for_lookup
+                        .get_account_code(account_state.code_hash)
+                        .is_ok_and(|code| code.is_some())
+                {
+                    error!(
+                        "Missing code hash {:x} for account {:x}",
+                        account_state.code_hash, account_hash
+                    );
+                    is_valid = false;
+                }
+                Ok(())
+            })
+            .expect("failed to scan inline-Merkle v2 accounts for bytecode validation");
+    } else {
+        for (account_hash, account_state) in store
+            .iter_accounts(state_root)
+            .expect("we couldn't iterate over accounts")
         {
-            error!(
-                "Missing code hash {:x} for account {:x}",
-                account_state.code_hash, account_hash
-            );
-            is_valid = false
+            if account_state.code_hash != *EMPTY_KECCAK_HASH
+                && !store
+                    .get_account_code(account_state.code_hash)
+                    .is_ok_and(|code| code.is_some())
+            {
+                error!(
+                    "Missing code hash {:x} for account {:x}",
+                    account_state.code_hash, account_hash
+                );
+                is_valid = false
+            }
         }
     }
     if !is_valid {
@@ -1326,6 +1770,88 @@ async fn insert_accounts(
 mod block_sync_state_tests {
     use super::*;
     use ethrex_storage::EngineType;
+
+    #[test]
+    fn early_accounts_require_a_fresh_hash_matched_snap1_head() {
+        let header = BlockHeader {
+            number: *MIN_FULL_BLOCKS,
+            timestamp: current_unix_time(),
+            ..Default::default()
+        };
+        assert!(eligible_probe(&header, header.hash()));
+        assert!(!eligible_probe(&header, H256::zero()));
+        let stale = BlockHeader {
+            timestamp: current_unix_time() - staleness_window() - 1,
+            number: *MIN_FULL_BLOCKS,
+            ..Default::default()
+        };
+        assert!(!eligible_probe(&stale, stale.hash()));
+        let post_fork = BlockHeader {
+            block_access_list_hash: Some(H256::zero()),
+            number: *MIN_FULL_BLOCKS,
+            timestamp: current_unix_time(),
+            ..Default::default()
+        };
+        assert!(!eligible_probe(&post_fork, post_fork.hash()));
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_history_never_activates_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path().join("client"), EngineType::EthrexDbHybrid).unwrap();
+        let mut genesis = ethrex_common::types::Genesis::try_from(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/genesis/l1.json"
+        )))
+        .unwrap();
+        genesis.alloc.clear();
+        store.add_initial_state(genesis).await.unwrap();
+        let original = store.get_latest_canonical_block_hash().await.unwrap();
+        let context = super::super::snap_bench::context(3, store.clone());
+        let mut peers = PeerHandler::new(
+            context.table.clone(),
+            crate::rlpx::initiator::RLPxInitiator::spawn(context.clone()),
+        );
+        let (tx, hashes) = tokio::sync::oneshot::channel();
+        drop(tx);
+        let pending = PendingHistory {
+            head: BlockHeader {
+                number: *MIN_FULL_BLOCKS,
+                timestamp: current_unix_time(),
+                ..Default::default()
+            },
+            hashes,
+        };
+        let mut state = SnapBlockSyncState::new(store.clone());
+        let diag = Arc::new(tokio::sync::RwLock::new(
+            super::super::SyncDiagnostics::default(),
+        ));
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            snap_sync_with_history(
+                &mut peers,
+                &store,
+                &mut state,
+                context.blockchain,
+                dir.path(),
+                &diag,
+                Some(pending),
+            ),
+        )
+        .await
+        .expect("history failure must wake the downloader");
+        assert!(matches!(
+            result,
+            Err(SyncError::Snap(crate::snap::SnapError::ValidationError(_)))
+        ));
+        assert_eq!(
+            store.get_latest_canonical_block_hash().await.unwrap(),
+            original
+        );
+        assert!(state.block_hashes.is_empty());
+        assert!(!dir.path().join("snap1_trie_scratch").exists());
+    }
 
     #[test]
     fn early_storage_download_requires_one_fresh_pivot() {

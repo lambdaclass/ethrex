@@ -1290,6 +1290,7 @@ impl PeerTableServer {
     }
 
     /// Like `do_get_best_peer`, but excludes specific peers from selection.
+    /// Rank borrowed handles, then clone only the winning actor reference.
     /// Used by `update_pivot` to rotate through peers on repeated failures.
     fn do_get_best_peer_excluding(
         &self,
@@ -1307,12 +1308,12 @@ impl PeerTableServer {
                 {
                     None
                 } else {
-                    let connection = peer_data.connection.clone()?;
-                    Some((*id, peer_data.score, peer_data.requests, connection))
+                    let connection = peer_data.connection.as_ref()?;
+                    Some((id, peer_data.score, peer_data.requests, connection))
                 }
             })
             .max_by_key(|(_, score, reqs, _)| self.weight_peer(score, reqs))
-            .map(|(k, _, _, v)| (k, v))
+            .map(|(id, _, _, conn)| (*id, conn.clone()))
     }
 
     /// Returns up to `n` best peers with capability overlap, sorted by weight
@@ -1325,7 +1326,7 @@ impl PeerTableServer {
         capabilities: &[Capability],
         n: usize,
     ) -> Vec<(H256, PeerConnection)> {
-        let mut candidates: Vec<(H256, i64, i64, PeerConnection)> = self
+        let mut candidates: Vec<_> = self
             .peers
             .iter()
             .filter_map(|(id, peer_data)| {
@@ -1336,8 +1337,8 @@ impl PeerTableServer {
                 {
                     None
                 } else {
-                    let connection = peer_data.connection.clone()?;
-                    Some((*id, peer_data.score, peer_data.requests, connection))
+                    let connection = peer_data.connection.as_ref()?;
+                    Some((id, peer_data.score, peer_data.requests, connection))
                 }
             })
             .collect();
@@ -1346,7 +1347,7 @@ impl PeerTableServer {
         candidates
             .into_iter()
             .take(n)
-            .map(|(id, _, _, conn)| (id, conn))
+            .map(|(id, _, _, conn)| (*id, conn.clone()))
             .collect()
     }
 
@@ -1829,6 +1830,102 @@ mod tests {
 
     fn table_with(filter: impl PeerFilter + 'static) -> PeerTableServer {
         PeerTableServer::new(H256::zero(), 10, Box::new(filter))
+    }
+
+    #[tokio::test]
+    async fn ranking_respects_negotiated_version_exclusions_and_capacity() {
+        let mut table = table_with(FixedAnswer(true));
+        let caps = [Capability::snap(1)];
+        let mut add = |seed, version, score, requests| {
+            let (id, contact) = dummy_contact(seed);
+            let mut peer = PeerData::new(
+                contact.node,
+                None,
+                Some(PeerConnection::unestablished()),
+                vec![Capability::snap(1), Capability::snap(2)],
+                None,
+            );
+            peer.negotiated_capabilities = vec![Capability::snap(version)];
+            peer.score = score;
+            peer.requests = requests;
+            table.peers.insert(id, peer);
+            id
+        };
+        let first = add(1, 1, 10, 0);
+        let second = add(2, 1, 11, 2);
+        add(3, 1, MAX_SCORE, MAX_CONCURRENT_REQUESTS_PER_PEER);
+        add(4, 2, MAX_SCORE, 0);
+        assert_eq!(table.do_get_best_peer(&caps).map(|p| p.0), Some(first));
+        assert_eq!(
+            table
+                .do_get_best_peer_excluding(&caps, &[first])
+                .map(|p| p.0),
+            Some(second)
+        );
+        assert!(
+            table
+                .do_get_best_peer_excluding(&caps, &[first, second])
+                .is_none()
+        );
+        let ranked = table
+            .do_get_best_n_peers(&caps, 4)
+            .into_iter()
+            .map(|p| p.0)
+            .collect::<Vec<_>>();
+        assert_eq!(ranked, [first, second]);
+    }
+
+    /// Measure the Spawned call, selection and permit return together. The
+    /// table contains 100 eligible peers with no network requests in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "peer selection latency benchmark"]
+    async fn snap_peer_selection() {
+        let table = PeerTableServer::spawn_with_filter(H256::zero(), 100, FixedAnswer(true));
+        let caps = vec![Capability::snap(1)];
+        for i in 0..100 {
+            let (_, contact) = dummy_contact(i);
+            assert!(
+                table
+                    .new_connected_peer(
+                        contact.node,
+                        PeerConnection::unestablished(),
+                        ConnectionId::next(),
+                        caps.clone(),
+                        caps.clone(),
+                        None,
+                        false,
+                    )
+                    .await
+                    .expect("register")
+                    .is_some()
+            );
+        }
+        for workers in [1, 8] {
+            let start = std::time::Instant::now();
+            let mut requests = tokio::task::JoinSet::new();
+            for _ in 0..workers {
+                let table = table.clone();
+                let caps = caps.clone();
+                requests.spawn(async move {
+                    for _ in 0..(20000 / workers) {
+                        let pick = table
+                            .get_best_peer(caps.clone())
+                            .await
+                            .expect("peer table")
+                            .expect("available peer");
+                        drop(pick);
+                    }
+                });
+            }
+            while let Some(result) = requests.join_next().await {
+                result.expect("selection task");
+            }
+            assert_eq!(table.peer_count().await.expect("drain"), 100);
+            eprintln!(
+                "workers={workers} selections=20000 elapsed_us={}",
+                start.elapsed().as_micros()
+            );
+        }
     }
 
     /// A node keeps the connection that registered first. A second connection to

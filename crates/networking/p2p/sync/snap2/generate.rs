@@ -16,13 +16,18 @@
 //! the pivot moves.
 
 use ethrex_common::{
-    H256,
+    H256, U256,
     constants::EMPTY_TRIE_HASH,
     types::{AccountState, BlockHeader},
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
-use ethrex_storage::{Store, store::StorageUpdates};
+use ethrex_storage::{
+    Store,
+    api::{BulkAccountIter, BulkSlotIter, FlatStateSlotOpener},
+    error::StoreError,
+    store::StorageUpdates,
+};
 use ethrex_trie::trie_sorted::trie_from_sorted_accounts_wrap;
 use tracing::{debug, info};
 
@@ -40,6 +45,10 @@ pub async fn reconstruct_and_verify(
     flat: &FlatState,
     pivot: &BlockHeader,
 ) -> Result<(), SyncError> {
+    if store.is_inline_merkle_v2() {
+        return reconstruct_and_verify_inline_merkle_v2(store, flat, pivot);
+    }
+
     let storage_roots = build_storage_tries(store, flat).await?;
     let state_root = build_state_trie(store, flat, &storage_roots)?;
 
@@ -50,6 +59,58 @@ pub async fn reconstruct_and_verify(
         block = pivot.number,
         root = %state_root,
         "snap/2 reconstruction matches the pivot state root"
+    );
+    Ok(())
+}
+
+/// Stream `flat` directly into an inline-Merkle v2 backend (`ethrexdb` Format v6)
+/// with strictly bounded memory, staging verification, and atomic activation.
+fn reconstruct_and_verify_inline_merkle_v2(
+    store: &Store,
+    flat: &FlatState,
+    pivot: &BlockHeader,
+) -> Result<(), SyncError> {
+    struct FlatStateOpener<'a>(&'a FlatState);
+
+    impl FlatStateSlotOpener for FlatStateOpener<'_> {
+        fn open_slots<'a>(&'a self, account_hash: H256) -> Result<BulkSlotIter<'a>, StoreError> {
+            let iter = self.0.iter_slots(account_hash).map(|(slot_hash, raw)| {
+                let val = U256::decode(&raw).map_err(StoreError::RLPDecode)?;
+                Ok((slot_hash, val))
+            });
+            Ok(Box::new(iter))
+        }
+    }
+
+    let accounts: BulkAccountIter<'_> = Box::new(flat.iter_accounts().map(|entry| {
+        let (account_hash, encoded) = entry.map_err(|e| StoreError::Custom(e.to_string()))?;
+        let account = AccountState::decode(&encoded).map_err(StoreError::RLPDecode)?;
+        Ok((account_hash, account))
+    }));
+    let opener = FlatStateOpener(flat);
+
+    let state_root = match store.bulk_load_inline_merkle_v2(
+        pivot.number,
+        pivot.hash(),
+        Some(pivot.state_root),
+        true,
+        accounts,
+        &opener,
+    ) {
+        Ok(root) => root,
+        Err(StoreError::StateRootMismatch { expected, actual }) => {
+            return Err(SyncError::StateRootMismatch(expected, actual));
+        }
+        Err(err) => return Err(SyncError::Store(err)),
+    };
+
+    if state_root != pivot.state_root {
+        return Err(SyncError::StateRootMismatch(pivot.state_root, state_root));
+    }
+    info!(
+        block = pivot.number,
+        root = %state_root,
+        "snap/2 inline-Merkle v2 reconstruction matches the pivot state root"
     );
     Ok(())
 }

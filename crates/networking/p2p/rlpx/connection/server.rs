@@ -240,14 +240,21 @@ impl PeerConnection {
     }
 
     pub fn spawn_as_initiator(context: P2PContext, node: &Node) -> PeerConnection {
+        Self::spawn_outbound(context, node, None)
+    }
+
+    pub(crate) fn spawn_outbound(
+        context: P2PContext,
+        node: &Node,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> PeerConnection {
         let state = ConnectionState::Initiator(Initiator {
             context,
             node: node.clone(),
         });
-        // Outbound dials are not admission-capped (we initiate them); inbound is the attack surface.
         let connection = PeerConnectionServer {
             state,
-            _admission_permit: None,
+            _admission_permit: permit,
         };
         Self {
             handle: connection.start(),
@@ -665,9 +672,8 @@ pub enum ConnectionState {
 #[derive(Debug)]
 pub struct PeerConnectionServer {
     state: ConnectionState,
-    /// Inbound-admission permit (Some for inbound connections, None for outbound dials we
-    /// initiate). Held for the actor's lifetime and released when the actor is dropped, so the
-    /// inbound connection count stays bounded. See `P2PContext::inbound_admission`.
+    /// Inbound connections hold a permit for the actor's lifetime. During snap
+    /// bootstrap an outbound dial holds a separate permit only through startup.
     _admission_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -690,6 +696,13 @@ impl PeerConnectionServer {
             self.state = ConnectionState::Established(established_state);
             return;
         }
+        // Keep inbound permits for the full connection lifetime. The local
+        // outbound permit drops on every exit, including a handshake timeout.
+        let _dial_permit = if matches!(&state, ConnectionState::Initiator(_)) {
+            self._admission_permit.take()
+        } else {
+            None
+        };
         // Bound the handshake: a peer that opens TCP and then stalls must not park this
         // actor + socket forever (otherwise established sockets accumulate above the peer
         // target). On timeout the handshake future is dropped, closing the socket.

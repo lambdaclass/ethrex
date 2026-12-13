@@ -65,6 +65,62 @@ pub struct RocksDbStats {
     pub block_cache_misses: u64,
 }
 
+/// Output of a Format v2 Unified Inline-Merkle block commit:
+/// `(new_state_root, updated_storage_roots, dirty_state_buckets)`.
+pub type V2CommitOutput = (
+    ethrex_common::H256,
+    Vec<(ethrex_common::H256, ethrex_common::H256)>,
+    usize,
+);
+
+/// Streaming iterator yielding sorted `(account_hash, AccountState)` entries for bulk ingestion.
+pub type BulkAccountIter<'a> = Box<
+    dyn Iterator<
+            Item = Result<(ethrex_common::H256, ethrex_common::types::AccountState), StoreError>,
+        > + 'a,
+>;
+
+/// Streaming iterator yielding sorted `(slot_hash, U256)` entries for a single contract.
+pub type BulkSlotIter<'a> =
+    Box<dyn Iterator<Item = Result<(ethrex_common::H256, ethrex_common::U256), StoreError>> + 'a>;
+
+/// Bounded-memory per-contract storage slot opener for streaming inline-Merkle bulk ingestion.
+///
+/// Implementations MUST yield strictly ascending `slot_hash` entries for each `account_hash`.
+/// May be called up to twice for contracts exceeding the small-contract in-memory threshold.
+pub trait FlatStateSlotOpener {
+    fn open_slots<'a>(
+        &'a self,
+        account_hash: ethrex_common::H256,
+    ) -> Result<BulkSlotIter<'a>, StoreError>;
+}
+
+/// Lock-free clonable Wave-1 pre-merkle prefetch handle bound to an active Format v2 inline-Merkle
+/// block commit session.
+pub trait InlineMerkleV2PrefetchHandle: Send + Sync {
+    /// Submit pre-hashed `(AccountHash, SlotHash)` Wave-1 dirty hints off Core 0.
+    fn submit_wave1_hashed_hints(&self, accounts: Vec<[u8; 32]>, slots: Vec<([u8; 32], [u8; 32])>);
+
+    /// Returns `true` once the owning block session has entered `finish()` or been dropped.
+    fn is_cancelled(&self) -> bool;
+}
+
+/// Streaming Format v2 Unified Inline-Merkle block commit session enabling exec/merkle overlap.
+pub trait InlineMerkleV2Session: Send {
+    /// Return a clonable `Send + Sync` Wave-1 dirty-key prefetch handle bound to this session.
+    fn prefetch_handle(&self) -> Option<std::sync::Arc<dyn InlineMerkleV2PrefetchHandle>> {
+        None
+    }
+
+    /// Stream a batch of per-tx `AccountUpdate`s during `exec`, overlapping address/slot hashing,
+    /// dirty `D=4`/`D=3` page prefetching, and speculative per-contract `storage_root` hashing.
+    fn push_updates(&mut self, updates: &[ethrex_common::types::AccountUpdate]);
+
+    /// Finalize the block post-exec and publish atomically, returning
+    /// `(new_state_root, updated_storage_roots, dirty_state_buckets)`.
+    fn finish(self: Box<Self>) -> Result<V2CommitOutput, StoreError>;
+}
+
 /// This trait provides a minimal set of operations required from a database backend.
 /// Implementations should focus on providing efficient access to the underlying storage
 /// without implementing business logic.
@@ -104,6 +160,143 @@ pub trait StorageBackend: Debug + Send + Sync {
         self.get_pinned_with(table, key, f)
     }
 
+    /// Optional native zero-RLP typed account lookup by pre-hashed 32-byte account key.
+    fn get_flat_account_typed(
+        &self,
+        _hashed_address: &[u8; 32],
+    ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
+        None
+    }
+
+    /// Optional native raw-bytecode lookup bypassing RLP/jumpdest decoding (e.g. `ethrexdb::CodeSlab`).
+    fn get_raw_code_typed(
+        &self,
+        _code_hash: &[u8; 32],
+    ) -> Option<Result<Option<bytes::Bytes>, StoreError>> {
+        None
+    }
+
+    /// Optional O(1) native raw-bytecode existence check (e.g. `ethrexdb::CodeSlab::contains`).
+    fn contains_raw_code_typed(&self, _code_hash: &[u8; 32]) -> Option<bool> {
+        None
+    }
+
+    /// Returns `true` iff this backend runs Format v2 Unified Inline-Merkle (eliminating
+    /// `ACCOUNT_TRIE_NODES` and `STORAGE_TRIE_NODES`, computing Yellow Paper roots directly via
+    /// `commit_flat_v2_block`).
+    fn is_inline_merkle_v2(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` iff this Format v2 inline-Merkle backend currently holds `state_root`
+    /// anywhere in its active reorg window (readable via `begin_snapshot_read_at_state_root`).
+    fn inline_merkle_v2_has_root(&self, _state_root: ethrex_common::H256) -> bool {
+        false
+    }
+
+    /// Returns `true` iff `state_root` is either the active head or a rollbackable ancestor in
+    /// the unsealed reorg window so a child block can be executed and committed on top of it.
+    fn inline_merkle_v2_can_extend_root(&self, state_root: ethrex_common::H256) -> bool {
+        self.inline_merkle_v2_has_root(state_root)
+    }
+
+    /// Current head `state_root` of this Format v2 inline-Merkle backend.
+    fn inline_merkle_v2_head_root(&self) -> Option<ethrex_common::H256> {
+        None
+    }
+
+    /// Atomically roll back 1 block iff the current Format v2 head matches `(block_number,
+    /// block_hash, state_root)` and is still unsealed (used to unwind an invalid block whose
+    /// computed state root failed header validation).
+    fn rollback_inline_merkle_v2_if_head(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _state_root: ethrex_common::H256,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Atomically bulk-load a complete sorted flat-state snapshot at `(block_number, block_hash)`
+    /// into an inline-Merkle v2 backend via staging file, exact root + optional full Merkle
+    /// verification, fsync, atomic rename, and hot-swap activation.
+    ///
+    /// On ANY error (including `expected_state_root` mismatch), the staging file is deleted and
+    /// the previously active database remains completely untouched.
+    fn bulk_load_inline_merkle_v2(
+        &self,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _expected_state_root: Option<ethrex_common::H256>,
+        _verify_merkle_after_load: bool,
+        _accounts: BulkAccountIter<'_>,
+        _slot_opener: &dyn FlatStateSlotOpener,
+    ) -> Result<ethrex_common::H256, StoreError> {
+        Err(StoreError::Custom(
+            "bulk_load_inline_merkle_v2 not supported by backend".to_string(),
+        ))
+    }
+
+    /// Visit every durable flat account in an inline-Merkle v2 backend (used for post-sync
+    /// bytecode completeness checks without scanning legacy trie tables).
+    fn visit_inline_merkle_v2_accounts(
+        &self,
+        _visitor: &mut dyn FnMut(
+            ethrex_common::H256,
+            ethrex_common::types::AccountState,
+        ) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Commit flat `AccountUpdate`s directly to Format v2 Unified Inline-Merkle storage,
+    /// returning `(new_state_root, updated_storage_roots, dirty_state_buckets)`.
+    fn commit_flat_v2_block(
+        &self,
+        _parent_block_number: u64,
+        _parent_block_hash: ethrex_common::H256,
+        _parent_state_root: ethrex_common::H256,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<V2CommitOutput, StoreError> {
+        Err(StoreError::Custom(
+            "commit_flat_v2_block not supported by backend".to_string(),
+        ))
+    }
+
+    /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping page
+    /// prefetching and speculative per-contract `storage_root` hashing with EVM execution.
+    fn begin_inline_merkle_v2_session(
+        &self,
+        _parent_block_number: u64,
+        _parent_block_hash: ethrex_common::H256,
+        _parent_state_root: ethrex_common::H256,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+    ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        Err(StoreError::Custom(
+            "begin_inline_merkle_v2_session not supported by backend".to_string(),
+        ))
+    }
+
+    /// Independently recompute and verify the durable Format v2 inline-Merkle state root.
+    fn verify_inline_merkle_v2(&self) -> Result<Option<ethrex_common::H256>, StoreError> {
+        Ok(None)
+    }
+
+    /// Milestone 54: Inter-slot mempool prewarmer for Format v2 inline-Merkle working sets
+    /// (`S3FifoPageCache`, `V2DeepAnchorCache`, and `HotStorageBucketCache`).
+    /// Returns `(warmed_units, completed)` where `completed` is `false` if cancelled.
+    fn prewarm_merkle_working_set(
+        &self,
+        _accounts: &[[u8; 32]],
+        _slots: &[([u8; 32], [u8; 32])],
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (u64, bool) {
+        (0, true)
+    }
+
     /// Opens a read view pinned to the database as it is now: writes committed
     /// after it opens are not visible through it. For reads that must not see a
     /// commit land partway through, such as checking that a state root is held
@@ -111,6 +304,15 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// snapshot keep this default.
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         self.begin_read()
+    }
+
+    /// Opens a read view pinned to a specific `state_root` when the backend supports multi-root
+    /// MVCC snapshots (e.g. `ethrexdb` unsealed reorg window during a fork/reorg).
+    fn begin_snapshot_read_at_state_root(
+        &self,
+        _state_root: ethrex_common::H256,
+    ) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        self.begin_snapshot_read()
     }
 
     /// Creates a new write batch.
@@ -240,6 +442,65 @@ pub trait StorageReadView: Send + Sync {
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool, StoreError> {
         self.get_pinned_with(table, key, f)
+    }
+
+    /// Returns `true` iff this read view implements native zero-RLP typed flat-KV reads.
+    fn supports_typed_flat_reads(&self) -> bool {
+        false
+    }
+
+    /// Native zero-RLP typed account lookup by pre-hashed 32-byte account key.
+    fn get_flat_account_typed(
+        &self,
+        _hashed_address: &[u8; 32],
+    ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
+        None
+    }
+
+    /// Native zero-RLP typed storage lookup by pre-hashed 32-byte account and slot keys.
+    fn get_flat_storage_typed(
+        &self,
+        _hashed_address: &[u8; 32],
+        _hashed_slot: &[u8; 32],
+    ) -> Option<Result<Option<ethrex_common::U256>, StoreError>> {
+        None
+    }
+
+    /// Native zero-RLP batched account lookup by pre-hashed 32-byte account keys.
+    fn multi_get_flat_accounts_typed(
+        &self,
+        _hashed_addresses: &[[u8; 32]],
+    ) -> Option<Vec<Result<Option<ethrex_common::types::AccountState>, StoreError>>> {
+        None
+    }
+
+    /// Native zero-RLP batched storage lookup by pre-hashed `(account, slot)` pairs.
+    fn multi_get_flat_storage_typed(
+        &self,
+        _pairs: &[([u8; 32], [u8; 32])],
+    ) -> Option<Vec<Result<Option<ethrex_common::U256>, StoreError>>> {
+        None
+    }
+
+    /// Returns `true` iff this read view serves raw contract bytecode natively (e.g. `CodeSlab`).
+    fn supports_raw_code_typed(&self) -> bool {
+        false
+    }
+
+    /// Optional native raw-bytecode lookup bypassing RLP/jumpdest decoding (e.g. `ethrexdb::CodeSlab`).
+    fn get_raw_code_typed(
+        &self,
+        _code_hash: &[u8; 32],
+    ) -> Option<Result<Option<bytes::Bytes>, StoreError>> {
+        None
+    }
+
+    /// Optional batched native raw-bytecode lookup (e.g. offset-sorted `ethrexdb::CodeSlab::get_batch`).
+    fn get_raw_codes_batch_typed(
+        &self,
+        _code_hashes: &[[u8; 32]],
+    ) -> Option<Vec<Result<Option<bytes::Bytes>, StoreError>>> {
+        None
     }
 
     /// Batched lookup delivering callback-scoped slices: invokes `f(idx, res)` exactly once

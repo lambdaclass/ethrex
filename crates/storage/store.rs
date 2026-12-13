@@ -1,9 +1,13 @@
+#[cfg(feature = "ethrexdb")]
+use crate::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
 #[cfg(feature = "rocksdb")]
 use crate::backend::rocksdb::RocksDBBackend;
 use crate::{
     STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
     api::{
+        BulkAccountIter, BulkSlotIter, FlatStateSlotOpener, InlineMerkleV2Session,
         SpeculativeBatchResult, SstFilterProbe, StorageBackend, StorageReadView, StorageWriteBatch,
+        V2CommitOutput,
         tables::{
             ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
             BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES,
@@ -2809,6 +2813,10 @@ pub enum EngineType {
     /// RocksDB storage, persistent. Suitable for production.
     #[cfg(feature = "rocksdb")]
     RocksDB,
+    /// Hybrid Smart Shortcut storage: RocksDB for cold archival tables, `ethrexdb` (Format v2
+    /// inline-Merkle or v1) for live Ethereum state.
+    #[cfg(feature = "ethrexdb")]
+    EthrexDbHybrid,
 }
 
 /// Batch of updates to apply to the store atomically.
@@ -4043,28 +4051,47 @@ impl Store {
         }
 
         let mut decoded: Option<Result<Code, StoreError>> = None;
-        self.backend
-            .get_pinned_no_cache_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |bytes| {
-                decoded = Some((|| {
-                    let (bytecode_slice, _jumpdests) = decode_bytes(bytes)?;
-                    // Cryptographically authenticate bytecode against the trie-authenticated
-                    // `code_hash` AND recompute jumpdest metadata from the verified bytecode so
-                    // speculative warming can NEVER populate `account_code_cache` with a
-                    // corrupted disk row or corrupted jumpdest bitmap.
-                    let rebuilt = Code::from_bytecode(
-                        bytes::Bytes::copy_from_slice(bytecode_slice),
-                        &ethrex_crypto::NativeCrypto,
-                    );
+        if let Some(raw_res) = self.backend.get_raw_code_typed(&code_hash.0) {
+            match raw_res.map_err(|e| (e, true))? {
+                Some(raw_bytes) => {
+                    let rebuilt = Code::from_bytecode(raw_bytes, &ethrex_crypto::NativeCrypto);
                     if rebuilt.hash != code_hash {
-                        return Err(StoreError::Custom(format!(
-                            "speculative code hash mismatch: expected {code_hash:#x}, got {:#x}",
-                            rebuilt.hash
-                        )));
+                        return Err((
+                            StoreError::Custom(format!(
+                                "speculative code hash mismatch: expected {code_hash:#x}, got {:#x}",
+                                rebuilt.hash
+                            )),
+                            true,
+                        ));
                     }
-                    Ok(rebuilt)
-                })());
-            })
-            .map_err(|e| (e, true))?;
+                    decoded = Some(Ok(rebuilt));
+                }
+                None => {}
+            }
+        } else {
+            self.backend
+                .get_pinned_no_cache_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |bytes| {
+                    decoded = Some((|| {
+                        let (bytecode_slice, _jumpdests) = decode_bytes(bytes)?;
+                        // Cryptographically authenticate bytecode against the trie-authenticated
+                        // `code_hash` AND recompute jumpdest metadata from the verified bytecode so
+                        // speculative warming can NEVER populate `account_code_cache` with a
+                        // corrupted disk row or corrupted jumpdest bitmap.
+                        let rebuilt = Code::from_bytecode(
+                            bytes::Bytes::copy_from_slice(bytecode_slice),
+                            &ethrex_crypto::NativeCrypto,
+                        );
+                        if rebuilt.hash != code_hash {
+                            return Err(StoreError::Custom(format!(
+                                "speculative code hash mismatch: expected {code_hash:#x}, got {:#x}",
+                                rebuilt.hash
+                            )));
+                        }
+                        Ok(rebuilt)
+                    })());
+                })
+                .map_err(|e| (e, true))?;
+        }
         let Some(res) = decoded else {
             return Ok(SpeculativeCodeWarmOutcome {
                 status: SpeculativeCodeWarm::Missing,
@@ -4148,30 +4175,43 @@ impl Store {
         let io_start =
             ethrex_common::utils::backend_read_metrics::is_active().then(std::time::Instant::now);
         let mut io_elapsed = None;
-        let mut decode = |bytes: &[u8]| {
-            // Stop timing before RLP/jumpdest decoding so legacy bitmap reconstruction
-            // CPU time is never charged to backend disk latency.
+        if let Some(raw_res) = self.backend.get_raw_code_typed(&code_hash.0) {
             if let Some(start) = io_start {
                 io_elapsed = Some(start.elapsed());
             }
-            decoded = Some((|| {
-                let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
-                let (jumpdests, was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
-                Ok((
-                    Code::from_parts_unchecked(code_hash, bytecode_slice, jumpdests),
-                    was_legacy,
-                ))
-            })());
-        };
-        if fill_cache {
-            self.backend
-                .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut decode)?;
+            if let Some(raw_bytes) = raw_res? {
+                let jumpdests = Code::compute_jumpdests(&raw_bytes);
+                decoded = Some(Ok((
+                    Code::from_parts_unchecked(code_hash, &raw_bytes, jumpdests),
+                    false,
+                )));
+            }
         } else {
-            self.backend.get_pinned_no_cache_with(
-                ACCOUNT_CODES,
-                code_hash.as_bytes(),
-                &mut decode,
-            )?;
+            let mut decode = |bytes: &[u8]| {
+                // Stop timing before RLP/jumpdest decoding so legacy bitmap reconstruction
+                // CPU time is never charged to backend disk latency.
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
+                }
+                decoded = Some((|| {
+                    let (bytecode_slice, jumpdests) = decode_bytes(bytes)?;
+                    let (jumpdests, was_legacy) = decode_jumpdests(bytecode_slice, jumpdests)?;
+                    Ok((
+                        Code::from_parts_unchecked(code_hash, bytecode_slice, jumpdests),
+                        was_legacy,
+                    ))
+                })());
+            };
+            if fill_cache {
+                self.backend
+                    .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut decode)?;
+            } else {
+                self.backend.get_pinned_no_cache_with(
+                    ACCOUNT_CODES,
+                    code_hash.as_bytes(),
+                    &mut decode,
+                )?;
+            }
         }
         if let Some(start) = io_start {
             ethrex_common::utils::backend_read_metrics::record_duration(
@@ -4353,7 +4393,49 @@ impl Store {
                 None
             }
         };
-        let (decoded, read_counts) = if let Some(shard_count) = shard_count {
+        let (decoded, read_counts) = if read_view.supports_raw_code_typed() {
+            let rv = read_view.as_ref();
+            if missing.len() <= 1 {
+                let mut counts = BatchReadCounts::ZERO;
+                let decoded: Vec<Result<Option<Code>, StoreError>> = missing
+                    .iter()
+                    .map(|hash| {
+                        let io_start = measure_io.then(std::time::Instant::now);
+                        let raw_opt = rv.get_raw_code_typed(&hash.0).transpose()?.flatten();
+                        if let Some(start) = io_start {
+                            counts = counts.merge(BatchReadCounts::from_batch(start.elapsed(), 1));
+                        }
+                        Ok(raw_opt.map(|raw| {
+                            let jd = Code::compute_jumpdests(&raw);
+                            Code::from_parts_unchecked(*hash, &raw, jd)
+                        }))
+                    })
+                    .collect();
+                (decoded, counts)
+            } else {
+                let raw_hashes: Vec<[u8; 32]> = missing.iter().map(|h| h.0).collect();
+                let io_start = measure_io.then(std::time::Instant::now);
+                let raw_results = rv
+                    .get_raw_codes_batch_typed(&raw_hashes)
+                    .unwrap_or_default();
+                let counts = io_start.map_or(BatchReadCounts::ZERO, |start| {
+                    BatchReadCounts::from_batch(start.elapsed(), raw_hashes.len())
+                });
+                let decoded: Vec<Result<Option<Code>, StoreError>> = missing
+                    .par_iter()
+                    .zip(raw_results.into_par_iter())
+                    .map(|(hash, raw_res)| {
+                        raw_res.map(|opt| {
+                            opt.map(|raw| {
+                                let jd = Code::compute_jumpdests(&raw);
+                                Code::from_parts_unchecked(*hash, &raw, jd)
+                            })
+                        })
+                    })
+                    .collect();
+                (decoded, counts)
+            }
+        } else if let Some(shard_count) = shard_count {
             let chunk = missing.len().div_ceil(shard_count);
             // A panicked shard becomes an `Err` per key it covered, keeping the results
             // aligned with `missing` and leaving the caller's best-effort handling to decide.
@@ -4489,6 +4571,9 @@ impl Store {
             .contains(&code_hash)
         {
             return Ok(true);
+        }
+        if let Some(exists) = self.backend.contains_raw_code_typed(&code_hash.0) {
+            return Ok(exists);
         }
         // Check DB without copying the bytecode value into a Vec<u8>.
         self.backend
@@ -5833,6 +5918,129 @@ impl Store {
         self.apply_updates(update_batch, Some(parent_state_root))
     }
 
+    /// Returns `true` iff the underlying storage backend runs Format v2 Unified Inline-Merkle.
+    #[inline]
+    pub fn is_inline_merkle_v2(&self) -> bool {
+        self.backend.is_inline_merkle_v2()
+    }
+
+    /// Returns the current head `state_root` of a Format v2 Unified Inline-Merkle backend.
+    #[inline]
+    pub fn inline_merkle_v2_head_root(&self) -> Option<H256> {
+        self.backend.inline_merkle_v2_head_root()
+    }
+
+    /// Native zero-RLP head account lookup for Format v2 / typed backends.
+    #[inline]
+    pub fn get_flat_account_typed_head(
+        &self,
+        address: Address,
+    ) -> Result<Option<AccountState>, StoreError> {
+        let hashed = hash_address_fixed(&address);
+        if let Some(res) = self.backend.get_flat_account_typed(hashed.as_fixed_bytes()) {
+            return res;
+        }
+        Ok(None)
+    }
+
+    /// Commit flat `AccountUpdate`s directly to Format v2 Unified Inline-Merkle storage.
+    pub fn commit_flat_v2_block(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: H256,
+        parent_state_root: H256,
+        block_number: u64,
+        block_hash: H256,
+        updates: &[AccountUpdate],
+    ) -> Result<V2CommitOutput, StoreError> {
+        self.backend.commit_flat_v2_block(
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+            block_number,
+            block_hash,
+            updates,
+        )
+    }
+
+    /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping
+    /// dirty page prefetching & speculative contract `storage_root` hashing with EVM execution.
+    pub fn begin_inline_merkle_v2_session(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: H256,
+        parent_state_root: H256,
+        block_number: u64,
+        block_hash: H256,
+    ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        self.backend.begin_inline_merkle_v2_session(
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+            block_number,
+            block_hash,
+        )
+    }
+
+    /// Independently recompute and verify the durable Format v2 inline-Merkle state root.
+    pub fn verify_inline_merkle_v2(&self) -> Result<Option<H256>, StoreError> {
+        self.backend.verify_inline_merkle_v2()
+    }
+
+    /// Atomically roll back 1 block iff the current Format v2 head matches `(block_number,
+    /// block_hash, state_root)` and is still unsealed.
+    pub fn rollback_inline_merkle_v2_if_head(
+        &self,
+        block_number: u64,
+        block_hash: H256,
+        state_root: H256,
+    ) -> Result<bool, StoreError> {
+        self.backend
+            .rollback_inline_merkle_v2_if_head(block_number, block_hash, state_root)
+    }
+
+    /// Atomically bulk-load a sorted flat state at `(block_number, block_hash)` into an
+    /// inline-Merkle v2 backend via staging, verification, fsync, atomic rename, and hot-swap.
+    pub fn bulk_load_inline_merkle_v2(
+        &self,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+        verify_merkle_after_load: bool,
+        accounts: BulkAccountIter<'_>,
+        slot_opener: &dyn FlatStateSlotOpener,
+    ) -> Result<H256, StoreError> {
+        let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
+        self.backend.bulk_load_inline_merkle_v2(
+            block_number,
+            block_hash,
+            expected_state_root,
+            verify_merkle_after_load,
+            accounts,
+            slot_opener,
+        )
+    }
+
+    /// Visit every durable flat account in an inline-Merkle v2 backend.
+    pub fn visit_inline_merkle_v2_accounts(
+        &self,
+        visitor: &mut dyn FnMut(H256, AccountState) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        self.backend.visit_inline_merkle_v2_accounts(visitor)
+    }
+
+    /// Milestone 54: Cooperatively prewarm Format v2 inline-Merkle working sets
+    /// (`S3FifoPageCache`, `V2DeepAnchorCache`, `HotStorageBucketCache`) during the idle slot.
+    pub fn prewarm_merkle_working_set(
+        &self,
+        accounts: &[[u8; 32]],
+        slots: &[([u8; 32], [u8; 32])],
+        cancel: Option<&AtomicBool>,
+    ) -> (u64, bool) {
+        self.backend
+            .prewarm_merkle_working_set(accounts, slots, cancel)
+    }
+
     /// Compute `(parent_state_root, last_state_root, last_block_number,
     /// last_block_hash)` for a batch's trie update: the state root of the first
     /// block's parent, the last block's own state root, and the last block's
@@ -6075,7 +6283,19 @@ impl Store {
         info!(cache_bytes = code_cache_size, "sized bytecode cache");
         // In-memory stores serve tests and tools, which opt in to the flat state cache.
         if engine_type != EngineType::InMemory {
-            store.flat_state_cache_budget = flat_state_cache_budget_for(memory_limit);
+            store.flat_state_cache_budget = if let Ok(mib_str) =
+                std::env::var("ETHREXDB_FLAT_CACHE_MIB")
+                && let Ok(mib) = mib_str.trim().parse::<usize>()
+            {
+                let total = mib.saturating_mul(1024 * 1024);
+                let slot_bytes = (total * 3) / 4;
+                FlatStateCacheBudget {
+                    slot_bytes,
+                    account_bytes: total.saturating_sub(slot_bytes),
+                }
+            } else {
+                flat_state_cache_budget_for(memory_limit)
+            };
             info!(
                 detected_limit_bytes = ?memory_limit,
                 slot_bytes = store.flat_state_cache_budget.slot_bytes,
@@ -6162,6 +6382,17 @@ impl Store {
                 let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
                 rocksdb.drop_obsolete_cfs(&path);
                 let backend: Arc<dyn StorageBackend> = Arc::new(rocksdb);
+                Self::from_backend(
+                    backend,
+                    db_path,
+                    DB_COMMIT_THRESHOLD,
+                    config.persist_channel_capacity,
+                )
+            }
+            #[cfg(feature = "ethrexdb")]
+            EngineType::EthrexDbHybrid => {
+                let hybrid = EthrexDbHybridBackend::open(&path, config.rocksdb_block_cache_size)?;
+                let backend: Arc<dyn StorageBackend> = Arc::new(hybrid);
                 Self::from_backend(
                     backend,
                     db_path,
@@ -6257,15 +6488,20 @@ impl Store {
             raw_stashed_hashes,
         ) = {
             let tx = backend.begin_read()?;
-            let last_written = tx
-                .get(MISC_VALUES, "last_written".as_bytes())?
-                .unwrap_or_else(|| vec![0u8; 64]);
-            let fkv_is_complete = last_written == [0xff];
+            let is_v2 = backend.is_inline_merkle_v2();
+            let last_written = if is_v2 {
+                vec![0xff]
+            } else {
+                tx.get(MISC_VALUES, "last_written".as_bytes())?
+                    .unwrap_or_else(|| vec![0u8; 64])
+            };
+            let fkv_is_complete = is_v2 || last_written == [0xff];
             let fkv_wipe_clean_raw = tx.get(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY)?;
-            let fkv_is_wipe_clean = fkv_is_complete
-                && fkv_wipe_clean_raw
-                    .as_deref()
-                    .is_some_and(|v| v == [FKV_WIPE_CLEAN_VERSION]);
+            let fkv_is_wipe_clean = is_v2
+                || (fkv_is_complete
+                    && fkv_wipe_clean_raw
+                        .as_deref()
+                        .is_some_and(|v| v == [FKV_WIPE_CLEAN_VERSION]));
             let has_deep_reorg_marker = tx.get(MISC_VALUES, DEEP_REORG_MARKER_KEY)?.is_some();
             // Upgraded legacy databases have `last_written == [0xff]` with no version marker and
             // park `flatkeyvalue_generator` on boot instead of running an intrusive multi-hour
@@ -6478,29 +6714,37 @@ impl Store {
                             }
                         }
                         // Build + install the trie layer; clear the read gate.
-                        let needs_durable_stash_clear = match apply_trie_phase1(
-                            persist_backend.as_ref(),
-                            &persist_trie_cache,
-                            &persist_pending_roots,
-                            &persist_stashed_accepted,
-                            bp.parent_state_root,
-                            bp.child_state_root,
-                            bp.block_number,
-                            bp.block_hash,
-                            bp.account_updates,
-                            bp.storage_updates,
-                            bp.wiped_storages,
-                        ) {
-                            Ok(needs_clear) => needs_clear,
-                            Err(err) => {
-                                error!("persist worker trie phase-1 failed: {err}");
-                                drop(finished.take());
-                                if let Some(ack) = bp.ack {
-                                    let _ = ack.send(Err(err));
-                                } else {
-                                    record_flush_error(&persist_last_flush_error, err);
+                        // Format v2 Unified Inline-Merkle commits state + anchors atomically via
+                        // `commit_flat_v2_block`, so skip trie diff-layer construction & flush!
+                        let is_v2 = persist_backend.is_inline_merkle_v2();
+                        let needs_durable_stash_clear = if is_v2 {
+                            persist_pending_roots.clear(bp.child_state_root);
+                            false
+                        } else {
+                            match apply_trie_phase1(
+                                persist_backend.as_ref(),
+                                &persist_trie_cache,
+                                &persist_pending_roots,
+                                &persist_stashed_accepted,
+                                bp.parent_state_root,
+                                bp.child_state_root,
+                                bp.block_number,
+                                bp.block_hash,
+                                bp.account_updates,
+                                bp.storage_updates,
+                                bp.wiped_storages,
+                            ) {
+                                Ok(needs_clear) => needs_clear,
+                                Err(err) => {
+                                    error!("persist worker trie phase-1 failed: {err}");
+                                    drop(finished.take());
+                                    if let Some(ack) = bp.ack {
+                                        let _ = ack.send(Err(err));
+                                    } else {
+                                        record_flush_error(&persist_last_flush_error, err);
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
                         };
                         // Flush block data + commit bottom trie layer when due.
@@ -6523,6 +6767,9 @@ impl Store {
                             Ok(())
                         })
                         .and_then(|_| {
+                            if is_v2 {
+                                return Ok(());
+                            }
                             commit_trie_if_due(
                                 persist_backend.as_ref(),
                                 &persist_trie_cache,
@@ -7306,6 +7553,75 @@ impl Store {
         &self,
         genesis_accounts: BTreeMap<Address, GenesisAccount>,
     ) -> Result<H256, StoreError> {
+        self.setup_genesis_state_trie_for_block(genesis_accounts, 0, H256::zero(), None)
+            .await
+    }
+
+    async fn setup_genesis_state_trie_for_block(
+        &self,
+        genesis_accounts: BTreeMap<Address, GenesisAccount>,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+    ) -> Result<H256, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            struct GenesisSlotOpener(BTreeMap<H256, Vec<(H256, U256)>>);
+            impl FlatStateSlotOpener for GenesisSlotOpener {
+                fn open_slots<'a>(
+                    &'a self,
+                    account_hash: H256,
+                ) -> Result<BulkSlotIter<'a>, StoreError> {
+                    let iter = self
+                        .0
+                        .get(&account_hash)
+                        .into_iter()
+                        .flat_map(|slots| slots.iter().copied())
+                        .map(Ok);
+                    Ok(Box::new(iter))
+                }
+            }
+
+            let mut sorted_accounts: BTreeMap<H256, AccountState> = BTreeMap::new();
+            let mut sorted_slots: BTreeMap<H256, Vec<(H256, U256)>> = BTreeMap::new();
+            for (address, account) in genesis_accounts {
+                let hashed_address = hash_address_fixed(&address);
+                let code = Code::from_bytecode(account.code, &NativeCrypto);
+                let code_hash = code.hash;
+                if code_hash != *ethrex_common::constants::EMPTY_KECCAK_HASH {
+                    self.add_account_code(code).await?;
+                }
+                let mut slots: Vec<(H256, U256)> = account
+                    .storage
+                    .into_iter()
+                    .filter(|(_, v)| !v.is_zero())
+                    .map(|(k, v)| (H256::from(hash_key_fixed(&H256(k.to_big_endian()))), v))
+                    .collect();
+                slots.sort_unstable_by_key(|(s, _)| *s);
+                slots.dedup_by_key(|(s, _)| *s);
+                if !slots.is_empty() {
+                    sorted_slots.insert(hashed_address, slots);
+                }
+                sorted_accounts.insert(
+                    hashed_address,
+                    AccountState {
+                        nonce: account.nonce,
+                        balance: account.balance,
+                        storage_root: EMPTY_TRIE_HASH,
+                        code_hash,
+                    },
+                );
+            }
+            let opener = GenesisSlotOpener(sorted_slots);
+            let accounts_iter: BulkAccountIter<'_> = Box::new(sorted_accounts.into_iter().map(Ok));
+            return self.bulk_load_inline_merkle_v2(
+                block_number,
+                block_hash,
+                expected_state_root,
+                true,
+                accounts_iter,
+                &opener,
+            );
+        }
         let mut storage_trie_nodes = vec![];
         let mut genesis_state_trie = self.open_direct_state_trie(EMPTY_TRIE_HASH)?;
         for (address, account) in genesis_accounts {
@@ -7629,7 +7945,14 @@ impl Store {
         }
         // Store genesis accounts
         // TODO: Should we use this root instead of computing it before the block hash check?
-        let genesis_state_root = self.setup_genesis_state_trie(genesis.alloc).await?;
+        let genesis_state_root = self
+            .setup_genesis_state_trie_for_block(
+                genesis.alloc,
+                genesis_block_number,
+                genesis_hash,
+                Some(genesis_block.header.state_root),
+            )
+            .await?;
         debug_assert_eq!(genesis_state_root, genesis_block.header.state_root);
 
         // Store genesis block
@@ -7810,20 +8133,31 @@ impl Store {
             {
                 return decoded;
             }
-            let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
             let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                 .then(std::time::Instant::now);
             let mut io_elapsed = None;
-            let _ = ctx
+            let decoded = if let Some(res) = ctx
                 .read_view
-                .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
-                    if let Some(start) = io_start {
-                        io_elapsed = Some(start.elapsed());
-                    }
-                    if !bytes.is_empty() {
-                        decoded = U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
-                    }
-                })?;
+                .get_flat_storage_typed(account_hash.as_fixed_bytes(), &hashed_key)
+            {
+                if let Some(start) = io_start {
+                    io_elapsed = Some(start.elapsed());
+                }
+                res
+            } else {
+                let mut d: Result<Option<U256>, StoreError> = Ok(None);
+                let _ =
+                    ctx.read_view
+                        .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
+                            if let Some(start) = io_start {
+                                io_elapsed = Some(start.elapsed());
+                            }
+                            if !bytes.is_empty() {
+                                d = U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
+                            }
+                        })?;
+                d
+            };
             if let Some(start) = io_start {
                 ethrex_common::utils::backend_read_metrics::record_duration(
                     io_elapsed.unwrap_or_else(|| start.elapsed()),
@@ -8195,22 +8529,33 @@ impl Store {
                 }) {
                     return decoded;
                 }
-                let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
                 let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                     .then(std::time::Instant::now);
                 let mut io_elapsed = None;
-                let _ = self
+                let decoded = if let Some(res) = self
                     .backend
-                    .get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
-                        if let Some(start) = io_start {
-                            io_elapsed = Some(start.elapsed());
-                        }
-                        if !bytes.is_empty() {
-                            decoded = AccountState::decode(bytes)
-                                .map(Some)
-                                .map_err(StoreError::RLPDecode);
-                        }
-                    })?;
+                    .get_flat_account_typed(hashed_address.as_fixed_bytes())
+                {
+                    if let Some(start) = io_start {
+                        io_elapsed = Some(start.elapsed());
+                    }
+                    res
+                } else {
+                    let mut d: Result<Option<AccountState>, StoreError> = Ok(None);
+                    let _ =
+                        self.backend
+                            .get_pinned_with(ACCOUNT_FLATKEYVALUE, &key, &mut |bytes| {
+                                if let Some(start) = io_start {
+                                    io_elapsed = Some(start.elapsed());
+                                }
+                                if !bytes.is_empty() {
+                                    d = AccountState::decode(bytes)
+                                        .map(Some)
+                                        .map_err(StoreError::RLPDecode);
+                                }
+                            })?;
+                    d
+                };
                 if let Some(start) = io_start {
                     ethrex_common::utils::backend_read_metrics::record_duration(
                         io_elapsed.unwrap_or_else(|| start.elapsed()),
@@ -8348,6 +8693,29 @@ impl Store {
             return Ok((vec![None; addresses.len()], BatchReadCounts::ZERO));
         }
 
+        // Fast path for Format v2 Unified Inline-Merkle: no trie diff layers or 65B nibble keys,
+        // hash each address once and batch-fetch typed rows directly from ethrexdb!
+        if self.backend.is_inline_merkle_v2() && flat_bound && read_view.supports_typed_flat_reads()
+        {
+            let mut hashed_addrs: Vec<[u8; 32]> = Vec::with_capacity(addresses.len());
+            for addr in addresses {
+                hashed_addrs.push(hash_address_fixed(addr).0);
+            }
+            let io_start = measure_io.then(std::time::Instant::now);
+            let mut results: Vec<Option<AccountState>> = Vec::with_capacity(addresses.len());
+            if let Some(batch) = read_view.multi_get_flat_accounts_typed(&hashed_addrs) {
+                for res in batch {
+                    results.push(res?);
+                }
+            } else {
+                results.resize(addresses.len(), None);
+            }
+            let counts = io_start.map_or(BatchReadCounts::ZERO, |start| {
+                BatchReadCounts::from_batch(start.elapsed(), hashed_addrs.len())
+            });
+            return Ok((results, counts));
+        }
+
         let mut results: Vec<Option<AccountState>> = vec![None; addresses.len()];
         // Per-address leaf paths (nibbles + leaf flag). Fixed 65 bytes on the stack/Vec
         // with zero per-address heap allocations.
@@ -8403,33 +8771,39 @@ impl Store {
 
         let mut read_counts = BatchReadCounts::ZERO;
         if !fkv_indices.is_empty() {
-            // Sort by the prefixed (hashed-order) key so adjacent accounts land
-            // in the same RocksDB data blocks, then read the sorted keys in
-            // contiguous shards concurrently. A single `multi_get` runs the whole
-            // batch at queue depth 1 (async_io is off), which on a cold account-
-            // heavy block serializes thousands of random reads (coldbench: ~13x
-            // slower than this sharded path). Mirrors the storage FKV batch.
-            fkv_indices.sort_unstable_by(|&a, &b| leaf_paths[a].cmp(&leaf_paths[b]));
-            let decode_account = |bytes: &[u8]| {
-                if bytes.is_empty() {
-                    Ok(None)
-                } else {
-                    AccountState::decode(bytes)
-                        .map(Some)
-                        .map_err(StoreError::RLPDecode)
+            if read_view.supports_typed_flat_reads() {
+                let mut hashed_addrs: Vec<[u8; 32]> = Vec::with_capacity(fkv_indices.len());
+                for &idx in &fkv_indices {
+                    hashed_addrs.push(hash_address_fixed(&addresses[idx]).0);
                 }
-            };
-            let fkv_counts = sharded_flat_multi_get_into(
-                read_view,
-                ACCOUNT_FLATKEYVALUE,
-                &leaf_paths,
-                &fkv_indices,
-                &mut results,
-                measure_io,
-                "account prefetch",
-                decode_account,
-            )?;
-            read_counts = read_counts.merge(fkv_counts);
+                if let Some(batch) = read_view.multi_get_flat_accounts_typed(&hashed_addrs) {
+                    for (&idx, res) in fkv_indices.iter().zip(batch) {
+                        results[idx] = res?;
+                    }
+                }
+            } else {
+                fkv_indices.sort_unstable_by(|&a, &b| leaf_paths[a].cmp(&leaf_paths[b]));
+                let decode_account = |bytes: &[u8]| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        AccountState::decode(bytes)
+                            .map(Some)
+                            .map_err(StoreError::RLPDecode)
+                    }
+                };
+                let fkv_counts = sharded_flat_multi_get_into(
+                    read_view,
+                    ACCOUNT_FLATKEYVALUE,
+                    &leaf_paths,
+                    &fkv_indices,
+                    &mut results,
+                    measure_io,
+                    "account prefetch",
+                    decode_account,
+                )?;
+                read_counts = read_counts.merge(fkv_counts);
+            }
         }
 
         if !trie_indices.is_empty() {
@@ -8656,6 +9030,38 @@ impl Store {
         }
 
         let mut results: Vec<Option<U256>> = vec![None; slots.len()];
+        // Fast path for Format v2 Unified Inline-Merkle: skip 131B nibble key expansion,
+        // `trie_cache` probes, and double-keccak — hash each non-empty slot once!
+        if self.backend.is_inline_merkle_v2()
+            && flat_bound
+            && storage_flat_trusted
+            && read_view.supports_typed_flat_reads()
+        {
+            let mut results: Vec<Option<U256>> = vec![None; slots.len()];
+            let mut query_indices: Vec<usize> = Vec::with_capacity(slots.len());
+            let mut pairs: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(slots.len());
+            for (i, &(account_hash, storage_root, slot)) in slots.iter().enumerate() {
+                if storage_root == EMPTY_TRIE_HASH {
+                    continue;
+                }
+                query_indices.push(i);
+                pairs.push((account_hash.0, hash_key_fixed(&slot)));
+            }
+            if pairs.is_empty() {
+                return Ok((results, BatchReadCounts::ZERO));
+            }
+            let io_start = measure_io.then(std::time::Instant::now);
+            if let Some(batch) = read_view.multi_get_flat_storage_typed(&pairs) {
+                for (&idx, res) in query_indices.iter().zip(batch) {
+                    results[idx] = res?;
+                }
+            }
+            let counts = io_start.map_or(BatchReadCounts::ZERO, |start| {
+                BatchReadCounts::from_batch(start.elapsed(), pairs.len())
+            });
+            return Ok((results, counts));
+        }
+
         // Per-slot prefixed FKV leaf paths, fixed 131 bytes: 64 account-hash
         // nibbles + 1 (account leaf flag) + 1 (separator) + 64 hashed-slot
         // nibbles + 1 (storage leaf flag). Zero per-slot heap allocations.
@@ -8725,40 +9131,39 @@ impl Store {
 
         let mut read_counts = BatchReadCounts::ZERO;
         if !fkv_indices.is_empty() {
-            // Sort the FKV batch by the prefixed (hashed-order) key so adjacent
-            // slots land in the same 4KB RocksDB data blocks. This is the whole
-            // point of the batch: it removes the random-order amplification of
-            // issuing one point lookup per slot in execution order.
-            fkv_indices.sort_unstable_by(|&a, &b| leaf_paths[a].cmp(&leaf_paths[b]));
-            // Sharded parallel `multi_get_pinned_with`. Even when `rocksdb-io-uring` enables
-            // per-SST `MultiRead`, a single `multi_get` without cross-SST `async_io`
-            // coroutines (and all reads without `rocksdb-io-uring`) serializes across SST
-            // files and levels, which on a cold NVMe is read-latency-bound. Splitting the
-            // SORTED unique keys into contiguous shards read by the registered `shard-read`
-            // threads keeps per-shard block sharing while issuing shards concurrently across
-            // SSTs and decoding from RocksDB pinned slices. A batch of one shard runs directly
-            // via `read_view.multi_get_pinned_with` without shard-pool handoff (using pinned
-            // slices inline/point-read, or the RocksDB read pool on unregistered threads with
-            // 3–16 distinct keys under `rocksdb-io-uring`), writing decoded `U256`s straight
-            // into `results`. All shards share one read view (one snapshot) for consistency.
-            let decode_slot = |bytes: &[u8]| {
-                if bytes.is_empty() {
-                    Ok(None)
-                } else {
-                    U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
+            if read_view.supports_typed_flat_reads() {
+                let mut pairs: Vec<([u8; 32], [u8; 32])> = Vec::with_capacity(fkv_indices.len());
+                for &idx in &fkv_indices {
+                    let (account_hash, _storage_root, slot) = slots[idx];
+                    let hashed_slot = hash_key_fixed(&slot);
+                    pairs.push((account_hash.0, hashed_slot));
                 }
-            };
-            let fkv_counts = sharded_flat_multi_get_into(
-                read_view,
-                STORAGE_FLATKEYVALUE,
-                &leaf_paths,
-                &fkv_indices,
-                &mut results,
-                measure_io,
-                "storage prefetch",
-                decode_slot,
-            )?;
-            read_counts = read_counts.merge(fkv_counts);
+                if let Some(batch) = read_view.multi_get_flat_storage_typed(&pairs) {
+                    for (&idx, res) in fkv_indices.iter().zip(batch) {
+                        results[idx] = res?;
+                    }
+                }
+            } else {
+                fkv_indices.sort_unstable_by(|&a, &b| leaf_paths[a].cmp(&leaf_paths[b]));
+                let decode_slot = |bytes: &[u8]| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
+                    }
+                };
+                let fkv_counts = sharded_flat_multi_get_into(
+                    read_view,
+                    STORAGE_FLATKEYVALUE,
+                    &leaf_paths,
+                    &fkv_indices,
+                    &mut results,
+                    measure_io,
+                    "storage prefetch",
+                    decode_slot,
+                )?;
+                read_counts = read_counts.merge(fkv_counts);
+            }
         }
 
         if !trie_indices.is_empty() {
@@ -10754,6 +11159,9 @@ impl Store {
         if state_root == EMPTY_TRIE_HASH {
             return Ok(true);
         }
+        if self.backend.is_inline_merkle_v2() {
+            return Ok(self.backend.inline_merkle_v2_has_root(state_root));
+        }
         self.can_extend_state_root(state_root)
     }
 
@@ -10766,6 +11174,9 @@ impl Store {
     /// empty state is always readable in isolation, executing a fork child against it without a
     /// reorg overlay would install an unreachable layer that cannot be extended or flushed.
     pub fn can_extend_state_root(&self, state_root: H256) -> Result<bool, StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            return Ok(self.backend.inline_merkle_v2_can_extend_root(state_root));
+        }
         // Snapshot-free fast path: when no commit is in progress (even generation) and
         // `disk_state_root` is cached, verify reachability & presence purely under
         // `trie_cache.read()` and re-check `trie_commits.generation()` (0 RocksDB snapshots,
@@ -11014,6 +11425,42 @@ impl Store {
     ) -> Result<PinStateOutcome, StoreError> {
         if should_stop.is_some_and(|f| f()) {
             return Ok(PinStateOutcome::Cancelled);
+        }
+        if self.backend.is_inline_merkle_v2() {
+            let allowed = if require_extendable {
+                self.backend.inline_merkle_v2_can_extend_root(state_root)
+            } else {
+                self.backend.inline_merkle_v2_has_root(state_root)
+            };
+            if allowed {
+                let read_view = self.backend.begin_snapshot_read_at_state_root(state_root)?;
+                let cache = self
+                    .trie_cache
+                    .read()
+                    .map_err(|_| StoreError::LockError)?
+                    .clone();
+                let pinned_root = cache.pin_root(state_root);
+                let state_trie = Trie::new_temp();
+                return Ok(PinStateOutcome::Ready(Box::new(PinnedState {
+                    id: NEXT_PINNED_STATE_ID.fetch_add(1, Ordering::Relaxed),
+                    state_root,
+                    read_view,
+                    cache,
+                    pinned_root,
+                    last_written: vec![0xff; 64],
+                    flat_bound: true,
+                    fkv_complete: true,
+                    storage_flat_trusted: true,
+                    fkv_table_gen: self.fkv_table_gen.load(Ordering::Acquire),
+                    commit_generation: 0,
+                    live_reads_safe: true,
+                    state_trie,
+                    reads: None,
+                })));
+            }
+            if state_root != EMPTY_TRIE_HASH || require_extendable {
+                return Ok(PinStateOutcome::Unavailable);
+            }
         }
         // For read-only callers (`!require_extendable`), the empty state is always readable in
         // isolation; never consult flat-KV tables or non-empty disk layers for it.
@@ -11682,6 +12129,9 @@ impl Store {
     }
 
     pub fn generate_flatkeyvalue(&self) -> Result<(), StoreError> {
+        if self.backend.is_inline_merkle_v2() {
+            return Ok(());
+        }
         self.flatkeyvalue_control_tx
             .send(FKVGeneratorControlMessage::Continue)
             .map_err(|_| StoreError::Custom("FlatKeyValue thread disconnected.".to_string()))
@@ -14000,9 +14450,24 @@ impl StateView {
         if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
             return Ok(account);
         }
-        let account =
-            if pinned.flat_bound && pinned.fkv_complete && !pinned.pinned_root.overlay_serves() {
-                let hashed_address = hash_address_fixed(&address);
+        let account = if pinned.flat_bound
+            && pinned.fkv_complete
+            && !pinned.pinned_root.overlay_serves()
+        {
+            let hashed_address = hash_address_fixed(&address);
+            if self.store.is_inline_merkle_v2() {
+                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                    .then(std::time::Instant::now);
+                let decoded = pinned
+                    .read_view
+                    .get_flat_account_typed(hashed_address.as_fixed_bytes())
+                    .transpose()?
+                    .flatten();
+                if let Some(start) = io_start {
+                    ethrex_common::utils::backend_read_metrics::record_duration(start.elapsed());
+                }
+                decoded
+            } else {
                 let key = account_leaf_key(&hashed_address);
                 if let Some(decoded) = pinned.pinned_root.get_with(&key, |bytes| {
                     if bytes.is_empty() {
@@ -14015,24 +14480,35 @@ impl StateView {
                 }) {
                     decoded?
                 } else {
-                    let mut decoded: Result<Option<AccountState>, StoreError> = Ok(None);
                     let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                         .then(std::time::Instant::now);
                     let mut io_elapsed = None;
-                    let _ = pinned.read_view.get_pinned_with(
-                        ACCOUNT_FLATKEYVALUE,
-                        &key,
-                        &mut |bytes| {
-                            if let Some(start) = io_start {
-                                io_elapsed = Some(start.elapsed());
-                            }
-                            if !bytes.is_empty() {
-                                decoded = AccountState::decode(bytes)
-                                    .map(Some)
-                                    .map_err(StoreError::RLPDecode);
-                            }
-                        },
-                    )?;
+                    let decoded = if let Some(res) = pinned
+                        .read_view
+                        .get_flat_account_typed(hashed_address.as_fixed_bytes())
+                    {
+                        if let Some(start) = io_start {
+                            io_elapsed = Some(start.elapsed());
+                        }
+                        res
+                    } else {
+                        let mut d: Result<Option<AccountState>, StoreError> = Ok(None);
+                        let _ = pinned.read_view.get_pinned_with(
+                            ACCOUNT_FLATKEYVALUE,
+                            &key,
+                            &mut |bytes| {
+                                if let Some(start) = io_start {
+                                    io_elapsed = Some(start.elapsed());
+                                }
+                                if !bytes.is_empty() {
+                                    d = AccountState::decode(bytes)
+                                        .map(Some)
+                                        .map_err(StoreError::RLPDecode);
+                                }
+                            },
+                        )?;
+                        d
+                    };
                     if let Some(start) = io_start {
                         ethrex_common::utils::backend_read_metrics::record_duration(
                             io_elapsed.unwrap_or_else(|| start.elapsed()),
@@ -14040,10 +14516,11 @@ impl StateView {
                     }
                     decoded?
                 }
-            } else {
-                self.store
-                    .get_account_state_from_trie(&pinned.state_trie, address)?
-            };
+            }
+        } else {
+            self.store
+                .get_account_state_from_trie(&pinned.state_trie, address)?
+        };
         if let Some(reads) = reads {
             reads.remember_account(address, account);
         }
@@ -15182,42 +15659,69 @@ impl StateView {
             && !pinned.pinned_root.overlay_serves()
         {
             let hashed_key = hash_key_fixed(&storage_key);
-            let key = prefixed_storage_leaf_key(&hashed_address, &hashed_key);
-            if let Some(decoded) =
-                pinned
-                    .pinned_root
-                    .get_storage_slot_with(hashed_address, &key, |bytes| {
-                        if bytes.is_empty() {
-                            Ok(None)
-                        } else {
-                            U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
-                        }
-                    })
-            {
-                decoded?
-            } else {
-                let mut decoded: Result<Option<U256>, StoreError> = Ok(None);
+            if self.store.is_inline_merkle_v2() {
                 let io_start = ethrex_common::utils::backend_read_metrics::is_active()
                     .then(std::time::Instant::now);
-                let mut io_elapsed = None;
-                let _ =
-                    pinned
-                        .read_view
-                        .get_pinned_with(STORAGE_FLATKEYVALUE, &key, &mut |bytes| {
-                            if let Some(start) = io_start {
-                                io_elapsed = Some(start.elapsed());
-                            }
-                            if !bytes.is_empty() {
-                                decoded =
-                                    U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode);
-                            }
-                        })?;
+                let decoded = pinned
+                    .read_view
+                    .get_flat_storage_typed(hashed_address.as_fixed_bytes(), &hashed_key)
+                    .transpose()?
+                    .flatten();
                 if let Some(start) = io_start {
-                    ethrex_common::utils::backend_read_metrics::record_duration(
-                        io_elapsed.unwrap_or_else(|| start.elapsed()),
-                    );
+                    ethrex_common::utils::backend_read_metrics::record_duration(start.elapsed());
                 }
-                decoded?
+                decoded
+            } else {
+                let key = prefixed_storage_leaf_key(&hashed_address, &hashed_key);
+                if let Some(decoded) =
+                    pinned
+                        .pinned_root
+                        .get_storage_slot_with(hashed_address, &key, |bytes| {
+                            if bytes.is_empty() {
+                                Ok(None)
+                            } else {
+                                U256::decode(bytes).map(Some).map_err(StoreError::RLPDecode)
+                            }
+                        })
+                {
+                    decoded?
+                } else {
+                    let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                        .then(std::time::Instant::now);
+                    let mut io_elapsed = None;
+                    let decoded = if let Some(res) = pinned
+                        .read_view
+                        .get_flat_storage_typed(hashed_address.as_fixed_bytes(), &hashed_key)
+                    {
+                        if let Some(start) = io_start {
+                            io_elapsed = Some(start.elapsed());
+                        }
+                        res
+                    } else {
+                        let mut d: Result<Option<U256>, StoreError> = Ok(None);
+                        let _ = pinned.read_view.get_pinned_with(
+                            STORAGE_FLATKEYVALUE,
+                            &key,
+                            &mut |bytes| {
+                                if let Some(start) = io_start {
+                                    io_elapsed = Some(start.elapsed());
+                                }
+                                if !bytes.is_empty() {
+                                    d = U256::decode(bytes)
+                                        .map(Some)
+                                        .map_err(StoreError::RLPDecode);
+                                }
+                            },
+                        )?;
+                        d
+                    };
+                    if let Some(start) = io_start {
+                        ethrex_common::utils::backend_read_metrics::record_duration(
+                            io_elapsed.unwrap_or_else(|| start.elapsed()),
+                        );
+                    }
+                    decoded?
+                }
             }
         } else {
             let storage_last_written = if pinned.storage_flat_trusted {
