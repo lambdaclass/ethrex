@@ -381,12 +381,11 @@ impl OpcodeHandler for OpCallHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(geth_cost);
         }
 
-        // Resize memory and build calldata view in one pass.
-        let data = vm.current_call_frame.memory.resize_and_calldata_view(
-            new_memory_size,
-            args_offset,
-            args_len,
-        )?;
+        // Resize memory and build calldata view in one pass (skips borrow when already sized).
+        let data = vm
+            .current_call_frame
+            .memory
+            .resize_and_calldata_view_after_refresh(new_memory_size, args_offset, args_len)?;
 
         // Trace CALL operation.
         vm.tracer.enter(
@@ -400,14 +399,15 @@ impl OpcodeHandler for OpCallHandler {
 
         // Defer `Code::clone()` past all gas/capacity/depth/precompile/OutOfFund checks with
         // zero extra `db.codes` hash probes.
+        let is_precompile = !is_delegation_7702
+            && precompiles::is_precompile_with_moves(
+                &code_address,
+                fork,
+                vm.vm_type,
+                vm.db.precompile_moves.as_deref(),
+            );
         let skip_code_clone = vm.current_call_frame.depth >= 1024
-            || (!is_delegation_7702
-                && precompiles::is_precompile_with_moves(
-                    &code_address,
-                    fork,
-                    vm.vm_type,
-                    vm.db.precompile_moves.as_deref(),
-                ))
+            || is_precompile
             || (!value.is_zero()
                 && vm
                     .db
@@ -421,7 +421,7 @@ impl OpcodeHandler for OpCallHandler {
         };
 
         // Generic call.
-        vm.generic_call(
+        vm.generic_call_inner(
             gas_limit,
             value,
             vm.current_call_frame.to,
@@ -433,7 +433,7 @@ impl OpcodeHandler for OpCallHandler {
             return_offset,
             return_len,
             bytecode,
-            is_delegation_7702,
+            is_precompile,
             needs_state_gas,
             None,
         )
@@ -564,12 +564,11 @@ impl OpcodeHandler for OpCallCodeHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(geth_cost);
         }
 
-        // Resize memory and build calldata view in one pass.
-        let data = vm.current_call_frame.memory.resize_and_calldata_view(
-            new_memory_size,
-            args_offset,
-            args_len,
-        )?;
+        // Resize memory and build calldata view in one pass (skips borrow when already sized).
+        let data = vm
+            .current_call_frame
+            .memory
+            .resize_and_calldata_view_after_refresh(new_memory_size, args_offset, args_len)?;
 
         // Trace CALL operation.
         vm.tracer.enter(
@@ -581,14 +580,15 @@ impl OpcodeHandler for OpCallCodeHandler {
             &data,
         )?;
 
+        let is_precompile = !is_delegation_7702
+            && precompiles::is_precompile_with_moves(
+                &code_address,
+                fork,
+                vm.vm_type,
+                vm.db.precompile_moves.as_deref(),
+            );
         let skip_code_clone = vm.current_call_frame.depth >= 1024
-            || (!is_delegation_7702
-                && precompiles::is_precompile_with_moves(
-                    &code_address,
-                    fork,
-                    vm.vm_type,
-                    vm.db.precompile_moves.as_deref(),
-                ))
+            || is_precompile
             || (!value.is_zero()
                 && vm
                     .db
@@ -602,7 +602,7 @@ impl OpcodeHandler for OpCallCodeHandler {
         };
 
         // Generic call.
-        vm.generic_call(
+        vm.generic_call_inner(
             gas_limit,
             value,
             vm.current_call_frame.to,
@@ -614,7 +614,7 @@ impl OpcodeHandler for OpCallCodeHandler {
             return_offset,
             return_len,
             bytecode,
-            is_delegation_7702,
+            is_precompile,
             false,
             Some(address),
         )
@@ -726,12 +726,11 @@ impl OpcodeHandler for OpDelegateCallHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(geth_cost);
         }
 
-        // Resize memory and build calldata view in one pass.
-        let data = vm.current_call_frame.memory.resize_and_calldata_view(
-            new_memory_size,
-            args_offset,
-            args_len,
-        )?;
+        // Resize memory and build calldata view in one pass (skips borrow when already sized).
+        let data = vm
+            .current_call_frame
+            .memory
+            .resize_and_calldata_view_after_refresh(new_memory_size, args_offset, args_len)?;
 
         // Trace CALL operation.
         // In this trace the `from` is the current contract, we don't want the `from` to be,
@@ -745,14 +744,14 @@ impl OpcodeHandler for OpDelegateCallHandler {
             &data,
         )?;
 
-        let skip_code_clone = vm.current_call_frame.depth >= 1024
-            || (!is_delegation_7702
-                && precompiles::is_precompile_with_moves(
-                    &code_address,
-                    fork,
-                    vm.vm_type,
-                    vm.db.precompile_moves.as_deref(),
-                ));
+        let is_precompile = !is_delegation_7702
+            && precompiles::is_precompile_with_moves(
+                &code_address,
+                fork,
+                vm.vm_type,
+                vm.db.precompile_moves.as_deref(),
+            );
+        let skip_code_clone = vm.current_call_frame.depth >= 1024 || is_precompile;
         let bytecode = if skip_code_clone {
             None
         } else {
@@ -760,7 +759,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
         };
 
         // Generic call.
-        vm.generic_call(
+        vm.generic_call_inner(
             gas_limit,
             vm.current_call_frame.msg_value,
             vm.current_call_frame.msg_sender,
@@ -772,7 +771,7 @@ impl OpcodeHandler for OpDelegateCallHandler {
             return_offset,
             return_len,
             bytecode,
-            is_delegation_7702,
+            is_precompile,
             false,
             None,
         )
@@ -884,12 +883,11 @@ impl OpcodeHandler for OpStaticCallHandler {
             vm.opcode_tracer.last_opcode_gas_cost = Some(geth_cost);
         }
 
-        // Resize memory and build calldata view in one pass.
-        let data = vm.current_call_frame.memory.resize_and_calldata_view(
-            new_memory_size,
-            args_offset,
-            args_len,
-        )?;
+        // Resize memory and build calldata view in one pass (skips borrow when already sized).
+        let data = vm
+            .current_call_frame
+            .memory
+            .resize_and_calldata_view_after_refresh(new_memory_size, args_offset, args_len)?;
 
         // Trace CALL operation.
         vm.tracer.enter(
@@ -901,14 +899,14 @@ impl OpcodeHandler for OpStaticCallHandler {
             &data,
         )?;
 
-        let skip_code_clone = vm.current_call_frame.depth >= 1024
-            || (!is_delegation_7702
-                && precompiles::is_precompile_with_moves(
-                    &address,
-                    fork,
-                    vm.vm_type,
-                    vm.db.precompile_moves.as_deref(),
-                ));
+        let is_precompile = !is_delegation_7702
+            && precompiles::is_precompile_with_moves(
+                &address,
+                fork,
+                vm.vm_type,
+                vm.db.precompile_moves.as_deref(),
+            );
+        let skip_code_clone = vm.current_call_frame.depth >= 1024 || is_precompile;
         let bytecode = if skip_code_clone {
             None
         } else {
@@ -916,19 +914,19 @@ impl OpcodeHandler for OpStaticCallHandler {
         };
 
         // Generic call.
-        vm.generic_call(
+        vm.generic_call_inner(
             gas_limit,
             U256::zero(),
             vm.current_call_frame.to,
             address,
             address,
-            true,
+            false,
             true,
             data,
             return_offset,
             return_len,
             bytecode,
-            is_delegation_7702,
+            is_precompile,
             false,
             None,
         )
@@ -1537,6 +1535,47 @@ impl<'a> VM<'a> {
         new_account_charged: bool,
         callcode_target: Option<Address>,
     ) -> Result<OpcodeResult, VMError> {
+        let is_precompile = !is_delegation_7702 && self.address_is_precompile(&code_address);
+        self.generic_call_inner(
+            gas_limit,
+            value,
+            msg_sender,
+            to,
+            code_address,
+            should_transfer_value,
+            is_static,
+            calldata,
+            ret_offset,
+            ret_size,
+            bytecode,
+            is_precompile,
+            new_account_charged,
+            callcode_target,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inlined for performance, many args needed"
+    )]
+    #[inline(always)]
+    fn generic_call_inner(
+        &mut self,
+        gas_limit: u64,
+        value: U256,
+        msg_sender: Address,
+        to: Address,
+        code_address: Address,
+        should_transfer_value: bool,
+        is_static: bool,
+        calldata: CallData,
+        ret_offset: usize,
+        ret_size: usize,
+        bytecode: Option<Code>,
+        is_precompile: bool,
+        new_account_charged: bool,
+        callcode_target: Option<Address>,
+    ) -> Result<OpcodeResult, VMError> {
         self.current_call_frame.sub_return_data.clear();
 
         // Validate sender has enough value
@@ -1565,7 +1604,7 @@ impl<'a> VM<'a> {
             return Ok(OpcodeResult::Continue);
         }
 
-        if self.address_is_precompile(&code_address) && !is_delegation_7702 {
+        if is_precompile {
             // Record precompile address touch for BAL per EIP-7928
             if let Some(recorder) = self.db.bal_recorder.as_mut() {
                 recorder.record_touched_address(code_address);
@@ -1731,7 +1770,8 @@ impl<'a> VM<'a> {
                     // Transfer value BEFORE pushing `SUCCESS` onto the stack or writing return bytes,
                     // recording a journal checkpoint so any partial sender debit rolls back cleanly if
                     // the transfer or a later fallible settlement step fails.
-                    if should_transfer_value && ctx_result.is_success() {
+                    let has_value_transfer = should_transfer_value && !value.is_zero();
+                    if has_value_transfer && ctx_result.is_success() {
                         guard.transfer_checkpoint =
                             Some(guard.vm.state_journal.checkpoint(
                                 guard.vm.db.bal_recorder.as_ref().map(|r| r.checkpoint()),
@@ -1767,7 +1807,7 @@ impl<'a> VM<'a> {
                     // EIP-7708 / traceTransfers: emit transfer logs before `tracer.exit_context`,
                     // checkpointing substate logs + tracer so rollback undoes them if `exit_context`
                     // fails.
-                    if should_transfer_value && ctx_result.is_success() {
+                    if has_value_transfer && ctx_result.is_success() {
                         guard.saved_logs_len = Some(guard.vm.substate.total_logs_len());
                         guard.saved_tracer_checkpoint = Some(guard.vm.tracer.checkpoint());
                         guard
@@ -1815,6 +1855,9 @@ impl<'a> VM<'a> {
 
             match settle_res {
                 Ok(()) => {
+                    if let Some(cp) = guard.transfer_checkpoint.take() {
+                        guard.vm.state_journal.commit_bal_checkpoint(cp);
+                    }
                     guard.completed = true;
                 }
                 Err(err) => {
@@ -1857,8 +1900,17 @@ impl<'a> VM<'a> {
                 self.repay_state_gas_spill()?;
             }
         } else {
-            // Create BAL checkpoint before entering nested call for potential revert per EIP-7928
-            let bal_checkpoint = self.db.bal_recorder.as_ref().map(|r| r.checkpoint());
+            // Create BAL checkpoint before entering nested call for potential revert per EIP-7928.
+            // Static calls outside EIP-8141 frame txs with no nonzero value transfer cannot mutate
+            // state (only BAL reads/touches, which `restore` preserves anyway), so skip capturing
+            // a BAL write checkpoint there.
+            let has_value_transfer = should_transfer_value && !value.is_zero();
+            let bal_checkpoint =
+                if is_static && self.frame_tx_context.is_none() && !has_value_transfer {
+                    None
+                } else {
+                    self.db.bal_recorder.as_ref().map(|r| r.checkpoint())
+                };
 
             let mut stack = self.stack_pool.pop().unwrap_or_default();
             stack.clear();
@@ -1890,7 +1942,7 @@ impl<'a> VM<'a> {
             self.add_callframe(new_call_frame);
 
             // Transfer value from caller to callee.
-            if should_transfer_value {
+            if has_value_transfer {
                 self.transfer(msg_sender, to, value)?;
             }
 
@@ -1898,7 +1950,7 @@ impl<'a> VM<'a> {
 
             // EIP-7708 / traceTransfers: emit transfer logs for a nonzero-value call.
             // Must be after push_backup() so they revert if the child context reverts.
-            if should_transfer_value {
+            if has_value_transfer {
                 self.add_call_eth_transfer_logs(msg_sender, to, callcode_target, value);
             }
         }
@@ -1921,6 +1973,7 @@ impl<'a> VM<'a> {
             let _ = self.state_journal.rollback(transfer_cp, self.db);
             return Err(err.into());
         }
+        self.state_journal.commit_bal_checkpoint(transfer_cp);
         self.add_call_eth_transfer_logs(msg_sender, to, callcode_target, value);
         Ok(())
     }
@@ -1939,6 +1992,10 @@ impl<'a> VM<'a> {
     ) -> Result<(), VMError> {
         if ctx_result.is_success() {
             self.substate.commit_backup();
+            if consume_backup {
+                self.state_journal
+                    .commit_bal_checkpoint(self.current_call_frame.journal_checkpoint);
+            }
         } else {
             if self.substate.backup_depth() > 0 {
                 self.revert_substate_backup();
@@ -2006,17 +2063,16 @@ impl<'a> VM<'a> {
             .ok_or(InternalError::Overflow)?;
 
         // Store return data of sub-context
-        parent_call_frame.memory.store_data(
-            ret_offset,
-            if ctx_result.output.len() >= ret_size {
+        let ret_copy_len = ctx_result.output.len().min(ret_size);
+        if ret_copy_len > 0 {
+            parent_call_frame.memory.store_data(
+                ret_offset,
                 ctx_result
                     .output
-                    .get(..ret_size)
-                    .ok_or(ExceptionalHalt::OutOfBounds)?
-            } else {
-                &ctx_result.output
-            },
-        )?;
+                    .get(..ret_copy_len)
+                    .ok_or(ExceptionalHalt::OutOfBounds)?,
+            )?;
+        }
 
         parent_call_frame.sub_return_data = if self.tracer.active {
             ctx_result.output.clone()

@@ -637,3 +637,154 @@ fn tco_slot4_and_warm_env_queries_no_aliasing() {
     expected[30..32].copy_from_slice(&291u16.to_be_bytes());
     assert_all_dispatches(&bc, true, &expected);
 }
+
+#[test]
+fn tco_uninit_stack_pushes_and_tstore_soundness() {
+    // Exercises every TCO stack-push path on genuinely never-written `MaybeUninit<U256>` slots
+    // (starting from an empty `Stack::default()` and growing monotonically through every push
+    // handler before folding all pushed words back out via XOR), plus `TLOAD`/`TSTORE` inline
+    // and overflow spill, `LOG0..LOG4`, `EXP`, warm env queries, and warm Solidity prologue.
+    let mut bc = Vec::new();
+    let mut depth: usize = 0;
+
+    // Cold Solidity prologue `60 80 60 40 52` (grows memory 0 -> 96 bytes, writes 0x80 at 0x40).
+    bc.extend_from_slice(&[0x60, 0x80, 0x60, 0x40, 0x52]);
+
+    // PUSH0 superinstructions & standalone PUSH0 into fresh uninitialized slots:
+    // 1) PUSH0 + PUSH0 (followed by ADDRESS so fused pair fires)
+    bc.extend_from_slice(&[0x5F, 0x5F]);
+    depth += 2;
+    // 2) ADDRESS
+    bc.push(0x30);
+    depth += 1;
+    // 3) PUSH0 + DUP1
+    bc.extend_from_slice(&[0x5F, 0x80]);
+    depth += 2;
+    // 4) PUSH0 + MLOAD
+    bc.extend_from_slice(&[0x5F, 0x51]);
+    depth += 1;
+    // 5) PUSH0 + CALLDATALOAD
+    bc.extend_from_slice(&[0x5F, 0x35]);
+    depth += 1;
+    // 6) PUSH0 + CALLDATALOAD + PUSH1 0xE0 + SHR
+    bc.extend_from_slice(&[0x5F, 0x35, 0x60, 0xE0, 0x1C]);
+    depth += 1;
+    // 7) Standalone PUSH0 (followed by ORIGIN)
+    bc.push(0x5F);
+    depth += 1;
+
+    // All zero-arg env/block/frame push opcodes into fresh uninitialized slots:
+    for op in [
+        0x32, // ORIGIN
+        0x33, // CALLER
+        0x34, // CALLVALUE
+        0x36, // CALLDATASIZE
+        0x38, // CODESIZE
+        0x3A, // GASPRICE
+        0x3D, // RETURNDATASIZE
+        0x41, // COINBASE
+        0x42, // TIMESTAMP
+        0x43, // NUMBER
+        0x44, // PREVRANDAO
+        0x45, // GASLIMIT
+        0x46, // CHAINID
+        0x47, // SELFBALANCE
+        0x48, // BASEFEE
+        0x4A, // BLOBBASEFEE
+        0x58, // PC
+        0x59, // MSIZE
+        0x5A, // GAS
+    ] {
+        bc.push(op);
+        depth += 1;
+    }
+
+    // PUSH1 superinstructions & standalone PUSH1 into fresh uninitialized slots:
+    // PUSH1 + MLOAD
+    bc.extend_from_slice(&[0x60, 0x40, 0x51]);
+    depth += 1;
+    // PUSH1 + DUP2 (2 uninit slots written!)
+    bc.extend_from_slice(&[0x60, 0x11, 0x81]);
+    depth += 2;
+    // PUSH1 + PUSH1 (followed by PC so fused pair fires; 2 uninit slots written!)
+    bc.extend_from_slice(&[0x60, 0x22, 0x60, 0x33, 0x58]);
+    depth += 3;
+    // Standalone PUSH1 (followed by PC)
+    bc.extend_from_slice(&[0x60, 0x44, 0x58]);
+    depth += 2;
+    // Standalone PUSH2 (followed by PC)
+    bc.extend_from_slice(&[0x61, 0x12, 0x34, 0x58]);
+    depth += 2;
+
+    // PUSH3..PUSH32 covering every limb tier (<=8, <=16, ==20, <=24, <32, ==32):
+    for n in [3usize, 8, 9, 16, 17, 20, 24, 25, 31, 32] {
+        bc.push(0x5F + n as u8);
+        for b in 0..n {
+            bc.push((0xA0 + b) as u8);
+        }
+        depth += 1;
+    }
+
+    // DUP1, DUP2+SWAP1, DUP2, DUP3, DUP16, SWAP1+PUSH1 into fresh uninitialized slots:
+    bc.push(0x80); // DUP1 (followed by DUP2+SWAP1)
+    depth += 1;
+    bc.extend_from_slice(&[0x81, 0x90]); // DUP2 + SWAP1
+    depth += 1;
+    bc.extend_from_slice(&[0x81, 0x58]); // DUP2 (followed by PC)
+    depth += 2;
+    bc.push(0x82); // DUP3
+    depth += 1;
+    bc.push(0x8F); // DUP16
+    depth += 1;
+    bc.extend_from_slice(&[0x90, 0x60, 0x55]); // SWAP1 + PUSH1
+    depth += 1;
+
+    // Fold every single pushed word into one accumulator via XOR so Miri validates every read
+    // of every formerly-uninitialized slot (except `GAS` which varies across dispatchers? No:
+    // gas is identical across TCO, Fast, and Traced!).
+    for _ in 1..depth {
+        bc.push(0x18); // XOR
+    }
+
+    // Exercise PUSH0 + MSTORE, warm prologue, EXP, LOG0..LOG4, warm account queries,
+    // and TLOAD/TSTORE (empty, inline hit/miss/update, overflow spill past 8 keys):
+    bc.extend_from_slice(&[0x80, 0x5F, 0x52]); // DUP1; PUSH0; MSTORE(0, acc)
+    bc.extend_from_slice(&[0x60, 0x80, 0x60, 0x40, 0x52]); // warm Solidity prologue
+    bc.extend_from_slice(&[0x60, 0x05, 0x60, 0x03, 0x0A, 0x18]); // XOR 3^5
+    // LOG0..LOG4 (32 bytes at 0x00)
+    bc.extend_from_slice(&[0x60, 0x20, 0x5F, 0xA0]); // LOG0
+    bc.extend_from_slice(&[0x60, 0x01, 0x60, 0x20, 0x5F, 0xA1]); // LOG1
+    bc.extend_from_slice(&[0x60, 0x02, 0x60, 0x01, 0x60, 0x20, 0x5F, 0xA2]); // LOG2
+    bc.extend_from_slice(&[0x60, 0x03, 0x60, 0x02, 0x60, 0x01, 0x60, 0x20, 0x5F, 0xA3]); // LOG3
+    bc.extend_from_slice(&[
+        0x60, 0x04, 0x60, 0x03, 0x60, 0x02, 0x60, 0x01, 0x60, 0x20, 0x5F, 0xA4,
+    ]); // LOG4
+    // Warm BALANCE / EXTCODESIZE / EXTCODEHASH on self & origin
+    bc.extend_from_slice(&[
+        0x30, 0x31, 0x18, 0x30, 0x3B, 0x18, 0x30, 0x3F, 0x18, 0x32, 0x31, 0x18, 0x32, 0x3B, 0x18,
+        0x32, 0x3F, 0x18,
+    ]);
+    // TLOAD empty -> TSTORE 0..9 (spills past 8-slot inline cap) -> TLOAD inline & overflow
+    bc.extend_from_slice(&[0x60, 0x01, 0x5C, 0x18]); // TLOAD(1) while empty
+    for k in 1u8..=10 {
+        bc.extend_from_slice(&[0x60, k * 7, 0x60, k, 0x5D]); // TSTORE(k, k*7)
+        if k == 3 {
+            // Inline hit + inline miss + inline update before spilling
+            bc.extend_from_slice(&[0x60, 0x02, 0x5C, 0x18]); // TLOAD(2) inline hit
+            bc.extend_from_slice(&[0x60, 0x77, 0x5C, 0x18]); // TLOAD(0x77) inline miss
+            bc.extend_from_slice(&[0x60, 0x99, 0x60, 0x02, 0x5D]); // TSTORE(2, 0x99) update
+        }
+    }
+    // Overflow hit + overflow miss
+    bc.extend_from_slice(&[0x60, 0x02, 0x5C, 0x18]); // TLOAD(2) == 0x99
+    bc.extend_from_slice(&[0x60, 0x0A, 0x5C, 0x18]); // TLOAD(10) == 70
+    bc.extend_from_slice(&[0x60, 0x77, 0x5C, 0x18]); // TLOAD(0x77) == 0
+
+    // Store final accumulator at 0x00 and RETURN(0x00, 0x20)
+    bc.extend_from_slice(&[0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3]);
+
+    // Reference output from traced dispatcher must match both TCO and Fast byte-for-byte.
+    let (ok_traced, out_traced) = run(&bc, Dispatch::Traced);
+    assert!(ok_traced && out_traced.len() == 32);
+    assert_all_dispatches(&bc, true, &out_traced);
+}

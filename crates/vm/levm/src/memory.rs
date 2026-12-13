@@ -186,6 +186,7 @@ pub struct ReturnData(ReturnDataInner);
 
 #[derive(Clone)]
 enum ReturnDataInner {
+    Empty,
     Inline {
         buf: [u8; RETURN_DATA_INLINE_CAP],
         len: u8,
@@ -194,18 +195,18 @@ enum ReturnDataInner {
 }
 
 impl Default for ReturnData {
-    #[inline]
+    #[inline(always)]
     fn default() -> Self {
-        Self(ReturnDataInner::Inline {
-            buf: [0u8; RETURN_DATA_INLINE_CAP],
-            len: 0,
-        })
+        Self(ReturnDataInner::Empty)
     }
 }
 
 impl ReturnData {
     #[inline]
     pub fn from_slice(slice: &[u8]) -> Self {
+        if slice.is_empty() {
+            return Self(ReturnDataInner::Empty);
+        }
         if let Ok(len) = u8::try_from(slice.len())
             && usize::from(len) <= RETURN_DATA_INLINE_CAP
         {
@@ -226,6 +227,7 @@ impl ReturnData {
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
+            ReturnDataInner::Empty => &[],
             ReturnDataInner::Inline { buf, len } => buf.get(..usize::from(*len)).unwrap_or(&[]),
             ReturnDataInner::Heap(b) => b,
         }
@@ -234,6 +236,7 @@ impl ReturnData {
     #[inline]
     pub fn len(&self) -> usize {
         match &self.0 {
+            ReturnDataInner::Empty => 0,
             ReturnDataInner::Inline { len, .. } => usize::from(*len),
             ReturnDataInner::Heap(b) => b.len(),
         }
@@ -247,7 +250,8 @@ impl ReturnData {
     #[inline]
     pub fn clear(&mut self) {
         match &mut self.0 {
-            ReturnDataInner::Inline { len, .. } => *len = 0,
+            ReturnDataInner::Empty => {}
+            ReturnDataInner::Inline { .. } => self.0 = ReturnDataInner::Empty,
             ReturnDataInner::Heap(b) => b.clear(),
         }
     }
@@ -255,7 +259,7 @@ impl ReturnData {
     #[inline]
     pub fn into_bytes(self) -> Bytes {
         match self.0 {
-            ReturnDataInner::Inline { len: 0, .. } => Bytes::new(),
+            ReturnDataInner::Empty | ReturnDataInner::Inline { len: 0, .. } => Bytes::new(),
             ReturnDataInner::Inline { buf, len } => {
                 let n = usize::from(len);
                 if n == 32
@@ -302,6 +306,7 @@ impl Eq for ReturnData {}
 impl fmt::Debug for ReturnData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
+            ReturnDataInner::Empty => f.write_str("ReturnData::Empty"),
             ReturnDataInner::Inline { len, .. } => f
                 .debug_struct("ReturnData::Inline")
                 .field("len", &usize::from(*len))
@@ -588,7 +593,9 @@ impl Memory {
     /// without unbounded monotonic growth or eager zeroing.
     #[inline]
     pub(crate) fn truncate_to_base(&self) {
-        if let Ok(mut buf) = self.buffer.try_borrow_mut() {
+        if let Ok(mut buf) = self.buffer.try_borrow_mut()
+            && buf.len() > self.current_base
+        {
             buf.truncate(self.current_base);
         }
     }
@@ -745,6 +752,38 @@ impl Memory {
         let args_end = args_offset.checked_add(args_len).ok_or(OutOfBounds)?;
         let effective = new_memory_size.max(args_end);
         self.resize(effective)?;
+        Ok(CallData::CallerMemory(CallerRange {
+            buffer: Rc::clone(&self.buffer),
+            start: self
+                .current_base
+                .checked_add(args_offset)
+                .ok_or(OutOfBounds)?,
+            len: args_len,
+        }))
+    }
+
+    /// Fast variant of [`Self::resize_and_calldata_view`] for CALL-family opcodes that have
+    /// already called [`Self::refresh_cached_base`] with no intervening host callbacks: skips
+    /// the second `RefCell::try_borrow_mut` whenever the required memory is already allocated
+    /// (`effective <= self.len`).
+    #[inline]
+    pub(crate) fn resize_and_calldata_view_after_refresh(
+        &mut self,
+        new_memory_size: usize,
+        args_offset: usize,
+        args_len: usize,
+    ) -> Result<CallData, VMError> {
+        if args_len == 0 {
+            if new_memory_size > self.len {
+                self.resize(new_memory_size)?;
+            }
+            return Ok(CallData::default());
+        }
+        let args_end = args_offset.checked_add(args_len).ok_or(OutOfBounds)?;
+        let effective = new_memory_size.max(args_end);
+        if effective > self.len {
+            self.resize(effective)?;
+        }
         Ok(CallData::CallerMemory(CallerRange {
             buffer: Rc::clone(&self.buffer),
             start: self
@@ -1833,20 +1872,20 @@ mod tests {
     }
 
     #[test]
-    fn return_data_empty_default_is_inline() {
+    fn return_data_empty_default_is_empty() {
         let rd = ReturnData::default();
-        assert!(matches!(rd.0, ReturnDataInner::Inline { len: 0, .. }));
+        assert!(matches!(rd.0, ReturnDataInner::Empty));
         assert!(rd.is_empty());
         assert_eq!(rd.len(), 0);
         assert!(rd.as_slice().is_empty());
     }
 
     #[test]
-    fn return_data_clear_resets_to_empty_inline() {
+    fn return_data_clear_resets_to_empty() {
         let mut rd = ReturnData::from_slice(&[1, 2, 3]);
         rd.clear();
         assert!(rd.is_empty());
-        assert!(matches!(rd.0, ReturnDataInner::Inline { len: 0, .. }));
+        assert!(matches!(rd.0, ReturnDataInner::Empty));
     }
 
     #[test]

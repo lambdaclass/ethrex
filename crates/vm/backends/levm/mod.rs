@@ -7029,12 +7029,12 @@ struct BlockExecScratchGuard {
 
 impl BlockExecScratchGuard {
     fn take() -> Self {
-        Self::take_with_caps(8, 256 * 1024)
+        Self::take_with_caps(16, 256 * 1024)
     }
 
     #[cfg(feature = "rayon")]
     fn take_worker() -> Self {
-        Self::take_with_caps(4, 128 * 1024)
+        Self::take_with_caps(8, 128 * 1024)
     }
 
     fn take_with_caps(max_retained_stacks: usize, max_retained_memory_bytes: usize) -> Self {
@@ -31245,7 +31245,7 @@ mod block_exec_scratch_tests {
         {
             let mut guard = BlockExecScratchGuard::take();
             let s = guard.get_mut();
-            for _ in 0..12 {
+            for _ in 0..20 {
                 s.stack_pool.push(Stack::default());
             }
             // Oversized Memory (> 256 KiB) must be dropped on return.
@@ -31281,7 +31281,7 @@ mod block_exec_scratch_tests {
         {
             let mut guard = BlockExecScratchGuard::take();
             let s = guard.get_mut();
-            assert_eq!(s.stack_pool.len(), 8);
+            assert_eq!(s.stack_pool.len(), 16);
             assert!(
                 s.memory_pool.is_empty(),
                 "oversized Memory must not be pinned in TLS"

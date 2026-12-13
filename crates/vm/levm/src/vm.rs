@@ -165,6 +165,11 @@ pub struct Substate {
     /// Separate undo journal for transient storage mutations, split out of `SubstateJournalEntry`
     /// so that the main journal entries fit in <= 64 bytes (down from ~96B with inline transient).
     pub(crate) transient_journal: Vec<((Address, U256), Option<U256>)>,
+    /// Monotonic epoch bumped on checkpoint push/commit/revert and `clear_transient_storage`.
+    /// Entries record the epoch of their first journaled write so repeated overwrites to the
+    /// same `(Address, U256)` within one checkpoint interval emit at most one undo entry.
+    /// Saturates at `u32::MAX` (disabling elision) so wrap-around can never alias an earlier frame.
+    pub(crate) transient_journal_epoch: u32,
     /// Event logs emitted during execution.
     logs: Vec<Log>,
     /// Reusable scratch buffer for large custom-`Crypto` `KECCAK256` (>128B) and precompile
@@ -175,7 +180,7 @@ pub struct Substate {
     /// Set by `clear_for_pool` once every field is empty and cleared on any subsequent
     /// mutation/reuse so `reset_for_reuse` skips the redundant second clear pass on hot
     /// pooled transactions.
-    clean_in_pool: bool,
+    pub(crate) clean_in_pool: bool,
 }
 
 const _: fn() = || {
@@ -214,6 +219,7 @@ impl Substate {
             refunded_gas: 0,
             transient_storage: TransientStorage::default(),
             transient_journal: Vec::new(),
+            transient_journal_epoch: 0,
             logs: Vec::new(),
             keccak_scratch: std::sync::Mutex::new(Vec::new()),
             clean_in_pool: false,
@@ -290,11 +296,17 @@ impl Substate {
         Ok(idx)
     }
 
+    #[inline(always)]
+    fn bump_transient_epoch(&mut self) {
+        self.transient_journal_epoch = self.transient_journal_epoch.saturating_add(1);
+    }
+
     /// Push a checkpoint that can be either reverted or committed. All data up to this point is
     /// still accessible.
     #[inline]
     pub fn push_backup(&mut self) {
         self.clean_in_pool = false;
+        self.bump_transient_epoch();
         self.checkpoints.push(SubstateCheckpoint {
             journal_len: self.journal.len(),
             logs_len: self.logs.len(),
@@ -309,9 +321,12 @@ impl Substate {
     /// Does nothing if the substate has no backup.
     #[inline]
     pub fn commit_backup(&mut self) {
-        if self.checkpoints.pop().is_some() && self.checkpoints.is_empty() {
-            self.journal.clear();
-            self.transient_journal.clear();
+        if self.checkpoints.pop().is_some() {
+            self.bump_transient_epoch();
+            if self.checkpoints.is_empty() {
+                self.journal.clear();
+                self.transient_journal.clear();
+            }
         }
     }
 
@@ -345,16 +360,10 @@ impl Substate {
             }
             while self.transient_journal.len() > cp.transient_journal_len {
                 if let Some((key, prev)) = self.transient_journal.pop() {
-                    match prev {
-                        Some(val) => {
-                            self.transient_storage.insert(key, val);
-                        }
-                        None => {
-                            self.transient_storage.remove(&key);
-                        }
-                    }
+                    self.transient_storage.restore_entry(key, prev);
                 }
             }
+            self.bump_transient_epoch();
             while self.journal.len() > cp.journal_len {
                 if let Some(entry) = self.journal.pop() {
                     match entry {
@@ -575,21 +584,53 @@ impl Substate {
     }
 
     /// Return the data associated with a transient storage entry, or zero if not present.
-    #[inline]
+    #[inline(always)]
     pub fn get_transient(&self, to: &Address, key: &U256) -> U256 {
-        self.transient_storage
-            .get(&(*to, *key))
-            .copied()
-            .unwrap_or_default()
+        self.transient_storage.get_value(to, key)
+    }
+
+    /// Inline fast path for `TSTORE`: handles inline-array hits/inserts (including no-op writes
+    /// and `journal_epoch` deduplication) without spilling registers into a slow helper.
+    /// Returns `true` if handled inline, `false` if the overflow path must run.
+    #[inline(always)]
+    pub(crate) fn try_set_transient_inline(&mut self, to: Address, key: U256, value: U256) -> bool {
+        let record_journal = !self.checkpoints.is_empty();
+        let epoch = self.transient_journal_epoch;
+        if let Some(undo) =
+            self.transient_storage
+                .try_set_inline(to, key, value, record_journal, epoch)
+        {
+            self.clean_in_pool = false;
+            if let Some(prev) = undo {
+                self.transient_journal.push(((to, key), prev));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Overflow slow path for [`Self::try_set_transient_inline`] when transient storage has >8
+    /// distinct keys.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_transient_slow(&mut self, to: Address, key: U256, value: U256) {
+        self.clean_in_pool = false;
+        let record_journal = !self.checkpoints.is_empty();
+        let epoch = self.transient_journal_epoch;
+        if let Some(prev) = self
+            .transient_storage
+            .set_slow(to, key, value, record_journal, epoch)
+        {
+            self.transient_journal.push(((to, key), prev));
+        }
     }
 
     /// Set the data associated with a transient storage entry.
     #[inline]
     pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
-        self.clean_in_pool = false;
-        let prev = self.transient_storage.insert((*to, *key), value);
-        if !self.checkpoints.is_empty() {
-            self.transient_journal.push(((*to, *key), prev));
+        if !self.try_set_transient_inline(*to, *key, value) {
+            self.set_transient_slow(*to, *key, value);
         }
     }
 
@@ -598,9 +639,9 @@ impl Substate {
         if self.checkpoints.is_empty() {
             self.transient_storage.clear();
         } else {
-            for (key, val) in self.transient_storage.drain() {
-                self.transient_journal.push((key, Some(val)));
-            }
+            self.transient_storage
+                .drain_into_journal(&mut self.transient_journal);
+            self.bump_transient_epoch();
         }
     }
 
@@ -2541,11 +2582,7 @@ impl<'a> VM<'a> {
         let root_frame_stack = if self.current_call_frame.stack.is_empty() {
             None
         } else {
-            self.current_call_frame
-                .stack
-                .values
-                .get(self.current_call_frame.stack.offset..)
-                .map(<[U256]>::to_vec)
+            Some(self.current_call_frame.stack.as_slice().to_vec())
         };
         let root_frame_sub_return_data_ptr = self
             .current_call_frame
@@ -2559,8 +2596,8 @@ impl<'a> VM<'a> {
         } else {
             self.current_call_frame.sub_return_data.as_slice().to_vec()
         };
-        let saved_root_journal_checkpoint = self.current_call_frame.journal_checkpoint.clone();
-        let saved_prep_region_backup_marker = self.prep_region_backup_marker.clone();
+        let saved_root_journal_checkpoint = self.current_call_frame.journal_checkpoint;
+        let saved_prep_region_backup_marker = self.prep_region_backup_marker;
         let root_frame_state_gas_spilled = self.current_call_frame.frame_state_gas_spilled;
         let root_frame_state_gas_used_at_entry = self.current_call_frame.state_gas_used_at_entry;
         let saved_pending_prep_oog = self.pending_prep_oog;
@@ -2969,7 +3006,7 @@ impl<'a> VM<'a> {
                 let rollback_res = if let Some(mut cp) = self.tx_level_checkpoint.take() {
                     // Use `tx_restore` below rather than call-level `restore` so a rejected or
                     // aborted frame tx leaves no touched addresses or storage reads in BAL.
-                    cp.bal_checkpoint = None;
+                    cp.bal_checkpoint_idx = 0;
                     self.vm.state_journal.rollback(cp, self.vm.db)
                 } else {
                     Ok(())
@@ -3048,7 +3085,7 @@ impl<'a> VM<'a> {
                     let bal_cp = tx_guard
                         .tx_level_checkpoint
                         .as_ref()
-                        .and_then(|cp| cp.bal_checkpoint.clone());
+                        .and_then(|cp| tx_guard.vm.state_journal.bal_checkpoint(cp).cloned());
                     let new_backup = tx_guard.vm.state_journal.to_call_frame_backup(bal_cp);
                     tx_guard.vm.db.tx_backup.replace(new_backup)
                 } else {
@@ -3379,7 +3416,7 @@ impl<'a> VM<'a> {
                     frame_stack,
                     Memory::default(), // memory
                 );
-                call_frame.journal_checkpoint = frame_checkpoint.clone();
+                call_frame.journal_checkpoint = frame_checkpoint;
 
                 struct InnerFrameRestoreGuard<'a, 'b> {
                     vm: &'a mut VM<'b>,
@@ -3957,7 +3994,7 @@ impl<'a> VM<'a> {
             // Each independent prefix frame starts with a fresh journal checkpoint
             // so a later frame's failure only reverts its own effects.
             let prefix_frame_cp = self.state_journal.checkpoint(None);
-            self.current_call_frame.journal_checkpoint = prefix_frame_cp.clone();
+            self.current_call_frame.journal_checkpoint = prefix_frame_cp;
 
             let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
                 VMError::from(InternalError::Custom(
@@ -4419,14 +4456,22 @@ impl<'a> VM<'a> {
                                         sub_return_data_len: sub_return_data.len(),
                                         memory_len: memory.len(),
                                     };
-                                    (pc, sp) = crate::basic_block::execute_fused_block_regs(
-                                        vals,
-                                        raw_buf,
-                                        &fused_env,
-                                        pc_of_current_op,
-                                        bb.end_pc as usize,
-                                        sp,
-                                    );
+                                    #[expect(
+                                        unsafe_code,
+                                        reason = "stack_len >= min_stack, stack_len + max_growth <= STACK_LIMIT, and bb range validated above"
+                                    )]
+                                    {
+                                        (pc, sp) = unsafe {
+                                            crate::basic_block::execute_fused_block_regs(
+                                                vals,
+                                                raw_buf,
+                                                &fused_env,
+                                                pc_of_current_op,
+                                                bb.end_pc as usize,
+                                                sp,
+                                            )
+                                        };
+                                    }
                                     continue;
                                 }
                                 #[expect(
@@ -4457,7 +4502,10 @@ impl<'a> VM<'a> {
                             sp -= 1;
                             #[expect(unsafe_code, reason = "sp < STACK_LIMIT after sp > 0 check")]
                             unsafe {
-                                store_u64(vals.get_unchecked_mut(sp), 0);
+                                crate::opcode_handlers::bitwise_comparison::store_u64_uninit(
+                                    vals.get_unchecked_mut(sp),
+                                    0,
+                                );
                             }
                             continue;
                         }
@@ -4484,8 +4532,8 @@ impl<'a> VM<'a> {
                                         reason = "imm + 32 <= memory.len() and sp < STACK_LIMIT checked"
                                     )]
                                     unsafe {
-                                        *vals.get_unchecked_mut(sp) =
-                                            memory.load_word_in_bounds(imm);
+                                        vals.get_unchecked_mut(sp)
+                                            .write(memory.load_word_in_bounds(imm));
                                     }
                                     continue;
                                 }
@@ -4501,7 +4549,7 @@ impl<'a> VM<'a> {
                                         reason = "sp < STACK_LIMIT and imm + 32 <= memory.len() checked"
                                     )]
                                     unsafe {
-                                        let val = *vals.get_unchecked(sp);
+                                        let val = vals.get_unchecked(sp).assume_init();
                                         memory.store_word_in_bounds(imm, val);
                                     }
                                     gas -= 6;
@@ -4526,7 +4574,9 @@ impl<'a> VM<'a> {
                                     && sp < STACK_LIMIT =>
                                 {
                                     #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
-                                    let cond_zero = unsafe { vals.get_unchecked(sp).is_zero() };
+                                    let cond_zero = unsafe {
+                                        vals.get_unchecked(sp).assume_init_ref().is_zero()
+                                    };
                                     if cond_zero {
                                         gas -= 13;
                                         sp += 1;
@@ -4547,7 +4597,10 @@ impl<'a> VM<'a> {
                                 sp -= 1;
                                 #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
                                 unsafe {
-                                    store_u64(vals.get_unchecked_mut(sp), imm as u64);
+                                    crate::opcode_handlers::bitwise_comparison::store_u64_uninit(
+                                        vals.get_unchecked_mut(sp),
+                                        imm as u64,
+                                    );
                                 }
                                 continue;
                             }
@@ -4582,7 +4635,9 @@ impl<'a> VM<'a> {
                                     && sp < STACK_LIMIT =>
                                 {
                                     #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
-                                    let cond_zero = unsafe { vals.get_unchecked(sp).is_zero() };
+                                    let cond_zero = unsafe {
+                                        vals.get_unchecked(sp).assume_init_ref().is_zero()
+                                    };
                                     if cond_zero {
                                         gas -= 13;
                                         sp += 1;
@@ -4603,7 +4658,10 @@ impl<'a> VM<'a> {
                                 sp -= 1;
                                 #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
                                 unsafe {
-                                    store_u64(vals.get_unchecked_mut(sp), imm as u64);
+                                    crate::opcode_handlers::bitwise_comparison::store_u64_uninit(
+                                        vals.get_unchecked_mut(sp),
+                                        imm as u64,
+                                    );
                                 }
                                 continue;
                             }
@@ -4625,7 +4683,10 @@ impl<'a> VM<'a> {
                             sp -= 1;
                             #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
                             unsafe {
-                                store_u64(vals.get_unchecked_mut(sp), val);
+                                crate::opcode_handlers::bitwise_comparison::store_u64_uninit(
+                                    vals.get_unchecked_mut(sp),
+                                    val,
+                                );
                             }
                             continue;
                         }
@@ -4648,7 +4709,10 @@ impl<'a> VM<'a> {
                             sp -= 1;
                             #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
                             unsafe {
-                                store_u64(vals.get_unchecked_mut(sp), val);
+                                crate::opcode_handlers::bitwise_comparison::store_u64_uninit(
+                                    vals.get_unchecked_mut(sp),
+                                    val,
+                                );
                             }
                             continue;
                         }
@@ -4722,7 +4786,9 @@ impl<'a> VM<'a> {
                                     };
                                     if third_op == 0x57 {
                                         #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
-                                        let cond_zero = unsafe { vals.get_unchecked(sp).is_zero() };
+                                        let cond_zero = unsafe {
+                                            vals.get_unchecked(sp).assume_init_ref().is_zero()
+                                        };
                                         if !cond_zero {
                                             gas -= 16;
                                             sp += 1;
@@ -4748,7 +4814,9 @@ impl<'a> VM<'a> {
                                     };
                                     if third_op == 0x57 {
                                         #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
-                                        let cond_zero = unsafe { vals.get_unchecked(sp).is_zero() };
+                                        let cond_zero = unsafe {
+                                            vals.get_unchecked(sp).assume_init_ref().is_zero()
+                                        };
                                         if !cond_zero {
                                             gas -= 16;
                                             sp += 1;
@@ -4766,7 +4834,7 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
                             unsafe {
-                                let top = vals.get_unchecked_mut(sp);
+                                let top = vals.get_unchecked_mut(sp).assume_init_mut();
                                 store_u64(top, u64::from(top.is_zero()));
                             }
                             continue;
@@ -4776,9 +4844,9 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
                             unsafe {
-                                let lhs = *vals.get_unchecked(sp);
+                                let lhs = vals.get_unchecked(sp).assume_init();
                                 sp += 1;
-                                let rhs = vals.get_unchecked_mut(sp);
+                                let rhs = vals.get_unchecked_mut(sp).assume_init_mut();
                                 *rhs = lhs.overflowing_add(*rhs).0;
                             }
                             continue;
@@ -4788,9 +4856,9 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
                             unsafe {
-                                let lhs = *vals.get_unchecked(sp);
+                                let lhs = vals.get_unchecked(sp).assume_init();
                                 sp += 1;
-                                let rhs = vals.get_unchecked_mut(sp);
+                                let rhs = vals.get_unchecked_mut(sp).assume_init_mut();
                                 *rhs = lhs.overflowing_sub(*rhs).0;
                             }
                             continue;
@@ -4800,9 +4868,9 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
                             unsafe {
-                                let lhs = *vals.get_unchecked(sp);
+                                let lhs = vals.get_unchecked(sp).assume_init();
                                 sp += 1;
-                                let rhs = vals.get_unchecked_mut(sp);
+                                let rhs = vals.get_unchecked_mut(sp).assume_init_mut();
                                 store_u64(rhs, u64::from(lhs < *rhs));
                             }
                             continue;
@@ -4812,9 +4880,9 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
                             unsafe {
-                                let lhs = *vals.get_unchecked(sp);
+                                let lhs = vals.get_unchecked(sp).assume_init();
                                 sp += 1;
-                                let rhs = vals.get_unchecked_mut(sp);
+                                let rhs = vals.get_unchecked_mut(sp).assume_init_mut();
                                 store_u64(rhs, u64::from(lhs > *rhs));
                             }
                             continue;
@@ -4824,9 +4892,9 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
                             unsafe {
-                                let lhs = *vals.get_unchecked(sp);
+                                let lhs = vals.get_unchecked(sp).assume_init();
                                 sp += 1;
-                                let rhs = vals.get_unchecked_mut(sp);
+                                let rhs = vals.get_unchecked_mut(sp).assume_init_mut();
                                 store_u64(rhs, u64::from(lhs == *rhs));
                             }
                             continue;
@@ -4836,9 +4904,9 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
                             unsafe {
-                                let lhs = *vals.get_unchecked(sp);
+                                let lhs = vals.get_unchecked(sp).assume_init();
                                 sp += 1;
-                                let rhs = vals.get_unchecked_mut(sp);
+                                let rhs = vals.get_unchecked_mut(sp).assume_init_mut();
                                 *rhs = lhs & *rhs;
                             }
                             continue;
@@ -4848,9 +4916,9 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
                             unsafe {
-                                let lhs = *vals.get_unchecked(sp);
+                                let lhs = vals.get_unchecked(sp).assume_init();
                                 sp += 1;
-                                let rhs = vals.get_unchecked_mut(sp);
+                                let rhs = vals.get_unchecked_mut(sp).assume_init_mut();
                                 *rhs = lhs | *rhs;
                             }
                             continue;
@@ -4860,9 +4928,9 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
                             unsafe {
-                                let lhs = *vals.get_unchecked(sp);
+                                let lhs = vals.get_unchecked(sp).assume_init();
                                 sp += 1;
-                                let rhs = vals.get_unchecked_mut(sp);
+                                let rhs = vals.get_unchecked_mut(sp).assume_init_mut();
                                 *rhs = lhs ^ *rhs;
                             }
                             continue;
@@ -4872,7 +4940,7 @@ impl<'a> VM<'a> {
                             gas -= 3;
                             #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
                             unsafe {
-                                let top = vals.get_unchecked_mut(sp);
+                                let top = vals.get_unchecked_mut(sp).assume_init_mut();
                                 top.0[0] = !top.0[0];
                                 top.0[1] = !top.0[1];
                                 top.0[2] = !top.0[2];
@@ -4883,7 +4951,7 @@ impl<'a> VM<'a> {
                         // MLOAD (0x51) in-bounds fast path
                         0x51 if gas >= 3 && sp < STACK_LIMIT => {
                             #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
-                            let top = unsafe { vals.get_unchecked_mut(sp) };
+                            let top = unsafe { vals.get_unchecked_mut(sp).assume_init_mut() };
                             if top.0[1] == 0
                                 && top.0[2] == 0
                                 && top.0[3] == 0
@@ -4910,7 +4978,7 @@ impl<'a> VM<'a> {
                         // MSTORE (0x52) in-bounds fast path
                         0x52 if !debug_enabled && gas >= 3 && sp + 1 < STACK_LIMIT => {
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
-                            let offset_u256 = unsafe { *vals.get_unchecked(sp) };
+                            let offset_u256 = unsafe { vals.get_unchecked(sp).assume_init() };
                             if offset_u256.0[1] == 0
                                 && offset_u256.0[2] == 0
                                 && offset_u256.0[3] == 0
@@ -4926,7 +4994,7 @@ impl<'a> VM<'a> {
                                         reason = "sp + 1 < STACK_LIMIT and offset + 32 <= memory.len() checked"
                                     )]
                                     unsafe {
-                                        let value = *vals.get_unchecked(sp + 1);
+                                        let value = vals.get_unchecked(sp + 1).assume_init();
                                         memory.store_word_in_bounds(offset, value);
                                     }
                                     gas -= 3;
@@ -4939,7 +5007,7 @@ impl<'a> VM<'a> {
                         // JUMP (0x56) fast path
                         0x56 if !debug_enabled && gas >= 8 && sp < STACK_LIMIT => {
                             #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
-                            let dest_u256 = unsafe { *vals.get_unchecked(sp) };
+                            let dest_u256 = unsafe { vals.get_unchecked(sp).assume_init() };
                             if dest_u256.0[1] == 0
                                 && dest_u256.0[2] == 0
                                 && dest_u256.0[3] == 0
@@ -4987,14 +5055,15 @@ impl<'a> VM<'a> {
                         // JUMPI (0x57) fast path
                         0x57 if !debug_enabled && gas >= 10 && sp + 1 < STACK_LIMIT => {
                             #[expect(unsafe_code, reason = "sp + 1 < STACK_LIMIT checked")]
-                            let cond_zero = unsafe { vals.get_unchecked(sp + 1).is_zero() };
+                            let cond_zero =
+                                unsafe { vals.get_unchecked(sp + 1).assume_init_ref().is_zero() };
                             if cond_zero {
                                 gas -= 10;
                                 sp += 2;
                                 continue;
                             }
                             #[expect(unsafe_code, reason = "sp < STACK_LIMIT checked")]
-                            let dest_u256 = unsafe { *vals.get_unchecked(sp) };
+                            let dest_u256 = unsafe { vals.get_unchecked(sp).assume_init() };
                             if dest_u256.0[1] == 0
                                 && dest_u256.0[2] == 0
                                 && dest_u256.0[3] == 0
@@ -6128,16 +6197,16 @@ impl<'a> VM<'a> {
     /// the active slice to produce the bottom-first wire format geth uses.
     /// Returns an empty `Vec` when `cfg.disable_stack` is true.
     pub fn collect_stack_for_trace(&self) -> Vec<U256> {
-        use crate::constants::STACK_LIMIT;
         if self.opcode_tracer.cfg.disable_stack {
             return Vec::new();
         }
-        let s = &self.current_call_frame.stack;
-        // offset <= STACK_LIMIT by stack invariant.
-        s.values
-            .get(s.offset..STACK_LIMIT)
-            .map(|slice| slice.iter().rev().copied().collect())
-            .unwrap_or_default()
+        self.current_call_frame
+            .stack
+            .as_slice()
+            .iter()
+            .rev()
+            .copied()
+            .collect()
     }
 
     /// Collects the live memory bytes for the current frame.
@@ -6173,18 +6242,11 @@ impl<'a> VM<'a> {
         }
 
         // Need at least one element on stack for SLOAD, two for SSTORE.
-        use crate::constants::STACK_LIMIT;
-        let offset = self.current_call_frame.stack.offset;
-        if offset >= STACK_LIMIT {
-            return None; // stack empty
-        }
+        let key_u256 = *self.current_call_frame.stack.as_slice().first()?;
 
         // SLOAD/SSTORE operate on the call's storage context (`to`), not the code's
         // address. Under DELEGATECALL/CALLCODE these differ.
         let addr = self.current_call_frame.to;
-
-        let stack_values = &self.current_call_frame.stack.values;
-        let key_u256 = *stack_values.get(offset)?;
         let key = BigEndianHash::from_uint(&key_u256);
 
         if opcode == SLOAD {
@@ -6194,13 +6256,8 @@ impl<'a> VM<'a> {
             let value = BigEndianHash::from_uint(&v);
             Some((key, value))
         } else {
-            // SSTORE: need two stack elements.
-            let next_offset = offset.checked_add(1)?;
-            if next_offset >= STACK_LIMIT {
-                return None;
-            }
-            // values[offset+1] is the new value being written (second from top = stack[top-1]).
-            let value_u256 = *self.current_call_frame.stack.values.get(next_offset)?;
+            // SSTORE: need two stack elements (second from top = stack[top-1]).
+            let value_u256 = *self.current_call_frame.stack.as_slice().get(1)?;
             let value = BigEndianHash::from_uint(&value_u256);
             Some((key, value))
         }
@@ -6301,9 +6358,9 @@ impl Substate {
             self.created_accounts.shrink_to(0);
         }
         self.refunded_gas = 0;
-        if !self.transient_storage.is_empty() {
-            self.transient_storage.clear();
-        }
+        // Always reset (even when empty) so a store that spilled and reverted all overflow
+        // entries clears `TRANSIENT_SPILLED` back to the inline fast path for the next tx.
+        self.transient_storage.clear();
         if self.transient_storage.capacity() > 64 {
             self.transient_storage.shrink_to(0);
         }
@@ -6311,6 +6368,7 @@ impl Substate {
         if self.transient_journal.capacity() > 64 {
             self.transient_journal.shrink_to(0);
         }
+        self.transient_journal_epoch = 0;
         self.logs.clear();
         if self.logs.capacity() > 64 {
             self.logs.shrink_to(0);
@@ -8419,6 +8477,443 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transient_storage_nested_checkpoints_dedup_inline_and_overflow() {
+        let addr_a = Address::from_low_u64_be(0x1111);
+        let addr_b = Address::from_low_u64_be(0x2222);
+
+        // Test both inline (<= 8 keys) and overflow (> 8 keys, e.g. 16 keys).
+        for num_keys in [4usize, 8usize, 16usize] {
+            let mut sub = Substate::from_accesses(
+                Fork::Osaka,
+                AccessedAddresses::default(),
+                AccessedStorageSlots::default(),
+            );
+            let keys: Vec<U256> = (1..=num_keys).map(|i| U256::from(i as u64)).collect();
+
+            // Absent zero write is a no-op and must not dirty storage.
+            sub.set_transient(&addr_a, &keys[0], U256::zero());
+            assert!(sub.transient_storage.is_empty());
+
+            // Root writes (depth 0, no checkpoint).
+            for (i, k) in keys.iter().enumerate() {
+                sub.set_transient(&addr_a, k, U256::from((i as u64) + 10));
+            }
+            assert_eq!(sub.transient_storage.is_inline(), num_keys <= 8);
+
+            // Depth 1: overwrite each key multiple times (tests journal_epoch dedup & no-op skip).
+            sub.push_backup();
+            let j_before = sub.transient_journal.len();
+            for (i, k) in keys.iter().enumerate() {
+                let v1 = U256::from((i as u64) + 100);
+                let v2 = U256::from((i as u64) + 200);
+                sub.set_transient(&addr_a, k, v1);
+                sub.set_transient(&addr_a, k, v1); // no-op
+                sub.set_transient(&addr_a, k, v2); // same epoch -> deduped
+            }
+            // At most 1 journal entry per distinct key within depth 1!
+            assert_eq!(
+                sub.transient_journal.len() - j_before,
+                num_keys,
+                "num_keys={num_keys}: journal_epoch dedup must record at most 1 undo entry per key"
+            );
+
+            // Depth 2: overwrite again, insert new addr_b key, clear existing key to 0, then REVERT.
+            sub.push_backup();
+            sub.set_transient(&addr_a, &keys[0], U256::zero());
+            sub.set_transient(&addr_a, &keys[0], U256::from(999u64));
+            sub.set_transient(&addr_a, &keys[0], U256::zero());
+            sub.set_transient(&addr_b, &U256::from(55u64), U256::from(555u64));
+            assert_eq!(sub.get_transient(&addr_a, &keys[0]), U256::zero());
+            assert_eq!(
+                sub.get_transient(&addr_b, &U256::from(55u64)),
+                U256::from(555u64)
+            );
+            sub.revert_backup();
+
+            // After depth 2 revert, depth 1 values must be intact and addr_b key gone.
+            assert_eq!(sub.get_transient(&addr_a, &keys[0]), U256::from(200u64));
+            assert_eq!(sub.get_transient(&addr_b, &U256::from(55u64)), U256::zero());
+
+            // Depth 2b: overwrite again AFTER depth 2 revert, then COMMIT into depth 1!
+            sub.push_backup();
+            sub.set_transient(&addr_a, &keys[0], U256::from(777u64));
+            sub.set_transient(&addr_b, &U256::from(77u64), U256::from(888u64));
+            sub.commit_backup();
+
+            // Depth 1 re-overwrites keys[0] after child commit, then depth 1 REVERTS all the way!
+            sub.set_transient(&addr_a, &keys[0], U256::from(1234u64));
+            assert_eq!(sub.get_transient(&addr_a, &keys[0]), U256::from(1234u64));
+            sub.revert_backup();
+
+            // Everything must be restored to exact depth-0 values!
+            for (i, k) in keys.iter().enumerate() {
+                assert_eq!(
+                    sub.get_transient(&addr_a, k),
+                    U256::from((i as u64) + 10),
+                    "num_keys={num_keys} key {i} after outer revert"
+                );
+            }
+            assert_eq!(sub.get_transient(&addr_b, &U256::from(77u64)), U256::zero());
+
+            // Test clear_transient_storage inside nested checkpoint then revert.
+            sub.push_backup();
+            sub.clear_transient_storage();
+            for k in &keys {
+                assert_eq!(sub.get_transient(&addr_a, k), U256::zero());
+            }
+            sub.set_transient(&addr_a, &keys[0], U256::from(42u64));
+            sub.revert_backup();
+            for (i, k) in keys.iter().enumerate() {
+                assert_eq!(
+                    sub.get_transient(&addr_a, k),
+                    U256::from((i as u64) + 10),
+                    "num_keys={num_keys} key {i} after clear_transient_storage revert"
+                );
+            }
+        }
+
+        // Spilling to overflow inside a child and reverting all entries leaves an empty store
+        // with `TRANSIENT_SPILLED` still set; `clear_for_pool` MUST reset back to inline mode.
+        let mut spilled_empty = Substate::default();
+        spilled_empty.push_backup();
+        for i in 0..10u64 {
+            spilled_empty.set_transient(&addr_a, &U256::from(i), U256::from(i + 1));
+        }
+        assert!(spilled_empty.transient_storage.is_spilled());
+        spilled_empty.revert_backup();
+        assert!(spilled_empty.transient_storage.is_empty());
+        assert!(spilled_empty.transient_storage.is_spilled());
+        spilled_empty.clear_for_pool();
+        assert!(
+            !spilled_empty.transient_storage.is_spilled(),
+            "clear_for_pool must reset spilled marker even when empty"
+        );
+    }
+
+    #[test]
+    fn deep_call_revert_64_state_gas_staticcall_warm_bal_and_tstore_soundness()
+    -> Result<(), VMError> {
+        use ethrex_common::types::block_access_list::BlockAccessListRecorder;
+
+        let sender = Address::from_low_u64_be(0x1001);
+        let root_addr = Address::from_low_u64_be(0x2001);
+        let worker_addr = Address::from_low_u64_be(0x2002);
+        let cold_target = Address::from_low_u64_be(0x2003);
+
+        // Worker contract (recursive depth in calldata[0..32]):
+        // 1. SSTORE(depth, depth + 1)
+        // 2. TSTORE(0, depth + 10); TSTORE(0, depth + 20)
+        // 3. If depth == 0: REVERT(0, 0)
+        // 4. MSTORE(0, depth - 1); CALL(gas, ADDRESS, 0, 0, 32, 0, 0); POP
+        // 5. SSTORE(0x100 + depth, TLOAD(0))  -- observes transient rollback after reverted child!
+        // 6. If depth == 32: REVERT(0, 0)     -- reverts depths 1..=32 (storage + transient)!
+        // 7. STOP
+        let mut worker_code: Vec<u8> = vec![
+            0x5f, 0x35, // PUSH0 CALLDATALOAD -> [depth]
+            // SSTORE(depth, depth + 1)
+            0x80, 0x60, 0x01, 0x01, 0x81, 0x55, // DUP1 PUSH1 1 ADD DUP2 SSTORE -> [depth]
+            // TSTORE(0, depth + 10); TSTORE(0, depth + 20)
+            0x80, 0x60, 0x0a, 0x01, 0x5f, 0x5d, // [depth]
+            0x80, 0x60, 0x14, 0x01, 0x5f, 0x5d, // [depth]
+            // if depth == 0 -> jump to revert
+            0x80, 0x15, 0x60, 0x00, 0x57, // DUP1 ISZERO PUSH1 <rev> JUMPI (imm at idx 23)
+            // MSTORE(0, depth - 1)
+            0x60, 0x01, 0x81, 0x03, 0x5f, 0x52, // PUSH1 1 DUP2 SUB PUSH0 MSTORE -> [depth]
+            // CALL(gas, ADDRESS, 0, 0, 32, 0, 0), POP
+            0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x30, 0x5a, 0xf1, 0x50,
+            // if depth == 32 -> jump to revert (unwinds depths 1..=32 storage + transient)
+            0x80, 0x60, 0x20, 0x14, 0x60, 0x00,
+            0x57, // DUP1 PUSH1 32 EQ PUSH1 <rev> JUMPI (imm at idx 46)
+            // if 32 > depth (i.e. depth < 32) -> jump to done (avoid redundant SSTORE before depth 32 reverts)
+            0x80, 0x60, 0x20, 0x11, 0x60, 0x00,
+            0x57, // DUP1 PUSH1 32 GT PUSH1 <done> JUMPI (imm at idx 53)
+            // For depths 33..=64: SSTORE(0x100 + depth, TLOAD(0)) -> observes transient rollback after depth 32 reverted!
+            0x5f, 0x5c, // PUSH0 TLOAD -> [tval, depth]
+            0x61, 0x01, 0x00, 0x82,
+            0x01, // PUSH2 0x0100 DUP3 ADD -> [0x100 + depth, tval, depth]
+            0x55, // SSTORE -> [depth]
+        ];
+        let done_pc = u8::try_from(worker_code.len()).unwrap();
+        worker_code.extend_from_slice(&[0x5b, 0x00]); // JUMPDEST STOP
+        let rev_pc = u8::try_from(worker_code.len()).unwrap();
+        worker_code[23] = rev_pc;
+        worker_code[46] = rev_pc;
+        worker_code[53] = done_pc;
+        worker_code.extend_from_slice(&[0x5b, 0x5f, 0x5f, 0xfd]); // JUMPDEST PUSH0 PUSH0 REVERT
+        assert_eq!(worker_code[usize::from(done_pc)], 0x5b);
+        assert_eq!(worker_code[usize::from(rev_pc)], 0x5b);
+
+        // Cold target: warms itself inside STATICCALL, then REVERTS so EIP-2929 warmth MUST roll back!
+        // Also tests STATICCALL -> BALANCE(0x2004) -> REVERT.
+        let inner_cold = Address::from_low_u64_be(0x2004);
+        let cold_target_code: Vec<u8> = vec![
+            0x61, 0x20, 0x04, 0x31, 0x50, // PUSH2 0x2004 BALANCE POP (warms 0x2004)
+            0x5f, 0x5f, 0xfd, // REVERT
+        ];
+
+        // Root contract:
+        // 1. STATICCALL(gas, 0x2003, 0, 0, 0, 0) -> reverts, so 0x2004 MUST remain cold!
+        // 2. Measure gas of BALANCE(0x2004) (must cost COLD = 2600, not WARM = 100!) -> SSTORE(0x99, gas_delta)
+        // 3. MSTORE(0, 64); CALL(gas, 0x2002, 0, 0, 32, 0, 0) -> POP
+        // 4. SSTORE(0x98, TLOAD(0)) -> worker's TSTORE is in worker's address, root's TLOAD(0) == 0
+        // 5. STOP
+        let root_code: Vec<u8> = vec![
+            0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x20, 0x03, 0x5a, 0xfa,
+            0x50, // STATICCALL 0x2003, POP
+            0x5a, // GAS (before)
+            0x61, 0x20, 0x04, 0x31, 0x50, // PUSH2 0x2004 BALANCE POP
+            0x5a, // GAS (after)
+            0x90, 0x03, // SWAP1 SUB -> gas_before - gas_after
+            0x60, 0x99, 0x55, // SSTORE(0x99, gas_delta)
+            0x60, 0x40, 0x5f, 0x52, // MSTORE(0, 64)
+            0x5f, 0x5f, 0x60, 0x20, 0x5f, 0x5f, 0x61, 0x20, 0x02, 0x5a, 0xf1,
+            0x50, // CALL 0x2002
+            0x5f, 0x5c, 0x60, 0x98, 0x55, // SSTORE(0x98, TLOAD(0))
+            0x00, // STOP
+        ];
+
+        // Run under BOTH Amsterdam (with BAL recorder) and Prague (without BAL), and compare
+        // TCO vs traced (non-TCO) execution!
+        for fork in [Fork::Prague, Fork::Amsterdam] {
+            let mut results = Vec::new();
+            for enable_trace in [false, true] {
+                let mut cache = FxHashMap::default();
+                cache.insert(
+                    sender,
+                    ethrex_common::types::Account::new(
+                        U256::from(10_u128.pow(24)),
+                        Code::default(),
+                        0,
+                        FxHashMap::default(),
+                    ),
+                );
+                cache.insert(
+                    root_addr,
+                    ethrex_common::types::Account::new(
+                        U256::zero(),
+                        Code::from_bytecode(
+                            Bytes::from(root_code.clone()),
+                            &ethrex_crypto::NativeCrypto,
+                        ),
+                        1,
+                        FxHashMap::default(),
+                    ),
+                );
+                cache.insert(
+                    worker_addr,
+                    ethrex_common::types::Account::new(
+                        U256::zero(),
+                        Code::from_bytecode(
+                            Bytes::from(worker_code.clone()),
+                            &ethrex_crypto::NativeCrypto,
+                        ),
+                        1,
+                        FxHashMap::default(),
+                    ),
+                );
+                cache.insert(
+                    cold_target,
+                    ethrex_common::types::Account::new(
+                        U256::zero(),
+                        Code::from_bytecode(
+                            Bytes::from(cold_target_code.clone()),
+                            &ethrex_crypto::NativeCrypto,
+                        ),
+                        1,
+                        FxHashMap::default(),
+                    ),
+                );
+                cache.insert(
+                    inner_cold,
+                    ethrex_common::types::Account::new(
+                        U256::from(1234u64),
+                        Code::default(),
+                        1,
+                        FxHashMap::default(),
+                    ),
+                );
+                let mut db = GeneralizedDatabase::new_with_account_state(Arc::new(EmptyDb), cache);
+                if fork >= Fork::Amsterdam {
+                    db.bal_recorder = Some(BlockAccessListRecorder::new());
+                }
+                let tx = Transaction::EIP2930Transaction(EIP2930Transaction {
+                    to: TxKind::Call(root_addr),
+                    gas_limit: 16_000_000,
+                    ..Default::default()
+                });
+                let env = Environment {
+                    origin: sender,
+                    gas_limit: 16_000_000,
+                    block_gas_limit: 30_000_000,
+                    config: crate::EVMConfig::new(fork, crate::EVMConfig::canonical_values(fork)),
+                    disable_nonce_check: true,
+                    disable_balance_check: true,
+                    ..Default::default()
+                };
+                let mut vm = VM::new(
+                    env,
+                    &mut db,
+                    &tx,
+                    LevmCallTracer::disabled(),
+                    VMType::L1,
+                    &ethrex_crypto::NativeCrypto,
+                    None,
+                )?;
+                if enable_trace {
+                    vm.opcode_tracer.active = true;
+                }
+                let report = vm.execute()?;
+                assert!(report.is_success(), "{fork:?} trace={enable_trace}");
+                // All child BAL checkpoints must have been released on commit/revert (no leak).
+                assert!(
+                    vm.state_journal.bal_checkpoints_len() <= 1,
+                    "{fork:?} trace={enable_trace}: child BAL checkpoints leaked: {}",
+                    vm.state_journal.bal_checkpoints_len()
+                );
+
+                // 1. STATICCALL revert rolled back EIP-2929 warmth of `inner_cold`:
+                // GAS(2) + PUSH2(3) + BALANCE(2600 cold) + POP(2) = 2607 (vs 107 if wrongly warm!).
+                let gas_delta = db.current_accounts_state[&root_addr]
+                    .storage
+                    .get(&H256::from_low_u64_be(0x99))
+                    .copied()
+                    .unwrap_or_default();
+                assert!(
+                    gas_delta >= U256::from(2600u64),
+                    "{fork:?} trace={enable_trace}: inner_cold must still be COLD after reverted STATICCALL, gas_delta={gas_delta}"
+                );
+                // Root's own TLOAD(0) MUST remain 0 (worker's TSTORE is isolated by address).
+                let root_tload = db.current_accounts_state[&root_addr]
+                    .storage
+                    .get(&H256::from_low_u64_be(0x98))
+                    .copied()
+                    .unwrap_or_default();
+                assert_eq!(
+                    root_tload,
+                    U256::zero(),
+                    "{fork:?} trace={enable_trace}: root TLOAD(0) must be isolated from worker"
+                );
+
+                // 2. Depths 0..=32 reverted -> storage slots 0..=32 and 0x100+d on worker MUST be 0!
+                for d in 0..=32u64 {
+                    let v = db.current_accounts_state[&worker_addr]
+                        .storage
+                        .get(&H256::from_low_u64_be(d))
+                        .copied()
+                        .unwrap_or_default();
+                    assert_eq!(
+                        v,
+                        U256::zero(),
+                        "{fork:?} trace={enable_trace}: reverted depth {d} slot must be 0"
+                    );
+                    let tv = db.current_accounts_state[&worker_addr]
+                        .storage
+                        .get(&H256::from_low_u64_be(0x100 + d))
+                        .copied()
+                        .unwrap_or_default();
+                    assert_eq!(
+                        tv,
+                        U256::zero(),
+                        "{fork:?} trace={enable_trace}: reverted depth {d} tload-audit slot must be 0"
+                    );
+                }
+                // 3. Depths 33..=64 committed -> storage slots 33..=64 MUST be d + 1,
+                //    AND depth 33..=64 observed TLOAD(0) == 53 (33 + 20) after depth 32 reverted!
+                for d in 33..=64u64 {
+                    let v = db.current_accounts_state[&worker_addr]
+                        .storage
+                        .get(&H256::from_low_u64_be(d))
+                        .copied()
+                        .unwrap_or_default();
+                    assert_eq!(
+                        v,
+                        U256::from(d + 1),
+                        "{fork:?} trace={enable_trace}: committed depth {d} slot must be {}",
+                        d + 1
+                    );
+                    let tv = db.current_accounts_state[&worker_addr]
+                        .storage
+                        .get(&H256::from_low_u64_be(0x100 + d))
+                        .copied()
+                        .unwrap_or_default();
+                    assert_eq!(
+                        tv,
+                        U256::from(53u64),
+                        "{fork:?} trace={enable_trace}: depth {d} must observe rolled-back TLOAD(0)==53"
+                    );
+                }
+                // 4. On Amsterdam, explicitly inspect the built BAL:
+                //    - `cold_target` and `inner_cold` MUST be present as touched addresses,
+                //    - `worker_addr` MUST NOT have reverted slots (0..=32) in `storage_changes`,
+                //    - `worker_addr` MUST have reverted slots (0..=32) in `storage_reads`,
+                //    - `worker_addr` MUST have committed slots (33..=64 and 0x100+33..=0x100+64)
+                //      in `storage_changes` with exact post-values.
+                let bal_hash = if let Some(recorder) = db.bal_recorder.take() {
+                    let bal = recorder.build();
+                    let accounts = bal.accounts();
+                    assert!(
+                        accounts.iter().any(|a| a.address == cold_target),
+                        "{fork:?} trace={enable_trace}: BAL missing touched cold_target"
+                    );
+                    assert!(
+                        accounts.iter().any(|a| a.address == inner_cold),
+                        "{fork:?} trace={enable_trace}: BAL missing touched inner_cold"
+                    );
+                    let worker_bal = accounts
+                        .iter()
+                        .find(|a| a.address == worker_addr)
+                        .expect("BAL missing worker_addr");
+                    for d in 0..=32u64 {
+                        let slot = U256::from(d);
+                        assert!(
+                            !worker_bal.storage_changes.iter().any(|sc| sc.slot == slot),
+                            "{fork:?} trace={enable_trace}: BAL must not record reverted write slot {d}"
+                        );
+                        assert!(
+                            worker_bal.storage_reads.contains(&slot),
+                            "{fork:?} trace={enable_trace}: BAL must retain reverted write slot {d} as read"
+                        );
+                    }
+                    for d in 33..=64u64 {
+                        let slot = U256::from(d);
+                        let sc = worker_bal
+                            .storage_changes
+                            .iter()
+                            .find(|sc| sc.slot == slot)
+                            .unwrap_or_else(|| panic!("BAL missing committed slot {d}"));
+                        assert_eq!(
+                            sc.slot_changes.last().map(|c| c.post_value),
+                            Some(U256::from(d + 1)),
+                            "{fork:?} trace={enable_trace}: BAL post_value mismatch for slot {d}"
+                        );
+                        let tslot = U256::from(0x100 + d);
+                        let tsc = worker_bal
+                            .storage_changes
+                            .iter()
+                            .find(|sc| sc.slot == tslot)
+                            .unwrap_or_else(|| panic!("BAL missing committed tload slot {tslot}"));
+                        assert_eq!(
+                            tsc.slot_changes.last().map(|c| c.post_value),
+                            Some(U256::from(53u64)),
+                            "{fork:?} trace={enable_trace}: BAL post_value mismatch for tload slot {tslot}"
+                        );
+                    }
+                    Some(bal.compute_hash(&ethrex_crypto::NativeCrypto))
+                } else {
+                    None
+                };
+                results.push((report.gas_used, gas_delta, bal_hash));
+            }
+            // TCO and traced non-TCO must agree bit-for-bit on gas_used, gas_delta, and BAL hash!
+            assert_eq!(
+                results[0], results[1],
+                "{fork:?}: TCO vs traced execution diverged"
+            );
         }
         Ok(())
     }
