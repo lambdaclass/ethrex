@@ -20,8 +20,6 @@ use ethrex_common::constants::EMPTY_TRIE_HASH;
 #[cfg(feature = "rayon")]
 use ethrex_common::seeded_hash::{SeededHashMap, SeededHashSet};
 use ethrex_common::types::Code;
-#[cfg(feature = "rayon")]
-use ethrex_common::types::TxType;
 use ethrex_common::types::block_access_list::BlockAccessList;
 #[cfg(feature = "rayon")]
 use ethrex_common::types::block_access_list::{
@@ -32,15 +30,17 @@ use ethrex_common::types::block_access_list::{
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{AuthorizationTuple, EIP7702Transaction};
 #[cfg(feature = "rayon")]
+use ethrex_common::types::{CompactAccountUpdate, TxType};
+#[cfg(feature = "rayon")]
 use ethrex_common::types::{ReceiptsTrieBuilder, bloom_from_logs};
 #[cfg(feature = "rayon")]
 use ethrex_common::utils::u256_from_big_endian_const;
 use ethrex_common::{
     Address, Bloom, U256,
     types::{
-        AccessList, AccountUpdate, Block, BlockHeader, EIP1559Transaction, Fork, FrameReceipt,
-        GWEI_TO_WEI, GenericTransaction, INITIAL_BASE_FEE, Log, Receipt, Transaction, TxKind,
-        Withdrawal, requests::Requests,
+        AccessList, AccountUpdate, Block, BlockHeader, CompactAccountUpdateBatch,
+        EIP1559Transaction, Fork, FrameReceipt, GWEI_TO_WEI, GenericTransaction, INITIAL_BASE_FEE,
+        Log, Receipt, Transaction, TxKind, Withdrawal, requests::Requests,
     },
 };
 #[cfg(feature = "rayon")]
@@ -6702,6 +6702,10 @@ impl Database for WarmingStore {
         self.inner.record_block_writes(updates);
     }
 
+    fn record_block_writes_compact(&self, batch: &CompactAccountUpdateBatch) {
+        self.inner.record_block_writes_compact(batch);
+    }
+
     fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
         self.inner.peek_account_code(code_hash)
     }
@@ -11940,6 +11944,28 @@ fn fetch_misses(
     }
 }
 
+/// Internal merkleizer channel sink allowing [`LEVM::execute_block_pipeline`] (legacy
+/// `Sender<Vec<AccountUpdate>>`) and [`LEVM::execute_block_pipeline_compact`] (zero-HashMap
+/// `Sender<CompactAccountUpdateBatch>`) to share one monomorphized implementation.
+trait MerkleizerSink {
+    fn send_compact(&self, batch: CompactAccountUpdateBatch) -> Result<(), String>;
+}
+
+impl MerkleizerSink for Sender<CompactAccountUpdateBatch> {
+    #[inline]
+    fn send_compact(&self, batch: CompactAccountUpdateBatch) -> Result<(), String> {
+        self.send(batch).map_err(|e| e.to_string())
+    }
+}
+
+impl MerkleizerSink for Sender<Vec<AccountUpdate>> {
+    #[inline]
+    fn send_compact(&self, batch: CompactAccountUpdateBatch) -> Result<(), String> {
+        self.send(batch.into_account_updates())
+            .map_err(|e| e.to_string())
+    }
+}
+
 impl LEVM {
     /// Execute a block and return the execution result.
     ///
@@ -12200,6 +12226,62 @@ impl LEVM {
         stateless_validator: Option<&dyn StatelessValidator>,
         warmed: Option<&WarmedTxs>,
     ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        Self::execute_block_pipeline_inner(
+            block,
+            db,
+            vm_type,
+            merkleizer,
+            queue_length,
+            crypto,
+            header_bal,
+            bal_parallel_exec_enabled,
+            stateless_validator,
+            warmed,
+        )
+    }
+
+    /// Streaming pipeline entry point that emits flat-arena [`CompactAccountUpdateBatch`]
+    /// messages without intermediate per-account `SeededHashMap` allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_block_pipeline_compact(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        merkleizer: Option<Sender<CompactAccountUpdateBatch>>,
+        queue_length: &AtomicUsize,
+        crypto: &dyn Crypto,
+        header_bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        warmed: Option<&WarmedTxs>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
+        Self::execute_block_pipeline_inner(
+            block,
+            db,
+            vm_type,
+            merkleizer,
+            queue_length,
+            crypto,
+            header_bal,
+            bal_parallel_exec_enabled,
+            stateless_validator,
+            warmed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_block_pipeline_inner<S: MerkleizerSink>(
+        block: &Block,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        merkleizer: Option<S>,
+        queue_length: &AtomicUsize,
+        crypto: &dyn Crypto,
+        header_bal: Option<Arc<BlockAccessList>>,
+        bal_parallel_exec_enabled: bool,
+        stateless_validator: Option<&dyn StatelessValidator>,
+        warmed: Option<&WarmedTxs>,
+    ) -> Result<(BlockExecutionResult, Option<BlockAccessList>), EvmError> {
         let chain_config = db.store.get_chain_config()?;
         let is_amsterdam = chain_config.is_amsterdam_activated(block.header.timestamp);
         let is_lstar = chain_config.is_lstar_activated(block.header.timestamp);
@@ -12289,7 +12371,7 @@ impl LEVM {
             // truth for storage slots); merge any removed/destroyed entries from
             // `initial_accounts_state` and scrub all tx-local `SlotEntry` metadata so
             // BAL-parallel worker DBs import pure committed values with `tx_epoch == 0`.
-            LEVM::get_state_transitions_tx(db)?;
+            LEVM::get_state_transitions_tx_compact(db)?;
             let mut system_seed_map = std::mem::take(&mut db.current_accounts_state);
             for (addr, acc) in std::mem::take(&mut db.initial_accounts_state) {
                 system_seed_map.entry(addr).or_insert(acc);
@@ -13098,20 +13180,23 @@ impl LEVM {
 
     ///
     /// For each account in the BAL, extracts the **final** post-block state
-    /// (highest `block_access_index` entry per field) and builds an AccountUpdate.
+    /// (highest `block_access_index` entry per field) and builds a flat-arena
+    /// [`CompactAccountUpdateBatch`] without per-account `SeededHashMap` allocations.
     /// State comes entirely from the BAL — no execution needed.
     #[cfg(feature = "rayon")]
-    fn bal_to_account_updates(
+    fn bal_to_account_updates_compact(
         bal: &BlockAccessList,
         store: &dyn Database,
-    ) -> Result<Vec<AccountUpdate>, EvmError> {
+    ) -> Result<CompactAccountUpdateBatch, EvmError> {
         use ethrex_common::types::AccountInfo;
 
-        let mut updates = Vec::new();
+        let bal_accounts = bal.accounts();
+        let total_slots: usize = bal_accounts.iter().map(|ac| ac.storage_changes.len()).sum();
+        let mut accounts = Vec::with_capacity(bal_accounts.len());
+        let mut storage_slots = Vec::with_capacity(total_slots);
 
         // Batch prefetch all accounts with writes so per-account lookups are cache hits
-        let write_addrs: Vec<Address> = bal
-            .accounts()
+        let write_addrs: Vec<Address> = bal_accounts
             .iter()
             .filter(|ac| {
                 !ac.balance_changes.is_empty()
@@ -13126,7 +13211,7 @@ impl LEVM {
         // Propagating it here would let a prefetch turn into a block-processing error.
         let _ = store.prefetch_accounts(&write_addrs);
 
-        for acct_changes in bal.accounts() {
+        for acct_changes in bal_accounts {
             let addr = acct_changes.address;
 
             // Skip accounts with only reads and no writes
@@ -13171,17 +13256,29 @@ impl LEVM {
                 (prestate.code_hash, None)
             };
 
-            // Storage: per slot, last entry (highest index)
-            let mut added_storage = SeededHashMap::with_capacity_and_hasher(
-                acct_changes.storage_changes.len(),
-                Default::default(),
-            );
+            // Storage: per slot, last entry (highest index), drained straight into the flat arena.
+            let storage_start = storage_slots.len();
+            let mut prev_key: Option<H256> = None;
+            let mut strictly_increasing = true;
             for slot_change in &acct_changes.storage_changes {
                 if let Some(last) = slot_change.slot_changes.last() {
                     let key = ethrex_common::utils::u256_to_h256(slot_change.slot);
-                    added_storage.insert(key, last.post_value);
+                    if let Some(prev) = prev_key
+                        && key <= prev
+                    {
+                        strictly_increasing = false;
+                    }
+                    prev_key = Some(key);
+                    storage_slots.push((key, last.post_value));
                 }
             }
+            if !strictly_increasing {
+                let unique_len = ethrex_common::types::dedup_slots_last_wins(
+                    &mut storage_slots[storage_start..],
+                );
+                storage_slots.truncate(storage_start + unique_len);
+            }
+            let storage_len = storage_slots.len() - storage_start;
 
             // Detect account removal (EIP-161): post-state empty but pre-state existed
             let post_empty = balance.is_zero() && nonce == 0 && code_hash == *EMPTY_KECCAK_HASH;
@@ -13201,7 +13298,7 @@ impl LEVM {
             let code_changed = code_hash != prestate.code_hash;
             let acc_info_updated = balance_changed || nonce_changed || code_changed;
 
-            if !removed && !acc_info_updated && added_storage.is_empty() {
+            if !removed && !acc_info_updated && storage_len == 0 {
                 continue;
             }
 
@@ -13215,24 +13312,36 @@ impl LEVM {
                 None
             };
 
-            let update = AccountUpdate {
+            accounts.push(CompactAccountUpdate {
                 address: addr,
                 removed,
                 info,
                 code,
-                added_storage,
+                storage_start,
+                storage_len,
                 // EIP-6780 restricts SELFDESTRUCT to the creation tx, so
                 // cross-tx storage wipes can't happen. For the rare same-tx
                 // destroy+recreate case at a reused address, EIP-7928 records
                 // individual slot zeroing in storage_changes (each old slot → 0),
-                // so `added_storage` already contains those zeroed entries and
+                // so `storage_slots` already contains those zeroed entries and
                 // the trie update is correct without setting removed_storage.
                 removed_storage: false,
-            };
-            updates.push(update);
+            });
         }
 
-        Ok(updates)
+        Ok(CompactAccountUpdateBatch {
+            accounts,
+            storage_slots,
+        })
+    }
+
+    #[cfg(all(feature = "rayon", test))]
+    fn bal_to_account_updates(
+        bal: &BlockAccessList,
+        store: &dyn Database,
+    ) -> Result<Vec<AccountUpdate>, EvmError> {
+        Self::bal_to_account_updates_compact(bal, store)
+            .map(CompactAccountUpdateBatch::into_account_updates)
     }
 
     /// Validates a system phase the per-tx shadow recorder doesn't cover, against
@@ -13519,13 +13628,13 @@ impl LEVM {
     /// `bal_to_account_updates`, not from tx execution.
     #[cfg(feature = "rayon")]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn execute_block_parallel(
+    fn execute_block_parallel<S: MerkleizerSink>(
         block: &Block,
         txs_with_sender: &[(&Transaction, Address)],
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
         bal: Arc<BlockAccessList>,
-        merkleizer: Option<&Sender<Vec<AccountUpdate>>>,
+        merkleizer: Option<&S>,
         queue_length: &AtomicUsize,
         system_seed: Arc<CacheDB>,
         pre_block_bal: &BlockAccessList,
@@ -13562,16 +13671,16 @@ impl LEVM {
             "execute_block_parallel invoked on non-Amsterdam block"
         );
 
-        // 1. Convert BAL → AccountUpdates and send to merkleizer (single batch).
+        // 1. Convert BAL → CompactAccountUpdateBatch and send to merkleizer (single batch).
         // Skipped when the caller merkleizes optimistically from the input BAL; the
         // conversion is then redundant work (and does pre-state reads we don't need).
         if let Some(merkleizer) = merkleizer {
-            let account_updates = Self::bal_to_account_updates(&bal, store.as_ref())?;
-            store.record_block_writes(&account_updates);
+            let account_updates = Self::bal_to_account_updates_compact(&bal, store.as_ref())?;
+            store.record_block_writes_compact(&account_updates);
             // Increment before sending so the merkleizer consumer can never observe the message
             // and `fetch_sub(1)` before the producer increments `queue_length`.
             queue_length.fetch_add(1, Ordering::AcqRel);
-            if let Err(e) = merkleizer.send(account_updates) {
+            if let Err(e) = merkleizer.send_compact(account_updates) {
                 queue_length.fetch_sub(1, Ordering::Relaxed);
                 return Err(EvmError::Custom(format!("merkleizer send failed: {e}")));
             }
@@ -18583,20 +18692,20 @@ impl LEVM {
         })
     }
 
-    fn send_state_transitions_tx(
-        merkleizer: &Sender<Vec<AccountUpdate>>,
+    fn send_state_transitions_tx<S: MerkleizerSink>(
+        merkleizer: &S,
         db: &mut GeneralizedDatabase,
         queue_length: &AtomicUsize,
     ) -> Result<(), EvmError> {
-        let transitions = LEVM::get_state_transitions_tx(db)?;
+        let transitions = LEVM::get_state_transitions_tx_compact(db)?;
         if transitions.is_empty() {
             return Ok(());
         }
-        db.store.record_block_writes(&transitions);
+        db.store.record_block_writes_compact(&transitions);
         // Increment before sending so the merkleizer consumer can never observe the message
         // and `fetch_sub(1)` before the producer increments `queue_length`.
         queue_length.fetch_add(1, Ordering::AcqRel);
-        if let Err(e) = merkleizer.send(transitions) {
+        if let Err(e) = merkleizer.send_compact(transitions) {
             queue_length.fetch_sub(1, Ordering::Relaxed);
             return Err(EvmError::Custom(format!("send failed: {e}")));
         }
@@ -19216,6 +19325,12 @@ impl LEVM {
         db: &mut GeneralizedDatabase,
     ) -> Result<Vec<AccountUpdate>, EvmError> {
         Ok(db.get_state_transitions_tx()?)
+    }
+
+    pub fn get_state_transitions_tx_compact(
+        db: &mut GeneralizedDatabase,
+    ) -> Result<CompactAccountUpdateBatch, EvmError> {
+        Ok(db.get_state_transitions_tx_compact()?)
     }
 
     pub fn process_withdrawals(
@@ -20874,6 +20989,94 @@ mod burned_fees_tests {
             result_pre_lstar.burned_fees, None,
             "pre-LStar: burned_fees must be None"
         );
+    }
+
+    #[test]
+    fn legacy_database_record_block_writes_receives_compact_pipeline_callbacks() {
+        struct LegacyRecordingDb {
+            inner: Arc<dyn Database>,
+            recorded: std::sync::Mutex<Vec<AccountUpdate>>,
+        }
+
+        impl Database for LegacyRecordingDb {
+            fn get_account_state(
+                &self,
+                address: Address,
+            ) -> Result<ethrex_common::types::AccountState, ethrex_levm::errors::DatabaseError>
+            {
+                self.inner.get_account_state(address)
+            }
+            fn get_storage_value(
+                &self,
+                address: Address,
+                key: H256,
+            ) -> Result<U256, ethrex_levm::errors::DatabaseError> {
+                self.inner.get_storage_value(address, key)
+            }
+            fn get_block_hash(
+                &self,
+                block_number: u64,
+            ) -> Result<H256, ethrex_levm::errors::DatabaseError> {
+                self.inner.get_block_hash(block_number)
+            }
+            fn get_chain_config(
+                &self,
+            ) -> Result<ethrex_common::types::ChainConfig, ethrex_levm::errors::DatabaseError>
+            {
+                self.inner.get_chain_config()
+            }
+            fn get_account_code(
+                &self,
+                code_hash: H256,
+            ) -> Result<Code, ethrex_levm::errors::DatabaseError> {
+                self.inner.get_account_code(code_hash)
+            }
+            fn get_code_metadata(
+                &self,
+                code_hash: H256,
+            ) -> Result<ethrex_common::types::CodeMetadata, ethrex_levm::errors::DatabaseError>
+            {
+                self.inner.get_code_metadata(code_hash)
+            }
+            // Deliberately override ONLY the legacy `record_block_writes` callback.
+            fn record_block_writes(&self, updates: &[AccountUpdate]) {
+                self.recorded.lock().unwrap().extend_from_slice(updates);
+            }
+        }
+
+        const BASE_FEE: u64 = 100;
+        let recipient = Address::from_low_u64_be(0xBEEF);
+        let tx = signed_eth_transfer(recipient, 0, BASE_FEE);
+        let block = make_block_with_tx(tx, BASE_FEE);
+        let mut db = make_gen_db(lstar_chain_config());
+        let legacy_store = Arc::new(LegacyRecordingDb {
+            inner: Arc::clone(&db.store),
+            recorded: std::sync::Mutex::new(Vec::new()),
+        });
+        db.store = legacy_store.clone();
+        let (tx_sender, rx) = std::sync::mpsc::channel();
+        let queue_len = AtomicUsize::new(0);
+        LEVM::execute_block_pipeline_compact(
+            &block,
+            &mut db,
+            VMType::L1,
+            Some(tx_sender),
+            &queue_len,
+            &NativeCrypto,
+            None,
+            false,
+            None,
+            None,
+        )
+        .expect("compact pipeline execution succeeds");
+
+        let streamed: Vec<AccountUpdate> = rx
+            .into_iter()
+            .flat_map(CompactAccountUpdateBatch::into_account_updates)
+            .collect();
+        let recorded = legacy_store.recorded.lock().unwrap().clone();
+        assert!(!streamed.is_empty());
+        assert_eq!(recorded, streamed);
     }
 
     /// Discriminating test: a transaction with an EIP-3529 SSTORE refund makes
