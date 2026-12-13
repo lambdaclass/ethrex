@@ -14,8 +14,13 @@
 //! hash rotated by 8 bits. hashbrown tags entries with the top 7 bits of the hash it is given and
 //! picks buckets from the low bits, so the rotation keeps every entry of a shard from carrying
 //! the same tag. Entries sit in a slab that grows on demand up to the shard's share of the byte
-//! budget, which caps the retained capacity of the slab, its metadata, and the table's
-//! allocation (old and replacement buffers overlap briefly during shard growth). The table is
+//! budget, which caps the retained capacity of the slab, its metadata (and wide-value pool for
+//! slots), and the table's allocation (old and replacement buffers overlap briefly during shard
+//! growth). Storage slot entries are packed into a single 64-byte cache-line-aligned
+//! [`SlotEntry`] holding the full 20-byte address, full 32-byte slot key, 4-byte wipe
+//! generation, 1-byte atomic SIEVE/encoding metadata, and 7-byte inline value window (with a
+//! per-shard 32-byte-aligned `wide_values` pool for values whose significant bytes span > 7
+//! bytes). The table is
 //! capped at 75% live occupancy of its power-of-two bucket count (below hashbrown's 87.5%
 //! nominal load limit), and whenever eviction or removal tombstones exhaust its remaining
 //! growth headroom it is cleared and repopulated in place from the slab so it never grows past
@@ -51,7 +56,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::hash::BuildHasher;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 
@@ -107,6 +112,27 @@ const MIN_SLAB_ENTRIES: usize = 16;
 const OCCUPIED: u8 = 0x80;
 /// Metadata bits holding an entry's SIEVE count.
 const COUNT_MASK: u8 = 0x03;
+/// Shift of the 5-bit [`SlotEntry`] value encoding tag inside `SlotEntry::meta`.
+const SLOT_KIND_SHIFT: u8 = 2;
+/// Mask of the 5-bit [`SlotEntry`] value encoding tag after shifting by [`SLOT_KIND_SHIFT`].
+const SLOT_KIND_MASK: u8 = 0x1F;
+/// Maximum byte offset for inline 7-byte little-endian window encodings (`0..=25`).
+/// `kind == 0` covers `0`, booleans, counters, timestamps, and 6-decimal balances `< 2^56`;
+/// `kind == 1..=25` covers shifted values whose non-zero bytes fit in `bytes[kind..kind + 7]`.
+const SLOT_KIND_INLINE_MAX_SHIFT: u8 = 25;
+/// Inline encoding where bytes `0..7` are stored in `payload` and bytes `7..32` are all `0xFF`
+/// (covers `U256::MAX` infinite approvals and negative `int256` values in `[-2^56, -1]`).
+const SLOT_KIND_ONES_HI: u8 = 30;
+/// Wide-value encoding: `u32::from_le_bytes(payload[0..4])` indexes `SlotSlab::wide_values`.
+const SLOT_KIND_WIDE: u8 = 31;
+/// Sentinel head of `SlotSlab::wide_free_head` indicating no freed wide-value slot.
+const WIDE_FREE_NONE: u32 = u32::MAX;
+/// Sentinel head of `SlotSlab::entry_free_head` indicating no vacant slab entry position.
+const ENTRY_FREE_NONE: u32 = u32::MAX;
+/// Target wide-value pool share (`5 / 8 = 62.5%` of `max_entries`) when budgeting a slot
+/// shard's 64-byte inline entries alongside its 32-byte `wide_values` pool.
+const SLOT_WIDE_RATIO_NUM: usize = 5;
+const SLOT_WIDE_RATIO_DEN: usize = 8;
 
 /// [`AccountEntry::flags`] bit of an account that does not exist at the cached state.
 const ACCOUNT_ABSENT: u32 = 1;
@@ -281,38 +307,209 @@ trait Keyed: Copy {
     fn matches_entry(&self, other: &Self) -> bool;
 }
 
-/// A cached storage slot. The value of an absent or zeroed slot is cached as zero too.
-#[repr(C)]
+/// 32-byte-aligned wide storage slot value stored in `SlotSlab::wide_values`.
+///
+/// Explicit 32-byte alignment guarantees every wide value starts at byte offset `0` or `32`
+/// within a 64-byte cache line and can never straddle two cache lines.
+#[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SlotEntry {
-    address: [u8; 20],
+struct WideSlotValue([u64; 4]);
+
+const _: () = assert!(size_of::<WideSlotValue>() == 32);
+const _: () = assert!(align_of::<WideSlotValue>() == 32);
+
+/// Decoded storage slot state returned from a slab lookup or stored in [`UndoBlock`] /
+/// [`ForkOverlay`], decoupled from any shard's `wide_values` pool indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedSlotValue {
     /// The account's wipe generation when the slot was cached; see the module docs.
     wipe_gen: u32,
-    slot: [u8; 32],
     /// Native little-endian limbs (`U256.0`), avoiding big-endian byte swaps on hits and fills.
     value: [u64; 4],
 }
 
-const _: () = assert!(size_of::<SlotEntry>() == 88);
-
-impl SlotEntry {
-    #[cfg(test)]
-    fn key(&self) -> ([u8; 20], [u8; 32]) {
-        (self.address, self.slot)
-    }
+#[inline(always)]
+fn slot_entry_kind(meta: u8) -> u8 {
+    (meta >> SLOT_KIND_SHIFT) & SLOT_KIND_MASK
 }
 
-impl Keyed for SlotEntry {
-    type Key = ([u8; 20], [u8; 32]);
+#[inline(always)]
+fn slot_meta(kind: u8, count: u8) -> u8 {
+    OCCUPIED | ((kind & SLOT_KIND_MASK) << SLOT_KIND_SHIFT) | (count & COUNT_MASK)
+}
 
+#[inline(always)]
+fn wide_idx_payload(idx: u32) -> [u8; 7] {
+    let b = idx.to_le_bytes();
+    [b[0], b[1], b[2], b[3], 0, 0, 0]
+}
+
+/// Attempts to encode `value` losslessly into `(kind, [u8; 7])` inline inside a 64-byte
+/// [`SlotEntry`]. Returns `None` when the significant bytes span > 7 bytes and must be stored
+/// in `SlotSlab::wide_values`.
+#[inline]
+fn encode_slot_inline(value: [u64; 4]) -> Option<(u8, [u8; 7])> {
+    // Fast path 1: U256 < 2^56 (zero/absent slots, booleans, counters, timestamps, USDC/USDT).
+    if value[1] == 0 && value[2] == 0 && value[3] == 0 && value[0] < (1u64 << 56) {
+        let b = value[0].to_le_bytes();
+        return Some((0, [b[0], b[1], b[2], b[3], b[4], b[5], b[6]]));
+    }
+    // Fast path 2: high 25 bytes all 0xFF (`U256::MAX` infinite approvals, negative int256).
+    if value[1] == u64::MAX
+        && value[2] == u64::MAX
+        && value[3] == u64::MAX
+        && (value[0] >> 56) == 0xFF
+    {
+        let b = value[0].to_le_bytes();
+        return Some((
+            SLOT_KIND_ONES_HI,
+            [b[0], b[1], b[2], b[3], b[4], b[5], b[6]],
+        ));
+    }
+    // Fast path 3: shifted 7-byte non-zero window (e.g. exact ETH multiples with trailing zeros).
+    let tz_bits = if value[0] != 0 {
+        value[0].trailing_zeros()
+    } else if value[1] != 0 {
+        64 + value[1].trailing_zeros()
+    } else if value[2] != 0 {
+        128 + value[2].trailing_zeros()
+    } else {
+        192 + value[3].trailing_zeros()
+    };
+    let lz_bits = if value[3] != 0 {
+        value[3].leading_zeros()
+    } else if value[2] != 0 {
+        64 + value[2].leading_zeros()
+    } else if value[1] != 0 {
+        128 + value[1].leading_zeros()
+    } else {
+        192 + value[0].leading_zeros()
+    };
+    let first_nz_byte = (tz_bits / 8) as usize;
+    let last_nz_byte = 31usize.saturating_sub((lz_bits / 8) as usize);
+    if last_nz_byte.saturating_sub(first_nz_byte) < 7 {
+        let shift = first_nz_byte.min(usize::from(SLOT_KIND_INLINE_MAX_SHIFT));
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&value[0].to_le_bytes());
+        bytes[8..16].copy_from_slice(&value[1].to_le_bytes());
+        bytes[16..24].copy_from_slice(&value[2].to_le_bytes());
+        bytes[24..32].copy_from_slice(&value[3].to_le_bytes());
+        let mut payload = [0u8; 7];
+        payload.copy_from_slice(&bytes[shift..shift + 7]);
+        return Some((shift as u8, payload));
+    }
+    None
+}
+
+/// Decodes a [`SlotEntry`]'s value from its 5-bit `kind`, 7-byte `payload`, and the shard's
+/// `wide_values` pool.
+#[inline]
+fn decode_slot_value(
+    kind: u8,
+    payload: [u8; 7],
+    wide_values: &[WideSlotValue],
+) -> Option<[u64; 4]> {
+    if kind == 0 {
+        let lo = u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6], 0,
+        ]);
+        return Some([lo, 0, 0, 0]);
+    }
+    if kind == SLOT_KIND_WIDE {
+        let idx = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        return wide_values.get(idx).map(|w| w.0);
+    }
+    if kind == SLOT_KIND_ONES_HI {
+        let lo = u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            0xFF,
+        ]);
+        return Some([lo, u64::MAX, u64::MAX, u64::MAX]);
+    }
+    if kind <= SLOT_KIND_INLINE_MAX_SHIFT {
+        let shift = usize::from(kind);
+        let mut bytes = [0u8; 32];
+        bytes[shift..shift + 7].copy_from_slice(&payload);
+        return Some([
+            u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]),
+            u64::from_le_bytes([
+                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
+                bytes[23],
+            ]),
+            u64::from_le_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
+                bytes[31],
+            ]),
+        ]);
+    }
+    None
+}
+
+/// A cached storage slot packed into a single 64-byte cache line. The value of an absent or
+/// zeroed slot is cached as zero too.
+#[repr(C, align(64))]
+struct SlotEntry {
+    slot: [u8; 32],
+    address: [u8; 20],
+    /// The account's wipe generation when the slot was cached; see the module docs.
+    wipe_gen: u32,
+    /// Inline 7-byte value window or little-endian `u32` index into `SlotSlab::wide_values`.
+    payload: [u8; 7],
+    /// Bit 7: `OCCUPIED`, bits 2..7: 5-bit value encoding kind, bits 0..2: 2-bit SIEVE count.
+    meta: AtomicU8,
+}
+
+const _: () = assert!(size_of::<SlotEntry>() == 64);
+const _: () = assert!(align_of::<SlotEntry>() == 64);
+
+impl SlotEntry {
     #[inline(always)]
-    fn matches_key(&self, key: &Self::Key) -> bool {
-        self.address == key.0 && self.slot == key.1
+    fn new_inline(
+        address: [u8; 20],
+        slot: [u8; 32],
+        wipe_gen: u32,
+        kind: u8,
+        payload: [u8; 7],
+    ) -> Self {
+        Self {
+            slot,
+            address,
+            wipe_gen,
+            payload,
+            meta: AtomicU8::new(slot_meta(kind, 0)),
+        }
     }
 
     #[inline(always)]
-    fn matches_entry(&self, other: &Self) -> bool {
-        self.address == other.address && self.slot == other.slot
+    fn new_wide(address: [u8; 20], slot: [u8; 32], wipe_gen: u32, wide_idx: u32) -> Self {
+        Self {
+            slot,
+            address,
+            wipe_gen,
+            payload: wide_idx_payload(wide_idx),
+            meta: AtomicU8::new(slot_meta(SLOT_KIND_WIDE, 0)),
+        }
+    }
+
+    #[inline(always)]
+    fn matches_key(&self, address: &[u8; 20], slot: &[u8; 32]) -> bool {
+        self.slot == *slot && self.address == *address
+    }
+
+    #[inline(always)]
+    fn wide_idx(&self) -> u32 {
+        u32::from_le_bytes([
+            self.payload[0],
+            self.payload[1],
+            self.payload[2],
+            self.payload[3],
+        ])
     }
 }
 
@@ -610,6 +807,52 @@ fn max_entries_for(shard_bytes: usize, entry_size: usize) -> usize {
     }
 }
 
+/// Computes `(max_entries, max_wide)` for a slot shard of `shard_bytes`, guaranteeing
+/// `max_entries * size_of::<SlotEntry>() + max_wide * size_of::<WideSlotValue>()
+///  + table_bytes_bound(buckets) <= shard_bytes` for the planned power-of-two `buckets`.
+fn slot_shard_limits(shard_bytes: usize) -> (usize, usize) {
+    const ENTRY_BYTES: usize = size_of::<SlotEntry>();
+    const WIDE_BYTES: usize = size_of::<WideSlotValue>();
+    const WEIGHTED_PER_ENTRY: usize =
+        ENTRY_BYTES * SLOT_WIDE_RATIO_DEN + WIDE_BYTES * SLOT_WIDE_RATIO_NUM;
+
+    let mut best_entries = 0usize;
+    let mut best_wide = 0usize;
+    let mut buckets = 16usize;
+    loop {
+        let table = table_bytes_bound(buckets);
+        if table > shard_bytes {
+            return (best_entries, best_wide);
+        }
+        let avail = shard_bytes - table;
+        let by_table = max_live_for_buckets(buckets);
+        let by_bytes =
+            ((avail as u128 * SLOT_WIDE_RATIO_DEN as u128) / WEIGHTED_PER_ENTRY as u128) as usize;
+        // Allow a single inline entry in tiny shards that fit 1 `SlotEntry` + 16-bucket table
+        // even when there is not enough room for an extra wide slot.
+        let by_bytes = if by_bytes == 0 && avail >= ENTRY_BYTES {
+            1
+        } else {
+            by_bytes
+        };
+        let entries = by_table.min(by_bytes).min(u32::MAX as usize);
+        let wide = if entries > 0 {
+            let rem = avail.saturating_sub(entries.saturating_mul(ENTRY_BYTES));
+            (rem / WIDE_BYTES).min(entries).min(WIDE_FREE_NONE as usize)
+        } else {
+            0
+        };
+        if entries > best_entries || (entries == best_entries && wide > best_wide) {
+            best_entries = entries;
+            best_wide = wide;
+        }
+        let Some(next) = buckets.checked_mul(2) else {
+            return (best_entries, best_wide);
+        };
+        buckets = next;
+    }
+}
+
 /// One shard's entries: see the module docs.
 struct Slab<E> {
     entries: Vec<E>,
@@ -821,29 +1064,6 @@ impl<E: Keyed> Slab<E> {
         }
         self.insert_preallocated_no_grow(probe, entry, rehash);
         Ok(true)
-    }
-
-    /// Non-evicting, non-allocating slot upsert for speculative warm-start: overwrites an
-    /// existing entry in place (e.g. stale wipe generation), or inserts into pre-reserved
-    /// capacity without evicting, reallocating, or rehashing under the shard write lock.
-    fn upsert_no_evict(
-        &mut self,
-        probe: u64,
-        entry: E,
-        max_entries: usize,
-        rehash: &impl Fn(&E) -> u64,
-    ) -> Result<(), ()> {
-        if let Some(i) = self.position_of_entry(probe, &entry) {
-            if let Some(slot) = self.entries.get_mut(i) {
-                *slot = entry;
-            }
-            return Ok(());
-        }
-        if !self.has_free_preallocated_slot(max_entries) {
-            return Err(());
-        }
-        self.insert_preallocated_no_grow(probe, entry, rehash);
-        Ok(())
     }
 
     fn insert_new(
@@ -1069,19 +1289,824 @@ impl<E: Keyed> Slab<E> {
     }
 }
 
+/// Old [`SlotSlab`] buffers returned by [`SlotSlab::migrate_into_preallocated`] so the caller
+/// drops/frees them strictly outside the shard write lock.
+type MigratedSlotBuffers = (Vec<SlotEntry>, Vec<WideSlotValue>, HashTable<u32>);
+
+/// One slot shard's 64-byte single-cache-line entries and 32-byte-aligned wide-value overflow pool.
+///
+/// SIEVE metadata (`OCCUPIED`, 5-bit value encoding kind, and 2-bit SIEVE count) lives directly
+/// inside each 64-byte [`SlotEntry`], avoiding a separate metadata array cache miss on every
+/// probe and hot-key scan.
+struct SlotSlab {
+    entries: Vec<SlotEntry>,
+    /// Head of intrusive free list of vacant `entries` positions stored in
+    /// `entries[idx].payload[0..4]`, or [`ENTRY_FREE_NONE`].
+    entry_free_head: u32,
+    wide_values: Vec<WideSlotValue>,
+    /// Head of intrusive free list stored in `wide_values[idx].0[0]`, or [`WIDE_FREE_NONE`].
+    wide_free_head: u32,
+    wide_live: usize,
+    table: HashTable<u32>,
+    hand: usize,
+    live: usize,
+}
+
+impl SlotSlab {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            entry_free_head: ENTRY_FREE_NONE,
+            wide_values: Vec::new(),
+            wide_free_head: WIDE_FREE_NONE,
+            wide_live: 0,
+            table: HashTable::new(),
+            hand: 0,
+            live: 0,
+        }
+    }
+
+    /// Bytes the slot shard has allocated across entries, wide values, and the index table.
+    fn bytes(&self) -> usize {
+        self.entries
+            .capacity()
+            .saturating_mul(size_of::<SlotEntry>())
+            .saturating_add(
+                self.wide_values
+                    .capacity()
+                    .saturating_mul(size_of::<WideSlotValue>()),
+            )
+            .saturating_add(self.table.allocation_size())
+    }
+
+    #[inline]
+    fn position(&self, probe: u64, address: &[u8; 20], slot: &[u8; 32]) -> Option<usize> {
+        let entries = &self.entries;
+        self.table
+            .find(probe, |&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .is_some_and(|entry| entry.matches_key(address, slot))
+            })
+            .and_then(|&i| usize::try_from(i).ok())
+    }
+
+    /// Looks up `(address, slot)`, raising its 2-bit SIEVE count in place on the same 64-byte
+    /// cache line. Takes `&self`: callers hold the shard read lock.
+    #[inline]
+    fn get_value(
+        &self,
+        probe: u64,
+        address: &[u8; 20],
+        slot: &[u8; 32],
+    ) -> Option<CachedSlotValue> {
+        let i = self.position(probe, address, slot)?;
+        let entry = self.entries.get(i)?;
+        let meta = entry.meta.load(Ordering::Relaxed);
+        if meta & COUNT_MASK < COUNT_MASK {
+            entry.meta.store(meta + 1, Ordering::Relaxed);
+        }
+        let value = decode_slot_value(slot_entry_kind(meta), entry.payload, &self.wide_values)?;
+        Some(CachedSlotValue {
+            wipe_gen: entry.wipe_gen,
+            value,
+        })
+    }
+
+    /// Looks up `(address, slot)` without modifying its SIEVE count.
+    #[inline]
+    fn peek_value(
+        &self,
+        probe: u64,
+        address: &[u8; 20],
+        slot: &[u8; 32],
+    ) -> Option<CachedSlotValue> {
+        let i = self.position(probe, address, slot)?;
+        let entry = self.entries.get(i)?;
+        let meta = entry.meta.load(Ordering::Relaxed);
+        let value = decode_slot_value(slot_entry_kind(meta), entry.payload, &self.wide_values)?;
+        Some(CachedSlotValue {
+            wipe_gen: entry.wipe_gen,
+            value,
+        })
+    }
+
+    /// Returns only the cached `wipe_gen` for `(address, slot)` without decoding wide values.
+    #[inline]
+    fn peek_wipe_gen(&self, probe: u64, address: &[u8; 20], slot: &[u8; 32]) -> Option<u32> {
+        let i = self.position(probe, address, slot)?;
+        self.entries.get(i).map(|entry| entry.wipe_gen)
+    }
+
+    fn alloc_wide(&mut self, value: [u64; 4], max_wide: usize) -> Option<u32> {
+        if self.wide_free_head != WIDE_FREE_NONE {
+            let idx = self.wide_free_head;
+            let slot = self.wide_values.get_mut(idx as usize)?;
+            self.wide_free_head = slot.0[0] as u32;
+            slot.0 = value;
+            self.wide_live = self.wide_live.saturating_add(1);
+            return Some(idx);
+        }
+        if self.wide_values.len() >= max_wide {
+            return None;
+        }
+        if self.wide_values.len() == self.wide_values.capacity() {
+            let target = self
+                .wide_values
+                .capacity()
+                .saturating_mul(2)
+                .max(MIN_SLAB_ENTRIES)
+                .min(max_wide);
+            if target > self.wide_values.capacity() {
+                let additional = target.saturating_sub(self.wide_values.len());
+                self.wide_values.reserve_exact(additional);
+            }
+        }
+        if self.wide_values.len() >= self.wide_values.capacity() {
+            return None;
+        }
+        let idx = u32::try_from(self.wide_values.len()).ok()?;
+        if idx == WIDE_FREE_NONE {
+            return None;
+        }
+        self.wide_values.push(WideSlotValue(value));
+        self.wide_live = self.wide_live.saturating_add(1);
+        Some(idx)
+    }
+
+    fn alloc_wide_no_grow(&mut self, value: [u64; 4], max_wide: usize) -> Option<u32> {
+        if self.wide_free_head != WIDE_FREE_NONE {
+            let idx = self.wide_free_head;
+            let slot = self.wide_values.get_mut(idx as usize)?;
+            self.wide_free_head = slot.0[0] as u32;
+            slot.0 = value;
+            self.wide_live = self.wide_live.saturating_add(1);
+            return Some(idx);
+        }
+        if self.wide_values.len() < max_wide && self.wide_values.len() < self.wide_values.capacity()
+        {
+            let idx = u32::try_from(self.wide_values.len()).ok()?;
+            if idx == WIDE_FREE_NONE {
+                return None;
+            }
+            self.wide_values.push(WideSlotValue(value));
+            self.wide_live = self.wide_live.saturating_add(1);
+            return Some(idx);
+        }
+        None
+    }
+
+    fn free_wide(&mut self, idx: u32) {
+        if let Some(slot) = self.wide_values.get_mut(idx as usize) {
+            slot.0[0] = u64::from(self.wide_free_head);
+            self.wide_free_head = idx;
+            self.wide_live = self.wide_live.saturating_sub(1);
+        }
+    }
+
+    fn push_free_entry(&mut self, index: usize) {
+        let Ok(idx) = u32::try_from(index) else {
+            return;
+        };
+        if idx == ENTRY_FREE_NONE {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.payload = wide_idx_payload(self.entry_free_head);
+            *entry.meta.get_mut() = 0;
+            self.entry_free_head = idx;
+        }
+    }
+
+    fn pop_free_entry(&mut self) -> Option<usize> {
+        if self.entry_free_head == ENTRY_FREE_NONE {
+            return None;
+        }
+        let idx = self.entry_free_head as usize;
+        let entry = self.entries.get(idx)?;
+        self.entry_free_head = entry.wide_idx();
+        Some(idx)
+    }
+
+    /// Removes `index` from `table`, releases its wide slot if wide, clears `meta`, and
+    /// decrements `live`, without pushing `index` onto `entry_free_head`.
+    fn vacate_at(&mut self, probe: u64, index: usize) {
+        if let Ok(found) = self
+            .table
+            .find_entry(probe, |&i| usize::try_from(i).is_ok_and(|i| i == index))
+        {
+            found.remove();
+        }
+        let wide_to_free = self.entries.get_mut(index).and_then(|entry| {
+            let m = *entry.meta.get_mut();
+            *entry.meta.get_mut() = 0;
+            (m & OCCUPIED != 0 && slot_entry_kind(m) == SLOT_KIND_WIDE).then(|| entry.wide_idx())
+        });
+        if let Some(wide_idx) = wide_to_free {
+            self.free_wide(wide_idx);
+        }
+        self.live = self.live.saturating_sub(1);
+    }
+
+    fn remove_at(&mut self, probe: u64, index: usize) {
+        self.vacate_at(probe, index);
+        self.push_free_entry(index);
+    }
+
+    /// Stores `(address, slot) -> val`, replacing any existing entry in place (preserving its
+    /// SIEVE count), or inserting a new entry with count 0 (evicting via SIEVE if full).
+    /// If a wide value cannot be stored (`max_wide == 0`), any stale existing entry is removed.
+    #[allow(clippy::too_many_arguments)]
+    fn upsert(
+        &mut self,
+        probe: u64,
+        address: [u8; 20],
+        slot: [u8; 32],
+        val: CachedSlotValue,
+        max_entries: usize,
+        max_wide: usize,
+        rehash: &impl Fn(&SlotEntry) -> u64,
+    ) {
+        if let Some(i) = self.position(probe, &address, &slot) {
+            let (old_kind, old_count, old_wide_idx) = {
+                let Some(entry) = self.entries.get_mut(i) else {
+                    return;
+                };
+                let m = *entry.meta.get_mut();
+                (slot_entry_kind(m), m & COUNT_MASK, entry.wide_idx())
+            };
+            match encode_slot_inline(val.value) {
+                Some((kind, payload)) => {
+                    if old_kind == SLOT_KIND_WIDE {
+                        self.free_wide(old_wide_idx);
+                    }
+                    if let Some(entry) = self.entries.get_mut(i) {
+                        entry.wipe_gen = val.wipe_gen;
+                        entry.payload = payload;
+                        *entry.meta.get_mut() = slot_meta(kind, old_count);
+                    }
+                }
+                None => {
+                    if old_kind == SLOT_KIND_WIDE {
+                        if let Some(w) = self.wide_values.get_mut(old_wide_idx as usize) {
+                            w.0 = val.value;
+                        }
+                        if let Some(entry) = self.entries.get_mut(i) {
+                            entry.wipe_gen = val.wipe_gen;
+                        }
+                        return;
+                    }
+                    if max_wide == 0 {
+                        // Cannot hold a wide value in this tiny shard: drop the old entry so
+                        // reads miss to the store instead of observing a stale value.
+                        self.remove_at(probe, i);
+                        return;
+                    }
+                    let wide_idx = match self.alloc_wide(val.value, max_wide) {
+                        Some(idx) => idx,
+                        None => {
+                            let Some(evicted_idx) = self.evict_wide(rehash) else {
+                                self.remove_at(probe, i);
+                                return;
+                            };
+                            // Record the vacated slab position on the O(1) free list so later
+                            // insertions reuse every hole without scanning the slab.
+                            self.push_free_entry(evicted_idx);
+                            let Some(idx) = self.alloc_wide(val.value, max_wide) else {
+                                self.remove_at(probe, i);
+                                return;
+                            };
+                            idx
+                        }
+                    };
+                    if let Some(entry) = self.entries.get_mut(i) {
+                        entry.wipe_gen = val.wipe_gen;
+                        entry.payload = wide_idx_payload(wide_idx);
+                        *entry.meta.get_mut() = slot_meta(SLOT_KIND_WIDE, old_count);
+                    }
+                }
+            }
+            return;
+        }
+        self.insert_new(probe, address, slot, val, max_entries, max_wide, rehash);
+    }
+
+    /// Allocates an empty slot slab with pre-reserved backing vectors and hash table so
+    /// speculative warm-start can install it into an empty/tiny shard in O(1) without
+    /// allocating or rehashing under the shard write lock.
+    fn with_preallocated_capacity(
+        target_entries: usize,
+        target_wide: usize,
+        max_entries: usize,
+    ) -> Self {
+        let table = table_buckets_for(max_entries).map_or_else(HashTable::new, |max_buckets| {
+            let wanted_buckets = target_entries
+                .checked_mul(2)
+                .and_then(table_buckets_for)
+                .map_or(max_buckets, |b| b.min(max_buckets));
+            HashTable::with_capacity(max_live_for_buckets(wanted_buckets))
+        });
+        Self {
+            entries: Vec::with_capacity(target_entries),
+            entry_free_head: ENTRY_FREE_NONE,
+            wide_values: Vec::with_capacity(target_wide),
+            wide_free_head: WIDE_FREE_NONE,
+            wide_live: 0,
+            table,
+            hand: 0,
+            live: 0,
+        }
+    }
+
+    /// Moves all live entries from `self` into a preallocated `fresh` slab with ZERO allocation
+    /// under the shard write lock, preserving exact SIEVE counts, and returns the old backing
+    /// buffers so the caller drops/frees them strictly outside the lock.
+    ///
+    /// Populates `fresh` while borrowing `self` immutably before swapping, so a panic in
+    /// `rehash` leaves `self` completely intact and consistent.
+    fn migrate_into_preallocated(
+        &mut self,
+        mut fresh: Self,
+        needs_wide: bool,
+        rehash: &impl Fn(&SlotEntry) -> u64,
+    ) -> Option<MigratedSlotBuffers> {
+        let wide_needed = self.wide_live.saturating_add(usize::from(needs_wide));
+        if self.live >= fresh.entries.capacity()
+            || self.live >= fresh.table.capacity()
+            || wide_needed > fresh.wide_values.capacity()
+        {
+            return None;
+        }
+        for entry in &self.entries {
+            let m = entry.meta.load(Ordering::Relaxed);
+            if m & OCCUPIED == 0 {
+                continue;
+            }
+            let pos = fresh.entries.len();
+            let Ok(position) = u32::try_from(pos) else {
+                break;
+            };
+            let probe = rehash(entry);
+            let payload = if slot_entry_kind(m) == SLOT_KIND_WIDE {
+                let Some(&wide_val) = self.wide_values.get(entry.wide_idx() as usize) else {
+                    continue;
+                };
+                let Ok(new_idx) = u32::try_from(fresh.wide_values.len()) else {
+                    break;
+                };
+                if new_idx == WIDE_FREE_NONE {
+                    break;
+                }
+                fresh.wide_values.push(wide_val);
+                fresh.wide_live = fresh.wide_live.saturating_add(1);
+                wide_idx_payload(new_idx)
+            } else {
+                entry.payload
+            };
+            fresh.entries.push(SlotEntry {
+                slot: entry.slot,
+                address: entry.address,
+                wipe_gen: entry.wipe_gen,
+                payload,
+                meta: AtomicU8::new(m),
+            });
+            let entries_ref = &fresh.entries;
+            fresh.table.insert_unique(probe, position, |&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| entries_ref.get(i))
+                    .map_or(0, rehash)
+            });
+            fresh.live = fresh.live.saturating_add(1);
+        }
+        let old_entries = std::mem::replace(&mut self.entries, fresh.entries);
+        let old_wide = std::mem::replace(&mut self.wide_values, fresh.wide_values);
+        let old_table = std::mem::replace(&mut self.table, fresh.table);
+        self.entry_free_head = ENTRY_FREE_NONE;
+        self.wide_free_head = WIDE_FREE_NONE;
+        self.wide_live = fresh.wide_live;
+        self.hand = 0;
+        self.live = fresh.live;
+        Some((old_entries, old_wide, old_table))
+    }
+
+    fn has_free_preallocated_wide_slot(&self, max_wide: usize) -> bool {
+        self.wide_free_head != WIDE_FREE_NONE
+            || (self.wide_values.len() < max_wide
+                && self.wide_values.len() < self.wide_values.capacity())
+    }
+
+    fn has_free_preallocated_slot(
+        &self,
+        max_entries: usize,
+        max_wide: usize,
+        needs_wide: bool,
+    ) -> bool {
+        let has_entry_slot = self.entry_free_head != ENTRY_FREE_NONE
+            || (self.entries.len() < max_entries && self.entries.len() < self.entries.capacity());
+        has_entry_slot
+            && self.table.len() < self.table.capacity()
+            && (!needs_wide || self.has_free_preallocated_wide_slot(max_wide))
+    }
+
+    /// Non-evicting, non-allocating slot upsert for speculative warm-start: overwrites an
+    /// existing entry in place (e.g. stale wipe generation), or inserts into pre-reserved
+    /// capacity without evicting, reallocating, or rehashing under the shard write lock.
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_no_evict(
+        &mut self,
+        probe: u64,
+        address: [u8; 20],
+        slot: [u8; 32],
+        val: CachedSlotValue,
+        max_entries: usize,
+        max_wide: usize,
+        rehash: &impl Fn(&SlotEntry) -> u64,
+    ) -> Result<(), ()> {
+        let encoded = encode_slot_inline(val.value);
+        if let Some(i) = self.position(probe, &address, &slot) {
+            let (old_kind, old_count, old_wide_idx) = {
+                let Some(entry) = self.entries.get_mut(i) else {
+                    return Err(());
+                };
+                let m = *entry.meta.get_mut();
+                (slot_entry_kind(m), m & COUNT_MASK, entry.wide_idx())
+            };
+            match encoded {
+                Some((kind, payload)) => {
+                    if old_kind == SLOT_KIND_WIDE {
+                        self.free_wide(old_wide_idx);
+                    }
+                    if let Some(entry) = self.entries.get_mut(i) {
+                        entry.wipe_gen = val.wipe_gen;
+                        entry.payload = payload;
+                        *entry.meta.get_mut() = slot_meta(kind, old_count);
+                    }
+                    return Ok(());
+                }
+                None => {
+                    if old_kind == SLOT_KIND_WIDE {
+                        if let Some(w) = self.wide_values.get_mut(old_wide_idx as usize) {
+                            w.0 = val.value;
+                        }
+                        if let Some(entry) = self.entries.get_mut(i) {
+                            entry.wipe_gen = val.wipe_gen;
+                        }
+                        return Ok(());
+                    }
+                    let Some(wide_idx) = self.alloc_wide_no_grow(val.value, max_wide) else {
+                        return Err(());
+                    };
+                    if let Some(entry) = self.entries.get_mut(i) {
+                        entry.wipe_gen = val.wipe_gen;
+                        entry.payload = wide_idx_payload(wide_idx);
+                        *entry.meta.get_mut() = slot_meta(SLOT_KIND_WIDE, old_count);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if !self.has_free_preallocated_slot(max_entries, max_wide, encoded.is_none()) {
+            return Err(());
+        }
+        let entry = match encoded {
+            Some((kind, payload)) => {
+                SlotEntry::new_inline(address, slot, val.wipe_gen, kind, payload)
+            }
+            None => {
+                let Some(wide_idx) = self.alloc_wide_no_grow(val.value, max_wide) else {
+                    return Err(());
+                };
+                SlotEntry::new_wide(address, slot, val.wipe_gen, wide_idx)
+            }
+        };
+        let position = if let Some(index) = self.pop_free_entry() {
+            let Ok(position) = u32::try_from(index) else {
+                if encoded.is_none() {
+                    self.free_wide(entry.wide_idx());
+                }
+                self.push_free_entry(index);
+                return Err(());
+            };
+            let Some(dst) = self.entries.get_mut(index) else {
+                if encoded.is_none() {
+                    self.free_wide(entry.wide_idx());
+                }
+                return Err(());
+            };
+            *dst = entry;
+            position
+        } else {
+            let Ok(position) = u32::try_from(self.entries.len()) else {
+                if encoded.is_none() {
+                    self.free_wide(entry.wide_idx());
+                }
+                return Err(());
+            };
+            self.entries.push(entry);
+            position
+        };
+        let entries = &self.entries;
+        self.table.insert_unique(probe, position, |&i| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| entries.get(i))
+                .map_or(0, rehash)
+        });
+        self.live = self.live.saturating_add(1);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_new(
+        &mut self,
+        probe: u64,
+        address: [u8; 20],
+        slot: [u8; 32],
+        val: CachedSlotValue,
+        max_entries: usize,
+        max_wide: usize,
+        rehash: &impl Fn(&SlotEntry) -> u64,
+    ) {
+        if max_entries == 0 {
+            return;
+        }
+        let encoded = encode_slot_inline(val.value);
+        if encoded.is_none() && max_wide == 0 {
+            return;
+        }
+        // If the wide-value pool is at capacity with no free slot, evict a wide victim once to
+        // reclaim both its slab position and its wide slot in a single sweep.
+        if encoded.is_none()
+            && self.wide_free_head == WIDE_FREE_NONE
+            && self.wide_values.len() >= max_wide
+        {
+            let Some(index) = self.evict_wide(rehash) else {
+                return;
+            };
+            let Ok(position) = u32::try_from(index) else {
+                self.push_free_entry(index);
+                return;
+            };
+            self.ensure_table_headroom(rehash);
+            let Some(wide_idx) = self.alloc_wide(val.value, max_wide) else {
+                self.push_free_entry(index);
+                return;
+            };
+            let Some(dst) = self.entries.get_mut(index) else {
+                self.free_wide(wide_idx);
+                return;
+            };
+            *dst = SlotEntry::new_wide(address, slot, val.wipe_gen, wide_idx);
+            let entries = &self.entries;
+            self.table.insert_unique(probe, position, |&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .map_or(0, rehash)
+            });
+            self.live = self.live.saturating_add(1);
+            return;
+        }
+
+        if self.entries.len() < max_entries
+            && (self.entries.len() == self.entries.capacity()
+                || self.entries.len() >= max_live_for_buckets(self.table.num_buckets()))
+        {
+            self.grow(max_entries, rehash);
+        }
+        let position =
+            if self.entries.len() < max_entries && self.entries.len() < self.entries.capacity() {
+                let Ok(position) = u32::try_from(self.entries.len()) else {
+                    return;
+                };
+                self.ensure_table_headroom(rehash);
+                let entry = match encoded {
+                    Some((kind, payload)) => {
+                        SlotEntry::new_inline(address, slot, val.wipe_gen, kind, payload)
+                    }
+                    None => {
+                        let Some(wide_idx) = self.alloc_wide(val.value, max_wide) else {
+                            return;
+                        };
+                        SlotEntry::new_wide(address, slot, val.wipe_gen, wide_idx)
+                    }
+                };
+                self.entries.push(entry);
+                position
+            } else {
+                let Some(index) = self.evict(rehash) else {
+                    return;
+                };
+                let Ok(position) = u32::try_from(index) else {
+                    self.push_free_entry(index);
+                    return;
+                };
+                self.ensure_table_headroom(rehash);
+                let entry = match encoded {
+                    Some((kind, payload)) => {
+                        SlotEntry::new_inline(address, slot, val.wipe_gen, kind, payload)
+                    }
+                    None => {
+                        let Some(wide_idx) = self.alloc_wide(val.value, max_wide) else {
+                            self.push_free_entry(index);
+                            return;
+                        };
+                        SlotEntry::new_wide(address, slot, val.wipe_gen, wide_idx)
+                    }
+                };
+                let Some(dst) = self.entries.get_mut(index) else {
+                    if encoded.is_none() {
+                        self.free_wide(entry.wide_idx());
+                    }
+                    return;
+                };
+                *dst = entry;
+                position
+            };
+        let entries = &self.entries;
+        self.table.insert_unique(probe, position, |&i| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| entries.get(i))
+                .map_or(0, rehash)
+        });
+        self.live = self.live.saturating_add(1);
+    }
+
+    #[inline]
+    fn ensure_table_headroom(&mut self, rehash: &impl Fn(&SlotEntry) -> u64) {
+        if !self.table.is_empty() && self.table.capacity() == self.table.len() {
+            self.rebuild_table_in_place(rehash);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_table_in_place(&mut self, rehash: &impl Fn(&SlotEntry) -> u64) {
+        struct ResetOnUnwind<'a> {
+            slab: &'a mut SlotSlab,
+            armed: bool,
+        }
+        impl Drop for ResetOnUnwind<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    *self.slab = SlotSlab::new();
+                }
+            }
+        }
+        let mut guard = ResetOnUnwind {
+            slab: self,
+            armed: true,
+        };
+        guard.slab.table.clear();
+        Self::populate_table(&mut guard.slab.table, &guard.slab.entries, rehash);
+        guard.armed = false;
+    }
+
+    fn populate_table(
+        table: &mut HashTable<u32>,
+        entries: &[SlotEntry],
+        rehash: &impl Fn(&SlotEntry) -> u64,
+    ) {
+        for (index, entry) in entries.iter().enumerate() {
+            if entry.meta.load(Ordering::Relaxed) & OCCUPIED == 0 {
+                continue;
+            }
+            let Ok(position) = u32::try_from(index) else {
+                continue;
+            };
+            let probe = rehash(entry);
+            table.insert_unique(probe, position, |&i| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| entries.get(i))
+                    .map_or(0, rehash)
+            });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, max_entries: usize, rehash: &impl Fn(&SlotEntry) -> u64) {
+        let target = self
+            .entries
+            .capacity()
+            .saturating_mul(2)
+            .max(MIN_SLAB_ENTRIES)
+            .min(max_entries);
+        let Some(max_buckets) = table_buckets_for(max_entries) else {
+            return;
+        };
+        let wanted_buckets = target
+            .checked_mul(2)
+            .and_then(table_buckets_for)
+            .map_or(max_buckets, |buckets| buckets.min(max_buckets));
+        if target > self.entries.capacity() {
+            let additional = target.saturating_sub(self.entries.len());
+            self.entries.reserve_exact(additional);
+        }
+        if self.table.num_buckets() < wanted_buckets {
+            let mut next = HashTable::with_capacity(max_live_for_buckets(wanted_buckets));
+            Self::populate_table(&mut next, &self.entries, rehash);
+            self.table = next;
+        }
+    }
+
+    /// Frees a slab position in O(1) from the vacant free list if any hole exists, or via
+    /// SIEVE eviction otherwise (releasing any attached wide-value slot).
+    fn evict(&mut self, rehash: &impl Fn(&SlotEntry) -> u64) -> Option<usize> {
+        if let Some(index) = self.pop_free_entry() {
+            return Some(index);
+        }
+        let len = self.entries.len();
+        if len == 0 {
+            return None;
+        }
+        let limit = len.saturating_mul(4).saturating_add(1);
+        for _ in 0..limit {
+            let index = self.hand % len;
+            self.hand = (index.saturating_add(1)) % len;
+            let meta_val = *self.entries.get_mut(index)?.meta.get_mut();
+            if meta_val & OCCUPIED == 0 {
+                return Some(index);
+            }
+            if meta_val & COUNT_MASK > 0 {
+                *self.entries[index].meta.get_mut() = meta_val - 1;
+                continue;
+            }
+            let probe = self.entries.get(index).map_or(0, rehash);
+            self.vacate_at(probe, index);
+            return Some(index);
+        }
+        None
+    }
+
+    /// Evicts a wide-value entry via SIEVE to reclaim a `wide_values` slot when the wide pool
+    /// is full, leaving inline entries' SIEVE counts untouched. Returns the vacated slab
+    /// position; callers that do not immediately overwrite it must call [`Self::push_free_entry`].
+    fn evict_wide(&mut self, rehash: &impl Fn(&SlotEntry) -> u64) -> Option<usize> {
+        let len = self.entries.len();
+        if len == 0 || self.wide_live == 0 {
+            return None;
+        }
+        let limit = len.saturating_mul(4).saturating_add(1);
+        for _ in 0..limit {
+            let index = self.hand % len;
+            self.hand = (index.saturating_add(1)) % len;
+            let meta_val = *self.entries.get_mut(index)?.meta.get_mut();
+            if meta_val & OCCUPIED == 0 || slot_entry_kind(meta_val) != SLOT_KIND_WIDE {
+                continue;
+            }
+            if meta_val & COUNT_MASK > 0 {
+                *self.entries[index].meta.get_mut() = meta_val - 1;
+                continue;
+            }
+            let probe = self.entries.get(index).map_or(0, rehash);
+            self.vacate_at(probe, index);
+            return Some(index);
+        }
+        None
+    }
+
+    /// Drops the entry under `(address, slot)`, if any, releasing its wide slot if wide.
+    fn remove(&mut self, probe: u64, address: &[u8; 20], slot: &[u8; 32]) {
+        let Some(index) = self.position(probe, address, slot) else {
+            return;
+        };
+        self.remove_at(probe, index);
+    }
+
+    /// Calls `f` on every occupied entry with its decoded value.
+    fn for_each(&self, mut f: impl FnMut([u8; 20], [u8; 32], u32, [u64; 4])) {
+        for entry in &self.entries {
+            let m = entry.meta.load(Ordering::Relaxed);
+            if m & OCCUPIED == 0 {
+                continue;
+            }
+            if let Some(value) =
+                decode_slot_value(slot_entry_kind(m), entry.payload, &self.wide_values)
+            {
+                f(entry.address, entry.slot, entry.wipe_gen, value);
+            }
+        }
+    }
+}
+
 /// A shard on its own cache line, so readers of neighbouring shards do not contend on the line
 /// holding a lock word.
 #[repr(align(64))]
-struct Shard<E>(RwLock<Slab<E>>);
+struct Shard<S>(RwLock<S>);
 
-impl<E: Keyed> Shard<E> {
-    fn new() -> Self {
-        Self(RwLock::new(Slab::new()))
+impl<S> Shard<S> {
+    fn new(inner: S) -> Self {
+        Self(RwLock::new(inner))
     }
 
     /// The write guard, recovered from a poisoned lock: every slab change leaves the slab
     /// consistent before anything that could panic.
-    fn write(&self) -> RwLockWriteGuard<'_, Slab<E>> {
+    fn write(&self) -> RwLockWriteGuard<'_, S> {
         self.0.write().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -1099,7 +2124,7 @@ struct UndoBlock {
     /// The tip before the block.
     parent: Tip,
     accounts: Vec<(Address, Option<AccountEntry>)>,
-    slots: Vec<(Address, H256, Option<SlotEntry>)>,
+    slots: Vec<(Address, H256, Option<CachedSlotValue>)>,
     /// Wipe generations the block replaced; `None` for an account that had none.
     gens: Vec<(Address, Option<u32>)>,
 }
@@ -1112,7 +2137,7 @@ impl UndoBlock {
             .saturating_add(self.slots.len().saturating_mul(size_of::<(
                 Address,
                 H256,
-                Option<SlotEntry>,
+                Option<CachedSlotValue>,
             )>()))
             .saturating_add(
                 self.gens
@@ -1127,7 +2152,7 @@ impl UndoBlock {
 /// from that state to the tip replaced. A key mapped to `None` was not cached before them.
 struct ForkOverlay {
     accounts: SeededHashMap<Address, Option<AccountEntry>>,
-    slots: SeededHashMap<(Address, H256), Option<SlotEntry>>,
+    slots: SeededHashMap<(Address, H256), Option<CachedSlotValue>>,
     /// Wipe generations at the parent state of accounts the blocks wiped.
     gens: SeededHashMap<Address, u32>,
 }
@@ -1278,7 +2303,7 @@ impl Drop for OddEpoch<'_> {
 
 /// Everything [`FlatStateCache::empty_entries`] took out, dropped off the locks.
 type FreedEntries = (
-    Vec<Slab<SlotEntry>>,
+    Vec<SlotSlab>,
     Vec<Slab<AccountEntry>>,
     SeededHashMap<Address, u32>,
 );
@@ -1297,11 +2322,12 @@ struct NormalizedChanges {
 
 /// Persistent flat state cache. See the module docs.
 pub struct FlatStateCache {
-    slots: Box<[Shard<SlotEntry>]>,
-    accounts: Box<[Shard<AccountEntry>]>,
+    slots: Box<[Shard<SlotSlab>]>,
+    accounts: Box<[Shard<Slab<AccountEntry>>]>,
     hasher: SeededState,
     budget: FlatStateCacheBudget,
     slot_max_entries: usize,
+    slot_max_wide: usize,
     account_max_entries: usize,
     /// Whether attaching needs the store's flat key-value table to be complete.
     needs_complete_flat_key_values: bool,
@@ -1356,12 +2382,16 @@ impl FlatStateCache {
     pub fn new(budget: FlatStateCacheBudget, needs_complete_flat_key_values: bool) -> Self {
         let slot_shard = budget.slot_bytes / SHARD_COUNT;
         let account_shard = budget.account_bytes / SHARD_COUNT;
+        let (slot_max_entries, slot_max_wide) = slot_shard_limits(slot_shard);
         Self {
-            slots: (0..SHARD_COUNT).map(|_| Shard::new()).collect(),
-            accounts: (0..SHARD_COUNT).map(|_| Shard::new()).collect(),
+            slots: (0..SHARD_COUNT)
+                .map(|_| Shard::new(SlotSlab::new()))
+                .collect(),
+            accounts: (0..SHARD_COUNT).map(|_| Shard::new(Slab::new())).collect(),
             hasher: SeededState::default(),
             budget,
-            slot_max_entries: max_entries_for(slot_shard, size_of::<SlotEntry>()),
+            slot_max_entries,
+            slot_max_wide,
             account_max_entries: max_entries_for(account_shard, size_of::<AccountEntry>()),
             needs_complete_flat_key_values,
             epoch: AlignedAtomicU64::new(0),
@@ -1414,11 +2444,11 @@ impl FlatStateCache {
         self.hasher.hash_one(address)
     }
 
-    fn slot_shard(&self, hash: u64) -> Option<&Shard<SlotEntry>> {
+    fn slot_shard(&self, hash: u64) -> Option<&Shard<SlotSlab>> {
         self.slots.get(shard_index(hash))
     }
 
-    fn account_shard(&self, hash: u64) -> Option<&Shard<AccountEntry>> {
+    fn account_shard(&self, hash: u64) -> Option<&Shard<Slab<AccountEntry>>> {
         self.accounts.get(shard_index(hash))
     }
 
@@ -1510,21 +2540,19 @@ impl FlatStateCache {
         let hash = self.slot_hash(&address.0, &key.0);
         let shard = self.slot_shard(hash)?;
         let slab = shard.0.try_read().ok()?;
-        let found = slab.peek_with(probe_hash(hash), &(address.0, key.0), |entry| {
-            (entry.wipe_gen, entry.value)
-        });
+        let found = slab.peek_value(probe_hash(hash), &address.0, &key.0);
         drop(slab);
         if !self.epoch_is(epoch) {
             return None;
         }
-        let Some((entry_gen, entry_value)) = found else {
+        let Some(cached) = found else {
             return Some(None);
         };
         let wipe_gen = match wipes {
             None => 0,
             Some(snap) => snap.gen_of(&address),
         };
-        Some((entry_gen == wipe_gen).then_some(U256(entry_value)))
+        Some((cached.wipe_gen == wipe_gen).then_some(U256(cached.value)))
     }
 
     #[inline]
@@ -1559,10 +2587,10 @@ impl FlatStateCache {
         }
         pause_after_epoch_check();
         let hash = self.slot_hash(&address.0, &key.0);
-        let (entry_gen, entry_value) = self.slot_shard(hash)?.0.read().ok()?.get_with(
+        let cached = self.slot_shard(hash)?.0.read().ok()?.get_value(
             probe_hash(hash),
-            &(address.0, key.0),
-            |entry| (entry.wipe_gen, entry.value),
+            &address.0,
+            &key.0,
         )?;
         if !self.epoch_is(epoch) {
             return None;
@@ -1574,7 +2602,7 @@ impl FlatStateCache {
                 Some(snap) => snap.gen_of(&address),
             },
         };
-        (entry_gen == wipe_gen).then_some(U256(entry_value))
+        (cached.wipe_gen == wipe_gen).then_some(U256(cached.value))
     }
 
     fn fill_account(&self, epoch: u64, address: Address, state: AccountState) -> Option<H256> {
@@ -1698,10 +2726,8 @@ impl FlatStateCache {
             None => 0,
             Some(snap) => snap.gen_of(&address),
         };
-        let entry = SlotEntry {
-            address: address.0,
+        let val = CachedSlotValue {
             wipe_gen,
-            slot: key.0,
             value: value.0,
         };
         let hash = self.slot_hash(&address.0, &key.0);
@@ -1716,10 +2742,26 @@ impl FlatStateCache {
         }
         let probe = probe_hash(hash);
         let rehash = |entry: &SlotEntry| probe_hash(self.slot_hash(&entry.address, &entry.slot));
-        match slab.peek_with(probe, &(address.0, key.0), |held| held.wipe_gen) {
+        match slab.peek_wipe_gen(probe, &address.0, &key.0) {
             Some(held_gen) if held_gen == wipe_gen => {}
-            Some(_) => slab.upsert(probe, entry, self.slot_max_entries, &rehash),
-            None => slab.insert_new(probe, entry, self.slot_max_entries, &rehash),
+            Some(_) => slab.upsert(
+                probe,
+                address.0,
+                key.0,
+                val,
+                self.slot_max_entries,
+                self.slot_max_wide,
+                &rehash,
+            ),
+            None => slab.insert_new(
+                probe,
+                address.0,
+                key.0,
+                val,
+                self.slot_max_entries,
+                self.slot_max_wide,
+                &rehash,
+            ),
         }
     }
 
@@ -1743,12 +2785,11 @@ impl FlatStateCache {
             None => 0,
             Some(snap) => snap.gen_of(&address),
         };
-        let entry = SlotEntry {
-            address: address.0,
+        let val = CachedSlotValue {
             wipe_gen,
-            slot: key.0,
             value: value.0,
         };
+        let needs_wide = encode_slot_inline(val.value).is_none();
         let hash = self.slot_hash(&address.0, &key.0);
         let Some(shard) = self.slot_shard(hash) else {
             return WarmFillOutcome::Stale;
@@ -1762,13 +2803,22 @@ impl FlatStateCache {
         // allocates or frees while holding a foreground shard lock.
         const SPECULATIVE_PREALLOC_CAP: usize = 2_048;
         let prealloc_limit = self.slot_max_entries.clamp(1, SPECULATIVE_PREALLOC_CAP);
+        let wide_prealloc_limit = self.slot_max_wide.min(SPECULATIVE_PREALLOC_CAP);
         let mut prealloc_slab = match shard.0.try_read() {
             Ok(slab)
-                if !slab.has_free_preallocated_slot(self.slot_max_entries)
-                    && slab.live < prealloc_limit =>
+                if !slab.has_free_preallocated_slot(
+                    self.slot_max_entries,
+                    self.slot_max_wide,
+                    needs_wide,
+                ) && slab.live < prealloc_limit
+                    && (!needs_wide || slab.wide_live < wide_prealloc_limit) =>
             {
                 drop(slab);
-                Some(Slab::with_preallocated_capacity(prealloc_limit))
+                Some(SlotSlab::with_preallocated_capacity(
+                    prealloc_limit,
+                    wide_prealloc_limit,
+                    self.slot_max_entries,
+                ))
             }
             Ok(_) => None,
             Err(_) => return WarmFillOutcome::Contended,
@@ -1790,18 +2840,30 @@ impl FlatStateCache {
             let probe = probe_hash(hash);
             let rehash =
                 |entry: &SlotEntry| probe_hash(self.slot_hash(&entry.address, &entry.slot));
-            if let Some(held_gen) = slab.peek_with(probe, &(address.0, key.0), |held| held.wipe_gen)
+            if let Some(held_gen) = slab.peek_wipe_gen(probe, &address.0, &key.0)
                 && held_gen == wipe_gen
             {
                 return WarmFillOutcome::AlreadyPresent;
             }
-            if !slab.has_free_preallocated_slot(self.slot_max_entries)
-                && slab.live < prealloc_limit
+            if !slab.has_free_preallocated_slot(
+                self.slot_max_entries,
+                self.slot_max_wide,
+                needs_wide,
+            ) && slab.live < prealloc_limit
+                && (!needs_wide || slab.wide_live < wide_prealloc_limit)
                 && let Some(fresh) = prealloc_slab.take()
             {
-                deferred_drop = slab.migrate_into_preallocated(fresh, &rehash);
+                deferred_drop = slab.migrate_into_preallocated(fresh, needs_wide, &rehash);
             }
-            match slab.upsert_no_evict(probe, entry, self.slot_max_entries, &rehash) {
+            match slab.upsert_no_evict(
+                probe,
+                address.0,
+                key.0,
+                val,
+                self.slot_max_entries,
+                self.slot_max_wide,
+                &rehash,
+            ) {
                 Ok(()) => WarmFillOutcome::Inserted,
                 Err(()) => WarmFillOutcome::ShardFull,
             }
@@ -2326,10 +3388,10 @@ impl FlatStateCache {
         (freed_slots, freed_accounts, self.take_wipes())
     }
 
-    fn empty_slot_shards(&self) -> Vec<Slab<SlotEntry>> {
+    fn empty_slot_shards(&self) -> Vec<SlotSlab> {
         let mut freed = Vec::with_capacity(SHARD_COUNT);
         for shard in self.slots.iter() {
-            freed.push(std::mem::replace(&mut *shard.write(), Slab::new()));
+            freed.push(std::mem::replace(&mut *shard.write(), SlotSlab::new()));
             shard.0.clear_poison();
         }
         freed
@@ -2678,14 +3740,20 @@ impl FlatStateCache {
             for &(_, hash, address, key, value) in run {
                 let probe = probe_hash(hash);
                 undo.slots
-                    .push((address, key, slab.peek(probe, &(address.0, key.0))));
-                let entry = SlotEntry {
-                    address: address.0,
+                    .push((address, key, slab.peek_value(probe, &address.0, &key.0)));
+                let val = CachedSlotValue {
                     wipe_gen: gens.get(&address).copied().unwrap_or(0),
-                    slot: key.0,
                     value: value.0,
                 };
-                slab.upsert(probe, entry, self.slot_max_entries, &rehash);
+                slab.upsert(
+                    probe,
+                    address.0,
+                    key.0,
+                    val,
+                    self.slot_max_entries,
+                    self.slot_max_wide,
+                    &rehash,
+                );
             }
         }
     }
@@ -2737,15 +3805,18 @@ impl FlatStateCache {
             };
             let mut slab = shard.write();
             match prior {
-                Some(entry) => {
+                Some(val) => {
                     slab.upsert(
                         probe_hash(hash),
-                        *entry,
+                        address.0,
+                        key.0,
+                        *val,
                         self.slot_max_entries,
+                        self.slot_max_wide,
                         &slot_rehash,
                     );
                 }
-                None => slab.remove(probe_hash(hash), &(address.0, key.0)),
+                None => slab.remove(probe_hash(hash), &address.0, &key.0),
             }
         }
         control.tip = Some(undo.parent);
@@ -2836,10 +3907,10 @@ impl FlatStateCache {
         let wipes = self.wipes.read().ok()?.clone();
         for shard in self.slots.iter() {
             if let Ok(slab) = shard.0.read() {
-                slab.for_each(|entry| {
-                    let address = Address::from(entry.address);
-                    if wipes.get(&address).copied().unwrap_or(0) == entry.wipe_gen {
-                        g(address, H256(entry.slot), U256(entry.value));
+                slab.for_each(|addr, slot, wipe_gen, value| {
+                    let address = Address::from(addr);
+                    if wipes.get(&address).copied().unwrap_or(0) == wipe_gen {
+                        g(address, H256(slot), U256(value));
                     }
                 });
             }
@@ -3138,11 +4209,11 @@ impl FlatStateCache {
                                     }
                                 }
                                 let pos = (start + i) % len;
-                                let m = slab.meta[pos].load(Ordering::Relaxed);
+                                let entry = &slab.entries[pos];
+                                let m = entry.meta.load(Ordering::Relaxed);
                                 if m & OCCUPIED == 0 {
                                     continue;
                                 }
-                                let entry = &slab.entries[pos];
                                 let addr = Address::from(entry.address);
                                 if wipes.get(&addr).copied().unwrap_or(0) != entry.wipe_gen {
                                     continue;
@@ -3701,11 +4772,89 @@ mod tests {
             );
         }
 
+        fn check_slot_layout(shard_bytes: usize, make_val: impl Fn(u32) -> [u64; 4]) {
+            let (max, max_wide) = slot_shard_limits(shard_bytes);
+            let mut slab = SlotSlab::new();
+            let rehash = |entry: &SlotEntry| {
+                let id = u64::from_be_bytes(entry.slot[24..32].try_into().unwrap());
+                id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            };
+            if max == 0 {
+                let val = CachedSlotValue {
+                    wipe_gen: 0,
+                    value: make_val(0),
+                };
+                slab.insert_new(0, address(0).0, hash(0).0, val, max, max_wide, &rehash);
+                assert_eq!(slab.live, 0);
+                assert!(slab.entries.is_empty());
+                assert!(slab.wide_values.is_empty());
+                assert!(slab.table.is_empty());
+                assert_eq!(slab.bytes(), 0);
+                assert!(slab.bytes() <= shard_bytes);
+                return;
+            }
+            let expected_buckets = table_buckets_for(max).unwrap();
+            let rounds = if shard_bytes > 1 << 20 { 3 } else { 50 };
+            let mut table_bytes = None;
+            let mut saw_wide = false;
+            for i in 0..max.saturating_mul(rounds) {
+                let i = u32::try_from(i).unwrap();
+                let raw_val = make_val(i);
+                if encode_slot_inline(raw_val).is_none() {
+                    saw_wide = true;
+                }
+                let val = CachedSlotValue {
+                    wipe_gen: 0,
+                    value: raw_val,
+                };
+                let probe = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                slab.insert_new(
+                    probe,
+                    address(u64::from(i)).0,
+                    hash(u64::from(i)).0,
+                    val,
+                    max,
+                    max_wide,
+                    &rehash,
+                );
+                assert!(
+                    slab.bytes() <= shard_bytes,
+                    "{} > {shard_bytes} for 64B SlotEntry (wide_cap={}, max_wide={max_wide})",
+                    slab.bytes(),
+                    slab.wide_values.capacity()
+                );
+                assert_eq!(slab.live, slab.table.len());
+                assert!(slab.wide_live <= max_wide);
+                assert!(slab.wide_values.capacity() <= max_wide);
+                if slab.entries.len() == max {
+                    let allocated = slab.table.allocation_size();
+                    assert_eq!(*table_bytes.get_or_insert(allocated), allocated);
+                    assert_eq!(slab.table.num_buckets(), expected_buckets);
+                }
+            }
+            if !saw_wide {
+                assert_eq!(slab.live, max);
+                assert_eq!(slab.entries.capacity(), max);
+                assert_eq!(slab.wide_live, 0);
+                assert!(slab.wide_values.is_empty());
+            } else if max_wide > 0 {
+                assert!(slab.live >= max_wide.min(max));
+                assert!(slab.live <= max);
+            }
+            assert!(
+                slab.bytes() <= shard_bytes,
+                "{} > {shard_bytes} for 64B SlotEntry",
+                slab.bytes()
+            );
+        }
+
         for shard_bytes in [
             0,
             100,
             111,
+            175,
             200,
+            207,
             512,
             2 << 10,
             8 << 10,
@@ -3715,19 +4864,32 @@ mod tests {
             6 << 20,
             12 << 20,
         ] {
-            check_layout(
-                shard_bytes,
-                |i| SlotEntry {
-                    address: address(u64::from(i)).0,
-                    wipe_gen: 0,
-                    slot: hash(u64::from(i)).0,
-                    value: U256::from(i).0,
-                },
-                |entry: &SlotEntry| {
-                    let id = u64::from_be_bytes(entry.slot[24..32].try_into().unwrap());
-                    id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                },
-            );
+            // 100% inline values
+            check_slot_layout(shard_bytes, |i| U256::from(i).0);
+            // Mixed 50% inline / 50% full 256-bit wide values
+            check_slot_layout(shard_bytes, |i| {
+                if i % 2 == 0 {
+                    U256::from(i).0
+                } else {
+                    [
+                        u64::from(i) | 1,
+                        0x1111_2222_3333_4444,
+                        0x5555_6666_7777_8888,
+                        0x9999_aaaa_bbbb_cccc,
+                    ]
+                }
+            });
+            // 100% full 256-bit wide values (exercises wide-only SIEVE eviction + free list)
+            if shard_bytes <= 64 << 10 {
+                check_slot_layout(shard_bytes, |i| {
+                    [
+                        u64::from(i) | 1,
+                        0xdead_beef_cafe_babe,
+                        0x0123_4567_89ab_cdef,
+                        0x8000_0000_0000_0001,
+                    ]
+                });
+            }
             check_layout(
                 shard_bytes,
                 |i| {
@@ -4833,11 +5995,13 @@ mod tests {
     fn default_budgets_reclaim_table_slack() {
         const GIB: usize = 1024 * 1024 * 1024;
         let constrained = cache(3 * GIB / 2, GIB / 2);
-        assert_eq!(constrained.slot_max_entries * SHARD_COUNT, 16_211_456);
+        assert_eq!(constrained.slot_max_entries * SHARD_COUNT, 17_176_576);
+        assert_eq!(constrained.slot_max_wide * SHARD_COUNT, 10_735_360);
         assert_eq!(constrained.account_max_entries * SHARD_COUNT, 3_145_728);
 
         let large = cache(3 * GIB, GIB);
-        assert_eq!(large.slot_max_entries * SHARD_COUNT, 32_423_168);
+        assert_eq!(large.slot_max_entries * SHARD_COUNT, 34_353_152);
+        assert_eq!(large.slot_max_wide * SHARD_COUNT, 21_470_976);
         assert_eq!(large.account_max_entries * SHARD_COUNT, 6_291_456);
 
         // Every power-of-two bucket count >= 16 maps `HashTable::with_capacity(max_live)`
@@ -4864,11 +6028,15 @@ mod tests {
     ///    to empty rather than leaving a half-rebuilt index behind.
     #[test]
     fn in_place_rebuild_preserves_sieve_and_handles_full_drain() {
-        let make_entry = |id: u64| SlotEntry {
-            address: address(id).0,
-            wipe_gen: 0,
-            slot: hash(id).0,
-            value: U256::from(id).0,
+        let make_key_val = |id: u64| {
+            (
+                address(id).0,
+                hash(id).0,
+                CachedSlotValue {
+                    wipe_gen: 0,
+                    value: U256::from(id).0,
+                },
+            )
         };
         // Identity probe puts key `id` at bucket `id % num_buckets`, letting us fill
         // hashbrown control groups deterministically and create DELETED tombstones on demand.
@@ -4879,14 +6047,15 @@ mod tests {
         // Inserting probes 0..24 fills the first 16-byte group completely (buckets 0..16)
         // and half of the second; evicting 4 entries from the full first group and inserting
         // probes 24..28 leaves 4 DELETED tombstones so `capacity() == len()` deterministically.
-        let shard_bytes = 24 * (size_of::<SlotEntry>() + 1) + table_bytes_bound(32);
-        let max = max_entries_for(shard_bytes, size_of::<SlotEntry>());
+        let shard_bytes =
+            24 * size_of::<SlotEntry>() + 15 * size_of::<[u64; 4]>() + table_bytes_bound(32);
+        let (max, max_wide) = slot_shard_limits(shard_bytes);
         assert_eq!(max, 24);
 
-        let mut slab: Slab<SlotEntry> = Slab::new();
+        let mut slab = SlotSlab::new();
         for id in 0..24u64 {
-            let entry = make_entry(id);
-            slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+            let (addr, slot, val) = make_key_val(id);
+            slab.insert_new(id, addr, slot, val, max, max_wide, &linear_probe);
         }
         let steady_alloc = slab.table.allocation_size();
         assert_eq!(slab.table.num_buckets(), 32);
@@ -4894,18 +6063,15 @@ mod tests {
         // Give distinct SIEVE counts (0, 1, 2, 3) to positions 4..24 so the first 4 positions
         // (all in the full first group) are evicted into DELETED tombstones by probes 24..28.
         for id in 4..24u64 {
-            let entry = make_entry(id);
+            let (addr, slot, val) = make_key_val(id);
             let hits = (id - 4) % 4;
             for _ in 0..hits {
-                assert_eq!(
-                    slab.get_with(linear_probe(&entry), &entry.key(), |e| *e),
-                    Some(entry)
-                );
+                assert_eq!(slab.get_value(id, &addr, &slot), Some(val));
             }
         }
         for id in 24..28u64 {
-            let entry = make_entry(id);
-            slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+            let (addr, slot, val) = make_key_val(id);
+            slab.insert_new(id, addr, slot, val, max, max_wide, &linear_probe);
             assert_eq!(slab.table.allocation_size(), steady_alloc);
         }
         assert!(
@@ -4918,9 +6084,9 @@ mod tests {
         let hand_before = slab.hand;
         let live_before = slab.live;
         let meta_before: Vec<u8> = slab
-            .meta
+            .entries
             .iter()
-            .map(|m| m.load(Ordering::Relaxed))
+            .map(|e| e.meta.load(Ordering::Relaxed))
             .collect();
 
         slab.ensure_table_headroom(&linear_probe);
@@ -4930,17 +6096,21 @@ mod tests {
         assert_eq!(slab.hand, hand_before);
         assert_eq!(slab.live, live_before);
         let meta_after: Vec<u8> = slab
-            .meta
+            .entries
             .iter()
-            .map(|m| m.load(Ordering::Relaxed))
+            .map(|e| e.meta.load(Ordering::Relaxed))
             .collect();
         assert_eq!(meta_after, meta_before);
         assert_eq!(slab.table.len(), slab.live);
         assert!(slab.table.capacity() > slab.table.len());
 
         let mut indexed = 0usize;
-        slab.for_each(|entry| {
-            assert_eq!(slab.peek(linear_probe(entry), &entry.key()), Some(*entry));
+        slab.for_each(|addr, slot, wipe_gen, value| {
+            let probe = u64::from_be_bytes(slot[24..32].try_into().unwrap());
+            assert_eq!(
+                slab.peek_value(probe, &addr, &slot),
+                Some(CachedSlotValue { wipe_gen, value })
+            );
             indexed += 1;
         });
         assert_eq!(indexed, max);
@@ -4948,39 +6118,39 @@ mod tests {
         // 2. Empty table with zero headroom (`is_empty() && capacity() == 0`).
         // Re-exhaust growth headroom with probes 0..24 followed by 24..28, then remove all
         // 24 live entries without triggering a rebuild; the next insert must keep 32 buckets.
-        let mut empty_slab: Slab<SlotEntry> = Slab::new();
+        let mut empty_slab = SlotSlab::new();
         for id in 0..24u64 {
-            let entry = make_entry(id);
-            empty_slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+            let (addr, slot, val) = make_key_val(id);
+            empty_slab.insert_new(id, addr, slot, val, max, max_wide, &linear_probe);
         }
         let empty_alloc = empty_slab.table.allocation_size();
         for id in 24..28u64 {
-            let entry = make_entry(id);
-            empty_slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+            let (addr, slot, val) = make_key_val(id);
+            empty_slab.insert_new(id, addr, slot, val, max, max_wide, &linear_probe);
         }
         assert_eq!(empty_slab.table.capacity(), empty_slab.table.len());
         let keys: Vec<_> = {
             let mut v = Vec::new();
-            empty_slab.for_each(|e| v.push((linear_probe(e), e.key())));
+            empty_slab.for_each(|addr, slot, _, _| {
+                let probe = u64::from_be_bytes(slot[24..32].try_into().unwrap());
+                v.push((probe, addr, slot));
+            });
             v
         };
-        for (probe, key) in keys {
-            empty_slab.remove(probe, &key);
+        for (probe, addr, slot) in keys {
+            empty_slab.remove(probe, &addr, &slot);
         }
         assert_eq!(empty_slab.live, 0);
         assert!(empty_slab.table.is_empty());
         assert_eq!(empty_slab.table.capacity(), 0);
 
-        let entry28 = make_entry(28);
-        empty_slab.insert_new(linear_probe(&entry28), entry28, max, &linear_probe);
+        let (addr28, slot28, val28) = make_key_val(28);
+        empty_slab.insert_new(28, addr28, slot28, val28, max, max_wide, &linear_probe);
         assert_eq!(empty_slab.table.num_buckets(), 32);
         assert_eq!(empty_slab.table.allocation_size(), empty_alloc);
         assert_eq!(empty_slab.live, 1);
         assert_eq!(empty_slab.table.len(), 1);
-        assert_eq!(
-            empty_slab.peek(linear_probe(&entry28), &entry28.key()),
-            Some(entry28)
-        );
+        assert_eq!(empty_slab.peek_value(28, &addr28, &slot28), Some(val28));
 
         // 3. Partial-fill removals before growth across 64 -> 128 -> 256 bucket transitions
         // (and final slab growth clamped at 256 buckets): verify survivors `12..16` stay
@@ -4989,16 +6159,26 @@ mod tests {
             let id = u64::from_be_bytes(entry.slot[24..32].try_into().unwrap());
             id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
         };
+        let probe_of = |id: u64| id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let grow_max = 180usize; // max_buckets = 256 (max_live = 192)
-        let mut growing: Slab<SlotEntry> = Slab::new();
+        let grow_max_wide = 112usize;
+        let mut growing = SlotSlab::new();
         for id in 0..16u64 {
-            let entry = make_entry(id);
-            growing.insert_new(rehash(&entry), entry, grow_max, &rehash);
+            let (addr, slot, val) = make_key_val(id);
+            growing.insert_new(
+                probe_of(id),
+                addr,
+                slot,
+                val,
+                grow_max,
+                grow_max_wide,
+                &rehash,
+            );
         }
         assert_eq!(growing.table.num_buckets(), 64);
         for id in 0..12u64 {
-            let entry = make_entry(id);
-            growing.remove(rehash(&entry), &entry.key());
+            let (addr, slot, _) = make_key_val(id);
+            growing.remove(probe_of(id), &addr, &slot);
         }
         assert_eq!(growing.live, 4);
         assert_eq!(growing.table.len(), 4);
@@ -5008,25 +6188,40 @@ mod tests {
         // survivors `12..16`), crossing 64 -> 128 -> 256 buckets and clamping at 256.
         for id in 100..264u64 {
             let prev_buckets = growing.table.num_buckets();
-            let entry = make_entry(id);
-            growing.insert_new(rehash(&entry), entry, grow_max, &rehash);
+            let (addr, slot, val) = make_key_val(id);
+            growing.insert_new(
+                probe_of(id),
+                addr,
+                slot,
+                val,
+                grow_max,
+                grow_max_wide,
+                &rehash,
+            );
             let now_buckets = growing.table.num_buckets();
             if now_buckets != prev_buckets {
                 transitions.push((prev_buckets, now_buckets));
                 let mut occupied = 0usize;
-                growing.for_each(|e| {
-                    assert_eq!(growing.peek(rehash(e), &e.key()), Some(*e));
+                growing.for_each(|addr, slot, wipe_gen, value| {
+                    let id = u64::from_be_bytes(slot[24..32].try_into().unwrap());
+                    assert_eq!(
+                        growing.peek_value(probe_of(id), &addr, &slot),
+                        Some(CachedSlotValue { wipe_gen, value })
+                    );
                     occupied += 1;
                 });
                 assert_eq!(occupied, growing.live);
                 assert_eq!(growing.table.len(), growing.live);
                 for survivor in 12..16u64 {
-                    let e = make_entry(survivor);
-                    assert_eq!(growing.peek(rehash(&e), &e.key()), Some(e));
+                    let (addr, slot, val) = make_key_val(survivor);
+                    assert_eq!(
+                        growing.peek_value(probe_of(survivor), &addr, &slot),
+                        Some(val)
+                    );
                 }
                 for removed in 0..12u64 {
-                    let e = make_entry(removed);
-                    assert_eq!(growing.peek(rehash(&e), &e.key()), None);
+                    let (addr, slot, _) = make_key_val(removed);
+                    assert_eq!(growing.peek_value(probe_of(removed), &addr, &slot), None);
                 }
             }
         }
@@ -5042,14 +6237,14 @@ mod tests {
 
         // 4. A panic partway through `ensure_table_headroom`'s repopulation resets the slab
         // to empty so the shard never retains a half-rebuilt index.
-        let mut panic_slab: Slab<SlotEntry> = Slab::new();
+        let mut panic_slab = SlotSlab::new();
         for id in 0..24u64 {
-            let entry = make_entry(id);
-            panic_slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+            let (addr, slot, val) = make_key_val(id);
+            panic_slab.insert_new(id, addr, slot, val, max, max_wide, &linear_probe);
         }
         for id in 24..28u64 {
-            let entry = make_entry(id);
-            panic_slab.insert_new(linear_probe(&entry), entry, max, &linear_probe);
+            let (addr, slot, val) = make_key_val(id);
+            panic_slab.insert_new(id, addr, slot, val, max, max_wide, &linear_probe);
         }
         assert_eq!(panic_slab.table.capacity(), panic_slab.table.len());
         let calls = std::cell::Cell::new(0usize);
@@ -5063,17 +6258,16 @@ mod tests {
         }));
         assert!(outcome.is_err());
         assert_eq!(panic_slab.live, 0);
+        assert_eq!(panic_slab.wide_live, 0);
+        assert_eq!(panic_slab.wide_free_head, WIDE_FREE_NONE);
         assert!(panic_slab.entries.is_empty());
-        assert!(panic_slab.meta.is_empty());
+        assert!(panic_slab.wide_values.is_empty());
         assert!(panic_slab.table.is_empty());
         // The reset slab remains usable for subsequent insertions.
-        let fresh = make_entry(999);
-        panic_slab.insert_new(linear_probe(&fresh), fresh, max, &linear_probe);
+        let (addr999, slot999, val999) = make_key_val(999);
+        panic_slab.insert_new(999, addr999, slot999, val999, max, max_wide, &linear_probe);
         assert_eq!(panic_slab.live, 1);
-        assert_eq!(
-            panic_slab.peek(linear_probe(&fresh), &fresh.key()),
-            Some(fresh)
-        );
+        assert_eq!(panic_slab.peek_value(999, &addr999, &slot999), Some(val999));
     }
 
     #[test]
@@ -5469,6 +6663,585 @@ mod tests {
         }
         for a in (wiped_count + 1)..=(wiped_count + 16) {
             assert_eq!(slot(&post, a, 1), Some(a));
+        }
+    }
+
+    /// Verifies exact 64-byte single-cache-line geometry, runtime pointer alignment, lossless
+    /// round-trip across every inline and wide encoding boundary (including `0`, `U256::MAX`,
+    /// shifted 7-byte windows at every offset `1..=25`, and full 256-bit wide values).
+    #[test]
+    fn slot_entry_64b_alignment_and_encoding_boundaries() {
+        assert_eq!(size_of::<SlotEntry>(), 64);
+        assert_eq!(align_of::<SlotEntry>(), 64);
+
+        let mut slab = SlotSlab::new();
+        let rehash = |e: &SlotEntry| u64::from_be_bytes(e.slot[24..32].try_into().unwrap());
+
+        let mut test_values: Vec<(U256, bool /* expect_inline */)> = vec![
+            (U256::zero(), true),
+            (U256::one(), true),
+            (U256::from((1u64 << 56) - 1), true),
+            (U256::from(1u64 << 56), true), // shifted 1 byte at offset 7
+            (U256::from((1u64 << 56) | 1), false), // spans bytes 0..=7 (8 bytes -> wide)
+            (U256::from(1_000_000_000_000_000_000u64), true), // 1 ETH = 0x0de0b6b3a7640000 (2 trailing 0 bytes -> inline)
+            (U256::from(1_000_000_000_000_000_001u64), false), // 1 ETH + 1 wei -> 8 bytes -> wide
+            (U256::MAX, true),
+            (U256::MAX - U256::one(), true),
+            (U256::MAX - U256::from((1u64 << 56) - 1), true),
+            (U256::MAX - U256::from(1u64 << 56), false), // byte 7 is 0xFE != 0xFF -> wide
+            (
+                U256([
+                    0x0123_4567_89ab_cdef,
+                    0xfedc_ba98_7654_3210,
+                    0x1122_3344_5566_7788,
+                    0x99aa_bbcc_ddee_ff00,
+                ]),
+                false,
+            ),
+            // 20-byte Ethereum address stored in a slot (spans 20 bytes -> wide).
+            (
+                U256([0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff01, 0x1234_5678, 0]),
+                false,
+            ),
+        ];
+
+        // Every shifted 7-byte window offset 1..=25 must encode inline and decode losslessly.
+        for shift in 1..=usize::from(SLOT_KIND_INLINE_MAX_SHIFT) {
+            let mut bytes = [0u8; 32];
+            for j in 0..7 {
+                bytes[shift + j] = (0xA0u8).wrapping_add(shift as u8).wrapping_add(j as u8);
+            }
+            let val = U256([
+                u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+                u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+                u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+            ]);
+            test_values.push((val, true));
+        }
+        // Single high bit `1 << 255` must encode inline at shift 25.
+        test_values.push((U256([0, 0, 0, 1u64 << 63]), true));
+
+        for (idx, &(val, expect_inline)) in test_values.iter().enumerate() {
+            let encoded = encode_slot_inline(val.0);
+            assert_eq!(
+                encoded.is_some(),
+                expect_inline,
+                "unexpected inline classification for test value #{idx}: {val:#x}"
+            );
+            if let Some((kind, payload)) = encoded {
+                assert_eq!(decode_slot_value(kind, payload, &[]), Some(val.0));
+            }
+            let id = idx as u64;
+            let addr = address(id + 1).0;
+            let slot_key = hash(id + 1).0;
+            let cached = CachedSlotValue {
+                wipe_gen: (idx % 5) as u32,
+                value: val.0,
+            };
+            slab.insert_new(id, addr, slot_key, cached, 128, 128, &rehash);
+            assert_eq!(slab.get_value(id, &addr, &slot_key), Some(cached));
+        }
+
+        // Verify every `SlotEntry` element in `slab.entries` starts on an exact 64-byte boundary
+        // and every `WideSlotValue` element in `slab.wide_values` starts on an exact 32-byte
+        // boundary (so neither ever straddles a 64-byte cache line).
+        assert_eq!(size_of::<WideSlotValue>(), 32);
+        assert_eq!(align_of::<WideSlotValue>(), 32);
+        for entry in &slab.entries {
+            let ptr = std::ptr::from_ref(entry) as usize;
+            assert_eq!(
+                ptr % 64,
+                0,
+                "SlotEntry at {ptr:#x} is not 64-byte cache-line aligned"
+            );
+        }
+        assert!(!slab.wide_values.is_empty());
+        for wide in &slab.wide_values {
+            let ptr = std::ptr::from_ref(wide) as usize;
+            assert_eq!(
+                ptr % 32,
+                0,
+                "WideSlotValue at {ptr:#x} is not 32-byte aligned"
+            );
+        }
+    }
+
+    /// Proves zero false positives on 1-bit near-collision keys (in both `address` and `slot`)
+    /// AND under forced 100%-identical probe hashes, plus exact zero vs absent distinction.
+    #[test]
+    fn near_collision_keys_forced_hash_collisions_and_zero_vs_absent() {
+        let base_addr = [0x5Au8; 20];
+        let base_slot = [0xA5u8; 32];
+
+        // 1. Direct SlotSlab test with EVERY key forced onto the exact same probe hash (0xCAFE).
+        let mut slab = SlotSlab::new();
+        let colliding_rehash = |_: &SlotEntry| 0xCAFE_u64;
+        let zero_val = CachedSlotValue {
+            wipe_gen: 0,
+            value: U256::zero().0,
+        };
+        let max_val = CachedSlotValue {
+            wipe_gen: 0,
+            value: U256::MAX.0,
+        };
+        let wide_val = CachedSlotValue {
+            wipe_gen: 0,
+            value: [
+                0xdead_beef_0000_0001,
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_aaaa_bbbb_cccc,
+            ],
+        };
+
+        // Insert base key with explicit zero value.
+        slab.insert_new(
+            0xCAFE,
+            base_addr,
+            base_slot,
+            zero_val,
+            512,
+            256,
+            &colliding_rehash,
+        );
+        // Flip every single bit of `address` (160 distinct near-collision keys) and insert U256::MAX.
+        for bit in 0..160usize {
+            let mut a = base_addr;
+            a[bit / 8] ^= 1u8 << (bit % 8);
+            // Before inserting, absent key MUST return None (not base_addr's zero!).
+            assert_eq!(slab.peek_value(0xCAFE, &a, &base_slot), None);
+            let expected = if bit % 2 == 0 { max_val } else { wide_val };
+            slab.insert_new(0xCAFE, a, base_slot, expected, 512, 256, &colliding_rehash);
+        }
+        // Flip every single bit of `slot` (256 distinct near-collision keys) and verify none match.
+        for bit in 0..256usize {
+            let mut s = base_slot;
+            s[bit / 8] ^= 1u8 << (bit % 8);
+            assert_eq!(
+                slab.peek_value(0xCAFE, &base_addr, &s),
+                None,
+                "1-bit slot flip at bit {bit} collided with base key"
+            );
+        }
+        // Base key MUST still return explicit Some(0), distinct from absent keys (None).
+        assert_eq!(
+            slab.peek_value(0xCAFE, &base_addr, &base_slot),
+            Some(zero_val)
+        );
+        for bit in 0..160usize {
+            let mut a = base_addr;
+            a[bit / 8] ^= 1u8 << (bit % 8);
+            let expected = if bit % 2 == 0 { max_val } else { wide_val };
+            assert_eq!(slab.peek_value(0xCAFE, &a, &base_slot), Some(expected));
+        }
+
+        // 2. Full FlatStateCache test: zero vs absent + 1-bit flips in address and slot.
+        let cache = cache(4 << 20, 1 << 20);
+        let v = cache.attach(hash(0), FORK, true, || true).unwrap();
+        let addr0 = Address::from(base_addr);
+        let slot0 = H256(base_slot);
+        assert_eq!(v.storage(addr0, slot0), None, "uncached slot must be None");
+        v.fill_storage(addr0, slot0, U256::zero());
+        assert_eq!(
+            v.storage(addr0, slot0),
+            Some(U256::zero()),
+            "cached zero slot must return Some(0), not None"
+        );
+        let mut addr_flip = base_addr;
+        addr_flip[0] ^= 1;
+        let mut slot_flip = base_slot;
+        slot_flip[31] ^= 1;
+        assert_eq!(v.storage(Address::from(addr_flip), slot0), None);
+        assert_eq!(v.storage(addr0, H256(slot_flip)), None);
+        v.fill_storage(Address::from(addr_flip), slot0, U256::MAX);
+        v.fill_storage(addr0, H256(slot_flip), U256(wide_val.value));
+        assert_eq!(v.storage(addr0, slot0), Some(U256::zero()));
+        assert_eq!(v.storage(Address::from(addr_flip), slot0), Some(U256::MAX));
+        assert_eq!(
+            v.storage(addr0, H256(slot_flip)),
+            Some(U256(wide_val.value))
+        );
+    }
+
+    /// Exercises all inline <-> wide transitions, wide free-list reuse with zero leaks,
+    /// wide-only SIEVE eviction when `wide_live == max_wide`, tiny `max_wide == 0` stale
+    /// removal soundness, and `try_fill_slot_outcome` migration with wide values.
+    #[test]
+    fn wide_pool_transitions_free_list_eviction_and_warm_start_migration() {
+        let rehash = |e: &SlotEntry| u64::from_be_bytes(e.slot[24..32].try_into().unwrap());
+        let wide_of = |n: u64| CachedSlotValue {
+            wipe_gen: 0,
+            value: [n | 1, 0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321, n + 7],
+        };
+        let inline_of = |n: u64| CachedSlotValue {
+            wipe_gen: 0,
+            value: U256::from(n).0,
+        };
+
+        // 1. All 4 upsert transitions (inline->wide, wide->wide in-place, wide->inline,
+        //    inline->inline) plus zero leak verification on `wide_live` and `wide_values`.
+        let mut slab = SlotSlab::new();
+        let max = 16usize;
+        let max_wide = 4usize;
+
+        for id in 0..4u64 {
+            slab.insert_new(
+                id,
+                address(id).0,
+                hash(id).0,
+                wide_of(id),
+                max,
+                max_wide,
+                &rehash,
+            );
+        }
+        assert_eq!(slab.live, 4);
+        assert_eq!(slab.wide_live, 4);
+        assert_eq!(slab.wide_values.len(), 4);
+
+        // wide -> wide in-place overwrite works even when `wide_live == max_wide` without evicting!
+        slab.upsert(
+            1,
+            address(1).0,
+            hash(1).0,
+            wide_of(101),
+            max,
+            max_wide,
+            &rehash,
+        );
+        assert_eq!(slab.live, 4);
+        assert_eq!(slab.wide_live, 4);
+        assert_eq!(
+            slab.peek_value(1, &address(1).0, &hash(1).0),
+            Some(wide_of(101))
+        );
+
+        // wide -> inline frees wide slot onto free list; subsequent wide insert reuses it.
+        slab.upsert(
+            2,
+            address(2).0,
+            hash(2).0,
+            inline_of(222),
+            max,
+            max_wide,
+            &rehash,
+        );
+        assert_eq!(slab.wide_live, 3);
+        assert_ne!(slab.wide_free_head, WIDE_FREE_NONE);
+        slab.insert_new(
+            10,
+            address(10).0,
+            hash(10).0,
+            wide_of(10),
+            max,
+            max_wide,
+            &rehash,
+        );
+        assert_eq!(slab.wide_live, 4);
+        assert_eq!(
+            slab.wide_values.len(),
+            4,
+            "reused freed wide slot without growing"
+        );
+
+        // Promote hot wide keys (0, 1, 10) to SIEVE count 3; keep key 3 at count 0.
+        // Now upgrading inline key 2 -> wide must evict cold wide key 3 (not hot wide keys,
+        // and not key 2 itself!).
+        for id in [0u64, 1, 10] {
+            for _ in 0..3 {
+                assert!(slab.get_value(id, &address(id).0, &hash(id).0).is_some());
+            }
+        }
+        slab.upsert(
+            2,
+            address(2).0,
+            hash(2).0,
+            wide_of(202),
+            max,
+            max_wide,
+            &rehash,
+        );
+        assert_eq!(slab.wide_live, 4);
+        assert_eq!(
+            slab.peek_value(2, &address(2).0, &hash(2).0),
+            Some(wide_of(202))
+        );
+        assert_eq!(
+            slab.peek_value(3, &address(3).0, &hash(3).0),
+            None,
+            "cold wide victim evicted"
+        );
+        for id in [0u64, 1, 10] {
+            assert!(
+                slab.peek_value(id, &address(id).0, &hash(id).0).is_some(),
+                "hot wide key {id} must survive wide eviction"
+            );
+        }
+
+        // 2. Tiny shard (`max_entries = 1, max_wide = 0`): updating inline -> wide MUST remove
+        //    the old inline entry rather than leaving stale state behind.
+        let mut tiny = SlotSlab::new();
+        tiny.insert_new(1, address(1).0, hash(1).0, inline_of(42), 1, 0, &rehash);
+        assert_eq!(
+            tiny.peek_value(1, &address(1).0, &hash(1).0),
+            Some(inline_of(42))
+        );
+        tiny.upsert(1, address(1).0, hash(1).0, wide_of(99), 1, 0, &rehash);
+        assert_eq!(
+            tiny.peek_value(1, &address(1).0, &hash(1).0),
+            None,
+            "stale inline value must be removed when wide cannot fit"
+        );
+        assert_eq!(tiny.live, 0);
+
+        // 2b. Full 4-entry shard with 2 inline + 2 wide (max_wide = 2): promoting BOTH inline
+        //     entries to wide leaves 2 consecutive holes on `entry_free_head`; the next 2 inline
+        //     insertions MUST pop both holes in O(1) without advancing `hand` or evicting any
+        //     live entry.
+        let mut four = SlotSlab::new();
+        four.insert_new(0, address(0).0, hash(0).0, inline_of(10), 4, 2, &rehash);
+        four.insert_new(1, address(1).0, hash(1).0, inline_of(11), 4, 2, &rehash);
+        four.insert_new(2, address(2).0, hash(2).0, wide_of(2), 4, 2, &rehash);
+        four.insert_new(3, address(3).0, hash(3).0, wide_of(3), 4, 2, &rehash);
+        assert_eq!(four.live, 4);
+        assert_eq!(four.wide_live, 2);
+        four.upsert(0, address(0).0, hash(0).0, wide_of(100), 4, 2, &rehash);
+        four.upsert(1, address(1).0, hash(1).0, wide_of(101), 4, 2, &rehash);
+        assert_eq!(
+            four.live, 2,
+            "two wide victims evicted into entry_free_head"
+        );
+        assert_eq!(four.wide_live, 2);
+        assert_ne!(four.entry_free_head, ENTRY_FREE_NONE);
+        let hand_before_reuse = four.hand;
+        four.insert_new(4, address(4).0, hash(4).0, inline_of(40), 4, 2, &rehash);
+        four.insert_new(5, address(5).0, hash(5).0, inline_of(50), 4, 2, &rehash);
+        assert_eq!(
+            four.live, 4,
+            "both inserts must pop vacant holes without evicting any live entry"
+        );
+        assert_eq!(four.wide_live, 2);
+        assert_eq!(four.entry_free_head, ENTRY_FREE_NONE);
+        assert_eq!(
+            four.hand, hand_before_reuse,
+            "O(1) free-list pop must not scan or move the SIEVE hand"
+        );
+        assert_eq!(
+            four.peek_value(0, &address(0).0, &hash(0).0),
+            Some(wide_of(100))
+        );
+        assert_eq!(
+            four.peek_value(1, &address(1).0, &hash(1).0),
+            Some(wide_of(101))
+        );
+        assert_eq!(
+            four.peek_value(4, &address(4).0, &hash(4).0),
+            Some(inline_of(40))
+        );
+        assert_eq!(
+            four.peek_value(5, &address(5).0, &hash(5).0),
+            Some(inline_of(50))
+        );
+
+        // 2b-ii. `upsert_no_evict` (warm-start) also reuses vacant holes on `entry_free_head`
+        //        when `entries.len() == max_entries` without allocating, rehashing, or evicting.
+        four.remove(4, &address(4).0, &hash(4).0);
+        assert_eq!(four.live, 3);
+        assert_eq!(four.entries.len(), 4);
+        assert_ne!(four.entry_free_head, ENTRY_FREE_NONE);
+        let cap_before = four.entries.capacity();
+        let table_alloc_before = four.table.allocation_size();
+        assert!(four.has_free_preallocated_slot(4, 2, false));
+        assert_eq!(
+            four.upsert_no_evict(6, address(6).0, hash(6).0, inline_of(60), 4, 2, &rehash),
+            Ok(())
+        );
+        assert_eq!(four.live, 4);
+        assert_eq!(four.entries.len(), 4);
+        assert_eq!(four.entries.capacity(), cap_before);
+        assert_eq!(four.table.allocation_size(), table_alloc_before);
+        assert_eq!(four.entry_free_head, ENTRY_FREE_NONE);
+        assert_eq!(
+            four.peek_value(6, &address(6).0, &hash(6).0),
+            Some(inline_of(60))
+        );
+
+        // 2c. Panic safety of `migrate_into_preallocated`: if `rehash` panics mid-migration,
+        //     the source slab must remain completely intact and consistent.
+        let mut intact = SlotSlab::new();
+        for id in 0..8u64 {
+            let v = if id % 2 == 0 {
+                inline_of(id)
+            } else {
+                wide_of(id)
+            };
+            intact.insert_new(id, address(id).0, hash(id).0, v, 16, 16, &rehash);
+        }
+        let fresh = SlotSlab::with_preallocated_capacity(32, 32, 64);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = intact.migrate_into_preallocated(fresh, true, &|entry: &SlotEntry| {
+                let id = rehash(entry);
+                assert!(id != 3, "injected panic during migration");
+                id
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(intact.live, 8);
+        assert_eq!(intact.table.len(), 8);
+        assert_eq!(intact.wide_live, 4);
+        for id in 0..8u64 {
+            let expected = if id % 2 == 0 {
+                inline_of(id)
+            } else {
+                wide_of(id)
+            };
+            assert_eq!(
+                intact.peek_value(id, &address(id).0, &hash(id).0),
+                Some(expected)
+            );
+        }
+
+        // 3. Speculative warm-start (`try_fill_slot_outcome`) with wide values, SIEVE preservation
+        //    across preallocated migration, and stale-wipe-gen wide overwrite.
+        let cache = cache(16 * 1024 * 1024, 4 * 1024 * 1024);
+        let view0 = cache.attach(hash(0), FORK, true, || true).unwrap();
+        let w1 = U256(wide_of(77).value);
+        let w2 = U256(wide_of(88).value);
+        // Seed one foreground inline entry so the shard starts with tiny capacity & empty wide pool.
+        view0.fill_storage(address(1), hash(1), U256::from(5));
+        assert_eq!(view0.storage(address(1), hash(1)), Some(U256::from(5)));
+        assert_eq!(view0.storage(address(1), hash(1)), Some(U256::from(5)));
+
+        let TryViewOutcome::Attached { view: spec, .. } = cache.try_view_at(hash(0), FORK) else {
+            panic!("expected speculative view");
+        };
+        assert_eq!(
+            spec.try_fill_storage(address(1), hash(2), w1, &|| false),
+            WarmFillOutcome::Inserted
+        );
+        assert_eq!(
+            spec.try_fill_storage(address(1), hash(2), w1, &|| false),
+            WarmFillOutcome::AlreadyPresent
+        );
+        assert_eq!(spec.try_peek_storage(address(1), hash(2)), Some(Some(w1)));
+        assert_eq!(view0.storage(address(1), hash(2)), Some(w1));
+        assert_eq!(view0.storage(address(1), hash(1)), Some(U256::from(5)));
+
+        // Wipe account 1 synchronously under `control` (without spawning an async worker that
+        // could contend with `try_view_at`), so slot 1 has a stale wipe_gen, then overwrite
+        // inline -> wide via warm-start.
+        let mut wipe_upd = AccountUpdate::new(address(1));
+        wipe_upd.info = info(2, 10);
+        wipe_upd.removed_storage = true;
+        {
+            let mut ctrl = cache.control();
+            let changes = stamped(&cache, block(1, 0, vec![wipe_upd], *EMPTY_TRIE_HASH));
+            assert!(cache.push_queued(&mut ctrl, changes));
+            cache.drain_queue(&mut ctrl);
+        }
+        let TryViewOutcome::Attached { view: spec1, .. } = cache.try_view_at(hash(1), FORK) else {
+            panic!("expected speculative view at block 1");
+        };
+        assert_eq!(
+            spec1.try_fill_storage(address(1), hash(1), w2, &|| false),
+            WarmFillOutcome::Inserted
+        );
+        assert_eq!(spec1.try_peek_storage(address(1), hash(1)), Some(Some(w2)));
+    }
+
+    /// Concurrent stress test covering readers, stale fills, block applies, shallow reorgs, and
+    /// unwinds across mixed zero, small inline, shifted ETH, `U256::MAX`, and wide 256-bit values.
+    #[test]
+    fn concurrent_mixed_value_kinds_reorg_and_unwind_stress() {
+        const KEYS: u64 = 48;
+        let expected_value = |block_num: u64, key: u64| -> U256 {
+            match (block_num + key) % 5 {
+                0 => U256::zero(),
+                1 => U256::from(block_num * 1000 + key),
+                2 => U256::from(block_num + 1) * U256::from(1_000_000_000_000_000_000u64),
+                3 => U256::MAX - U256::from(block_num + key),
+                _ => U256([
+                    block_num ^ 0x1111_2222_3333_4445,
+                    key.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    block_num.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                    0x8000_0000_0000_0001 ^ key,
+                ]),
+            }
+        };
+
+        let cache = cache(2 << 20, 1 << 20);
+        cache.attach(hash(0), FORK, true, || true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let verified = Arc::new(AtomicU64::new(0));
+        let mut threads = Vec::new();
+        for tid in 0..4u64 {
+            let cache = Arc::clone(&cache);
+            let stop = Arc::clone(&stop);
+            let verified = Arc::clone(&verified);
+            threads.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Some(tip) = cache.tip() else { continue };
+                    let Some(v) = cache.view_at(tip, FORK) else {
+                        continue;
+                    };
+                    let n = tip.to_low_u64_be();
+                    if n == 0 {
+                        continue;
+                    }
+                    for key in 0..KEYS {
+                        let exp = expected_value(n, key);
+                        if let Some(seen) = v.storage(address(1), hash(key)) {
+                            assert_eq!(seen, exp, "state/value mismatch at block {n}, key {key}");
+                            verified.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if (key + tid) % 4 == 0 {
+                            v.fill_storage(address(1), hash(key), exp);
+                        }
+                    }
+                }
+            }));
+        }
+
+        let mut parent = 0u64;
+        for step in 1..=120u64 {
+            let mut upd = AccountUpdate::new(address(1));
+            upd.info = info(step, step);
+            for key in 0..KEYS {
+                upd.added_storage
+                    .insert(hash(key), expected_value(step, key));
+            }
+            apply(&cache, block(step, parent, vec![upd], hash(step)));
+            if step % 6 == 0 {
+                let sibling = 500_000 + step;
+                let mut sib_upd = AccountUpdate::new(address(1));
+                sib_upd.info = info(sibling, sibling);
+                for key in 0..KEYS {
+                    sib_upd
+                        .added_storage
+                        .insert(hash(key), expected_value(sibling, key));
+                }
+                apply(&cache, block(sibling, parent, vec![sib_upd], hash(sibling)));
+                assert!(cache.attach(hash(sibling), FORK, true, || false).is_some());
+                parent = sibling;
+            } else {
+                parent = step;
+            }
+            if step == 120 && verified.load(Ordering::Relaxed) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        for t in threads {
+            t.join().unwrap();
+        }
+        let final_view = view(&cache, parent);
+        for key in 0..KEYS {
+            assert_eq!(
+                final_view.storage(address(1), hash(key)),
+                Some(expected_value(parent, key))
+            );
         }
     }
 }
