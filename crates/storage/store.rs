@@ -2663,6 +2663,9 @@ pub struct Store {
     datadir_fd: Option<Arc<rustix::fd::OwnedFd>>,
     /// Storage backend (InMemory or RocksDB).
     backend: Arc<dyn StorageBackend>,
+    /// `true` when `backend` may use copy-on-write in-memory snapshots (`EngineType::InMemory`),
+    /// where holding a live read snapshot across a synchronous write clones the entire database.
+    uses_cow_snapshots: bool,
     /// Chain configuration (fork schedule, chain ID, etc.).
     chain_config: ChainConfig,
     /// Cache for trie nodes from recent blocks.
@@ -3423,7 +3426,7 @@ impl Store {
             };
             let mut block_bodies: Vec<Option<BlockBody>> = buffered_blocks
                 .into_iter()
-                .map(|b_opt| b_opt.map(|b| b.body.clone()))
+                .map(|b_opt| b_opt.map(|b| b.body().clone()))
                 .collect();
 
             let mut fresh_txn = None;
@@ -3492,7 +3495,7 @@ impl Store {
                 return Ok(buffered_handles
                     .into_iter()
                     .flatten()
-                    .map(|b| b.body.clone())
+                    .map(|b| b.body().clone())
                     .collect());
             }
 
@@ -3500,7 +3503,7 @@ impl Store {
             let mut block_bodies = Vec::with_capacity(hashes.len());
             for (hash, hit) in hashes.into_iter().zip(buffered_handles) {
                 if let Some(buffered) = hit {
-                    block_bodies.push(buffered.body.clone());
+                    block_bodies.push(buffered.body().clone());
                     continue;
                 }
                 let hash_key = hash.encode_to_vec();
@@ -3531,7 +3534,7 @@ impl Store {
     ) -> Result<Option<BlockBody>, StoreError> {
         let buffered = self.buffer()?.get_buffered_block(&block_hash);
         if let Some(b) = buffered {
-            return Ok(Some(b.body.clone()));
+            return Ok(Some(b.body().clone()));
         }
         self.read(BODIES, block_hash.encode_to_vec())?
             .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
@@ -3546,7 +3549,7 @@ impl Store {
     ) -> Result<Option<BlockBody>, StoreError> {
         let buffered = self.buffer()?.get_buffered_block(&block_hash);
         if let Some(b) = buffered {
-            return Ok(Some(b.body.clone()));
+            return Ok(Some(b.body().clone()));
         }
         self.read_async(BODIES, block_hash.encode_to_vec())
             .await?
@@ -3771,7 +3774,7 @@ impl Store {
             let Some(block) = buffer.get_buffered_block(&parent) else {
                 return Ok(None);
             };
-            (number, hash, parent) = (number - 1, parent, block.header.parent_hash);
+            (number, hash, parent) = (number - 1, parent, block.header().parent_hash);
         }
     }
 
@@ -4721,7 +4724,7 @@ impl Store {
         let Some(block) = self.buffer()?.get_buffered_block(block_hash) else {
             return Ok(None);
         };
-        let transactions = &block.body.transactions;
+        let transactions = &block.body().transactions;
         let selected = indices
             .iter()
             .map(|&index| transactions.get(index).cloned())
@@ -5831,6 +5834,40 @@ impl Store {
         self.apply_updates(update_batch, Some(parent_state_root))
     }
 
+    /// Single-block `Arc<Block>` variant of [`Self::store_block_updates_with_parent_state_root`]
+    /// so the `newPayload` hot path can stage the block into [`BlockDataBuffer`] without
+    /// `Arc::try_unwrap` or cloning while background workers (e.g. cancellable early ECDSA recovery
+    /// or a winding-down warmer) still hold an `Arc<Block>` clone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_single_block_updates_arc_with_parent_state_root(
+        &self,
+        block: Arc<Block>,
+        receipts: Vec<Receipt>,
+        account_updates: Vec<TrieNode>,
+        storage_updates: Vec<(H256, Vec<TrieNode>)>,
+        wiped_storages: Vec<H256>,
+        code_updates: Vec<(H256, Code)>,
+        commit_depth: Option<usize>,
+        parent_state_root: H256,
+    ) -> Result<(), StoreError> {
+        let last_state_root = block.header.state_root;
+        let last_block_number = block.header.number;
+        let last_block_hash = block.hash();
+        self.apply_updates_inner(
+            parent_state_root,
+            last_state_root,
+            last_block_number,
+            last_block_hash,
+            account_updates,
+            storage_updates,
+            wiped_storages,
+            vec![(block, receipts)],
+            code_updates,
+            commit_depth,
+            false,
+        )
+    }
+
     /// Compute `(parent_state_root, last_state_root, last_block_number,
     /// last_block_hash)` for a batch's trie update: the state root of the first
     /// block's parent, the last block's own state root, and the last block's
@@ -5907,7 +5944,7 @@ impl Store {
 
         // Pair blocks with receipts. Single-block fast path avoids a HashMap
         // allocation; full-sync batch joins by hash.
-        let blocks_with_receipts: Vec<(Block, Vec<Receipt>)> = if blocks.len() == 1 {
+        let blocks_with_receipts: Vec<(Arc<Block>, Vec<Receipt>)> = if blocks.len() == 1 {
             let block = blocks.into_iter().next().expect("len == 1");
             let hash = block.hash();
             let r = receipts
@@ -5915,7 +5952,7 @@ impl Store {
                 .find(|(h, _)| *h == hash)
                 .map(|(_, r)| r)
                 .unwrap_or_default();
-            vec![(block, r)]
+            vec![(Arc::new(block), r)]
         } else {
             let mut receipts_by_hash: std::collections::HashMap<BlockHash, Vec<Receipt>> =
                 receipts.into_iter().collect();
@@ -5923,11 +5960,41 @@ impl Store {
                 .into_iter()
                 .map(|b| {
                     let r = receipts_by_hash.remove(&b.hash()).unwrap_or_default();
-                    (b, r)
+                    (Arc::new(b), r)
                 })
                 .collect()
         };
 
+        self.apply_updates_inner(
+            parent_state_root,
+            last_state_root,
+            last_block_number,
+            last_block_hash,
+            account_updates,
+            storage_updates,
+            wiped_storages,
+            blocks_with_receipts,
+            code_updates,
+            commit_depth,
+            wait_for_flush,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_updates_inner(
+        &self,
+        parent_state_root: H256,
+        last_state_root: H256,
+        last_block_number: BlockNumber,
+        last_block_hash: H256,
+        account_updates: Vec<TrieNode>,
+        storage_updates: Vec<(H256, Vec<TrieNode>)>,
+        wiped_storages: Vec<H256>,
+        blocks_with_receipts: Vec<(Arc<Block>, Vec<Receipt>)>,
+        code_updates: Vec<(H256, Code)>,
+        commit_depth: Option<usize>,
+        wait_for_flush: bool,
+    ) -> Result<(), StoreError> {
         if !wait_for_flush {
             // Surface any deferred failure from the prior async flush before staging new data.
             take_last_flush_error(&self.last_flush_error)?;
@@ -6138,12 +6205,14 @@ impl Store {
                     crate::migrations::run_pending_migrations(rocksdb.as_ref(), &db_path, v)?;
                     rocksdb.drop_obsolete_cfs(&path);
                     let backend: Arc<dyn crate::api::StorageBackend> = rocksdb;
-                    return Self::from_backend(
+                    let mut store = Self::from_backend(
                         backend,
                         db_path,
                         DB_COMMIT_THRESHOLD,
                         config.persist_channel_capacity,
-                    );
+                    )?;
+                    store.uses_cow_snapshots = false;
+                    return Ok(store);
                 }
                 Some(_) => {
                     // version == STORE_SCHEMA_VERSION, proceed normally.
@@ -6160,12 +6229,14 @@ impl Store {
                 let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
                 rocksdb.drop_obsolete_cfs(&path);
                 let backend: Arc<dyn StorageBackend> = Arc::new(rocksdb);
-                Self::from_backend(
+                let mut store = Self::from_backend(
                     backend,
                     db_path,
                     DB_COMMIT_THRESHOLD,
                     config.persist_channel_capacity,
-                )
+                )?;
+                store.uses_cow_snapshots = false;
+                Ok(store)
             }
             EngineType::InMemory => {
                 let backend = Arc::new(InMemoryBackend::open()?);
@@ -6333,6 +6404,7 @@ impl Store {
             #[cfg(unix)]
             datadir_fd,
             backend,
+            uses_cow_snapshots: true,
             chain_config: Default::default(),
             latest_block_header: Default::default(),
             recent_headers: Arc::default(),
@@ -10944,6 +11016,48 @@ impl Store {
                 && self.fkv_table_gen.load(Ordering::Acquire) == pinned.fkv_table_gen)
     }
 
+    /// Returns `true` when the underlying storage backend may use copy-on-write in-memory
+    /// snapshots (`EngineType::InMemory`), where holding a read snapshot across a synchronous
+    /// write clones the database.
+    #[inline]
+    pub fn uses_cow_snapshots(&self) -> bool {
+        self.uses_cow_snapshots
+    }
+
+    /// Returns `true` iff `view`'s flat-KV generation is still valid (no storage flat-KV
+    /// invalidation or rebuild occurred since `view` was pinned).
+    pub fn is_state_view_fkv_valid(&self, view: &StateView) -> bool {
+        self.pinned_storage_flat_reads_valid(&view.pinned)
+    }
+
+    /// Returns `true` iff an already-pinned extendable `view` (e.g. from `MempoolPrewarmer`)
+    /// can be safely reused for executing/merkleizing a child of `state_root` without opening a
+    /// fresh RocksDB snapshot:
+    /// - `view.state_root() == state_root`,
+    /// - `expected_commit_generation` is even and equals `self.trie_commit_generation()` (so no
+    ///   disk commit or deep-reorg overlay swap intervened),
+    /// - `view`'s flat-KV generation is still valid (`is_state_view_fkv_valid`), and
+    /// - `can_extend_state_root(state_root)` is still `true` (snapshot-free in-memory fast path).
+    pub fn can_reuse_state_view(
+        &self,
+        view: &StateView,
+        state_root: H256,
+        expected_commit_generation: u64,
+    ) -> Result<bool, StoreError> {
+        if view.state_root() != state_root {
+            return Ok(false);
+        }
+        if !expected_commit_generation.is_multiple_of(2)
+            || self.trie_commit_generation() != expected_commit_generation
+        {
+            return Ok(false);
+        }
+        if !self.pinned_storage_flat_reads_valid(&view.pinned) {
+            return Ok(false);
+        }
+        self.can_extend_state_root(state_root)
+    }
+
     fn open_state_view(
         &self,
         state_root: H256,
@@ -12428,7 +12542,7 @@ const DEFAULT_PERSIST_CHANNEL_CAPACITY: usize = 2;
 /// = canonical safe-commit root, `Some(depth)` = commit layers deeper than `depth`).
 /// `wait_for_flush` selects whether the caller blocks on `ack` until flush completes.
 struct BlockPersist {
-    blocks: Vec<(Block, Vec<Receipt>)>,
+    blocks: Vec<(Arc<Block>, Vec<Receipt>)>,
     codes: Vec<(H256, Code)>,
     blocks_already_staged: bool,
     parent_state_root: H256,
@@ -12530,7 +12644,7 @@ fn flush_block_data(
         if to_flush.is_empty() {
             return Ok(());
         }
-        let hashes: Vec<BlockHash> = to_flush.iter().map(|b| b.header.hash()).collect();
+        let hashes: Vec<BlockHash> = to_flush.iter().map(|b| b.header().hash()).collect();
         let codes = guard.codes_for(&hashes);
         let max_number = guard.flushed_upto();
         (to_flush, hashes, codes, max_number)
@@ -12541,8 +12655,8 @@ fn flush_block_data(
 
     let mut tx = backend.begin_write()?;
     for b in &to_flush {
-        let hash = b.header.hash();
-        write_block_data(tx.as_mut(), b.number, hash, &b.header, &b.body)?;
+        let hash = b.header().hash();
+        write_block_data(tx.as_mut(), b.number, hash, b.header(), b.body())?;
         // Clear any durable `ACCEPTED` stash marker once the executed block flushes to disk.
         tx.delete(MISC_VALUES, &stashed_accepted_key(hash))?;
         for (index, receipt) in b.receipts.iter().enumerate() {
@@ -12568,7 +12682,7 @@ fn flush_block_data(
     let detail = || {
         let blocks: Vec<String> = to_flush
             .iter()
-            .map(|b| format!("{}:{:#x}", b.number, b.header.hash()))
+            .map(|b| format!("{}:{:#x}", b.number, b.header().hash()))
             .collect();
         format!("prev_flushed={prev_flushed} blocks={}", blocks.join(","))
     };
@@ -12577,7 +12691,7 @@ fn flush_block_data(
     crash_point!(BlockDataAfterWrite, Some(max_number), detail);
 
     for b in &to_flush {
-        recent_headers.insert(Arc::new(b.header.clone()));
+        recent_headers.insert(Arc::new(b.header().clone()));
     }
 
     // Phase 3: evict only the exact committed hashes after the commit succeeded.

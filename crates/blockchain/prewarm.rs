@@ -643,23 +643,31 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
         header.blob_gas_used = Some(0);
     }
 
-    // DB stack pinned at the parent (head) state via an unshared snapshot view,
-    // mirroring execute_block_pipeline: StoreVmDatabase(StateView) -> CachingDatabase.
-    // Pinning ensures a concurrent commit or reorg cannot expose newer disk state if
-    // execution later wraps this cache in `DirectFlatView` and a flat entry evicts.
+    // DB stack pinned at the parent (head) state via an extendable snapshot view,
+    // mirroring `add_block_pipeline_inner`: StoreVmDatabase(StateView) -> CachingDatabase.
+    // Opening via `extendable_state_view` lets `add_block_pipeline_inner` reuse this exact
+    // `Arc<StateView>` directly (skipping a throwaway RocksDB snapshot + `StoreVmDatabase` on
+    // Core 0) whenever `(parent_hash, parent_state_root, fork)`, `commit_generation`, and flat-KV
+    // generation still match and `can_extend_state_root` holds.
     // Capture the trie commit generation BEFORE any reads can populate `cache` so merkleization
-    // can verify no disk commit overlapped the live point reads handed over in `PrewarmedEntry`.
+    // and StateView reuse can verify no disk commit overlapped.
     let commit_generation = blockchain.storage.trie_commit_generation();
-    let vm_db = match StoreVmDatabase::new_with_unshared_state_view(
-        blockchain.storage.clone(),
-        parent.clone(),
-    ) {
-        Ok(vm_db) => vm_db,
+    let state_view = match blockchain.storage.extendable_state_view(parent.state_root) {
+        Ok(Some(view)) => Arc::new(view),
+        Ok(None) => {
+            warn!("Prewarm pass skipped: state view unavailable");
+            return;
+        }
         Err(e) => {
             warn!("Prewarm pass skipped: state db unavailable: {e}");
             return;
         }
     };
+    let vm_db = StoreVmDatabase::from_state_view(
+        blockchain.storage.clone(),
+        parent.clone(),
+        Arc::clone(&state_view),
+    );
     let inner: Arc<dyn ethrex_vm::backends::LevmDatabase> =
         Arc::new(Box::new(vm_db) as ethrex_vm::DynVmDatabase);
     // Concrete handle kept for `attach_flat_state`, `code_bytes`, and `PrewarmedEntry` handoff;
@@ -712,6 +720,7 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
                 parent_state_root: parent.state_root,
                 fork: warmed_fork,
                 deadline_unix: req.deadline_unix,
+                state_view: Some(state_view),
                 cache: cache.clone(),
                 flat_view,
                 commit_generation,
@@ -1898,11 +1907,15 @@ pub fn prewarm_block_for_pgo_training(
     use ethrex_vm::backends::{CachingDatabase, VMType, levm::LEVM};
 
     let commit_generation = blockchain.storage.trie_commit_generation();
-    let Ok(vm_db) =
-        StoreVmDatabase::new_with_unshared_state_view(blockchain.storage.clone(), parent.clone())
-    else {
+    let Ok(Some(state_view)) = blockchain.storage.extendable_state_view(parent.state_root) else {
         return;
     };
+    let state_view = Arc::new(state_view);
+    let vm_db = StoreVmDatabase::from_state_view(
+        blockchain.storage.clone(),
+        parent.clone(),
+        Arc::clone(&state_view),
+    );
     let inner: Arc<dyn ethrex_vm::backends::LevmDatabase> =
         Arc::new(Box::new(vm_db) as ethrex_vm::DynVmDatabase);
     let cache = Arc::new(CachingDatabase::new(
@@ -1999,6 +2012,7 @@ pub fn prewarm_block_for_pgo_training(
             parent_state_root: parent.state_root,
             fork: warmed_fork,
             deadline_unix: u64::MAX,
+            state_view: Some(state_view),
             cache,
             flat_view,
             commit_generation,
@@ -3271,6 +3285,7 @@ mod tests {
             parent_state_root: H256::zero(),
             fork,
             deadline_unix,
+            state_view: None,
             cache: Arc::new(CachingDatabase::new(Arc::clone(&db), false)),
             flat_view: None,
             commit_generation: 0,
