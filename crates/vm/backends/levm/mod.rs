@@ -5035,8 +5035,8 @@ impl Database for SpeculativeForwardDb {
 }
 
 /// Reads of one transaction that waited on the disk after which a read-ahead thread reads ahead
-/// for it. At over [`READ_AHEAD_SLOW_READ_NANOS`] (15 µs) each, at least ~240 µs has been spent
-/// waiting on NVMe by then; a transaction that reads only a few cold keys never triggers.
+/// for it. At over [`READ_AHEAD_SLOW_READ_NANOS`] (45 µs) each, at least ~0.7 ms has been spent
+/// waiting on disk by then; a transaction that reads only a few cold keys never triggers.
 #[cfg(feature = "rayon")]
 const READ_AHEAD_AFTER_COLD_READS: u32 = 16;
 
@@ -11624,13 +11624,14 @@ fn speculative_writes(db: &GeneralizedDatabase) -> (Vec<(Address, H256)>, Vec<Ad
 #[cfg(feature = "rayon")]
 const DISK_READ_NANOS: u128 = 120_000;
 
-/// Per-read threshold (15 µs) for Tier-3 in-flight [`ReadAhead`] on Core 0 and Wave-1 workers.
-/// Lower than [`DISK_READ_NANOS`] (120 µs) so cold point reads on fast Gen4/Gen5 NVMe (20–40 µs)
+/// Per-read threshold (45 µs) for Tier-3 in-flight [`ReadAhead`] on Core 0 and Wave-1 workers.
+/// Lower than [`DISK_READ_NANOS`] (120 µs) so cold point reads on fast Gen4/Gen5 NVMe (45–100 µs)
 /// still trigger batched `io_uring` read-ahead after `READ_AHEAD_AFTER_COLD_READS` slow uncached
-/// reads within a single transaction, while warm block-cache hits (~1–5 µs) and resident
-/// `FlatStateCache` hits never trigger or affect the global cold-store discovery EWMA.
+/// reads within a single transaction, while staying above warm RocksDB page-cache decompression
+/// (~15–35 µs) so warm blocks do not false-trigger speculative reruns or affect the global
+/// cold-store discovery EWMA.
 #[cfg(feature = "rayon")]
-const READ_AHEAD_SLOW_READ_NANOS: u128 = 15_000;
+const READ_AHEAD_SLOW_READ_NANOS: u128 = 45_000;
 
 /// Share of disk reads above which warming runs discovery passes.
 #[cfg(feature = "rayon")]
