@@ -2658,6 +2658,33 @@ impl Drop for PersistBlockGuard<'_> {
     }
 }
 
+pub use crate::layering::OverlayError;
+
+/// Why [`Store::install_overlay_for_reorg`] could not install a deep-reorg overlay.
+#[derive(Debug, thiserror::Error)]
+pub enum InstallOverlayError {
+    /// The state journal does not lead back to the pivot (an entry is missing or belongs
+    /// to another chain): the pivot's state is not reachable from what this node holds.
+    /// An entry that does not decode is a [`InstallOverlayError::Store`] error.
+    #[error("overlay construction failed: {0}")]
+    Unreachable(OverlayError),
+    /// A read or a lock failed. It says nothing about whether the pivot's state is
+    /// reachable.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl From<InstallOverlayError> for StoreError {
+    fn from(error: InstallOverlayError) -> Self {
+        match error {
+            InstallOverlayError::Store(error) => error,
+            unreachable @ InstallOverlayError::Unreachable(_) => {
+                StoreError::Custom(unreachable.to_string())
+            }
+        }
+    }
+}
+
 /// Main storage interface for the ethrex client.
 ///
 /// `Store` is `Clone` and thread-safe; all clones share the same backend and
@@ -2911,6 +2938,12 @@ pub struct Store {
     canonical: Arc<CanonicalChainCache>,
 
     background_threads: Arc<ThreadList>,
+
+    /// Test-only fault injection: the account whose next single-account state read by
+    /// state root fails with a [`StoreError`]. See [`Store::fail_next_account_state_read`].
+    /// Not compiled into production builds.
+    #[cfg(any(test, feature = "testing"))]
+    injected_account_read_failure: Arc<Mutex<Option<Address>>>,
 }
 
 #[derive(Debug, Default)]
@@ -6619,6 +6652,8 @@ impl Store {
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             canonical: Arc::default(),
             background_threads: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            injected_account_read_failure: Arc::default(),
         };
         // Hydrate durable `ACCEPTED` markers using `Store::is_canonical_sync` (so canonical-chain
         // key/value encodings match `Store` exactly). Cap in-memory entries at `MAX_STASHED_TRACKED`
@@ -8412,11 +8447,59 @@ impl Store {
         self.get_account_state_from_trie(&state_trie, address)
     }
 
+    /// Makes the next read of `address`'s state through
+    /// [`Store::get_account_state_by_root`] or [`StateView::account_state`] fail with a
+    /// [`StoreError`], once, as a transient database fault would. Only those
+    /// single-account reads are armed, the ones block execution makes when it loads an
+    /// account (through the pinned parent view when it has one): the batch reads the best-effort
+    /// prefetchers use never consume it. Shared by every clone of this store. For tests
+    /// only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_next_account_state_read(&self, address: Address) {
+        *self
+            .injected_account_read_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(address);
+    }
+
+    /// Whether the failure armed by [`Store::fail_next_account_state_read`] has not
+    /// fired yet.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn account_state_read_failure_pending(&self) -> bool {
+        self.injected_account_read_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Fails if a read failure is armed for `address`, consuming it.
+    #[cfg(any(test, feature = "testing"))]
+    fn injected_account_read_failure(&self, address: Address) -> Result<(), StoreError> {
+        let mut armed = self
+            .injected_account_read_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *armed == Some(address) {
+            *armed = None;
+            return Err(StoreError::Custom(format!(
+                "injected read failure for account {address:#x}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[inline(always)]
+    fn injected_account_read_failure(&self, _address: Address) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     pub fn get_account_state_by_root(
         &self,
         state_root: H256,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        self.injected_account_read_failure(address)?;
         // Zero-allocation direct FlatKeyValue fast path when FKV generation is complete,
         // no table clear/invalidation overlaps (`fkv_table_gen` seqlock), and no deep-reorg
         // overlay serves `state_root`.
@@ -11811,17 +11894,26 @@ impl Store {
         from_block: BlockNumber,
         to_block: BlockNumber,
         expected_hash: impl Fn(BlockNumber) -> Option<H256>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<(), InstallOverlayError> {
         // Wait for the persist worker to be idle BEFORE reading STATE_HISTORY so any
         // queued commit (and its journal entries) has already landed on disk (see
         // [`Self::rendezvous_persist_worker`]).
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
 
         // Build the overlay before mutating the cache so any failure leaves the existing
-        // layer cache intact.
+        // layer cache intact. A failed read stays a storage error: only a journal that
+        // does not lead to the pivot makes its state unreachable.
         let overlay =
             Overlay::from_journal(self.backend.as_ref(), from_block, to_block, expected_hash)
-                .map_err(|e| StoreError::Custom(format!("overlay construction failed: {e}")))?;
+                .map_err(|e| match e {
+                    OverlayError::Store(e) => InstallOverlayError::Store(e),
+                    // An entry this node wrote that no longer decodes is local corruption,
+                    // not missing data: a storage error, not an unreachable state.
+                    OverlayError::Decode(e) => InstallOverlayError::Store(StoreError::Custom(
+                        format!("state journal entry does not decode: {e}"),
+                    )),
+                    unreachable => InstallOverlayError::Unreachable(unreachable),
+                })?;
 
         let threshold = {
             let current = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
@@ -11865,7 +11957,8 @@ impl Store {
         drop(read);
         self.install_overlay_for_reorg(marker.old_tip_number, marker.pivot_number + 1, |n| {
             hashes.get(&n).copied()
-        })?;
+        })
+        .map_err(StoreError::from)?;
         info!(
             pivot = marker.pivot_number,
             old_tip = marker.old_tip_number,
@@ -14603,6 +14696,7 @@ impl StateView {
 
     /// The account at `address`, or `None` if it does not exist in this state.
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
+        self.store.injected_account_read_failure(address)?;
         let pinned = &self.pinned;
         if pinned.state_root == EMPTY_TRIE_HASH {
             return Ok(None);
@@ -20017,6 +20111,32 @@ mod state_history_tests {
             4,
             "fresh cache must inherit threshold"
         );
+    }
+
+    /// A journal entry this node wrote that no longer decodes is local corruption, not
+    /// missing data: the install SHALL fail as a storage error (answered with an error
+    /// object), not as an unreachable state (answered SYNCING, starting a sync).
+    #[tokio::test]
+    async fn install_overlay_with_a_corrupt_entry_is_a_storage_error() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[4]);
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(STATE_HISTORY, &3u64.to_be_bytes(), &[0xff, 0x00, 0x01])
+            .unwrap();
+        tx.commit().unwrap();
+
+        let err = store
+            .install_overlay_for_reorg(4, 3, |_| None)
+            .expect_err("an entry that does not decode must abort");
+        assert!(matches!(err, InstallOverlayError::Store(_)), "{err:?}");
     }
 
     /// `install_overlay_for_reorg` SHALL leave the existing cache intact when

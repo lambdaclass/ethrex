@@ -4722,10 +4722,16 @@ impl Blockchain {
         block: &Block,
     ) -> Result<(BlockExecutionResult, Vec<AccountUpdate>), ChainError> {
         // Validate if it can be the new head and find the parent
-        let Ok(parent_header) = find_parent_header(&block.header, &self.storage) else {
+        let parent_header = match find_parent_header(&block.header, &self.storage) {
+            Ok(parent_header) => parent_header,
             // If the parent is not present, we store it as pending.
-            self.storage.add_pending_block(block.clone())?;
-            return Err(ChainError::ParentNotFound);
+            Err(ChainError::ParentNotFound) => {
+                self.storage.add_pending_block(block.clone())?;
+                return Err(ChainError::ParentNotFound);
+            }
+            // A failed read is not a missing parent: reporting it as one would start a
+            // sync instead of surfacing the database failure.
+            Err(error) => return Err(error),
         };
 
         let chain_config = self.storage.get_chain_config();
@@ -6933,7 +6939,8 @@ impl Blockchain {
         let trie = self
             .storage
             .state_trie(first_block_header.parent_hash)
-            .map_err(|_| ChainError::ParentStateNotFound)?
+            // A failed read stays a storage error; only an absent state is missing.
+            .map_err(ChainError::StoreError)?
             .ok_or(ChainError::ParentStateNotFound)?;
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
 
@@ -7128,7 +7135,7 @@ impl Blockchain {
             let (new_state_trie_witness, updated_trie) = TrieLogger::open_trie(
                 self.storage
                     .state_trie(block.header.hash())
-                    .map_err(|_| ChainError::ParentStateNotFound)?
+                    .map_err(ChainError::StoreError)?
                     .ok_or(ChainError::ParentStateNotFound)?,
             );
 
@@ -7290,7 +7297,8 @@ impl Blockchain {
             None => self
                 .storage
                 .state_trie(parent_header.hash())
-                .map_err(|_| ChainError::ParentStateNotFound)?
+                // A failed read stays a storage error; only an absent state is missing.
+                .map_err(ChainError::StoreError)?
                 .ok_or(ChainError::ParentStateNotFound)?,
         };
         let initial_state_root = trie.hash_no_commit(&NativeCrypto);
@@ -8024,13 +8032,16 @@ impl Blockchain {
             Some(header) if header.hash() == block.header.parent_hash => header,
             _ => match find_parent_header(&block.header, &self.storage) {
                 Ok(header) => header,
-                Err(_) => {
-                    // If the parent is not present, we store it as pending.
+                // If the parent is not present, we store it as pending.
+                Err(ChainError::ParentNotFound) => {
                     let pending_block = Arc::try_unwrap(sized_block.into_block())
                         .unwrap_or_else(|arc| (*arc).clone());
                     self.storage.add_pending_block(pending_block)?;
                     return Err(ChainError::ParentNotFound);
                 }
+                // A failed read is not a missing parent: reporting it as one would
+                // start a sync (or skip an import file) over a fault of this node.
+                Err(error) => return Err(error),
             },
         };
 
@@ -8135,7 +8146,7 @@ impl Blockchain {
                 BlockchainType::L2(l2_config) => Evm::new_from_db_for_l2(
                     logger.clone(),
                     *l2_config.fee_config.read().map_err(|_| {
-                        EvmError::Custom("Fee config lock was poisoned".to_string())
+                        EvmError::Internal("Fee config lock was poisoned".to_string())
                     })?,
                     ethrex_crypto::native_crypto_arc(),
                 ),
@@ -9565,6 +9576,9 @@ impl Blockchain {
                         }
                         // Simulation passed flag is false: evict.
                         Ok(_) => true,
+                        // A failed read says nothing about the tx: keep it, as
+                        // for the balance read above.
+                        Err(error) if error.is_local_failure() => false,
                         // A simulation error means the prefix can no longer be
                         // validated against the new state: evict (conservative).
                         Err(_) => true,
@@ -15409,7 +15423,7 @@ pub fn vm_type_for(blockchain_type: &BlockchainType) -> Result<VMType, EvmError>
             *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?,
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?,
         ),
     })
 }
@@ -15424,7 +15438,7 @@ pub fn new_evm<D: VmDatabase + 'static>(
             let fee_config = *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?;
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?;
 
             Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
         }
@@ -15445,7 +15459,7 @@ fn new_evm_pooled<D: VmDatabase + 'static>(
             let fee_config = *l2_config
                 .fee_config
                 .read()
-                .map_err(|_| EvmError::Custom("Fee config lock was poisoned".to_string()))?;
+                .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?;
 
             Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
         }

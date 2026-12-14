@@ -19,7 +19,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
     db::{Database, gen_db::GeneralizedDatabase},
     environment::{EVMConfig, Environment},
-    errors::{DatabaseError, TxValidationError, VMError},
+    errors::{DatabaseError, InternalError, TxValidationError, VMError},
     tracing::LevmCallTracer,
     vm::{VM, VMType},
 };
@@ -54,6 +54,41 @@ impl Database for TestDatabase {
 
     fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
         Ok(CodeMetadata { length: 0 })
+    }
+}
+
+/// [`TestDatabase`], except that reading the L1 fee vault's account fails, as a
+/// transient database fault would.
+struct VaultReadFailsDatabase;
+
+impl Database for VaultReadFailsDatabase {
+    fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+        if address == l1_fee_vault_addr() {
+            return Err(DatabaseError::Custom(
+                "injected vault read failure".to_string(),
+            ));
+        }
+        TestDatabase.get_account_state(address)
+    }
+
+    fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+        TestDatabase.get_storage_value(address, key)
+    }
+
+    fn get_block_hash(&self, block_number: u64) -> Result<H256, DatabaseError> {
+        TestDatabase.get_block_hash(block_number)
+    }
+
+    fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+        TestDatabase.get_chain_config()
+    }
+
+    fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+        TestDatabase.get_account_code(code_hash)
+    }
+
+    fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+        TestDatabase.get_code_metadata(code_hash)
     }
 }
 
@@ -596,5 +631,50 @@ fn test_eip7623_floor_plus_l1_gas_exactly_covered_succeeds() {
     assert_eq!(
         l1_vault_balance, expected_l1_fee,
         "L1 fee vault should receive full l1_gas * gas_price"
+    );
+}
+
+/// A failed read of the L1 fee vault's account is a database failure: it must reach
+/// the caller as one, not be recast as `InsufficientAccountFunds`, which would reject
+/// a valid transaction (and with it the block) because of a fault of this node.
+#[test]
+fn test_l1_fee_vault_read_failure_is_a_database_error() {
+    let tx = make_tx(22_000);
+    let gas_limit = 21_000 + compute_l1_gas(&tx);
+    let tx = make_tx(gas_limit);
+
+    let env = make_env(gas_limit);
+    let accounts: FxHashMap<Address, Account> = [(
+        sender_addr(),
+        Account::new(
+            U256::from(SENDER_BALANCE),
+            Code::default(),
+            0,
+            FxHashMap::default(),
+        ),
+    )]
+    .into_iter()
+    .collect();
+    let mut db =
+        GeneralizedDatabase::new_with_account_state(Arc::new(VaultReadFailsDatabase), accounts);
+
+    let mut vm = VM::new(
+        env,
+        &mut db,
+        &tx,
+        LevmCallTracer::disabled(),
+        VMType::L2(fee_config()),
+        &NativeCrypto,
+        None,
+    )
+    .unwrap();
+
+    let result = vm.execute();
+    assert!(
+        matches!(
+            result,
+            Err(VMError::Internal(ref e)) if matches!(e.as_ref(), InternalError::Database(_))
+        ),
+        "Expected the vault read's database error, got {result:?}"
     );
 }
