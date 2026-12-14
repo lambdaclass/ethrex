@@ -12,6 +12,12 @@ pub enum StoreError {
     RocksdbError(#[from] rocksdb::Error),
     #[error("{0}")]
     Custom(String),
+    /// A forkchoice update would leave the canonical chain on neither the state on disk
+    /// nor the state an unreconciled deep reorg rebuilds from the journal (see
+    /// `crate::reorg_marker`). The head's state is not reachable that way: the caller
+    /// treats it like any unreachable state, by syncing.
+    #[error("{0}")]
+    UnreconciledDeepReorg(String),
     #[error(transparent)]
     RLPDecode(#[from] RLPDecodeError),
     #[error(transparent)]

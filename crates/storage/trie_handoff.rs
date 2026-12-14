@@ -2520,7 +2520,7 @@ mod tests {
 
         // Install a deep-reorg overlay reverting block 1 back to genesis_root.
         store
-            .install_overlay_for_reorg(1, 1, |_| None)
+            .install_overlay_for_reorg(1, 1, |_| None, false)
             .expect("install overlay");
 
         // Producer side MUST skip population while overlay serves `genesis_root`.

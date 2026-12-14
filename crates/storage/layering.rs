@@ -90,7 +90,7 @@ use std::{
     hash::{BuildHasher, BuildHasherDefault, Hasher},
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -98,7 +98,7 @@ use ethrex_rlp::decode::RLPDecode;
 use ethrex_trie::{Nibbles, Node, TrieDB, TrieError};
 
 use crate::{
-    api::{StorageBackend, tables::STATE_HISTORY},
+    api::{StorageBackend, StorageReadView, tables::STATE_HISTORY},
     error::StoreError,
     journal::{JournalDecodeError, JournalEntry},
     trie::classify_trie_key,
@@ -1324,6 +1324,10 @@ impl TrieLayerCache {
     /// whose ancestry does not pass through the pivot, or any unrelated historical root)
     /// must fall through to disk, which still holds that root's canonical state while
     /// the overlay is alive. Returns `false` when no overlay is installed.
+    ///
+    /// A layer counts only when its chain bottoms out on the overlay's root: a layer built
+    /// on the old chain's disk state while the overlay is installed (a payload that
+    /// extends the old chain) must read the disk, not the pivot's values.
     pub fn overlay_serves(&self, state_root: H256) -> bool {
         let Some(overlay) = self.overlay.as_ref() else {
             return false;
@@ -1338,6 +1342,37 @@ impl TrieLayerCache {
         *entry
             .reaches_overlay
             .get_or_init(|| self.chain_passes_through(entry.layer.parent, pivot))
+    }
+
+    /// Whether `state_root` is a layer whose chain of parents passes through `base`. With
+    /// `base` not itself a layer (the overlay's pivot), that is a layer built on `base`.
+    pub(crate) fn descends_from(&self, state_root: H256, base: H256) -> bool {
+        self.layers
+            .get(&state_root)
+            .is_some_and(|entry| self.chain_passes_through(entry.layer.parent, base))
+    }
+
+    /// Removes the installed overlay together with every layer built on it, keeping the
+    /// layers built on disk state. Used when the canonical chain returns to the chain whose
+    /// state is on disk: the overlay and the new-chain layers on it no longer describe
+    /// anything canonical, and a commit must not fold them in.
+    pub fn drop_overlay_and_dependents(&mut self) {
+        let Some(base) = self.overlay.as_ref().map(|o| o.serves_root()) else {
+            return;
+        };
+        let dependents: Vec<H256> = self
+            .layers
+            .keys()
+            .copied()
+            .filter(|root| self.descends_from(*root, base))
+            .collect();
+        self.clear_chains();
+        let removed: Vec<Arc<TrieLayer>> = dependents
+            .iter()
+            .filter_map(|root| self.layers.remove(root).map(|entry| entry.layer))
+            .collect();
+        self.index.retire(removed.iter().map(Arc::as_ref));
+        self.overlay = None;
     }
 
     /// Looks up `key` in the installed overlay. Three-state return:
@@ -1982,12 +2017,13 @@ impl TrieLayerCache {
         let mut current_state_root = state_root;
         while let Some(entry) = self.layers.remove(&current_state_root) {
             let layer = Arc::unwrap_or_clone(entry.layer);
+            let root = current_state_root;
             current_state_root = layer.parent;
-            layers_to_commit.push(layer);
+            layers_to_commit.push((root, layer));
         }
         // `layers_to_commit` is built by walking parent links from `state_root`,
         // so `.first()` is the newest layer (the one at `state_root` itself).
-        let top_layer_id = layers_to_commit.first()?.id;
+        let top_layer_id = layers_to_commit.first()?.1.id;
         // older layers are useless
         let mut orphans = Vec::new();
         self.layers.retain(|_, entry| {
@@ -2012,6 +2048,7 @@ impl TrieLayerCache {
         self.index.retire(
             layers_to_commit
                 .iter()
+                .map(|(_, layer)| layer)
                 .chain(orphans.iter().map(Arc::as_ref)),
         );
         drop(orphans);
@@ -2020,9 +2057,10 @@ impl TrieLayerCache {
         let committed = layers_to_commit
             .into_iter()
             .rev()
-            .map(|layer| CommittedLayer {
+            .map(|(state_root, layer)| CommittedLayer {
                 block_number: layer.block_number,
                 block_hash: layer.block_hash,
+                state_root,
                 parent_state_root: layer.parent,
                 nodes: layer.nodes.into_vec(),
                 wiped_storages: layer.wiped_storages,
@@ -2041,8 +2079,12 @@ impl TrieLayerCache {
 pub struct CommittedLayer {
     /// Block number of the committed block.
     pub block_number: BlockNumber,
-    /// Block hash of the committed block.
+    /// Block hash of the block whose execution built the layer. Layers are keyed by state
+    /// root, so when two blocks left the same root (siblings with identical transactions)
+    /// this is whichever was added first, not necessarily the canonical one.
     pub block_hash: H256,
+    /// State root the layer leads to.
+    pub state_root: H256,
     /// Pre-state root of the committed block (the state to return to on rollback).
     pub parent_state_root: H256,
     /// Merged trie node updates in oldest-first order, ready for a sequential disk write.
@@ -2621,6 +2663,12 @@ pub struct Overlay {
     /// cache do not get pivot values in place of the on-disk canonical state.
     /// `H256::zero()` for a default/empty overlay (never a real reconstructed root).
     serves_root: H256,
+    /// Whether a commit may fold this overlay into disk (the reconciliation). A live deep
+    /// reorg installs it held: until the forkchoice update that makes the new chain
+    /// canonical (and writes the deep-reorg marker) is durable, folding it would move
+    /// the disk state onto a chain that is not canonical, with nothing on disk saying how
+    /// to get back. Shared by every clone of the cache holding this overlay.
+    reconcilable: AtomicBool,
 }
 
 impl fmt::Debug for Overlay {
@@ -2649,6 +2697,7 @@ impl Default for Overlay {
             from_block: 0,
             to_block: 0,
             serves_root: H256::zero(),
+            reconcilable: AtomicBool::new(true),
         }
     }
 }
@@ -2678,6 +2727,25 @@ impl Overlay {
         to_block: BlockNumber,
         expected_hash: impl Fn(BlockNumber) -> Option<H256>,
     ) -> Result<Self, OverlayError> {
+        // SAFETY: `StorageReadView` does not guarantee snapshot isolation on RocksDB.
+        // The only writer to STATE_HISTORY is `forkchoice_update_inner` (finality
+        // pruning); a concurrent FCU `delete_range` between two `.get()` calls below
+        // could cause a spurious `MissingEntry`. This is prevented by the
+        // reorg-in-progress guard: `Blockchain::enter_reorg` holds
+        // `Store::set_journal_pruning_paused(true)` for the whole apply pass, so
+        // pruning is deferred while the overlay is constructed (it catches up on
+        // the next finality advance after the pass).
+        let read = backend.begin_read()?;
+        Self::from_journal_view(read.as_ref(), from_block, to_block, expected_hash)
+    }
+
+    /// [`Self::from_journal`] over a read view that is already open.
+    pub fn from_journal_view(
+        read: &dyn StorageReadView,
+        from_block: BlockNumber,
+        to_block: BlockNumber,
+        expected_hash: impl Fn(BlockNumber) -> Option<H256>,
+    ) -> Result<Self, OverlayError> {
         // Hard guard (not debug-only): swapped arguments would underflow `n -= 1`
         // below in release builds and loop indefinitely.
         if from_block < to_block {
@@ -2691,16 +2759,6 @@ impl Overlay {
             to_block,
             ..Default::default()
         };
-
-        // SAFETY: `StorageReadView` does not guarantee snapshot isolation on RocksDB.
-        // The only writer to STATE_HISTORY is `forkchoice_update_inner` (finality
-        // pruning); a concurrent FCU `delete_range` between two `.get()` calls below
-        // could cause a spurious `MissingEntry`. This is prevented by the
-        // reorg-in-progress guard: `Blockchain::enter_reorg` holds
-        // `Store::set_journal_pruning_paused(true)` for the whole apply pass, so
-        // pruning is deferred while the overlay is constructed (it catches up on
-        // the next finality advance after the pass).
-        let read = backend.begin_read()?;
         let mut n = from_block;
         loop {
             let bytes = read
@@ -2835,6 +2893,22 @@ impl Overlay {
     /// layer roots derived from it; see [`TrieWrapper::get`].
     pub fn serves_root(&self) -> H256 {
         self.serves_root
+    }
+
+    /// Keeps commits from folding this overlay into disk until
+    /// [`Self::allow_reconciliation`].
+    pub fn hold_reconciliation(&self) {
+        self.reconcilable.store(false, Ordering::Release);
+    }
+
+    /// Lets the next commit fold this overlay into disk.
+    pub fn allow_reconciliation(&self) {
+        self.reconcilable.store(true, Ordering::Release);
+    }
+
+    /// Whether a commit may fold this overlay into disk.
+    pub fn is_reconcilable(&self) -> bool {
+        self.reconcilable.load(Ordering::Acquire)
     }
 
     /// Lowest block number covered by the overlay (= `pivot + 1`).

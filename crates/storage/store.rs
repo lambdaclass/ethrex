@@ -23,7 +23,7 @@ use crate::{
         prefixed_storage_leaf_key,
     },
     recent_headers::{RECENT_HEADER_SLOTS, RecentHeaders},
-    reorg_marker::{DEEP_REORG_MARKER_KEY, DeepReorgMarker},
+    reorg_marker::{DEEP_REORG_MARKER_KEY, DeepReorgMarker, MarkerFate, PIN_SANITY_LIMIT},
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, BackendTrieDBLocked, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
@@ -2203,11 +2203,47 @@ pub(crate) struct TrieCommits {
     /// caller-supplied test backends (`Store::from_backend_for_test`) where callers may retain
     /// independent handles to the underlying backend.
     allow_disk_root_cache: bool,
+    /// See [`LastJournaled`]. Only the persist worker uses it.
+    last_journaled: LastJournaled,
 }
 
 impl Default for TrieCommits {
     fn default() -> Self {
         Self::new(true)
+    }
+}
+
+/// The newest layer the persist worker journaled under the hash of the block that built it,
+/// as (block number, block hash), once its commit is on disk. A block that built a layer
+/// changed the state, so while it is still the canonical block at its height, the layer
+/// above it has no unchanged-state blocks below it to write empty entries for: that check
+/// costs one canonical-hash read instead of two header reads (see [`commit_to_disk`]).
+/// Only the persist worker takes the lock.
+#[derive(Debug, Default)]
+struct LastJournaled {
+    last: Mutex<Option<(BlockNumber, H256)>>,
+    /// Set for good once a layer was built from several blocks: such a layer is named after
+    /// its last block, which may have left the state unchanged, so no layer is taken as
+    /// proof that the block it names changed the state.
+    multi_block_layers: AtomicBool,
+}
+
+impl LastJournaled {
+    fn get(&self) -> Option<(BlockNumber, H256)> {
+        if self.multi_block_layers.load(Ordering::Acquire) {
+            return None;
+        }
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, journaled: Option<(BlockNumber, H256)>) {
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = journaled;
     }
 }
 
@@ -2245,6 +2281,7 @@ impl TrieCommits {
             writer_done: std::sync::Condvar::new(),
             generation: AtomicU64::new(0),
             allow_disk_root_cache,
+            last_journaled: LastJournaled::default(),
         }
     }
 
@@ -2716,10 +2753,17 @@ pub struct Store {
     /// `true` while `MISC_VALUES[DEEP_REORG_MARKER_KEY]` is active on disk (or being published by
     /// `forkchoice_update_inner_with`). Suppresses legacy unversioned flat storage reads
     /// independently of `fkv_legacy_storage_reads_allowed` without overlapping `FkvTableGenGuard`.
+    ///
+    /// Also what a forkchoice update goes by (see `crate::reorg_marker`): while it is clear,
+    /// an update neither opens a read view nor reads the marker. A set flag with no marker on
+    /// disk costs the next update a read, never a missed marker.
     deep_reorg_marker_active: Arc<std::sync::atomic::AtomicBool>,
     /// Serializes `DEEP_REORG_MARKER_KEY` publication in `forkchoice_update_inner_with` with its
     /// deletion in `commit_to_disk_with_fkv_trust` so `deep_reorg_marker_active` never diverges
-    /// from durable disk state. Only acquired on deep-reorg marker transitions.
+    /// from durable disk state. A forkchoice update holds it for its whole write whenever it
+    /// writes the marker or starts with `deep_reorg_marker_active` set, so one that clears the
+    /// marker cannot interleave with one that writes it. Only acquired on deep-reorg marker
+    /// transitions.
     deep_reorg_marker_lock: Arc<Mutex<()>>,
     /// Seqlock-style generation counter for flat-KV table clears/invalidations: even while
     /// quiescent, odd while a clear or deep-reorg invalidation is in flight. Snapshot binders
@@ -2774,6 +2818,48 @@ pub struct Store {
     /// retry. Pruning catches up on the first finality advance after the pass
     /// ends (the pruned range starts at the lowest entry still present).
     journal_pruning_paused: Arc<std::sync::atomic::AtomicBool>,
+
+    /// The layer cache a deep-reorg apply pass replaced, kept while that pass runs when
+    /// it held an earlier, unreconciled deep reorg's overlay. A failed pass restores it
+    /// (see [`Store::abort_reorg`]): the canonical chain is still the earlier reorg's,
+    /// and its state is readable only through that overlay.
+    superseded_reorg_cache: Arc<Mutex<Option<Arc<TrieLayerCache>>>>,
+
+    /// Held by the persist worker for each message it processes (building a layer,
+    /// committing one), and by whatever replaces the layer cache or changes whether its
+    /// deep-reorg overlay may reconcile. The worker reads the cache, works on a copy and
+    /// publishes the copy; a replacement made in between would be overwritten by the
+    /// copy (bringing back an overlay just removed, say). Holding this, a replacement
+    /// waits for at most the message in flight, not the whole queue.
+    persist_gate: Arc<Mutex<()>>,
+
+    /// Whether the layer cache may hold a deep-reorg overlay. While it is clear, which is
+    /// the steady state, neither the persist worker nor a forkchoice update takes
+    /// `persist_gate` or looks at the overlay: one load of this flag is the whole cost.
+    ///
+    /// Set before an overlay is installed, and before the rendezvous that precedes the
+    /// install, so every persist-worker message that starts after the rendezvous sees it
+    /// and takes the gate. A forkchoice update clears it, with the gate held, once the
+    /// cache has no overlay and no install is under way (`overlay_installs`); the check and
+    /// the clear, and an install's count and set, are made under `overlay_flag`, so a
+    /// clear cannot come between an install's set and its rendezvous. That matters for
+    /// startup recovery, which installs without the forkchoice lock. It may stay set after
+    /// the overlay is gone (the reconciliation commit removes it from the persist worker):
+    /// that costs a gate, never a missed overlay.
+    overlay_installed: Arc<AtomicBool>,
+    /// Orders the rare writes of `overlay_installed` (see there). Never taken while the
+    /// flag is clear.
+    overlay_flag: Arc<Mutex<()>>,
+
+    /// Forkchoice-update writes in flight that started with `deep_reorg_marker_active` clear
+    /// and so neither read nor handle the marker. A write that adds a marker sets the flag and then
+    /// waits for this to reach zero before it writes: a cancelled update (which no longer
+    /// holds the forkchoice lock) cannot commit, unaware of the marker, after it.
+    unguarded_writes: Arc<AtomicUsize>,
+    /// Overlay installs under way. A forkchoice update leaves `overlay_installed` set while
+    /// one is: an install made without the forkchoice lock (startup recovery) may not have
+    /// published its overlay yet.
+    overlay_installs: Arc<AtomicUsize>,
 
     /// Signalled when an input of the node's sync status may have changed: the
     /// canonical head, the sync target, the executed head or the synced flag.
@@ -5068,12 +5154,13 @@ impl Store {
         safe: Option<BlockNumber>,
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<(u64, MarkerFate), StoreError> {
         let db = self.backend.clone();
         let journal_pruning_paused = self.journal_pruning_paused.clone();
         let canonical = self.canonical.clone();
         let deep_reorg_marker_active = self.deep_reorg_marker_active.clone();
         let deep_reorg_marker_lock = self.deep_reorg_marker_lock.clone();
+        let unguarded_writes = self.unguarded_writes.clone();
         // The stored latest and finalized numbers, when kept in memory: the caller holds
         // `fcu_lock`, and only a forkchoice update writes them while the node runs, so what
         // the last one committed is what the database holds. Read from the database
@@ -5081,6 +5168,62 @@ impl Store {
         let known_latest = self.canonical.committed_head_number();
         let known_finalized = self.canonical.finalized();
         tokio::task::spawn_blocking(move || {
+            // An update that may meet a deep-reorg marker (one writes it, or
+            // `deep_reorg_marker_active` says one may be on disk) holds
+            // `deep_reorg_marker_lock` for its whole write, so one that clears the marker
+            // cannot interleave with one that writes it, nor with a commit that deletes it.
+            // The forkchoice lock does not cover that: a cancelled update releases it while
+            // its blocking write still runs.
+            //
+            // An update that starts with the flag clear neither reads nor handles the marker
+            // and takes no lock: it is counted in `unguarded_writes` instead, before the flag
+            // is read (both sequentially consistent). Either it sees a marker writer's flag,
+            // or that writer sees it in flight and waits for it before writing.
+            let unguarded = UnguardedWrite::enter(&unguarded_writes);
+            let marker_guarded =
+                reorg_marker.is_some() || deep_reorg_marker_active.load(Ordering::SeqCst);
+            let _unguarded = (!marker_guarded).then_some(unguarded);
+            let _marker_lock = marker_guarded.then(|| {
+                deep_reorg_marker_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            if reorg_marker.is_some() {
+                // Set before the write: a set flag with no marker costs a read later, a clear
+                // flag with a marker would lose it.
+                deep_reorg_marker_active.store(true, Ordering::SeqCst);
+                // Its own count was dropped above, as guarded.
+                while unguarded_writes.load(Ordering::SeqCst) != 0 {
+                    std::thread::yield_now();
+                }
+            }
+            // If the write fails, `deep_reorg_marker_active` is re-synced from the marker the
+            // backend actually holds (a RocksDB batch rolls back, `InMemoryBackend` may have
+            // applied part of it).
+            struct MarkerPublishGuard<'a> {
+                db: &'a dyn StorageBackend,
+                active: &'a std::sync::atomic::AtomicBool,
+                disarmed: bool,
+            }
+            impl Drop for MarkerPublishGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.disarmed {
+                        let still_present = self
+                            .db
+                            .begin_read()
+                            .ok()
+                            .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
+                            .is_none_or(|v| v.is_some());
+                        self.active.store(still_present, Ordering::SeqCst);
+                    }
+                }
+            }
+            let mut marker_publish_guard = marker_guarded.then(|| MarkerPublishGuard {
+                db: db.as_ref(),
+                active: &deep_reorg_marker_active,
+                disarmed: false,
+            });
+
             // Read in the same hop as the write: the caller holds `fcu_lock`, so no other
             // forkchoice update moves it in between.
             let latest = match known_latest {
@@ -5096,6 +5239,65 @@ impl Store {
                     .unwrap_or(0),
             };
             let mut txn = db.begin_write()?;
+
+            // The deep-reorg marker (see `crate::reorg_marker`): written by a deep reorg,
+            // and otherwise kept, cleared or refused according to where this update moves
+            // the canonical chain relative to the state on disk. Without one (the steady
+            // state, `deep_reorg_marker_active` clear) nothing is read for it.
+            let marker_view = if marker_guarded {
+                Some(db.begin_read()?)
+            } else {
+                None
+            };
+            let (mut fate, mut pinned) = match reorg_marker {
+                // Staged after all other fallible work, below.
+                Some(marker) => (MarkerFate::Written, Some(marker)),
+                None => match marker_view
+                    .as_ref()
+                    .map(|view| DeepReorgMarker::read(view.as_ref()))
+                    .transpose()?
+                    .flatten()
+                {
+                    None => (MarkerFate::Keep, None),
+                    Some(marker) => {
+                        // A marker was read, so the view is open.
+                        let view = marker_view.as_ref().ok_or_else(|| {
+                            StoreError::Custom("deep-reorg marker read without a view".into())
+                        })?;
+                        let fate = crate::reorg_marker::fate_after_forkchoice(
+                            view.as_ref(),
+                            &marker,
+                            &new_canonical_blocks,
+                            head_number,
+                            head_hash,
+                        )?;
+                        match fate {
+                            MarkerFate::Keep | MarkerFate::Written => (fate, Some(marker)),
+                            MarkerFate::Clear => {
+                                txn.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
+                                (fate, None)
+                            }
+                            MarkerFate::Stale => {
+                                error!(
+                                    pivot = marker.pivot_number,
+                                    old_tip = marker.old_tip_number,
+                                    "Deleting a deep-reorg marker that no longer matches the state on disk"
+                                );
+                                txn.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
+                                (fate, None)
+                            }
+                            MarkerFate::Strand => {
+                                return Err(StoreError::UnreconciledDeepReorg(format!(
+                                    "forkchoice to {head_number} {head_hash:#x} stands on \
+                                     neither the state of pivot {} of the unreconciled deep \
+                                     reorg nor that of block {}, which is on disk",
+                                    marker.pivot_number, marker.old_tip_number
+                                )));
+                            }
+                        }
+                    }
+                },
+            };
 
             for (block_number, block_hash) in &new_canonical_blocks {
                 let head_key = block_number.to_le_bytes();
@@ -5190,16 +5392,46 @@ impl Store {
                 // While a deep reorg awaits its reconciliation commit, the entries above its
                 // pivot are what a restart unwinds the disk state with (see
                 // `crate::reorg_marker`): pruning stops at the pivot until the marker is gone.
-                // The marker is read only when finality advances, the only time it is used.
+                // A marker whose pivot falls far below finality is checked against the disk:
+                // one that no longer describes it is stale (its reconciliation happened
+                // without deleting it) and would pin the journal forever, so it goes.
+                if let Some(marker) = pinned
+                    && fate == MarkerFate::Keep
+                    && finalized > marker.pivot_number.saturating_add(PIN_SANITY_LIMIT)
+                {
+                    // `Keep` comes only from a marker read through the view.
+                    let view = marker_view.as_ref().ok_or_else(|| {
+                        StoreError::Custom("deep-reorg marker kept without a view".into())
+                    })?;
+                    if crate::reorg_marker::is_live(view.as_ref(), &marker)? {
+                        // Never deleted while live: it is the only way back to the
+                        // canonical state after a crash (see `crate::reorg_marker`).
+                        error!(
+                            pivot = marker.pivot_number,
+                            finalized,
+                            "A deep reorg is still unreconciled far below finality: trie \
+                             commits have stopped. Keeping its marker and journal entries"
+                        );
+                    } else {
+                        error!(
+                            pivot = marker.pivot_number,
+                            old_tip = marker.old_tip_number,
+                            finalized,
+                            "Deleting a stale deep-reorg marker far below finality"
+                        );
+                        txn.delete(MISC_VALUES, DEEP_REORG_MARKER_KEY)?;
+                        pinned = None;
+                        fate = MarkerFate::Stale;
+                    }
+                }
+                // `pinned` is the marker this update leaves on disk. With
+                // `deep_reorg_marker_active` clear there is none, so nothing is read for it.
+                let pinned_from = pinned.map(|marker| marker.pivot_number);
+                let prune_upto = pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
                 if finalized > prev_finalized
                     && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
                 {
                     let read = db.begin_read()?;
-                    let pinned_from = match &reorg_marker {
-                        Some(marker) => Some(marker.pivot_number),
-                        None => DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number),
-                    };
-                    let prune_upto = pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
                     if let Some(lowest) = read.first_key(STATE_HISTORY)? {
                         let lowest = state_history_key_number(&lowest)?;
                         if lowest <= prune_upto {
@@ -5232,46 +5464,14 @@ impl Store {
                 .iter()
                 .copied()
                 .chain(std::iter::once((head_number, head_hash)));
-            // Stage `DEEP_REORG_MARKER_KEY` after all other fallible FCU work, serialized under
-            // `deep_reorg_marker_lock` with `commit_to_disk_with_fkv_trust`'s deletion so the
-            // durable marker and `deep_reorg_marker_active` stay totally ordered. If `txn.put` or
-            // `txn.commit` fails, re-sync `deep_reorg_marker_active` from the backend's actual
-            // marker state (handling both RocksDB rollback and `InMemoryBackend` immediate writes).
-            struct MarkerPublishGuard<'a> {
-                db: &'a dyn StorageBackend,
-                active: &'a std::sync::atomic::AtomicBool,
-                disarmed: bool,
-            }
-            impl Drop for MarkerPublishGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.disarmed {
-                        let still_present = self
-                            .db
-                            .begin_read()
-                            .ok()
-                            .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
-                            .is_none_or(|v| v.is_some());
-                        self.active.store(still_present, Ordering::SeqCst);
-                    }
-                }
-            }
-            let _marker_lock = reorg_marker.as_ref().map(|_| {
-                deep_reorg_marker_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-            });
-            let mut marker_publish_guard = if let Some(marker) = &reorg_marker {
-                deep_reorg_marker_active.store(true, Ordering::SeqCst);
-                let guard = MarkerPublishGuard {
-                    db: db.as_ref(),
-                    active: &deep_reorg_marker_active,
-                    disarmed: false,
-                };
+            // A deep reorg becomes canonical before the state on disk follows it: record how
+            // to get the state back, until the reconciliation commit moves it. Staged after
+            // all other fallible work.
+            if fate == MarkerFate::Written
+                && let Some(marker) = &pinned
+            {
                 txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
-                Some(guard)
-            } else {
-                None
-            };
+            }
             if let Err(err) = txn.commit() {
                 // The heights this write touched are read from the table again.
                 canonical.invalidate(
@@ -5285,11 +5485,15 @@ impl Store {
                 guard.disarmed = true;
             }
             drop(marker_publish_guard);
+            // No marker is on disk now: none was there, or this update durably deleted it.
+            if marker_guarded && pinned.is_none() {
+                deep_reorg_marker_active.store(false, Ordering::SeqCst);
+            }
             drop(_marker_lock);
             crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
             let epoch = canonical.committed(written, (head_number + 1)..=latest);
             canonical.set_forkchoice_numbers(safe, finalized);
-            Ok(epoch)
+            Ok((epoch, fate))
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -5698,6 +5902,7 @@ impl Store {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), StoreError> {
+        refuse_marker_write(table, &key)?;
         let _committing =
             (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.begin_disk_write());
         let backend = self.backend.clone();
@@ -5714,6 +5919,7 @@ impl Store {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), StoreError> {
+        refuse_marker_write(table, &key)?;
         let backend = self.backend.clone();
         let trie_commits = (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.clone());
 
@@ -5760,6 +5966,9 @@ impl Store {
         table: &'static str,
         batch_ops: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), StoreError> {
+        for (key, _) in &batch_ops {
+            refuse_marker_write(table, key)?;
+        }
         let backend = self.backend.clone();
         let trie_commits = (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.clone());
 
@@ -5779,6 +5988,9 @@ impl Store {
         table: &'static str,
         batch_ops: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<(), StoreError> {
+        for (key, _) in &batch_ops {
+            refuse_marker_write(table, key)?;
+        }
         let _committing =
             (table == ACCOUNT_TRIE_NODES).then(|| self.trie_commits.begin_disk_write());
         let backend = self.backend.clone();
@@ -5951,6 +6163,16 @@ impl Store {
             commit_depth,
             wait_for_flush,
         } = update_batch;
+
+        // A layer built from several blocks is named after the last, which need not have
+        // changed the state itself: the journal's shortcut then no longer holds (see
+        // `LastJournaled`). Set before the layer reaches the persist worker.
+        if blocks.len() > 1 {
+            self.trie_commits
+                .last_journaled
+                .multi_block_layers
+                .store(true, Ordering::Release);
+        }
 
         // Pair blocks with receipts. Single-block fast path avoids a HashMap
         // allocation; full-sync batch joins by hash.
@@ -6455,6 +6677,12 @@ impl Store {
             fcu_lock: Arc::new(tokio::sync::Mutex::new(())),
             safe_commit_root,
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            superseded_reorg_cache: Arc::new(Mutex::new(None)),
+            persist_gate: Arc::new(Mutex::new(())),
+            overlay_installed: Arc::new(AtomicBool::new(false)),
+            unguarded_writes: Arc::new(AtomicUsize::new(0)),
+            overlay_installs: Arc::new(AtomicUsize::new(0)),
+            overlay_flag: Arc::new(Mutex::new(())),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
             canonical: Arc::default(),
             background_threads: Default::default(),
@@ -6532,10 +6760,27 @@ impl Store {
         let persist_fkv_rebuild = store.fkv_rebuild_required.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
         let persist_stats = store.persist_stats.clone();
+        let persist_gate = store.persist_gate.clone();
+        let persist_overlay_installed = store.overlay_installed.clone();
         background_threads.push(std::thread::spawn(move || {
             let rx = persist_rx;
             loop {
-                match rx.recv() {
+                let message = rx.recv();
+                // While a deep-reorg overlay may be installed, every message that reads and
+                // republishes the layer cache, or writes the trie, runs under the gate (see
+                // `Store::persist_gate`). Otherwise nothing can replace the cache under the
+                // message: an install sets the flag and then waits for this worker to go
+                // idle before it takes the gate (see `Store::overlay_installed`).
+                let _gate = match &message {
+                    Ok(PersistMessage::Ping(_)) | Err(_) => None,
+                    Ok(_) if !persist_overlay_installed.load(Ordering::Acquire) => None,
+                    Ok(_) => Some(
+                        persist_gate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    ),
+                };
+                match message {
                     Ok(PersistMessage::Block(bp)) => {
                         let mut finished = bp.enqueued_at.map(|at| persist_stats.start_block(at));
                         let bp = *bp;
@@ -8057,7 +8302,44 @@ impl Store {
         // not consider canonical.
         let previous_head = self.latest_block_header.get();
         self.latest_block_header.update(new_head.clone());
-        let epoch = match self
+        // With a deep-reorg overlay installed, this update may clear the marker (back to
+        // the old chain) or refuse it: no reconciliation may start, or be running, while
+        // it decides from the marker on disk. Hold the overlay under the persist gate,
+        // which waits for at most the message the worker is processing (a reconciliation
+        // in flight finishes first); the outcome below lets it go again or drops it.
+        //
+        // Every forkchoice update holds the forkchoice lock, and a deep reorg holds it from
+        // before it installs its overlay until its own update, so the overlay seen here is
+        // either that reorg's (already held) or one whose chain is canonical.
+        //
+        // Without an overlay (the normal case) this is one load of `overlay_installed`: no
+        // gate, no cache lock, so a forkchoice update never waits for the worker. A live
+        // install holds the forkchoice lock this update holds; one without it (startup
+        // recovery, an abort through the public API) sets the flag before its rendezvous,
+        // ordered with this update's clear (see `overlay_installed`).
+        let (overlay, held_here) = if !self.overlay_installed.load(Ordering::Acquire) {
+            (None, false)
+        } else {
+            let _gate = self.lock_persist_gate();
+            let overlay = self
+                .trie_cache
+                .read()
+                .map_err(|_| StoreError::LockError)?
+                .overlay()
+                .cloned();
+            if overlay.is_none() {
+                // The reconciliation commit removed it. Under `overlay_flag`, an install
+                // either has counted itself already (the flag stays) or sets the flag after
+                // this clear, before its rendezvous.
+                self.clear_overlay_flag();
+            }
+            let held_here = overlay.as_ref().is_some_and(|o| o.is_reconcilable());
+            if let Some(overlay) = overlay.as_ref().filter(|_| held_here) {
+                overlay.hold_reconciliation();
+            }
+            (overlay, held_here)
+        };
+        let (epoch, fate) = match self
             .forkchoice_update_inner_with(
                 new_canonical_blocks,
                 head_number,
@@ -8068,8 +8350,13 @@ impl Store {
             )
             .await
         {
-            Ok(epoch) => epoch,
+            Ok(result) => result,
             Err(err) => {
+                // A held live reorg overlay stays held: its forkchoice update did not land.
+                // One that was free before this update is freed again.
+                if let Some(overlay) = overlay.as_ref().filter(|_| held_here) {
+                    overlay.allow_reconciliation();
+                }
                 self.latest_block_header.update((*previous_head).clone());
                 return Err(err);
             }
@@ -8079,6 +8366,22 @@ impl Store {
         self.latest_block_header.commit_canonical(new_head);
         self.canonical
             .set_committed_head(head_number, head_hash, epoch);
+        // Only an installed overlay has anything to let go or drop. (`Written` comes with
+        // one: a deep reorg installs its overlay before its forkchoice update.) The flag is
+        // read again for one published since the snapshot above by an install without the
+        // forkchoice lock (startup recovery); without one it is the one load of the steady
+        // state.
+        if overlay.is_some() || self.overlay_installed.load(Ordering::Acquire) {
+            match fate {
+                // The chain the overlay serves is durably canonical, with its marker: the
+                // overlay may fold.
+                MarkerFate::Written | MarkerFate::Keep => self.allow_reorg_reconciliation()?,
+                // The canonical chain is back on the state on disk: the overlay and the
+                // layers built on it describe a chain that is not canonical any more.
+                MarkerFate::Clear | MarkerFate::Stale => self.drop_reorg_overlay()?,
+                MarkerFate::Strand => {}
+            }
+        }
         self.notify_sync_status_changed();
 
         // Refresh the canonical safe-commit root now that the canonical tables reflect the new
@@ -11639,19 +11942,38 @@ impl Store {
     ///
     /// Errors abort the swap: if overlay construction fails (missing entry,
     /// hash mismatch, decode error), the existing layer cache is left intact.
+    ///
+    /// With `hold_reconciliation`, no commit folds the overlay into disk until
+    /// [`Self::allow_reorg_reconciliation`]: the live apply pass holds it until the
+    /// forkchoice update that makes the new chain canonical, and writes the deep-reorg
+    /// marker, is durable (see [`crate::reorg_marker`]).
     pub fn install_overlay_for_reorg(
         &self,
         from_block: BlockNumber,
         to_block: BlockNumber,
         expected_hash: impl Fn(BlockNumber) -> Option<H256>,
+        hold_reconciliation: bool,
     ) -> Result<(), StoreError> {
-        // Wait for the persist worker to be idle BEFORE reading STATE_HISTORY so any
-        // queued commit (and its journal entries) has already landed on disk (see
-        // [`Self::rendezvous_persist_worker`]).
+        // Let the worker finish what is queued (layers of blocks added before this call
+        // belong to the cache being replaced), then keep it out while the overlay is read
+        // from the journal and swapped in: a commit in between would move the disk under
+        // the overlay, and a publish after the swap would bring the old cache back (see
+        // [`Self::rendezvous_persist_worker`] and `persist_gate`).
+        // From here every message the worker starts takes the gate: the flag is set before
+        // the rendezvous, which waits for the messages started without it.
+        let _installing = {
+            let _flag = self
+                .overlay_flag
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let installing = OverlayInstall::enter(&self.overlay_installs);
+            self.overlay_installed.store(true, Ordering::SeqCst);
+            installing
+        };
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
+        let _gate = self.lock_persist_gate();
 
-        // Build the overlay before mutating the cache so any failure leaves the existing
-        // layer cache intact.
+        // Build the overlay first so any failure aborts before mutating the cache.
         let overlay =
             Overlay::from_journal(self.backend.as_ref(), from_block, to_block, expected_hash)
                 .map_err(|e| StoreError::Custom(format!("overlay construction failed: {e}")))?;
@@ -11664,16 +11986,62 @@ impl Store {
         // working after the cache swap (the cell only advances via forkchoice).
         let mut fresh =
             TrieLayerCache::new_with_safe_commit(threshold, self.safe_commit_root.clone());
+        if hold_reconciliation {
+            overlay.hold_reconciliation();
+        }
         fresh.set_overlay(Arc::new(overlay));
 
-        // Rendezvous a second time after scanning STATE_HISTORY so any block enqueued during
-        // the journal scan drains before swapping `trie_cache`.
-        self.rendezvous_persist_worker("install_overlay_for_reorg")?;
-
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
-        *guard = Arc::new(fresh);
+        let previous = std::mem::replace(&mut *guard, Arc::new(fresh));
         self.trie_commits.bump_epoch();
+        // Again, with the gate held: a forkchoice update that took the gate during the
+        // rendezvous may have cleared the flag, finding no overlay yet. Clears also take the
+        // gate, so none can come between this and the overlay going live.
+        self.overlay_installed.store(true, Ordering::SeqCst);
+        *self
+            .superseded_reorg_cache
+            .lock()
+            .map_err(|_| StoreError::LockError)? = previous.overlay().is_some().then_some(previous);
         Ok(())
+    }
+
+    /// Lets commits fold the installed deep-reorg overlay into disk, once the forkchoice
+    /// update that made its chain canonical is durable, and forgets the cache it
+    /// superseded.
+    pub fn allow_reorg_reconciliation(&self) -> Result<(), StoreError> {
+        if let Some(overlay) = self
+            .trie_cache
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .overlay()
+        {
+            overlay.allow_reconciliation();
+        }
+        self.superseded_reorg_cache
+            .lock()
+            .map_err(|_| StoreError::LockError)?
+            .take();
+        Ok(())
+    }
+
+    /// The deep reorg that is canonical but not reconciled yet, if any, with its old
+    /// chain's hashes above the pivot (see [`crate::reorg_marker`]). Errors when a marker
+    /// exists but does not check out against the disk.
+    #[allow(clippy::type_complexity)]
+    pub fn unreconciled_deep_reorg(
+        &self,
+    ) -> Result<Option<(DeepReorgMarker, HashMap<BlockNumber, H256>)>, StoreError> {
+        let read = self.backend.begin_read()?;
+        let Some(marker) = DeepReorgMarker::read(read.as_ref())? else {
+            return Ok(None);
+        };
+        let hashes = crate::reorg_marker::verify(read.as_ref(), &marker)?.map_err(|why| {
+            StoreError::Custom(format!(
+                "unreconciled deep reorg to pivot {}: {why}",
+                marker.pivot_number
+            ))
+        })?;
+        Ok(Some((marker, hashes)))
     }
 
     /// Rebuilds the overlay of a deep reorg that became canonical before the node
@@ -11694,9 +12062,13 @@ impl Store {
             ))
         })?;
         drop(read);
-        self.install_overlay_for_reorg(marker.old_tip_number, marker.pivot_number + 1, |n| {
-            hashes.get(&n).copied()
-        })?;
+        // The chain is canonical already: the reconciliation may run as soon as a layer is due.
+        self.install_overlay_for_reorg(
+            marker.old_tip_number,
+            marker.pivot_number + 1,
+            |n| hashes.get(&n).copied(),
+            false,
+        )?;
         info!(
             pivot = marker.pivot_number,
             old_tip = marker.old_tip_number,
@@ -11754,15 +12126,56 @@ impl Store {
             .store(paused, std::sync::atomic::Ordering::Release);
     }
 
+    /// Keeps the persist worker from processing a message until the guard drops (see
+    /// `persist_gate`).
+    fn lock_persist_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.persist_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Removes the deep-reorg overlay and every layer built on it, after the canonical
+    /// chain went back to the chain whose state is on disk.
+    pub fn drop_reorg_overlay(&self) -> Result<(), StoreError> {
+        if self
+            .trie_cache
+            .read()
+            .map_err(|_| StoreError::LockError)?
+            .overlay()
+            .is_none()
+        {
+            return Ok(());
+        }
+        let _gate = self.lock_persist_gate();
+        let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
+        if guard.overlay().is_none() {
+            return Ok(());
+        }
+        let mut updated = (**guard).clone();
+        updated.drop_overlay_and_dependents();
+        *guard = Arc::new(updated);
+        drop(guard);
+        // The cache has no overlay now; see `overlay_installed`.
+        self.clear_overlay_flag();
+        self.superseded_reorg_cache
+            .lock()
+            .map_err(|_| StoreError::LockError)?
+            .take();
+        Ok(())
+    }
+
     /// Removes any installed overlay from the layer cache. Called by the
     /// reconciliation path after the first new-chain commit folds
     /// the overlay into disk. Idempotent.
     pub fn clear_reorg_overlay(&self) -> Result<(), StoreError> {
+        let _gate = self.lock_persist_gate();
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         let mut updated = (**guard).clone();
         updated.clear_overlay();
         *guard = Arc::new(updated);
         self.trie_commits.bump_epoch();
+        // `overlay_installed` stays set: this takes the gate but not the forkchoice lock, so
+        // an install may be under way. The next forkchoice update clears it.
         Ok(())
     }
 
@@ -11779,15 +12192,57 @@ impl Store {
         // write-back could install a side-chain layer into the fresh cache with
         // no overlay underneath — reads at that root would then cascade into
         // old-chain disk state.
+        // Reserved before the rendezvous, as an install does: the abort may restore a
+        // superseded overlay, and a persist message that skipped the gate could write an
+        // older cache back over it.
+        let installing = {
+            let _flag = self
+                .overlay_flag
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let installing = OverlayInstall::enter(&self.overlay_installs);
+            self.overlay_installed.store(true, Ordering::SeqCst);
+            installing
+        };
         self.rendezvous_persist_worker("abort_reorg")?;
+        let _gate = self.lock_persist_gate();
+        let superseded = self
+            .superseded_reorg_cache
+            .lock()
+            .map_err(|_| StoreError::LockError)?
+            .take();
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
+        // A pass that replaced an earlier deep reorg's unreconciled overlay restores it: the
+        // canonical chain is still that reorg's, and nothing committed since (every commit
+        // with an overlay installed is the held reconciliation).
+        if let Some(previous) = superseded {
+            *guard = previous;
+            // The restored cache has an overlay (only one is kept as superseded).
+            self.overlay_installed.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
         let threshold = guard.commit_threshold();
         *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
             threshold,
             self.safe_commit_root.clone(),
         ));
         self.trie_commits.bump_epoch();
+        // The fresh cache has no overlay; see `overlay_installed`.
+        drop(installing);
+        self.clear_overlay_flag();
         Ok(())
+    }
+
+    /// Clears `overlay_installed`, with the gate held and the cache found without an
+    /// overlay, unless an install is under way (see `overlay_installed`).
+    fn clear_overlay_flag(&self) {
+        let _flag = self
+            .overlay_flag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.overlay_installs.load(Ordering::SeqCst) == 0 {
+            self.overlay_installed.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Takes a block hash and returns an iterator to its ancestors. Block headers are returned
@@ -12820,6 +13275,92 @@ fn collect_state_trie_changes(state_trie: &mut Trie) -> (H256, Vec<TrieNode>) {
 /// The root of the state trie whose root row is `row`, the value kept at the empty path: the
 /// empty-trie root when there is no row or an empty state wrote its `RLP_NULL` there, and
 /// otherwise the hash of the root node the row holds.
+/// The canonical block at `number`, if it has state root `state_root`.
+/// One overlay install counted in `Store::overlay_installs` until dropped.
+struct OverlayInstall<'a>(&'a AtomicUsize);
+
+impl<'a> OverlayInstall<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for OverlayInstall<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One forkchoice-update write counted in `Store::unguarded_writes` until dropped.
+struct UnguardedWrite<'a>(&'a AtomicUsize);
+
+impl<'a> UnguardedWrite<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for UnguardedWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The deep-reorg marker is written only by a forkchoice update, which keeps
+/// `Store::deep_reorg_marker_active` in step with it; a raw write would leave the flag clear.
+fn refuse_marker_write(table: &str, key: &[u8]) -> Result<(), StoreError> {
+    if table == MISC_VALUES && key == DEEP_REORG_MARKER_KEY {
+        return Err(StoreError::Custom(
+            "the deep-reorg marker is written only by a forkchoice update".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `hash` is the canonical block at `number` in `view`.
+///
+/// Read from the table, not the in-memory canonical cache: a forkchoice update publishes
+/// the cache after its batch commits, so the cache can still hold a hash the table has
+/// replaced.
+fn is_canonical_at(
+    view: &dyn StorageReadView,
+    number: BlockNumber,
+    hash: H256,
+) -> Result<bool, StoreError> {
+    Ok(crate::reorg_marker::canonical_hash(view, number)? == Some(hash))
+}
+
+fn canonical_block_with_root(
+    view: &dyn StorageReadView,
+    number: BlockNumber,
+    state_root: H256,
+) -> Result<Option<(H256, BlockHeader)>, StoreError> {
+    let Some(hash) = crate::reorg_marker::canonical_hash(view, number)? else {
+        return Ok(None);
+    };
+    Ok(crate::reorg_marker::header(view, hash)?
+        .filter(|header| header.state_root == state_root)
+        .map(|header| (hash, header)))
+}
+
+/// The canonical block at `number`, if it left state `state_root` unchanged: it has that
+/// state root and so does its parent.
+fn noop_canonical_block(
+    view: &dyn StorageReadView,
+    number: BlockNumber,
+    state_root: H256,
+) -> Result<Option<H256>, StoreError> {
+    let Some((hash, header)) = canonical_block_with_root(view, number, state_root)? else {
+        return Ok(None);
+    };
+    let parent = crate::reorg_marker::header(view, header.parent_hash)?;
+    Ok(parent
+        .is_some_and(|parent| parent.state_root == state_root)
+        .then_some(hash))
+}
+
 pub(crate) fn root_of_row(row: Option<&[u8]>) -> Result<H256, StoreError> {
     match row {
         None => Ok(EMPTY_TRIE_HASH),
@@ -16087,6 +16628,31 @@ fn commit_to_disk_with_fkv_trust(
         return Ok(());
     }
 
+    // A deep-reorg overlay folds into disk only once its chain is canonical (see
+    // `crate::reorg_marker`), and only through a layer built on it: a layer built on the
+    // old chain's disk state while the overlay is installed must not pick up its
+    // pre-images. Both wait; the layers stay in memory.
+    if !is_batch && let Some(overlay) = trie.overlay() {
+        if !overlay.is_reconcilable() {
+            debug!(
+                root = ?root,
+                "Holding the deep-reorg reconciliation until the new chain is canonical"
+            );
+            return Ok(());
+        }
+        // `None` is a cyclic chain, which is built on nothing.
+        if !trie
+            .bottom_layer_root(root)
+            .is_some_and(|bottom| trie.descends_from(bottom, overlay.serves_root()))
+        {
+            warn!(
+                root = ?root,
+                "Not committing a layer that is not built on the deep-reorg overlay while it is installed"
+            );
+            return Ok(());
+        }
+    }
+
     // Stop the flat-key-value generator thread, as the underlying trie is about to change.
     // Ignore the error, if the channel is closed it means there is no worker to notify.
     let _ = fkv_ctl.send(FKVGeneratorControlMessage::Stop);
@@ -16345,6 +16911,15 @@ fn commit_to_disk_with_fkv_trust(
     // can publish the verified post-commit `disk_state_root` atomically off the critical path.
     let mut last_account_root_row: Option<Option<&[u8]>> = None;
     let mut result = Ok(());
+    // The newest layer journaled under its builder's hash (see `LastJournaled`): the one
+    // the last commit recorded until this commit journals one.
+    let mut last_journaled = commits.last_journaled.get();
+    // Off for good after a multi-block layer, for the hints this commit makes too.
+    let journal_hints_on = !commits
+        .last_journaled
+        .multi_block_layers
+        .load(Ordering::Acquire);
+    let mut journaled_any = false;
     'layers: for layer in &committed_layers {
         // Reverse-diff accumulators for this block's journal entry, one per CF. Each entry
         // stores the on-disk key as-is (storage CFs carry their nibble-encoded account-hash
@@ -16732,17 +17307,13 @@ fn commit_to_disk_with_fkv_trust(
         // by the range delete. Fires only for the single reconciliation layer at height T.
         // T = `overlay.to_block()`, D = `overlay.from_block()`.
         if !is_batch && let Some((t, d)) = reorg_heights {
-            debug_assert_eq!(
-                layer.block_number, t,
-                "first new-chain commit must be at the pivot's T height (overlay.to_block)"
-            );
-            // Only reconcile when this committed layer is exactly the pivot height `t`.
-            // The `delete_range` wipes the OLD-chain journal entries `[t, d]`; if the layer
-            // is not at `t` the range delete would drop new-chain entries that belong in
-            // `[t, d]` and leave gaps that break later reorg recovery. The debug_assert
-            // catches this loudly in tests; in release we skip (and log) rather than corrupt
-            // STATE_HISTORY.
-            if layer.block_number == t {
+            // The layer is the bottom one built on the overlay. It is at `t` unless the
+            // new-chain blocks from `t` up kept their parent's state root (L2 empty blocks)
+            // and so made no layer: then those blocks have no journal entry either, and
+            // `[t, d]` holds only old-chain entries. The `delete_range` wipes them, and the
+            // layer's own entry is written after it in the same batch. A layer below `t`
+            // cannot be built on the overlay.
+            if layer.block_number >= t {
                 let start = t.to_be_bytes();
                 let end = d.saturating_add(1).to_be_bytes();
                 result = write_tx.delete_range(STATE_HISTORY, &start, &end);
@@ -16761,7 +17332,7 @@ fn commit_to_disk_with_fkv_trust(
                     block_number = layer.block_number,
                     t,
                     d,
-                    "deep-reorg reconciliation skipped: committed layer not at pivot height; skipping STATE_HISTORY delete_range to avoid history gaps"
+                    "deep-reorg reconciliation skipped: committed layer below the pivot height; skipping STATE_HISTORY delete_range to avoid history gaps"
                 );
             }
         }
@@ -16772,8 +17343,93 @@ fn commit_to_disk_with_fkv_trust(
         // by its own COMMITTED block, not the in-flight block whose insertion triggered this
         // commit (that block commits later, one cadence behind).
         if journal_layer {
+            // The block the entry names. Layers are keyed by state root, so a sibling that
+            // left the same root (identical transactions, another `extraData`) may have
+            // built this layer; the entry must name the canonical block, which a later
+            // unwind checks it against. The commit runs for a canonical root, so the
+            // canonical block at this height has it; when it does not (a batch committed
+            // before its forkchoice update), the layer's own block is the one.
+            // In the steady state the layer's own block is canonical, which one hash read
+            // shows without reading its header.
+            let canonical_here =
+                match is_canonical_at(read_view.as_ref(), layer.block_number, layer.block_hash) {
+                    Ok(canonical_here) => canonical_here,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'layers;
+                    }
+                };
+            let block_hash = if canonical_here {
+                layer.block_hash
+            } else {
+                match canonical_block_with_root(
+                    read_view.as_ref(),
+                    layer.block_number,
+                    layer.state_root,
+                ) {
+                    Ok(found) => found.map_or(layer.block_hash, |(hash, _)| hash),
+                    Err(e) => {
+                        result = Err(e);
+                        break 'layers;
+                    }
+                }
+            };
+            // Canonical blocks just below that left the state unchanged (L2 empty blocks)
+            // built no layer, so nothing journals them; an unwind needs an entry at every
+            // height. Write an empty one for each: no diffs, and the same state before and
+            // after. Each is staged after the reconciliation's range delete above.
+            //
+            // In the steady state the canonical block just below built the layer journaled
+            // last: it changed the state, so there is none, and one hash read shows it.
+            let below_built_a_layer = match last_journaled.filter(|_| journal_hints_on) {
+                Some((number, hash)) if number.checked_add(1) == Some(layer.block_number) => {
+                    match is_canonical_at(read_view.as_ref(), number, hash) {
+                        Ok(canonical) => canonical,
+                        Err(e) => {
+                            result = Err(e);
+                            break 'layers;
+                        }
+                    }
+                }
+                _ => false,
+            };
+            journaled_any = true;
+            // Only a layer named after the block that built it says that block changed the
+            // state: a sibling with the same root may not have.
+            last_journaled =
+                (block_hash == layer.block_hash).then_some((layer.block_number, block_hash));
+            let mut number = layer.block_number;
+            while !below_built_a_layer && number > 1 && journals_layer(number - 1) {
+                let noop = match noop_canonical_block(
+                    read_view.as_ref(),
+                    number - 1,
+                    layer.parent_state_root,
+                ) {
+                    Ok(noop) => noop,
+                    Err(e) => {
+                        result = Err(e);
+                        break 'layers;
+                    }
+                };
+                let Some(noop_hash) = noop else {
+                    break;
+                };
+                number -= 1;
+                let empty = JournalEntry {
+                    block_hash: noop_hash,
+                    parent_state_root: layer.parent_state_root,
+                    account_trie_diff: vec![],
+                    storage_trie_diff: vec![],
+                    account_flat_diff: vec![],
+                    storage_flat_diff: vec![],
+                };
+                result = write_tx.put(STATE_HISTORY, &number.to_be_bytes(), &empty.encode());
+                if result.is_err() {
+                    break 'layers;
+                }
+            }
             let entry = JournalEntry {
-                block_hash: layer.block_hash,
+                block_hash,
                 parent_state_root: layer.parent_state_root,
                 account_trie_diff: journal_account_trie,
                 storage_trie_diff: journal_storage_trie,
@@ -16860,6 +17516,9 @@ fn commit_to_disk_with_fkv_trust(
                 trust
                     .deep_reorg_marker_active
                     .store(false, Ordering::SeqCst);
+            }
+            if journaled_any {
+                commits.last_journaled.set(last_journaled);
             }
         } else if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
             let still_present = backend
@@ -19721,7 +20380,7 @@ mod state_history_tests {
         );
 
         store
-            .install_overlay_for_reorg(4, 3, |_| None)
+            .install_overlay_for_reorg(4, 3, |_| None, false)
             .expect("install must succeed");
 
         assert!(
@@ -19774,7 +20433,7 @@ mod state_history_tests {
         );
 
         let err = store
-            .install_overlay_for_reorg(5, 3, |_| None)
+            .install_overlay_for_reorg(5, 3, |_| None, false)
             .expect_err("missing entries 3 and 4 must abort");
         let msg = format!("{err}");
         assert!(
@@ -19809,7 +20468,9 @@ mod state_history_tests {
         .unwrap();
 
         seed_journal_entries(&backend, &[3, 4]);
-        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(4, 3, |_| None, false)
+            .unwrap();
         // Simulate partial new-chain layer.
         {
             let mut guard = store.trie_cache.write().unwrap();
@@ -19865,7 +20526,9 @@ mod state_history_tests {
         assert!(store.trie_cache.read().unwrap().overlay().is_none());
 
         seed_journal_entries(&backend, &[7]);
-        store.install_overlay_for_reorg(7, 7, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(7, 7, |_| None, false)
+            .unwrap();
         assert!(store.trie_cache.read().unwrap().overlay().is_some());
 
         store.clear_reorg_overlay().unwrap();
@@ -19971,7 +20634,7 @@ mod state_history_tests {
         }
 
         store
-            .install_overlay_for_reorg(11, 10, |_| None)
+            .install_overlay_for_reorg(11, 10, |_| None, false)
             .expect("overlay install must succeed");
 
         // Reads at the pivot root must return the pivot state (account and slot
@@ -20088,7 +20751,9 @@ mod state_history_tests {
             }
             tx.commit().unwrap();
         }
-        store.install_overlay_for_reorg(11, 10, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(11, 10, |_| None, false)
+            .unwrap();
 
         // Three new-chain layers above the pivot: blocks 10, 11, 12.
         let roots: Vec<H256> = (10..=12u8).map(H256::repeat_byte).collect();
@@ -20180,6 +20845,360 @@ mod state_history_tests {
         assert!(!store.is_state_in_layer_cache(roots[2]).unwrap());
         assert!(journal_entry_exists(&backend, 11));
         assert!(journal_entry_exists(&backend, 12));
+    }
+
+    /// A store with journal entries for the old-chain blocks 10 and 11 above a pivot at
+    /// block 9, and the overlay that unwinds them installed (held or not).
+    fn store_with_reorg_overlay(hold: bool) -> (Arc<dyn StorageBackend>, Store, H256) {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.keep(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        let pivot_root = H256::repeat_byte(0x09);
+        let mut tx = backend.begin_write().unwrap();
+        for (n, parent_root) in [(10u64, pivot_root), (11, H256::repeat_byte(0x0a))] {
+            let entry = JournalEntry {
+                block_hash: H256::repeat_byte(n as u8),
+                parent_state_root: parent_root,
+                account_trie_diff: vec![(vec![0x00, n as u8], None)],
+                storage_trie_diff: vec![],
+                account_flat_diff: vec![],
+                storage_flat_diff: vec![],
+            };
+            tx.put(STATE_HISTORY, &n.to_be_bytes(), &entry.encode())
+                .unwrap();
+        }
+        // The marker the forkchoice update of the deep reorg would have written.
+        let marker = DeepReorgMarker {
+            old_tip_number: 11,
+            old_tip_hash: H256::repeat_byte(11),
+            pivot_number: 9,
+            pivot_hash: H256::repeat_byte(9),
+        };
+        tx.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())
+            .unwrap();
+        tx.commit().unwrap();
+        // Written behind the store's back, as a forkchoice update would have.
+        store.deep_reorg_marker_active.store(true, Ordering::SeqCst);
+        store
+            .install_overlay_for_reorg(11, 10, |_| None, hold)
+            .unwrap();
+        (backend, store, pivot_root)
+    }
+
+    /// Adds a chain of one-key layers on `parent`, for `blocks`, and returns their roots.
+    fn push_layers(store: &Store, mut parent: H256, blocks: &[(BlockNumber, u8)]) -> Vec<H256> {
+        let mut guard = store.trie_cache.write().unwrap();
+        let mut updated = (**guard).clone();
+        let mut roots = Vec::new();
+        for (n, tag) in blocks {
+            let root = H256::repeat_byte(*tag);
+            updated.put_batch(
+                parent,
+                root,
+                *n,
+                H256::repeat_byte(*tag),
+                vec![(Nibbles::from_raw(&[0x01, *tag], false), vec![*tag])],
+            );
+            roots.push(root);
+            parent = root;
+        }
+        *guard = Arc::new(updated);
+        roots
+    }
+
+    fn commit_layers(store: &Store, root: H256) {
+        let trie = store.trie_cache.read().unwrap().clone();
+        commit_to_disk(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            &trie,
+            root,
+            false,
+        )
+        .unwrap();
+    }
+
+    fn marker_on_disk(backend: &Arc<dyn StorageBackend>) -> bool {
+        DeepReorgMarker::read(backend.begin_read().unwrap().as_ref())
+            .unwrap()
+            .is_some()
+    }
+
+    /// The journal names the canonical block at a layer's height even when a sibling that
+    /// left the same state root built the layer, and canonical blocks that left the state
+    /// unchanged (L2 empty blocks, which build no layer) get empty entries, so an unwind
+    /// finds an entry at every height.
+    #[tokio::test]
+    async fn journal_names_canonical_blocks_and_covers_noop_blocks() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        // Canonical 10 (root R10), 11 and 12 (no-ops, still R10), 13 (R13).
+        let (r10, r13) = (H256::repeat_byte(0x10), H256::repeat_byte(0x13));
+        let mut parent = H256::repeat_byte(0x09);
+        let mut canonical = Vec::new();
+        for (number, root) in [(10u64, r10), (11, r10), (12, r10), (13, r13)] {
+            let header = BlockHeader {
+                number,
+                parent_hash: parent,
+                state_root: root,
+                ..Default::default()
+            };
+            parent = header.hash();
+            store.add_block_header(parent, header).await.unwrap();
+            canonical.push((number, parent));
+        }
+        let mut sibling = store.get_block_header_by_hash(parent).unwrap().unwrap();
+        sibling.extra_data = vec![0x5b].into();
+        sibling.hash = Default::default();
+        let sibling_hash = sibling.hash();
+        store.add_block_header(sibling_hash, sibling).await.unwrap();
+        let mut tx = backend.begin_write().unwrap();
+        for (number, hash) in &canonical {
+            tx.put(
+                CANONICAL_BLOCK_HASHES,
+                &number.to_le_bytes(),
+                &hash.encode_to_vec(),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+
+        // The sibling's execution built the layer for R13.
+        {
+            let mut guard = store.trie_cache.write().unwrap();
+            let mut updated = (**guard).clone();
+            updated.put_batch(
+                r10,
+                r13,
+                13,
+                sibling_hash,
+                vec![(Nibbles::from_raw(&[0x01, 0x13], false), vec![0x13])],
+            );
+            *guard = Arc::new(updated);
+        }
+        commit_layers(&store, r13);
+
+        let entry = |number: u64| {
+            JournalEntry::decode(
+                &backend
+                    .begin_read()
+                    .unwrap()
+                    .get(STATE_HISTORY, &number.to_be_bytes())
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("no journal entry for block {number}")),
+            )
+            .unwrap()
+        };
+        assert_eq!(entry(13).block_hash, canonical[3].1);
+        assert_eq!(entry(13).parent_state_root, r10);
+        for (number, hash) in &canonical[1..3] {
+            let noop = entry(*number);
+            assert_eq!(noop.block_hash, *hash);
+            assert_eq!(noop.parent_state_root, r10);
+            assert!(noop.account_trie_diff.is_empty() && noop.account_flat_diff.is_empty());
+        }
+        assert!(
+            !journal_entry_exists(&backend, 10),
+            "block 10 changed the state: it is not a no-op"
+        );
+    }
+
+    /// The live deep reorg installs its overlay held: until the forkchoice update that
+    /// writes the marker lets it go, a commit (which the replay's safe-commit root can
+    /// request when the forks converge on it) must not fold the overlay into disk.
+    #[tokio::test]
+    async fn held_overlay_does_not_reconcile_until_allowed() {
+        let (backend, store, pivot_root) = store_with_reorg_overlay(true);
+        let roots = push_layers(&store, pivot_root, &[(10, 0x10), (11, 0x11)]);
+
+        commit_layers(&store, roots[1]);
+        assert!(store.is_state_in_layer_cache(roots[0]).unwrap());
+        assert!(store.trie_cache.read().unwrap().overlay().is_some());
+        assert!(
+            backend
+                .begin_read()
+                .unwrap()
+                .get(STATE_HISTORY, &10u64.to_be_bytes())
+                .unwrap()
+                .map(|bytes| JournalEntry::decode(&bytes).unwrap().block_hash)
+                == Some(H256::repeat_byte(10)),
+            "the old chain's journal entry must stay while the reconciliation is held"
+        );
+
+        store.allow_reorg_reconciliation().unwrap();
+        commit_layers(&store, roots[1]);
+        assert!(!store.is_state_in_layer_cache(roots[0]).unwrap());
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert!(!marker_on_disk(&backend));
+    }
+
+    /// The new chain's block at the pivot height kept its parent's state root, so it made
+    /// no layer, and the first layer on the overlay is a block above it. The
+    /// reconciliation still runs through that layer: it wipes the old chain's entries,
+    /// journals the layer, and deletes the marker in the same write.
+    #[tokio::test]
+    async fn reconciliation_runs_when_the_first_layer_is_above_the_pivot_height() {
+        let (backend, store, pivot_root) = store_with_reorg_overlay(false);
+        // Block 10 preserved the pivot root: the first layer is block 11's.
+        let roots = push_layers(&store, pivot_root, &[(11, 0x21), (12, 0x22)]);
+
+        commit_layers(&store, roots[1]);
+        assert!(!store.is_state_in_layer_cache(roots[0]).unwrap());
+        assert!(store.is_state_in_layer_cache(roots[1]).unwrap());
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert!(
+            !marker_on_disk(&backend),
+            "the reconciliation must delete the marker"
+        );
+        assert!(
+            !journal_entry_exists(&backend, 10),
+            "the old chain's entry for block 10 must be wiped"
+        );
+        let entry = JournalEntry::decode(
+            &backend
+                .begin_read()
+                .unwrap()
+                .get(STATE_HISTORY, &11u64.to_be_bytes())
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(entry.block_hash, H256::repeat_byte(0x21));
+        assert_eq!(entry.parent_state_root, pivot_root);
+    }
+
+    /// A layer built on the old chain's disk state while the overlay is installed (a
+    /// payload extending the old chain) is not the overlay's, so it neither reads the
+    /// overlay's values nor commits through the reconciliation.
+    #[tokio::test]
+    async fn layer_not_built_on_the_overlay_is_neither_served_nor_reconciled() {
+        let (backend, store, pivot_root) = store_with_reorg_overlay(false);
+        let old_disk_root = H256::repeat_byte(0x0b);
+        let old = push_layers(&store, old_disk_root, &[(12, 0x31)]);
+        let new = push_layers(&store, pivot_root, &[(10, 0x32)]);
+        let cache = store.trie_cache.read().unwrap().clone();
+        assert!(cache.overlay_serves(pivot_root));
+        assert!(cache.overlay_serves(new[0]));
+        assert!(!cache.overlay_serves(old[0]));
+
+        commit_layers(&store, old[0]);
+        assert!(store.is_state_in_layer_cache(old[0]).unwrap());
+        assert!(store.trie_cache.read().unwrap().overlay().is_some());
+        assert!(marker_on_disk(&backend));
+    }
+
+    /// Going back to the chain whose state is on disk drops the overlay and the layers
+    /// built on it, and keeps the layers built on the disk state.
+    #[tokio::test]
+    async fn dropping_the_overlay_drops_only_its_layers() {
+        let (_backend, store, pivot_root) = store_with_reorg_overlay(true);
+        let old = push_layers(&store, H256::repeat_byte(0x0b), &[(12, 0x41)]);
+        let new = push_layers(&store, pivot_root, &[(10, 0x42), (11, 0x43)]);
+
+        store.drop_reorg_overlay().unwrap();
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert!(!store.is_state_in_layer_cache(new[0]).unwrap());
+        assert!(!store.is_state_in_layer_cache(new[1]).unwrap());
+        assert!(store.is_state_in_layer_cache(old[0]).unwrap());
+    }
+
+    /// A marker whose pivot finality passed by more than [`PIN_SANITY_LIMIT`] is checked
+    /// against the disk: a stale one (its old tip is not the disk state) is deleted and
+    /// stops pinning the journal; a live one keeps pinning it.
+    #[tokio::test]
+    async fn journal_pin_has_a_sanity_bound() {
+        let pivot = 10;
+        let finalized = pivot + PIN_SANITY_LIMIT + 5;
+        let setup = |live: bool| async move {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::from_backend(
+                backend.clone(),
+                dir.keep(),
+                1,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            seed_journal_entries(&backend, &(1..=20).collect::<Vec<_>>());
+            // The old tip's header; its state is the (empty) disk state when live.
+            let tip = BlockHeader {
+                number: 20,
+                state_root: if live {
+                    EMPTY_TRIE_HASH
+                } else {
+                    H256::repeat_byte(0x5e)
+                },
+                ..Default::default()
+            };
+            let tip_hash = tip.hash();
+            store.add_block_header(tip_hash, tip).await.unwrap();
+            // The pivot's header, so the update finds the canonical chain on its state.
+            let pivot_header = BlockHeader {
+                number: pivot,
+                state_root: H256::repeat_byte(0x0a),
+                ..Default::default()
+            };
+            let pivot_hash = pivot_header.hash();
+            store
+                .add_block_header(pivot_hash, pivot_header)
+                .await
+                .unwrap();
+            let marker = DeepReorgMarker {
+                old_tip_number: 20,
+                old_tip_hash: tip_hash,
+                pivot_number: pivot,
+                pivot_hash,
+            };
+            let mut tx = backend.begin_write().unwrap();
+            tx.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())
+                .unwrap();
+            // The pivot stays canonical, so the update keeps the marker.
+            tx.put(
+                CANONICAL_BLOCK_HASHES,
+                &pivot.to_le_bytes(),
+                &marker.pivot_hash.encode_to_vec(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            // Written behind the store's back, as a forkchoice update would have.
+            store.deep_reorg_marker_active.store(true, Ordering::SeqCst);
+            (backend, store)
+        };
+
+        let (backend, store) = setup(true).await;
+        store
+            .forkchoice_update_inner(vec![], finalized + 10, H256::zero(), None, Some(finalized))
+            .await
+            .unwrap();
+        assert!(marker_on_disk(&backend), "a live marker keeps pinning");
+        assert!(!journal_entry_exists(&backend, pivot));
+        assert!(journal_entry_exists(&backend, pivot + 1));
+
+        let (backend, store) = setup(false).await;
+        store
+            .forkchoice_update_inner(vec![], finalized + 10, H256::zero(), None, Some(finalized))
+            .await
+            .unwrap();
+        assert!(!marker_on_disk(&backend), "a stale marker is deleted");
+        assert!(
+            !journal_entry_exists(&backend, 20),
+            "with the stale marker gone, finality prunes past its pivot"
+        );
     }
 
     /// Adversarial regression for the journal-pruning race: while a deep-reorg
@@ -27102,7 +28121,9 @@ mod sync_read_tests {
                 .unwrap();
             tx.commit().unwrap();
         }
-        store.install_overlay_for_reorg(19, 19, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(19, 19, |_| None, false)
+            .unwrap();
         assert!(!store.has_state_root(fake_pivot).unwrap());
         assert!(
             store.open_trie_read_context(fake_pivot).is_err(),
@@ -27125,7 +28146,9 @@ mod sync_read_tests {
                 .unwrap();
             tx.commit().unwrap();
         }
-        store.install_overlay_for_reorg(20, 20, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(20, 20, |_| None, false)
+            .unwrap();
         assert!(store.has_state_root(pivot_root).unwrap());
         let ov_gen = store.trie_commit_generation();
         let ov_ctx = store.open_trie_read_context(pivot_root).unwrap();
@@ -27776,8 +28799,8 @@ mod sync_read_tests {
     }
 
     /// Verifies:
-    /// 1. Committing a disk-rooted branch while an unrelated reorg overlay is installed does NOT
-    ///    fold the overlay's pivot nodes into disk and clears the invalidated overlay.
+    /// 1. A disk-rooted branch does not commit while an unrelated reorg overlay is installed,
+    ///    and once the overlay is dropped it commits without folding the overlay's nodes.
     /// 2. `apply_account_updates_from_trie_batch` handles repeated-address write-then-remove
     ///    without reopening an intermediate in-batch root.
     /// 3. `apply_account_updates_from_trie_with_witness_in_ctx` resets an occupied `storage_tries`
@@ -28012,7 +29035,9 @@ mod sync_read_tests {
                 .unwrap();
             tx.commit().unwrap();
         }
-        store.install_overlay_for_reorg(30, 30, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(30, 30, |_| None, false)
+            .unwrap();
         assert!(store.trie_cache.read().unwrap().overlay().is_some());
 
         let r2 = expected_wipe.state_trie_hash;
@@ -28028,23 +29053,36 @@ mod sync_read_tests {
             let mut cache = store.trie_cache.write().unwrap();
             Arc::make_mut(&mut cache).put_batch(r1, r2, 31, H256::repeat_byte(0x31), nodes);
         }
-        let trie_snap = store.trie_cache.read().unwrap().clone();
-        assert!(!trie_snap.overlay_serves(r2));
-        commit_to_disk(
-            store.backend.as_ref(),
-            &store.flatkeyvalue_control_tx,
-            &store.trie_cache,
-            &store.trie_commits,
-            &trie_snap,
-            r2,
-            false,
-        )
-        .unwrap();
-
+        let commit = |store: &Store| {
+            let trie_snap = store.trie_cache.read().unwrap().clone();
+            assert!(!trie_snap.overlay_serves(r2));
+            commit_to_disk(
+                store.backend.as_ref(),
+                &store.flatkeyvalue_control_tx,
+                &store.trie_cache,
+                &store.trie_commits,
+                &trie_snap,
+                r2,
+                false,
+            )
+            .unwrap();
+        };
+        // While the overlay is installed, a layer not built on it waits: the forkchoice
+        // update that put the canonical chain back on the disk's state drops the overlay
+        // (and its marker), not a commit.
+        commit(&store);
         assert!(
-            store.trie_cache.read().unwrap().overlay().is_none(),
-            "stale unrelated overlay must be cleared after disk-rooted commit advances disk"
+            store.trie_cache.read().unwrap().overlay().is_some(),
+            "a commit not built on the overlay must leave it to the forkchoice update"
         );
+        assert_eq!(
+            disk_state_root(store.backend.begin_read().unwrap().as_ref()).unwrap(),
+            r1,
+            "a layer not built on the installed overlay must not reach disk"
+        );
+        store.drop_reorg_overlay().unwrap();
+        // Dropping the overlay drops the layers built on it, not the disk-rooted one.
+        commit(&store);
         let disk_view = store.backend.begin_read().unwrap();
         assert_eq!(disk_state_root(disk_view.as_ref()).unwrap(), r2);
         assert_eq!(
@@ -29496,7 +30534,7 @@ mod canonical_cache_tests {
         // Deep-reorg reconciliation unwinding height 1 on a legacy DB (no FKV_COMPLETE_AT_HEIGHT_KEY)
         // must trigger `invalidate_fkv_on_commit = true` inside `commit_to_disk_with_fkv_trust`.
         rebuild_store
-            .install_overlay_for_reorg(1, 1, |_| None)
+            .install_overlay_for_reorg(1, 1, |_| None, false)
             .unwrap();
         let u_new = vec![ethrex_common::types::AccountUpdate {
             address: Address::from_low_u64_be(0xCAFE),
@@ -29940,7 +30978,9 @@ mod canonical_cache_tests {
                 .unwrap();
             assert!(!store.storage_flat_reads_enabled());
 
-            store.install_overlay_for_reorg(1, 1, |_| None).unwrap();
+            store
+                .install_overlay_for_reorg(1, 1, |_| None, false)
+                .unwrap();
             let u_new = vec![ethrex_common::types::AccountUpdate {
                 address: Address::from_low_u64_be(0xCAFE),
                 removed: false,
@@ -30185,7 +31225,7 @@ mod canonical_cache_tests {
         // Install deep-reorg overlay unwinding committed old block 1 back to genesis (pivot
         // height 0): `overlay` holds `StorageFlat[slot_old] = Some(555)` and `to_block = 1`.
         store
-            .install_overlay_for_reorg(1, 1, |_| None)
+            .install_overlay_for_reorg(1, 1, |_| None, false)
             .expect("overlay install must succeed");
 
         // Apply new-chain block 1' (at height T = 1) that wipes `addr` and writes `slot_new = 999`.
@@ -30560,7 +31600,9 @@ mod canonical_cache_tests {
 
         // Deep reorg unwinds old block 1 (whose journal lacked flat pre-images!) and replaces
         // height 1 with a block touching a DIFFERENT account (leaving `addr` untouched).
-        store.install_overlay_for_reorg(1, 1, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(1, 1, |_| None, false)
+            .unwrap();
         let other = Address::from_low_u64_be(0xBEEF);
         let u_new = vec![ethrex_common::types::AccountUpdate {
             address: other,

@@ -196,7 +196,7 @@ async fn reconciliation_journal_entry_reverses_to_pivot_state() {
     let t_hash = chain_b[0].hash();
     assert_eq!(chain_b[0].number, t, "chain B must start at T");
     store
-        .install_overlay_for_reorg(t, t, |n| (n == t).then_some(t_hash))
+        .install_overlay_for_reorg(t, t, |n| (n == t).then_some(t_hash), false)
         .expect("rebuild overlay from the reconciliation journal entry");
     assert!(
         store.has_state_root(pivot_header.state_root).unwrap(),

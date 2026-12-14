@@ -267,7 +267,6 @@ fn overlay_installed(store: &Store) -> bool {
 /// The block is sent after a delay that sweeps the length of an install, so some rounds
 /// land it between the install's last rendezvous and its swap.
 #[test]
-#[ignore = "U4: known bug, fixed by #7754 (persist gate)"]
 fn reorg_known_bugs_u4_block_layer_install_does_not_drop_a_concurrent_overlay() {
     let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
     let dir = tempfile::tempdir().unwrap();
@@ -297,7 +296,9 @@ fn reorg_known_bugs_u4_block_layer_install_does_not_drop_a_concurrent_overlay() 
                 send(&store, PersistMessage::Block(job));
             })
         };
-        store.install_overlay_for_reorg(11, 10, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(11, 10, |_| None, false)
+            .unwrap();
         sender.join().unwrap();
         store.rendezvous_persist_worker("u4").unwrap();
         if !overlay_installed(&store) {
@@ -315,7 +316,9 @@ fn reorg_known_bugs_u4_block_layer_install_does_not_drop_a_concurrent_overlay() 
 /// message's delay over it.
 fn install_duration(store: &Store, from: u64, to: u64) -> Duration {
     let started = Instant::now();
-    store.install_overlay_for_reorg(from, to, |_| None).unwrap();
+    store
+        .install_overlay_for_reorg(from, to, |_| None, false)
+        .unwrap();
     started.elapsed().max(Duration::from_micros(50))
 }
 
@@ -337,7 +340,6 @@ fn spin_for(delay: Duration) {
 /// The commit is sent after a delay that sweeps the length of an install, so some rounds
 /// land it between the install's last rendezvous and its swap.
 #[test]
-#[ignore = "U2: known bug, fixed by #7754 (persist gate)"]
 fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_overlay() {
     let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
     let dir = tempfile::tempdir().unwrap();
@@ -362,7 +364,9 @@ fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_over
         // Overlay A, and T, the first new-chain block on it, as a layer.
         write_overlay_journal(&backend, pivot_a, 10);
         write_overlay_journal(&backend, pivot_b, 20);
-        store.install_overlay_for_reorg(11, 10, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(11, 10, |_| None, false)
+            .unwrap();
         {
             let mut guard = store.trie_cache.write().unwrap();
             let mut updated = (**guard).clone();
@@ -384,7 +388,9 @@ fn reorg_known_bugs_u2_forkchoice_reconciliation_does_not_drop_a_concurrent_over
                 send(&store, PersistMessage::Commit(t_root));
             })
         };
-        store.install_overlay_for_reorg(21, 20, |_| None).unwrap();
+        store
+            .install_overlay_for_reorg(21, 20, |_| None, false)
+            .unwrap();
         committer.join().unwrap();
         store.rendezvous_persist_worker("u2").unwrap();
         if !overlay_installed(&store) {
