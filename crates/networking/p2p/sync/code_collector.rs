@@ -1,4 +1,5 @@
 use crate::peer_handler::{DumpError, PeerHandler};
+use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{
     async_fs,
     constants::{BYTECODE_CHUNK_SIZE, CODE_HASH_WRITE_BUFFER_SIZE},
@@ -11,6 +12,7 @@ use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Instant;
 use tokio::task::JoinSet;
 use tracing::error;
 
@@ -100,8 +102,12 @@ impl CodeHashCollector {
     fn flush_buffer(&mut self, buffer: HashSet<H256>) {
         let file_name = get_code_hashes_snapshot_file(&self.snapshots_dir, self.file_index);
         let encoded = buffer.into_iter().collect::<Vec<_>>().encode_to_vec();
-        self.disk_tasks
-            .spawn_blocking(move || dump_to_file(&file_name, encoded));
+        self.disk_tasks.spawn_blocking(move || {
+            let write_start = Instant::now();
+            let res = dump_to_file(&file_name, encoded);
+            SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
+            res
+        });
         self.file_index += 1;
     }
 
@@ -124,6 +130,7 @@ async fn download_batch(
     let bytecodes = request_bytecodes(peers, hashes)
         .await?
         .ok_or(SyncError::BytecodesNotFound)?;
+    let write_start = Instant::now();
     store
         .write_account_code_batch(
             hashes
@@ -134,5 +141,6 @@ async fn download_batch(
                 .collect(),
         )
         .await?;
+    SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
     Ok(())
 }

@@ -27,11 +27,12 @@ use crate::{
         snap::{AccountRange, GetAccountRange, GetStorageRanges, StorageRanges},
     },
     snap::{
-        constants::{HASH_MAX, MAX_RESPONSE_BYTES, PEER_REPLY_TIMEOUT},
-        encodable_to_proof,
+        constants::HASH_MAX, encodable_to_proof, peer_scheduler::PeerRequestTuning,
+        telemetry::SNAP_TELEMETRY,
     },
     sync::snap2::cursor::next_hash,
 };
+use std::time::{Duration, Instant};
 
 /// What one account-range request produced.
 pub struct AccountRangeOutcome {
@@ -42,6 +43,9 @@ pub struct AccountRangeOutcome {
     /// False when the peer failed to answer or answered unverifiably, in which
     /// case `accounts` is empty and `remaining` still covers the whole range.
     pub verified: bool,
+    pub invalid_proof: bool,
+    pub verified_bytes: u64,
+    pub rtt: Duration,
 }
 
 /// One account's slots from a storage-range request.
@@ -60,24 +64,23 @@ pub struct StorageRangeOutcome {
     /// the tail, so these are simply re-requested.
     pub unserved: Vec<H256>,
     pub verified: bool,
+    pub invalid_proof: bool,
+    pub verified_bytes: u64,
+    pub rtt: Duration,
 }
 
 /// Request the accounts in `[start, end]` at `pivot`'s state root.
+#[allow(clippy::too_many_arguments)]
 pub async fn request_account_range(
     peer_id: H256,
     mut connection: PeerConnection,
     permit: RequestPermit,
+    tuning: PeerRequestTuning,
     pivot: &BlockHeader,
     start: H256,
     end: H256,
 ) -> AccountRangeOutcome {
-    let failed = || AccountRangeOutcome {
-        peer_id,
-        accounts: Vec::new(),
-        remaining: Some(start),
-        verified: false,
-    };
-
+    let wait_start = Instant::now();
     let state_root = pivot.state_root;
     let response = connection
         .outgoing_request(
@@ -86,19 +89,30 @@ pub async fn request_account_range(
                 root_hash: state_root,
                 starting_hash: start,
                 limit_hash: end,
-                response_bytes: MAX_RESPONSE_BYTES,
+                response_bytes: tuning.response_bytes,
             }),
-            PEER_REPLY_TIMEOUT,
+            tuning.timeout,
         )
         .await;
     drop(permit);
+    let rtt = wait_start.elapsed();
+
+    let failed = |invalid_proof: bool| AccountRangeOutcome {
+        peer_id,
+        accounts: Vec::new(),
+        remaining: Some(start),
+        verified: false,
+        invalid_proof,
+        verified_bytes: 0,
+        rtt,
+    };
 
     let Ok(RLPxMessage::AccountRange(AccountRange {
         accounts, proof, ..
     })) = response
     else {
         debug!(%peer_id, "snap/2 account range request failed");
-        return failed();
+        return failed(false);
     };
     // devp2p `caps/snap.md` has a peer answer with at least one account whenever
     // it holds the state, falling back to the first account past `limit_hash` if
@@ -109,9 +123,12 @@ pub async fn request_account_range(
     // that proof of absence, and the range is then served in full.
     if accounts.is_empty() && proof.is_empty() {
         debug!(%peer_id, "snap/2 peer does not hold the requested state root");
-        return failed();
+        return failed(false);
     }
 
+    let verify_start = Instant::now();
+    // Exact slim RLP wire payload length (zero extra allocation).
+    let wire_bytes = (accounts.length() + proof.length()) as u64;
     let hashes: Vec<H256> = accounts.iter().map(|unit| unit.hash).collect();
     let encoded: Vec<Vec<u8>> = accounts
         .iter()
@@ -124,9 +141,11 @@ pub async fn request_account_range(
         &encoded,
         &encodable_to_proof(&proof),
     ) else {
+        SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
         debug!(%peer_id, "snap/2 account range failed verification");
-        return failed();
+        return failed(true);
     };
+    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
 
     // The peer may overshoot the requested limit; anything past it belongs to
     // the next range and is dropped rather than double-counted.
@@ -146,6 +165,9 @@ pub async fn request_account_range(
         accounts,
         remaining,
         verified: true,
+        invalid_proof: false,
+        verified_bytes: wire_bytes,
+        rtt,
     }
 }
 
@@ -155,22 +177,18 @@ pub async fn request_account_range(
 /// `start` is the first slot hash wanted. It is only meaningful for a single
 /// account, since the request carries one starting hash for the whole batch, so
 /// a resuming contract is requested on its own.
+#[allow(clippy::too_many_arguments)]
 pub async fn request_storage_ranges(
     peer_id: H256,
     mut connection: PeerConnection,
     permit: RequestPermit,
+    tuning: PeerRequestTuning,
     pivot: &BlockHeader,
     accounts: Vec<H256>,
     roots: Vec<H256>,
     start: H256,
 ) -> StorageRangeOutcome {
-    let failed = |accounts: Vec<H256>| StorageRangeOutcome {
-        peer_id,
-        served: Vec::new(),
-        unserved: accounts,
-        verified: false,
-    };
-
+    let wait_start = Instant::now();
     let response = connection
         .outgoing_request(
             RLPxMessage::GetStorageRanges(GetStorageRanges {
@@ -179,31 +197,50 @@ pub async fn request_storage_ranges(
                 account_hashes: accounts.clone(),
                 starting_hash: start,
                 limit_hash: HASH_MAX,
-                response_bytes: MAX_RESPONSE_BYTES,
+                response_bytes: tuning.response_bytes,
             }),
-            PEER_REPLY_TIMEOUT,
+            tuning.timeout,
         )
         .await;
     drop(permit);
+    let rtt = wait_start.elapsed();
+
+    let failed = |accounts: Vec<H256>, invalid_proof: bool| StorageRangeOutcome {
+        peer_id,
+        served: Vec::new(),
+        unserved: accounts,
+        verified: false,
+        invalid_proof,
+        verified_bytes: 0,
+        rtt,
+    };
 
     let Ok(RLPxMessage::StorageRanges(StorageRanges { slots, proof, .. })) = response else {
         debug!(%peer_id, "snap/2 storage range request failed");
-        return failed(accounts);
+        return failed(accounts, false);
     };
-    if slots.is_empty() || slots.len() > accounts.len() {
-        return failed(accounts);
+    if slots.is_empty() {
+        return failed(accounts, false);
+    }
+    if slots.len() > accounts.len() {
+        return failed(accounts, true);
     }
 
+    let verify_start = Instant::now();
+    // Exact RLP wire payload length (zero extra allocation).
+    let wire_bytes = (slots.length() + proof.length()) as u64;
     let proof = encodable_to_proof(&proof);
     let last = slots.len() - 1;
     let mut served = Vec::with_capacity(slots.len());
 
     for (index, account_slots) in slots.into_iter().enumerate() {
         if account_slots.is_empty() {
-            return failed(accounts);
+            SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+            return failed(accounts, true);
         }
         let (Some(account_hash), Some(root)) = (accounts.get(index), roots.get(index)) else {
-            return failed(accounts);
+            SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+            return failed(accounts, true);
         };
 
         let hashes: Vec<H256> = account_slots.iter().map(|slot| slot.hash).collect();
@@ -218,14 +255,16 @@ pub async fn request_storage_ranges(
             match verify_range(*root, &start, &hashes, &encoded, &proof) {
                 Ok(should_continue) => should_continue,
                 Err(_) => {
+                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
                     debug!(%peer_id, "snap/2 storage range failed verification");
-                    return failed(accounts);
+                    return failed(accounts, true);
                 }
             }
         } else {
             if verify_range(*root, &start, &hashes, &encoded, &[]).is_err() {
+                SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
                 debug!(%peer_id, "snap/2 storage range failed verification");
-                return failed(accounts);
+                return failed(accounts, true);
             }
             false
         };
@@ -241,6 +280,7 @@ pub async fn request_storage_ranges(
                 .flatten(),
         });
     }
+    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
 
     let unserved = accounts[served.len()..].to_vec();
     StorageRangeOutcome {
@@ -248,5 +288,8 @@ pub async fn request_storage_ranges(
         served,
         unserved,
         verified: true,
+        invalid_proof: false,
+        verified_bytes: wire_bytes,
+        rtt,
     }
 }

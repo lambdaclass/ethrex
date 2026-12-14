@@ -285,6 +285,19 @@ impl PeerConnection {
         message: Message,
         timeout: Duration,
     ) -> Result<Message, PeerConnectionError> {
+        struct CancelGuard {
+            handle: ActorRef<PeerConnectionServer>,
+            id: u64,
+            armed: bool,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.handle.request_timeout(self.id);
+                }
+            }
+        }
+
         let id = message
             .request_id()
             .expect("Cannot wait on request without id");
@@ -294,11 +307,24 @@ impl PeerConnection {
             .outgoing_request(message, Arc::new(oneshot_tx))
             .map_err(|err| PeerConnectionError::InternalError(err.to_string()))?;
 
+        let mut cancel_guard = CancelGuard {
+            handle: self.handle.clone(),
+            id,
+            armed: true,
+        };
+
         // Wait for the response or timeout. This blocks the calling task (and not the ConnectionServer task)
         match tokio::time::timeout(timeout, oneshot_rx).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => Err(PeerConnectionError::RecvError(error.to_string())),
+            Ok(Ok(response)) => {
+                cancel_guard.armed = false;
+                Ok(response)
+            }
+            Ok(Err(error)) => {
+                cancel_guard.armed = false;
+                Err(PeerConnectionError::RecvError(error.to_string()))
+            }
             Err(_timeout) => {
+                cancel_guard.armed = false;
                 // Notify timeout on request id
                 self.handle
                     .request_timeout(id)
@@ -723,16 +749,26 @@ impl PeerConnectionServer {
         match handshake_result {
             Ok((mut established_state, stream, peer_socket)) => {
                 trace!(peer=%established_state.node, "Starting RLPx connection");
-                if let Err(reason) = initialize_connection(
-                    ctx,
-                    &mut established_state,
-                    stream,
-                    peer_socket,
-                    eth_version,
-                    snap_version,
+                // Bound Hello + Status initialization as well so a peer that completes
+                // the cryptographic handshake and then stalls cannot retain outbound dial
+                // permits indefinitely.
+                let init_result = match tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    initialize_connection(
+                        ctx,
+                        &mut established_state,
+                        stream,
+                        peer_socket,
+                        eth_version,
+                        snap_version,
+                    ),
                 )
                 .await
                 {
+                    Ok(res) => res,
+                    Err(_elapsed) => Err(PeerConnectionError::Timeout),
+                };
+                if let Err(reason) = init_result {
                     match &reason {
                         PeerConnectionError::NoMatchingCapabilities
                         | PeerConnectionError::HandshakeError(_) => {
@@ -1268,9 +1304,9 @@ where
         .cloned()
         .collect();
 
-    let Some(session_id) = state
+    let session_id = match state
         .peer_table
-        .new_connected_peer(
+        .try_register_connected_peer(
             state.node.clone(),
             connection.clone(),
             state.connection_id,
@@ -1280,8 +1316,14 @@ where
             state.is_inbound,
         )
         .await?
-    else {
-        return Err(PeerConnectionError::AlreadyConnected);
+    {
+        crate::peer_table::RegisterPeerOutcome::Registered(session_id) => session_id,
+        crate::peer_table::RegisterPeerOutcome::AlreadyConnected => {
+            return Err(PeerConnectionError::AlreadyConnected);
+        }
+        crate::peer_table::RegisterPeerOutcome::TooManyPeers => {
+            return Err(PeerConnectionError::TooManyPeers);
+        }
     };
     state.broadcaster_session_id = Some(session_id);
     if let Err(e) = state

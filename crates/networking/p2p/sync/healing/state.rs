@@ -29,8 +29,9 @@ use crate::{
     rlpx::p2p::SNAP1_ONLY_CAPABILITIES,
     snap::{
         SnapError,
+        client::request_state_trienodes_tuned,
         constants::{HEALING_QUEUE_SOFT_LIMIT, NODE_BATCH_SIZE, SHOW_PROGRESS_INTERVAL_DURATION},
-        request_state_trienodes,
+        telemetry::SNAP_TELEMETRY,
     },
     sync::{AccountStorageRoots, SyncError, code_collector::CodeHashCollector},
     utils::current_unix_time,
@@ -143,10 +144,12 @@ async fn heal_state_trie(
     let mut db_joinset = tokio::task::JoinSet::new();
 
     // channel to send the tasks to the peers
-    let (task_sender, mut task_receiver) =
-        tokio::sync::mpsc::channel::<(H256, Result<Vec<Node>, SnapError>, Vec<RequestMetadata>)>(
-            1000,
-        );
+    let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<(
+        H256,
+        Result<(Vec<Node>, u64), SnapError>,
+        Duration,
+        Vec<RequestMetadata>,
+    )>(1000);
     // Contains both nodes and their corresponding paths to heal
     let mut nodes_to_heal = Vec::new();
 
@@ -199,11 +202,11 @@ async fn heal_state_trie(
         if res.is_err() {
             empty_try_recv += 1;
         }
-        if let Ok((peer_id, response, batch)) = res {
+        if let Ok((peer_id, response, rtt, batch)) = res {
             inflight_tasks -= 1;
             match response {
                 // If the peers responded with nodes, add them to the nodes_to_heal vector
-                Ok(nodes) => {
+                Ok((nodes, verified_bytes)) => {
                     for (node, meta) in nodes.iter().zip(batch.iter()) {
                         if let Node::Leaf(node) = node {
                             let account = AccountState::decode(&node.value)?;
@@ -235,13 +238,30 @@ async fn heal_state_trie(
                         .count() as u64;
                     nodes_to_heal.push((nodes, batch));
                     downloads_success += 1;
+                    peers.snap_scheduler.record_success(
+                        peer_id,
+                        verified_bytes,
+                        rtt,
+                        Instant::now(),
+                    );
+                    SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
                     peers.peer_table.record_success(peer_id)?;
                 }
                 // If the peers failed to respond, reschedule the task by adding the batch to the paths vector
-                Err(_) => {
+                Err(err) => {
                     paths.extend(batch.into_iter().map(DepthOrderedMetadata));
                     downloads_fail += 1;
-                    peers.peer_table.record_failure(peer_id)?;
+                    if matches!(err, SnapError::InvalidHash) {
+                        peers
+                            .snap_scheduler
+                            .record_invalid_proof(peer_id, Instant::now());
+                        peers.peer_table.record_critical_failure(peer_id)?;
+                    } else {
+                        peers
+                            .snap_scheduler
+                            .record_timeout_or_empty(peer_id, rtt, Instant::now());
+                        peers.peer_table.record_failure(peer_id)?;
+                    }
                 }
             }
         }
@@ -276,9 +296,8 @@ async fn heal_state_trie(
                             .unwrap_or_default(),
                         longest_path_seen,
                     );
-                    let Some((peer_id, connection, permit)) = peers
-                        .peer_table
-                        .get_best_peer(SNAP1_ONLY_CAPABILITIES.to_vec())
+                    let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+                        .select_snap_peer(&SNAP1_ONLY_CAPABILITIES)
                         .await
                         .inspect_err(|err| {
                             debug!(err=?err, "Error requesting a peer to perform state healing")
@@ -303,7 +322,9 @@ async fn heal_state_trie(
                         }
 
                         // Sleep a bit to avoid busy polling
+                        let wait_start = Instant::now();
                         tokio::time::sleep(Duration::from_millis(10)).await;
+                        SNAP_TELEMETRY.record_wait_peer(wait_start.elapsed());
                         continue;
                     };
 
@@ -311,12 +332,21 @@ async fn heal_state_trie(
                     inflight_tasks += 1;
 
                     tokio::spawn(async move {
+                        let started = Instant::now();
                         // TODO: check errors to determine whether the current block is stale
-                        let response =
-                            request_state_trienodes(connection, permit, state_root, batch.clone())
-                                .await;
+                        let response = request_state_trienodes_tuned(
+                            connection,
+                            permit,
+                            state_root,
+                            batch.clone(),
+                            tuning.response_bytes,
+                            tuning.timeout,
+                        )
+                        .await;
+                        drop(sched_guard);
+                        let rtt = started.elapsed();
                         // TODO: add error handling
-                        tx.send((peer_id, response, batch)).await.inspect_err(
+                        tx.send((peer_id, response, rtt, batch)).await.inspect_err(
                             |err| debug!(error=?err, "Failed to send state trie nodes response"),
                         )
                     });
@@ -365,7 +395,9 @@ async fn heal_state_trie(
                 let trie_db = store.open_direct_state_trie(EMPTY_TRIE_HASH)?;
                 let db = trie_db.db();
                 // PERF: use put_batch_no_alloc (note that it needs to remove nodes too)
+                let write_start = Instant::now();
                 db.put_batch(encoded_to_write.into_iter().collect())?;
+                SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
                 Ok(())
             });
         }

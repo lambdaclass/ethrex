@@ -4,7 +4,7 @@ use crate::{
     metrics::{CurrentStepValue, METRICS},
     peer_table::{
         PeerData, PeerDiagnostics, PeerTable, PeerTableServerProtocol as _, RequestPermit,
-        SelectedPeer,
+        SelectedPeer, SnapHedgeSelection, SnapPeerSelection,
     },
     rlpx::{
         connection::server::PeerConnection,
@@ -47,7 +47,10 @@ pub use crate::snap::constants::{
 };
 
 // Re-export snap client types for backward compatibility
+use crate::snap::peer_scheduler::SnapPeerScheduler;
+use crate::snap::telemetry::SNAP_TELEMETRY;
 pub use crate::snap::{DumpError, RequestMetadata, RequestStorageTrieNodesError, SnapError};
+use ethrex_rlp::encode::RLPEncode as _;
 
 /// An abstraction over the [Kademlia] containing logic to make requests to peers
 #[derive(Debug, Clone)]
@@ -60,6 +63,9 @@ pub struct PeerHandler {
     /// guessing a block number that any peer — including one on a different chain with
     /// the same history (e.g. a shadowfork's parent network) — may answer.
     pub latest_fcu_head: Arc<tokio::sync::Mutex<H256>>,
+    /// Adaptive throughput- and latency-ranked peer scheduler shared across all snap sync
+    /// phases and handler clones.
+    pub snap_scheduler: Arc<SnapPeerScheduler>,
 }
 
 pub enum BlockRequestOrder {
@@ -164,7 +170,40 @@ impl PeerHandler {
             peer_table,
             initiator,
             latest_fcu_head: Arc::new(tokio::sync::Mutex::new(H256::zero())),
+            snap_scheduler: Arc::new(SnapPeerScheduler::new()),
         }
+    }
+
+    /// Select the highest-ranked eligible snap peer using [`SnapPeerScheduler`],
+    /// returning its connection, permits, and adaptive request tuning.
+    pub async fn select_snap_peer(
+        &self,
+        capabilities: &[Capability],
+    ) -> Result<Option<SnapPeerSelection>, PeerHandlerError> {
+        Ok(self
+            .peer_table
+            .get_snap_peer(
+                capabilities.to_vec(),
+                Arc::clone(&self.snap_scheduler),
+                Vec::new(),
+            )
+            .await?)
+    }
+
+    /// Select a strictly higher-ranked peer than `primary_peer` to hedge a lingering snap request.
+    pub async fn select_snap_hedge_peer(
+        &self,
+        capabilities: &[Capability],
+        primary_peer: H256,
+    ) -> Result<Option<SnapHedgeSelection>, PeerHandlerError> {
+        Ok(self
+            .peer_table
+            .get_snap_hedge_peer(
+                capabilities.to_vec(),
+                Arc::clone(&self.snap_scheduler),
+                primary_peer,
+            )
+            .await?)
     }
 
     /// Returns a random node id and the channel ends to an active peer connection that supports the given capability
@@ -984,6 +1023,12 @@ impl PeerHandler {
                 Ok(RLPxMessage::Snap2BlockAccessLists(Snap2BlockAccessLists { id, bals }))
                     if id == request_id =>
                 {
+                    let bal_bytes: u64 = bals
+                        .iter()
+                        .filter_map(|opt| opt.as_ref())
+                        .map(|bal| bal.length() as u64)
+                        .sum();
+                    SNAP_TELEMETRY.record_verified_network_bytes(bal_bytes);
                     return Ok(Some((bals, peer_id)));
                 }
                 _ => {

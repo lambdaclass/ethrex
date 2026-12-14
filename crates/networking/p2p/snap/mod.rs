@@ -16,7 +16,9 @@ pub mod async_fs;
 pub mod client;
 pub mod constants;
 pub mod error;
+pub mod peer_scheduler;
 mod server;
+pub mod telemetry;
 
 use bytes::Bytes;
 

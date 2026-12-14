@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ethrex_blockchain::Blockchain;
 use ethrex_common::types::{AccountState, BlockHeader};
@@ -40,6 +40,7 @@ use crate::snap::{
         MAX_PENDING_ACCOUNTS_FOR_HEALING_FALLBACK, MAX_STORAGE_RANGE_REQUEST_ATTEMPTS,
         MIN_FULL_BLOCKS, MISSING_SLOTS_PERCENTAGE, PIVOT_DISTANCE, SECONDS_PER_BLOCK, SNAP_LIMIT,
     },
+    telemetry::{SNAP_TELEMETRY, SnapTelemetrySnapshot},
 };
 use crate::sync::backfill::reconcile_frontier;
 use crate::sync::bal_healing::advance_state_via_bals;
@@ -786,6 +787,8 @@ async fn snap_sync_with_history(
         None
     };
 
+    let sync_start = Instant::now();
+    let telemetry_start = SNAP_TELEMETRY.snapshot();
     let sync_result = snap1_download_and_heal(
         peers,
         scratch_store.as_ref().unwrap_or(store),
@@ -831,8 +834,10 @@ async fn snap_sync_with_history(
         }
 
         diagnostics.write().await.current_phase = "ethrexdb_ingestion".to_string();
-        let ingest_res =
-            ingest_healed_trie_to_inline_merkle_v2(store.clone(), trie_store, &pivot_header).await;
+        let ingest_res = {
+            let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
+            ingest_healed_trie_to_inline_merkle_v2(store.clone(), trie_store, &pivot_header).await
+        };
         if let Err(err) = ingest_res {
             cleanup_scratch_dir(&scratch_dir).await;
             return Err(err);
@@ -846,10 +851,16 @@ async fn snap_sync_with_history(
 
         let finalize_res = finalize_snap_sync_canonical(store, &pivot_header, datadir, true).await;
         cleanup_scratch_dir(&scratch_dir).await;
+        if finalize_res.is_ok() {
+            log_snap_sync_complete_telemetry("snap/1", &telemetry_start, sync_start.elapsed());
+        }
         return finalize_res;
     }
 
-    store.generate_flatkeyvalue()?;
+    {
+        let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
+        store.generate_flatkeyvalue()?;
+    }
     blockchain.clear_flat_state_cache();
 
     debug_assert!(validate_state_root(store.clone(), pivot_header.state_root).await);
@@ -866,7 +877,36 @@ async fn snap_sync_with_history(
         datadir,
         diagnostics,
     )
-    .await
+    .await?;
+
+    log_snap_sync_complete_telemetry("snap/1", &telemetry_start, sync_start.elapsed());
+    Ok(())
+}
+
+fn log_snap_sync_complete_telemetry(
+    protocol: &'static str,
+    telemetry_start: &SnapTelemetrySnapshot,
+    elapsed: Duration,
+) {
+    let final_report = SNAP_TELEMETRY
+        .snapshot()
+        .report_since(telemetry_start, elapsed);
+    info!(
+        protocol,
+        elapsed_ms = elapsed.as_millis() as u64,
+        network_bytes_per_sec = final_report.network_bytes_per_sec,
+        unique_verified_slots_per_sec = final_report.unique_verified_slots_per_sec,
+        persisted_slots_per_sec = final_report.persisted_slots_per_sec,
+        shared_root_dedup_slots = final_report.shared_root_dedup_slots,
+        wait_peer_ms = final_report.wait_peer_ms,
+        verify_cpu_ms = final_report.verify_cpu_ms,
+        disk_write_ms = final_report.disk_write_ms,
+        rebuild_ms = final_report.rebuild_ms,
+        healing_ms = final_report.healing_ms,
+        hedges_triggered = final_report.hedges_triggered,
+        hedges_won = final_report.hedges_won,
+        "Snap sync complete separated telemetry summary"
+    );
 }
 
 async fn cleanup_scratch_dir(dir: &Path) {
@@ -1118,6 +1158,7 @@ async fn snap1_download_and_heal(
             .current_step
             .set(CurrentStepValue::InsertingAccountRanges);
         let build_accounts = async {
+            let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
             let root =
                 insert_accounts(state_store.clone(), account_state_snapshots_dir, datadir).await?;
             *METRICS.account_tries_insert_end_time.lock().await = Some(SystemTime::now());
@@ -1174,17 +1215,20 @@ async fn snap1_download_and_heal(
             }
             // heal_state_trie_wrap returns false if we ran out of time before fully healing the trie
             // We just need to update the pivot and start again
-            if !heal_state_trie_wrap(
-                pivot_header.state_root,
-                state_store.clone(),
-                peers,
-                calculate_staleness_timestamp(pivot_header.timestamp),
-                &mut state_leafs_healed,
-                &mut storage_accounts,
-                code_hash_collector,
-            )
-            .await?
-            {
+            let healed_state = {
+                let _heal_timer = SNAP_TELEMETRY.time_healing();
+                heal_state_trie_wrap(
+                    pivot_header.state_root,
+                    state_store.clone(),
+                    peers,
+                    calculate_staleness_timestamp(pivot_header.timestamp),
+                    &mut state_leafs_healed,
+                    &mut storage_accounts,
+                    code_hash_collector,
+                )
+                .await?
+            };
+            if !healed_state {
                 continue;
             };
 
@@ -1290,16 +1334,19 @@ async fn snap1_download_and_heal(
         };
 
         if let Some(base) = catchup_base {
-            match advance_state_via_bals(
-                code_store,
-                state_store,
-                peers,
-                base,
-                pivot_header.hash(),
-                diagnostics,
-            )
-            .await
-            {
+            let bal_res = {
+                let _heal_timer = SNAP_TELEMETRY.time_healing();
+                advance_state_via_bals(
+                    code_store,
+                    state_store,
+                    peers,
+                    base,
+                    pivot_header.hash(),
+                    diagnostics,
+                )
+                .await
+            };
+            match bal_res {
                 // Step 7: the replayed span must reproduce the pivot's state root.
                 Ok(new_root) if new_root == pivot_header.state_root => {
                     completed_pivot = Some(pivot_header.clone());
@@ -1330,29 +1377,35 @@ async fn snap1_download_and_heal(
             }
         }
 
-        healing_done = heal_state_trie_wrap(
-            pivot_header.state_root,
-            state_store.clone(),
-            peers,
-            calculate_staleness_timestamp(pivot_header.timestamp),
-            &mut global_state_leafs_healed,
-            &mut storage_accounts,
-            code_hash_collector,
-        )
-        .await?;
+        healing_done = {
+            let _heal_timer = SNAP_TELEMETRY.time_healing();
+            heal_state_trie_wrap(
+                pivot_header.state_root,
+                state_store.clone(),
+                peers,
+                calculate_staleness_timestamp(pivot_header.timestamp),
+                &mut global_state_leafs_healed,
+                &mut storage_accounts,
+                code_hash_collector,
+            )
+            .await?
+        };
         if !healing_done {
             continue;
         }
-        healing_done = heal_storage_trie(
-            pivot_header.state_root,
-            &storage_accounts,
-            peers,
-            state_store.clone(),
-            HashMap::new(),
-            calculate_staleness_timestamp(pivot_header.timestamp),
-            &mut global_storage_leafs_healed,
-        )
-        .await?;
+        healing_done = {
+            let _heal_timer = SNAP_TELEMETRY.time_healing();
+            heal_storage_trie(
+                pivot_header.state_root,
+                &storage_accounts,
+                peers,
+                state_store.clone(),
+                HashMap::new(),
+                calculate_staleness_timestamp(pivot_header.timestamp),
+                &mut global_storage_leafs_healed,
+            )
+            .await?
+        };
         if healing_done {
             // The state now matches this pivot in full, so it can anchor the next replay.
             completed_pivot = Some(pivot_header.clone());
@@ -1380,6 +1433,8 @@ async fn snap2_sync(
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
+    let sync_start = Instant::now();
+    let telemetry_start = SNAP_TELEMETRY.snapshot();
     info!(
         pivot = pivot_header.number,
         "Starting snap/2 state sync (BAL-based, no trie healing)"
@@ -1432,8 +1487,12 @@ async fn snap2_sync(
 
         diagnostics.write().await.current_phase = "snap2_reconstruction".to_string();
         *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
-        if let Err(err) = reconstruct_and_verify_staged_pivot(store, &flat, &pivot_header).await {
-            return Err(discard_partial_state(flat, datadir, err).await);
+        {
+            let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
+            if let Err(err) = reconstruct_and_verify_staged_pivot(store, &flat, &pivot_header).await
+            {
+                return Err(discard_partial_state(flat, datadir, err).await);
+            }
         }
         *METRICS.heal_end_time.lock().await = Some(SystemTime::now());
         diagnostics.write().await.snap2_reconstructed_block = Some(pivot_header.number);
@@ -1441,19 +1500,26 @@ async fn snap2_sync(
         blockchain.clear_flat_state_cache();
         finalize_snap_sync_canonical(store, &pivot_header, datadir, true).await?;
         flat.destroy().await?;
+        log_snap_sync_complete_telemetry("snap/2", &telemetry_start, sync_start.elapsed());
         return Ok(());
     }
 
     diagnostics.write().await.current_phase = "snap2_reconstruction".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
-    if let Err(err) = reconstruct_and_verify_staged_pivot(store, &flat, &pivot_header).await {
-        return Err(discard_partial_state(flat, datadir, err).await);
+    {
+        let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
+        if let Err(err) = reconstruct_and_verify_staged_pivot(store, &flat, &pivot_header).await {
+            return Err(discard_partial_state(flat, datadir, err).await);
+        }
     }
     *METRICS.heal_end_time.lock().await = Some(SystemTime::now());
     diagnostics.write().await.snap2_reconstructed_block = Some(pivot_header.number);
 
     flat.destroy().await?;
-    store.generate_flatkeyvalue()?;
+    {
+        let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
+        store.generate_flatkeyvalue()?;
+    }
     blockchain.clear_flat_state_cache();
 
     finish_snap_sync(
@@ -1465,7 +1531,10 @@ async fn snap2_sync(
         datadir,
         diagnostics,
     )
-    .await
+    .await?;
+
+    log_snap_sync_complete_telemetry("snap/2", &telemetry_start, sync_start.elapsed());
+    Ok(())
 }
 
 /// Throw away everything a failed snap/2 attempt downloaded, and return the

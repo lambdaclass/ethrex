@@ -10,13 +10,20 @@ use crate::{
     rlpx::{
         connection::server::PeerConnection,
         error::PeerConnectionError,
-        p2p::SUPPORTED_SNAP_CAPABILITIES,
+        p2p::{Capability, SUPPORTED_SNAP_CAPABILITIES},
         snap::{
             AccountRange, AccountRangeUnit, ByteCodes, GetAccountRange, GetByteCodes,
             GetStorageRanges, GetTrieNodes, StorageRanges, TrieNodes,
         },
     },
-    snap::{async_fs, constants::*, encodable_to_proof, error::SnapError},
+    snap::{
+        async_fs,
+        constants::*,
+        encodable_to_proof,
+        error::SnapError,
+        peer_scheduler::{MAX_ADAPTIVE_STORAGE_BATCH, PeerRequestTuning, SnapInFlightGuard},
+        telemetry::SNAP_TELEMETRY,
+    },
     sync::{
         AccountStorageRoots, SnapBlockSyncState, block_is_stale, code_collector::CodeHashCollector,
         update_pivot,
@@ -39,12 +46,322 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
     sync::atomic::Ordering,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tracing::{debug, error, trace, warn};
 
 // Re-export DumpError from error module
 pub use super::error::DumpError;
+
+/// Verification failure classification for hedged snap responses.
+#[derive(Debug, Clone, Copy)]
+enum VerifyFailure {
+    TimeoutOrEmpty,
+    InvalidProof,
+}
+
+/// Verified outcome of a snap wire request after optional straggler hedging.
+struct VerifiedHedgeOutcome<T> {
+    peer_id: H256,
+    result: Result<T, VerifyFailure>,
+    verified_bytes: u64,
+    rtt: Duration,
+}
+
+/// Classification of a verified/unverified snap worker response for scheduler feedback.
+#[derive(Debug, Clone, Copy)]
+enum WorkerOutcome {
+    Verified { verified_bytes: u64, rtt: Duration },
+    TimeoutOrEmpty { rtt: Duration },
+    InvalidProof,
+}
+
+fn record_immediate_failure(
+    peers: &PeerHandler,
+    peer_id: H256,
+    failure: VerifyFailure,
+    rtt: Duration,
+) {
+    let now = Instant::now();
+    match failure {
+        VerifyFailure::TimeoutOrEmpty => {
+            peers
+                .snap_scheduler
+                .record_timeout_or_empty(peer_id, rtt, now);
+            let _ = peers.peer_table.record_failure(peer_id);
+        }
+        VerifyFailure::InvalidProof => {
+            peers.snap_scheduler.record_invalid_proof(peer_id, now);
+            let _ = peers.peer_table.record_critical_failure(peer_id);
+        }
+    }
+}
+
+/// Sends a snap wire request to the selected primary peer with its adaptive timeout and
+/// byte budget. If the request lingers past `primary_tuning.hedge_after`, speculatively
+/// dispatches a duplicate request to a strictly higher-ranked peer (bounded globally by
+/// `SnapPeerScheduler`). The losing future is only cancelled AFTER the winning response
+/// cryptographically verifies, so a fast malformed response can never sabotage an honest peer.
+#[allow(clippy::too_many_arguments)]
+async fn send_hedged_snap_request<T, F, V>(
+    peers: &PeerHandler,
+    capabilities: &[Capability],
+    primary_peer_id: H256,
+    mut primary_conn: PeerConnection,
+    primary_permit: RequestPermit,
+    primary_guard: SnapInFlightGuard,
+    primary_tuning: PeerRequestTuning,
+    build_request: F,
+    verify_response: V,
+) -> VerifiedHedgeOutcome<T>
+where
+    F: Fn(u64, u64) -> RLPxMessage,
+    V: Fn(RLPxMessage) -> Result<(T, u64), VerifyFailure>,
+{
+    let primary_start = Instant::now();
+    let primary_req = build_request(rand::random(), primary_tuning.response_bytes);
+    let primary_fut = primary_conn.outgoing_request(primary_req, primary_tuning.timeout);
+    tokio::pin!(primary_fut);
+
+    // Fast path: most healthy requests finish before the P95-based hedge threshold.
+    let early = tokio::select! {
+        res = &mut primary_fut => Some(res),
+        _ = tokio::time::sleep(primary_tuning.hedge_after) => None,
+    };
+    if let Some(response) = early {
+        drop(primary_permit);
+        drop(primary_guard);
+        let rtt = primary_start.elapsed();
+        return match response {
+            Ok(msg) => match verify_response(msg) {
+                Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
+                    peer_id: primary_peer_id,
+                    result: Ok(val),
+                    verified_bytes,
+                    rtt,
+                },
+                Err(failure) => VerifiedHedgeOutcome {
+                    peer_id: primary_peer_id,
+                    result: Err(failure),
+                    verified_bytes: 0,
+                    rtt,
+                },
+            },
+            Err(_) => VerifiedHedgeOutcome {
+                peer_id: primary_peer_id,
+                result: Err(VerifyFailure::TimeoutOrEmpty),
+                verified_bytes: 0,
+                rtt,
+            },
+        };
+    }
+
+    // Straggler path: try to hedge onto a strictly higher-ranked peer.
+    let hedge_selection = peers
+        .select_snap_hedge_peer(capabilities, primary_peer_id)
+        .await
+        .ok()
+        .flatten();
+
+    let Some((
+        hedge_peer_id,
+        mut hedge_conn,
+        hedge_permit,
+        hedge_tuning,
+        hedge_guard,
+        _hedge_cap_guard,
+    )) = hedge_selection
+    else {
+        let response = primary_fut.await;
+        drop(primary_permit);
+        drop(primary_guard);
+        let rtt = primary_start.elapsed();
+        return match response {
+            Ok(msg) => match verify_response(msg) {
+                Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
+                    peer_id: primary_peer_id,
+                    result: Ok(val),
+                    verified_bytes,
+                    rtt,
+                },
+                Err(failure) => VerifiedHedgeOutcome {
+                    peer_id: primary_peer_id,
+                    result: Err(failure),
+                    verified_bytes: 0,
+                    rtt,
+                },
+            },
+            Err(_) => VerifiedHedgeOutcome {
+                peer_id: primary_peer_id,
+                result: Err(VerifyFailure::TimeoutOrEmpty),
+                verified_bytes: 0,
+                rtt,
+            },
+        };
+    };
+
+    SNAP_TELEMETRY.record_hedge_triggered();
+    let hedge_start = Instant::now();
+    let hedge_req = build_request(rand::random(), hedge_tuning.response_bytes);
+    let hedge_fut = hedge_conn.outgoing_request(hedge_req, hedge_tuning.timeout);
+    tokio::pin!(hedge_fut);
+
+    enum FirstFinished {
+        Primary(Result<RLPxMessage, PeerConnectionError>),
+        Hedge(Result<RLPxMessage, PeerConnectionError>),
+    }
+
+    let first = tokio::select! {
+        res = &mut primary_fut => FirstFinished::Primary(res),
+        res = &mut hedge_fut => FirstFinished::Hedge(res),
+    };
+
+    match first {
+        FirstFinished::Primary(primary_res) => {
+            let primary_rtt = primary_start.elapsed();
+            drop(primary_permit);
+            drop(primary_guard);
+            let primary_verified = match primary_res {
+                Ok(msg) => verify_response(msg),
+                Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
+            };
+            match primary_verified {
+                Ok((val, verified_bytes)) => {
+                    drop(hedge_permit);
+                    drop(hedge_guard);
+                    VerifiedHedgeOutcome {
+                        peer_id: primary_peer_id,
+                        result: Ok(val),
+                        verified_bytes,
+                        rtt: primary_rtt,
+                    }
+                }
+                Err(failure) => {
+                    // Primary failed or sent invalid data; penalize it immediately and await hedge.
+                    record_immediate_failure(peers, primary_peer_id, failure, primary_rtt);
+                    let hedge_res = hedge_fut.await;
+                    let hedge_rtt = hedge_start.elapsed();
+                    drop(hedge_permit);
+                    drop(hedge_guard);
+                    match hedge_res {
+                        Ok(msg) => match verify_response(msg) {
+                            Ok((val, verified_bytes)) => {
+                                SNAP_TELEMETRY.record_hedge_won();
+                                VerifiedHedgeOutcome {
+                                    peer_id: hedge_peer_id,
+                                    result: Ok(val),
+                                    verified_bytes,
+                                    rtt: hedge_rtt,
+                                }
+                            }
+                            Err(h_failure) => VerifiedHedgeOutcome {
+                                peer_id: hedge_peer_id,
+                                result: Err(h_failure),
+                                verified_bytes: 0,
+                                rtt: hedge_rtt,
+                            },
+                        },
+                        Err(_) => VerifiedHedgeOutcome {
+                            peer_id: hedge_peer_id,
+                            result: Err(VerifyFailure::TimeoutOrEmpty),
+                            verified_bytes: 0,
+                            rtt: hedge_rtt,
+                        },
+                    }
+                }
+            }
+        }
+        FirstFinished::Hedge(hedge_res) => {
+            let hedge_rtt = hedge_start.elapsed();
+            drop(hedge_permit);
+            drop(hedge_guard);
+            let hedge_verified = match hedge_res {
+                Ok(msg) => verify_response(msg),
+                Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
+            };
+            match hedge_verified {
+                Ok((val, verified_bytes)) => {
+                    // Verified hedge beat the lingering primary; cancel primary and nudge its RTT.
+                    drop(primary_permit);
+                    drop(primary_guard);
+                    peers.snap_scheduler.record_straggler_preempted(
+                        primary_peer_id,
+                        primary_start.elapsed(),
+                        Instant::now(),
+                    );
+                    SNAP_TELEMETRY.record_hedge_won();
+                    VerifiedHedgeOutcome {
+                        peer_id: hedge_peer_id,
+                        result: Ok(val),
+                        verified_bytes,
+                        rtt: hedge_rtt,
+                    }
+                }
+                Err(h_failure) => {
+                    // Hedge failed or sent invalid data; quarantine/penalize hedge and keep primary!
+                    record_immediate_failure(peers, hedge_peer_id, h_failure, hedge_rtt);
+                    let primary_res = primary_fut.await;
+                    let primary_rtt = primary_start.elapsed();
+                    drop(primary_permit);
+                    drop(primary_guard);
+                    match primary_res {
+                        Ok(msg) => match verify_response(msg) {
+                            Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
+                                peer_id: primary_peer_id,
+                                result: Ok(val),
+                                verified_bytes,
+                                rtt: primary_rtt,
+                            },
+                            Err(p_failure) => VerifiedHedgeOutcome {
+                                peer_id: primary_peer_id,
+                                result: Err(p_failure),
+                                verified_bytes: 0,
+                                rtt: primary_rtt,
+                            },
+                        },
+                        Err(_) => VerifiedHedgeOutcome {
+                            peer_id: primary_peer_id,
+                            result: Err(VerifyFailure::TimeoutOrEmpty),
+                            verified_bytes: 0,
+                            rtt: primary_rtt,
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn record_worker_feedback(
+    peers: &PeerHandler,
+    peer_id: H256,
+    outcome: WorkerOutcome,
+) -> Result<(), SnapError> {
+    let now = Instant::now();
+    match outcome {
+        WorkerOutcome::Verified {
+            verified_bytes,
+            rtt,
+        } => {
+            peers
+                .snap_scheduler
+                .record_success(peer_id, verified_bytes, rtt, now);
+            SNAP_TELEMETRY.record_verified_network_bytes(verified_bytes);
+            peers.peer_table.record_success(peer_id)?;
+        }
+        WorkerOutcome::TimeoutOrEmpty { rtt } => {
+            peers
+                .snap_scheduler
+                .record_timeout_or_empty(peer_id, rtt, now);
+            peers.peer_table.record_failure(peer_id)?;
+        }
+        WorkerOutcome::InvalidProof => {
+            peers.snap_scheduler.record_invalid_proof(peer_id, now);
+            peers.peer_table.record_critical_failure(peer_id)?;
+        }
+    }
+    Ok(())
+}
 
 /// When all work is in flight, wait for a response instead of repeatedly
 /// asking the peer-table actor for a permit we would immediately drop.
@@ -232,7 +549,10 @@ async fn write_verified_storage(
         // Preserve write order within an account. Deferred parents must
         // follow invalidations from all fragments in this batch.
         batch.updates.sort_by_key(|(account, _)| *account);
+        let write_start = Instant::now();
         store.write_storage_trie_nodes_batch(batch.updates).await?;
+        SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
+        SNAP_TELEMETRY.record_persisted_slots(batch.slots as u64);
         METRICS.storage_leaves_inserted.inc_by(batch.slots as u64);
     }
     *METRICS.storage_tries_insert_end_time.lock().await = Some(SystemTime::now());
@@ -243,6 +563,7 @@ struct StorageTaskResult {
     start_index: usize,
     account_storages: Vec<VerifiedStorage>,
     peer_id: H256,
+    outcome: WorkerOutcome,
     remaining_start: usize,
     remaining_end: usize,
     remaining_hash_range: (H256, Option<H256>),
@@ -290,18 +611,26 @@ struct StorageGroup {
 
 /// Collect in address order. Only shared roots need sorting. Preserve the
 /// original descending fanout and ascending first-address tie break.
+/// Accounts whose resolved storage root is `EMPTY_TRIE_HASH` (e.g. cleared after
+/// state healing) are returned separately so they are dropped before dispatch —
+/// snap/1 servers omit empty-root accounts, which would shift bulk responses.
 fn group_storage_accounts(
     roots: &AccountStorageRoots,
     mut lookup: impl FnMut(H256) -> Result<H256, SnapError>,
-) -> Result<(Vec<StorageGroup>, bool), SnapError> {
+) -> Result<(Vec<StorageGroup>, bool, Vec<H256>), SnapError> {
     let mut has_intervals = false;
+    let mut empty_accounts = Vec::new();
     let mut groups = IndexMap::<H256, StorageOwners>::new();
     for (&account, (known_root, intervals)) in &roots.accounts_with_storage_root {
-        has_intervals |= !intervals.is_empty();
         let root = match known_root {
             Some(root) => *root,
             None => lookup(account)?,
         };
+        if root == *EMPTY_TRIE_HASH {
+            empty_accounts.push(account);
+            continue;
+        }
+        has_intervals |= !intervals.is_empty();
         groups
             .entry(root)
             .and_modify(|owners| owners.push(account))
@@ -320,7 +649,7 @@ fn group_storage_accounts(
     let shared_count = shared.len();
     ordered.extend(shared);
     ordered.rotate_right(shared_count);
-    Ok((ordered, has_intervals))
+    Ok((ordered, has_intervals, empty_accounts))
 }
 
 // A pivot change can make another account the first owner of a shared
@@ -447,8 +776,13 @@ pub(crate) async fn download_account_ranges(
     async_fs::ensure_dir_exists(account_state_snapshots_dir).await?;
 
     // channel to send the tasks to the peers
-    let (task_sender, mut task_receiver) =
-        tokio::sync::mpsc::channel::<(Vec<AccountRangeUnit>, H256, Option<(H256, H256)>)>(1000);
+    struct AccountTaskResult {
+        accounts: Vec<AccountRangeUnit>,
+        peer_id: H256,
+        outcome: WorkerOutcome,
+        chunk_left: Option<(H256, H256)>,
+    }
+    let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<AccountTaskResult>(1000);
 
     debug!("Starting to download account ranges from peers");
 
@@ -457,6 +791,7 @@ pub(crate) async fn download_account_ranges(
     let mut serving_peers = std::collections::HashSet::new();
     let mut window = tokio::time::Instant::now();
     let mut window_start = 0;
+    let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
     let mut failed_ranges = 0u64;
     let mut completed_tasks = 0;
     let mut chunk_file = 0;
@@ -495,7 +830,12 @@ pub(crate) async fn download_account_ranges(
             }
             let path = get_account_state_snapshot_file(account_state_snapshots_dir, chunk_file);
             let batch = std::mem::take(&mut chunk);
-            write_set.spawn_blocking(move || dump_accounts_to_file(&path, batch));
+            write_set.spawn_blocking(move || {
+                let write_start = Instant::now();
+                let res = dump_accounts_to_file(&path, batch);
+                SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
+                res
+            });
             chunk_file += 1;
         }
         if done {
@@ -512,35 +852,67 @@ pub(crate) async fn download_account_ranges(
                 .store(downloaded_count, Ordering::Relaxed);
             last_update = SystemTime::now();
             if window.elapsed() >= Duration::from_secs(10) {
-                let secs = window.elapsed().as_secs_f64();
+                let elapsed = window.elapsed();
+                let secs = elapsed.as_secs_f64();
                 let snap_peers = peers
                     .peer_table
                     .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
                     .await
                     .ok();
+                let telemetry_now = SNAP_TELEMETRY.snapshot();
+                let report = telemetry_now.report_since(&telemetry_window_start, elapsed);
+                let sched = peers.snap_scheduler.summary(Instant::now());
                 tracing::info!(
                     ?snap_peers,
                     serving_peers = serving_peers.len(),
+                    proven_peers = sched.proven_peers,
+                    cooled_down_peers = sched.cooled_down_peers,
+                    banned_peers = sched.banned_peers,
+                    top_peer_bps = sched.top_peer_bps,
+                    median_rtt_ms = sched.median_rtt_ms,
                     failed_ranges,
                     verified_accounts_per_sec =
                         ((downloaded_count - window_start) as f64 / secs) as u64,
+                    network_bytes_per_sec = report.network_bytes_per_sec,
+                    unique_verified_slots_per_sec = report.unique_verified_slots_per_sec,
+                    persisted_slots_per_sec = report.persisted_slots_per_sec,
+                    shared_root_dedup_slots = report.shared_root_dedup_slots,
+                    wait_peer_ms = report.wait_peer_ms,
+                    verify_cpu_ms = report.verify_cpu_ms,
+                    disk_write_ms = report.disk_write_ms,
+                    rebuild_ms = report.rebuild_ms,
+                    healing_ms = report.healing_ms,
+                    hedges_triggered = report.hedges_triggered,
+                    hedges_won = report.hedges_won,
                     waiting_ranges = tasks_queue_not_started.len(),
                     writers = write_set.len(),
                     "Snap account download over the last interval"
                 );
                 serving_peers.clear();
                 window_start = downloaded_count;
+                telemetry_window_start = telemetry_now;
                 window = tokio::time::Instant::now();
                 failed_ranges = 0;
             }
         }
 
-        if let Some((accounts, peer_id, chunk_start_end)) = next_response(
+        let waiting_on_peers = tasks_queue_not_started.is_empty() || peers_busy;
+        let wait_start = waiting_on_peers.then(Instant::now);
+        let next = next_response(
             &mut task_receiver,
             tasks_queue_not_started.is_empty(),
             peers_busy,
         )
-        .await
+        .await;
+        if let Some(started) = wait_start {
+            SNAP_TELEMETRY.record_wait_peer(started.elapsed());
+        }
+        if let Some(AccountTaskResult {
+            accounts,
+            peer_id,
+            outcome,
+            chunk_left: chunk_start_end,
+        }) = next
         {
             if let Some((chunk_start, chunk_end)) = chunk_start_end {
                 if chunk_start <= chunk_end {
@@ -552,18 +924,15 @@ pub(crate) async fn download_account_ranges(
             if chunk_start_end.is_none() {
                 completed_tasks += 1;
             }
+            record_worker_feedback(peers, peer_id, outcome)?;
             if accounts.is_empty() {
                 // An authenticated empty suffix or a boundary leaf past
                 // this interval completes the range without a local leaf.
                 if chunk_start_end.is_some_and(|(start, end)| start <= end) {
                     failed_ranges += 1;
-                    peers.peer_table.record_failure(peer_id)?;
-                } else {
-                    peers.peer_table.record_success(peer_id)?;
                 }
                 continue;
             }
-            peers.peer_table.record_success(peer_id)?;
 
             serving_peers.insert(peer_id);
             downloaded_count += accounts.len() as u64;
@@ -622,9 +991,8 @@ pub(crate) async fn download_account_ranges(
             .map_err(|err| SnapError::InternalError(err.to_string()))?
         }
 
-        let Some((peer_id, connection, permit)) = peers
-            .peer_table
-            .get_best_peer(SUPPORTED_SNAP_CAPABILITIES.to_vec())
+        let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+            .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
             .await
             .inspect_err(|err| warn!(%err, "Error requesting a peer for account range"))
             .unwrap_or(None)
@@ -642,16 +1010,31 @@ pub(crate) async fn download_account_ranges(
         };
 
         let tx = task_sender.clone();
+        let worker_peers = peers.clone();
+        let state_root = pivot_header.state_root;
 
-        tokio::spawn(request_account_range_worker(
-            peer_id,
-            connection,
-            chunk_start,
-            chunk_end,
-            pivot_header.state_root,
-            tx,
-            permit,
-        ));
+        tokio::spawn(async move {
+            let (accounts, final_peer_id, outcome, chunk_left) = request_account_range_worker(
+                worker_peers,
+                peer_id,
+                connection,
+                permit,
+                sched_guard,
+                tuning,
+                chunk_start,
+                chunk_end,
+                state_root,
+            )
+            .await;
+            let _ = tx
+                .send(AccountTaskResult {
+                    accounts,
+                    peer_id: final_peer_id,
+                    outcome,
+                    chunk_left,
+                })
+                .await;
+        });
     }
 
     while let Some(result) = write_set.join_next().await {
@@ -679,15 +1062,14 @@ pub async fn request_bytecodes(
         return Ok(Some(Vec::new()));
     }
     // Keep each task within the wire request size, including the final partial batch.
-    let mut tasks_queue_not_started = (0..all_bytecode_hashes.len())
+    // Track exact indices so honest servers that skip unavailable hashes (per snap/1 spec)
+    // have their returned subsequence accepted while only omitted indices are re-queued.
+    let mut tasks_queue_not_started: VecDeque<Vec<usize>> = (0..all_bytecode_hashes.len())
         .step_by(MAX_BYTECODES_REQUEST_SIZE)
         .map(|start| {
-            (
-                start,
-                (start + MAX_BYTECODES_REQUEST_SIZE).min(all_bytecode_hashes.len()),
-            )
+            (start..(start + MAX_BYTECODES_REQUEST_SIZE).min(all_bytecode_hashes.len())).collect()
         })
-        .collect::<VecDeque<_>>();
+        .collect();
     let chunk_count = tasks_queue_not_started.len();
 
     // 2) request the chunks from peers
@@ -696,11 +1078,10 @@ pub async fn request_bytecodes(
 
     // channel to send the tasks to the peers
     struct TaskResult {
-        start_index: usize,
-        bytecodes: Vec<Bytes>,
+        matched: Vec<(usize, Bytes)>,
         peer_id: H256,
-        remaining_start: usize,
-        remaining_end: usize,
+        outcome: WorkerOutcome,
+        missing_indices: Vec<usize>,
     }
     let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<TaskResult>(1000);
 
@@ -718,50 +1099,52 @@ pub async fn request_bytecodes(
         if completed_tasks >= chunk_count {
             break;
         }
-        if let Some(result) = next_response(
+        let waiting_on_peers = tasks_queue_not_started.is_empty() || peers_busy;
+        let wait_start = waiting_on_peers.then(Instant::now);
+        let next = next_response(
             &mut task_receiver,
             tasks_queue_not_started.is_empty(),
             peers_busy,
         )
-        .await
-        {
+        .await;
+        if let Some(started) = wait_start {
+            SNAP_TELEMETRY.record_wait_peer(started.elapsed());
+        }
+        if let Some(result) = next {
             let TaskResult {
-                start_index,
-                bytecodes,
+                matched,
                 peer_id,
-                remaining_start,
-                remaining_end,
+                outcome,
+                missing_indices,
             } = result;
 
             debug!(
                 "Downloaded {} bytecodes from peer {peer_id} (current count: {downloaded_count})",
-                bytecodes.len(),
+                matched.len(),
             );
 
-            if remaining_start < remaining_end {
-                tasks_queue_not_started.push_back((remaining_start, remaining_end));
+            if !missing_indices.is_empty() {
+                tasks_queue_not_started.push_back(missing_indices);
             } else {
                 completed_tasks += 1;
             }
-            if bytecodes.is_empty() {
-                peers.peer_table.record_failure(peer_id)?;
+            record_worker_feedback(peers, peer_id, outcome)?;
+            if matched.is_empty() {
                 continue;
             }
 
-            downloaded_count += bytecodes.len() as u64;
+            downloaded_count += matched.len() as u64;
 
-            peers.peer_table.record_success(peer_id)?;
-            for (i, bytecode) in bytecodes.into_iter().enumerate() {
-                all_bytecodes[start_index + i] = bytecode;
+            for (idx, bytecode) in matched {
+                all_bytecodes[idx] = bytecode;
             }
         }
 
         if tasks_queue_not_started.is_empty() {
             continue;
         }
-        let Some((peer_id, mut connection, permit)) = peers
-            .peer_table
-            .get_best_peer(SUPPORTED_SNAP_CAPABILITIES.to_vec())
+        let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+            .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
             .await
             .inspect_err(|err| warn!(%err, "Error requesting a peer for bytecodes"))
             .unwrap_or(None)
@@ -774,57 +1157,102 @@ pub async fn request_bytecodes(
         };
         peers_busy = false;
 
-        let Some((chunk_start, chunk_end)) = tasks_queue_not_started.pop_front() else {
+        let Some(indices_to_request) = tasks_queue_not_started.pop_front() else {
             continue;
         };
 
         let tx = task_sender.clone();
+        let worker_peers = peers.clone();
 
-        let hashes_to_request = all_bytecode_hashes[chunk_start..chunk_end].to_vec();
+        let hashes_to_request: Vec<H256> = indices_to_request
+            .iter()
+            .map(|&idx| all_bytecode_hashes[idx])
+            .collect();
 
         tokio::spawn(async move {
             debug!(
-                "Requesting bytecode from peer {peer_id}, chunk: {chunk_start:?} - {chunk_end:?}"
+                "Requesting {} bytecodes from peer {peer_id}",
+                hashes_to_request.len()
             );
-            let request_id = rand::random();
-            let request = RLPxMessage::GetByteCodes(GetByteCodes {
-                id: request_id,
-                hashes: hashes_to_request.clone(),
-                bytes: MAX_RESPONSE_BYTES,
-            });
+            let verified = send_hedged_snap_request(
+                &worker_peers,
+                &SUPPORTED_SNAP_CAPABILITIES,
+                peer_id,
+                connection,
+                permit,
+                sched_guard,
+                tuning,
+                |request_id, response_bytes| {
+                    RLPxMessage::GetByteCodes(GetByteCodes {
+                        id: request_id,
+                        hashes: hashes_to_request.clone(),
+                        bytes: response_bytes,
+                    })
+                },
+                |msg| {
+                    let RLPxMessage::ByteCodes(ByteCodes { id: _, codes }) = msg else {
+                        return Err(VerifyFailure::TimeoutOrEmpty);
+                    };
+                    if codes.is_empty() {
+                        return Err(VerifyFailure::TimeoutOrEmpty);
+                    }
+                    let verify_start = Instant::now();
+                    let wire_bytes = codes.length() as u64;
+                    let mut matched = Vec::with_capacity(codes.len());
+                    let mut missing = Vec::new();
+                    let mut cursor = 0usize;
+                    for code in codes {
+                        let code_hash = ethrex_common::utils::keccak(&code);
+                        let mut found = false;
+                        while cursor < hashes_to_request.len() {
+                            if hashes_to_request[cursor] == code_hash {
+                                matched.push((indices_to_request[cursor], code));
+                                cursor += 1;
+                                found = true;
+                                break;
+                            }
+                            missing.push(indices_to_request[cursor]);
+                            cursor += 1;
+                        }
+                        if !found {
+                            SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                            return Err(VerifyFailure::InvalidProof);
+                        }
+                    }
+                    while cursor < indices_to_request.len() {
+                        missing.push(indices_to_request[cursor]);
+                        cursor += 1;
+                    }
+                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                    Ok(((matched, missing), wire_bytes))
+                },
+            )
+            .await;
 
-            let response = connection
-                .outgoing_request(request, PEER_REPLY_TIMEOUT)
-                .await;
-            drop(permit);
-
-            let (bytecodes, remaining_start) = match response {
-                Ok(RLPxMessage::ByteCodes(ByteCodes { id: _, codes })) if !codes.is_empty() => {
-                    let validated_codes: Vec<Bytes> = codes
-                        .into_iter()
-                        .zip(hashes_to_request)
-                        .take_while(|(b, hash)| ethrex_common::utils::keccak(b) == *hash)
-                        .map(|(b, _hash)| b)
-                        .collect();
-                    let new_remaining_start = chunk_start + validated_codes.len();
-                    (validated_codes, new_remaining_start)
+            let (matched, missing_indices, outcome) = match verified.result {
+                Ok((matched, missing)) => (
+                    matched,
+                    missing,
+                    WorkerOutcome::Verified {
+                        verified_bytes: verified.verified_bytes,
+                        rtt: verified.rtt,
+                    },
+                ),
+                Err(VerifyFailure::InvalidProof) => {
+                    (Vec::new(), indices_to_request, WorkerOutcome::InvalidProof)
                 }
-                Ok(RLPxMessage::ByteCodes(_)) => {
-                    // Empty response; retry the full chunk.
-                    (Vec::new(), chunk_start)
-                }
-                _ => {
-                    tracing::debug!("Failed to get bytecode");
-                    (Vec::new(), chunk_start)
-                }
+                Err(VerifyFailure::TimeoutOrEmpty) => (
+                    Vec::new(),
+                    indices_to_request,
+                    WorkerOutcome::TimeoutOrEmpty { rtt: verified.rtt },
+                ),
             };
 
             let result = TaskResult {
-                start_index: chunk_start,
-                bytecodes,
-                peer_id,
-                remaining_start,
-                remaining_end: chunk_end,
+                matched,
+                peer_id: verified.peer_id,
+                outcome,
+                missing_indices,
             };
             tx.send(result).await.ok();
         });
@@ -882,17 +1310,27 @@ async fn download_storage_ranges(
         .current_step
         .set(CurrentStepValue::RequestingStorageRanges);
     debug!("Starting request_storage_ranges function");
-    let (groups, has_intervals) = group_storage_accounts(account_storage_roots, |account| {
-        store
-            .get_account_state_by_root_and_acc_hash(pivot_header.state_root, account)?
-            .map(|state| state.storage_root)
-            .ok_or_else(|| {
-                SnapError::InternalError(
-                    "Could not find account that should have been downloaded or healed".to_string(),
-                )
-            })
-    })?;
-    let chunk_size = STORAGE_BATCH_SIZE;
+    let (groups, has_intervals, empty_accounts) =
+        group_storage_accounts(account_storage_roots, |account| {
+            store
+                .get_account_state_by_root_and_acc_hash(pivot_header.state_root, account)?
+                .map(|state| state.storage_root)
+                .ok_or_else(|| {
+                    SnapError::InternalError(
+                        "Could not find account that should have been downloaded or healed"
+                            .to_string(),
+                    )
+                })
+        })?;
+    for account in empty_accounts {
+        account_storage_roots
+            .accounts_with_storage_root
+            .remove(&account);
+    }
+    // Group contiguous bulk runs up to MAX_ADAPTIVE_STORAGE_BATCH; at dispatch time each
+    // bulk task is sliced to the selected peer's adaptive `storage_batch_size` so fast
+    // peers fetch larger batches (up to 600) while slow peers get smaller ones (128).
+    let chunk_size = MAX_ADAPTIVE_STORAGE_BATCH;
 
     // Partition into bulk-path tasks (fresh accounts with empty intervals) and
     // per-interval tasks (big accounts marked in a prior call). The previous
@@ -961,22 +1399,73 @@ async fn download_storage_ranges(
     let mut boundaries = RangeBoundaries::default();
     let mut peers_busy = false;
     let mut verified = StorageBatch::default();
+    let mut window = tokio::time::Instant::now();
+    let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
+    let mut serving_peers = std::collections::HashSet::new();
+    let mut failed_batches = 0u64;
     debug!("Starting request_storage_ranges loop");
     loop {
         if completed_tasks >= task_count {
             break;
         }
-        if let Some(result) = next_response(
+        if window.elapsed() >= Duration::from_secs(10) {
+            let elapsed = window.elapsed();
+            let snap_peers = peers
+                .peer_table
+                .peer_count_by_capabilities(SUPPORTED_SNAP_CAPABILITIES.to_vec())
+                .await
+                .ok();
+            let telemetry_now = SNAP_TELEMETRY.snapshot();
+            let report = telemetry_now.report_since(&telemetry_window_start, elapsed);
+            let sched = peers.snap_scheduler.summary(Instant::now());
+            tracing::info!(
+                ?snap_peers,
+                serving_peers = serving_peers.len(),
+                proven_peers = sched.proven_peers,
+                cooled_down_peers = sched.cooled_down_peers,
+                banned_peers = sched.banned_peers,
+                top_peer_bps = sched.top_peer_bps,
+                median_rtt_ms = sched.median_rtt_ms,
+                failed_batches,
+                network_bytes_per_sec = report.network_bytes_per_sec,
+                unique_verified_slots_per_sec = report.unique_verified_slots_per_sec,
+                persisted_slots_per_sec = report.persisted_slots_per_sec,
+                shared_root_dedup_slots = report.shared_root_dedup_slots,
+                wait_peer_ms = report.wait_peer_ms,
+                verify_cpu_ms = report.verify_cpu_ms,
+                disk_write_ms = report.disk_write_ms,
+                rebuild_ms = report.rebuild_ms,
+                healing_ms = report.healing_ms,
+                hedges_triggered = report.hedges_triggered,
+                hedges_won = report.hedges_won,
+                outstanding,
+                waiting_tasks = tasks_queue_not_started.len(),
+                "Snap storage download over the last interval"
+            );
+            serving_peers.clear();
+            telemetry_window_start = telemetry_now;
+            window = tokio::time::Instant::now();
+            failed_batches = 0;
+        }
+        let waiting_on_peers = tasks_queue_not_started.is_empty()
+            || outstanding >= MAX_STORAGE_RESPONSES
+            || peers_busy;
+        let wait_start = waiting_on_peers.then(Instant::now);
+        let next = next_response(
             &mut task_receiver,
             tasks_queue_not_started.is_empty() || outstanding >= MAX_STORAGE_RESPONSES,
             peers_busy,
         )
-        .await
-        {
+        .await;
+        if let Some(started) = wait_start {
+            SNAP_TELEMETRY.record_wait_peer(started.elapsed());
+        }
+        if let Some(result) = next {
             let StorageTaskResult {
                 start_index,
                 account_storages,
                 peer_id,
+                outcome,
                 remaining_start,
                 remaining_end,
                 remaining_hash_range: (hash_start, hash_end),
@@ -1150,30 +1639,25 @@ async fn download_storage_ranges(
                 )?;
             }
 
+            record_worker_feedback(peers, peer_id, outcome)?;
             if account_storages.is_empty() {
-                peers.peer_table.record_failure(peer_id)?;
+                failed_batches += 1;
                 continue;
             }
-            peers.peer_table.record_success(peer_id)?;
+            serving_peers.insert(peer_id);
 
             let n_storages = account_storages.len();
-            let n_slots = account_storages
-                .iter()
-                .map(|storage| storage.len())
-                .sum::<usize>();
+            let n_slots: usize = account_storages.iter().map(|storage| storage.len()).sum();
 
-            // These take into account we downloaded the same thing for different accounts
-            let effective_slots: usize = account_storages
-                .iter()
-                .enumerate()
-                .map(|(i, storages)| {
-                    groups[start_index + i].owners.accounts().len() * storages.len()
-                })
-                .sum();
+            // Record ONLY unique proof-verified slots in unique_verified_slots &
+            // storage_leaves_downloaded; track shared-storage-root reuse separately
+            // in shared_root_dedup_slots so reported slots/sec is never inflated.
+            for (i, storage) in account_storages.iter().enumerate() {
+                let owners = groups[start_index + i].owners.accounts().len();
+                SNAP_TELEMETRY.record_storage_batch_verified(storage.len(), owners, 0);
+            }
 
-            METRICS
-                .storage_leaves_downloaded
-                .inc_by(effective_slots as u64);
+            METRICS.storage_leaves_downloaded.inc_by(n_slots as u64);
 
             debug!("Downloaded {n_storages} storages ({n_slots} slots) from peer {peer_id}");
             debug!(
@@ -1205,8 +1689,9 @@ async fn download_storage_ranges(
                 } else {
                     storage.nodes
                 };
+                let persisted_slots = if nodes.is_empty() { 0 } else { storage.slots };
                 verified
-                    .push(&writer, accounts, nodes, storage.slots)
+                    .push(&writer, accounts, nodes, persisted_slots)
                     .await?;
             }
         }
@@ -1219,9 +1704,8 @@ async fn download_storage_ranges(
         if tasks_queue_not_started.is_empty() {
             continue;
         }
-        let Some((peer_id, connection, permit)) = peers
-            .peer_table
-            .get_best_peer(SUPPORTED_SNAP_CAPABILITIES.to_vec())
+        let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+            .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
             .await
             .inspect_err(|err| warn!(%err, "Error requesting a peer for storage ranges"))
             .unwrap_or(None)
@@ -1234,11 +1718,29 @@ async fn download_storage_ranges(
         };
         peers_busy = false;
 
-        let Some(task) = tasks_queue_not_started.pop_front() else {
+        let Some(mut task) = tasks_queue_not_started.pop_front() else {
             continue;
         };
 
+        // Slice bulk storage tasks to this peer's adaptive batch size so fast peers
+        // pull larger batches while slow peers stay compact.
+        if task.end_hash.is_none()
+            && task.end_index.saturating_sub(task.start_index) > tuning.storage_batch_size
+        {
+            let split_at = task.start_index + tuning.storage_batch_size;
+            let remainder = StorageTask {
+                start_index: split_at,
+                end_index: task.end_index,
+                start_hash: H256::zero(),
+                end_hash: None,
+            };
+            task.end_index = split_at;
+            tasks_queue_not_started.push_front(remainder);
+            task_count += 1;
+        }
+
         let tx = task_sender.clone();
+        let worker_peers = peers.clone();
 
         let (chunk_account_hashes, chunk_storage_roots): (Vec<_>, Vec<_>) = groups
             [task.start_index..task.end_index]
@@ -1255,14 +1757,17 @@ async fn download_storage_ranges(
         }
         outstanding += 1;
         tokio::spawn(request_storage_ranges_worker(
+            worker_peers,
             task,
             peer_id,
             connection,
+            permit,
+            sched_guard,
+            tuning,
             pivot_header.state_root,
             chunk_account_hashes,
             chunk_storage_roots,
             tx,
-            permit,
         ));
     }
 
@@ -1290,11 +1795,33 @@ async fn download_storage_ranges(
 /// the requested path, and `SnapError::InvalidData` on an empty or oversized
 /// response.
 pub async fn request_state_trienodes(
-    mut connection: PeerConnection,
+    connection: PeerConnection,
     permit: RequestPermit,
     state_root: H256,
     paths: Vec<RequestMetadata>,
 ) -> Result<Vec<Node>, SnapError> {
+    request_state_trienodes_tuned(
+        connection,
+        permit,
+        state_root,
+        paths,
+        MAX_RESPONSE_BYTES,
+        PEER_REPLY_TIMEOUT,
+    )
+    .await
+    .map(|(nodes, _)| nodes)
+}
+
+/// Adaptive variant of [`request_state_trienodes`] using per-peer byte budget and timeout,
+/// returning `(verified_nodes, verified_wire_bytes)`.
+pub(crate) async fn request_state_trienodes_tuned(
+    mut connection: PeerConnection,
+    permit: RequestPermit,
+    state_root: H256,
+    paths: Vec<RequestMetadata>,
+    response_bytes: u64,
+    timeout: Duration,
+) -> Result<(Vec<Node>, u64), SnapError> {
     let expected_nodes = paths.len();
 
     let request_id = rand::random();
@@ -1306,31 +1833,42 @@ pub async fn request_state_trienodes(
             .iter()
             .map(|vec| vec![Bytes::from(vec.path.encode_compact())])
             .collect(),
-        bytes: MAX_RESPONSE_BYTES,
+        bytes: response_bytes,
     });
-    let response = connection
-        .outgoing_request(request, PEER_REPLY_TIMEOUT)
-        .await;
+    let response = connection.outgoing_request(request, timeout).await;
     drop(permit);
-    let nodes = match response {
-        Ok(RLPxMessage::TrieNodes(trie_nodes)) => trie_nodes
-            .nodes
-            .iter()
-            .map(|node| Node::decode(node))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(SnapError::from),
-        Ok(other_msg) => Err(SnapError::Protocol(
-            PeerConnectionError::UnexpectedResponse("TrieNodes".to_string(), other_msg.to_string()),
-        )),
-        Err(other_err) => Err(SnapError::Protocol(other_err)),
-    }?;
+
+    let verify_start = Instant::now();
+    let (nodes, verified_bytes) = match response {
+        Ok(RLPxMessage::TrieNodes(trie_nodes)) => {
+            let bytes = trie_nodes.nodes.length() as u64;
+            let decoded = trie_nodes
+                .nodes
+                .iter()
+                .map(|node| Node::decode(node))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(SnapError::from)?;
+            (decoded, bytes)
+        }
+        Ok(other_msg) => {
+            return Err(SnapError::Protocol(
+                PeerConnectionError::UnexpectedResponse(
+                    "TrieNodes".to_string(),
+                    other_msg.to_string(),
+                ),
+            ));
+        }
+        Err(other_err) => return Err(SnapError::Protocol(other_err)),
+    };
 
     if nodes.is_empty() || nodes.len() > expected_nodes {
+        SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
         return Err(SnapError::InvalidData);
     }
 
     for (index, node) in nodes.iter().enumerate() {
         if node.compute_hash(&NativeCrypto).finalize(&NativeCrypto) != paths[index].hash {
+            SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
             debug!(
                 "A peer is sending wrong data for the state trie node {:?}",
                 paths[index].path
@@ -1338,8 +1876,9 @@ pub async fn request_state_trienodes(
             return Err(SnapError::InvalidHash);
         }
     }
+    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
 
-    Ok(nodes)
+    Ok((nodes, verified_bytes))
 }
 
 /// Requests storage trie nodes from an already-selected peer. The `GetTrieNodes`
@@ -1350,16 +1889,25 @@ pub async fn request_state_trienodes(
 /// Errors are returned as `RequestStorageTrieNodesError` carrying the
 /// request ID so the caller can reconcile it with its in-flight map.
 pub async fn request_storage_trienodes(
+    connection: PeerConnection,
+    permit: RequestPermit,
+    get_trie_nodes: GetTrieNodes,
+) -> Result<TrieNodes, RequestStorageTrieNodesError> {
+    request_storage_trienodes_with_timeout(connection, permit, get_trie_nodes, PEER_REPLY_TIMEOUT)
+        .await
+}
+
+/// Adaptive-timeout variant of [`request_storage_trienodes`].
+pub(crate) async fn request_storage_trienodes_with_timeout(
     mut connection: PeerConnection,
     _permit: RequestPermit,
     get_trie_nodes: GetTrieNodes,
+    timeout: Duration,
 ) -> Result<TrieNodes, RequestStorageTrieNodesError> {
     let request_id = get_trie_nodes.id;
     let request = RLPxMessage::GetTrieNodes(get_trie_nodes);
-    match connection
-        .outgoing_request(request, PEER_REPLY_TIMEOUT)
-        .await
-    {
+    let res = connection.outgoing_request(request, timeout).await;
+    match res {
         Ok(RLPxMessage::TrieNodes(trie_nodes)) => Ok(trie_nodes),
         Ok(other_msg) => Err(RequestStorageTrieNodesError {
             request_id,
@@ -1383,257 +1931,333 @@ fn verified_empty_suffix(root: H256, start: H256, proof: &[Bytes]) -> bool {
         )
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 async fn request_account_range_worker(
+    peers: PeerHandler,
     peer_id: H256,
-    mut connection: PeerConnection,
+    connection: PeerConnection,
+    permit: RequestPermit,
+    sched_guard: SnapInFlightGuard,
+    tuning: PeerRequestTuning,
     chunk_start: H256,
     chunk_end: H256,
     state_root: H256,
-    tx: tokio::sync::mpsc::Sender<(Vec<AccountRangeUnit>, H256, Option<(H256, H256)>)>,
-    permit: RequestPermit,
-) -> Result<(), SnapError> {
+) -> (
+    Vec<AccountRangeUnit>,
+    H256,
+    WorkerOutcome,
+    Option<(H256, H256)>,
+) {
     debug!("Requesting account range from peer {peer_id}, chunk: {chunk_start:?} - {chunk_end:?}");
-    let request_id = rand::random();
-    let request = RLPxMessage::GetAccountRange(GetAccountRange {
-        id: request_id,
-        root_hash: state_root,
-        starting_hash: chunk_start,
-        limit_hash: chunk_end,
-        response_bytes: MAX_RESPONSE_BYTES,
-    });
-
-    // Perform the wire request and release the peer slot as soon as the
-    // response (or error) is in — processing below is pure computation.
-    let response = connection
-        .outgoing_request(request, PEER_REPLY_TIMEOUT)
-        .await;
-    drop(permit);
-
-    let retry = || {
-        (
-            Vec::<AccountRangeUnit>::new(),
-            Some((chunk_start, chunk_end)),
-        )
-    };
-    let (accounts_out, chunk_left) = if let Ok(RLPxMessage::AccountRange(AccountRange {
-        id: _,
-        accounts,
-        proof,
-    })) = response
-    {
-        if accounts.is_empty() {
-            // A proof of no further keys is a complete answer for a sparse
-            // trie. An empty refusal without proof must still be retried.
-            if verified_empty_suffix(state_root, chunk_start, &proof) {
-                (Vec::new(), None)
+    let verified = send_hedged_snap_request(
+        &peers,
+        &SUPPORTED_SNAP_CAPABILITIES,
+        peer_id,
+        connection,
+        permit,
+        sched_guard,
+        tuning,
+        |request_id, response_bytes| {
+            RLPxMessage::GetAccountRange(GetAccountRange {
+                id: request_id,
+                root_hash: state_root,
+                starting_hash: chunk_start,
+                limit_hash: chunk_end,
+                response_bytes,
+            })
+        },
+        |msg| {
+            let RLPxMessage::AccountRange(AccountRange {
+                id: _,
+                accounts,
+                proof,
+            }) = msg
+            else {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            };
+            let verify_start = Instant::now();
+            // Slim RLP wire payload size (zero extra allocation).
+            let wire_bytes = (accounts.length() + proof.length()) as u64;
+            let res = if accounts.is_empty() {
+                // A proof of no further keys is a complete answer for a sparse
+                // trie. An empty refusal without proof must still be retried.
+                if verified_empty_suffix(state_root, chunk_start, &proof) {
+                    Ok(((Vec::new(), None), wire_bytes))
+                } else if !proof.is_empty() {
+                    Err(VerifyFailure::InvalidProof)
+                } else {
+                    Err(VerifyFailure::TimeoutOrEmpty)
+                }
             } else {
-                retry()
-            }
-        } else {
-            // Validate response — build the verification inputs by borrowing
-            // `accounts` so we can still consume it for the filtered output.
-            let proof = encodable_to_proof(&proof);
-            let account_hashes: Vec<H256> = accounts.iter().map(|u| u.hash).collect();
-            let encoded_accounts: Vec<_> =
-                accounts.iter().map(|u| u.account.encode_to_vec()).collect();
+                // Validate response — build the verification inputs by borrowing
+                // `accounts` so we can still consume it for the filtered output.
+                let proof = encodable_to_proof(&proof);
+                let account_hashes: Vec<H256> = accounts.iter().map(|u| u.hash).collect();
+                let encoded_accounts: Vec<_> =
+                    accounts.iter().map(|u| u.account.encode_to_vec()).collect();
 
-            match verify_range(
-                state_root,
-                &chunk_start,
-                &account_hashes,
-                &encoded_accounts,
-                &proof,
-            ) {
-                Ok(should_continue) => {
-                    let chunk_left = if should_continue {
-                        match account_hashes.last() {
-                            Some(last_hash) => {
-                                let new_start_u256 = U256::from_big_endian(&last_hash.0) + 1;
-                                let new_start = H256::from_uint(&new_start_u256);
-                                Some((new_start, chunk_end))
+                match verify_range(
+                    state_root,
+                    &chunk_start,
+                    &account_hashes,
+                    &encoded_accounts,
+                    &proof,
+                ) {
+                    Ok(should_continue) => {
+                        let chunk_left = if should_continue {
+                            match account_hashes.last() {
+                                Some(last_hash) => {
+                                    let new_start_u256 = U256::from_big_endian(&last_hash.0) + 1;
+                                    let new_start = H256::from_uint(&new_start_u256);
+                                    Some((new_start, chunk_end))
+                                }
+                                None => {
+                                    // Unreachable: accounts is non-empty here.
+                                    error!("Account hashes last failed, this shouldn't happen");
+                                    Some((chunk_start, chunk_end))
+                                }
                             }
-                            None => {
-                                // Unreachable: accounts is non-empty here.
-                                error!("Account hashes last failed, this shouldn't happen");
-                                Some((chunk_start, chunk_end))
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let filtered = accounts
-                        .into_iter()
-                        .filter(|unit| unit.hash <= chunk_end)
-                        .collect::<Vec<_>>();
-                    (filtered, chunk_left)
+                        } else {
+                            None
+                        };
+                        let filtered = accounts
+                            .into_iter()
+                            .filter(|unit| unit.hash <= chunk_end)
+                            .collect::<Vec<_>>();
+                        Ok(((filtered, chunk_left), wire_bytes))
+                    }
+                    Err(_) => Err(VerifyFailure::InvalidProof),
                 }
-                Err(_) => {
-                    tracing::debug!("Received invalid account range");
-                    retry()
-                }
-            }
+            };
+            SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+            res
+        },
+    )
+    .await;
+
+    let (accounts_out, outcome, chunk_left) = match verified.result {
+        Ok((accounts, chunk_left)) => (
+            accounts,
+            WorkerOutcome::Verified {
+                verified_bytes: verified.verified_bytes,
+                rtt: verified.rtt,
+            },
+            chunk_left,
+        ),
+        Err(VerifyFailure::InvalidProof) => {
+            tracing::debug!(
+                "Received invalid account range from peer {}",
+                verified.peer_id
+            );
+            (
+                Vec::new(),
+                WorkerOutcome::InvalidProof,
+                Some((chunk_start, chunk_end)),
+            )
         }
-    } else {
-        tracing::debug!("Failed to get account range");
-        retry()
+        Err(VerifyFailure::TimeoutOrEmpty) => {
+            tracing::debug!("Failed to get account range from peer {}", verified.peer_id);
+            (
+                Vec::new(),
+                WorkerOutcome::TimeoutOrEmpty { rtt: verified.rtt },
+                Some((chunk_start, chunk_end)),
+            )
+        }
     };
 
-    tx.send((accounts_out, peer_id, chunk_left)).await.ok();
-    Ok::<(), SnapError>(())
+    (accounts_out, verified.peer_id, outcome, chunk_left)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn request_storage_ranges_worker(
+    peers: PeerHandler,
     task: StorageTask,
     peer_id: H256,
-    mut connection: PeerConnection,
+    connection: PeerConnection,
+    permit: RequestPermit,
+    sched_guard: SnapInFlightGuard,
+    tuning: PeerRequestTuning,
     state_root: H256,
     chunk_account_hashes: Vec<H256>,
     chunk_storage_roots: Vec<H256>,
     tx: tokio::sync::mpsc::Sender<StorageTaskResult>,
-    permit: RequestPermit,
 ) -> Result<(), SnapError> {
     let start = task.start_index;
     let end = task.end_index;
     let start_hash = task.start_hash;
+    let limit_hash = task.end_hash.unwrap_or(HASH_MAX);
 
-    // Defaults for the "retry this same range" outcome used by every failure
-    // branch below.
-    let retry_outcome = || {
-        (
-            Vec::<VerifiedStorage>::new(),
-            task.start_index,
-            task.end_index,
-            (start_hash, task.end_hash),
-        )
-    };
-
-    let request_id = rand::random();
-    let request = RLPxMessage::GetStorageRanges(GetStorageRanges {
-        id: request_id,
-        root_hash: state_root,
-        account_hashes: chunk_account_hashes,
-        starting_hash: start_hash,
-        limit_hash: task.end_hash.unwrap_or(HASH_MAX),
-        response_bytes: MAX_RESPONSE_BYTES,
-    });
     tracing::trace!(peer_id = %peer_id, msg_type = "GetStorageRanges", "Sending storage range request");
 
-    // Perform the wire request and release the peer slot as soon as the
-    // response (or error) is in — validation below is pure computation.
-    let response = connection
-        .outgoing_request(request, PEER_REPLY_TIMEOUT)
-        .await;
-    drop(permit);
-
-    let (account_storages, remaining_start, remaining_end, remaining_hash_range) = 'outcome: {
-        let Ok(RLPxMessage::StorageRanges(StorageRanges {
-            id: _,
-            slots,
-            proof,
-        })) = response
-        else {
-            #[cfg(feature = "metrics")]
-            ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("timeout");
-            tracing::trace!(peer_id = %peer_id, msg_type = "GetStorageRanges", outcome = "timeout", "Storage range request failed");
-            tracing::debug!("Failed to get storage range");
-            break 'outcome retry_outcome();
-        };
-        if slots.is_empty() && proof.is_empty() {
-            #[cfg(feature = "metrics")]
-            ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("empty");
-            tracing::trace!(peer_id = %peer_id, msg_type = "StorageRanges", outcome = "empty", "Storage range response empty");
-            tracing::debug!("Received empty storage range");
-            break 'outcome retry_outcome();
-        }
-        if slots.len() > chunk_storage_roots.len() || slots.is_empty() {
-            break 'outcome retry_outcome();
-        }
-        let proof = encodable_to_proof(&proof);
-        let mut account_storages: Vec<VerifiedStorage> = vec![];
-        let mut should_continue = false;
-        let mut validation_failed = false;
-        let mut storage_roots = chunk_storage_roots.into_iter();
-        let last_slot_index = slots.len() - 1;
-        for (i, next_account_slots) in slots.into_iter().enumerate() {
-            if next_account_slots.is_empty() {
-                debug!("Received empty storage range, skipping");
-                validation_failed = true;
-                break;
+    let verified = send_hedged_snap_request(
+        &peers,
+        &SUPPORTED_SNAP_CAPABILITIES,
+        peer_id,
+        connection,
+        permit,
+        sched_guard,
+        tuning,
+        |request_id, response_bytes| {
+            RLPxMessage::GetStorageRanges(GetStorageRanges {
+                id: request_id,
+                root_hash: state_root,
+                account_hashes: chunk_account_hashes.clone(),
+                starting_hash: start_hash,
+                limit_hash,
+                response_bytes,
+            })
+        },
+        |msg| {
+            let RLPxMessage::StorageRanges(StorageRanges {
+                id: _,
+                slots,
+                proof,
+            }) = msg
+            else {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            };
+            if slots.is_empty() && proof.is_empty() {
+                return Err(VerifyFailure::TimeoutOrEmpty);
             }
-            let encoded_values = next_account_slots
-                .iter()
-                .map(|slot| slot.data.encode_to_vec())
-                .collect::<Vec<_>>();
-            let hashed_keys: Vec<_> = next_account_slots.iter().map(|slot| slot.hash).collect();
+            if slots.len() > chunk_storage_roots.len() {
+                return Err(VerifyFailure::InvalidProof);
+            }
+            if slots.is_empty() {
+                return Err(VerifyFailure::TimeoutOrEmpty);
+            }
 
-            let storage_root = match storage_roots.next() {
-                Some(root) => root,
-                None => {
-                    debug!("No storage root for account {i}");
-                    break 'outcome retry_outcome();
+            let verify_start = Instant::now();
+            // Exact RLP wire payload size (zero extra allocation).
+            let wire_bytes = (slots.length() + proof.length()) as u64;
+            let proof = encodable_to_proof(&proof);
+            let mut account_storages: Vec<VerifiedStorage> = Vec::with_capacity(slots.len());
+            let mut should_continue = false;
+            let last_slot_index = slots.len() - 1;
+            for (i, next_account_slots) in slots.into_iter().enumerate() {
+                if next_account_slots.is_empty() {
+                    debug!("Received empty storage range, skipping");
+                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                    return Err(VerifyFailure::InvalidProof);
                 }
-            };
+                let encoded_values = next_account_slots
+                    .iter()
+                    .map(|slot| slot.data.encode_to_vec())
+                    .collect::<Vec<_>>();
+                let hashed_keys: Vec<_> = next_account_slots.iter().map(|slot| slot.hash).collect();
 
-            let edge = if i == last_slot_index {
-                proof.as_slice()
+                let Some(&storage_root) = chunk_storage_roots.get(i) else {
+                    debug!("No storage root for account {i}");
+                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                    return Err(VerifyFailure::InvalidProof);
+                };
+
+                let edge = if i == last_slot_index {
+                    proof.as_slice()
+                } else {
+                    &[]
+                };
+                let Ok((more, nodes)) = verify_range_with_nodes(
+                    storage_root,
+                    &start_hash,
+                    &hashed_keys,
+                    &encoded_values,
+                    edge,
+                ) else {
+                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                    return Err(VerifyFailure::InvalidProof);
+                };
+                should_continue = more;
+                let range_end = if edge.is_empty() && task.end_hash.is_none() {
+                    None
+                } else {
+                    hashed_keys.last().copied()
+                };
+                // Count only slots owned by this requested interval `[start_hash, limit_hash]`
+                // so boundary-overrun leaves permitted by snap/1 never overcount verified slots.
+                let owned_slots = hashed_keys
+                    .iter()
+                    .filter(|h| **h >= start_hash && **h <= limit_hash)
+                    .count();
+                account_storages.push(VerifiedStorage {
+                    slots: owned_slots,
+                    nodes,
+                    range_end,
+                });
+            }
+            SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+
+            let (remaining_start, remaining_end, remaining_start_hash) = if should_continue {
+                let Some(last_hash) = account_storages.last().and_then(|s| s.range_end) else {
+                    return Err(VerifyFailure::InvalidProof);
+                };
+                let next_hash_u256 = U256::from_big_endian(&last_hash.0).saturating_add(1.into());
+                let next_hash = H256::from_uint(&next_hash_u256);
+                (start + account_storages.len() - 1, end, next_hash)
             } else {
-                &[]
+                (start + account_storages.len(), end, H256::zero())
             };
-            let Ok((more, nodes)) = verify_range_with_nodes(
-                storage_root,
-                &start_hash,
-                &hashed_keys,
-                &encoded_values,
-                edge,
-            ) else {
-                validation_failed = true;
-                break;
-            };
-            should_continue = more;
-            let range_end = if edge.is_empty() && task.end_hash.is_none() {
-                None
-            } else {
-                hashed_keys.last().copied()
-            };
-            account_storages.push(VerifiedStorage {
-                slots: hashed_keys.len(),
-                nodes,
-                range_end,
-            });
-        }
+            Ok((
+                (
+                    account_storages,
+                    remaining_start,
+                    remaining_end,
+                    remaining_start_hash,
+                ),
+                wire_bytes,
+            ))
+        },
+    )
+    .await;
 
-        if validation_failed {
-            break 'outcome retry_outcome();
-        }
-
-        let (remaining_start, remaining_end, remaining_start_hash) = if should_continue {
-            let Some(last_hash) = account_storages.last().and_then(|s| s.range_end) else {
-                break 'outcome retry_outcome();
-            };
-            let next_hash_u256 = U256::from_big_endian(&last_hash.0).saturating_add(1.into());
-            let next_hash = H256::from_uint(&next_hash_u256);
-            (start + account_storages.len() - 1, end, next_hash)
-        } else {
-            (start + account_storages.len(), end, H256::zero())
+    let final_peer_id = verified.peer_id;
+    let (account_storages, outcome, remaining_start, remaining_end, remaining_hash_range) =
+        match verified.result {
+            Ok((account_storages, remaining_start, remaining_end, remaining_start_hash)) => {
+                let slot_count: usize = account_storages.iter().map(|s| s.len()).sum();
+                #[cfg(feature = "metrics")]
+                ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("success");
+                tracing::trace!(peer_id = %final_peer_id, msg_type = "StorageRanges", outcome = "success", slots = slot_count, "Storage range response received");
+                (
+                    account_storages,
+                    WorkerOutcome::Verified {
+                        verified_bytes: verified.verified_bytes,
+                        rtt: verified.rtt,
+                    },
+                    remaining_start,
+                    remaining_end,
+                    (remaining_start_hash, task.end_hash),
+                )
+            }
+            Err(VerifyFailure::InvalidProof) => {
+                #[cfg(feature = "metrics")]
+                ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("invalid");
+                (
+                    Vec::new(),
+                    WorkerOutcome::InvalidProof,
+                    task.start_index,
+                    task.end_index,
+                    (start_hash, task.end_hash),
+                )
+            }
+            Err(VerifyFailure::TimeoutOrEmpty) => {
+                #[cfg(feature = "metrics")]
+                ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("timeout");
+                tracing::trace!(peer_id = %final_peer_id, msg_type = "GetStorageRanges", outcome = "timeout", "Storage range request failed");
+                (
+                    Vec::new(),
+                    WorkerOutcome::TimeoutOrEmpty { rtt: verified.rtt },
+                    task.start_index,
+                    task.end_index,
+                    (start_hash, task.end_hash),
+                )
+            }
         };
-        let slot_count: usize = account_storages.iter().map(|s| s.len()).sum();
-        #[cfg(feature = "metrics")]
-        ethrex_metrics::sync::METRICS_SYNC.inc_storage_request("success");
-        tracing::trace!(peer_id = %peer_id, msg_type = "StorageRanges", outcome = "success", slots = slot_count, "Storage range response received");
-        (
-            account_storages,
-            remaining_start,
-            remaining_end,
-            (remaining_start_hash, task.end_hash),
-        )
-    };
 
     let task_result = StorageTaskResult {
         start_index: start,
         account_storages,
-        peer_id,
+        peer_id: final_peer_id,
+        outcome,
         remaining_start,
         remaining_end,
         remaining_hash_range,
@@ -1683,9 +2307,10 @@ mod tests {
                 .accounts_with_storage_root
                 .insert(hash(i as u64), (Some(hash(root)), vec![]));
         }
-        let (groups, resumed) =
+        let (groups, resumed, empty_accounts) =
             group_storage_accounts(&roots, |_| panic!("all roots are known")).expect("group");
         assert!(!resumed);
+        assert!(empty_accounts.is_empty());
         assert_eq!(
             groups.iter().map(|g| g.root).collect::<Vec<_>>(),
             [1, 7, 5, 8, 3].map(hash)
@@ -1709,12 +2334,13 @@ mod tests {
         roots
             .accounts_with_storage_root
             .insert(owner, (None, vec![left, right]));
-        let (groups, resumed) = group_storage_accounts(&roots, |account| {
+        let (groups, resumed, empty_accounts) = group_storage_accounts(&roots, |account| {
             assert_eq!(account, owner);
             Ok(root)
         })
         .expect("group");
         assert!(resumed);
+        assert!(empty_accounts.is_empty());
         assert_eq!(groups.len(), 1);
         let accounts = groups[0].owners.accounts();
         assert_eq!(interval_owner(&roots, accounts), Some(owner));
@@ -1725,6 +2351,29 @@ mod tests {
         assert!(done);
         assert!(accounts.iter().all(|a| roots.healed_accounts.contains(a)));
         assert!(!clear_completed_interval(&mut roots, accounts, &mut done, left).expect("late"));
+    }
+
+    #[test]
+    fn group_storage_accounts_filters_empty_storage_roots() {
+        let mut roots = AccountStorageRoots::default();
+        let non_empty_acc = H256::from_low_u64_be(1);
+        let empty_acc = H256::from_low_u64_be(2);
+        let root = H256::repeat_byte(0xaa);
+        roots
+            .accounts_with_storage_root
+            .insert(non_empty_acc, (Some(root), vec![]));
+        roots
+            .accounts_with_storage_root
+            .insert(empty_acc, (None, vec![]));
+        let (groups, resumed, empty_accounts) = group_storage_accounts(&roots, |account| {
+            assert_eq!(account, empty_acc);
+            Ok(*EMPTY_TRIE_HASH)
+        })
+        .expect("group");
+        assert!(!resumed);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].owners.accounts(), &[non_empty_acc]);
+        assert_eq!(empty_accounts, vec![empty_acc]);
     }
 
     fn verified_fragment(
@@ -1836,12 +2485,22 @@ mod tests {
     #[tokio::test]
     async fn shared_storage_root_is_persisted_under_each_account() {
         let store = Store::new("", EngineType::InMemory).expect("store");
-        let accounts = [H256::repeat_byte(1), H256::repeat_byte(2)];
-        let key = H256::repeat_byte(3);
+        let accounts = [
+            H256::repeat_byte(1),
+            H256::repeat_byte(2),
+            H256::repeat_byte(3),
+        ];
+        let key = H256::repeat_byte(4);
         let mut trie = Trie::empty_in_memory();
         trie.insert(key.0.to_vec(), vec![42]).expect("insert");
         let root = trie.hash_no_commit(&NativeCrypto);
         let nodes = verify_complete_range(root, &[key], &[vec![42]]).expect("verify");
+
+        let isolated = crate::snap::telemetry::SnapTelemetry::new();
+        // Record the unique verified storage root (1 slot across 3 owners -> 1 unique, 2 dedup).
+        isolated.record_storage_batch_verified(1, accounts.len(), 64);
+
+        let before_persisted = SNAP_TELEMETRY.snapshot().persisted_slots;
         let (writer, batches) = tokio::sync::mpsc::channel(1);
         let mut batch = StorageBatch::default();
         batch
@@ -1853,6 +2512,13 @@ mod tests {
         write_verified_storage(&store, batches)
             .await
             .expect("persist");
+
+        let iso_snap = isolated.snapshot();
+        assert_eq!(iso_snap.unique_verified_slots, 1);
+        assert_eq!(iso_snap.shared_root_dedup_slots, 2);
+        assert_eq!(iso_snap.verified_network_bytes, 64);
+        assert!(SNAP_TELEMETRY.snapshot().persisted_slots >= before_persisted + 3);
+
         for account in accounts {
             let stored = store.open_direct_storage_trie(account, root).expect("open");
             assert_eq!(stored.get(key.as_bytes()).expect("read"), Some(vec![42]));

@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ethrex_common::{
     H256, U256,
@@ -44,7 +44,8 @@ use crate::{
     rlpx::p2p::SUPPORTED_SNAP_CAPABILITIES,
     snap::{
         async_fs,
-        constants::{HASH_MAX, RANGE_FILE_CHUNK_SIZE, STORAGE_BATCH_SIZE},
+        constants::{HASH_MAX, RANGE_FILE_CHUNK_SIZE},
+        telemetry::SNAP_TELEMETRY,
     },
     sync::{
         SnapBlockSyncState, SyncDiagnostics, SyncError, block_is_stale,
@@ -206,6 +207,7 @@ impl ChunkWriter {
         if self.accounts.is_empty() && self.storages.is_empty() {
             return Ok(());
         }
+        let write_start = Instant::now();
         if !self.accounts.is_empty() {
             let path = get_account_state_snapshot_file(&self.accounts_dir, self.next_chunk);
             dump_accounts_to_file(&path, std::mem::take(&mut self.accounts))
@@ -213,10 +215,13 @@ impl ChunkWriter {
         }
         if !self.storages.is_empty() {
             let path = get_account_storages_snapshot_file(&self.storages_dir, self.next_chunk);
+            let persisted = self.buffered_slots as u64;
             dump_storages_to_file(&path, std::mem::take(&mut self.storages))
                 .map_err(|err| SyncError::FileSystem(format!("{:?}: {:?}", err.path, err.error)))?;
+            SNAP_TELEMETRY.record_persisted_slots(persisted);
             self.buffered_slots = 0;
         }
+        SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
         self.next_chunk += 1;
         Ok(())
     }
@@ -391,7 +396,9 @@ pub async fn download_state(
         let scheduled = schedule(peers, &mut tasks, &pivot, &tx).await?;
         if !scheduled && !progressed {
             // Everything is out with a peer, or no peer is free.
+            let wait_start = Instant::now();
             tokio::time::sleep(Duration::from_millis(10)).await;
+            SNAP_TELEMETRY.record_wait_peer(wait_start.elapsed());
         }
     }
 
@@ -414,8 +421,10 @@ async fn publish(
     storages_dir: &Path,
 ) -> Result<(), SyncError> {
     writer.flush()?;
+    let absorb_start = Instant::now();
     flat.absorb_account_chunks(accounts_dir).await?;
     flat.absorb_storage_chunks(storages_dir).await?;
+    SNAP_TELEMETRY.record_disk_write(absorb_start.elapsed());
     Ok(())
 }
 
@@ -432,19 +441,15 @@ async fn schedule(
     for (&index, task) in tasks.iter_mut() {
         // Storage first: it is what holds a range back from advancing.
         while !task.awaiting_storage.is_empty() {
-            let Some(batch) = next_storage_batch(task) else {
-                break;
-            };
-            let Some((peer_id, connection, permit)) = peers
-                .peer_table
-                .get_best_peer(SUPPORTED_SNAP_CAPABILITIES.to_vec())
-                .await?
+            let Some((peer_id, connection, permit, tuning, sched_guard)) =
+                peers.select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES).await?
             else {
-                // No peer free; put the batch back rather than dropping it.
-                for (account_hash, work) in batch {
-                    task.awaiting_storage.insert(account_hash, work);
-                }
                 return Ok(scheduled);
+            };
+            let Some(batch) = next_storage_batch(task, tuning.storage_batch_size) else {
+                drop(permit);
+                drop(sched_guard);
+                break;
             };
 
             task.storage_inflight += 1;
@@ -461,9 +466,10 @@ async fn schedule(
             let requested = batch;
             tokio::spawn(async move {
                 let outcome = request_storage_ranges(
-                    peer_id, connection, permit, &pivot, accounts, roots, start,
+                    peer_id, connection, permit, tuning, &pivot, accounts, roots, start,
                 )
                 .await;
+                drop(sched_guard);
                 let _ = tx
                     .send(Response::Storage {
                         range: index,
@@ -480,10 +486,8 @@ async fn schedule(
         if task.accounts_done || task.accounts_inflight || task.served_through.is_some() {
             continue;
         }
-        let Some((peer_id, connection, permit)) = peers
-            .peer_table
-            .get_best_peer(SUPPORTED_SNAP_CAPABILITIES.to_vec())
-            .await?
+        let Some((peer_id, connection, permit, tuning, sched_guard)) =
+            peers.select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES).await?
         else {
             return Ok(scheduled);
         };
@@ -495,7 +499,9 @@ async fn schedule(
         let (start, end) = (task.next, task.last);
         tokio::spawn(async move {
             let outcome =
-                request_account_range(peer_id, connection, permit, &pivot, start, end).await;
+                request_account_range(peer_id, connection, permit, tuning, &pivot, start, end)
+                    .await;
+            drop(sched_guard);
             let _ = tx
                 .send(Response::Accounts {
                     range: index,
@@ -512,8 +518,8 @@ async fn schedule(
 ///
 /// A request carries one starting slot hash for the whole batch, so a contract
 /// resuming part-way through its slots goes out on its own; contracts starting
-/// from zero are batched.
-fn next_storage_batch(task: &mut RangeTask) -> Option<Vec<(H256, StorageWork)>> {
+/// from zero are batched up to the selected peer's adaptive `batch_size`.
+fn next_storage_batch(task: &mut RangeTask, batch_size: usize) -> Option<Vec<(H256, StorageWork)>> {
     let resuming = task
         .awaiting_storage
         .iter()
@@ -527,7 +533,7 @@ fn next_storage_batch(task: &mut RangeTask) -> Option<Vec<(H256, StorageWork)>> 
     let batch: Vec<(H256, StorageWork)> = task
         .awaiting_storage
         .iter()
-        .take(STORAGE_BATCH_SIZE)
+        .take(batch_size)
         .map(|(hash, work)| (*hash, *work))
         .collect();
     if batch.is_empty() {
@@ -562,10 +568,29 @@ async fn handle_response(
                 // could not follow still advertises snap/2 and still wins peer
                 // selection, so without this the download retries it forever at
                 // full score and never progresses.
-                let _ = peers.peer_table.record_failure(outcome.peer_id);
+                if outcome.invalid_proof {
+                    peers
+                        .snap_scheduler
+                        .record_invalid_proof(outcome.peer_id, Instant::now());
+                    let _ = peers.peer_table.record_critical_failure(outcome.peer_id);
+                } else {
+                    peers.snap_scheduler.record_timeout_or_empty(
+                        outcome.peer_id,
+                        outcome.rtt,
+                        Instant::now(),
+                    );
+                    let _ = peers.peer_table.record_failure(outcome.peer_id);
+                }
                 diagnostics.write().await.snap2_ranges_unverified += 1;
                 return Ok(());
             }
+            peers.snap_scheduler.record_success(
+                outcome.peer_id,
+                outcome.verified_bytes,
+                outcome.rtt,
+                Instant::now(),
+            );
+            SNAP_TELEMETRY.record_verified_network_bytes(outcome.verified_bytes);
             let _ = peers.peer_table.record_success(outcome.peer_id);
             diagnostics.write().await.snap2_ranges_served += 1;
             // A verified response holding no account inside this range means
@@ -638,7 +663,19 @@ async fn handle_response(
             if !outcome.verified {
                 // Nothing usable came back; every contract in the batch is
                 // still owed. Score the peer for the same reason as above.
-                let _ = peers.peer_table.record_failure(outcome.peer_id);
+                if outcome.invalid_proof {
+                    peers
+                        .snap_scheduler
+                        .record_invalid_proof(outcome.peer_id, Instant::now());
+                    let _ = peers.peer_table.record_critical_failure(outcome.peer_id);
+                } else {
+                    peers.snap_scheduler.record_timeout_or_empty(
+                        outcome.peer_id,
+                        outcome.rtt,
+                        Instant::now(),
+                    );
+                    let _ = peers.peer_table.record_failure(outcome.peer_id);
+                }
                 let requeued = requested.len() as u64;
                 for (account_hash, work) in requested {
                     task.awaiting_storage.insert(account_hash, work);
@@ -648,6 +685,13 @@ async fn handle_response(
                 diag.snap2_storage_requeued += requeued;
                 return Ok(());
             }
+            peers.snap_scheduler.record_success(
+                outcome.peer_id,
+                outcome.verified_bytes,
+                outcome.rtt,
+                Instant::now(),
+            );
+            SNAP_TELEMETRY.record_verified_network_bytes(outcome.verified_bytes);
             let _ = peers.peer_table.record_success(outcome.peer_id);
             {
                 let mut diag = diagnostics.write().await;
@@ -662,6 +706,7 @@ async fn handle_response(
 
             let owed: BTreeMap<H256, StorageWork> = requested.into_iter().collect();
             for served in outcome.served {
+                SNAP_TELEMETRY.record_storage_batch_verified(served.slots.len(), 1, 0);
                 METRICS
                     .storage_leaves_downloaded
                     .inc_by(served.slots.len() as u64);
