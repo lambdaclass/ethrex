@@ -224,18 +224,6 @@ pub enum EnrOutcome {
     Verified,
     /// The text parsed as an `enode://` or `enr:` URL.
     Url,
-    /// The record decoded, but its keys are not sorted and unique. The node's decoder
-    /// still accepts such records, and the signature covers their sorted re-encoding, so
-    /// the encoding checks below would fail on them; they are a known issue, fixed
-    /// separately, and the target skips those checks for them.
-    UnsortedKeys,
-}
-
-/// Whether the keys of the record encoded in `bytes` are strictly increasing, as EIP-778
-/// requires. `true` when `bytes` does not split into a record, so the node's own decoder
-/// decides.
-fn keys_sorted_and_unique(bytes: &[u8]) -> bool {
-    raw_record(bytes).is_none_or(|(_, _, pairs)| pairs.windows(2).all(|w| w[0].0 < w[1].0))
 }
 
 /// `record` with its signature replaced by `signer`'s signature over its content, computed
@@ -284,12 +272,6 @@ pub fn enr(filter: &EthForkIdFilter, data: &[u8]) -> Option<EnrOutcome> {
         }
     };
     let record = NodeRecord::decode(&bytes).ok()?;
-    if !keys_sorted_and_unique(&bytes) {
-        let _ = record.verify_signature();
-        let _ = Node::from_enr(&record);
-        let _ = filter.accepts(&record);
-        return Some(EnrOutcome::UnsortedKeys);
-    }
     let encoded = record.encode_to_vec();
     let again = NodeRecord::decode(&encoded)
         .unwrap_or_else(|err| panic!("a record's own encoding does not decode: {err}"));

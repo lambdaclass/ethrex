@@ -240,6 +240,7 @@ jobs:
           - block_headers--skip-overflow
           - discv4_packet--digest-without-type
           - discv5_packet--whoareyou-authdata-bound
+          - enr--unsorted-keys
           - rpc_request--get-balance-params
           - raw_transaction--eip7702-trailing-fields
     defaults:
