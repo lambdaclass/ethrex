@@ -1102,8 +1102,10 @@ fn map_overlay_install_error(error: InstallOverlayError) -> InvalidForkChoice {
 /// branch replayed here need not have been executed before: `engine_newPayload`
 /// stores a payload whose parent state is missing without executing it (ACCEPTED),
 /// so this replay can be its first execution, and answering SYNCING would have the
-/// consensus client retry an invalid branch forever. Only the local failures
-/// (`Internal`, `InvalidEVM`, `MissingState`) stay `StateNotReachable`.
+/// consensus client retry an invalid branch forever. Of the local failures, a fault of
+/// this node's own machinery (`Internal`, `InvalidEVM`) is a `StoreError` too, answered
+/// with an internal error; only `MissingState` is missing data and stays
+/// `StateNotReachable`.
 ///
 /// `last_valid_hash` is the failing block's parent ; the deepest block on the
 /// new chain that replayed successfully.
