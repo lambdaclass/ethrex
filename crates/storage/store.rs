@@ -2656,6 +2656,40 @@ type StashedAcceptedBlocks = Arc<
 
 const MAX_STASHED_TRACKED: usize = 16_384;
 
+/// See `Store::overlay_swap_hook`.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct OverlaySwapHook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl OverlaySwapHook {
+    /// Runs `hook` in the next `install_overlay_for_reorg`'s swap window.
+    pub(crate) fn set(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    fn run(&self) {
+        let hook = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for OverlaySwapHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OverlaySwapHook")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     /// Path to the database directory.
@@ -2721,11 +2755,11 @@ pub struct Store {
     /// deletion in `commit_to_disk_with_fkv_trust` so `deep_reorg_marker_active` never diverges
     /// from durable disk state. Only acquired on deep-reorg marker transitions.
     deep_reorg_marker_lock: Arc<Mutex<()>>,
-    /// Test-only probe of `install_overlay_for_reorg`'s swap window: odd from the return of
-    /// its last persist-worker rendezvous until the layer cache is swapped, even otherwise.
-    /// Race tests read it around a send to prove the send landed inside the window.
+    /// Test-only hook that `install_overlay_for_reorg` takes and runs between its last
+    /// persist-worker rendezvous and its layer-cache swap, so race tests can put a message
+    /// in exactly that window and hold it open.
     #[cfg(test)]
-    overlay_swap_window: Arc<AtomicU64>,
+    overlay_swap_hook: Arc<OverlaySwapHook>,
     /// Seqlock-style generation counter for flat-KV table clears/invalidations: even while
     /// quiescent, odd while a clear or deep-reorg invalidation is in flight. Snapshot binders
     /// and live flat reads check this counter across reads so no reader ever trusts stale
@@ -6477,7 +6511,7 @@ impl Store {
             )),
             deep_reorg_marker_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
-            overlay_swap_window: Arc::new(AtomicU64::new(0)),
+            overlay_swap_hook: Arc::default(),
             fkv_table_gen: Arc::new(AtomicU64::new(0)),
             fkv_rebuild_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             has_invalid_chains: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -11709,14 +11743,10 @@ impl Store {
         // the journal scan drains before swapping `trie_cache`.
         self.rendezvous_persist_worker("install_overlay_for_reorg")?;
         #[cfg(test)]
-        self.overlay_swap_window
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.overlay_swap_hook.run();
 
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
         *guard = Arc::new(fresh);
-        #[cfg(test)]
-        self.overlay_swap_window
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.trie_commits.bump_epoch();
         Ok(())
     }

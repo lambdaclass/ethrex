@@ -5099,6 +5099,10 @@ impl VM<'_> {
                             .dispatch_buf()
                             .get_unchecked(pc_of_op)
                     };
+                    #[cfg(test)]
+                    test_probe::record(|p| {
+                        p.slow_ops[usize::from(raw_op >> 6)] |= 1 << (raw_op & 63)
+                    });
                     opcode_table[usize::from(raw_op)].call(self, &mut error)
                 }
             };
@@ -5135,6 +5139,8 @@ pub(crate) mod test_probe {
         /// Handler chains it entered: one per entry, plus one per re-entry after a slow op,
         /// a frame transition or a callback hands control back to the driver loop.
         pub chains: u64,
+        /// Bit set of the opcodes a TCO handler handed to the opcode table (a slow op).
+        pub slow_ops: [u64; 4],
     }
 
     thread_local! {

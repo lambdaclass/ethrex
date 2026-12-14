@@ -207,6 +207,25 @@ struct Run {
     /// Whether the frame carried a basic-block table, i.e. whether `run_dispatch_fast` was
     /// dispatching over the quickened (fused) bytecode.
     had_block_table: bool,
+    /// On the TCO path, the bit set of opcodes a TCO handler handed to the opcode table
+    /// instead of running them itself; empty on the other paths.
+    slow_ops: [u64; 4],
+}
+
+impl Run {
+    /// Whether the TCO path handed `op` to the opcode table.
+    #[cfg_attr(
+        not(all(
+            feature = "nightly-tco",
+            not(feature = "perf_opcode_timings"),
+            not(target_os = "zkvm"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    fn went_slow(&self, op: u8) -> bool {
+        self.slow_ops[usize::from(op >> 6)] & (1 << (op & 63)) != 0
+    }
 }
 
 impl Run {
@@ -265,6 +284,8 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
     vm.prepare_execution()
         .unwrap_or_else(|e| panic!("prepare_execution failed on {fork:?}: {e:?}"));
     let gas_before = vm.current_call_frame.gas_remaining;
+    #[allow(unused_mut)]
+    let mut slow_ops = [0u64; 4];
     let result = match path {
         Path::Plain => {
             vm.opcode_tracer.active = true;
@@ -278,7 +299,12 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
             not(target_os = "zkvm"),
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
-        Path::Tco => vm.run_dispatch_tco(),
+        Path::Tco => {
+            crate::tco_dispatch::test_probe::take();
+            let result = vm.run_dispatch_tco();
+            slow_ops = crate::tco_dispatch::test_probe::take().slow_ops;
+            result
+        }
         #[cfg(not(all(
             feature = "nightly-tco",
             not(feature = "perf_opcode_timings"),
@@ -297,6 +323,7 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
         refunded: vm.substate.refunded_gas,
         state_gas_used: vm.state_gas_used,
         had_block_table: vm.current_call_frame.basic_blocks.is_some(),
+        slow_ops,
     }
 }
 
@@ -706,6 +733,8 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
             // PUSH1 value, PUSH1 SET_SLOT, SSTORE.
             let write = |value: u8| vec![0x60, value, 0x60, SET_SLOT as u8, 0x55];
             if fork < Fork::Amsterdam {
+                // Cold, and after an SLOAD, which leaves the slot resident in the VM's storage
+                // cache: only a resident slot is cleared by the TCO handler itself.
                 v.push(refund(
                     exact(
                         "SSTORE clear",
@@ -713,6 +742,17 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
                         ok(g::sstore(orig, orig, zero, true, fork)),
                         Some(ok(g::sstore(orig, zero, zero, false, fork))),
                     ),
+                    4_800,
+                ));
+                let sload_cost = g::PUSHN + ok(g::sload(true, fork)) + g::POP;
+                v.push(refund(
+                    exact(
+                        "SSTORE clear resident",
+                        vals(&[slot, 0]),
+                        ok(g::sstore(orig, orig, zero, false, fork)),
+                        Some(ok(g::sstore(orig, zero, zero, false, fork))),
+                    )
+                    .with_setup(vec![0x60, SET_SLOT as u8, 0x54, 0x50], sload_cost),
                     4_800,
                 ));
                 let changed_cost = 2 * g::PUSHN + ok(g::sstore(orig, orig, six, true, fork));
@@ -739,6 +779,9 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
                 ));
             } else {
                 v.push(unchecked("SSTORE clear", &[slot, 0]));
+                let mut c = unchecked("SSTORE clear resident", &[slot, 0]);
+                c.setup = vec![0x60, SET_SLOT as u8, 0x54, 0x50];
+                v.push(c);
                 let mut c = unchecked("SSTORE restore", &[slot, SET_SLOT_VALUE]);
                 c.setup = write(6);
                 v.push(c);
@@ -1307,14 +1350,14 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
         checked_exact > 10_000,
         "only {checked_exact} exact checks ran"
     );
-    // 7 SSTORE cases x 2 layouts x 2 repetitions on each of the London..Amsterdam forks.
+    // 8 SSTORE cases x 2 layouts x 2 repetitions on each of the London..Amsterdam forks.
     let refund_forks = ALL_FORKS
         .iter()
         .filter(|f| **f >= Fork::London && **f < Fork::Amsterdam)
         .count();
     assert_eq!(
         refund_checks,
-        7 * 2 * 2 * refund_forks,
+        8 * 2 * 2 * refund_forks,
         "not every SSTORE refund case ran"
     );
 }
@@ -1325,6 +1368,7 @@ fn all_dispatch_paths_charge_gas_cost_for_every_opcode_and_fork() {
 #[test]
 fn prevrandao_pushes_prev_randao_on_every_path() {
     let mut checked = 0usize;
+    let mut tco_checked = 0usize;
     for fork in ALL_FORKS.into_iter().filter(|f| *f >= Fork::Paris) {
         for layout in [Layout::Fused, Layout::Unfused] {
             let mut code = Vec::new();
@@ -1354,11 +1398,25 @@ fn prevrandao_pushes_prev_randao_on_every_path() {
                     &PREV_RANDAO[..],
                     "{fork:?} {layout:?} {path:?}: PREVRANDAO pushed the wrong word"
                 );
+                // The TCO handler must run PREVRANDAO itself: the opcode handler it would hand
+                // it to pushes the same word for the same gas, so only this tells them apart.
+                if path == Path::Tco {
+                    assert!(
+                        !r.went_slow(0x44),
+                        "{fork:?} {layout:?}: the TCO handler handed PREVRANDAO to the opcode table"
+                    );
+                    tco_checked += 1;
+                }
                 checked += 1;
             }
         }
     }
     assert!(checked > 0);
+    // With the TCO loop compiled in, every Shanghai+ fork ran it in both layouts.
+    if paths_for(Fork::Shanghai).contains(&Path::Tco) {
+        let tco_forks = ALL_FORKS.iter().filter(|f| **f >= Fork::Shanghai).count();
+        assert_eq!(tco_checked, 2 * tco_forks);
+    }
 }
 
 /// One item of a hand-assembled sequence.

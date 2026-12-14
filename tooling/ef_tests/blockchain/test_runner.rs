@@ -361,7 +361,7 @@ pub async fn run_ef_test(
 
 /// With a flat state cache, checks after a fixture's blocks that the cache followed them
 /// and holds the store's values. A fixture with a block it expects to import must leave
-/// the cache at the last such block (so blocks were applied to it, not skipped), and
+/// the cache at a block the store has (`run` checks each block was applied), and
 /// every account and storage slot the cache holds must equal the store's at that block.
 /// The fixture's own post-state check reads through the store, so without this a cache
 /// that was never attached, or held a stale entry no later block read, would go unseen.
@@ -388,24 +388,6 @@ fn check_flat_state_cache(
         }
         return Ok(());
     };
-    // The cache adopts a block's parent when it attaches, so a tip that is merely a stored
-    // block (the genesis, or the parent of the last block) is reached even when no block was
-    // ever applied to it. Applying the fixture's blocks leaves it at the last one imported.
-    let last_imported = test
-        .blocks
-        .iter()
-        .rev()
-        .filter(|b| b.expect_exception.is_none())
-        .find_map(|b| CoreBlock::decode(b.rlp.as_ref()).ok())
-        .map(|b| b.hash());
-    if let Some(last) = last_imported
-        && tip != last
-    {
-        return Err(format!(
-            "{test_key}: the flat state cache is at {tip:#x}, not at the fixture's last \
-             imported block {last:#x}, so it did not apply the fixture's blocks"
-        ));
-    }
     let root = store
         .get_block_header_by_hash(tip)
         .map_err(|e| format!("{test_key}: reading the cache tip's header: {e}"))?
@@ -498,6 +480,13 @@ async fn run(
             delivered_access_list(block_fixture.block_access_list(), &block)
         };
 
+        // With a flat state cache, the tip it starts the block from. See below.
+        let cache_tip_before = options.flat_state_cache.is_some().then(|| {
+            let cache = blockchain.flat_state_cache();
+            cache.settle();
+            cache.tip()
+        });
+
         // Attempt to add the block as the head of the chain
         let chain_result = blockchain.add_block_pipeline(block.clone(), bal);
 
@@ -534,6 +523,25 @@ async fn run(
                         "Expected transaction execution to fail in test: {test_key} with error: {:?}",
                         block_fixture.expect_exception.clone()
                     ));
+                }
+                // A block that extends the cache's tip (or is the first the cache sees) must
+                // be applied to it and become its tip. The cache adopts a block's parent when
+                // it attaches, so without this a cache that never applied a block would still
+                // end at a stored block. A block on another branch may run on a read-only
+                // overlay and leave the tip where it was, so only extensions are checked.
+                if let Some(tip_before) = cache_tip_before
+                    && tip_before.is_none_or(|tip| tip == block.header.parent_hash)
+                {
+                    let cache = blockchain.flat_state_cache();
+                    cache.settle();
+                    let tip_after = cache.tip();
+                    if tip_after != Some(hash) {
+                        return Err(format!(
+                            "{test_key}: block {index} ({hash:#x}) extends the flat state cache's \
+                             tip {tip_before:?} but the cache is at {tip_after:?} after importing \
+                             it, so the block was not applied to the cache"
+                        ));
+                    }
                 }
                 // Advance fork choice to the new head
                 apply_fork_choice(store, hash, hash, hash, None)
