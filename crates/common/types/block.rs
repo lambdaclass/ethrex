@@ -374,22 +374,38 @@ impl BlockBody {
 }
 
 pub fn compute_transactions_root(transactions: &[Transaction], crypto: &dyn Crypto) -> H256 {
+    if transactions.is_empty() {
+        return *crate::constants::EMPTY_TRIE_HASH;
+    }
+    let trie = ethrex_trie::OrderedTrie::new(transactions.len());
     #[cfg(feature = "rayon")]
-    if transactions.len() >= 64 {
-        let items: Vec<(Vec<u8>, Vec<u8>)> = transactions
+    if transactions.len() >= 16 {
+        let leaf_hashes: Vec<ethrex_trie::NodeHash> = transactions
             .par_iter()
             .enumerate()
-            .map(|(idx, tx)| (idx.encode_to_vec(), tx.encode_canonical_to_vec()))
+            .map_init(
+                || (Vec::with_capacity(512), Vec::with_capacity(512)),
+                |(rlp_buf, leaf_buf), (idx, tx)| {
+                    rlp_buf.clear();
+                    tx.encode_canonical(rlp_buf);
+                    trie.leaf_hash_into(idx, rlp_buf.as_slice(), leaf_buf, crypto)
+                },
+            )
             .collect();
-        return Trie::compute_hash_from_unsorted_iter(items.into_iter(), crypto);
+        return trie.root(&leaf_hashes, crypto);
     }
-    let iter = transactions.iter().enumerate().map(|(idx, tx)| {
-        // Key: RLP(tx_index)
-        // Value: tx_type || RLP(tx)  if tx_type != 0
-        //                   RLP(tx)  else
-        (idx.encode_to_vec(), tx.encode_canonical_to_vec())
-    });
-    Trie::compute_hash_from_unsorted_iter(iter, crypto)
+    let mut rlp_buf = Vec::with_capacity(512);
+    let mut leaf_buf = Vec::with_capacity(512);
+    let leaf_hashes: Vec<ethrex_trie::NodeHash> = transactions
+        .iter()
+        .enumerate()
+        .map(|(idx, tx)| {
+            rlp_buf.clear();
+            tx.encode_canonical(&mut rlp_buf);
+            trie.leaf_hash_into(idx, rlp_buf.as_slice(), &mut leaf_buf, crypto)
+        })
+        .collect();
+    trie.root(&leaf_hashes, crypto)
 }
 
 pub fn compute_receipts_root(receipts: &[Receipt], crypto: &dyn Crypto) -> H256 {
@@ -1521,6 +1537,77 @@ mod test {
                 .unwrap(),
         );
         assert_eq!(transactions_root, expected_root);
+    }
+
+    #[test]
+    fn test_compute_transactions_root_matches_reference_trie_and_scratch_path() {
+        let encoded_transactions = [
+            "0x01f8d68330182404842daf517a830186a08080b880c1597f3c842558e64df52c3e0f0973067577c030c0c6578dbb2eef63155a21106fd4426057527f296b2ecdfabc81e34ffc82e89dec20f6b7c41fa1969d3c3bc44262c86f08b5b76077527fb7ece918787c50c878052c30a8b1d4abc07331e6d14b8ded52bbc58a6e9992b76097527f0110937c38cc13b914f201fc09dc6f7a80c001a09930cb92b4a27dce971c697a8c47fa34c98d076abc7b36e1239d6abcfc7c8403a041b35118447fe77c38c0b3a92a2dd3ecba4a9e4b35cc6534cd787f56c0cf2e21",
+            "0xf86e81fa843127403882f61894db8d964741c53e55df9c2d4e9414c6c96482874e870aa87bee538000808360306ca03aa421df67a101c45ff9cb06ce28f518a5d8d8dbb76a79361280071909650a27a05a447ff053c4ae601cfe81859b58d5603f2d0a73481c50f348089032feb0b073",
+            "0x02f8ef83301824048413f157f8842daf517a830186a094000000000000000000000000000000000000000080b8807a0a600060a0553db8600060c855c77fb29ecd7661d8aefe101a0db652a728af0fded622ff55d019b545d03a7532932a60ad52604260cd5360bf60ce53609460cf53603e60d05360f560d153bc596000609e55600060c6556000601f556000609155535660556057536055605853606e60595360e7605a5360d0605b5360eb60c080a03acb03b1fc20507bc66210f7e18ff5af65038fb22c626ae488ad9513d9b6debca05d38459e9d2a221eb345b0c2761b719b313d062ff1ea3d10cf5b8762c44385a6",
+            "0x01f8ea8330182402842daf517a830186a094000000000000000000000000000000000000000080b880bdb30d976000604e557145600060a155d67fe7e473caf6e33cba341136268fc1189ba07837ef8a266570289ff53afc43436260c7527f333dfe837f4838f6053e5e46e4151aeec28f356ec39a2db9769f36ec92e3e3f660e7527f0b261608674300d4621eff679096a6ed786591aca69f2b22a3ea6949621daade610107527f3cc080a01f3f906540fb56b0576c51b3ffa86df213fd1f407378c9441cfdd9d5f3c1df3da035691b16c053b68ec74683ae020293cbc6a47ac773dc8defb96cb680c576e5a3",
+        ];
+        let base_txs: Vec<Transaction> = encoded_transactions
+            .iter()
+            .map(|hex| {
+                Transaction::decode_canonical(&hex::decode(hex.trim_start_matches("0x")).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let crypto = ethrex_crypto::NativeCrypto;
+
+        // Verify `compute_transactions_root` encodes directly from live transaction fields rather
+        // than trusting potentially stale `cached_canonical` bytes after field mutation.
+        let mut stale_eip1559 = crate::types::EIP1559Transaction {
+            chain_id: 1,
+            nonce: 7,
+            gas_limit: 21_000,
+            ..Default::default()
+        };
+        let _ = Transaction::EIP1559Transaction(stale_eip1559.clone()).encode_canonical_to_vec();
+        let _ = stale_eip1559.cached_canonical.set(vec![0xff; 99]);
+        stale_eip1559.nonce = 42;
+        let fresh_eip1559 = crate::types::EIP1559Transaction {
+            chain_id: 1,
+            nonce: 42,
+            gas_limit: 21_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_transactions_root(&[Transaction::EIP1559Transaction(stale_eip1559)], &crypto),
+            compute_transactions_root(&[Transaction::EIP1559Transaction(fresh_eip1559)], &crypto),
+            "compute_transactions_root must ignore stale cached_canonical bytes"
+        );
+
+        // Compare `compute_transactions_root` against `Trie::compute_hash_from_unsorted_iter`
+        // across empty, sequential (<16), threshold (16), and large multi-byte-index (130) blocks.
+        for count in [0usize, 1, 4, 15, 16, 65, 130] {
+            let txs: Vec<Transaction> = (0..count)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        Transaction::EIP1559Transaction(crate::types::EIP1559Transaction {
+                            chain_id: 1,
+                            nonce: i as u64,
+                            gas_limit: 21_000,
+                            ..Default::default()
+                        })
+                    } else {
+                        base_txs[i % base_txs.len()].clone()
+                    }
+                })
+                .collect();
+            let got = compute_transactions_root(&txs, &crypto);
+            let expected = Trie::compute_hash_from_unsorted_iter(
+                txs.iter()
+                    .enumerate()
+                    .map(|(idx, tx)| (idx.encode_to_vec(), tx.encode_canonical_to_vec())),
+                &crypto,
+            );
+            assert_eq!(
+                got, expected,
+                "transactions_root mismatch for block with {count} transactions"
+            );
+        }
     }
 
     #[test]

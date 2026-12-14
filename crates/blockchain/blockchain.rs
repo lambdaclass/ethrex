@@ -6280,16 +6280,14 @@ impl Blockchain {
             }
 
             // Execution has finished streaming updates: restore full host affinity on the
-            // coordinator and step the scheduler up to its host-sized drain budget, enqueueing
-            // `FinishRouting` and `CollectState` for all 16 logical shards.
+            // coordinator, push `FinishRouting` + `CollectState` under one inbox lock per shard,
+            // and then transition to `Drain` and wake workers once so every waking worker sees
+            // `FinishRouting` immediately instead of waking prematurely on an empty inbox.
             coord_pin.sync(false);
-            scheduler_ref.enter_drain();
-
             for i in 0..16u8 {
-                scheduler_ref.push_request_unnotified(i, WorkerRequest::FinishRouting);
-                scheduler_ref.push_request_unnotified(i, WorkerRequest::CollectState);
+                scheduler_ref.push_drain_requests_unnotified(i);
             }
-            scheduler_ref.notify_urgent_mask(0xFFFF);
+            scheduler_ref.enter_drain_and_notify_all();
 
             scheduler_ref.wait_until_done();
             if let Some(err) = scheduler_ref.take_error() {
@@ -11776,6 +11774,10 @@ struct MerkleScheduler {
     /// message has already been pushed into its destination inbox.
     unrouted_shards: AtomicUsize,
     shutdown_flag: AtomicBool,
+    /// Set on `enter_drain` / `fail` / `abort` so any shard with `!own_routing_finished`
+    /// currently inside a speculative pre-drain `run_background_flush_step` stops between BFS
+    /// levels and pops `FinishRouting` immediately instead of stalling `all_routing_finished`.
+    bg_flush_cancel: AtomicBool,
     state: std::sync::Mutex<SchedulerState>,
     /// Condition variable waited on exclusively by Merkle pool workers in `claim_next_shard`.
     worker_cv: std::sync::Condvar,
@@ -11837,6 +11839,7 @@ impl MerkleScheduler {
             collected: std::array::from_fn(|_| std::sync::Mutex::new(None)),
             unrouted_shards: AtomicUsize::new(16),
             shutdown_flag: AtomicBool::new(false),
+            bg_flush_cancel: AtomicBool::new(false),
             state: std::sync::Mutex::new(SchedulerState {
                 running_mask: 0,
                 urgent_mask: 0,
@@ -11881,9 +11884,27 @@ impl MerkleScheduler {
             .push_back(req);
     }
 
+    fn push_drain_requests_unnotified(&self, shard: u8) {
+        let mut inbox = self.inboxes[shard as usize]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.push_back(WorkerRequest::FinishRouting);
+        inbox.push_back(WorkerRequest::CollectState);
+    }
+
     #[inline]
     fn shutdown_flag(&self) -> &AtomicBool {
         &self.shutdown_flag
+    }
+
+    #[inline]
+    fn bg_flush_cancel_flag(&self) -> &AtomicBool {
+        &self.bg_flush_cancel
+    }
+
+    #[inline]
+    fn is_bg_flush_cancelled(&self) -> bool {
+        self.bg_flush_cancel.load(Ordering::Acquire)
     }
 
     fn inbox_is_empty(&self, shard: u8) -> bool {
@@ -12010,7 +12031,9 @@ impl MerkleScheduler {
         self.execute_worker_wake_plan(wake_plan);
     }
 
+    #[cfg(test)]
     fn enter_drain(&self) {
+        self.bg_flush_cancel.store(true, Ordering::Release);
         let wake_plan = {
             let mut st = self
                 .state
@@ -12019,6 +12042,26 @@ impl MerkleScheduler {
             st.phase = SchedulerPhase::Drain;
             st.flush_mask |= st.deferred_flush_mask;
             st.deferred_flush_mask = 0;
+            self.plan_worker_wakes(&mut st)
+        };
+        self.execute_worker_wake_plan(wake_plan);
+    }
+
+    /// Transitions to [`SchedulerPhase::Drain`], cancels in-flight pre-drain background flushes
+    /// so shards pop `FinishRouting` promptly, marks every incomplete shard urgent, and wakes
+    /// sleeping workers once under a single `state` lock acquisition (called immediately after
+    /// pushing `FinishRouting` + `CollectState` to all 16 inboxes).
+    fn enter_drain_and_notify_all(&self) {
+        self.bg_flush_cancel.store(true, Ordering::Release);
+        let wake_plan = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.phase = SchedulerPhase::Drain;
+            st.flush_mask |= st.deferred_flush_mask;
+            st.deferred_flush_mask = 0;
+            st.urgent_mask |= !st.completed_mask;
             self.plan_worker_wakes(&mut st)
         };
         self.execute_worker_wake_plan(wake_plan);
@@ -12228,6 +12271,7 @@ impl MerkleScheduler {
             // Publish `shutdown_flag` AFTER storing `st.error` under `self.state` so any caller
             // observing `is_shutdown() == true` is guaranteed to see `Some(err)` in `take_error()`.
             self.shutdown_flag.store(true, Ordering::Release);
+            self.bg_flush_cancel.store(true, Ordering::Release);
             (
                 !was_terminal && st.sleeping_workers > 0,
                 !was_terminal && st.completion_waiters > 0,
@@ -12245,6 +12289,7 @@ impl MerkleScheduler {
             let was_terminal = st.shutdown || st.completed_mask == 0xFFFF;
             st.shutdown = true;
             self.shutdown_flag.store(true, Ordering::Release);
+            self.bg_flush_cancel.store(true, Ordering::Release);
             (
                 !was_terminal && st.sleeping_workers > 0,
                 !was_terminal && st.completion_waiters > 0,
@@ -12609,6 +12654,15 @@ struct ShardState {
     /// cross-shard `MerklizeStorage` traffic keeps arriving, alternates inbox quanta with local
     /// finalization batches so independent local tries can never be starved by inbox traffic.
     local_finalize_turn: bool,
+    /// Consecutive light incoming-only steps taken without running `run_background_flush_step`
+    /// while ready background flush work was waiting; caps incoming-trickle starvation of
+    /// storage prefetch during execution without trapping shards at Drain entry (bounded by
+    /// `bg_flush_cancel`).
+    incoming_since_flush: u8,
+    /// Alternates pre-drain (`!own_routing_finished`) background prefetch claims between sharded
+    /// and local storage queues when both are ready, guaranteeing bounded progress for local
+    /// accounts while keeping each pre-drain claim to at most one cancellable 64-key BFS batch.
+    bg_local_turn: bool,
     own_routing_finished: bool,
     sharded_collection_started: bool,
     collect_requested: bool,
@@ -12666,6 +12720,8 @@ impl ShardState {
             pending_worker_drops: VecDeque::new(),
             failed_payload: None,
             local_finalize_turn: false,
+            incoming_since_flush: 0,
+            bg_local_turn: false,
             own_routing_finished: false,
             sharded_collection_started: false,
             collect_requested: false,
@@ -12980,8 +13036,10 @@ impl ShardState {
                         storage_root,
                         hashed_key,
                         value,
-                        allow_inline_prefetch && !did_prefetch,
-                        Some(scheduler.shutdown_flag()),
+                        allow_inline_prefetch
+                            && !did_prefetch
+                            && !scheduler.is_bg_flush_cancelled(),
+                        Some(scheduler.bg_flush_cancel_flag()),
                         #[cfg(test)]
                         test_counters,
                     )?;
@@ -13067,7 +13125,7 @@ impl ShardState {
     /// Speculative prefetch errors are intentionally ignored so canonical error reporting remains
     /// bound to the exact failing message in FIFO order inside [`Self::handle_message`].
     #[inline(never)]
-    fn prefetch_inbox_account_paths(&mut self) {
+    fn prefetch_inbox_account_paths(&mut self, record_cold_sample: bool) {
         let prefetched = self.inbox_prefetched_len as usize;
         if prefetched >= self.inbox_carryover.len() {
             return;
@@ -13105,7 +13163,7 @@ impl ShardState {
             .iter()
             .map(|p| Nibbles::from_bytes(p.as_bytes()))
             .collect();
-        let should_sample = self.account_trie_cold.can_sample();
+        let should_sample = record_cold_sample && self.account_trie_cold.can_sample();
         let prefetch_outcome = if let Ok(state_trie) = self.state_trie_mut() {
             let t0 = should_sample.then(std::time::Instant::now);
             let ok = state_trie.prefetch_sorted(&paths).is_ok();
@@ -13691,6 +13749,7 @@ impl ShardState {
         // `deferred_garbage` were simultaneously saturated) strictly before popping further inbox
         // messages, bounding both retained memory and per-claim work.
         if !self.pending_worker_drops.is_empty() {
+            self.incoming_since_flush = 0;
             self.advance_pending_worker_drops(STREAM_ROUTING_SLOT_QUANTUM);
             let drops_all_rf = scheduler.all_routing_finished();
             let still_urgent = !self.pending_worker_drops.is_empty()
@@ -13761,6 +13820,7 @@ impl ShardState {
         // messages so same-account FIFO order (subsequent updates, wipes, `FinishRouting`) is
         // preserved while yielding cleanly between chunks on low-core hosts.
         if self.pending_slot_routing.is_some() {
+            self.incoming_since_flush = 0;
             self.advance_pending_slot_routing(
                 scheduler,
                 STREAM_ROUTING_SLOT_QUANTUM,
@@ -13786,8 +13846,9 @@ impl ShardState {
         } else {
             !scheduler.inbox_is_empty(self.index)
         };
-        if self.account_trie_cold.batch_enabled() {
-            self.prefetch_inbox_account_paths();
+        let cold_batch_enabled = self.account_trie_cold.batch_enabled();
+        if cold_batch_enabled || phase == SchedulerPhase::Drain {
+            self.prefetch_inbox_account_paths(cold_batch_enabled);
         }
 
         let had_incoming = !self.inbox_carryover.is_empty();
@@ -13840,13 +13901,12 @@ impl ShardState {
                     break;
                 }
             }
-            let already_prefetched =
-                if self.account_trie_cold.batch_enabled() && self.inbox_prefetched_len > 0 {
-                    self.inbox_prefetched_len -= 1;
-                    true
-                } else {
-                    false
-                };
+            let already_prefetched = if self.inbox_prefetched_len > 0 {
+                self.inbox_prefetched_len -= 1;
+                true
+            } else {
+                false
+            };
             let msg = self.inbox_carryover.pop_front().expect("checked front");
             let (routed, msg_prefetched) = self.handle_message_inner(
                 msg,
@@ -13876,6 +13936,7 @@ impl ShardState {
             return Ok(StepOutcome::idle());
         }
         if !self.pending_worker_drops.is_empty() {
+            self.incoming_since_flush = 0;
             let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
             return Ok(StepOutcome {
                 still_urgent: true,
@@ -14143,18 +14204,43 @@ impl ShardState {
         }
 
         // While execution is still streaming (`!own_routing_finished`), inbox routing takes strict
-        // priority over background storage flushes: if we just processed inbox messages, yield
-        // back to the scheduler so any peer shard with urgent inbox work runs first (preserving
-        // `still_urgent = has_more_inbox` for bounded leftovers). When claimed with an empty
-        // inbox, flush a bounded O(1) quantum of local/sharded storage buffers.
+        // priority over background storage flushes. When claimed with an empty inbox (and drain
+        // has not yet started), flush a bounded O(1) quantum of local/sharded storage buffers.
+        // Also break incoming-trickle starvation after 2 consecutive light incoming-only steps
+        // when ready background prefetch work is waiting and no more inbox messages remain.
         if !self.own_routing_finished {
-            if !had_incoming {
-                self.run_background_flush_step(
-                    scheduler,
-                    phase,
-                    #[cfg(test)]
-                    test_counters,
-                )?;
+            if !scheduler.is_bg_flush_cancelled() {
+                let (ready_flush, _) = self.flush_readiness(phase, all_routing_finished);
+                // On low-core hosts (`budgets.drain <= 6`), keep `ExecWarming` free of inline
+                // incoming-step flushes so merkle storage reads do not contend with Core 0 and
+                // Wave-1 warming; break incoming-trickle starvation once `ExecPostWarm` begins
+                // (or immediately on wider hosts with spare cores).
+                let allow_inline_flush =
+                    phase != SchedulerPhase::ExecWarming || scheduler.budgets.drain > 6;
+                let light_incoming = had_incoming
+                    && allow_inline_flush
+                    && !has_more_inbox
+                    && !did_prefetch
+                    && msgs_processed < STREAM_INBOX_MSG_QUANTUM
+                    && slots_routed < STREAM_ROUTING_SLOT_QUANTUM;
+                let should_flush = if !had_incoming {
+                    true
+                } else if light_incoming && ready_flush {
+                    self.incoming_since_flush = self.incoming_since_flush.saturating_add(1);
+                    self.incoming_since_flush >= 2
+                } else {
+                    self.incoming_since_flush = 0;
+                    false
+                };
+                if should_flush {
+                    self.incoming_since_flush = 0;
+                    self.run_background_flush_step(
+                        scheduler,
+                        phase,
+                        #[cfg(test)]
+                        test_counters,
+                    )?;
+                }
             }
             let (still_flush, deferred_flush) = self.flush_readiness(phase, all_routing_finished);
             return Ok(StepOutcome {
@@ -14287,36 +14373,99 @@ impl ShardState {
         })
     }
 
+    fn restore_sharded_prefetch_pending(&mut self, popped: &[(H256, usize)]) {
+        for &(prefix, _) in popped {
+            if let Some(remaining) = self
+                .storage_buffer
+                .get(&prefix)
+                .map(|b| b.unprefetched_keys.len())
+                && remaining > 0
+            {
+                self.update_sharded_prefetch_pending(prefix, remaining);
+            }
+        }
+    }
+
+    fn restore_local_prefetch_pending(&mut self, popped: &[H256]) {
+        for &prefix in popped {
+            if let Some(local) = self.local_accounts.get(&prefix)
+                && local.prefetched_len < local.all_slots.len()
+            {
+                self.enqueue_dirty_local(prefix);
+            }
+        }
+    }
+
     fn run_background_flush_step(
         &mut self,
         scheduler: &MerkleScheduler,
         phase: SchedulerPhase,
         #[cfg(test)] test_counters: Option<&SubtrieTestCounters>,
     ) -> Result<(), StoreError> {
+        // Before `own_routing_finished`, cancel speculative pre-drain background flushes between
+        // BFS levels as soon as `Drain` starts so this shard immediately pops `FinishRouting`
+        // instead of stalling `all_routing_finished` for all 16 shards. After `own_routing_finished`
+        // (peer prefetch while waiting on other shards), only honor full `shutdown_flag`.
+        let cancel_flag = if self.own_routing_finished {
+            scheduler.shutdown_flag()
+        } else {
+            scheduler.bg_flush_cancel_flag()
+        };
+        if cancel_flag.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
         let (local_quantum, sharded_quantum, sharded_slot_budget, allow_small_sharded) = match phase
         {
             SchedulerPhase::ExecWarming => (
                 STREAM_WARMING_LOCAL_FLUSH_QUANTUM,
-                1usize,
+                4usize,
                 STREAM_STORAGE_FLUSH_BATCH,
                 false,
             ),
             SchedulerPhase::ExecPostWarm | SchedulerPhase::Drain => {
-                // Reserve `STREAM_STORAGE_FLUSH_BATCH` (64) keys of the combined 256-key budget
-                // whenever `dirty_local` is non-empty so continuous hot sharded backlogs can never
-                // starve local prefetch during execution overlap.
-                let sharded_cap = if self.dirty_local.is_empty() {
-                    STREAM_DRAIN_SLOT_QUANTUM
+                if !self.own_routing_finished {
+                    // Pre-drain overlap: keep each blocking RocksDB `multi_get` bounded to
+                    // `<= STREAM_STORAGE_FLUSH_BATCH` (64) keys and `<= 4` contracts so no shard
+                    // is ever trapped in a multi-millisecond background flush when `Drain` begins
+                    // (which would stall `all_routing_finished` for all 16 shards).
+                    (
+                        STREAM_WARMING_LOCAL_FLUSH_QUANTUM,
+                        4usize,
+                        STREAM_STORAGE_FLUSH_BATCH,
+                        true,
+                    )
                 } else {
-                    STREAM_DRAIN_SLOT_QUANTUM.saturating_sub(STREAM_STORAGE_FLUSH_BATCH)
-                };
-                (
-                    STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM,
-                    STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM,
-                    sharded_cap,
-                    true,
-                )
+                    // Peer prefetch (`own_routing_finished == true && !all_routing_finished`):
+                    // this shard already cleared `FinishRouting`, so full 256-key batching is safe.
+                    let sharded_cap = if self.dirty_local.is_empty() {
+                        STREAM_DRAIN_SLOT_QUANTUM
+                    } else {
+                        STREAM_DRAIN_SLOT_QUANTUM.saturating_sub(STREAM_STORAGE_FLUSH_BATCH)
+                    };
+                    (
+                        STREAM_POST_WARM_LOCAL_FLUSH_QUANTUM,
+                        STREAM_POST_WARM_SHARDED_FLUSH_QUANTUM,
+                        sharded_cap,
+                        true,
+                    )
+                }
             }
+        };
+
+        // Before `own_routing_finished`, run at most ONE cancellable storage-prefetch BFS batch
+        // (`<= 64` input keys) per claim so Drain entry never waits on back-to-back BFS passes.
+        // When both sharded and local queues are ready, alternate claims via `bg_local_turn` so
+        // sustained sharded arrivals can never starve local storage prefetch.
+        let sharded_ready =
+            !self.ready_sharded.is_empty() || (allow_small_sharded && !self.any_sharded.is_empty());
+        let local_ready = !self.dirty_local.is_empty();
+        let run_sharded = if !self.own_routing_finished && sharded_ready && local_ready {
+            let pick_local = self.bg_local_turn;
+            self.bg_local_turn = !pick_local;
+            !pick_local
+        } else {
+            sharded_ready
         };
 
         // 1. Strict O(1) pop of up to `sharded_quantum` live sharded storage buffers (capped at
@@ -14326,55 +14475,59 @@ impl ShardState {
         //    BFS over `STORAGE_TRIE_NODES` instead of per-contract serial reads.
         let mut popped_sharded: Vec<(H256, usize)> = Vec::new();
         let mut popped_sharded_keys = 0usize;
-        while popped_sharded.len() < sharded_quantum {
-            if scheduler.is_shutdown() {
-                return Ok(());
-            }
-            if !popped_sharded.is_empty() && popped_sharded_keys >= sharded_slot_budget {
-                break;
-            }
-            let (from_ready, prefix) = if let Some(prefix) = self.ready_sharded.peek_front() {
-                (true, prefix)
-            } else if allow_small_sharded && let Some(prefix) = self.any_sharded.peek_front() {
-                (false, prefix)
-            } else {
-                break;
-            };
-            let unprefetched = match self.storage_buffer.get(&prefix) {
-                Some(buf) if !buf.unprefetched_keys.is_empty() => buf.unprefetched_keys.len(),
-                _ => {
-                    if from_ready {
-                        let _ = self.ready_sharded.pop_front();
-                        self.any_sharded.remove(&prefix);
-                    } else {
-                        let _ = self.any_sharded.pop_front();
-                        self.ready_sharded.remove(&prefix);
-                    }
-                    continue;
+        if run_sharded {
+            while popped_sharded.len() < sharded_quantum {
+                if cancel_flag.load(Ordering::Acquire) {
+                    self.restore_sharded_prefetch_pending(&popped_sharded);
+                    return Ok(());
                 }
-            };
-            let remaining_budget = sharded_slot_budget.saturating_sub(popped_sharded_keys);
-            let desired = unprefetched.min(STREAM_STORAGE_FLUSH_BATCH);
-            // Peek before popping: if we already selected >= 1 prefix and `remaining_budget`
-            // cannot fit a full chunk (`desired`), leave `prefix` at the FRONT of its FIFO queue
-            // instead of partially cutting it (which could demote a `ready_sharded` prefix below
-            // `STREAM_STORAGE_PREFETCH_THRESHOLD` into `any_sharded` and strand its remainder).
-            if !popped_sharded.is_empty() && remaining_budget < desired {
-                break;
+                if !popped_sharded.is_empty() && popped_sharded_keys >= sharded_slot_budget {
+                    break;
+                }
+                let (from_ready, prefix) = if let Some(prefix) = self.ready_sharded.peek_front() {
+                    (true, prefix)
+                } else if allow_small_sharded && let Some(prefix) = self.any_sharded.peek_front() {
+                    (false, prefix)
+                } else {
+                    break;
+                };
+                let unprefetched = match self.storage_buffer.get(&prefix) {
+                    Some(buf) if !buf.unprefetched_keys.is_empty() => buf.unprefetched_keys.len(),
+                    _ => {
+                        if from_ready {
+                            let _ = self.ready_sharded.pop_front();
+                            self.any_sharded.remove(&prefix);
+                        } else {
+                            let _ = self.any_sharded.pop_front();
+                            self.ready_sharded.remove(&prefix);
+                        }
+                        continue;
+                    }
+                };
+                let remaining_budget = sharded_slot_budget.saturating_sub(popped_sharded_keys);
+                let desired = unprefetched.min(STREAM_STORAGE_FLUSH_BATCH);
+                // Peek before popping: if we already selected >= 1 prefix and `remaining_budget`
+                // cannot fit a full chunk (`desired`), leave `prefix` at the FRONT of its FIFO
+                // queue instead of partially cutting it (which could demote a `ready_sharded`
+                // prefix below `STREAM_STORAGE_PREFETCH_THRESHOLD` into `any_sharded` and strand
+                // its remainder).
+                if !popped_sharded.is_empty() && remaining_budget < desired {
+                    break;
+                }
+                let take_count = desired.min(remaining_budget);
+                if take_count == 0 {
+                    break;
+                }
+                if from_ready {
+                    let _ = self.ready_sharded.pop_front();
+                    self.any_sharded.remove(&prefix);
+                } else {
+                    let _ = self.any_sharded.pop_front();
+                    self.ready_sharded.remove(&prefix);
+                }
+                popped_sharded_keys += take_count;
+                popped_sharded.push((prefix, take_count));
             }
-            let take_count = desired.min(remaining_budget);
-            if take_count == 0 {
-                break;
-            }
-            if from_ready {
-                let _ = self.ready_sharded.pop_front();
-                self.any_sharded.remove(&prefix);
-            } else {
-                let _ = self.any_sharded.pop_front();
-                self.ready_sharded.remove(&prefix);
-            }
-            popped_sharded_keys += take_count;
-            popped_sharded.push((prefix, take_count));
         }
         if popped_sharded.len() == 1 {
             let (prefix, take_count) = popped_sharded[0];
@@ -14403,10 +14556,11 @@ impl ShardState {
                         self.handoff.as_ref(),
                         &mut targets,
                         true,
-                        Some(scheduler.shutdown_flag()),
+                        Some(cancel_flag),
                     )?;
                 }
-                if scheduler.is_shutdown() {
+                if cancel_flag.load(Ordering::Acquire) {
+                    self.restore_sharded_prefetch_pending(&popped_sharded);
                     return Ok(());
                 }
                 buf.unprefetched_keys.truncate(remaining_idx);
@@ -14477,13 +14631,13 @@ impl ShardState {
                     self.handoff.as_ref(),
                     &mut targets,
                     true,
-                    Some(scheduler.shutdown_flag()),
+                    Some(cancel_flag),
                 )
             } else {
                 Ok(())
             };
             let completed_staged: Vec<(H256, usize)> =
-                if prefetch_res.is_ok() && !scheduler.is_shutdown() {
+                if prefetch_res.is_ok() && !cancel_flag.load(Ordering::Acquire) {
                     staged
                         .entries
                         .iter()
@@ -14494,7 +14648,8 @@ impl ShardState {
                 };
             drop(staged);
             prefetch_res?;
-            if scheduler.is_shutdown() {
+            if cancel_flag.load(Ordering::Acquire) {
+                self.restore_sharded_prefetch_pending(&popped_sharded);
                 return Ok(());
             }
             for (prefix, count) in completed_staged.into_iter().chain(invalid_root_done) {
@@ -14520,19 +14675,22 @@ impl ShardState {
         }
 
         // 2. Strict O(1) pop of up to `local_quantum` live dirty local storage accounts within
-        //    the remaining combined `sharded_slot_budget` so one background claim never exceeds
-        //    `STREAM_DRAIN_SLOT_QUANTUM` (256) total prefetched keys across sharded + local.
-        //    All local accounts (`>= 1`) run through cancellable
-        //    `prefetch_pinned_storage_tries_batch` with unwind-safe `StagedLocalTries`.
-        if scheduler.is_shutdown() {
+        //    `local_slot_budget` (`STREAM_STORAGE_FLUSH_BATCH` = 64 keys pre-drain, or the
+        //    remaining 256-key budget during `own_routing_finished` peer prefetch).
+        //    Before `own_routing_finished`, yield after a non-empty sharded prefetch instead of
+        //    chaining a second storage-prefetch BFS batch in the same claim (`bg_local_turn`
+        //    alternates to local on the next claim when both queues are ready).
+        if cancel_flag.load(Ordering::Acquire)
+            || (!self.own_routing_finished && !popped_sharded.is_empty())
+        {
             return Ok(());
         }
-        let local_slot_budget = match phase {
-            SchedulerPhase::ExecWarming => STREAM_STORAGE_FLUSH_BATCH,
-            SchedulerPhase::ExecPostWarm | SchedulerPhase::Drain => {
+        let local_slot_budget =
+            if !self.own_routing_finished || phase == SchedulerPhase::ExecWarming {
+                STREAM_STORAGE_FLUSH_BATCH
+            } else {
                 STREAM_DRAIN_SLOT_QUANTUM.saturating_sub(popped_sharded_keys)
-            }
-        };
+            };
         let mut popped_local: Vec<H256> = Vec::new();
         let mut popped_local_keys = 0usize;
         if local_slot_budget > 0 || popped_sharded.is_empty() {
@@ -14599,18 +14757,19 @@ impl ShardState {
                         self.handoff.as_ref(),
                         &mut targets,
                         false,
-                        Some(scheduler.shutdown_flag()),
+                        Some(cancel_flag),
                     )
                 };
-                let completed_local: Vec<H256> = if prefetch_res.is_ok() && !scheduler.is_shutdown()
-                {
-                    staged.entries.iter().map(|(p, _, _)| *p).collect()
-                } else {
-                    Vec::new()
-                };
+                let completed_local: Vec<H256> =
+                    if prefetch_res.is_ok() && !cancel_flag.load(Ordering::Acquire) {
+                        staged.entries.iter().map(|(p, _, _)| *p).collect()
+                    } else {
+                        Vec::new()
+                    };
                 drop(staged);
                 prefetch_res?;
-                if scheduler.is_shutdown() {
+                if cancel_flag.load(Ordering::Acquire) {
+                    self.restore_local_prefetch_pending(&popped_local);
                     return Ok(());
                 }
                 for prefix in completed_local {
@@ -14933,8 +15092,8 @@ impl ShardState {
                     storage_root,
                     key,
                     value,
-                    true,
-                    Some(scheduler.shutdown_flag()),
+                    phase != SchedulerPhase::Drain && !scheduler.is_bg_flush_cancelled(),
+                    Some(scheduler.bg_flush_cancel_flag()),
                     #[cfg(test)]
                     test_counters,
                 )?;
@@ -14949,8 +15108,8 @@ impl ShardState {
                     prefix,
                     storage_root,
                     &slots,
-                    true,
-                    Some(scheduler.shutdown_flag()),
+                    phase != SchedulerPhase::Drain && !scheduler.is_bg_flush_cancelled(),
+                    Some(scheduler.bg_flush_cancel_flag()),
                     #[cfg(test)]
                     test_counters,
                 )?;
@@ -24635,11 +24794,10 @@ mod fcu_pool_maintenance_tests {
                             | (1u16 << (((burst as usize) * 3 + round) & 15));
                         sched.notify_urgent_mask(mask);
                         if burst == 10 {
-                            sched.enter_drain();
+                            sched.enter_drain_and_notify_all();
                         }
                     }
-                    sched.enter_drain();
-                    sched.notify_urgent_mask(0xFFFF);
+                    sched.enter_drain_and_notify_all();
                     let watchdog_done =
                         Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
                     let timed_out = Arc::new(AtomicBool::new(false));
@@ -24705,12 +24863,10 @@ mod fcu_pool_maintenance_tests {
                             run_merkle_worker_loop(sched_ref, worker_idx as u8, None);
                         });
                     }
-                    sched.enter_drain();
                     for i in 0..16u8 {
-                        sched.push_request_unnotified(i, WorkerRequest::FinishRouting);
-                        sched.push_request_unnotified(i, WorkerRequest::CollectState);
+                        sched.push_drain_requests_unnotified(i);
                     }
-                    sched.notify_urgent_mask(0xFFFF);
+                    sched.enter_drain_and_notify_all();
                     sched.wait_until_done();
                 });
                 assert!(sched.take_error().is_none());
@@ -25300,7 +25456,7 @@ mod fcu_pool_maintenance_tests {
                 removed_storage: false,
                 has_code: false,
             });
-        shard.prefetch_inbox_account_paths();
+        shard.prefetch_inbox_account_paths(true);
         assert_eq!(shard.inbox_prefetched_len, 0);
 
         // Now enqueue two more distinct prefixes behind a slot-budgeted first account so the
@@ -25756,11 +25912,17 @@ mod fcu_pool_maintenance_tests {
             }
         }
 
-        // 1. Exercise `run_background_flush_step` with 6 dirty local contracts (`ExecPostWarm`
-        //    quantum = 8 -> pops all 6 in one cross-contract BFS batch!).
+        // 1. Exercise pre-drain `run_background_flush_step` with 6 dirty local contracts
+        //    (pre-drain `ExecPostWarm` quantum = 4 -> flushes 4 on claim 1, remaining 2 on claim 2
+        //    so no pre-drain claim ever exceeds 4 contracts / 64 keys before `FinishRouting`).
         shard
             .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
-            .expect("background flush batch");
+            .expect("background flush batch 1");
+        assert_eq!(counters.local_idle_flushes.load(Ordering::Acquire), 4);
+        assert_eq!(shard.dirty_local.len(), 2);
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
+            .expect("background flush batch 2");
         assert!(shard.dirty_local.is_empty());
         assert_eq!(counters.local_idle_flushes.load(Ordering::Acquire), 6);
         for &(addr_hash, _, _) in &contracts[..6] {
@@ -26025,15 +26187,23 @@ mod fcu_pool_maintenance_tests {
             );
         }
 
-        // 1. `ExecPostWarm` background flush must batch-prefetch all 6 non-empty contracts (with
-        //    only 1..3 slots each!) + the empty-root contract in ONE step!
+        // 1. Pre-drain `ExecPostWarm` background flush batches up to 4 contracts (<= 64 keys) per
+        //    claim: claim 1 flushes 4 small contracts and claim 2 flushes the remaining 3.
         shard
             .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
-            .expect("ExecPostWarm sharded batch BFS");
+            .expect("ExecPostWarm sharded batch BFS 1");
+        assert_eq!(
+            counters.sharded_idle_flushes.load(Ordering::Acquire),
+            4,
+            "pre-drain ExecPostWarm batch must bound sharded prefetch to 4 contracts per claim"
+        );
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::ExecPostWarm, Some(&counters))
+            .expect("ExecPostWarm sharded batch BFS 2");
         assert_eq!(
             counters.sharded_idle_flushes.load(Ordering::Acquire),
             7,
-            "all 7 small sharded buffers (<= 16) must prefetch in one ExecPostWarm batch"
+            "all 7 small sharded buffers must finish across two bounded pre-drain ExecPostWarm claims"
         );
         assert!(shard.any_sharded.is_empty());
         for &(addr_hash, _, _) in &contracts[..6] {
@@ -26140,9 +26310,9 @@ mod fcu_pool_maintenance_tests {
             "all 19 contracts must emit exactly one verified StorageShard message"
         );
 
-        // 3. Verify `ExecPostWarm` hot-prefix fairness: 1 hot prefix (200 keys) + 3 ready peer
-        //    prefixes (2 keys each) MUST coalesce in ONE step with the hot prefix capped at
-        //    `STREAM_STORAGE_FLUSH_BATCH` (64) keys and re-queued with 136 remaining!
+        // 3. Verify `ExecPostWarm` hot-prefix capping (pre-drain 64-key bound) AND
+        //    post-routing peer-prefetch coalescing (256-key budget coalesces hot prefix capped at
+        //    64 + all 3 ready peer prefixes in ONE step).
         let mut fair_shard = ShardState::new(0, trie_ctx.clone(), false);
         let hot_p = contracts[0].0;
         let hot_slots: Vec<(H256, U256)> = (1u64..=200)
@@ -26167,22 +26337,43 @@ mod fcu_pool_maintenance_tests {
         }
         let fair_sched = MerkleScheduler::new(trie_ctx, budgets, false, false);
         let fair_counters = SubtrieTestCounters::default();
+        // Pre-drain (`!own_routing_finished`): hot prefix takes exactly 64 keys (leaving 136).
         fair_shard
             .run_background_flush_step(
                 &fair_sched,
                 SchedulerPhase::ExecPostWarm,
                 Some(&fair_counters),
             )
-            .expect("fair ExecPostWarm flush");
+            .expect("fair pre-drain ExecPostWarm flush");
         assert_eq!(
             fair_counters.sharded_idle_flushes.load(Ordering::Acquire),
-            4,
-            "hot prefix + all 3 peer prefixes must coalesce in one ExecPostWarm step"
+            1,
+            "pre-drain 64-key cap must stop after the 64-key hot chunk"
         );
         assert_eq!(
             fair_shard.storage_buffer[&hot_p].unprefetched_keys.len(),
             200 - STREAM_STORAGE_FLUSH_BATCH,
             "hot prefix must take at most STREAM_STORAGE_FLUSH_BATCH (64) keys per ExecPostWarm step"
+        );
+        // Once `own_routing_finished == true`, full 256-key peer prefetch coalesces hot (64) +
+        // all 3 peer prefixes in ONE step!
+        fair_shard.own_routing_finished = true;
+        fair_shard
+            .run_background_flush_step(
+                &fair_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&fair_counters),
+            )
+            .expect("fair peer-prefetch flush");
+        assert_eq!(
+            fair_counters.sharded_idle_flushes.load(Ordering::Acquire),
+            5,
+            "hot prefix + all 3 peer prefixes must coalesce in one peer-prefetch step"
+        );
+        assert_eq!(
+            fair_shard.storage_buffer[&hot_p].unprefetched_keys.len(),
+            200 - 2 * STREAM_STORAGE_FLUSH_BATCH,
+            "hot prefix must remain capped at 64 keys per peer-prefetch step"
         );
         for &(peer_p, _, _) in &contracts[1..4] {
             assert!(
@@ -26501,9 +26692,15 @@ mod fcu_pool_maintenance_tests {
 
         // 1. Multi-claim background fairness + per-account FIFO anti-starvation: 4 hot sharded
         //    prefixes (200 keys each) + local accounts `[31, 31, 10, 31]` (with a 5th `31`-key
-        //    account arriving between claim 1 and claim 2). On EVERY claim, sharded <= 192, local
-        //    makes progress, combined sharded + local <= 256 strictly, AND `peek_front` keeps the
-        //    `10`-key account at the head of `dirty_local` so claim 2 services it first!
+        //    account arriving between the first and second local claims).
+        //    - Pre-drain (`!own_routing_finished`): each claim executes AT MOST ONE 64-key
+        //      blocking batch and strictly alternates sharded / local via `bg_local_turn`, so
+        //      sustained sharded arrivals never starve `dirty_local`, `peek_front` keeps `acct_10`
+        //      at the head of `dirty_local` after taking `31 + 31 = 62`, and the next local claim
+        //      services `acct_10` first!
+        //    - Post-routing peer prefetch (`own_routing_finished == true`): full 256-key combined
+        //      budget reserves 64 keys for pending local (`sharded <= 192`, `local > 0`,
+        //      `sharded + local <= 256`).
         let mut fair_shard = ShardState::new(0, trie_ctx.clone(), false);
         let fair_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
         for &(p, root, _) in &contracts[..4] {
@@ -26534,7 +26731,8 @@ mod fcu_pool_maintenance_tests {
             fair_shard.enqueue_dirty_local(p);
         }
         let acct_10 = contracts[6].0;
-        for claim in 0..2 {
+        let mut local_claims_seen = 0usize;
+        for claim in 0..4 {
             let sharded_before: usize = fair_shard
                 .storage_buffer
                 .values()
@@ -26547,7 +26745,7 @@ mod fcu_pool_maintenance_tests {
                 .sum();
             fair_shard
                 .run_background_flush_step(&fair_sched, SchedulerPhase::ExecPostWarm, None)
-                .expect("fairness claim");
+                .expect("pre-drain fairness claim");
             let sharded_after: usize = fair_shard
                 .storage_buffer
                 .values()
@@ -26561,52 +26759,91 @@ mod fcu_pool_maintenance_tests {
             let sharded_done = sharded_before - sharded_after;
             let local_done = local_before - local_after;
             assert!(
-                sharded_done <= STREAM_DRAIN_SLOT_QUANTUM - STREAM_STORAGE_FLUSH_BATCH,
-                "claim {claim}: sharded must reserve 64 keys for pending local (got {sharded_done})"
+                sharded_done + local_done <= STREAM_STORAGE_FLUSH_BATCH,
+                "pre-drain claim {claim}: combined sharded ({sharded_done}) + local ({local_done}) must be <= 64"
             );
-            assert!(
-                local_done > 0,
-                "claim {claim}: pending local accounts must not be starved by 4 hot sharded prefixes"
-            );
-            assert!(
-                sharded_done + local_done <= STREAM_DRAIN_SLOT_QUANTUM,
-                "claim {claim}: combined sharded ({sharded_done}) + local ({local_done}) must be <= 256"
-            );
-            if claim == 0 {
-                // Claim 1 took 31 + 31 = 62 local keys and MUST leave `acct_10` at the FRONT.
-                assert_eq!(local_done, 62);
+            if claim % 2 == 0 {
+                assert_eq!(sharded_done, STREAM_STORAGE_FLUSH_BATCH);
                 assert_eq!(
-                    fair_shard.dirty_local.peek_front(),
-                    Some(acct_10),
-                    "deferred 10-key account must stay at the front of dirty_local, not rotate to the back"
+                    local_done, 0,
+                    "pre-drain claim {claim} must not chain a second blocking multi_get"
                 );
-                // Append another 31-key arrival before claim 2 to prove zero FIFO starvation.
-                let (p_new, root_new, ref slots_new) = contracts[8];
-                let new_local_slots: Vec<(H256, U256)> = slots_new[..31]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
-                    .collect();
-                fair_shard.local_accounts.insert(
-                    p_new,
-                    LocalStorageAccount {
-                        storage_root: root_new,
-                        wiped: false,
-                        all_slots: new_local_slots,
-                        prefetched_len: 0,
-                        trie: None,
-                    },
-                );
-                fair_shard.enqueue_dirty_local(p_new);
             } else {
-                // Claim 2 MUST service `acct_10` (10) + `contracts[7]` (31) = 41 keys!
-                assert_eq!(
-                    local_unprefetched_count(&fair_shard.local_accounts[&acct_10]),
-                    0,
-                    "10-key account at front must be prefetched on claim 2 without starvation"
+                assert_eq!(sharded_done, 0);
+                assert!(
+                    local_done > 0,
+                    "pre-drain claim {claim}: alternating turn must service dirty_local"
                 );
+                if local_claims_seen == 0 {
+                    // First local claim took 31 + 31 = 62 local keys and MUST leave `acct_10` at the FRONT.
+                    assert_eq!(local_done, 62);
+                    assert_eq!(
+                        fair_shard.dirty_local.peek_front(),
+                        Some(acct_10),
+                        "deferred 10-key account must stay at the front of dirty_local, not rotate to the back"
+                    );
+                    // Append another 31-key arrival before the next local claim to prove zero FIFO starvation.
+                    let (p_new, root_new, ref slots_new) = contracts[8];
+                    let new_local_slots: Vec<(H256, U256)> = slots_new[..31]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                        .collect();
+                    fair_shard.local_accounts.insert(
+                        p_new,
+                        LocalStorageAccount {
+                            storage_root: root_new,
+                            wiped: false,
+                            all_slots: new_local_slots,
+                            prefetched_len: 0,
+                            trie: None,
+                        },
+                    );
+                    fair_shard.enqueue_dirty_local(p_new);
+                } else {
+                    // Second local claim MUST service `acct_10` (10) + `contracts[7]` (31) = 41 keys!
+                    assert_eq!(
+                        local_unprefetched_count(&fair_shard.local_accounts[&acct_10]),
+                        0,
+                        "10-key account at front must be prefetched on second local claim without starvation"
+                    );
+                }
+                local_claims_seen += 1;
             }
         }
+        assert_eq!(local_claims_seen, 2);
+        // Verify post-routing peer prefetch (`own_routing_finished == true`) uses full 256-key
+        // combined budget while reserving 64 keys for pending local (`contracts[8]`).
+        fair_shard.own_routing_finished = true;
+        let sharded_before: usize = fair_shard
+            .storage_buffer
+            .values()
+            .map(|b| b.unprefetched_keys.len())
+            .sum();
+        let local_before: usize = fair_shard
+            .local_accounts
+            .values()
+            .map(local_unprefetched_count)
+            .sum();
+        assert_eq!(local_before, 31);
+        fair_shard
+            .run_background_flush_step(&fair_sched, SchedulerPhase::Drain, None)
+            .expect("peer-prefetch fairness claim");
+        let sharded_done = sharded_before
+            - fair_shard
+                .storage_buffer
+                .values()
+                .map(|b| b.unprefetched_keys.len())
+                .sum::<usize>();
+        let local_done = local_before
+            - fair_shard
+                .local_accounts
+                .values()
+                .map(local_unprefetched_count)
+                .sum::<usize>();
+        assert!(sharded_done <= STREAM_DRAIN_SLOT_QUANTUM - STREAM_STORAGE_FLUSH_BATCH);
+        assert_eq!(local_done, 31);
+        assert!(sharded_done + local_done <= STREAM_DRAIN_SLOT_QUANTUM);
 
         // 2. Empty-root wiped local account + tombstones under `op_budget = 1`:
         //    `finalize_local_batch` MUST return `<= 1` op on claim 1 and finish cleanly on claim 2.
@@ -26777,12 +27014,65 @@ mod fcu_pool_maintenance_tests {
             "exact 3 non-duplicate tombstone rows must be emitted for tomb_prefix"
         );
 
-        // 1b. Ready-sharded FIFO anti-stranding: `[63, 63, 63, 63, 5]` ready prefixes under
-        //     `sharded_slot_budget = 256` MUST NOT partially cut the 5th prefix to `4 + 1` (which
-        //     would demote it into `any_sharded` behind continuous new ready arrivals). Instead,
-        //     claim 1 takes `63*4 = 252`, leaves the 5-key prefix at the FRONT of `ready_sharded`,
-        //     and claim 2 processes all 5 keys first even after 4 new 16-key ready prefixes arrive!
+        // 1b. Ready-sharded FIFO anti-stranding under BOTH pre-drain (64-key) and peer-prefetch
+        //     (256-key) budgets: `[30, 30, 5]` under pre-drain `sharded_slot_budget = 64` MUST NOT
+        //     partially cut the 3rd prefix to `4 + 1` (which would demote it into `any_sharded`);
+        //     claim 1 takes `30 + 30 = 60`, leaves the 5-key prefix at the FRONT of `ready_sharded`,
+        //     and claim 2 drains it first despite new 16-key arrivals!
+        let mut pre_ready_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let pre_ready_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        let pre_ready_sizes = [30usize, 30, 5];
+        for (idx, &(p, root, ref slot_hashes)) in contracts[..3].iter().enumerate() {
+            let slots: Vec<(H256, U256)> = slot_hashes[..pre_ready_sizes[idx]]
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                .collect();
+            let _ = pre_ready_shard
+                .push_sharded_slots_batch(p, root, &slots, false, None)
+                .expect("seed pre-drain ready prefix");
+        }
+        let third_prefix = contracts[2].0;
+        pre_ready_shard
+            .run_background_flush_step(&pre_ready_sched, SchedulerPhase::ExecPostWarm, None)
+            .expect("pre-drain ready claim 1");
+        assert_eq!(
+            pre_ready_shard.storage_buffer[&third_prefix]
+                .unprefetched_keys
+                .len(),
+            5,
+            "5-key ready prefix must not be partially cut to 1 key on pre-drain claim 1"
+        );
+        assert_eq!(
+            pre_ready_shard.ready_sharded.peek_front(),
+            Some(third_prefix),
+            "5-key ready prefix must remain at the FRONT of ready_sharded"
+        );
+        for &(p, root, ref slot_hashes) in &contracts[5..9] {
+            let slots: Vec<(H256, U256)> = slot_hashes[..16]
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| (k, U256::from(i as u64 + 1)))
+                .collect();
+            let _ = pre_ready_shard
+                .push_sharded_slots_batch(p, root, &slots, false, None)
+                .expect("seed arriving ready prefix");
+        }
+        pre_ready_shard
+            .run_background_flush_step(&pre_ready_sched, SchedulerPhase::ExecPostWarm, None)
+            .expect("pre-drain ready claim 2");
+        assert!(
+            pre_ready_shard.storage_buffer[&third_prefix]
+                .unprefetched_keys
+                .is_empty(),
+            "5-key ready prefix at front must drain completely on pre-drain claim 2 without stranding"
+        );
+
+        // Same invariant under full 256-key peer-prefetch budget (`own_routing_finished == true`):
+        // `[63, 63, 63, 63, 5]` takes `63 * 4 = 252`, leaves the 5-key prefix at front, and
+        // drains it completely on claim 2 even after 4 new 16-key ready prefixes arrive.
         let mut ready_shard = ShardState::new(0, trie_ctx.clone(), false);
+        ready_shard.own_routing_finished = true;
         let ready_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
         let ready_sizes = [63usize, 63, 63, 63, 5];
         for (idx, &(p, root, ref slot_hashes)) in contracts[..5].iter().enumerate() {
@@ -26797,8 +27087,8 @@ mod fcu_pool_maintenance_tests {
         }
         let fifth_prefix = contracts[4].0;
         ready_shard
-            .run_background_flush_step(&ready_sched, SchedulerPhase::ExecPostWarm, None)
-            .expect("ready claim 1");
+            .run_background_flush_step(&ready_sched, SchedulerPhase::Drain, None)
+            .expect("peer-prefetch ready claim 1");
         assert_eq!(
             ready_shard.storage_buffer[&fifth_prefix]
                 .unprefetched_keys
@@ -26811,7 +27101,6 @@ mod fcu_pool_maintenance_tests {
             Some(fifth_prefix),
             "5-key ready prefix must remain at the FRONT of ready_sharded"
         );
-        // Append 4 new 16-key ready prefixes before claim 2.
         for &(p, root, ref slot_hashes) in &contracts[5..9] {
             let slots: Vec<(H256, U256)> = slot_hashes[..16]
                 .iter()
@@ -26823,8 +27112,8 @@ mod fcu_pool_maintenance_tests {
                 .expect("seed arriving ready prefix");
         }
         ready_shard
-            .run_background_flush_step(&ready_sched, SchedulerPhase::ExecPostWarm, None)
-            .expect("ready claim 2");
+            .run_background_flush_step(&ready_sched, SchedulerPhase::Drain, None)
+            .expect("peer-prefetch ready claim 2");
         assert!(
             ready_shard.storage_buffer[&fifth_prefix]
                 .unprefetched_keys
@@ -27003,5 +27292,315 @@ mod fcu_pool_maintenance_tests {
             failed_slot.is_some(),
             "ClaimedLocalGuard Drop must park remaining claimed local entries into failed_payload on panic unwind"
         );
+    }
+
+    #[test]
+    fn drain_cancel_and_account_batch_prefetch_preserve_invariants() {
+        let store = Store::new("store.db", EngineType::InMemory).expect("store");
+        let trie_ctx = store
+            .open_trie_read_context(*EMPTY_TRIE_HASH)
+            .expect("open trie_ctx");
+
+        let budgets = MerkleWorkerBudgets::for_host(16, 16);
+        let scheduler = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        assert!(!scheduler.is_bg_flush_cancelled());
+
+        // 1. Pre-drain (`!own_routing_finished`) background flush honors `bg_flush_cancel`,
+        //    preserving `unprefetched_keys` intact when Drain starts; once `own_routing_finished`
+        //    is set, peer prefetch uses `shutdown_flag` instead of `bg_flush_cancel`.
+        let mut shard = ShardState::new(0, trie_ctx.clone(), false);
+        let c_prefix = H256::from_low_u64_be(0xAA01);
+        let batch_slots: Vec<(H256, U256)> = (0..STREAM_STORAGE_FLUSH_BATCH as u64)
+            .map(|i| {
+                let mut k = H256::from_low_u64_be(i + 1);
+                k.0[0] &= 0x0f;
+                (k, U256::from(i + 1))
+            })
+            .collect();
+        let did_inline = shard
+            .push_sharded_slots_batch_cancellable(
+                c_prefix,
+                *EMPTY_TRIE_HASH,
+                &batch_slots,
+                false,
+                None,
+                None,
+            )
+            .expect("queue slots without inline prefetch");
+        assert!(!did_inline);
+        assert_eq!(
+            shard.storage_buffer[&c_prefix].unprefetched_keys.len(),
+            STREAM_STORAGE_FLUSH_BATCH
+        );
+
+        // Push FinishRouting + CollectState via the fused helper and enter Drain in one step.
+        for s in 0..16u8 {
+            scheduler.push_drain_requests_unnotified(s);
+        }
+        scheduler.enter_drain_and_notify_all();
+        assert!(
+            scheduler.is_bg_flush_cancelled(),
+            "enter_drain_and_notify_all must assert bg_flush_cancel"
+        );
+
+        let counters = SubtrieTestCounters::default();
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::Drain, Some(&counters))
+            .expect("cancelled pre-drain bg flush succeeds");
+        assert_eq!(
+            counters.sharded_idle_flushes.load(Ordering::Acquire),
+            0,
+            "pre-drain (!own_routing_finished) bg flush must cancel when bg_flush_cancel is set"
+        );
+        assert_eq!(
+            shard.storage_buffer[&c_prefix].unprefetched_keys.len(),
+            STREAM_STORAGE_FLUSH_BATCH,
+            "cancelled pre-drain bg flush must leave unprefetched_keys intact"
+        );
+
+        // Once own_routing_finished == true, peer prefetch is NOT cancelled by bg_flush_cancel.
+        shard.own_routing_finished = true;
+        shard
+            .run_background_flush_step(&scheduler, SchedulerPhase::Drain, Some(&counters))
+            .expect("post-routing peer prefetch runs during Drain");
+        assert_eq!(
+            counters.sharded_idle_flushes.load(Ordering::Acquire),
+            1,
+            "own_routing_finished peer prefetch must ignore bg_flush_cancel and only honor shutdown"
+        );
+        assert!(
+            shard.storage_buffer[&c_prefix].unprefetched_keys.is_empty(),
+            "peer prefetch must drain unprefetched_keys"
+        );
+
+        // 2. During Drain (or once `bg_flush_cancel` is set on an already-claimed `ExecPostWarm`
+        //    worker), MerklizeStorage / MerklizeStorageBatch skip inline per-contract prefetch so
+        //    inbox pops reach FinishRouting without blocking on inline RocksDB reads.
+        let drain_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        drain_sched.enter_drain_and_notify_all();
+        let mut drain_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let drain_counters = SubtrieTestCounters::default();
+        drain_sched.push_request_unnotified(
+            0,
+            WorkerRequest::MerklizeStorageBatch {
+                prefix: c_prefix,
+                storage_root: *EMPTY_TRIE_HASH,
+                slots: batch_slots.clone(),
+            },
+        );
+        // Pass stale `ExecPostWarm` phase (simulating a worker claimed right before Drain began):
+        // live `bg_flush_cancel` check must still suppress speculative inline prefetch!
+        drain_shard
+            .step(
+                &drain_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&drain_counters),
+            )
+            .expect("stale-phase step after Drain entered");
+        assert_eq!(
+            drain_counters
+                .sharded_threshold_flushes
+                .load(Ordering::Acquire),
+            0,
+            "MerklizeStorageBatch must skip inline prefetch once bg_flush_cancel is set"
+        );
+        assert_eq!(
+            drain_shard.storage_buffer[&c_prefix]
+                .unprefetched_keys
+                .len(),
+            STREAM_STORAGE_FLUSH_BATCH
+        );
+
+        // Same-shard `ProcessAccount` routing must also respect live `bg_flush_cancel` when a
+        // worker was claimed under stale `ExecPostWarm` right before Drain entered. Generate 64
+        // distinct raw storage keys whose Keccak-256 hashes all route to shard 0 (`hash[0] >> 4 == 0`).
+        let mut same_shard_prefix = H256::from_low_u64_be(0xAA02);
+        same_shard_prefix.0[0] &= 0x0f; // bucket 0
+        let mut same_shard_slots = SeededHashMap::default();
+        let mut candidate = 1u64;
+        while same_shard_slots.len() < STREAM_STORAGE_FLUSH_BATCH {
+            let raw_key = H256::from_low_u64_be(candidate);
+            candidate += 1;
+            if ethrex_common::utils::keccak(raw_key.as_bytes()).as_fixed_bytes()[0] >> 4 == 0 {
+                same_shard_slots.insert(raw_key, U256::from(candidate));
+            }
+        }
+        // Control: when `bg_flush_cancel` is NOT set, the same 64 same-shard keys DO trigger
+        // exactly 1 inline threshold flush.
+        let uncancelled_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        let mut uncancelled_shard = ShardState::new(0, trie_ctx.clone(), false);
+        let uncancelled_counters = SubtrieTestCounters::default();
+        uncancelled_sched.push_request_unnotified(
+            0,
+            WorkerRequest::ProcessAccount {
+                prefix: same_shard_prefix,
+                parent_state: None,
+                info: Some(AccountInfo {
+                    code_hash: *EMPTY_KECCAK_HASH,
+                    balance: U256::from(1u64),
+                    nonce: 1,
+                }),
+                storage: ProcessAccountStorage::from_map(same_shard_slots.clone()),
+                removed: false,
+                removed_storage: false,
+                has_code: false,
+            },
+        );
+        uncancelled_shard
+            .step(
+                &uncancelled_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&uncancelled_counters),
+            )
+            .expect("uncancelled same-shard ProcessAccount");
+        assert_eq!(
+            uncancelled_counters
+                .sharded_threshold_flushes
+                .load(Ordering::Acquire),
+            1,
+            "control: 64 same-shard keys without bg_flush_cancel must trigger 1 threshold flush"
+        );
+        // Cancelled: with `bg_flush_cancel` set, even a stale `ExecPostWarm` worker skips inline
+        // prefetch and leaves all 64 keys unprefetched in `storage_buffer`.
+        drain_sched.push_request_unnotified(
+            0,
+            WorkerRequest::ProcessAccount {
+                prefix: same_shard_prefix,
+                parent_state: None,
+                info: Some(AccountInfo {
+                    code_hash: *EMPTY_KECCAK_HASH,
+                    balance: U256::from(1u64),
+                    nonce: 1,
+                }),
+                storage: ProcessAccountStorage::from_map(same_shard_slots),
+                removed: false,
+                removed_storage: false,
+                has_code: false,
+            },
+        );
+        drain_shard
+            .step(
+                &drain_sched,
+                SchedulerPhase::ExecPostWarm,
+                Some(&drain_counters),
+            )
+            .expect("stale-phase same-shard ProcessAccount after Drain entered");
+        assert_eq!(
+            drain_counters
+                .sharded_threshold_flushes
+                .load(Ordering::Acquire),
+            0,
+            "same-shard ProcessAccount must skip inline prefetch once bg_flush_cancel is set"
+        );
+        assert_eq!(
+            drain_shard.storage_buffer[&same_shard_prefix]
+                .unprefetched_keys
+                .len(),
+            STREAM_STORAGE_FLUSH_BATCH,
+            "cancelled same-shard ProcessAccount must preserve all 64 unprefetched keys"
+        );
+        // Verify queue restoration helpers restore popped sharded/local prefixes after cancel.
+        let popped_sharded = drain_shard
+            .ready_sharded
+            .pop_front()
+            .expect("ready sharded");
+        drain_shard.any_sharded.remove(&popped_sharded);
+        drain_shard
+            .restore_sharded_prefetch_pending(&[(popped_sharded, STREAM_STORAGE_FLUSH_BATCH)]);
+        assert!(
+            drain_shard
+                .ready_sharded
+                .key_to_seq
+                .contains_key(&popped_sharded)
+        );
+        let local_p = H256::from_low_u64_be(0xAA03);
+        drain_shard.local_accounts.insert(
+            local_p,
+            LocalStorageAccount {
+                storage_root: *EMPTY_TRIE_HASH,
+                wiped: false,
+                all_slots: vec![(H256::from_low_u64_be(1), U256::from(1))],
+                prefetched_len: 0,
+                trie: None,
+            },
+        );
+        drain_shard.restore_local_prefetch_pending(&[local_p]);
+        assert!(drain_shard.dirty_local.key_to_seq.contains_key(&local_p));
+
+        // 3. During Drain, `prefetch_inbox_account_paths(false)` runs even when
+        //    `account_trie_cold.batch_enabled() == false`, decrements `inbox_prefetched_len`
+        //    accurately across a GENUINE partial `inbox_carryover` split (triggered by routing
+        //    slot budget exhaustion), and does not perturb warm `account_trie_cold` state.
+        let acct_sched = MerkleScheduler::new(trie_ctx.clone(), budgets, false, false);
+        acct_sched.enter_drain_and_notify_all();
+        let mut acct_shard = ShardState::new(0, trie_ctx, false);
+        assert!(!acct_shard.account_trie_cold.batch_enabled());
+        // Enqueue 6 distinct accounts where the first 2 each carry 40 cross-shard storage slots
+        // (routed to bucket 1): step 1 drains all 6 into `inbox_carryover`, batch-prefetches all 6
+        // account paths (`inbox_prefetched_len == 6`), processes account 0 (40 slots), stops before
+        // account 1 (`40 + 40 > STREAM_ROUTING_SLOT_QUANTUM = 64`), and leaves 5 accounts in
+        // `inbox_carryover` with `inbox_prefetched_len == 5`!
+        let total_accts = 6usize;
+        for i in 0..total_accts {
+            let mut prefix = H256::from_low_u64_be(0x5000 + i as u64);
+            prefix.0[0] &= 0x0f;
+            let storage = if i < 2 {
+                let mut slots = SeededHashMap::default();
+                for s in 0..40u64 {
+                    let mut k = H256::from_low_u64_be((i as u64) * 100 + s + 1);
+                    k.0[0] = (1 << 4) | (k.0[0] & 0x0f); // bucket 1 (cross-shard)
+                    slots.insert(k, U256::from(s + 1));
+                }
+                ProcessAccountStorage::from_map(slots)
+            } else {
+                ProcessAccountStorage::Empty
+            };
+            acct_sched.push_request_unnotified(
+                0,
+                WorkerRequest::ProcessAccount {
+                    prefix,
+                    parent_state: None,
+                    info: Some(AccountInfo {
+                        code_hash: *EMPTY_KECCAK_HASH,
+                        balance: U256::from(i as u64 + 1),
+                        nonce: 1,
+                    }),
+                    storage,
+                    removed: false,
+                    removed_storage: false,
+                    has_code: false,
+                },
+            );
+        }
+        let step1 = acct_shard
+            .step(&acct_sched, SchedulerPhase::Drain, None)
+            .expect("drain account batch step 1");
+        assert!(step1.still_urgent);
+        assert!(
+            !acct_shard.account_trie_cold.batch_enabled(),
+            "Drain account batch prefetch must not perturb warm account_trie_cold state"
+        );
+        assert_eq!(
+            acct_shard.inbox_carryover.len(),
+            total_accts - 1,
+            "routing slot budget must leave genuine partial carryover after account 0"
+        );
+        assert_eq!(
+            acct_shard.inbox_prefetched_len as usize,
+            acct_shard.inbox_carryover.len(),
+            "inbox_prefetched_len must stay synchronized with nonzero remaining carryover"
+        );
+        // Drain remaining carryover across subsequent steps.
+        while !acct_shard.inbox_carryover.is_empty() {
+            let _ = acct_shard
+                .step(&acct_sched, SchedulerPhase::Drain, None)
+                .expect("drain account batch continuation");
+            assert_eq!(
+                acct_shard.inbox_prefetched_len as usize,
+                acct_shard.inbox_carryover.len()
+            );
+        }
+        assert_eq!(acct_shard.inbox_prefetched_len, 0);
+        assert_eq!(acct_shard.accounts.len(), total_accts);
     }
 }
