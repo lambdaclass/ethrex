@@ -1095,7 +1095,11 @@ async fn a_head_whose_unvalidated_parent_is_at_the_wrong_height_has_no_latest_va
     let ctx = default_context_with_storage(store.clone()).await;
     let status = forkchoice_updated(&ctx, block.hash()).await;
     assert_eq!(status["status"], "INVALID", "{status}");
-    assert_eq!(status["latestValidHash"], Value::Null, "{status}");
+    assert_eq!(
+        status.get("latestValidHash"),
+        Some(&Value::Null),
+        "{status}"
+    );
     assert!(!is_canonical(&store, &block));
 }
 
@@ -1219,6 +1223,10 @@ async fn a_head_descending_from_a_different_genesis_is_invalid() {
     let ctx = default_context_with_storage(store.clone()).await;
     let status = forkchoice_updated(&ctx, block.hash()).await;
     assert_eq!(status["status"], "INVALID", "{status}");
-    assert_eq!(status["latestValidHash"], Value::Null, "{status}");
+    assert_eq!(
+        status.get("latestValidHash"),
+        Some(&Value::Null),
+        "{status}"
+    );
     assert!(!is_canonical(&store, &block));
 }

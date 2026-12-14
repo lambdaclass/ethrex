@@ -905,8 +905,8 @@ async fn reorg_apply_deep(
     };
     // A witness request that executed a block before the hold was taken handed its writes
     // to the persist worker, which advances the journal when it commits them: let every
-    // write queued so far land, then read the edge again (it only grows), so the edge the
-    // overlay is built on is final.
+    // write queued so far land, then read the edge again, so the edge the overlay is built
+    // on is the settled one.
     store.wait_for_persistence_idle().await?;
     // Reconciliation can also have trimmed the journal while this pass waited, so the
     // settled edge is the one to use, not the larger of the two reads. If it no longer
