@@ -283,7 +283,8 @@ impl SyncManager {
                 if failed.len() + still_missing.len() > MAX_FAILED_BODY_FETCHES {
                     failed.clear();
                 }
-                failed.extend(still_missing);
+                // One of a fetch's missing bodies is enough for the next update to sync.
+                failed.extend(still_missing.into_iter().take(MAX_FAILED_BODY_FETCHES));
             }
             manager.body_fetch_in_flight.store(false, Ordering::Release);
         });

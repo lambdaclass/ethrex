@@ -1032,3 +1032,24 @@ async fn a_safe_block_the_new_branch_replaces_is_an_invalid_forkchoice_state() {
     assert!(is_canonical(&store, &block_a));
     assert!(!is_canonical(&store, &block_b));
 }
+
+/// A stored head whose stored parent sits at a height other than one below it: its
+/// ancestry is known and cannot link to the canonical chain, which proves it invalid. It
+/// is INVALID, not SYNCING (nothing is missing, so there is nothing to sync).
+#[tokio::test]
+async fn a_head_whose_stored_parent_is_at_the_wrong_height_is_invalid() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let store = setup_store().await;
+    let mut block = built_1.payload.clone();
+    block.header.number = 5;
+    block.header.hash = Default::default();
+    store
+        .add_block(block.clone())
+        .await
+        .expect("store the block");
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let status = forkchoice_updated(&ctx, block.hash()).await;
+    assert_eq!(status["status"], "INVALID", "{status}");
+    assert!(!is_canonical(&store, &block));
+}

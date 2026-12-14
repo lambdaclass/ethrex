@@ -438,7 +438,10 @@ fn check_order(
 //
 // Return values:
 // - Err(StoreError): a db-related error happened.
-// - Ok(None): The block is not connected to the canonical chain.
+// - Err(InvalidHead): the stored ancestry cannot link: a parent stored at a height other
+//   than one below its child, or a walk that reaches the earliest block without meeting
+//   the canonical chain. That is not missing data, so not a reason to sync.
+// - Ok(None): an ancestor of the block is not stored (missing data).
 // - Ok(Some([])): the block is already canonical.
 // - Ok(Some(branch)): the "branch" is a sequence of blocks that connects the ancestor and the
 //   descendant.
@@ -446,7 +449,7 @@ async fn find_link_with_canonical_chain(
     store: &Store,
     block_header: &BlockHeader,
     block_is_canonical: bool,
-) -> Result<Option<Vec<(BlockNumber, BlockHash)>>, StoreError> {
+) -> Result<Option<Vec<(BlockNumber, BlockHash)>>, InvalidForkChoice> {
     let mut block_number = block_header.number;
     let mut branch = Vec::new();
 
@@ -462,11 +465,13 @@ async fn find_link_with_canonical_chain(
         let parent_hash = header.parent_hash;
 
         // Check that the parent exists.
-        let parent_header = match store.get_block_header_by_hash(parent_hash) {
-            Ok(Some(header)) => header,
-            Ok(None) => return Ok(None),
-            Err(error) => return Err(error),
+        let parent_header = match store.get_block_header_by_hash(parent_hash)? {
+            Some(header) => header,
+            None => return Ok(None),
         };
+        if parent_header.number != block_number {
+            return Err(InvalidForkChoice::InvalidHead);
+        }
 
         if is_canonical(store, block_number, parent_hash)? {
             return Ok(Some(branch));
@@ -477,7 +482,7 @@ async fn find_link_with_canonical_chain(
         header = parent_header;
     }
 
-    Ok(None)
+    Err(InvalidForkChoice::InvalidHead)
 }
 
 // ===========================================================================
@@ -735,6 +740,10 @@ async fn reorg_apply_deep(
         info!(%head_hash, "deferring deep-reorg apply: an execution-witness request is executing a block");
         return Err(InvalidForkChoice::ReorgDeferred);
     };
+    // A witness request that executed a block before the hold was taken handed its writes
+    // to the persist worker, which advances the journal when it commits them: let every
+    // write queued so far land, so the edge read below is the one the overlay is built on.
+    store.wait_for_persistence_idle().await?;
 
     // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
     // block (= highest journal entry).
