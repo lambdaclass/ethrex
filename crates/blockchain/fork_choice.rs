@@ -483,9 +483,13 @@ async fn find_link_with_canonical_chain(
                 )
                 .await?
             {
-                return Err(InvalidForkChoice::InvalidAncestor(
-                    engine_latest_valid_hash(store, parent_hash),
-                ));
+                // A proof-of-work latest valid ancestor is answered as the zero hash.
+                let latest_valid = if parent_header.difficulty.is_zero() {
+                    parent_hash
+                } else {
+                    H256::zero()
+                };
+                return Err(InvalidForkChoice::InvalidAncestor(latest_valid));
             }
             return Err(InvalidForkChoice::InvalidHead);
         }
@@ -740,6 +744,10 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::MissingBodies(missing));
     }
 
+    // Let every commit already queued to the persist worker land first, so the edge read
+    // below, and the direct-replay decision taken from it, see them.
+    store.wait_for_persistence_idle().await?;
+
     // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
     // block (= highest journal entry).
     let edge_opt = store.highest_state_history_block_number()?;
@@ -789,6 +797,15 @@ async fn reorg_apply_deep(
                     .join()
                     .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
             })?;
+
+            // The direct replay holds no witness requests off and installs no overlay, so a
+            // commit that landed while it ran (a witness request's, or a payload's already
+            // in flight) could have moved the disk past the pivot. Publish the head only if
+            // its state is still reachable; otherwise nothing changes and the caller syncs.
+            if !store.can_extend_state_root(head.state_root)? {
+                warn!(%head_hash, "side-branch: head state unreachable after direct replay");
+                return Err(InvalidForkChoice::StateNotReachable);
+            }
 
             let safe_res = if !safe_hash.is_zero() {
                 store.get_block_header_by_hash(safe_hash)?
