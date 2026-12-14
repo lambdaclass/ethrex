@@ -950,7 +950,14 @@ async fn snap_sync_with_history(
     reconcile_required_trie_bytecodes(peers, store, pivot_header.state_root, diagnostics).await?;
     prepare_pivot_body_and_flush(peers, store, &pivot_header).await?;
     debug_assert!(validate_bytecodes(store.clone(), pivot_header.state_root));
-    let finalize_res = finalize_snap_sync_canonical(store, &pivot_header, datadir, false).await;
+    let finalize_res = finalize_snap_sync_canonical(
+        store,
+        &pivot_header,
+        std::mem::take(&mut block_sync_state.block_hashes),
+        datadir,
+        false,
+    )
+    .await;
     if finalize_res.is_ok() {
         log_snap_sync_complete_telemetry("snap/1", &telemetry_start, sync_start.elapsed());
     }
@@ -1885,7 +1892,14 @@ async fn snap1_ethrexdb_direct_sync(
     debug_assert!(validate_storage_root(store.clone(), pivot_header.state_root).await);
     debug!("Finished direct EthrexDB snap/1 healing and ingestion");
 
-    let finalize_res = finalize_snap_sync_canonical(store, pivot_header, datadir, true).await;
+    let finalize_res = finalize_snap_sync_canonical(
+        store,
+        pivot_header,
+        std::mem::take(&mut block_sync_state.block_hashes),
+        datadir,
+        true,
+    )
+    .await;
     if finalize_res.is_ok() {
         match Arc::try_unwrap(staging) {
             Ok(st) => {
@@ -2790,7 +2804,14 @@ async fn snap2_sync(
         diagnostics.write().await.snap2_reconstructed_block = Some(pivot_header.number);
 
         blockchain.clear_flat_state_cache();
-        finalize_snap_sync_canonical(store, &pivot_header, datadir, true).await?;
+        finalize_snap_sync_canonical(
+            store,
+            &pivot_header,
+            std::mem::take(&mut block_sync_state.block_hashes),
+            datadir,
+            true,
+        )
+        .await?;
         flat.destroy().await?;
         log_snap_sync_complete_telemetry("snap/2", &telemetry_start, sync_start.elapsed());
         return Ok(());
@@ -2921,62 +2942,38 @@ async fn verify_flat_bytecodes_present(store: &Store, flat: &FlatState) -> Resul
     .await?
 }
 
-/// Build validated `(block_number, block_hash)` canonical mappings by walking backward from
-/// `pivot_header` through stored parent links until reaching an already-canonical ancestor.
-async fn build_validated_canonical_mappings(
-    store: &Store,
-    pivot_header: &BlockHeader,
-) -> Result<Vec<(u64, H256)>, SyncError> {
-    let mut mappings = Vec::new();
-    let mut cursor_hash = pivot_header.hash();
-    let mut expected_number = pivot_header.number;
-    loop {
-        if store.get_canonical_block_hash(expected_number).await? == Some(cursor_hash) {
-            break;
-        }
-        let header = if cursor_hash == pivot_header.hash() {
-            pivot_header.clone()
-        } else {
-            store
-                .get_block_header_by_hash(cursor_hash)?
-                .ok_or(SyncError::CorruptDB)?
-        };
-        if header.number != expected_number {
-            return Err(SyncError::CorruptDB);
-        }
-        mappings.push((header.number, cursor_hash));
-        if header.number == 0 {
-            break;
-        }
-        expected_number -= 1;
-        cursor_hash = header.parent_hash;
-    }
-    Ok(mappings)
-}
-
-/// Commit canonical mappings, durable `flushed_upto`, earliest block frontier, and finalize any
-/// pending EthrexDB pivot-installation manifest.
+/// Commit validated canonical mappings, durable `flushed_upto`, earliest block frontier, and
+/// finalize any pending EthrexDB pivot-installation manifest.
 async fn finalize_snap_sync_canonical(
     store: &Store,
     pivot_header: &BlockHeader,
+    hint_hashes: Vec<H256>,
     datadir: &Path,
     complete_v2_manifest: bool,
 ) -> Result<(), SyncError> {
-    let numbers_and_hashes = build_validated_canonical_mappings(store, pivot_header).await?;
+    let val_t0 = Instant::now();
+    let validated = store
+        .validate_canonical_chain_contiguous(pivot_header, hint_hashes)
+        .await?
+        .ok_or(SyncError::CorruptDB)?;
+    let validated_blocks = validated.len();
+    let validate_ms = val_t0.elapsed().as_millis() as u64;
+
     // Advance durable body-flush marker before publishing canonical head: a crash before FCU
     // keeps `latest = 0` (`min(P, 0) = 0`), while once FCU commits `min(P, P) = P` so restart
     // never rewinds a synced node back to genesis.
     store.advance_flushed_upto(pivot_header.number)?;
 
-    store
-        .forkchoice_update(
-            numbers_and_hashes,
-            pivot_header.number,
-            pivot_header.hash(),
-            None,
-            None,
-        )
-        .await?;
+    let fcu_t0 = Instant::now();
+    store.forkchoice_update_contiguous(validated).await?;
+    let fcu_ms = fcu_t0.elapsed().as_millis() as u64;
+    info!(
+        pivot = pivot_header.number,
+        validated_blocks,
+        validate_ms,
+        fcu_ms,
+        "Validated and committed canonical snap-sync header chain"
+    );
 
     // Snap sync stores bodies only from the pivot onward; every block below the
     // pivot is headers-only. Record the true frontier — the lowest block with a
@@ -3015,7 +3012,7 @@ async fn finalize_snap_sync_canonical(
 async fn finish_snap_sync(
     peers: &mut PeerHandler,
     store: &Store,
-    _block_sync_state: &SnapBlockSyncState,
+    block_sync_state: &mut SnapBlockSyncState,
     pivot_header: &BlockHeader,
     code_hash_collector: CodeHashCollector,
     datadir: &Path,
@@ -3024,7 +3021,14 @@ async fn finish_snap_sync(
     prepare_pivot_dependencies(peers, store, pivot_header, code_hash_collector, diagnostics)
         .await?;
     debug_assert!(validate_bytecodes(store.clone(), pivot_header.state_root));
-    finalize_snap_sync_canonical(store, pivot_header, datadir, false).await
+    finalize_snap_sync_canonical(
+        store,
+        pivot_header,
+        std::mem::take(&mut block_sync_state.block_hashes),
+        datadir,
+        false,
+    )
+    .await
 }
 
 /// Fetches all block bodies for the given block headers via p2p and stores them

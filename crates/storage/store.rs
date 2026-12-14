@@ -87,6 +87,366 @@ pub const MAX_WITNESSES: u64 = 128;
 pub const DB_COMMIT_THRESHOLD: usize = 128;
 const IN_MEMORY_COMMIT_THRESHOLD: usize = 10000;
 
+/// Per-chunk lookup batch size for parallel sorted `MultiGetCF` header validation.
+/// Bounded at 1,024 keys so worst-case pinned 32 KiB RocksDB blocks stay <= 32 MiB per Rayon worker.
+const CANONICAL_VALIDATE_CHUNK_SIZE: usize = 1_024;
+
+/// Canonical anchor verified during [`Store::validate_canonical_chain_contiguous`] and re-checked
+/// under `fcu_lock` inside [`Store::forkchoice_update_contiguous`] so a competing forkchoice
+/// update can never reorg the anchor between validation and commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedCanonicalAnchor {
+    Unchecked,
+    AtBlock(BlockNumber, BlockHash),
+    Genesis(BlockHash),
+}
+
+/// Cryptographically validated contiguous canonical header suffix returned by
+/// [`Store::validate_canonical_chain_contiguous`] and consumed by
+/// [`Store::forkchoice_update_contiguous`].
+///
+/// All fields are private so callers cannot mutate the validated hashes or spoof the canonical
+/// anchor verified before acquiring `fcu_lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedCanonicalChain {
+    start_number: BlockNumber,
+    hashes: Vec<BlockHash>,
+    head_number: BlockNumber,
+    head_hash: BlockHash,
+    anchor: ExpectedCanonicalAnchor,
+}
+
+impl ValidatedCanonicalChain {
+    pub fn start_number(&self) -> BlockNumber {
+        self.start_number
+    }
+
+    pub fn hashes(&self) -> &[BlockHash] {
+        &self.hashes
+    }
+
+    pub fn len(&self) -> usize {
+        self.hashes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
+    pub fn head_number(&self) -> BlockNumber {
+        self.head_number
+    }
+
+    pub fn head_hash(&self) -> BlockHash {
+        self.head_hash
+    }
+}
+
+/// Canonical `(block_number, block_hash)` updates passed into `forkchoice_update_inner_entries`.
+/// `Contiguous` avoids materializing a `1+ GiB` `Vec<(BlockNumber, BlockHash)>` for 26M+ snap-sync
+/// canonicalizations while still committing all mappings and `LatestBlockNumber` in ONE single
+/// atomic database transaction.
+enum CanonicalUpdateEntries {
+    Pairs(Vec<(BlockNumber, BlockHash)>),
+    Contiguous {
+        start_number: BlockNumber,
+        hashes: Vec<BlockHash>,
+    },
+}
+
+impl CanonicalUpdateEntries {
+    fn len(&self) -> usize {
+        match self {
+            Self::Pairs(pairs) => pairs.len(),
+            Self::Contiguous { hashes, .. } => hashes.len(),
+        }
+    }
+
+    fn is_all_head(&self, head_number: BlockNumber, head_hash: BlockHash) -> bool {
+        match self {
+            Self::Pairs(pairs) => pairs.iter().all(|block| *block == (head_number, head_hash)),
+            Self::Contiguous {
+                start_number,
+                hashes,
+            } => {
+                hashes.is_empty()
+                    || (hashes.len() == 1 && *start_number == head_number && hashes[0] == head_hash)
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (BlockNumber, BlockHash)> + '_ {
+        enum Iter<'a> {
+            Pairs(std::slice::Iter<'a, (BlockNumber, BlockHash)>),
+            Contiguous {
+                start_number: BlockNumber,
+                iter: std::iter::Enumerate<std::slice::Iter<'a, BlockHash>>,
+            },
+        }
+        impl Iterator for Iter<'_> {
+            type Item = (BlockNumber, BlockHash);
+
+            fn next(&mut self) -> Option<Self::Item> {
+                match self {
+                    Self::Pairs(it) => it.next().copied(),
+                    Self::Contiguous { start_number, iter } => iter
+                        .next()
+                        .map(|(i, &h)| (start_number.saturating_add(i as u64), h)),
+                }
+            }
+        }
+        match self {
+            Self::Pairs(pairs) => Iter::Pairs(pairs.iter()),
+            Self::Contiguous {
+                start_number,
+                hashes,
+            } => Iter::Contiguous {
+                start_number: *start_number,
+                iter: hashes.iter().enumerate(),
+            },
+        }
+    }
+}
+
+/// Zero-allocation RLP encoding of a 32-byte `H256` (`0xa0 || bytes`).
+#[inline]
+fn encode_h256_rlp_stack(hash: H256) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    out[0] = 0xa0;
+    out[1..33].copy_from_slice(&hash.0);
+    out
+}
+
+/// Zero-allocation extraction of `(parent_hash, number)` from raw Ethereum `BlockHeaderRLP`
+/// bytes without allocating a `BlockHeader` or copying `logs_bloom`/`extra_data`.
+/// Validates full outer list framing, non-list byte-string types for all header fields, and
+/// presence of all >= 15 mandatory Frontier header fields up to exact end-of-payload.
+pub fn decode_header_parent_and_number(bytes: &[u8]) -> Result<(H256, BlockNumber), StoreError> {
+    let (is_list, payload, trailing) = decode_rlp_item(bytes).map_err(StoreError::from)?;
+    if !is_list || !trailing.is_empty() {
+        return Err(StoreError::RLPDecode(RLPDecodeError::MalformedData));
+    }
+    let (parent_hash, mut rest) = H256::decode_unfinished(payload).map_err(StoreError::from)?;
+    // Validate & skip fields 1..=7: ommers_hash, coinbase, state_root, transactions_root,
+    // receipts_root, logs_bloom, difficulty (all must be RLP byte strings, never lists).
+    for _ in 0..7 {
+        let (item_is_list, _, next) = decode_rlp_item(rest).map_err(StoreError::from)?;
+        if item_is_list {
+            return Err(StoreError::RLPDecode(RLPDecodeError::UnexpectedList));
+        }
+        rest = next;
+    }
+    let (number, mut tail) = BlockNumber::decode_unfinished(rest).map_err(StoreError::from)?;
+    // Validate remaining mandatory & optional fork header fields (fields 9..; minimum 6 more
+    // fields: gas_limit, gas_used, timestamp, extra_data, prev_randao, nonce).
+    let mut remaining_fields = 0usize;
+    while !tail.is_empty() {
+        let (item_is_list, _, next) = decode_rlp_item(tail).map_err(StoreError::from)?;
+        if item_is_list {
+            return Err(StoreError::RLPDecode(RLPDecodeError::UnexpectedList));
+        }
+        remaining_fields += 1;
+        tail = next;
+    }
+    if remaining_fields < 6 {
+        return Err(StoreError::RLPDecode(RLPDecodeError::InvalidLength));
+    }
+    Ok((parent_hash, number))
+}
+
+fn read_canonical_hash_bounded(
+    view: &dyn StorageReadView,
+    latest_canonical: BlockNumber,
+    number: BlockNumber,
+) -> Result<Option<BlockHash>, StoreError> {
+    if number > latest_canonical {
+        return Ok(None);
+    }
+    let mut decoded: Option<Result<BlockHash, StoreError>> = None;
+    view.get_pinned_with(
+        CANONICAL_BLOCK_HASHES,
+        number.to_le_bytes().as_slice(),
+        &mut |bytes| {
+            decoded = Some(H256::decode(bytes).map_err(StoreError::from));
+        },
+    )?;
+    decoded.transpose()
+}
+
+/// Fast parallel cryptographic validation of a contiguous `hint_hashes` suffix ending at
+/// `pivot_header`'s recomputed Keccak hash using sorted-key batched
+/// `StorageReadView::multi_get_pinned_with`.
+///
+/// Validates ONLY persisted `HEADERS` entries (never volatile in-memory buffers) so advancing
+/// `flushed_upto` and committing canonical mappings is 100% crash-durable.
+fn try_validate_hint_hashes(
+    backend: &Arc<dyn StorageBackend>,
+    read_view: &dyn StorageReadView,
+    latest_canonical: BlockNumber,
+    pivot_header: &BlockHeader,
+    pivot_hash: BlockHash,
+    mut hint_hashes: Vec<BlockHash>,
+) -> Result<Option<ValidatedCanonicalChain>, StoreError> {
+    let pivot_number = pivot_header.number;
+    let len = hint_hashes.len() as u64;
+    if len == 0 || len > pivot_number || hint_hashes.last() != Some(&pivot_hash) {
+        return Ok(None);
+    }
+    let start_num = pivot_number - len + 1;
+    let anchor_num = start_num - 1;
+    if anchor_num > latest_canonical {
+        return Ok(None);
+    }
+    let Some(base_anchor_hash) =
+        read_canonical_hash_bounded(read_view, latest_canonical, anchor_num)?
+    else {
+        return Ok(None);
+    };
+
+    // Trim any already-canonical prefix overlapping `start_num..=latest_canonical`.
+    let mut eff_start_idx = 0usize;
+    let mut eff_start_num = start_num;
+    let mut eff_anchor_hash = base_anchor_hash;
+    if start_num <= latest_canonical {
+        let overlap_hi = latest_canonical.min(pivot_number);
+        for num in (start_num..=overlap_hi).rev() {
+            let idx = (num - start_num) as usize;
+            if read_canonical_hash_bounded(read_view, latest_canonical, num)?
+                == Some(hint_hashes[idx])
+            {
+                eff_start_idx = idx + 1;
+                eff_start_num = num + 1;
+                eff_anchor_hash = hint_hashes[idx];
+                break;
+            }
+        }
+    }
+
+    if eff_start_idx >= hint_hashes.len() {
+        return Ok(Some(ValidatedCanonicalChain {
+            start_number: eff_start_num,
+            hashes: Vec::new(),
+            head_number: pivot_number,
+            head_hash: pivot_hash,
+            anchor: ExpectedCanonicalAnchor::AtBlock(pivot_number, pivot_hash),
+        }));
+    }
+
+    let slice = &hint_hashes[eff_start_idx..];
+    let pivot_expected_parent = if slice.len() >= 2 {
+        slice[slice.len() - 2]
+    } else {
+        eff_anchor_hash
+    };
+    if pivot_header.parent_hash != pivot_expected_parent {
+        return Ok(None);
+    }
+
+    // Validate all non-pivot headers `0 .. slice.len() - 1` in parallel sorted `MultiGetCF` batches.
+    let non_pivot_len = slice.len() - 1;
+    if non_pivot_len > 0 {
+        let num_chunks = non_pivot_len.div_ceil(CANONICAL_VALIDATE_CHUNK_SIZE);
+        let any_invalid = AtomicBool::new(false);
+        let chunk_results: Result<Vec<()>, StoreError> = (0..num_chunks)
+            .into_par_iter()
+            .try_for_each_init(
+                || backend.begin_read(),
+                |view_res, chunk_idx| -> Result<(), StoreError> {
+                    if any_invalid.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let view = match view_res.as_ref() {
+                        Ok(v) => v.as_ref(),
+                        Err(e) => return Err(StoreError::Custom(e.to_string())),
+                    };
+                    let c_start = chunk_idx * CANONICAL_VALIDATE_CHUNK_SIZE;
+                    let c_end = (c_start + CANONICAL_VALIDATE_CHUNK_SIZE).min(non_pivot_len);
+                    let count = c_end - c_start;
+
+                    let mut entries: Vec<([u8; 33], usize)> = Vec::with_capacity(count);
+                    for (offset, &hash) in slice[c_start..c_end].iter().enumerate() {
+                        entries.push((encode_h256_rlp_stack(hash), c_start + offset));
+                    }
+                    entries.sort_unstable_by_key(|a| a.0);
+                    if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+                        any_invalid.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+
+                    let key_refs: Vec<&[u8]> = entries.iter().map(|(k, _)| k.as_slice()).collect();
+                    let mut seen = 0usize;
+                    let mut valid = true;
+                    let mut backend_err: Option<StoreError> = None;
+
+                    view.multi_get_pinned_with(HEADERS, &key_refs, &mut |sorted_pos, res| {
+                        seen += 1;
+                        if !valid || backend_err.is_some() {
+                            return;
+                        }
+                        let orig_idx = entries[sorted_pos].1;
+                        let expected_num = eff_start_num + orig_idx as u64;
+                        let expected_hash = slice[orig_idx];
+                        let expected_parent = if orig_idx == 0 {
+                            eff_anchor_hash
+                        } else {
+                            slice[orig_idx - 1]
+                        };
+                        match res {
+                            Ok(Some(rlp_bytes)) => {
+                                if keccak(rlp_bytes) != expected_hash {
+                                    valid = false;
+                                    return;
+                                }
+                                match decode_header_parent_and_number(rlp_bytes) {
+                                    Ok((parent, num))
+                                        if parent == expected_parent && num == expected_num => {}
+                                    _ => {
+                                        valid = false;
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                valid = false;
+                            }
+                            Err(e) => {
+                                backend_err = Some(e);
+                            }
+                        }
+                    });
+
+                    if let Some(err) = backend_err {
+                        return Err(err);
+                    }
+                    if seen != count {
+                        return Err(StoreError::Custom(format!(
+                            "HEADERS multi_get callback count mismatch: expected {count}, got {seen}"
+                        )));
+                    }
+                    if !valid {
+                        any_invalid.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                },
+            )
+            .map(|()| Vec::new());
+        chunk_results?;
+        if any_invalid.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+    }
+
+    if eff_start_idx > 0 {
+        hint_hashes.drain(..eff_start_idx);
+    }
+    Ok(Some(ValidatedCanonicalChain {
+        start_number: eff_start_num,
+        hashes: hint_hashes,
+        head_number: pivot_number,
+        head_hash: pivot_hash,
+        anchor: ExpectedCanonicalAnchor::AtBlock(eff_start_num - 1, eff_anchor_hash),
+    }))
+}
+
 /// Depth-only commit threshold for batch execution (full sync / block import). Each batch
 /// layer holds ~1024 blocks of trie diffs (~1 GB), so we flush after a few layers to bound
 /// memory. The canonical `head - DB_COMMIT_THRESHOLD` safe-commit root never lands on a batch
@@ -2809,6 +3169,12 @@ pub struct Store {
     /// update and the DB write transaction remain mutually ordered.
     fcu_lock: Arc<tokio::sync::Mutex<()>>,
 
+    /// Single-permit semaphore acquired BEFORE spawning `forkchoice_update_inner_entries`'s
+    /// blocking worker and moved into that worker until DB commit/rollback and in-memory head
+    /// publication complete. `lock_fcu` awaits a permit before returning so even a cancelled FCU
+    /// whose worker is merely queued can NEVER overlap with the next caller's ancestry validation.
+    fcu_commit_lock: Arc<tokio::sync::Semaphore>,
+
     /// Canonical safe-commit state root, computed after each forkchoice update.
     ///
     /// Shared with the [`TrieLayerCache`] so that the Store can update the cell without
@@ -4919,7 +5285,11 @@ impl Store {
         }
         let backend = self.backend.clone();
         let canonical = self.canonical.clone();
-        let latest_number = last.number;
+        let latest_number = self
+            .canonical
+            .committed_head_number()
+            .unwrap_or(last.number)
+            .max(last.number);
         tokio::task::spawn_blocking(move || {
             read_canonical_block_hash(backend.as_ref(), &canonical, block_number, latest_number)
         })
@@ -5184,6 +5554,7 @@ impl Store {
     ///
     /// Also writes `reorg_marker` (see [`crate::reorg_marker`]) in the same batch when
     /// it is given.
+    #[cfg(test)]
     async fn forkchoice_update_inner_with(
         &self,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
@@ -5193,230 +5564,374 @@ impl Store {
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<u64, StoreError> {
+        let (res, _) = self
+            .forkchoice_update_inner_entries(
+                CanonicalUpdateEntries::Pairs(new_canonical_blocks),
+                head_number,
+                head_hash,
+                None,
+                safe,
+                finalized,
+                reorg_marker,
+                ExpectedCanonicalAnchor::Unchecked,
+                None,
+            )
+            .await;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forkchoice_update_inner_entries(
+        &self,
+        new_canonical_blocks: CanonicalUpdateEntries,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: Option<BlockHeader>,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        expected_anchor: ExpectedCanonicalAnchor,
+        owned_fcu_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> (
+        Result<u64, StoreError>,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) {
         let db = self.backend.clone();
         let journal_pruning_paused = self.journal_pruning_paused.clone();
         let canonical = self.canonical.clone();
+        let latest_block_header = self.latest_block_header.clone();
         let deep_reorg_marker_active = self.deep_reorg_marker_active.clone();
         let deep_reorg_marker_lock = self.deep_reorg_marker_lock.clone();
-        // The stored latest and finalized numbers, when kept in memory: the caller holds
-        // `fcu_lock`, and only a forkchoice update writes them while the node runs, so what
-        // the last one committed is what the database holds. Read from the database
-        // otherwise, as on the first update after a start.
-        let known_latest = self.canonical.committed_head_number();
-        let known_finalized = self.canonical.finalized();
-        tokio::task::spawn_blocking(move || {
-            // Read in the same hop as the write: the caller holds `fcu_lock`, so no other
-            // forkchoice update moves it in between.
-            let latest = match known_latest {
-                Some(latest) => latest,
-                None => db
-                    .begin_read()?
-                    .get(
-                        CHAIN_DATA,
-                        &chain_data_key(ChainDataIndex::LatestBlockNumber),
-                    )?
-                    .map(decode_block_number)
-                    .transpose()?
-                    .unwrap_or(0),
-            };
-            let mut txn = db.begin_write()?;
-
-            for (block_number, block_hash) in &new_canonical_blocks {
-                let head_key = block_number.to_le_bytes();
-                let head_value = block_hash.encode_to_vec();
-                txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
-            }
-
-            // Delete canonical entries above the new head by enumerating each key.
-            // `delete_range` is not safe here: keys are `u64::to_le_bytes()`, and
-            // RocksDB's lexicographic comparator does not match LE numeric order
-            // (e.g. block 256 = [0x00, 0x01, ..] sorts before block 11 = [0x0B, ..]),
-            // so a range-delete would silently miss blocks whose LE first byte is
-            // smaller than `head+1`'s first byte.
-            for number in (head_number + 1)..=(latest) {
-                txn.delete(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?;
-            }
-
-            // Make head canonical
-            let head_key = head_number.to_le_bytes();
-            let head_value = head_hash.encode_to_vec();
-            txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
-
-            // Update chain data
-            let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
-            txn.put(CHAIN_DATA, &latest_key, &head_number.to_le_bytes())?;
-
-            if let Some(safe) = safe {
-                let safe_key = chain_data_key(ChainDataIndex::SafeBlockNumber);
-                txn.put(CHAIN_DATA, &safe_key, &safe.to_le_bytes())?;
-            }
-
-            if let Some(finalized) = finalized {
-                let finalized_key = chain_data_key(ChainDataIndex::FinalizedBlockNumber);
-
-                // The previous finalized number, kept in memory or read from the same
-                // backend before we overwrite it. The journal can only be pruned when
-                // finality actually advances; a no-op or backwards FCU must not touch
-                // STATE_HISTORY. Pre-merge or fresh chains have no entry; treat as 0.
-                //
-                // A length mismatch is treated as a hard error rather than a silent
-                // fallback to 0: if a future schema change stores this field with a
-                // different width, the silent default would make `finalized > 0` true
-                // for every FCU and prune the entire journal. Bail out instead.
-                let prev_finalized = match known_finalized {
-                    Some(known) => known.unwrap_or(0),
-                    None => match db.begin_read()?.get(CHAIN_DATA, &finalized_key)? {
-                        Some(bytes) => {
-                            let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
-                                StoreError::Custom(format!(
-                                    "FinalizedBlockNumber has unexpected length {} (want 8)",
-                                    bytes.len()
-                                ))
-                            })?;
-                            BlockNumber::from_le_bytes(arr)
-                        }
-                        None => 0,
-                    },
-                };
-
-                txn.put(CHAIN_DATA, &finalized_key, &finalized.to_le_bytes())?;
-
-                // Prune every STATE_HISTORY entry at or below the new finalized number
-                // in the same atomic txn. STATE_HISTORY uses big-endian keys, so
-                // lexicographic byte order matches numeric order, and `delete_range`
-                // is half-open `[start, end)`.
-                //
-                // The range covers only entries that exist: it starts at the lowest
-                // entry present and ends at the highest one at or below finality, and
-                // is skipped when the lowest entry is above finality. Entries are
-                // written ~DB_COMMIT_THRESHOLD blocks behind head, in increasing block
-                // order, while finality can be ahead of them (an L2 finalizes head on
-                // every block), so a range ending at `finalized` would cover block
-                // numbers whose entries land later. A range delete only hides keys
-                // written before it, so those entries would survive and the next
-                // prune would overlap this one. Ending at the highest existing entry
-                // keeps every range disjoint from the previous ones, and none is
-                // written when there is nothing to prune. That matters because
-                // RocksDB keeps unflushed range deletes in the memtable and fragments
-                // them against each other on reads and flushes: N ranges that all
-                // start at 0 overlap pairwise, so the fragmented form grows as N², and
-                // a memtable holding a few thousand of them takes seconds and GBs to
-                // flush or replay from the WAL. Disjoint ranges fragment in linear
-                // time and memory.
-                //
-                // Skipped while a deep-reorg apply pass is in flight
-                // (`journal_pruning_paused`): `Overlay::from_journal` reads entries
-                // with no snapshot isolation, so pruning mid-construction fails it
-                // with a spurious `MissingEntry`. The finalized-number update above
-                // still lands; pruning catches up on the next advance after the
-                // pass ends, because the range starts at whatever entry is lowest.
-                //
-                // While a deep reorg awaits its reconciliation commit, the entries above its
-                // pivot are what a restart unwinds the disk state with (see
-                // `crate::reorg_marker`): pruning stops at the pivot until the marker is gone.
-                // The marker is read only when finality advances, the only time it is used.
-                if finalized > prev_finalized
-                    && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    let read = db.begin_read()?;
-                    let pinned_from = match &reorg_marker {
-                        Some(marker) => Some(marker.pivot_number),
-                        None => DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number),
-                    };
-                    let prune_upto = pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
-                    if let Some(lowest) = read.first_key(STATE_HISTORY)? {
-                        let lowest = state_history_key_number(&lowest)?;
-                        if lowest <= prune_upto {
-                            // `first_key` returned an entry, so `last_key` returns one too.
-                            let highest = match read.last_key(STATE_HISTORY)? {
-                                Some(key) => state_history_key_number(&key)?,
-                                None => prune_upto,
-                            };
-                            let end = prune_upto.min(highest).saturating_add(1);
-                            txn.delete_range(
-                                STATE_HISTORY,
-                                &lowest.to_be_bytes(),
-                                &end.to_be_bytes(),
-                            )?;
-                        }
-                    }
-                }
-            }
-
-            #[cfg(any(test, feature = "testing"))]
-            let detail = || {
-                format!(
-                    "hash={head_hash:#x} safe={} finalized={} prev_latest={latest}",
-                    number_or_dash(safe),
-                    number_or_dash(finalized)
-                )
-            };
-            crash_point!(ForkchoiceBeforeWrite, Some(head_number), detail);
-            let written = new_canonical_blocks
-                .iter()
-                .copied()
-                .chain(std::iter::once((head_number, head_hash)));
-            // Stage `DEEP_REORG_MARKER_KEY` after all other fallible FCU work, serialized under
-            // `deep_reorg_marker_lock` with `commit_to_disk_with_fkv_trust`'s deletion so the
-            // durable marker and `deep_reorg_marker_active` stay totally ordered. If `txn.put` or
-            // `txn.commit` fails, re-sync `deep_reorg_marker_active` from the backend's actual
-            // marker state (handling both RocksDB rollback and `InMemoryBackend` immediate writes).
-            struct MarkerPublishGuard<'a> {
-                db: &'a dyn StorageBackend,
-                active: &'a std::sync::atomic::AtomicBool,
-                disarmed: bool,
-            }
-            impl Drop for MarkerPublishGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.disarmed {
-                        let still_present = self
-                            .db
-                            .begin_read()
-                            .ok()
-                            .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
-                            .is_none_or(|v| v.is_some());
-                        self.active.store(still_present, Ordering::SeqCst);
-                    }
-                }
-            }
-            let _marker_lock = reorg_marker.as_ref().map(|_| {
-                deep_reorg_marker_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-            });
-            let mut marker_publish_guard = if let Some(marker) = &reorg_marker {
-                deep_reorg_marker_active.store(true, Ordering::SeqCst);
-                let guard = MarkerPublishGuard {
-                    db: db.as_ref(),
-                    active: &deep_reorg_marker_active,
-                    disarmed: false,
-                };
-                txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
-                Some(guard)
-            } else {
-                None
-            };
-            if let Err(err) = txn.commit() {
-                // The heights this write touched are read from the table again.
-                canonical.invalidate(
-                    written
-                        .map(|(number, _)| number)
-                        .chain((head_number + 1)..=latest),
+        // Acquire the commit permit BEFORE `spawn_blocking` so there is zero gap between
+        // spawning a worker and holding the permit if the async caller is cancelled immediately.
+        let commit_permit = match self.fcu_commit_lock.clone().acquire_owned().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                return (
+                    Err(StoreError::Custom("fcu_commit_lock closed".into())),
+                    owned_fcu_guard,
                 );
-                return Err(err);
             }
-            if let Some(guard) = marker_publish_guard.as_mut() {
-                guard.disarmed = true;
-            }
-            drop(marker_publish_guard);
-            drop(_marker_lock);
-            crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
-            let epoch = canonical.committed(written, (head_number + 1)..=latest);
-            canonical.set_forkchoice_numbers(safe, finalized);
-            Ok(epoch)
+        };
+        let join_res = tokio::task::spawn_blocking(move || {
+            let _commit_permit = commit_permit;
+            let res: Result<u64, StoreError> = (|| {
+                // Read cached head/finalized AFTER acquiring `_commit_permit` so any prior
+                // detached worker has already finished committing or rolling back.
+                let known_latest = canonical.committed_head_number();
+                let known_finalized = canonical.finalized();
+                let latest = match known_latest {
+                    Some(latest) => latest,
+                    None => db
+                        .begin_read()?
+                        .get(
+                            CHAIN_DATA,
+                            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                        )?
+                        .map(decode_block_number)
+                        .transpose()?
+                        .unwrap_or(0),
+                };
+
+                // Re-verify any pre-validated canonical anchor under `fcu_lock` before staging
+                // writes or publishing provisional memory state so a competing FCU can never
+                // splice an incompatible suffix onto a reorged ancestor.
+                match expected_anchor {
+                    ExpectedCanonicalAnchor::Unchecked => {}
+                    ExpectedCanonicalAnchor::AtBlock(anchor_num, expected_hash) => {
+                        let view = db.begin_read()?;
+                        if read_canonical_hash_bounded(view.as_ref(), latest, anchor_num)?
+                            != Some(expected_hash)
+                        {
+                            return Err(StoreError::Custom(format!(
+                                "canonical anchor changed at block {anchor_num}: expected {expected_hash:#x}"
+                            )));
+                        }
+                    }
+                    ExpectedCanonicalAnchor::Genesis(expected_genesis) => {
+                        let view = db.begin_read()?;
+                        let existing = read_canonical_hash_bounded(view.as_ref(), latest, 0)?;
+                        if existing.is_some() && existing != Some(expected_genesis) {
+                            return Err(StoreError::Custom(format!(
+                                "canonical genesis changed: expected {expected_genesis:#x}"
+                            )));
+                        }
+                    }
+                }
+
+                let mut txn = db.begin_write()?;
+
+                for (block_number, block_hash) in new_canonical_blocks.iter() {
+                    let head_key = block_number.to_le_bytes();
+                    let head_value = encode_h256_rlp_stack(block_hash);
+                    txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
+                }
+
+                // Delete canonical entries above the new head by enumerating each key.
+                // `delete_range` is not safe here: keys are `u64::to_le_bytes()`, whose
+                // lexicographic order is not numeric order.
+                for number in (head_number + 1)..=latest {
+                    txn.delete(CANONICAL_BLOCK_HASHES, number.to_le_bytes().as_slice())?;
+                }
+
+                // Make head canonical
+                let head_key = head_number.to_le_bytes();
+                let head_value = encode_h256_rlp_stack(head_hash);
+                txn.put(CANONICAL_BLOCK_HASHES, &head_key, &head_value)?;
+
+                // Update chain data
+                let latest_key = chain_data_key(ChainDataIndex::LatestBlockNumber);
+                txn.put(CHAIN_DATA, &latest_key, &head_number.to_le_bytes())?;
+
+                if let Some(safe) = safe {
+                    let safe_key = chain_data_key(ChainDataIndex::SafeBlockNumber);
+                    txn.put(CHAIN_DATA, &safe_key, &safe.to_le_bytes())?;
+                }
+
+                if let Some(finalized) = finalized {
+                    let finalized_key = chain_data_key(ChainDataIndex::FinalizedBlockNumber);
+
+                    // The previous finalized number, kept in memory or read from the same
+                    // backend before we overwrite it. The journal can only be pruned when
+                    // finality actually advances; a no-op or backwards FCU must not touch
+                    // STATE_HISTORY. Pre-merge or fresh chains have no entry; treat as 0.
+                    //
+                    // A length mismatch is treated as a hard error rather than a silent
+                    // fallback to 0: if a future schema change stores this field with a
+                    // different width, the silent default would make `finalized > 0` true
+                    // for every FCU and prune the entire journal. Bail out instead.
+                    let prev_finalized = match known_finalized {
+                        Some(known) => known.unwrap_or(0),
+                        None => match db.begin_read()?.get(CHAIN_DATA, &finalized_key)? {
+                            Some(bytes) => {
+                                let arr: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
+                                    StoreError::Custom(format!(
+                                        "FinalizedBlockNumber has unexpected length {} (want 8)",
+                                        bytes.len()
+                                    ))
+                                })?;
+                                BlockNumber::from_le_bytes(arr)
+                            }
+                            None => 0,
+                        },
+                    };
+
+                    txn.put(CHAIN_DATA, &finalized_key, &finalized.to_le_bytes())?;
+
+                    // Prune every STATE_HISTORY entry at or below the new finalized number
+                    // in the same atomic txn. STATE_HISTORY uses big-endian keys, so
+                    // lexicographic byte order matches numeric order, and `delete_range`
+                    // is half-open `[start, end)`.
+                    //
+                    // The range covers only entries that exist: it starts at the lowest
+                    // entry present and ends at the highest one at or below finality, and
+                    // is skipped when the lowest entry is above finality. Entries are
+                    // written ~DB_COMMIT_THRESHOLD blocks behind head, in increasing block
+                    // order, while finality can be ahead of them (an L2 finalizes head on
+                    // every block), so a range ending at `finalized` would cover block
+                    // numbers whose entries land later. A range delete only hides keys
+                    // written before it, so those entries would survive and the next
+                    // prune would overlap this one. Ending at the highest existing entry
+                    // keeps every range disjoint from the previous ones, and none is
+                    // written when there is nothing to prune. That matters because
+                    // RocksDB keeps unflushed range deletes in the memtable and fragments
+                    // them against each other on reads and flushes: N ranges that all
+                    // start at 0 overlap pairwise, so the fragmented form grows as N², and
+                    // a memtable holding a few thousand of them takes seconds and GBs to
+                    // flush or replay from the WAL. Disjoint ranges fragment in linear
+                    // time and memory.
+                    //
+                    // Skipped while a deep-reorg apply pass is in flight
+                    // (`journal_pruning_paused`): `Overlay::from_journal` reads entries
+                    // with no snapshot isolation, so pruning mid-construction fails it
+                    // with a spurious `MissingEntry`. The finalized-number update above
+                    // still lands; pruning catches up on the next advance after the
+                    // pass ends, because the range starts at whatever entry is lowest.
+                    //
+                    // While a deep reorg awaits its reconciliation commit, the entries above its
+                    // pivot are what a restart unwinds the disk state with (see
+                    // `crate::reorg_marker`): pruning stops at the pivot until the marker is gone.
+                    // The marker is read only when finality advances, the only time it is used.
+                    if finalized > prev_finalized
+                        && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        let read = db.begin_read()?;
+                        let pinned_from = match &reorg_marker {
+                            Some(marker) => Some(marker.pivot_number),
+                            None => DeepReorgMarker::read(read.as_ref())?.map(|m| m.pivot_number),
+                        };
+                        let prune_upto =
+                            pinned_from.map_or(finalized, |pivot| finalized.min(pivot));
+                        if let Some(lowest) = read.first_key(STATE_HISTORY)? {
+                            let lowest = state_history_key_number(&lowest)?;
+                            if lowest <= prune_upto {
+                                // `first_key` returned an entry, so `last_key` returns one too.
+                                let highest = match read.last_key(STATE_HISTORY)? {
+                                    Some(key) => state_history_key_number(&key)?,
+                                    None => prune_upto,
+                                };
+                                let end = prune_upto.min(highest).saturating_add(1);
+                                txn.delete_range(
+                                    STATE_HISTORY,
+                                    &lowest.to_be_bytes(),
+                                    &end.to_be_bytes(),
+                                )?;
+                            }
+                        }
+                    }
+                }
+
+                #[cfg(any(test, feature = "testing"))]
+                let detail = || {
+                    format!(
+                        "hash={head_hash:#x} safe={} finalized={} prev_latest={latest}",
+                        number_or_dash(safe),
+                        number_or_dash(finalized)
+                    )
+                };
+                crash_point!(ForkchoiceBeforeWrite, Some(head_number), detail);
+                let written = new_canonical_blocks
+                    .iter()
+                    .chain(std::iter::once((head_number, head_hash)));
+                // Stage `DEEP_REORG_MARKER_KEY` after all other fallible FCU work, serialized under
+                // `deep_reorg_marker_lock` with `commit_to_disk_with_fkv_trust`'s deletion so the
+                // durable marker and `deep_reorg_marker_active` stay totally ordered. If `txn.put` or
+                // `txn.commit` fails, re-sync `deep_reorg_marker_active` from the backend's actual
+                // marker state (handling both RocksDB rollback and `InMemoryBackend` immediate writes).
+                struct MarkerPublishGuard<'a> {
+                    db: &'a dyn StorageBackend,
+                    active: &'a std::sync::atomic::AtomicBool,
+                    disarmed: bool,
+                }
+                impl Drop for MarkerPublishGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.disarmed {
+                            let still_present = self
+                                .db
+                                .begin_read()
+                                .ok()
+                                .and_then(|r| r.get(MISC_VALUES, DEEP_REORG_MARKER_KEY).ok())
+                                .is_none_or(|v| v.is_some());
+                            self.active.store(still_present, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let _marker_lock = reorg_marker.as_ref().map(|_| {
+                    deep_reorg_marker_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                });
+                let mut marker_publish_guard = if let Some(marker) = &reorg_marker {
+                    deep_reorg_marker_active.store(true, Ordering::SeqCst);
+                    let guard = MarkerPublishGuard {
+                        db: db.as_ref(),
+                        active: &deep_reorg_marker_active,
+                        disarmed: false,
+                    };
+                    txn.put(MISC_VALUES, DEEP_REORG_MARKER_KEY, &marker.encode())?;
+                    Some(guard)
+                } else {
+                    None
+                };
+                // Update provisional `latest_block_header` inside `spawn_blocking` under
+                // `fcu_lock` with an RAII rollback guard right before `txn.commit()`. Even if the
+                // async caller is cancelled/aborted mid-await, this blocking task runs to
+                // completion while holding `owned_fcu_guard` and either commits BOTH DB and memory
+                // (`commit_canonical` + `set_committed_head`) or synchronously rolls back
+                // `latest_block_header` to `previous` before releasing `fcu_lock`.
+                struct HeadUpdateGuard<'a> {
+                    cache: &'a LatestBlockHeaderCache,
+                    previous: Arc<BlockHeader>,
+                    disarmed: bool,
+                }
+                impl Drop for HeadUpdateGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.disarmed {
+                            self.cache.update((*self.previous).clone());
+                        }
+                    }
+                }
+                let mut head_update_guard = new_head.as_ref().map(|head| {
+                    let previous = latest_block_header.get();
+                    latest_block_header.update(head.clone());
+                    HeadUpdateGuard {
+                        cache: &latest_block_header,
+                        previous,
+                        disarmed: false,
+                    }
+                });
+                if let Err(err) = txn.commit() {
+                    // The heights this write touched are read from the table again.
+                    if new_canonical_blocks.len() > CANONICAL_HASH_SLOTS {
+                        canonical.clear_hashes();
+                    } else {
+                        canonical.invalidate(
+                            written
+                                .map(|(number, _)| number)
+                                .chain((head_number + 1)..=latest),
+                        );
+                    }
+                    return Err(err);
+                }
+                if let Some(guard) = marker_publish_guard.as_mut() {
+                    guard.disarmed = true;
+                }
+                drop(marker_publish_guard);
+                drop(_marker_lock);
+                crash_point!(ForkchoiceAfterWrite, Some(head_number), detail);
+                let epoch = if new_canonical_blocks.len() > CANONICAL_HASH_SLOTS {
+                    canonical.clear_hashes();
+                    let recent_floor = head_number.saturating_sub(CANONICAL_HASH_SLOTS as u64 - 1);
+                    match &new_canonical_blocks {
+                        CanonicalUpdateEntries::Pairs(pairs) => {
+                            let recent_written = pairs
+                                .iter()
+                                .copied()
+                                .filter(|(n, _)| *n >= recent_floor)
+                                .chain(std::iter::once((head_number, head_hash)));
+                            canonical.committed(recent_written, (head_number + 1)..=latest)
+                        }
+                        CanonicalUpdateEntries::Contiguous {
+                            start_number,
+                            hashes,
+                        } => {
+                            let skip = recent_floor.saturating_sub(*start_number) as usize;
+                            let tail = if skip < hashes.len() {
+                                &hashes[skip..]
+                            } else {
+                                &[]
+                            };
+                            let recent_written = tail
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &h)| (start_number.saturating_add((skip + i) as u64), h))
+                                .chain(std::iter::once((head_number, head_hash)));
+                            canonical.committed(recent_written, (head_number + 1)..=latest)
+                        }
+                    }
+                } else {
+                    canonical.committed(written, (head_number + 1)..=latest)
+                };
+                canonical.set_forkchoice_numbers(safe, finalized);
+                if let Some(mut guard) = head_update_guard.take() {
+                    guard.disarmed = true;
+                }
+                if let Some(head) = new_head {
+                    latest_block_header.commit_canonical(head);
+                    canonical.set_committed_head(head_number, head_hash, epoch);
+                }
+                Ok(epoch)
+            })();
+            (res, owned_fcu_guard)
         })
-        .await
-        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+        .await;
+        match join_res {
+            Ok((res, guard)) => (res, guard),
+            Err(e) => (
+                Err(StoreError::Custom(format!("Task panicked: {}", e))),
+                None,
+            ),
+        }
     }
 
     pub async fn get_receipts_for_block(
@@ -5749,11 +6264,16 @@ impl Store {
         if let Some(hash) = self.canonical.get(block_number) {
             return Ok(Some(hash));
         }
+        let latest_number = self
+            .canonical
+            .committed_head_number()
+            .unwrap_or(last.number)
+            .max(last.number);
         read_canonical_block_hash(
             self.backend.as_ref(),
             &self.canonical,
             block_number,
-            last.number,
+            latest_number,
         )
     }
 
@@ -6289,13 +6809,15 @@ impl Store {
         source: &dyn crate::api::ShardedFlatStateSource,
     ) -> Result<H256, StoreError> {
         let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
-        let root = self.backend.bulk_load_inline_merkle_v2_sharded_staged_pivot(
-            block_number,
-            block_hash,
-            expected_state_root,
-            verify_merkle_after_load,
-            source,
-        )?;
+        let root = self
+            .backend
+            .bulk_load_inline_merkle_v2_sharded_staged_pivot(
+                block_number,
+                block_hash,
+                expected_state_root,
+                verify_merkle_after_load,
+                source,
+            )?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -6904,6 +7426,7 @@ impl Store {
             flat_state_cache_budget: FlatStateCacheBudget::default(),
             code_metadata_cache: Arc::new(ShardedCodeMetadataCache::default()),
             fcu_lock: Arc::new(tokio::sync::Mutex::new(())),
+            fcu_commit_lock: Arc::new(tokio::sync::Semaphore::new(1)),
             safe_commit_root,
             journal_pruning_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status_changed: Arc::new(tokio::sync::watch::Sender::new(())),
@@ -8632,7 +9155,12 @@ impl Store {
     /// invalidation, and `forkchoice_update_locked` atomically with respect to
     /// concurrent forkchoice updates.
     pub async fn lock_fcu(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.fcu_lock.lock().await
+        let guard = self.fcu_lock.lock().await;
+        // Wait until any detached blocking worker from a previously cancelled FCU finishes
+        // committing or rolling back and drops its `OwnedSemaphorePermit` (acquired BEFORE
+        // `spawn_blocking` was spawned, so there is zero queued-worker gap).
+        drop(self.fcu_commit_lock.acquire().await);
+        guard
     }
 
     /// Updates the canonical chain while the caller already holds [`Self::lock_fcu`].
@@ -8697,7 +9225,7 @@ impl Store {
     /// same canonical entries and numbers again, and finds the same safe-commit root.
     fn forkchoice_update_is_noop(
         &self,
-        new_canonical_blocks: &[(BlockNumber, BlockHash)],
+        new_canonical_blocks: &CanonicalUpdateEntries,
         head_number: BlockNumber,
         head_hash: BlockHash,
         safe: Option<BlockNumber>,
@@ -8706,9 +9234,7 @@ impl Store {
         let unchanged = |given: Option<BlockNumber>, stored: Option<Option<BlockNumber>>| {
             given.is_none() || stored == Some(given)
         };
-        new_canonical_blocks
-            .iter()
-            .all(|block| *block == (head_number, head_hash))
+        new_canonical_blocks.is_all_head(head_number, head_hash)
             && self.canonical.is_committed_head(head_number, head_hash)
             && self.latest_block_header.get().hash() == head_hash
             && unchanged(safe, self.canonical.safe())
@@ -8811,7 +9337,36 @@ impl Store {
         finalized: Option<BlockNumber>,
         reorg_marker: Option<DeepReorgMarker>,
     ) -> Result<(), StoreError> {
+        self.forkchoice_update_holding_lock(
+            CanonicalUpdateEntries::Pairs(new_canonical_blocks),
+            head_number,
+            head_hash,
+            new_head,
+            safe,
+            finalized,
+            reorg_marker,
+            ExpectedCanonicalAnchor::Unchecked,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forkchoice_update_holding_lock(
+        &self,
+        new_canonical_blocks: CanonicalUpdateEntries,
+        head_number: BlockNumber,
+        head_hash: BlockHash,
+        new_head: BlockHeader,
+        safe: Option<BlockNumber>,
+        finalized: Option<BlockNumber>,
+        reorg_marker: Option<DeepReorgMarker>,
+        expected_anchor: ExpectedCanonicalAnchor,
+        owned_fcu_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(), StoreError> {
         if reorg_marker.is_none()
+            && matches!(expected_anchor, ExpectedCanonicalAnchor::Unchecked)
+            && self.fcu_commit_lock.available_permits() > 0
             && self.forkchoice_update_is_noop(
                 &new_canonical_blocks,
                 head_number,
@@ -8822,36 +9377,26 @@ impl Store {
         {
             self.notify_sync_status_changed();
             self.maybe_checkpoint_inline_merkle_v2(head_number).await;
+            drop(owned_fcu_guard);
             return Ok(());
         }
-        // Updates first the latest_block_header to avoid nonce inconsistencies #3927.
-        // Snapshot the previous header so we can roll the cache back if the DB
-        // write fails — otherwise the cache would point at a block the DB does
-        // not consider canonical.
-        let previous_head = self.latest_block_header.get();
-        self.latest_block_header.update(new_head.clone());
-        let epoch = match self
-            .forkchoice_update_inner_with(
+        // Provisional `latest_block_header.update`, rollback-on-error, `commit_canonical`, and
+        // `canonical.set_committed_head` all execute synchronously inside `spawn_blocking` while
+        // holding `owned_fcu_guard` so async cancellation can never leave a failed head in memory.
+        let (inner_res, _owned_fcu_guard) = self
+            .forkchoice_update_inner_entries(
                 new_canonical_blocks,
                 head_number,
                 head_hash,
+                Some(new_head),
                 safe,
                 finalized,
                 reorg_marker,
+                expected_anchor,
+                owned_fcu_guard,
             )
-            .await
-        {
-            Ok(epoch) => epoch,
-            Err(err) => {
-                self.latest_block_header.update((*previous_head).clone());
-                return Err(err);
-            }
-        };
-        // Only publish the versioned canonical snapshot AFTER the DB write succeeded so
-        // subscribers (`canonical_head_snapshot`) can never observe a provisional head.
-        self.latest_block_header.commit_canonical(new_head);
-        self.canonical
-            .set_committed_head(head_number, head_hash, epoch);
+            .await;
+        let _epoch = inner_res?;
         self.notify_sync_status_changed();
 
         self.maybe_checkpoint_inline_merkle_v2(head_number).await;
@@ -8896,6 +9441,175 @@ impl Store {
         Ok(())
     }
 
+    /// Validates the full persisted header chain from `pivot_header` down to an already-canonical
+    /// ancestor (`<= latest_canonical`), returning `Ok(Some(ValidatedCanonicalChain))` in
+    /// ascending block-number order or `Ok(None)` if any header on the chain is missing from disk,
+    /// corrupt (Keccak mismatch or malformed RLP), unanchored against canonical genesis, or breaks
+    /// `child.parent_hash == parent.hash()`.
+    ///
+    /// Recomputes `keccak(pivot_header.encode_to_vec())` directly so a cached/spoofed `BlockHeader`
+    /// hash can never bypass verification, and validates ONLY persisted `HEADERS` entries (never
+    /// volatile in-memory buffers). Records the verified canonical anchor so
+    /// [`Self::forkchoice_update_contiguous`] re-verifies it under `fcu_lock` before committing.
+    pub async fn validate_canonical_chain_contiguous(
+        &self,
+        pivot_header: &BlockHeader,
+        hint_hashes: Vec<BlockHash>,
+    ) -> Result<Option<ValidatedCanonicalChain>, StoreError> {
+        let backend = self.backend.clone();
+        let pivot_header = pivot_header.clone();
+        tokio::task::spawn_blocking(move || {
+            let pivot_rlp = BlockHeaderRLP::from(pivot_header.clone()).into_vec();
+            let pivot_hash = keccak(&pivot_rlp);
+            if pivot_hash != pivot_header.hash() {
+                return Ok(None);
+            }
+            let read_view = backend.begin_read()?;
+            // Verify the pivot header itself is durably persisted in `HEADERS` under `pivot_hash`
+            // with bit-for-bit identical RLP (which implies matching Keccak hash and
+            // `(parent_hash, number)`), never trusting only the caller's in-memory `pivot_header`.
+            let pivot_key = encode_h256_rlp_stack(pivot_hash);
+            let mut persisted_pivot_ok = false;
+            read_view.get_pinned_with(HEADERS, &pivot_key, &mut |bytes| {
+                persisted_pivot_ok = bytes == pivot_rlp.as_slice();
+            })?;
+            if !persisted_pivot_ok {
+                return Ok(None);
+            }
+            let latest_canonical = read_view
+                .get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                )?
+                .map(decode_block_number)
+                .transpose()?
+                .unwrap_or(0);
+
+            let pivot_number = pivot_header.number;
+            if read_canonical_hash_bounded(read_view.as_ref(), latest_canonical, pivot_number)?
+                == Some(pivot_hash)
+            {
+                return Ok(Some(ValidatedCanonicalChain {
+                    start_number: pivot_number.saturating_add(1),
+                    hashes: Vec::new(),
+                    head_number: pivot_number,
+                    head_hash: pivot_hash,
+                    anchor: ExpectedCanonicalAnchor::AtBlock(pivot_number, pivot_hash),
+                }));
+            }
+
+            if !hint_hashes.is_empty()
+                && let Some(validated) = try_validate_hint_hashes(
+                    &backend,
+                    read_view.as_ref(),
+                    latest_canonical,
+                    &pivot_header,
+                    pivot_hash,
+                    hint_hashes,
+                )?
+            {
+                return Ok(Some(validated));
+            }
+
+            // Fallback: single-view synchronous backward walk against persisted `HEADERS` with
+            // zero per-block `spawn_blocking`, zero per-block `begin_read()`, and zero
+            // `CANONICAL_BLOCK_HASHES` lookups above `latest_canonical`.
+            let mut hashes_rev = Vec::new();
+            let mut cursor_hash = pivot_hash;
+            let mut expected_number = pivot_number;
+            let anchor = loop {
+                if read_canonical_hash_bounded(
+                    read_view.as_ref(),
+                    latest_canonical,
+                    expected_number,
+                )? == Some(cursor_hash)
+                {
+                    break ExpectedCanonicalAnchor::AtBlock(expected_number, cursor_hash);
+                }
+                if expected_number == 0
+                    && read_canonical_hash_bounded(read_view.as_ref(), latest_canonical, 0)?
+                        .is_some()
+                {
+                    // Canonical genesis already exists with a different hash; reject unanchored chain.
+                    return Ok(None);
+                }
+                let (parent_hash, header_number) = if cursor_hash == pivot_hash {
+                    (pivot_header.parent_hash, pivot_header.number)
+                } else {
+                    let key = encode_h256_rlp_stack(cursor_hash);
+                    let mut parsed: Option<Result<(H256, BlockNumber), StoreError>> = None;
+                    let mut hash_ok = true;
+                    read_view.get_pinned_with(HEADERS, &key, &mut |bytes| {
+                        if keccak(bytes) != cursor_hash {
+                            hash_ok = false;
+                            return;
+                        }
+                        parsed = Some(decode_header_parent_and_number(bytes));
+                    })?;
+                    if !hash_ok {
+                        return Ok(None);
+                    }
+                    match parsed {
+                        Some(Ok(pair)) => pair,
+                        Some(Err(_)) | None => return Ok(None),
+                    }
+                };
+                if header_number != expected_number {
+                    return Ok(None);
+                }
+                hashes_rev.push(cursor_hash);
+                if header_number == 0 {
+                    break ExpectedCanonicalAnchor::Genesis(cursor_hash);
+                }
+                expected_number -= 1;
+                cursor_hash = parent_hash;
+            };
+            hashes_rev.reverse();
+            let start_number = pivot_number + 1 - hashes_rev.len() as u64;
+            Ok(Some(ValidatedCanonicalChain {
+                start_number,
+                hashes: hashes_rev,
+                head_number: pivot_number,
+                head_hash: pivot_hash,
+                anchor,
+            }))
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    /// Commits a [`ValidatedCanonicalChain`] and advances canonical head in ONE single atomic
+    /// database transaction under `fcu_lock`.
+    ///
+    /// Re-verifies the validated canonical anchor under `fcu_lock` before staging any writes or
+    /// updating memory, and moves `OwnedMutexGuard` + `latest_block_header` commit/rollback into
+    /// `spawn_blocking` so async cancellation can NEVER release `fcu_lock` early or leave a failed
+    /// provisional head published in memory.
+    pub async fn forkchoice_update_contiguous(
+        &self,
+        chain: ValidatedCanonicalChain,
+    ) -> Result<(), StoreError> {
+        let fcu_guard = self.fcu_lock.clone().lock_owned().await;
+        let new_head = self
+            .get_block_header_by_hash(chain.head_hash)?
+            .ok_or(StoreError::MissingLatestBlockNumber)?;
+        self.forkchoice_update_holding_lock(
+            CanonicalUpdateEntries::Contiguous {
+                start_number: chain.start_number,
+                hashes: chain.hashes,
+            },
+            chain.head_number,
+            chain.head_hash,
+            new_head,
+            None,
+            None,
+            None,
+            chain.anchor,
+            Some(fcu_guard),
+        )
+        .await
+    }
+
     /// Updates the canonical chain.
     /// Inserts new canonical blocks, removes blocks beyond the new head,
     /// and updates the head, safe, and finalized block pointers.
@@ -8913,7 +9627,7 @@ impl Store {
         // other's DB writes, leaving the cache inconsistent with the DB or
         // letting a later caller's write reorder relative to the cache update
         // order (see the TOCTOU discussion around canonical/latest drift).
-        let guard = self.fcu_lock.lock().await;
+        let guard = self.lock_fcu().await;
         self.forkchoice_update_locked(
             &guard,
             new_canonical_blocks,
@@ -32429,6 +33143,438 @@ mod cross_contract_storage_bfs_tests {
             matches!(t_good.root, NodeRef::Node(_, _)),
             "matching-hash contract in same batch must still resolve"
         );
+    }
+
+    #[test]
+    fn decode_header_parent_and_number_matches_full_rlp_decode() {
+        let samples = [
+            BlockHeader {
+                parent_hash: H256::repeat_byte(0x11),
+                number: 0,
+                ..Default::default()
+            },
+            BlockHeader {
+                parent_hash: H256::repeat_byte(0x22),
+                number: 26_629_545,
+                difficulty: U256::from(58_750_003_716_598_352_816_469u128),
+                extra_data: Bytes::from_static(b"ethrex-mainnet-pivot"),
+                base_fee_per_gas: Some(15_000_000_000),
+                withdrawals_root: Some(H256::repeat_byte(0x33)),
+                blob_gas_used: Some(393_216),
+                excess_blob_gas: Some(131_072),
+                parent_beacon_block_root: Some(H256::repeat_byte(0x44)),
+                requests_hash: Some(H256::repeat_byte(0x55)),
+                block_access_list_hash: Some(H256::repeat_byte(0x66)),
+                ..Default::default()
+            },
+        ];
+        for hdr in samples {
+            let rlp = BlockHeaderRLP::from(hdr.clone()).into_vec();
+            let (parent, num) =
+                decode_header_parent_and_number(&rlp).expect("fast parent+number decode");
+            assert_eq!(parent, hdr.parent_hash);
+            assert_eq!(num, hdr.number);
+        }
+        assert!(decode_header_parent_and_number(&[0x01, 0x02]).is_err());
+    }
+
+    #[tokio::test]
+    async fn validate_canonical_chain_detects_corruption_and_ignores_orphaned_entries() {
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let genesis = BlockHeader {
+            number: 0,
+            ..Default::default()
+        };
+        let genesis_hash = genesis.hash();
+        store
+            .add_block_headers(vec![genesis.clone()])
+            .await
+            .expect("add genesis");
+        store
+            .forkchoice_update(vec![(0, genesis_hash)], 0, genesis_hash, None, None)
+            .await
+            .expect("genesis fcu");
+
+        // Build a valid 64-block chain on top of genesis.
+        let mut headers = Vec::with_capacity(64);
+        let mut hashes = Vec::with_capacity(64);
+        let mut parent_hash = genesis_hash;
+        for num in 1u64..=64 {
+            let hdr = BlockHeader {
+                parent_hash,
+                number: num,
+                timestamp: 1_700_000_000 + num * 12,
+                ..Default::default()
+            };
+            parent_hash = hdr.hash();
+            hashes.push(parent_hash);
+            headers.push(hdr);
+        }
+        store
+            .add_block_headers(headers.clone())
+            .await
+            .expect("add chain");
+        let pivot = headers.last().expect("pivot").clone();
+
+        // Inject a stale canonical entry at block 32 (> latest=0) to confirm validation ignores
+        // any heights strictly above `latest_canonical` and validates 1..=64 cleanly, and the
+        // atomic `forkchoice_update_contiguous` overwrites it cleanly.
+        {
+            let mut txn = store.backend.begin_write().expect("txn");
+            txn.put(
+                CANONICAL_BLOCK_HASHES,
+                &32u64.to_le_bytes(),
+                &encode_h256_rlp_stack(H256::repeat_byte(0xee)),
+            )
+            .expect("put stale 32");
+            txn.commit().expect("commit stale");
+        }
+
+        // Pivot header missing from persisted `HEADERS` MUST be rejected (even if passed in RAM!).
+        let unpersisted_pivot = BlockHeader {
+            parent_hash: pivot.hash(),
+            number: 65,
+            timestamp: pivot.timestamp + 12,
+            ..Default::default()
+        };
+        let mut hashes_with_unpersisted = hashes.clone();
+        hashes_with_unpersisted.push(unpersisted_pivot.hash());
+        assert!(
+            store
+                .validate_canonical_chain_contiguous(&unpersisted_pivot, hashes_with_unpersisted)
+                .await
+                .expect("unpersisted pivot hint check ok")
+                .is_none(),
+            "pivot header missing from persisted HEADERS must be rejected on hint path"
+        );
+        assert!(
+            store
+                .validate_canonical_chain_contiguous(&unpersisted_pivot, Vec::new())
+                .await
+                .expect("unpersisted pivot fallback check ok")
+                .is_none(),
+            "pivot header missing from persisted HEADERS must be rejected on fallback path"
+        );
+
+        // Unanchored alternate chain reaching a DIFFERENT block 0 MUST be rejected (cannot overwrite genesis!).
+        let fake_genesis = BlockHeader {
+            number: 0,
+            timestamp: 999_999,
+            ..Default::default()
+        };
+        let fake_block1 = BlockHeader {
+            parent_hash: fake_genesis.hash(),
+            number: 1,
+            timestamp: 1_000_012,
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![fake_genesis.clone(), fake_block1.clone()])
+            .await
+            .expect("add unanchored");
+        assert!(
+            store
+                .validate_canonical_chain_contiguous(&fake_block1, Vec::new())
+                .await
+                .expect("unanchored check ok")
+                .is_none(),
+            "unanchored chain reaching wrong block 0 must be rejected"
+        );
+
+        // Spoofed cached pivot hash MUST be rejected by recomputed Keccak check.
+        let mut spoofed_pivot = pivot.clone();
+        let _ = spoofed_pivot.hash(); // seed OnceLock with original hash
+        spoofed_pivot.timestamp += 1234; // mutate field while OnceLock retains old hash!
+        assert!(
+            store
+                .validate_canonical_chain_contiguous(&spoofed_pivot, hashes.clone())
+                .await
+                .expect("spoofed pivot check ok")
+                .is_none(),
+            "pivot with spoofed cached hash must be rejected"
+        );
+
+        // Fast hint path and empty-hint fallback path must return identical `(1, hashes)`.
+        let fast = store
+            .validate_canonical_chain_contiguous(&pivot, hashes.clone())
+            .await
+            .expect("fast ok")
+            .expect("fast valid");
+        let fallback = store
+            .validate_canonical_chain_contiguous(&pivot, Vec::new())
+            .await
+            .expect("fallback ok")
+            .expect("fallback valid");
+        assert_eq!(fast.start_number(), 1);
+        assert_eq!(fast.hashes(), hashes.as_slice());
+        assert_eq!(fallback, fast);
+
+        // Stale/wrong hint at block 20 must cleanly fall back and STILL succeed using true DB chain.
+        let mut stale_hints = hashes.clone();
+        stale_hints[19] = H256::repeat_byte(0xaa);
+        let recovered = store
+            .validate_canonical_chain_contiguous(&pivot, stale_hints)
+            .await
+            .expect("stale hint fallback ok")
+            .expect("stale hint recovers true chain");
+        assert_eq!(recovered, fast);
+
+        // Corrupt header 40's RLP bytes in DB (value hash mismatch) -> MUST return `Ok(None)`!
+        let bad_key = encode_h256_rlp_stack(hashes[39]);
+        let orig_bytes = store
+            .backend
+            .begin_read()
+            .expect("read")
+            .get(HEADERS, &bad_key)
+            .expect("get")
+            .expect("present");
+        let mut tampered_hdr = headers[39].clone();
+        tampered_hdr.timestamp += 999;
+        {
+            let mut txn = store.backend.begin_write().expect("txn");
+            txn.put(
+                HEADERS,
+                &bad_key,
+                &BlockHeaderRLP::from(tampered_hdr).into_vec(),
+            )
+            .expect("tamper");
+            txn.commit().expect("commit tamper");
+        }
+        assert!(
+            store
+                .validate_canonical_chain_contiguous(&pivot, hashes.clone())
+                .await
+                .expect("tampered call ok")
+                .is_none(),
+            "corrupted header RLP (keccak mismatch) must be rejected"
+        );
+        // Delete header 40 completely -> MUST return `Ok(None)`!
+        {
+            let mut txn = store.backend.begin_write().expect("txn");
+            txn.delete(HEADERS, &bad_key).expect("delete");
+            txn.commit().expect("commit delete");
+        }
+        assert!(
+            store
+                .validate_canonical_chain_contiguous(&pivot, hashes.clone())
+                .await
+                .expect("missing header call ok")
+                .is_none(),
+            "missing header must be rejected"
+        );
+        // Restore header 40 and commit via `forkchoice_update_contiguous`!
+        {
+            let mut txn = store.backend.begin_write().expect("txn");
+            txn.put(HEADERS, &bad_key, &orig_bytes).expect("restore");
+            txn.commit().expect("commit restore");
+        }
+        let validated = store
+            .validate_canonical_chain_contiguous(&pivot, hashes.clone())
+            .await
+            .expect("restored ok")
+            .expect("restored valid");
+        store
+            .forkchoice_update_contiguous(validated)
+            .await
+            .expect("fcu contiguous");
+        assert_eq!(store.get_latest_block_number().expect("latest"), 64);
+        assert_eq!(
+            store.get_canonical_block_hash(32).await.expect("h32"),
+            Some(hashes[31]),
+            "pre-crash orphaned canonical entry at 32 must be overwritten"
+        );
+        assert_eq!(
+            store.get_canonical_block_hash(64).await.expect("h64"),
+            Some(pivot.hash())
+        );
+        // Rewinding to a shorter head (e.g. 32) atomically deletes canonical entries above 32.
+        let rewind_validated = store
+            .validate_canonical_chain_contiguous(&headers[31], hashes[..32].to_vec())
+            .await
+            .expect("rewind validate ok")
+            .expect("rewind validate valid");
+        store
+            .forkchoice_update_contiguous(rewind_validated)
+            .await
+            .expect("rewind contiguous");
+        assert_eq!(store.get_latest_block_number().expect("latest rewind"), 32);
+        assert_eq!(
+            store.get_canonical_block_hash(64).await.expect("h64 gone"),
+            None,
+            "rewinding head via atomic contiguous FCU must delete entries above new head"
+        );
+
+        // Competing FCU reorging the validated anchor between validation and commit MUST fail
+        // cleanly and leave both DB and in-memory head unchanged (no `G -> B1 -> A2` splice!).
+        let b1 = BlockHeader {
+            parent_hash: genesis_hash,
+            number: 1,
+            timestamp: 1_800_000_001,
+            ..Default::default()
+        };
+        let b1_hash = b1.hash();
+        let a33 = BlockHeader {
+            parent_hash: hashes[31],
+            number: 33,
+            timestamp: 1_800_000_033,
+            ..Default::default()
+        };
+        store
+            .add_block_headers(vec![b1.clone(), a33.clone()])
+            .await
+            .expect("add fork headers");
+        let stale_a33 = store
+            .validate_canonical_chain_contiguous(&a33, Vec::new())
+            .await
+            .expect("validate a33 ok")
+            .expect("a33 valid on A32");
+        // Competing FCU reorgs chain to `G -> B1` before `stale_a33` commits.
+        store
+            .forkchoice_update(vec![(1, b1_hash)], 1, b1_hash, None, None)
+            .await
+            .expect("competing fcu to B1");
+        assert!(
+            store.forkchoice_update_contiguous(stale_a33).await.is_err(),
+            "contiguous FCU must reject when validated canonical anchor was reorged"
+        );
+        assert_eq!(store.get_latest_block_number().expect("latest still B1"), 1);
+        assert_eq!(
+            store.canonical_head_snapshot().1.hash(),
+            b1_hash,
+            "failed contiguous FCU must leave canonical_head_snapshot at B1"
+        );
+        assert_eq!(
+            store.get_canonical_block_hash(1).await.expect("canon 1"),
+            Some(b1_hash)
+        );
+        assert_eq!(
+            store.get_canonical_block_hash(33).await.expect("canon 33"),
+            None
+        );
+    }
+
+    #[cfg(feature = "rocksdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn canonicalize_100k_headers_rocksdb_parity_and_speedup() {
+        const CHAIN_LEN: u64 = 100_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::new(dir.path(), EngineType::RocksDB).expect("rocksdb store");
+
+        let genesis = BlockHeader {
+            number: 0,
+            ..Default::default()
+        };
+        let genesis_hash = genesis.hash();
+        store
+            .add_block_headers(vec![genesis])
+            .await
+            .expect("add genesis");
+        store
+            .forkchoice_update(vec![(0, genesis_hash)], 0, genesis_hash, None, None)
+            .await
+            .expect("genesis fcu");
+
+        let mut all_hashes = Vec::with_capacity(CHAIN_LEN as usize);
+        let mut parent_hash = genesis_hash;
+        let mut pivot = BlockHeader::default();
+        let mut batch = Vec::with_capacity(10_000);
+        for num in 1..=CHAIN_LEN {
+            let hdr = BlockHeader {
+                parent_hash,
+                number: num,
+                timestamp: 1_700_000_000 + num * 12,
+                extra_data: Bytes::from_static(b"bench-100k-header"),
+                ..Default::default()
+            };
+            parent_hash = hdr.hash();
+            all_hashes.push(parent_hash);
+            if num == CHAIN_LEN {
+                pivot = hdr.clone();
+            }
+            batch.push(hdr);
+            if batch.len() == 10_000 {
+                store
+                    .add_block_headers(std::mem::take(&mut batch))
+                    .await
+                    .expect("write 10k headers");
+            }
+        }
+        store.flush_all_cfs().expect("flush headers to SSTs");
+
+        // Measure legacy serial async backward walk (`get_canonical_block_hash` + `get_block_header_by_hash`).
+        let legacy_t0 = Instant::now();
+        let mut legacy_mappings = Vec::with_capacity(CHAIN_LEN as usize);
+        let mut cursor_hash = pivot.hash();
+        let mut expected_number = pivot.number;
+        loop {
+            if store
+                .get_canonical_block_hash(expected_number)
+                .await
+                .expect("canon")
+                == Some(cursor_hash)
+            {
+                break;
+            }
+            let header = if cursor_hash == pivot.hash() {
+                pivot.clone()
+            } else {
+                store
+                    .get_block_header_by_hash(cursor_hash)
+                    .expect("get hdr")
+                    .expect("present")
+            };
+            assert_eq!(header.number, expected_number);
+            legacy_mappings.push((header.number, cursor_hash));
+            if header.number == 0 {
+                break;
+            }
+            expected_number -= 1;
+            cursor_hash = header.parent_hash;
+        }
+        let legacy_ms = legacy_t0.elapsed().as_millis();
+
+        // Measure new parallel sorted MultiGetCF validator + contiguous FCU!
+        let fast_t0 = Instant::now();
+        let validated = store
+            .validate_canonical_chain_contiguous(&pivot, all_hashes.clone())
+            .await
+            .expect("fast validate ok")
+            .expect("fast validate valid");
+        let fast_validate_ms = fast_t0.elapsed().as_millis();
+
+        assert_eq!(validated.start_number(), 1);
+        assert_eq!(validated.hashes().len(), legacy_mappings.len());
+        for (i, &(num, hash)) in legacy_mappings.iter().rev().enumerate() {
+            assert_eq!(num, validated.start_number() + i as u64);
+            assert_eq!(hash, validated.hashes()[i]);
+        }
+
+        let fcu_t0 = Instant::now();
+        store
+            .forkchoice_update_contiguous(validated)
+            .await
+            .expect("fast fcu");
+        let fast_fcu_ms = fcu_t0.elapsed().as_millis();
+
+        eprintln!(
+            "100k-header RocksDB canonicalization benchmark: legacy_walk={legacy_ms}ms vs fast_parallel_validate={fast_validate_ms}ms + fast_fcu={fast_fcu_ms}ms"
+        );
+        assert_eq!(store.get_latest_block_number().expect("latest"), CHAIN_LEN);
+        for check_num in [0u64, 1, 50_000, 95_904, 95_905, CHAIN_LEN] {
+            let expected = if check_num == 0 {
+                genesis_hash
+            } else {
+                all_hashes[(check_num - 1) as usize]
+            };
+            assert_eq!(
+                store
+                    .get_canonical_block_hash(check_num)
+                    .await
+                    .expect("canon"),
+                Some(expected),
+                "canonical hash mismatch at block {check_num}"
+            );
+        }
     }
 }
 
