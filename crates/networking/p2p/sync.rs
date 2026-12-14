@@ -29,6 +29,7 @@ use crate::metrics::METRICS;
 use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, PeerHandlerError};
 use crate::snap::constants::{EXECUTE_BATCH_SIZE_DEFAULT, MIN_FULL_BLOCKS};
 use crate::utils::delete_leaves_folder;
+use ethrex_blockchain::RtInstant as Instant;
 use ethrex_blockchain::{Blockchain, error::ChainError};
 use ethrex_common::{H256, types::BlockNumber};
 use ethrex_rlp::error::RLPDecodeError;
@@ -36,7 +37,6 @@ use ethrex_storage::{Store, error::StoreError};
 use ethrex_trie::TrieError;
 use ethrex_trie::trie_sorted::TrieGenerationError;
 use spawned_concurrency::error::ActorError;
-use spawned_rt::time::Instant;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
