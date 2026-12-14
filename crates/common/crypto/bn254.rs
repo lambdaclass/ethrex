@@ -1,28 +1,36 @@
 //! BN254 (alt_bn128) arithmetic behind the ECADD, ECMUL and ECPAIRING precompiles.
 //!
-//! Field arithmetic comes from `ark-bn254`, except in the pairing on x86-64 with
-//! BMI2 and ADX, which runs on the branch-free assembly tower of `fields`. This
-//! module replaces the parts that dominate a single precompile call: decoding the
-//! inputs, the field inversion needed to return an affine point, the scalar
-//! multiplication, the G2 subgroup check, and the pairing (`pairing`).
+//! On x86-64 with BMI2 and ADX, G1 addition (`ECADD`), G1 scalar multiplication
+//! (`ECMUL`), G2 subgroup checks, and pairing (`ECPAIRING`) all run on the
+//! branch-free Montgomery assembly tower of `fields` (`Fe<true>` / `Fe2<true>`).
+//! On other targets or CPUs without BMI2/ADX, the same algorithms fall back
+//! cleanly to `ark-bn254` (`ADX = false`).
 
 mod fields;
 mod pairing;
 
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use ark_bn254::{Fq, Fq2, Fr, G1Affine, G2Affine};
+use ark_bn254::{Fq, Fq2, G1Affine, G2Affine};
 use ark_ec::AffineRepr;
-use ark_ff::{AdditiveGroup, BigInt, BigInteger, Field, PrimeField, Zero};
+use ark_ff::{AdditiveGroup, BigInt, Field, PrimeField, Zero};
 
 use crate::CryptoError;
-use fields::Fe2;
+use fields::{Fe, Fe2};
 
-/// An affine G1 point; `None` is the point at infinity, encoded as `(0, 0)`.
-type G1 = Option<(Fq, Fq)>;
+/// An affine G1 point over `Fe<ADX>`; `None` is the point at infinity, encoded as `(0, 0)`.
+type G1<const ADX: bool> = Option<(Fe<ADX>, Fe<ADX>)>;
 
 /// Curve coefficient `b` of `y^2 = x^3 + b`.
 const COEFF_B: Fq = ark_ff::MontFp!("3");
+
+/// BN254 scalar field order `r` (`Fr::MODULUS`).
+const FR_MODULUS: [u64; 4] = [
+    0x43e1_f593_f000_0001,
+    0x2833_e848_79b9_7091,
+    0xb850_45b6_8181_585d,
+    0x3064_4e72_e131_a029,
+];
 
 /// Decodes a 32-byte big-endian field element, rejecting values `>= p`.
 #[inline]
@@ -45,72 +53,153 @@ fn be_bytes_to_limbs(bytes: &[u8]) -> Option<[u64; 4]> {
 }
 
 #[inline]
-fn encode_fq(value: &Fq, out: &mut [u8]) {
-    let limbs = value.into_bigint().0;
+fn encode_limbs(limbs: [u64; 4], out: &mut [u8]) {
     for (i, limb) in limbs.iter().enumerate() {
         let start = 24 - 8 * i;
         out[start..start + 8].copy_from_slice(&limb.to_be_bytes());
     }
 }
 
-/// Decodes a 64-byte `x || y` point, checking that it lies on the curve.
+#[cfg(test)]
+#[inline]
+fn encode_fq(value: &Fq, out: &mut [u8]) {
+    encode_limbs(value.into_bigint().0, out);
+}
+
+/// Reduces a 256-bit big-endian scalar modulo `FR_MODULUS` into little-endian limbs.
+/// Since `FR_MODULUS > 2^253`, any 256-bit scalar is below `6 * r`, so at most five
+/// subtractions suffice (zero when `scalar < r`).
+#[inline]
+fn reduce_scalar_mod_r(bytes: &[u8; 32]) -> [u64; 4] {
+    let mut k = [
+        u64::from_be_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]),
+        u64::from_be_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]),
+        u64::from_be_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]),
+        u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+    ];
+    if k[3] >= FR_MODULUS[3] {
+        loop {
+            let mut diff = [0u64; 4];
+            let mut borrow = false;
+            for i in 0..4 {
+                let (d1, b1) = k[i].overflowing_sub(FR_MODULUS[i]);
+                let (d2, b2) = d1.overflowing_sub(u64::from(borrow));
+                diff[i] = d2;
+                borrow = b1 | b2;
+            }
+            if borrow {
+                break;
+            }
+            k = diff;
+        }
+    }
+    k
+}
+
+/// Decodes a 64-byte `x || y` point on `Fe<ADX>`, checking that it lies on the curve.
 /// G1 has cofactor 1, so every point on the curve is in the subgroup.
-fn decode_g1(bytes: &[u8]) -> Result<G1, CryptoError> {
+fn decode_g1_on<const ADX: bool>(bytes: &[u8]) -> Result<G1<ADX>, CryptoError> {
     let (Some(x_bytes), Some(y_bytes)) = (bytes.get(..32), bytes.get(32..64)) else {
         return Err(CryptoError::InvalidInput("G1 point must be 64 bytes"));
     };
-    let (Some(x), Some(y)) = (decode_fq(x_bytes), decode_fq(y_bytes)) else {
+    let (Some(x_limbs), Some(y_limbs)) = (be_bytes_to_limbs(x_bytes), be_bytes_to_limbs(y_bytes))
+    else {
+        return Err(CryptoError::InvalidInput("G1 point must be 64 bytes"));
+    };
+    if x_limbs == [0; 4] && y_limbs == [0; 4] {
+        return Ok(None);
+    }
+    let (Some(x), Some(y)) = (
+        Fe::<ADX>::from_limbs_checked(x_limbs),
+        Fe::<ADX>::from_limbs_checked(y_limbs),
+    ) else {
         return Err(CryptoError::InvalidPoint(
             "G1 coordinate exceeds field modulus",
         ));
     };
-    if x.is_zero() && y.is_zero() {
-        return Ok(None);
-    }
-    if y.square() != x.square() * x + COEFF_B {
+    if y.square() != x.square() * x + Fe::from_ark(COEFF_B) {
         return Err(CryptoError::InvalidPoint("G1 point not on curve"));
     }
     Ok(Some((x, y)))
 }
 
-fn encode_g1(point: &G1) -> [u8; 64] {
+fn decode_g1(bytes: &[u8]) -> Result<Option<(Fq, Fq)>, CryptoError> {
+    if fields::adx_supported() {
+        Ok(decode_g1_on::<true>(bytes)?.map(|(x, y)| (x.to_ark(), y.to_ark())))
+    } else {
+        Ok(decode_g1_on::<false>(bytes)?.map(|(x, y)| (x.to_ark(), y.to_ark())))
+    }
+}
+
+fn encode_g1_on<const ADX: bool>(point: &G1<ADX>) -> [u8; 64] {
     let mut out = [0u8; 64];
     if let Some((x, y)) = point {
-        encode_fq(x, &mut out[..32]);
-        encode_fq(y, &mut out[32..]);
+        encode_limbs(x.to_limbs(), &mut out[..32]);
+        encode_limbs(y.to_limbs(), &mut out[32..]);
     }
     out
 }
 
 /// ECADD: `p1 + p2` for 64-byte encoded points.
 pub(crate) fn g1_add(p1: &[u8], p2: &[u8]) -> Result<[u8; 64], CryptoError> {
-    let a = decode_g1(p1)?;
-    let b = decode_g1(p2)?;
-    Ok(encode_g1(&add_affine(a, b)))
+    if fields::adx_supported() {
+        g1_add_on::<true>(p1, p2)
+    } else {
+        g1_add_on::<false>(p1, p2)
+    }
+}
+
+fn g1_add_on<const ADX: bool>(p1: &[u8], p2: &[u8]) -> Result<[u8; 64], CryptoError> {
+    let a = decode_g1_on::<ADX>(p1)?;
+    let b = decode_g1_on::<ADX>(p2)?;
+    Ok(encode_g1_on(&add_affine(a, b)))
 }
 
 /// ECMUL: `k * p` for a 64-byte encoded point and a 32-byte big-endian scalar.
 pub(crate) fn g1_mul(point: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
-    let Some(scalar) = scalar.get(..32) else {
+    if fields::adx_supported() {
+        g1_mul_on::<true>(point, scalar)
+    } else {
+        g1_mul_on::<false>(point, scalar)
+    }
+}
+
+fn g1_mul_on<const ADX: bool>(point: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
+    let Some(scalar_slice) = scalar.get(..32) else {
         return Err(CryptoError::InvalidInput("scalar must be 32 bytes"));
     };
-    let Some((x, y)) = decode_g1(point)? else {
+    let scalar_arr: &[u8; 32] = scalar_slice
+        .try_into()
+        .map_err(|_| CryptoError::InvalidInput("scalar must be 32 bytes"))?;
+    let Some((x, y)) = decode_g1_on::<ADX>(point)? else {
         return Ok([0u8; 64]);
     };
-    // The group order is prime, so multiplying by `k` equals multiplying by
-    // `k mod r`.
-    let k = Fr::from_be_bytes_mod_order(scalar);
-    if k.is_zero() {
+    // The group order is prime, so multiplying by `k` equals multiplying by `k mod r`.
+    let k = reduce_scalar_mod_r(scalar_arr);
+    if k == [0; 4] {
         return Ok([0u8; 64]);
+    }
+    if k == [1, 0, 0, 0] {
+        let mut out = [0u8; 64];
+        out.copy_from_slice(&point[..64]);
+        return Ok(out);
     }
     // GLV pays a fixed cost for its table of odd multiples (two field inversions in
     // all), which a short scalar does not win back: for k = 2 double-and-add takes
     // 0.95 us against 3.3 us. The two break even at about 19 bits for dense scalars
     // (the worst case for double-and-add), so the cut-off at 16 bits leaves a margin.
-    if k.into_bigint().num_bits() <= SMALL_SCALAR_BITS {
-        return Ok(encode_g1(&mul_double_and_add(x, y, k)));
+    if k[1] == 0 && k[2] == 0 && k[3] == 0 && k[0] < (1u64 << SMALL_SCALAR_BITS) {
+        return Ok(encode_g1_on(&mul_double_and_add(x, y, &k)));
     }
-    Ok(encode_g1(&mul_glv(x, y, k)))
+    Ok(encode_g1_on(&mul_glv(x, y, &k)))
 }
 
 /// Scalars up to this many bits go through double-and-add instead of GLV.
@@ -385,7 +474,7 @@ fn mul_by_seed<const ADX: bool>(point: &G2Affine) -> G2Jacobian<ADX> {
 }
 
 /// Affine addition with a single field inversion.
-fn add_affine(a: G1, b: G1) -> G1 {
+fn add_affine<const ADX: bool>(a: G1<ADX>, b: G1<ADX>) -> G1<ADX> {
     let (x1, y1) = match a {
         Some(point) => point,
         None => return b,
@@ -401,16 +490,16 @@ fn add_affine(a: G1, b: G1) -> G1 {
         }
         return double_affine(x1, y1);
     }
-    let lambda = (y2 - y1) * inverse(&(x2 - x1))?;
+    let lambda = (y2 - y1) * (x2 - x1).inverse()?;
     let x3 = lambda.square() - x1 - x2;
     let y3 = lambda * (x1 - x3) - y1;
     Some((x3, y3))
 }
 
-fn double_affine(x: Fq, y: Fq) -> G1 {
+fn double_affine<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>) -> G1<ADX> {
     let x_squared = x.square();
     let numerator = x_squared.double() + x_squared;
-    let lambda = numerator * inverse(&y.double())?;
+    let lambda = numerator * y.double().inverse()?;
     let x3 = lambda.square() - x.double();
     let y3 = lambda * (x - x3) - y;
     Some((x3, y3))
@@ -419,21 +508,21 @@ fn double_affine(x: Fq, y: Fq) -> G1 {
 /// A point in Jacobian coordinates `(X, Y, Z)` representing `(X/Z^2, Y/Z^3)`;
 /// `Z = 0` is the point at infinity.
 #[derive(Clone, Copy)]
-struct Jacobian {
-    x: Fq,
-    y: Fq,
-    z: Fq,
+struct Jacobian<const ADX: bool> {
+    x: Fe<ADX>,
+    y: Fe<ADX>,
+    z: Fe<ADX>,
 }
 
-impl Jacobian {
+impl<const ADX: bool> Jacobian<ADX> {
     const INFINITY: Self = Self {
-        x: Fq::ONE,
-        y: Fq::ONE,
-        z: Fq::ZERO,
+        x: Fe::ONE,
+        y: Fe::ONE,
+        z: Fe::ZERO,
     };
 
-    fn from_affine(x: Fq, y: Fq) -> Self {
-        Self { x, y, z: Fq::ONE }
+    fn from_affine(x: Fe<ADX>, y: Fe<ADX>) -> Self {
+        Self { x, y, z: Fe::ONE }
     }
 
     fn is_infinity(&self) -> bool {
@@ -462,7 +551,7 @@ impl Jacobian {
     }
 
     /// Mixed addition with an affine point (madd-2007-bl).
-    fn add_affine(&self, x2: Fq, y2: Fq) -> Self {
+    fn add_affine(&self, x2: Fe<ADX>, y2: Fe<ADX>) -> Self {
         if self.is_infinity() {
             return Self::from_affine(x2, y2);
         }
@@ -483,7 +572,7 @@ impl Jacobian {
         let v = self.x * i;
         let x3 = r.square() - j - v.double();
         let y3 = r * (v - x3) - (self.y * j).double();
-        let z3 = (self.z + h).square() - z1z1 - hh;
+        let z3 = (self.z * h).double();
         Self {
             x: x3,
             y: y3,
@@ -526,8 +615,8 @@ impl Jacobian {
         }
     }
 
-    fn to_affine(self) -> G1 {
-        let z_inv = inverse(&self.z)?;
+    fn to_affine(self) -> G1<ADX> {
+        let z_inv = self.z.inverse()?;
         let z_inv_squared = z_inv.square();
         Some((self.x * z_inv_squared, self.y * z_inv_squared * z_inv))
     }
@@ -541,20 +630,21 @@ const TABLE_SIZE: usize = 1 << (WNAF_WIDTH - 2);
 const MAX_WNAF_DIGITS: usize = 130;
 
 /// Scalar multiplication with the GLV endomorphism and interleaved wNAF.
-fn mul_glv(x: Fq, y: Fq, k: Fr) -> G1 {
-    let Some(((k1_positive, k1), (k2_positive, k2))) = glv_split(&k.into_bigint().0) else {
+fn mul_glv<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>, k: &[u64; 4]) -> G1<ADX> {
+    let Some(((k1_positive, k1), (k2_positive, k2))) = glv_split(k) else {
         // Unreachable for these lattice constants; keep a correct fallback.
         return mul_double_and_add(x, y, k);
     };
 
     let table = odd_multiples(x, y);
+    let beta = Fe::<ADX>::from_ark(GLV_BETA);
 
     let mut digits1 = [0i8; MAX_WNAF_DIGITS];
     let mut digits2 = [0i8; MAX_WNAF_DIGITS];
     let len1 = wnaf(k1, &mut digits1);
     let len2 = wnaf(k2, &mut digits2);
 
-    let mut acc = Jacobian::INFINITY;
+    let mut acc = Jacobian::<ADX>::INFINITY;
     for i in (0..len1.max(len2)).rev() {
         acc = acc.double();
         let d1 = digits1[i];
@@ -568,19 +658,37 @@ fn mul_glv(x: Fq, y: Fq, k: Fr) -> G1 {
             let (px, py) = table[usize::from(d2.unsigned_abs() >> 1)];
             let negate = (d2 < 0) == k2_positive;
             // phi(x, y) = (beta * x, y) maps the table for P to the table for phi(P).
-            acc = acc.add_affine(GLV_BETA * px, if negate { -py } else { py });
+            acc = acc.add_affine(beta * px, if negate { -py } else { py });
         }
     }
     acc.to_affine()
 }
 
 /// Plain double-and-add, for short scalars and in case the GLV split ever exceeds 128 bits.
-fn mul_double_and_add(x: Fq, y: Fq, k: Fr) -> G1 {
-    let mut acc = Jacobian::INFINITY;
-    for bit in ark_ff::BitIteratorBE::without_leading_zeros(k.into_bigint()) {
-        acc = acc.double();
-        if bit {
-            acc = acc.add_affine(x, y);
+fn mul_double_and_add<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>, k: &[u64; 4]) -> G1<ADX> {
+    let mut acc = Jacobian::<ADX>::INFINITY;
+    let mut started = false;
+    for &limb in k.iter().rev() {
+        if !started {
+            if limb == 0 {
+                continue;
+            }
+            let top = 63 - limb.leading_zeros();
+            started = true;
+            acc = Jacobian::from_affine(x, y);
+            for bit in (0..top).rev() {
+                acc = acc.double();
+                if (limb >> bit) & 1 == 1 {
+                    acc = acc.add_affine(x, y);
+                }
+            }
+        } else {
+            for bit in (0..64).rev() {
+                acc = acc.double();
+                if (limb >> bit) & 1 == 1 {
+                    acc = acc.add_affine(x, y);
+                }
+            }
         }
     }
     acc.to_affine()
@@ -718,7 +826,7 @@ fn wnaf(mut k: u128, digits: &mut [i8; MAX_WNAF_DIGITS]) -> usize {
 
 /// Affine `[P, 3P, 5P, ..., (2*TABLE_SIZE - 1)P]`, normalized with a single
 /// inversion (Montgomery's trick).
-fn odd_multiples(x: Fq, y: Fq) -> [(Fq, Fq); TABLE_SIZE] {
+fn odd_multiples<const ADX: bool>(x: Fe<ADX>, y: Fe<ADX>) -> [(Fe<ADX>, Fe<ADX>); TABLE_SIZE] {
     let base = Jacobian::from_affine(x, y);
     let double = base.double();
     let mut jacobian = [base; TABLE_SIZE];
@@ -742,19 +850,19 @@ fn odd_multiples(x: Fq, y: Fq) -> [(Fq, Fq); TABLE_SIZE] {
         return table;
     }
 
-    let mut prefix = [Fq::ONE; TABLE_SIZE];
-    let mut running = Fq::ONE;
+    let mut prefix = [Fe::ONE; TABLE_SIZE];
+    let mut running = Fe::ONE;
     for (i, point) in jacobian.iter().enumerate() {
         prefix[i] = running;
-        running *= point.z;
+        running = running * point.z;
     }
-    let inv = inverse(&running);
+    let inv = running.inverse();
     debug_assert!(inv.is_some(), "product of nonzero z coordinates is zero");
-    let mut inv = inv.unwrap_or(Fq::ZERO);
+    let mut inv = inv.unwrap_or(Fe::ZERO);
     let mut table = [(x, y); TABLE_SIZE];
     for i in (0..TABLE_SIZE).rev() {
         let z_inv = inv * prefix[i];
-        inv *= jacobian[i].z;
+        inv = inv * jacobian[i].z;
         let z_inv_squared = z_inv.square();
         table[i] = (
             jacobian[i].x * z_inv_squared,
@@ -1028,7 +1136,9 @@ mod safegcd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_bn254::G2Projective;
+    #[cfg(not(feature = "std"))]
+    use alloc::vec;
+    use ark_bn254::{Fr, G2Projective};
     use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
     use ark_ff::BigInteger;
     use sha2::{Digest, Sha256};
@@ -1452,5 +1562,214 @@ mod tests {
         let mut too_big = [0xffu8; 64];
         too_big[32..].copy_from_slice(&[0u8; 32]);
         assert!(g1_add(&too_big, &[0u8; 64]).is_err());
+    }
+
+    /// Reference G1 decoder matching `ark-bn254` semantics for differential testing.
+    fn ark_decode_g1(bytes: &[u8]) -> Result<G1Affine, ()> {
+        if bytes.len() < 64 {
+            return Err(());
+        }
+        let x = decode_fq(&bytes[..32]).ok_or(())?;
+        let y = decode_fq(&bytes[32..64]).ok_or(())?;
+        if x.is_zero() && y.is_zero() {
+            return Ok(G1Affine::identity());
+        }
+        let p = G1Affine::new_unchecked(x, y);
+        if !p.is_on_curve() {
+            return Err(());
+        }
+        Ok(p)
+    }
+
+    fn differential_g1_on<const ADX: bool>() {
+        // 1. Exhaustive scalar boundary cases including GLV lambda boundaries.
+        let mut special_scalars: Vec<[u8; 32]> = vec![[0u8; 32], [0xffu8; 32]];
+        for small in [1u8, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 63, 64, 127, 255] {
+            let mut s = [0u8; 32];
+            s[31] = small;
+            special_scalars.push(s);
+        }
+        let mut r_bytes = [0u8; 32];
+        r_bytes.copy_from_slice(&Fr::MODULUS.to_bytes_be());
+        // r - 2, r - 1, r, r + 1, 2r - 1, 2r, 2r + 1
+        let r_u256 = ethereum_types::U256::from_big_endian(&r_bytes);
+        for val in [
+            r_u256 - 2,
+            r_u256 - 1,
+            r_u256,
+            r_u256 + 1,
+            r_u256 + 2,
+            r_u256 * 2 - 1,
+            r_u256 * 2,
+            r_u256 * 2 + 1,
+            r_u256 * 5,
+            r_u256 * 5 - 1,
+            ethereum_types::U256::MAX - 1,
+            ethereum_types::U256::MAX,
+            ethereum_types::U256::from(1u64 << 16) - 1,
+            ethereum_types::U256::from(1u64 << 16),
+            ethereum_types::U256::from(1u64 << 16) + 1,
+            ethereum_types::U256::one() << 127,
+            (ethereum_types::U256::one() << 128) - 1,
+            ethereum_types::U256::one() << 128,
+        ] {
+            special_scalars.push(val.to_big_endian());
+        }
+        // Exact GLV endomorphism eigenvalue `lambda` satisfying `lambda^2 + lambda + 1 == 0 (mod r)`
+        // and `[lambda]P == (GLV_BETA * x, y)`.
+        let glv_lambda = ethereum_types::U256::from_str_radix(
+            "30644e72e131a029048b6e193fd84104cc37a73fec2bc5e9b8ca0b2d36636f23",
+            16,
+        )
+        .unwrap();
+        for val in [
+            glv_lambda - 1,
+            glv_lambda,
+            glv_lambda + 1,
+            r_u256 - glv_lambda,
+            r_u256 - glv_lambda - 1,
+            r_u256 - glv_lambda + 1,
+        ] {
+            special_scalars.push(val.to_big_endian());
+        }
+
+        let generator = G1Affine::generator();
+        let gen_enc = ark_encode(&generator);
+        for (i, scalar) in special_scalars.iter().enumerate() {
+            let k = Fr::from_be_bytes_mod_order(scalar);
+            let expected = ark_encode(&(generator * k).into_affine());
+            assert_eq!(
+                g1_mul_on::<ADX>(&gen_enc, scalar).unwrap(),
+                expected,
+                "ADX={ADX} special scalar #{i}"
+            );
+            assert_eq!(
+                g1_mul_on::<ADX>(&[0u8; 64], scalar).unwrap(),
+                [0u8; 64],
+                "ADX={ADX} infinity * special scalar #{i}"
+            );
+        }
+
+        // 2. 10,000+ randomized valid points for g1_add_on and g1_mul_on + Fe::inverse checks.
+        let mut p_cur = generator;
+        let mut q_cur = (generator * Fr::from(0x1234_5678_9abc_def1u64)).into_affine();
+        for i in 0..10_000u64 {
+            let ep = ark_encode(&p_cur);
+            let eq = ark_encode(&q_cur);
+
+            // ECADD: P+Q, P+P, P+(-P), P+O, O+Q
+            assert_eq!(
+                g1_add_on::<ADX>(&ep, &eq).unwrap(),
+                ark_encode(&(p_cur + q_cur).into_affine()),
+                "ADX={ADX} add #{i}"
+            );
+            if i < 1_000 {
+                assert_eq!(
+                    g1_add_on::<ADX>(&ep, &ep).unwrap(),
+                    ark_encode(&(p_cur + p_cur).into_affine()),
+                    "ADX={ADX} double #{i}"
+                );
+                assert_eq!(
+                    g1_add_on::<ADX>(&ep, &ark_encode(&(-p_cur))).unwrap(),
+                    [0u8; 64],
+                    "ADX={ADX} neg #{i}"
+                );
+                assert_eq!(g1_add_on::<ADX>(&ep, &[0u8; 64]).unwrap(), ep);
+                assert_eq!(g1_add_on::<ADX>(&[0u8; 64], &eq).unwrap(), eq);
+            }
+
+            // ECMUL on randomized scalars (mix of full 256-bit, < r, small <= 16-bit)
+            let scalar = if i % 10 == 0 {
+                let mut s = [0u8; 32];
+                let v = (i * 17 + 1) & 0xffff;
+                s[30] = (v >> 8) as u8;
+                s[31] = v as u8;
+                s
+            } else {
+                random_bytes(i + 42_000_000)
+            };
+            let k = Fr::from_be_bytes_mod_order(&scalar);
+            assert_eq!(
+                g1_mul_on::<ADX>(&ep, &scalar).unwrap(),
+                ark_encode(&(p_cur * k).into_affine()),
+                "ADX={ADX} mul #{i}"
+            );
+
+            // Advance P, Q rapidly along curve via addition so 10,000 points are fast.
+            let next_p = (p_cur + q_cur).into_affine();
+            q_cur = (q_cur + generator).into_affine();
+            p_cur = next_p;
+        }
+
+        // 3. Invalid inputs: x >= p, y >= p, off-curve points, short slices, invalid point with scalar == 0.
+        let p_bytes = Fq::MODULUS.to_bytes_be();
+        let mut x_eq_p = [0u8; 64];
+        x_eq_p[..32].copy_from_slice(&p_bytes);
+        let mut y_eq_p = [0u8; 64];
+        y_eq_p[32..].copy_from_slice(&p_bytes);
+        let mut x_gt_p = x_eq_p;
+        x_gt_p[31] = x_gt_p[31].wrapping_add(1);
+        let mut y_gt_p = y_eq_p;
+        y_gt_p[63] = y_gt_p[63].wrapping_add(1);
+        let mut zero_x = [0u8; 64];
+        zero_x[63] = 1;
+        let mut zero_y = [0u8; 64];
+        zero_y[31] = 1;
+
+        for bad in [
+            &x_eq_p[..],
+            &y_eq_p[..],
+            &x_gt_p[..],
+            &y_gt_p[..],
+            &zero_x[..],
+            &zero_y[..],
+            &[][..],
+            &[0u8; 63][..],
+        ] {
+            assert!(ark_decode_g1(bad).is_err());
+            assert!(g1_add_on::<ADX>(bad, &[0u8; 64]).is_err());
+            assert!(g1_add_on::<ADX>(&[0u8; 64], bad).is_err());
+            assert!(g1_mul_on::<ADX>(bad, &[0u8; 32]).is_err());
+            assert!(g1_mul_on::<ADX>(bad, &[1u8; 32]).is_err());
+        }
+
+        // 10,000 randomized invalid/arbitrary 64-byte inputs compared against ark-bn254 validity.
+        for seed in 0..10_000u64 {
+            let mut buf = [0u8; 64];
+            buf[..32].copy_from_slice(&random_bytes(seed + 90_000_000));
+            buf[32..].copy_from_slice(&random_bytes(seed + 91_000_000));
+            let expected_ok = ark_decode_g1(&buf).is_ok();
+            assert_eq!(
+                g1_add_on::<ADX>(&buf, &[0u8; 64]).is_ok(),
+                expected_ok,
+                "ADX={ADX} random invalid add #{seed}"
+            );
+            assert_eq!(
+                g1_mul_on::<ADX>(&buf, &[0u8; 32]).is_ok(),
+                expected_ok,
+                "ADX={ADX} random invalid mul #{seed}"
+            );
+        }
+
+        // 4. Fe::<ADX>::inverse matches arkworks across 5,000 random values + edges.
+        for seed in 0..5_000u64 {
+            let a = random_fq(seed + 77_000_000);
+            let fe = Fe::<ADX>::from_ark(a);
+            assert_eq!(
+                fe.inverse().map(Fe::to_ark),
+                a.inverse(),
+                "ADX={ADX} Fe::inverse #{seed}"
+            );
+        }
+        assert_eq!(Fe::<ADX>::ZERO.inverse(), None);
+        assert_eq!(Fe::<ADX>::ONE.inverse(), Some(Fe::<ADX>::ONE));
+    }
+
+    #[test]
+    fn g1_differential_against_arkworks_portable_and_adx() {
+        differential_g1_on::<false>();
+        if fields::adx_supported() {
+            differential_g1_on::<true>();
+        }
     }
 }
