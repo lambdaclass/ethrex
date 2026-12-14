@@ -1126,17 +1126,18 @@ async fn a_head_whose_pow_parent_is_at_the_wrong_height_answers_the_zero_hash() 
     assert!(!is_canonical(&store, &block));
 }
 
-/// A forkchoice that executes a stored branch directly from its canonical pivot (no
-/// journal overlay, no layer-cache swap) does not wait for an execution-witness request
-/// in flight: it answers VALID while the request still holds deep reorgs off.
+/// A forkchoice that would execute a stored branch directly from its canonical pivot (no
+/// journal overlay) while an execution-witness request is executing a block does not
+/// wait for it: it answers SYNCING at once without starting a sync, changes nothing, and
+/// the retry once the request is done executes the branch.
 #[tokio::test]
-async fn a_direct_branch_replay_does_not_wait_for_a_witness_request() {
+async fn a_direct_branch_replay_defers_for_a_witness_request_without_waiting() {
     let (built_1, _, _) = blocks_1_and_2().await;
     let block_1 = built_1.payload.clone();
     let store = store_with_unexecuted_block_1(&block_1, false).await;
     let ctx = default_context_with_storage(store.clone()).await;
 
-    let _hold = ctx
+    let hold = ctx
         .blockchain
         .try_hold_off_deep_reorgs()
         .expect("no reorg pass in flight");
@@ -1146,6 +1147,11 @@ async fn a_direct_branch_replay_does_not_wait_for_a_witness_request() {
     )
     .await
     .expect("the update does not wait for the hold");
+    assert_eq!(status["status"], "SYNCING", "{status}");
+    assert!(!is_canonical(&store, &block_1));
+    drop(hold);
+
+    let status = forkchoice_updated(&ctx, block_1.hash()).await;
     assert_eq!(status["status"], "VALID", "{status}");
     assert!(is_canonical(&store, &block_1));
 }

@@ -4753,6 +4753,12 @@ impl Blockchain {
         self.deep_reorg_gate.clone().write_owned().await
     }
 
+    /// Like [`Self::exclude_deep_reorg_holds`], without waiting: `None` while a
+    /// [`DeepReorgHold`] lives.
+    pub fn try_exclude_deep_reorg_holds(&self) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.deep_reorg_gate.clone().try_write_owned().ok()
+    }
+
     /// Executes a block withing a new vm instance and state
     fn execute_block(
         &self,

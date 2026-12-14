@@ -744,8 +744,12 @@ async fn reorg_apply_deep(
         return Err(InvalidForkChoice::MissingBodies(missing));
     }
 
-    // Let every commit already queued to the persist worker land first, so the edge read
-    // below, and the direct-replay decision taken from it, see them.
+    // Keep execution-witness requests (work outside the Engine API that writes block
+    // state) out from here on if none is running, without waiting for one that is. Then
+    // let every commit already queued to the persist worker land, so the edge read below,
+    // and the direct-replay decision taken from it, see them; with witness requests out,
+    // no new one can move the disk under the replay before its head is published.
+    let no_state_writers_now = blockchain.try_exclude_deep_reorg_holds();
     store.wait_for_persistence_idle().await?;
 
     // Overlay range is `[pivot+1, edge]` where `edge` is the highest committed
@@ -774,6 +778,13 @@ async fn reorg_apply_deep(
             false
         };
         if pivot_extendable {
+            // A witness request is executing a block: rather than wait for it (the
+            // overlay path below does, as it must), put the replay off. Nothing changed;
+            // SYNCING without a sync, and the consensus client retries.
+            let Some(_no_state_writers) = no_state_writers_now else {
+                info!(%head_hash, "deferring a direct branch replay: an execution-witness request is executing a block");
+                return Err(InvalidForkChoice::ReorgDeferred);
+            };
             info!(
                 %head_hash,
                 pivot_number,
@@ -798,10 +809,10 @@ async fn reorg_apply_deep(
                     .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
             })?;
 
-            // The direct replay holds no witness requests off and installs no overlay, so a
-            // commit that landed while it ran (a witness request's, or a payload's already
-            // in flight) could have moved the disk past the pivot. Publish the head only if
-            // its state is still reachable; otherwise nothing changes and the caller syncs.
+            // A payload already in flight when this pass claimed the reorg slot can still
+            // commit while the replay runs and move the disk past the pivot. Publish the
+            // head only if its state is still reachable; otherwise nothing changes and the
+            // caller syncs.
             if !store.can_extend_state_root(head.state_root)? {
                 warn!(%head_hash, "side-branch: head state unreachable after direct replay");
                 return Err(InvalidForkChoice::StateNotReachable);
@@ -859,21 +870,27 @@ async fn reorg_apply_deep(
 
     // Work outside the Engine API that writes block state (an execution-witness request
     // executing a block) must not straddle the layer-cache swap below, nor run while the
-    // journal edge the overlay is built from is read. (The direct replay above swaps no
-    // cache and builds no overlay, so it does not wait.) Such work refuses to start while
+    // journal edge the overlay is built from is read. (The direct replay above does not
+    // wait: it defers instead.) Such work refuses to start while
     // a reorg pass is in flight, so only work that began before this pass can still be
     // running: wait for it, for a bounded time, and keep new work out until the pass
     // ends. If it does not finish in time, put the reorg off (answered SYNCING,
     // without starting a sync: no data is missing) and let the consensus client retry,
     // rather than hold the Engine API up.
-    let Ok(_no_state_writers) = tokio::time::timeout(
-        DEEP_REORG_STATE_WRITER_WAIT,
-        blockchain.exclude_deep_reorg_holds(),
-    )
-    .await
-    else {
-        info!(%head_hash, "deferring deep-reorg apply: an execution-witness request is executing a block");
-        return Err(InvalidForkChoice::ReorgDeferred);
+    let _no_state_writers = match no_state_writers_now {
+        Some(guard) => guard,
+        None => {
+            let Ok(guard) = tokio::time::timeout(
+                DEEP_REORG_STATE_WRITER_WAIT,
+                blockchain.exclude_deep_reorg_holds(),
+            )
+            .await
+            else {
+                info!(%head_hash, "deferring deep-reorg apply: an execution-witness request is executing a block");
+                return Err(InvalidForkChoice::ReorgDeferred);
+            };
+            guard
+        }
     };
     // A witness request that executed a block before the hold was taken handed its writes
     // to the persist worker, which advances the journal when it commits them: let every
