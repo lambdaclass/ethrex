@@ -95,6 +95,38 @@ impl StorageRangeDeferralMode {
     }
 }
 
+/// Identifies which accounts passed to [`stream_storage_ranges_flat`] are **proven** to have
+/// zero prior staged storage slots on disk or in overlay before this round starts.
+///
+/// Only accounts inside this scope (and starting from empty intervals with zero pre-existing
+/// healing state) may bypass a post-download `build_storage_hash_index` re-scan when a
+/// multi-interval contract completes every contiguous verified range covering `[0x00..=0xff]`
+/// against a single `storage_root` on one pivot.
+#[derive(Debug, Clone, Copy)]
+pub enum CleanEmptyScope<'a> {
+    /// No accounts are guaranteed empty (e.g., resumed staging or retry rounds).
+    None,
+    /// Fresh empty staging where every account starts with zero staged storage.
+    All,
+    /// Fresh staging where every account except those in the given set starts empty.
+    AllExcept(&'a HashSet<H256>),
+    /// Only the explicitly listed accounts were proven empty (via `!account_has_any_storage_cached`
+    /// or `clear_escalated_storage_accounts` in this sync generation with zero subsequent writes).
+    Only(&'a HashSet<H256>),
+}
+
+impl CleanEmptyScope<'_> {
+    #[inline]
+    pub fn is_clean_empty(&self, account: H256) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::AllExcept(touched) => !touched.contains(&account),
+            Self::Only(empty) => empty.contains(&account),
+        }
+    }
+}
+
 /// Aggregate phase timing & throughput counters for storage download/ingestion.
 #[derive(Debug, Default, Clone)]
 pub struct StorageIngestStats {
@@ -102,6 +134,10 @@ pub struct StorageIngestStats {
     pub accounts_completed: u64,
     pub accounts_reused: u64,
     pub accounts_deferred_stale_root: u64,
+    /// Multi-interval contracts proven empty before this round that completed all `[0x00..=0xff]`
+    /// intervals cleanly and were promoted straight to `verified_storage_roots` (skipping redundant
+    /// full-contract `build_storage_hash_index` re-scans).
+    pub clean_multi_interval_verified: u64,
     /// Accounts that were individually dispatched and explicitly deferred after repeated
     /// consecutive empty/timeout/proof-mismatch failures with zero verified progress (excludes
     /// untouched accounts swept by mass-stale or left behind when the pivot went stale).
@@ -941,6 +977,7 @@ pub async fn stream_storage_ranges_flat(
     staging: &Arc<SnapFlatStaging>,
     deferral_mode: StorageRangeDeferralMode,
     replace_existing_slots: bool,
+    clean_empty_scope: CleanEmptyScope<'_>,
 ) -> Result<StorageIngestStats, SyncError> {
     let allow_bounded_deferral = deferral_mode.allow_bounded_deferral();
     let roots_may_be_stale = deferral_mode.roots_may_be_stale();
@@ -975,6 +1012,28 @@ pub async fn stream_storage_ranges_flat(
         stats.elapsed_ms = round_start.elapsed().as_millis() as u64;
         return Ok(stats);
     }
+
+    // Snapshot which groups started with empty intervals and which accounts were already queued
+    // in `healed_accounts` before this round started, so clean multi-interval promotion only fires
+    // for accounts that downloaded their entire `[0x00..=0xff]` range cleanly in this round.
+    let started_from_zero: Vec<bool> = groups
+        .iter()
+        .map(|group| {
+            !has_intervals
+                || interval_owner(account_storage_roots, group.owners.accounts()).is_none()
+        })
+        .collect();
+    let preexisting_healed: HashSet<H256> = if matches!(clean_empty_scope, CleanEmptyScope::None)
+        || account_storage_roots.healed_accounts.is_empty()
+    {
+        HashSet::new()
+    } else {
+        groups
+            .iter()
+            .flat_map(|g| g.owners.accounts().iter().copied())
+            .filter(|acct| account_storage_roots.healed_accounts.contains(acct))
+            .collect()
+    };
 
     let writers = ParallelFlatStorageWriters::spawn(staging.clone()).await;
     let mut tasks_queue_not_started = VecDeque::<FlatStorageTask>::new();
@@ -1767,8 +1826,18 @@ pub async fn stream_storage_ranges_flat(
                 account_storage_roots
                     .incomplete_bulk_accounts
                     .remove(&account);
-                // Only mark as fully verified if it didn't require multi-interval healing
-                // (or if it completed cleanly on a single pivot).
+                // Sound multi-interval fast-path: if this account was proven to have ZERO prior
+                // staged slots before this round, started from empty intervals, was not already
+                // queued in `healed_accounts`, and completed every contiguous Merkle-verified
+                // sub-range covering `[0x00..=0xff]` against `group.root`, its staged storage is
+                // mathematically guaranteed to hash to `group.root` — skip redundant re-scanning!
+                if started_from_zero[idx]
+                    && clean_empty_scope.is_clean_empty(account)
+                    && !preexisting_healed.contains(&account)
+                    && account_storage_roots.healed_accounts.remove(&account)
+                {
+                    stats.clean_multi_interval_verified += 1;
+                }
                 if !account_storage_roots.healed_accounts.contains(&account) {
                     account_storage_roots
                         .verified_storage_roots
