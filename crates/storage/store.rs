@@ -2694,6 +2694,18 @@ pub(crate) mod publish_hook {
             .insert(key(trie_cache, point), Box::new(hook));
     }
 
+    /// Drops the hooks of the store owning `trie_cache` that did not run.
+    pub(crate) fn clear(trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>) {
+        if let Some(hooks) = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            hooks.remove(&key(trie_cache, Point::Snapshot));
+            hooks.remove(&key(trie_cache, Point::Publish));
+        }
+    }
+
     pub(super) fn run(
         point: Point,
         trie_cache: &Arc<RwLock<Arc<TrieLayerCache>>>,

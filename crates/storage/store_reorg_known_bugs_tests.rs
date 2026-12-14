@@ -40,7 +40,7 @@ use ethrex_common::Bytes;
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::{AccountInfo, AccountUpdate, Block, BlockBody, BlockHeader, Genesis};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::AtomicU8;
 use std::time::{Duration, Instant};
 
 fn account(byte: u8) -> Address {
@@ -267,21 +267,18 @@ fn overlay_installed(store: &Store) -> bool {
 }
 
 /// How a round of U2 or U4 ordered the install's swap and the worker's handling of the
-/// message, each shown by what the worker's test hooks saw.
+/// message, from what the worker's test hooks saw at its snapshot and its publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Round {
-    /// The worker built its result from a snapshot taken before the swap, saw the swap
-    /// happen, and only then published: the ordering that loses the overlay on main.
+    /// The worker built its result from a snapshot taken before the swap and published it
+    /// after the swap: the ordering that loses the overlay on main.
     Raced,
-    /// The worker built from a pre-swap snapshot and reached its publication, but the swap
-    /// did not happen while it waited: the store held the swap back until the worker was
-    /// done (a persist gate the worker holds), so the swap came after the publication.
+    /// The worker built from a pre-swap snapshot and published before the swap.
     WorkerFirst,
-    /// The worker took its snapshot after the swap: the store held the worker back until
-    /// the install was done (a persist gate the install holds).
+    /// The worker took its snapshot after the swap.
     InstallFirst,
-    /// None of the above: the worker took no snapshot, or took one before the swap but
-    /// did not reach its publication inside the window. The tests fail on it.
+    /// The worker took no snapshot, or did not publish what it built from a pre-swap one.
+    /// It shows no ordering, so the tests fail on it.
     Inconclusive,
 }
 
@@ -295,19 +292,22 @@ const CLOSED: u8 = 2;
 /// Sets up the next `install_overlay_for_reorg` on `store` to race `message` against its
 /// swap, and returns a function that, once the install and the worker are done, reports
 /// how the round went (see `Round`). Inside the swap window, the install's swap hook
-/// records the cache it is about to replace, sends `message`, and waits up to
-/// `WINDOW` for the worker to reach its publication. The worker's snapshot hook records
-/// whether its snapshot is that pre-swap cache; its publish hook, inside the window, holds
-/// the worker's result until it sees the swap or `SWAP_WAIT` passes.
+/// records the cache it is about to replace, sends `message`, and waits up to `WINDOW` for
+/// the worker to reach its publication; the worker's publish hook, if it gets there while
+/// the window is open, holds the worker's result until it sees the swap or `SWAP_WAIT`
+/// passes. That forces the racy ordering when nothing serializes the two. The timeouts
+/// only release those waits: the round is classified by whether the worker's snapshot is
+/// the pre-swap cache, and whether the swap had happened when the worker published.
 fn race_in_swap_window(store: &Store, message: PersistMessage) -> impl FnOnce() -> Round {
     use crate::store::publish_hook::{self, Point};
     const WINDOW: Duration = Duration::from_millis(500);
     const SWAP_WAIT: Duration = Duration::from_secs(1);
     let state = Arc::new(AtomicU8::new(OPEN));
-    let saw_swap = Arc::new(AtomicBool::new(false));
     let pre_swap: Arc<Mutex<Option<Arc<TrieLayerCache>>>> = Arc::default();
     // `None` until the worker takes its snapshot, then whether it is the pre-swap cache.
     let snapshot_pre_swap: Arc<Mutex<Option<bool>>> = Arc::default();
+    // `None` until the worker publishes, then whether the swap had happened by then.
+    let swapped_at_publish: Arc<Mutex<Option<bool>>> = Arc::default();
 
     let (seen_pre_swap, seen) = (pre_swap.clone(), snapshot_pre_swap.clone());
     publish_hook::set(&store.trie_cache, Point::Snapshot, move |_, snapshot| {
@@ -317,29 +317,26 @@ fn race_in_swap_window(store: &Store, message: PersistMessage) -> impl FnOnce() 
             .is_some_and(|pre_swap| Arc::ptr_eq(pre_swap, snapshot));
         *seen.lock().unwrap() = Some(is_pre_swap);
     });
-    let (worker_state, worker_saw_swap) = (state.clone(), saw_swap.clone());
+    let (worker_state, published) = (state.clone(), swapped_at_publish.clone());
     publish_hook::set(
         &store.trie_cache,
         Point::Publish,
         move |trie_cache, snapshot| {
+            let swapped = || !Arc::ptr_eq(&trie_cache.read().unwrap(), snapshot);
             if worker_state
                 .compare_exchange(OPEN, REACHED, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
+                .is_ok()
             {
-                return;
-            }
-            let start = Instant::now();
-            while start.elapsed() < SWAP_WAIT {
-                if !Arc::ptr_eq(&trie_cache.read().unwrap(), snapshot) {
-                    worker_saw_swap.store(true, Ordering::SeqCst);
-                    return;
+                let start = Instant::now();
+                while !swapped() && start.elapsed() < SWAP_WAIT {
+                    std::thread::yield_now();
                 }
-                std::thread::yield_now();
             }
+            *published.lock().unwrap() = Some(swapped());
         },
     );
     let sender = store.clone();
-    let (install_state, install_pre_swap) = (state.clone(), pre_swap);
+    let (install_state, install_pre_swap) = (state, pre_swap);
     store.overlay_swap_hook.set(move || {
         *install_pre_swap.lock().unwrap() = Some(sender.trie_cache.read().unwrap().clone());
         send(&sender, message);
@@ -349,16 +346,15 @@ fn race_in_swap_window(store: &Store, message: PersistMessage) -> impl FnOnce() 
         }
         let _ = install_state.compare_exchange(OPEN, CLOSED, Ordering::SeqCst, Ordering::SeqCst);
     });
+    let trie_cache = store.trie_cache.clone();
     move || {
+        publish_hook::clear(&trie_cache);
         let snapshot_pre_swap = *snapshot_pre_swap.lock().unwrap();
-        match (
-            snapshot_pre_swap,
-            state.load(Ordering::SeqCst),
-            saw_swap.load(Ordering::SeqCst),
-        ) {
-            (Some(true), REACHED, true) => Round::Raced,
-            (Some(true), REACHED, false) => Round::WorkerFirst,
-            (Some(false), _, _) => Round::InstallFirst,
+        let swapped_at_publish = *swapped_at_publish.lock().unwrap();
+        match (snapshot_pre_swap, swapped_at_publish) {
+            (Some(true), Some(true)) => Round::Raced,
+            (Some(true), Some(false)) => Round::WorkerFirst,
+            (Some(false), _) => Round::InstallFirst,
             _ => Round::Inconclusive,
         }
     }
