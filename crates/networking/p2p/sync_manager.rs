@@ -128,6 +128,22 @@ impl SyncManager {
                 if has_checkpoint && let Err(e) = store.clear_snap_state().await {
                     warn!("Failed to clear stale snap state: {e}");
                 }
+                // P2-1: Startup GC of any superseded flat staging directory left behind by a
+                // crash right after canonical pivot activation completed.
+                if store.is_inline_merkle_v2() {
+                    let flat_staging_dir =
+                        datadir.join(crate::sync::flat_staging::FLAT_STAGING_DIR_NAME);
+                    if flat_staging_dir.exists()
+                        && let Err(e) =
+                            crate::snap::async_fs::remove_dir_all(&flat_staging_dir).await
+                    {
+                        warn!(
+                            path = %flat_staging_dir.display(),
+                            error = %e,
+                            "Failed to remove superseded snap/1 flat staging directory on startup"
+                        );
+                    }
+                }
             }
         }
 

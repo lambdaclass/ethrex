@@ -9,10 +9,13 @@ pub mod bal_healing;
 pub(crate) mod code_collector;
 #[cfg(all(test, feature = "ethrexdb"))]
 mod ethrexdb_snap_tests;
+pub(crate) mod flat_healing;
+pub(crate) mod flat_staging;
 mod full;
 mod healing;
 pub mod snap2;
 mod snap_sync;
+pub(crate) mod storage_ingest;
 
 pub use backfill::{
     BackfillConfig, reconcile_history_bounds_at_startup, reconcile_history_bounds_when_synced,
@@ -41,10 +44,10 @@ use ethrex_storage::{Store, error::StoreError};
 use ethrex_trie::TrieError;
 use ethrex_trie::trie_sorted::TrieGenerationError;
 use spawned_concurrency::error::ActorError;
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::mpsc::error::SendError;
@@ -410,6 +413,9 @@ impl Syncer {
         probe: Option<BlockHeader>,
     ) -> Result<(), SyncError> {
         METRICS.enable().await;
+        // P1-2 / P1-3: Wait for any detached blocking builder or shard writer from a previously
+        // cancelled sync cycle on this `datadir` to exit BEFORE wiping snapshot directories!
+        wait_for_snap_cycle_barrier(&self.datadir).await;
         // We validate that we have the folders that are being used empty, as we currently assume
         // they are. If they are not empty we empty the folder
         delete_leaves_folder(&self.datadir);
@@ -427,6 +433,63 @@ impl Syncer {
         METRICS.disable().await;
         sync_cycle_result
     }
+}
+
+/// Persistent per-datadir barrier serializing snap-sync retries behind any detached blocking
+/// account-trie builder or shard writers from an externally cancelled cycle (P1-2 + P1-3).
+static SNAP_CYCLE_BARRIERS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::RwLock<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Return the persistent cycle barrier `RwLock` for `datadir`.
+///
+/// Active background builders and shard writers hold an `OwnedRwLockReadGuard` until their
+/// blocking I/O finishes. A new sync cycle acquires `write_owned().await` before touching
+/// `datadir` or `store`, guaranteeing zero concurrent writes across retries even after external
+/// future cancellation.
+fn normalize_barrier_path(datadir: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(datadir) {
+        return canon;
+    }
+    let abs = if datadir.is_absolute() {
+        datadir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(datadir))
+            .unwrap_or_else(|_| datadir.to_path_buf())
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut resolved = canon;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        cur = parent;
+    }
+    abs
+}
+
+pub(crate) fn snap_cycle_barrier(datadir: &Path) -> Arc<tokio::sync::RwLock<()>> {
+    let key = normalize_barrier_path(datadir);
+    let mut map = SNAP_CYCLE_BARRIERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
+    )
+}
+
+/// Wait until all background builders and shard writers from any prior cycle on `datadir` exit.
+pub(crate) async fn wait_for_snap_cycle_barrier(datadir: &Path) {
+    let barrier = snap_cycle_barrier(datadir);
+    let _guard = barrier.write_owned().await;
 }
 
 /// Number of attempts to fetch the sync head's header for the snap-vs-full pre-check.
@@ -484,6 +547,73 @@ pub struct AccountStorageRoots {
     /// If an account has been healed, it may return to a previous state, so we just store the account
     /// in a hashset
     pub healed_accounts: HashSet<H256>,
+    /// Accounts whose full storage has been cryptographically verified for the recorded
+    /// `storage_root`. Preserved across pivot updates so contracts with unchanged
+    /// `storage_root` skip redundant storage downloads and healing.
+    pub verified_storage_roots: std::collections::HashMap<H256, H256>,
+    /// Number of contract storage fetches/heals skipped because their `storage_root`
+    /// remained unchanged across a pivot move.
+    pub reused_storage_accounts: u64,
+}
+
+impl AccountStorageRoots {
+    /// Returns `true` if `account_hash` already has verified storage matching `storage_root`.
+    #[inline]
+    pub fn is_verified_for_root(&self, account_hash: H256, storage_root: H256) -> bool {
+        self.verified_storage_roots.get(&account_hash) == Some(&storage_root)
+    }
+
+    /// Record that `account_hash`'s full storage has been verified against `storage_root`.
+    #[inline]
+    pub fn record_verified_storage_root(&mut self, account_hash: H256, storage_root: H256) {
+        self.verified_storage_roots
+            .insert(account_hash, storage_root);
+    }
+
+    /// Increment the counter of contracts reused across a pivot update.
+    #[inline]
+    pub fn record_reused_storage(&mut self) {
+        self.reused_storage_accounts = self.reused_storage_accounts.saturating_add(1);
+    }
+
+    /// Remove tracking for an account deleted during state healing.
+    pub fn remove_deleted_account(&mut self, account_hash: H256) {
+        self.accounts_with_storage_root.remove(&account_hash);
+        self.healed_accounts.remove(&account_hash);
+        self.verified_storage_roots.remove(&account_hash);
+    }
+
+    /// Mark an account whose healed `storage_root` is now empty.
+    pub fn mark_empty_storage(&mut self, account_hash: H256) {
+        self.accounts_with_storage_root.remove(&account_hash);
+        self.verified_storage_roots.remove(&account_hash);
+        // P0-1: Keep `account_hash` tracked in `healed_accounts` instead of dropping it: if a
+        // later pivot restores an identical prior leaf on disk (which trie state healing skips
+        // re-visiting), storage healing still verifies it; while still empty/absent, storage
+        // healing skips it in O(1).
+        self.healed_accounts.insert(account_hash);
+    }
+
+    /// Record that a healed account now has a changed non-empty `storage_root`.
+    pub fn mark_account_storage_changed(&mut self, account_hash: H256, new_root: H256) {
+        self.verified_storage_roots.remove(&account_hash);
+        if let Some((known_root, intervals)) =
+            self.accounts_with_storage_root.get_mut(&account_hash)
+        {
+            if *known_root == Some(new_root) && intervals.is_empty() {
+                return;
+            }
+            // Refresh the pending bulk target root; if partial intervals were already
+            // written under an older root, also mark for healing so stale slots are pruned.
+            if !intervals.is_empty() {
+                intervals.clear();
+                self.healed_accounts.insert(account_hash);
+            }
+            *known_root = Some(new_root);
+        } else {
+            self.healed_accounts.insert(account_hash);
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug)]

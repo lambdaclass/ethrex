@@ -126,7 +126,17 @@ fn verify_range_inner(
         if let Some(nodes) = output {
             verify_full_trie(root, keys, values, nodes, false)?;
         } else {
-            verify_complete_range(root, keys, values)?;
+            validate_leaves(keys, values)?;
+            let mut trie = Trie::stateless();
+            for (key, value) in keys.iter().zip(values) {
+                trie.insert(key.0.to_vec(), value.clone())?;
+            }
+            let hash = trie.hash_no_commit(&NativeCrypto);
+            if hash != root {
+                return Err(TrieError::Verify(format!(
+                    "invalid proof, expected root hash {root}, got  {hash}",
+                )));
+            }
         }
         return Ok(false);
     }
