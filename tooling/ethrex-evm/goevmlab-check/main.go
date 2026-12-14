@@ -87,6 +87,10 @@ func run() int {
 			fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
+		if len(tests) == 0 {
+			fmt.Fprintf(os.Stderr, "%s holds no test: nothing to compare\n", fixture)
+			return 2
+		}
 		for _, test := range tests {
 			total++
 			err := check(tracers, rooters, test.file, *timeout)

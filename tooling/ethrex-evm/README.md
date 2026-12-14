@@ -84,7 +84,7 @@ follows: pass its path to `--geth` (one process per test) or `--gethbatch` (batc
 
 ```sh
 git clone https://github.com/holiman/goevmlab && cd goevmlab
-go build ./cmd/generic-fuzzer ./cmd/runtest
+go build -o . ./cmd/generic-fuzzer ./cmd/runtest
 
 # Fuzz geth against ethrex. --fork takes Merge or later.
 ./generic-fuzzer --geth /path/to/geth/evm --gethbatch /path/to/ethrex-evm \

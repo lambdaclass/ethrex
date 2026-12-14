@@ -257,7 +257,8 @@ pub async fn get_tx_from_test_case(test_case: &TestCase) -> Result<Transaction, 
     let Some(secret_key) = test_case.secret_key else {
         return Ok(tx);
     };
-    let sk = SecretKey::from_slice(secret_key.as_bytes()).unwrap();
+    let sk = SecretKey::from_slice(secret_key.as_bytes())
+        .map_err(|e| RunnerError::Custom(format!("invalid secretKey: {e}")))?;
     let signer = Signer::Local(LocalSigner::new(sk));
     tx.sign_inplace(&signer)
         .await
