@@ -113,19 +113,20 @@ jobs:
           key: soundness-sync-${{ matrix.harness }}
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
 
-      # A Rust test filter that matches nothing passes with "0 passed": require at least
-      # one test to have run, so a renamed test fails here instead of dropping out.
+      # A Rust test filter that matches nothing passes with "0 passed": every test the
+      # manifest `requires` must be reported as passed, so a renamed, moved or ignored
+      # test fails here instead of dropping out.
       - name: Run
         shell: bash
         env:
           RUN: ${{ matrix.run }}
-          RUST: ${{ matrix.rust }}
+          REQUIRES: ${{ matrix.requires }}
         run: |
           bash -c "$RUN" 2>&1 | tee "$RUNNER_TEMP/run.log"
-          if [[ $RUST == true ]] && ! grep -qE '^test result: ok\. [1-9]' "$RUNNER_TEMP/run.log"; then
-            echo "::error::\`$RUN\` ran no test"
-            exit 1
-          fi
+          for test in $REQUIRES; do
+            grep -qE "^test (.*::)?$test \.\.\. ok\$" "$RUNNER_TEMP/run.log" || {
+              echo "::error::\`$RUN\` did not pass $test"; exit 1; }
+          done
 
   # Weekly: each harness's own must-fail runner, called with `planted_only`, applies every
   # planted patch and requires the harness to catch it with the patch's `Expect:` report.

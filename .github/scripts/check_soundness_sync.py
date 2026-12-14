@@ -69,22 +69,42 @@ def yaml_code(path):
     return "\n".join(lines)
 
 
+DISABLED = re.compile(r"^\s*(?:-\s*)?if:\s*(?:false|\$\{\{\s*false\s*\}\})\s*$", re.M)
+
+
+def jobs(text):
+    return re.split(r"^  (?=[A-Za-z0-9_-]+:\s*$)", text, flags=re.M)[1:]
+
+
+def steps(job):
+    return re.split(r"^(?=\s*- (?:name|uses|run|id|if|env|with|shell|working-directory):)", job, flags=re.M)
+
+
 def runs_command(text, cmd):
     """Whether a step of the comment-stripped workflow `text` runs `cmd`: a `run:` or `uses:`
-    value, or a line of a `run: |` block, that starts with it. `echo cmd` does not count."""
-    for line in text.splitlines():
-        line = re.sub(r"^\s*(?:-\s*)?(?:run|uses):\s*", "", line).strip()
-        if line == cmd or line.startswith((cmd + " ", cmd + "@")):
-            return True
+    value, or a line of a `run: |` block, that starts with it, in a job and step not disabled
+    by a constant-false `if:`. `echo cmd` does not count."""
+    for job in jobs(text):
+        head = job.split("steps:", 1)[0]
+        if DISABLED.search(head):
+            continue
+        for step in steps(job):
+            if DISABLED.search(step):
+                continue
+            for line in step.splitlines():
+                line = re.sub(r"^\s*(?:-\s*)?(?:run|uses):\s*", "", line).strip()
+                if line == cmd or line.startswith((cmd + " ", cmd + "@")):
+                    return True
     return False
 
 
 def job_calls(text, workflow):
-    """Whether a job of `text` calls the reusable `workflow` and is not disabled with a
-    constant-false `if:`."""
-    for job in re.split(r"^  (?=[A-Za-z0-9_-]+:\s*$)", text, flags=re.M):
+    """Whether a job of `text` calls the reusable `workflow` on the weekly schedule: no
+    `if:`, or one that names the `schedule` event."""
+    for job in jobs(text):
         if re.search(rf"^\s*uses:\s*\./{re.escape(workflow)}\s*$", job, re.M):
-            if not re.search(r"^\s*if:\s*(?:false|\$\{\{\s*false\s*\}\})\s*$", job, re.M):
+            cond = re.search(r"^    if:(.*)$", job, re.M)
+            if cond is None or "'schedule'" in cond.group(1) or '"schedule"' in cond.group(1):
                 return True
     return False
 
@@ -151,7 +171,7 @@ def strip_comments(src, fold=False):
                         out.append("\n")
                     i += 1
         else:
-            m = re.compile(r'b?r(#*)"').match(src, i)
+            m = re.compile(r'[bc]?r(#*)"').match(src, i)
             if m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
                 j = src.find('"' + m.group(1), m.end())
                 j = n if j < 0 else j + 1 + len(m.group(1))
@@ -358,6 +378,7 @@ def matrix(args):
                 "workdir": workdir,
                 "run": t["run"],
                 "rust": bool(t.get("rust", True)),
+                "requires": " ".join(t.get("requires", [])),
                 "toolchain_file": next((str(Path(d) / "rust-toolchain.toml")
                                         for d in (workdir, ".")
                                         if (ROOT / d / "rust-toolchain.toml").exists()), ""),
@@ -397,6 +418,8 @@ def self_test(_args):
             if not re.search(r"^Expect: \S", text, re.M):
                 errors.append(f"{p}: no `Expect:` line naming what the harness must report")
             targets = re.findall(r"^(?:\+\+\+ b|--- a)/(\S+)", text, re.M)
+            for line in re.findall(r'^(?:---|\+\+\+) ".*$', text, re.M):
+                errors.append(f"{p}: cannot read the path of `{line}`; regenerate it with plain paths")
             for line in re.findall(r"^diff --git .*$", text, re.M):
                 m = re.fullmatch(r"diff --git a/(\S+) b/(\S+)", line)
                 if m:
@@ -438,6 +461,16 @@ def self_test(_args):
                     errors.append(f"{where}: {t['runs_in']} no longer runs `{t['run']}`")
             elif not (ROOT / t.get("workdir", ".")).is_dir():
                 errors.append(f"{where}: workdir {t.get('workdir')} does not exist")
+            if t.get("rust", True) and not t.get("requires"):
+                errors.append(f"{where}: Rust exhaustiveness test {t.get('name')!r} needs `requires`")
+            workdir = t.get("workdir", ".")
+            sources = [f for f in files if f.endswith(".rs")
+                       and (workdir == "." or f.startswith(workdir.rstrip("/") + "/"))]
+            for name in t.get("requires", []):
+                if not re.fullmatch(r"\w+", name) or not any(
+                        re.search(rf"\bfn {name}\s*\(", (ROOT / f).read_text(errors="replace"))
+                        for f in sources):
+                    errors.append(f"{where}: required test {name} is not a function under {workdir}")
     for p in files:
         if re.search(r"(^|/)planted/[^/]+\.patch$", p) and p not in listed:
             errors.append(f"{p}: planted patch no harness in {MAP} lists")
@@ -463,9 +496,13 @@ def self_test(_args):
         errors.append("self-test: a whitespace change inside a string literal was exempt")
     if exempt_text(old, old.replace("a();", "x&/**/&a();")) or exempt_text(old.replace("a();", "x&/**/&a();"), old.replace("a();", "x&&a();")):
         errors.append("self-test: a block comment between tokens was dropped without a gap")
-    if runs_command("run: echo cargo test", "cargo test") or not runs_command("        run: cargo test -p x", "cargo test -p x"):
+    if runs_command("jobs:\n  a:\n    steps:\n      - run: echo cargo test\n", "cargo test") or not runs_command("jobs:\n  a:\n    steps:\n      - name: t\n        run: cargo test -p x\n", "cargo test -p x"):
         errors.append("self-test: runs_command misreads a step")
-    if job_calls("  a:\n    if: false\n    uses: ./w.yaml\n", "w.yaml") or not job_calls("  a:\n    uses: ./w.yaml\n", "w.yaml"):
+    if runs_command("jobs:\n  a:\n    steps:\n      - name: x\n        if: false\n        run: cargo test\n", "cargo test"):
+        errors.append("self-test: runs_command counted a disabled step")
+    if (job_calls("  a:\n    if: false\n    uses: ./w.yaml\n", "w.yaml")
+            or job_calls("  a:\n    if: github.event_name == 'workflow_dispatch'\n    uses: ./w.yaml\n", "w.yaml")
+            or not job_calls("  a:\n    uses: ./w.yaml\n", "w.yaml")):
         errors.append("self-test: job_calls misreads a job")
     if REASON.search("Harness: no change because\n## Heading"):
         errors.append("self-test: a waiver line with no reason was accepted")

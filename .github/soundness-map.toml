@@ -22,6 +22,7 @@
 #                  the must-fail workflow names each patch in a matrix: every patch
 #                  must appear there
 #   exhaustiveness tests that fail when the code grows something the harness does not
+#                  reach (`requires`: the tests the run must report as passed)
 #                  reach. Run by pr-soundness-sync.yaml when the harness's covered
 #                  code changes, unless `runs_in` names a workflow that already runs
 #                  them on the same paths; the weekly run runs every one.
@@ -80,17 +81,23 @@ must_fail = ".github/workflows/daily_difffuzz_levm.yaml"
 # both success and failure (SHA-256, RIPEMD-160 and IDENTITY have no failing input).
 # Known gap: the precompile test walks the guest's `Precompile::ALL`, so a precompile
 # added to LEVM alone (LStar's EXECUTE today) is not flagged here; precompiles.rs being
-# covered makes such a PR update or waive this harness. One entry per test filter: each
-# run must execute at least one test, so a renamed test fails the job instead of
+# covered makes such a PR update or waive this harness. `requires` names the tests the
+# run must report as passed, so a renamed, moved or ignored test fails the job instead of
 # silently dropping out of it.
 name = "fuzz-diff fork and opcode exhaustiveness"
 workdir = "crates/guest-program-v2"
 run = "cargo test --release -p fuzz-diff --lib -- oracle::levm::tests::"
+requires = [
+    "levm_s_forks_run_from_paris_to_its_latest",
+    "the_generator_covers_every_instruction_and_transaction_type_levm_runs",
+    "the_fuzzed_forks_are_the_case_forks",
+]
 
 [[harness.levm-difffuzz.exhaustiveness]]
 name = "fuzz-diff precompile exhaustiveness"
 workdir = "crates/guest-program-v2"
 run = "cargo test --release -p fuzz-diff --lib -- precompile_inputs::tests::inputs_reach_success_and_failure_of_every_precompile"
+requires = ["inputs_reach_success_and_failure_of_every_precompile"]
 
 [harness.fuzz-decoders]
 # fuzz/: cargo-fuzz targets for RLP, RLPx frames and handshake, eth/snap/p2p message
@@ -101,6 +108,8 @@ covers = [
     "crates/common/trie/rlp.rs",
     "crates/common/trie/node.rs",
     "crates/common/trie/node/**",
+    "crates/common/trie/nibbles.rs",
+    "crates/common/trie/node_hash.rs",
     "crates/common/types/**",
     "crates/networking/p2p/rlpx/**",
 ]
@@ -122,6 +131,13 @@ must_fail_lists_patches = true
 name = "fuzz seed coverage"
 workdir = "fuzz"
 run = "cargo test"
+requires = [
+    "every_message_variant_is_dispatchable",
+    "p2p_message_seeds_reach_every_message_id_of_every_version",
+    "selectors_reach_every_version",
+    "rlp_seeds_cover_every_type",
+    "seeds_pass_the_targets_checks",
+]
 
 [harness.miri-unsafe]
 # Miri over the pure-Rust unsafe code, and the inventory of every `unsafe` under
@@ -173,6 +189,7 @@ runs_in = ".github/workflows/pr-main_l1.yaml"
 name = "every table is checked or excluded"
 run = "cargo test -p ethrex-storage --features rocksdb --lib integrity"
 runs_in = ".github/workflows/pr-main_l1.yaml"
+requires = ["every_table_is_checked_or_excluded_with_a_reason"]
 
 [harness.cargo-deny]
 # Advisories and sources of every shipped lockfile (#7726, #7736).

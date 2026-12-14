@@ -25,6 +25,8 @@ on:
       - "crates/common/trie/rlp.rs"
       - "crates/common/trie/node.rs"
       - "crates/common/trie/node/**"
+      - "crates/common/trie/nibbles.rs"
+      - "crates/common/trie/node_hash.rs"
       - "crates/common/types/**"
       - "crates/networking/p2p/rlpx/**"
       - "fuzz/**"
