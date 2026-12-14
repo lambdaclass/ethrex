@@ -818,6 +818,10 @@ async fn recheck_with_head_committed(
         "{test_key}: the committed state is inconsistent: {:?}",
         report.problems
     );
+    assert_eq!(
+        report.stats.leftover_flat_storage, 0,
+        "{test_key}: flat storage rows outlive their account's storage"
+    );
     check_poststate_against_db(test_key, test, store).await;
 }
 
