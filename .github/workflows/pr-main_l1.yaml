@@ -724,7 +724,7 @@ jobs:
     # "Integration Test" is a required check, don't change the name
     name: Integration Test
     runs-on: ubuntu-26.04
-    needs: [detect-changes, run-assertoor, run-hive, check-cargo-locks, engine-ef-tests, ef-tests-flat-state-cache]
+    needs: [detect-changes, run-assertoor, run-hive, check-cargo-locks, engine-ef-tests, ef-tests-flat-state-cache, goevmlab-trace-compat]
     if: ${{ always() && (needs.detect-changes.result != 'success' || needs.detect-changes.outputs.run_tests == 'true') }}
     steps:
       - name: Check change detection and dependency pins
@@ -755,6 +755,11 @@ jobs:
 
           if [ "${{ needs.engine-ef-tests.result }}" != "success" ]; then
             echo "Engine EF tests did not succeed"
+            exit 1
+          fi
+
+          if [ "${{ needs.goevmlab-trace-compat.result }}" != "success" ]; then
+            echo "goevmlab trace compatibility did not succeed"
             exit 1
           fi
 

@@ -19,7 +19,12 @@
 //
 //	goevmlab-check --geth <evm> --ethrex <ethrex-evm> [--per-file N] <fixture.json>...
 //
-// It exits 1 when any test differs, printing the first differing lines.
+// The `pass` verdicts the two clients print on stdout (their post-state and
+// logs checks) must agree too: a logs-hash regression leaves traces and roots
+// equal but fails the fixture.
+//
+// It exits 1 when any test differs, printing the first differing lines, and 2
+// when the fixtures hold no test at all.
 package main
 
 import (
@@ -30,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -83,7 +89,11 @@ func run() int {
 		}
 		for _, test := range tests {
 			total++
-			if err := check(tracers, rooters, test.file, *timeout); err != nil {
+			err := check(tracers, rooters, test.file, *timeout)
+			if err == nil {
+				err = checkVerdicts(map[string]string{"geth": *gethPath, "ethrex": *ethrexPath}, test.file, *timeout)
+			}
+			if err != nil {
 				failed++
 				var stalled stalledError
 				if errors.As(err, &stalled) {
@@ -99,6 +109,10 @@ func run() int {
 			}
 			fmt.Printf("ok   %s %s\n", fixture, test.name)
 		}
+	}
+	if total == 0 {
+		fmt.Fprintln(os.Stderr, "the fixtures hold no test: nothing was compared")
+		return 2
 	}
 	fmt.Printf("%d of %d tests differ\n", failed, total)
 	if failed > 0 {
@@ -288,6 +302,57 @@ func check(tracers, rooters []evms.Evm, file string, timeout time.Duration) erro
 		if root != roots[0] {
 			return fmt.Errorf("untraced state roots differ: %s has %s, %s has %s",
 				rooters[0].Name(), roots[0], rooters[i].Name(), root)
+		}
+	}
+	return nil
+}
+
+// checkVerdicts runs `<bin> statetest <file>` for each client and requires
+// their stdout reports to agree, test by test, on `pass`.
+func checkVerdicts(bins map[string]string, file string, timeout time.Duration) error {
+	type result struct {
+		Name  string `json:"name"`
+		Fork  string `json:"fork"`
+		Pass  bool   `json:"pass"`
+		Error string `json:"error"`
+	}
+	verdicts := make(map[string]map[string]result, len(bins))
+	for name, bin := range bins {
+		var stdout bytes.Buffer
+		err := bounded(name, timeout, func() error {
+			cmd := exec.Command(bin, "statetest", file)
+			cmd.Stdout = &stdout
+			// A failing fixture is reported on stdout, not by the exit status.
+			_ = cmd.Run()
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		var results []result
+		if err := json.Unmarshal(stdout.Bytes(), &results); err != nil {
+			return fmt.Errorf("%s statetest printed no result list: %v", name, err)
+		}
+		if len(results) == 0 {
+			return fmt.Errorf("%s statetest reported no result", name)
+		}
+		byTest := make(map[string]result, len(results))
+		for _, r := range results {
+			byTest[r.Name+" "+r.Fork] = r
+		}
+		verdicts[name] = byTest
+	}
+	geth, ethrex := verdicts["geth"], verdicts["ethrex"]
+	if len(geth) != len(ethrex) {
+		return fmt.Errorf("geth reported %d results, ethrex %d", len(geth), len(ethrex))
+	}
+	for key, g := range geth {
+		e, ok := ethrex[key]
+		if !ok {
+			return fmt.Errorf("ethrex reported no result for %s", key)
+		}
+		if g.Pass != e.Pass {
+			return fmt.Errorf("%s: geth pass=%v (%s), ethrex pass=%v (%s)", key, g.Pass, g.Error, e.Pass, e.Error)
 		}
 	}
 	return nil

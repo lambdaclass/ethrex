@@ -389,6 +389,13 @@ fn default_current_base_fee() -> Option<U256> {
     Some(U256::from(0x0a))
 }
 
+/// An explicit `null` gets the default too, as in geth.
+fn deser_current_base_fee<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<U256>, D::Error> {
+    Ok(u256::deser_hex_str_opt(d)?.or_else(default_current_base_fee))
+}
+
 /// Block enviroment previous to the execution of the transaction. Matches the `env` field in the
 /// `.json` file.
 #[derive(Debug, Deserialize, Clone, Copy)]
@@ -398,7 +405,7 @@ pub struct Env {
     /// fork ethrex executes is past London; so does this runner.
     #[serde(
         default = "default_current_base_fee",
-        deserialize_with = "u256::deser_hex_str_opt"
+        deserialize_with = "deser_current_base_fee"
     )]
     pub current_base_fee: Option<U256>,
     pub current_coinbase: Address,

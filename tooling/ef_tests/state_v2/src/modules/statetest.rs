@@ -150,6 +150,22 @@ fn check_tx_bytes(test_case: &TestCase) -> Result<(), String> {
     }
     let tx = Transaction::decode_canonical(&test_case.tx_bytes)
         .map_err(|e| format!("invalid txbytes: {e:?}"))?;
+    // geth's signer for the fork accepts only the envelopes the fork has.
+    let fork = test_case.fork;
+    match &tx {
+        Transaction::EIP4844Transaction(_) if fork < Fork::Cancun => {
+            return Err("transaction type not supported: blob transaction before Cancun".into());
+        }
+        Transaction::EIP7702Transaction(_) if fork < Fork::Prague => {
+            return Err(
+                "transaction type not supported: set-code transaction before Prague".into(),
+            );
+        }
+        Transaction::PrivilegedL2Transaction(_) | Transaction::FeeTokenTransaction(_) => {
+            return Err("transaction type not supported: not an L1 transaction".into());
+        }
+        _ => {}
+    }
     tx.sender(&NativeCrypto)
         .map_err(|e| format!("invalid transaction signature: {e:?}"))?;
     if let Some(chain_id) = tx.chain_id()
