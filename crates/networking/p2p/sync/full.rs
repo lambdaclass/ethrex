@@ -101,8 +101,8 @@ pub fn is_resume_point(store: &Store, header: &BlockHeader) -> Result<bool, Sync
         && store.has_state_root(header.state_root)?)
 }
 
-/// Whether the forkchoice head is already executed locally: its header is known and its
-/// post-state is on disk. When true there is nothing left for a full-sync cycle to do —
+/// Whether the forkchoice head is already executed locally: its header is known, it is
+/// canonical or was executed here, and its post-state is reachable. When true there is nothing left for a full-sync cycle to do —
 /// the block arrived through `engine_newPayload`, typically racing the FCU that triggered
 /// the cycle. Post-ePBS consensus clients move their forkchoice head to a payload hash
 /// learned from a bid before the payload itself is delivered to the EL, so this race is a
@@ -119,7 +119,13 @@ pub fn sync_head_executed(store: &Store, sync_head: H256) -> Result<bool, SyncEr
     if store.is_block_stashed_accepted(sync_head) {
         return Ok(false);
     }
-    Ok(store.has_state_root(header.state_root)?)
+    // A reachable state root alone does not show this block was executed: a header can
+    // claim a root another block produced. Require that the block is canonical or was
+    // executed here, as the engine API does.
+    Ok(
+        store.is_block_validated(header.number, sync_head, header.state_root)?
+            && store.has_state_root(header.state_root)?,
+    )
 }
 
 /// Index of the first resume point in a single newest->oldest header batch, or `None` if the

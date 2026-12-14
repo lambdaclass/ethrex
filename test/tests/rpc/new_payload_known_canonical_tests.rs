@@ -698,3 +698,74 @@ async fn forkchoice_to_a_head_with_a_missing_ancestor_is_syncing() {
     assert_eq!(status["status"], "SYNCING", "{status}");
     assert!(!is_canonical(&store, &block_2));
 }
+
+/// The witness fallback validates the body against the header too: a block whose
+/// execution is fine and whose state root is right, but whose header commits to other
+/// transactions, is refused and never recorded as executed.
+#[tokio::test]
+async fn execution_witness_by_hash_refuses_a_block_with_a_wrong_transactions_root() {
+    let (built_1, _, _) = blocks_1_and_2().await;
+    let mut forged = built_1.payload.clone();
+    forged.header.transactions_root = H256::repeat_byte(0x17);
+    forged.header.hash = Default::default();
+    let store = store_with_unexecuted_block_1(&forged, false).await;
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let request =
+        ethrex_rpc::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest {
+            block_hash: forged.hash(),
+        };
+    assert!(
+        request.handle(RpcApiContext::clone(&ctx)).await.is_err(),
+        "no witness for a block whose body does not match its header"
+    );
+    assert!(
+        !store
+            .is_block_validated_async(
+                forged.header.number,
+                forged.hash(),
+                forged.header.state_root
+            )
+            .await
+            .unwrap(),
+        "and it is not recorded as executed"
+    );
+}
+
+/// A block two levels above the nearest validated ancestor, with neither it nor its
+/// parent recorded as executed (as after a restart on a side branch): the parent is
+/// executed first, then the block, and the witness is built.
+#[tokio::test]
+async fn execution_witness_by_hash_executes_unrecorded_ancestors_first() {
+    let (built_1, block_2, _) = blocks_1_and_2().await;
+    let block_1 = built_1.payload.clone();
+    let store = store_with_unexecuted_block_1(&block_1, false).await;
+    store
+        .add_block(block_2.clone())
+        .await
+        .expect("store block 2 without executing it");
+
+    let ctx = default_context_with_storage(store.clone()).await;
+    let request =
+        ethrex_rpc::debug::execution_witness_by_hash::ExecutionWitnessByBlockHashRequest {
+            block_hash: block_2.hash(),
+        };
+    request
+        .handle(RpcApiContext::clone(&ctx))
+        .await
+        .expect("a witness for block 2 once block 1 is executed");
+    for block in [&block_1, &block_2] {
+        assert!(
+            store
+                .is_block_validated_async(
+                    block.header.number,
+                    block.hash(),
+                    block.header.state_root
+                )
+                .await
+                .unwrap(),
+            "block {} was executed on the way",
+            block.header.number
+        );
+    }
+}
