@@ -265,27 +265,45 @@ where
                     let hedge_rtt = hedge_start.elapsed();
                     drop(hedge_permit);
                     drop(hedge_guard);
-                    match hedge_res {
-                        Ok(msg) => match verify_response(msg) {
-                            Ok((val, verified_bytes)) => {
-                                SNAP_TELEMETRY.record_hedge_won();
-                                VerifiedHedgeOutcome {
-                                    peer_id: hedge_peer_id,
-                                    result: Ok(val),
-                                    verified_bytes,
-                                    rtt: hedge_rtt,
-                                }
-                            }
-                            Err(h_failure) => VerifiedHedgeOutcome {
+                    let hedge_outcome = match hedge_res {
+                        Ok(msg) => verify_response(msg),
+                        Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
+                    };
+                    match hedge_outcome {
+                        Ok((val, verified_bytes)) => {
+                            SNAP_TELEMETRY.record_hedge_won();
+                            VerifiedHedgeOutcome {
                                 peer_id: hedge_peer_id,
-                                result: Err(h_failure),
-                                verified_bytes: 0,
+                                result: Ok(val),
+                                verified_bytes,
                                 rtt: hedge_rtt,
-                            },
-                        },
-                        Err(_) => VerifiedHedgeOutcome {
+                            }
+                        }
+                        Err(VerifyFailure::TimeoutOrEmpty)
+                            if matches!(
+                                failure,
+                                VerifyFailure::StaleRootMismatch
+                                    | VerifyFailure::StaleEmptyResponse
+                            ) =>
+                        {
+                            // Record the hedge's timeout, but return the primary's stale-root
+                            // evidence so callers advance their stale-deferral budget.
+                            record_immediate_failure(
+                                peers,
+                                hedge_peer_id,
+                                VerifyFailure::TimeoutOrEmpty,
+                                hedge_rtt,
+                            );
+                            VerifiedHedgeOutcome {
+                                peer_id: primary_peer_id,
+                                result: Err(failure),
+                                verified_bytes: 0,
+                                rtt: primary_rtt,
+                            }
+                        }
+                        Err(h_failure) => VerifiedHedgeOutcome {
                             peer_id: hedge_peer_id,
-                            result: Err(VerifyFailure::TimeoutOrEmpty),
+                            result: Err(h_failure),
                             verified_bytes: 0,
                             rtt: hedge_rtt,
                         },
@@ -326,24 +344,40 @@ where
                     let primary_rtt = primary_start.elapsed();
                     drop(primary_permit);
                     drop(primary_guard);
-                    match primary_res {
-                        Ok(msg) => match verify_response(msg) {
-                            Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
-                                peer_id: primary_peer_id,
-                                result: Ok(val),
-                                verified_bytes,
-                                rtt: primary_rtt,
-                            },
-                            Err(p_failure) => VerifiedHedgeOutcome {
-                                peer_id: primary_peer_id,
-                                result: Err(p_failure),
-                                verified_bytes: 0,
-                                rtt: primary_rtt,
-                            },
-                        },
-                        Err(_) => VerifiedHedgeOutcome {
+                    let primary_outcome = match primary_res {
+                        Ok(msg) => verify_response(msg),
+                        Err(_) => Err(VerifyFailure::TimeoutOrEmpty),
+                    };
+                    match primary_outcome {
+                        Ok((val, verified_bytes)) => VerifiedHedgeOutcome {
                             peer_id: primary_peer_id,
-                            result: Err(VerifyFailure::TimeoutOrEmpty),
+                            result: Ok(val),
+                            verified_bytes,
+                            rtt: primary_rtt,
+                        },
+                        Err(VerifyFailure::TimeoutOrEmpty)
+                            if matches!(
+                                h_failure,
+                                VerifyFailure::StaleRootMismatch
+                                    | VerifyFailure::StaleEmptyResponse
+                            ) =>
+                        {
+                            record_immediate_failure(
+                                peers,
+                                primary_peer_id,
+                                VerifyFailure::TimeoutOrEmpty,
+                                primary_rtt,
+                            );
+                            VerifiedHedgeOutcome {
+                                peer_id: hedge_peer_id,
+                                result: Err(h_failure),
+                                verified_bytes: 0,
+                                rtt: hedge_rtt,
+                            }
+                        }
+                        Err(p_failure) => VerifiedHedgeOutcome {
+                            peer_id: primary_peer_id,
+                            result: Err(p_failure),
                             verified_bytes: 0,
                             rtt: primary_rtt,
                         },
@@ -1466,12 +1500,10 @@ pub(crate) async fn request_bytecodes_speculative(
     }
 
     struct SpecTaskResult {
-        start_index: usize,
-        bytecodes: Vec<Bytes>,
+        matched: Vec<(usize, Bytes)>,
+        missing_indices: Vec<usize>,
         peer_id: H256,
         outcome: WorkerOutcome,
-        remaining_start: usize,
-        remaining_end: usize,
         failures: u8,
     }
 
@@ -1481,13 +1513,13 @@ pub(crate) async fn request_bytecodes_speculative(
     const SPECULATIVE_WIRE_BATCH_SIZE: usize = 100;
     const MAX_SPEC_INFLIGHT: usize = 32;
 
-    let mut tasks_queue_not_started: VecDeque<(usize, usize, u8)> = VecDeque::new();
-    let mut start = 0;
-    while start < all_bytecode_hashes.len() {
-        let end = (start + SPECULATIVE_WIRE_BATCH_SIZE).min(all_bytecode_hashes.len());
-        tasks_queue_not_started.push_back((start, end, 0));
-        start = end;
-    }
+    let mut tasks_queue_not_started: VecDeque<(Vec<usize>, u8)> = (0..all_bytecode_hashes.len())
+        .step_by(SPECULATIVE_WIRE_BATCH_SIZE)
+        .map(|start| {
+            let end = (start + SPECULATIVE_WIRE_BATCH_SIZE).min(all_bytecode_hashes.len());
+            ((start..end).collect(), 0)
+        })
+        .collect();
 
     let mut verified: Vec<(H256, Bytes)> = Vec::with_capacity(all_bytecode_hashes.len());
     let (task_sender, mut task_receiver) = tokio::sync::mpsc::channel::<SpecTaskResult>(64);
@@ -1524,39 +1556,36 @@ pub(crate) async fn request_bytecodes_speculative(
         let _ = workers.try_join_next();
 
         if let Some(SpecTaskResult {
-            start_index,
-            bytecodes,
+            matched,
+            missing_indices,
             peer_id,
             outcome,
-            remaining_start,
-            remaining_end,
             failures,
         }) = maybe_res
         {
             inflight = inflight.saturating_sub(1);
             record_worker_feedback(peers, peer_id, outcome)?;
-            if bytecodes.is_empty() {
+            if matched.is_empty() {
                 let next_failures = failures.saturating_add(1);
-                if remaining_start < remaining_end && next_failures < max_failures_per_chunk {
-                    tasks_queue_not_started.push_back((
-                        remaining_start,
-                        remaining_end,
-                        next_failures,
-                    ));
-                } else if remaining_start < remaining_end {
+                if !missing_indices.is_empty() && next_failures < max_failures_per_chunk {
+                    tasks_queue_not_started.push_back((missing_indices, next_failures));
+                } else if !missing_indices.is_empty() {
                     debug!(
-                        remaining = remaining_end - remaining_start,
+                        remaining = missing_indices.len(),
                         failures = next_failures,
                         "Dropping speculative bytecode chunk after bounded retries"
                     );
                 }
             } else {
-                downloaded_count += bytecodes.len() as u64;
-                for (i, bytecode) in bytecodes.into_iter().enumerate() {
-                    verified.push((all_bytecode_hashes[start_index + i], bytecode));
+                downloaded_count += matched.len() as u64;
+                for (idx, bytecode) in matched {
+                    verified.push((all_bytecode_hashes[idx], bytecode));
                 }
-                if remaining_start < remaining_end {
-                    tasks_queue_not_started.push_back((remaining_start, remaining_end, 0));
+                if !missing_indices.is_empty() {
+                    let next_failures = failures.saturating_add(1);
+                    if next_failures < max_failures_per_chunk {
+                        tasks_queue_not_started.push_back((missing_indices, next_failures));
+                    }
                 }
             }
         }
@@ -1579,12 +1608,15 @@ pub(crate) async fn request_bytecodes_speculative(
         };
         peers_busy = false;
 
-        let Some((chunk_start, chunk_end, failures)) = tasks_queue_not_started.pop_front() else {
+        let Some((indices_to_request, failures)) = tasks_queue_not_started.pop_front() else {
             continue;
         };
 
         let tx = task_sender.clone();
-        let hashes_to_request = all_bytecode_hashes[chunk_start..chunk_end].to_vec();
+        let hashes_to_request: Vec<H256> = indices_to_request
+            .iter()
+            .map(|&idx| all_bytecode_hashes[idx])
+            .collect();
         inflight += 1;
         workers.spawn(async move {
             let req_start = Instant::now();
@@ -1598,43 +1630,76 @@ pub(crate) async fn request_bytecodes_speculative(
             drop(sched_guard);
             let rtt = req_start.elapsed();
 
-            let (bytecodes, remaining_start, outcome) = match response {
+            // Speculative background bytecode requests may include obsolete/abandoned-fork
+            // code hashes that honest peers legitimately omit or reply empty for; NEVER cool
+            // down honest peers in the shared scheduler for unavailable speculative hashes.
+            let (matched, missing_indices, outcome) = match response {
                 Ok(RLPxMessage::ByteCodes(ByteCodes { id: _, codes })) if !codes.is_empty() => {
                     let verify_start = Instant::now();
-                    let wire_bytes = codes.length() as u64;
-                    let validated_codes: Vec<Bytes> = codes
-                        .into_iter()
-                        .zip(hashes_to_request)
-                        .take_while(|(b, hash)| ethrex_common::utils::keccak(b) == *hash)
-                        .map(|(b, _hash)| b)
-                        .collect();
-                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
-                    let new_remaining_start = chunk_start + validated_codes.len();
-                    let outcome = if validated_codes.is_empty() {
-                        WorkerOutcome::TimeoutOrEmpty { rtt }
-                    } else {
-                        WorkerOutcome::Verified {
-                            verified_bytes: wire_bytes,
-                            rtt,
+                    let mut matched = Vec::with_capacity(codes.len());
+                    let mut missing = Vec::new();
+                    let mut verified_bytes = 0u64;
+                    let mut cursor = 0usize;
+                    let mut invalid_hash = false;
+                    for code in codes {
+                        let code_hash = ethrex_common::utils::keccak(&code);
+                        let mut found = false;
+                        while cursor < hashes_to_request.len() {
+                            if hashes_to_request[cursor] == code_hash {
+                                verified_bytes = verified_bytes.saturating_add(code.len() as u64);
+                                matched.push((indices_to_request[cursor], code));
+                                cursor += 1;
+                                found = true;
+                                break;
+                            }
+                            missing.push(indices_to_request[cursor]);
+                            cursor += 1;
                         }
-                    };
-                    (validated_codes, new_remaining_start, outcome)
+                        if !found {
+                            invalid_hash = true;
+                            break;
+                        }
+                    }
+                    SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
+                    if invalid_hash {
+                        (Vec::new(), indices_to_request, WorkerOutcome::InvalidProof)
+                    } else {
+                        while cursor < indices_to_request.len() {
+                            missing.push(indices_to_request[cursor]);
+                            cursor += 1;
+                        }
+                        let outcome = if matched.is_empty() {
+                            WorkerOutcome::StaleRootMismatch
+                        } else {
+                            WorkerOutcome::Verified {
+                                verified_bytes,
+                                rtt,
+                            }
+                        };
+                        (matched, missing, outcome)
+                    }
+                }
+                Ok(RLPxMessage::ByteCodes(ByteCodes { .. })) => {
+                    // Honest peer has none of these speculative hashes; do not cool it down.
+                    (
+                        Vec::new(),
+                        indices_to_request,
+                        WorkerOutcome::StaleRootMismatch,
+                    )
                 }
                 _ => (
                     Vec::new(),
-                    chunk_start,
+                    indices_to_request,
                     WorkerOutcome::TimeoutOrEmpty { rtt },
                 ),
             };
 
             let _ = tx
                 .send(SpecTaskResult {
-                    start_index: chunk_start,
-                    bytecodes,
+                    matched,
+                    missing_indices,
                     peer_id,
                     outcome,
-                    remaining_start,
-                    remaining_end: chunk_end,
                     failures,
                 })
                 .await;

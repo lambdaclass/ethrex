@@ -262,14 +262,14 @@ pub async fn heal_storage_trie_with_barrier(
             let to_write: Vec<_> = nodes_to_write.drain().collect();
             let store = state.store.clone();
             // NOTE: we keep only a single task in the background to avoid out of order deletes
-            if !db_joinset.is_empty() {
-                db_joinset.join_next().await;
+            if let Some(result) = db_joinset.join_next().await {
+                result??;
             }
             let write_guard = match &cycle_barrier {
                 Some(b) => Some(b.clone().read_owned().await),
                 None => None,
             };
-            db_joinset.spawn_blocking(move || {
+            db_joinset.spawn_blocking(move || -> Result<(), SyncError> {
                 let _guard = write_guard;
                 let mut encoded_to_write = vec![];
                 let mut persisted_leaves: u64 = 0;
@@ -288,20 +288,26 @@ pub async fn heal_storage_trie_with_barrier(
                 }
                 // PERF: use put_batch_no_alloc? (it needs to remove parent nodes too)
                 let write_start = Instant::now();
-                spawned_rt::tasks::block_on(store.write_storage_trie_nodes_batch(encoded_to_write))
-                    .expect("db write failed");
+                spawned_rt::tasks::block_on(
+                    store.write_storage_trie_nodes_batch(encoded_to_write),
+                )?;
                 SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
                 SNAP_TELEMETRY.record_persisted_slots(persisted_leaves);
+                Ok(())
             });
         }
 
         if is_done {
-            db_joinset.join_all().await;
+            while let Some(result) = db_joinset.join_next().await {
+                result??;
+            }
             return Ok(true);
         }
 
         if is_stale {
-            db_joinset.join_all().await;
+            while let Some(result) = db_joinset.join_next().await {
+                result??;
+            }
             state.healing_queue = HashMap::new();
             return Ok(false);
         }

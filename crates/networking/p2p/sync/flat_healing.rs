@@ -175,7 +175,9 @@ pub async fn heal_flat_state_wrap(
     // Fast path: already matches `state_root` with zero P2P requests.
     let verify_t0 = Instant::now();
     let already_matches = hash_index.matches_subtree(staging, &Nibbles::default(), state_root)?;
-    timings.verify_cpu_ms += verify_t0.elapsed().as_millis() as u64;
+    let verify_elapsed = verify_t0.elapsed();
+    timings.verify_cpu_ms += verify_elapsed.as_millis() as u64;
+    SNAP_TELEMETRY.record_verify_cpu(verify_elapsed);
     if already_matches {
         debug!(%state_root, "Flat account state already matches pivot root; skipping state healing");
         timings.healing_ms += pass_start.elapsed().as_millis() as u64;
@@ -311,7 +313,9 @@ async fn heal_flat_state_round(
                     }
                 }
                 Err(err) => {
-                    if matches!(err, SnapError::InvalidHash | SnapError::InvalidData) {
+                    // Only `InvalidHash` proves cryptographic misbehavior; `InvalidData` includes
+                    // legitimate empty `TrieNodes` responses around pivot rotation.
+                    if matches!(err, SnapError::InvalidHash) {
                         peers
                             .snap_scheduler
                             .record_invalid_proof(peer_id, Instant::now());
@@ -430,7 +434,9 @@ async fn heal_flat_state_round(
                         }
                     }
                     Err(err) => {
-                        if matches!(err, SnapError::InvalidHash | SnapError::InvalidData) {
+                        // Only `InvalidHash` proves cryptographic misbehavior; `InvalidData` includes
+                        // legitimate empty `TrieNodes` responses around pivot rotation.
+                        if matches!(err, SnapError::InvalidHash) {
                             peers
                                 .snap_scheduler
                                 .record_invalid_proof(peer_id, Instant::now());
@@ -620,7 +626,9 @@ fn inspect_state_child(
         NodeRef::Hash(NodeHash::Hashed(expected)) => {
             let t0 = Instant::now();
             let matched = hash_index.matches_subtree(staging, child_path, *expected)?;
-            timings.verify_cpu_ms += t0.elapsed().as_millis() as u64;
+            let elapsed = t0.elapsed();
+            timings.verify_cpu_ms += elapsed.as_millis() as u64;
+            SNAP_TELEMETRY.record_verify_cpu(elapsed);
             if !matched {
                 pending_paths.push(RequestMetadata {
                     hash: *expected,
@@ -771,7 +779,9 @@ pub async fn heal_flat_storage(
                 }
             }
         }
-        timings.verify_cpu_ms += verify_t0.elapsed().as_millis() as u64;
+        let verify_elapsed = verify_t0.elapsed();
+        timings.verify_cpu_ms += verify_elapsed.as_millis() as u64;
+        SNAP_TELEMETRY.record_verify_cpu(verify_elapsed);
 
         if stale_during_prep {
             timings.healing_ms += pass_start.elapsed().as_millis() as u64;
@@ -1233,7 +1243,9 @@ fn inspect_storage_child(
             let t0 = Instant::now();
             let matched =
                 hash_index.matches_subtree(staging, account_hash, child_path, *expected)?;
-            timings.verify_cpu_ms += t0.elapsed().as_millis() as u64;
+            let elapsed = t0.elapsed();
+            timings.verify_cpu_ms += elapsed.as_millis() as u64;
+            SNAP_TELEMETRY.record_verify_cpu(elapsed);
             if !matched {
                 pending_reqs.push(StorageHealRequest {
                     account_hash,
