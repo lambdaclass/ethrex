@@ -977,8 +977,6 @@ async fn run_two_pass_parallel(
     if options.flat_state_cache.is_some() {
         check_flat_state_cache(test_key, test, &blockchain2, &store2)?;
     }
-}
-
     recheck_with_head_committed(test_key, test, &store2, options.store_mode).await;
     Ok(())
 }
