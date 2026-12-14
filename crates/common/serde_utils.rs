@@ -938,34 +938,21 @@ fn duration_component(value: &str, unit: u128) -> Option<Duration> {
     };
     let mut nanos = whole.checked_mul(unit)?;
     if !fraction.is_empty() {
-        // `0.fraction * unit`, exactly: the fraction's digits times `unit`, as decimal
-        // digits (least significant first), of which the last `fraction.len()` are the
-        // product's fractional part.
-        let mut product = Vec::with_capacity(fraction.len() + 16);
+        // `0.fraction * unit`, exactly and in constant space: multiply the fraction's
+        // digits by `unit` from the least significant one, carrying. The last digit this
+        // produces is the product's first fractional digit, which decides the rounding,
+        // and the final carry is its whole part (below `unit`, as the fraction is below
+        // one).
         let mut carry: u128 = 0;
+        let mut first_fractional_digit: u128 = 0;
         for digit in fraction.bytes().rev() {
             let value = u128::from(digit.wrapping_sub(b'0')) * unit + carry;
-            product.push(value % 10);
+            first_fractional_digit = value % 10;
             carry = value / 10;
         }
-        while carry > 0 {
-            product.push(carry % 10);
-            carry /= 10;
-        }
-        // The whole nanoseconds (less than `unit`, as the fraction is below one), and the
-        // first fractional digit, which decides the rounding.
-        let mut whole_nanos: u128 = 0;
-        for digit in product.iter().skip(fraction.len()).rev() {
-            whole_nanos = whole_nanos * 10 + digit;
-        }
-        let round_up = fraction
-            .len()
-            .checked_sub(1)
-            .and_then(|first| product.get(first))
-            .is_some_and(|digit| *digit >= 5);
         nanos = nanos
-            .checked_add(whole_nanos)?
-            .checked_add(u128::from(round_up))?;
+            .checked_add(carry)?
+            .checked_add(u128::from(first_fractional_digit >= 5))?;
     }
     let secs = u64::try_from(nanos / NANOS_PER_SEC).ok()?;
     let subsec = u32::try_from(nanos % NANOS_PER_SEC).ok()?;
